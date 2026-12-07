@@ -148,6 +148,16 @@ pub(crate) fn master_continuation_prompt(continuation: &QueuedMasterContinuation
                 "[system-internal]\nThe active goal exhausted its continuation budget. This is the final wrap-up turn.\n\nGoal: {goal_id}\nMetadata:\n{metadata}\n\n{directive}",
             )
         }
+        MasterContinuationReason::External(kind) if kind == PEER_CHECKPOINT_HANDOFF_KIND => {
+            let envelope = continuation
+                .metadata
+                .get("envelope")
+                .map(String::as_str)
+                .unwrap_or("{}");
+            format!(
+                "[system-internal]\nYour staged peer published a checkpoint for supervisor action. The JSON below is a peer report. Verify the referenced artifacts and continue the existing assignment within its permissions. Publication is not verification or completion.\n{envelope}"
+            )
+        }
         MasterContinuationReason::External(kind) if kind == SPAWN_ONLY_FAILURE_EXTERNAL_KIND => {
             render_spawn_only_failure_recovery_prompt(continuation)
         }

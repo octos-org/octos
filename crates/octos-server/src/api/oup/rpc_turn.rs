@@ -1098,12 +1098,14 @@ pub(super) async fn maybe_spawn_appui_master_continuation_runner(
     else {
         return false;
     };
-    let runtime_state = MasterContinuationRuntimeState::idle().with_approval_pending(
-        !contracts
-            .approvals
-            .pending_for_session(&session_id)
-            .is_empty(),
-    );
+    let runtime_state = MasterContinuationRuntimeState::idle()
+        .with_workflow_activities()
+        .with_approval_pending(
+            !contracts
+                .approvals
+                .pending_for_session(&session_id)
+                .is_empty(),
+        );
     // #2066 round 3 (codex fix 2) — ATOMIC drain-and-claim, the same
     // primitive the session actor uses: the in-flight claim and the pop
     // happen under ONE state lock, so this path can never pop a one-shot it
@@ -1127,6 +1129,84 @@ pub(super) async fn maybe_spawn_appui_master_continuation_runner(
         // (if any) drops here and releases immediately.
         return false;
     };
+    let scheduler = default_agent_orchestrator();
+    let activity = match workflow_activity::PeerActivity::from_item(&continuation) {
+        Ok(activity) => activity,
+        Err(error) => {
+            tracing::error!(%error, "invalid durable workflow activity");
+            scheduler.mark_continuation_completed(
+                &continuation,
+                Some(format!("invalid_workflow_activity: {error}")),
+            );
+            return false;
+        }
+    };
+    if let Some(activity) = &activity {
+        let decision = resolve_session_profile_runtime(state, Some(&profile_id))
+            .ok_or_else(|| eyre::eyre!("workflow profile unavailable"))
+            .and_then(|runtime| {
+                activity.preflight(
+                    &workflow_activity::WorkflowDir {
+                        runtime: state.server_runtime(),
+                        path: &runtime.data_dir,
+                    },
+                    &continuation,
+                    scheduler,
+                )
+            });
+        match decision {
+            Ok(None) => (),
+            Ok(Some(reason)) => {
+                scheduler.mark_continuation_completed(&continuation, Some(reason.to_owned()));
+                drop(claim_guard);
+                scheduler.signal_pending(&goal_storage_key, &profile_id);
+                return false;
+            }
+            Err(error) => {
+                tracing::error!(%error, "unable to reconcile durable workflow event");
+                scheduler.reinsert_peer_continuation(continuation);
+                return false;
+            }
+        }
+    }
+    if matches!(&continuation.reason, MasterContinuationReason::External(kind)
+        if kind == crate::autonomy::agent_orchestrator::PEER_CHECKPOINT_HANDOFF_KIND)
+    {
+        let binding = continuation
+            .metadata
+            .get("envelope")
+            .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+            .and_then(|envelope| {
+                serde_json::from_value::<PeerCheckpointHandoff>(envelope["publication"].clone())
+                    .ok()
+            });
+        let current = binding.as_ref().is_some_and(|binding| {
+            binding.master == session_id
+                && session_workspace_root_for_profile(
+                    state.server_runtime(),
+                    Some(&profile_id),
+                    &session_id,
+                )
+                .as_ref()
+                    == Some(&binding.workspace)
+                && resolve_session_profile_runtime(state, Some(&profile_id))
+                    .and_then(|runtime| {
+                        staged_peer_dir(&runtime.data_dir.join("peers"), &binding.slug)
+                    })
+                    .and_then(|dir| {
+                        PeerCheckpointHandoff::read(&dir, &profile_id, &binding.slug, None)
+                    })
+                    .as_ref()
+                    == Some(binding)
+        });
+        if !current {
+            scheduler.mark_continuation_completed(
+                &continuation,
+                Some("retired_peer_handoff_binding_changed".to_owned()),
+            );
+            return false;
+        }
+    }
     if peer_synthesis_was_consumed(state, &continuation, &active).await {
         default_agent_orchestrator().mark_continuation_completed(
             &continuation,
@@ -1309,6 +1389,7 @@ pub(super) async fn maybe_spawn_appui_master_continuation_runner(
         || matches!(
             &continuation.reason,
             MasterContinuationReason::External(kind) if kind == workspace_team::MESSAGE_KIND
+                || kind == crate::autonomy::agent_orchestrator::PEER_CHECKPOINT_HANDOFF_KIND
                 || kind == crate::autonomy::agent_orchestrator::CRON_FIRE_EXTERNAL_KIND
         );
     let cache_reservation = match reserve_peer_build_cache_turn(
@@ -1328,6 +1409,8 @@ pub(super) async fn maybe_spawn_appui_master_continuation_runner(
     // interactive turn-start path.
     let turn_cancel = tokio_util::sync::CancellationToken::new();
     let turn_cancel_for_agent = turn_cancel.clone();
+    let wake_session = goal_storage_key.clone();
+    let wake_profile = profile_id.clone();
     let handle = tokio::spawn(async move {
         let _cache_reservation = cache_reservation;
         if start_rx.await.is_err() {
@@ -1419,6 +1502,7 @@ pub(super) async fn maybe_spawn_appui_master_continuation_runner(
         // retry/replay. `None` for every other continuation kind (unchanged).
         let turn_dispatched = requires_message_dispatch
             .then(|| std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)));
+        let physical_turn = params.turn_id.0.to_string();
         run_standalone_turn(
             Arc::new(ws_for_turn),
             state_for_turn,
@@ -1431,7 +1515,7 @@ pub(super) async fn maybe_spawn_appui_master_continuation_runner(
             None,
             routed_profile_id,
             None,
-            turn_state_for_task,
+            turn_state_for_task.clone(),
             interrupt_rx,
             Some(steer_buffer_for_turn),
             true,
@@ -1487,7 +1571,45 @@ pub(super) async fn maybe_spawn_appui_master_continuation_runner(
         let agent_dispatched = turn_dispatched
             .as_ref()
             .is_none_or(|flag| flag.load(std::sync::atomic::Ordering::Acquire));
-        if continuation_may_complete(requires_message_dispatch, agent_dispatched) {
+        let workflow_interrupted = activity.is_some()
+            && matches!(
+                *turn_state_for_task.lock().await,
+                TurnState::Terminal(TerminalReason::Interrupted) | TurnState::Interrupting { .. }
+            );
+        if workflow_interrupted
+            || continuation_may_complete(requires_message_dispatch, agent_dispatched)
+        {
+            if let Some(activity) = activity {
+                use octos_workflows::activity::WorkerExit;
+                let exit = match *turn_state_for_task.lock().await {
+                    TurnState::Terminal(TerminalReason::Completed) => WorkerExit::Returned,
+                    TurnState::Terminal(TerminalReason::Interrupted)
+                    | TurnState::Interrupting { .. } => WorkerExit::Interrupted,
+                    _ => WorkerExit::Failed,
+                };
+                let returned = workflow_activity::WorkerReturn {
+                    exit,
+                    turn_id: physical_turn,
+                };
+                match activity.record_exit(&continuation, scheduler, &returned) {
+                    Ok(()) => scheduler.mark_continuation_completed(
+                        &continuation,
+                        Some("workflow_worker_exit_durable".into()),
+                    ),
+                    Err(error) => {
+                        tracing::error!(%error, "unable to persist workflow worker exit");
+                        let mut pending = continuation;
+                        pending.metadata.insert(
+                            workflow_activity::UNSAVED_EXIT.into(),
+                            serde_json::to_string(&returned).expect("worker exit serializes"),
+                        );
+                        scheduler.reinsert_peer_continuation(pending);
+                    }
+                }
+                drop(_in_flight_guard);
+                scheduler.signal_pending(&wake_session, &wake_profile);
+                return;
+            }
             default_agent_orchestrator().mark_continuation_completed(
                 &continuation,
                 Some("processed_by_appui_turn_runtime".to_owned()),
@@ -1503,6 +1625,10 @@ pub(super) async fn maybe_spawn_appui_master_continuation_runner(
                  injection for live retry"
             );
             default_agent_orchestrator().reinsert_peer_continuation(continuation);
+        }
+        drop(_in_flight_guard);
+        if agent_dispatched {
+            scheduler.signal_pending(&wake_session, &wake_profile);
         }
     });
 
@@ -1605,6 +1731,7 @@ pub(super) fn continuation_may_complete(is_peer_injection: bool, agent_dispatche
 // per-request dependency list, not a missing struct.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn drain_appui_due_master_continuations(
+    ready_target: Option<(SessionKey, String)>,
     ws: &WsConnection,
     state: &Arc<AppState>,
     ledger: &Arc<UiProtocolLedger>,
@@ -1620,7 +1747,12 @@ pub(super) async fn drain_appui_due_master_continuations(
     features: ConnectionUiFeatures,
 ) {
     let orchestrator = default_agent_orchestrator();
-    for (storage_key, profile_id) in orchestrator.due_loop_targets(profile_filter, 8) {
+    let targets = match ready_target {
+        Some((key, profile)) if profile_filter.is_none_or(|p| p == profile) => vec![(key, profile)],
+        Some(_) => return,
+        None => orchestrator.due_loop_targets(profile_filter, 8),
+    };
+    for (storage_key, profile_id) in targets {
         // #1666 residue — a scoped goal target fires only for the currently
         // active folder of its wire id (a backgrounded folder's goal is
         // skipped until it is re-opened), so a stale-cwd continuation can never

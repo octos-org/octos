@@ -152,7 +152,7 @@ impl ToolPermissions {
     /// matches the registry filter from M8.3. The resulting record is
     /// consulted at every tool boundary (see
     /// [`ToolPermissions::is_tool_allowed`]).
-    pub(crate) fn from_profile(profile: &crate::profile::ProfileDefinition) -> Self {
+    pub fn from_profile(profile: &crate::profile::ProfileDefinition) -> Self {
         use crate::profile::ProfileTools;
         let mut denied: HashSet<String> = HashSet::new();
         let mut allowed: Option<HashSet<String>> = None;
@@ -179,7 +179,7 @@ impl ToolPermissions {
     /// Returns `false` when:
     /// - the tool is on the profile's deny list, or
     /// - the profile carries an allow list and the tool is not in it.
-    pub(crate) fn is_tool_allowed(&self, tool: &str) -> bool {
+    pub fn is_tool_allowed(&self, tool: &str) -> bool {
         let equivalents = registry::policy_equivalent_tool_names(tool);
         if equivalents.iter().any(|candidate| {
             self.denied_tools
@@ -266,6 +266,8 @@ impl AppStateHandle {
 #[derive(Clone)]
 pub struct ToolContext {
     pub tool_id: String,
+    /// Runtime identity of the active artifact-evidence observer.
+    pub continuation_owner: Option<String>,
     pub reporter: Arc<dyn ProgressReporter>,
     /// Local newline-delimited JSON sink for structured harness progress.
     pub harness_event_sink: Option<String>,
@@ -443,6 +445,7 @@ impl ToolContext {
 
         Self {
             tool_id: String::new(),
+            continuation_owner: None,
             reporter: Arc::new(crate::progress::SilentReporter),
             harness_event_sink: None,
             attachment_paths: Vec::new(),
@@ -471,6 +474,10 @@ impl ToolContext {
             sandbox: None,
         }
     }
+}
+
+tokio::task_local! {
+    pub(crate) static CONTINUATION_OWNER: String;
 }
 
 tokio::task_local! {

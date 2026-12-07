@@ -127,7 +127,7 @@ impl HumanApprovalRules {
         &self.rules
     }
 
-    pub(crate) fn matching_rule(&self, tool_name: &str) -> Option<&ApprovalRule> {
+    pub fn matching_rule(&self, tool_name: &str) -> Option<&ApprovalRule> {
         let equivalents = crate::tools::registry::policy_equivalent_tool_names(tool_name);
         self.rules.iter().find(|rule| {
             rule.tools

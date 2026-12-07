@@ -2325,6 +2325,7 @@ pub(crate) fn stage_peer_with_inputs(
     host_binding: Option<&app_binding::PeerHostBinding>,
     inputs: &[octos_core::task_inputs::DeclaredInput],
     session_scope: Option<std::sync::Arc<octos_runtime_support::SessionScope>>,
+    workflow_run: Option<&str>,
 ) -> Result<StagedPeer, RpcError> {
     if token_budget == Some(0) {
         return Err(RpcError::invalid_params(
@@ -2433,6 +2434,15 @@ pub(crate) fn stage_peer_with_inputs(
         }
     }
 
+    // Bind result delivery before brief.md makes the peer runnable.
+    if let Some(run) = workflow_run {
+        if let Err(err) = peer_io::write_peer_file_durable(&peer_dir, "workflow-run", run) {
+            cleanup_staged_peer(workspace_root, &slug, &peer_dir);
+            return Err(RpcError::internal_error(format!(
+                "failed to bind workflow: {err}"
+            )));
+        }
+    }
     if let Some(initial) = initial_permission {
         let written = serde_json::to_string(&initial)
             .map_err(std::io::Error::other)
@@ -3151,6 +3161,7 @@ pub(crate) fn build_peer_handoff_callback(
             None,
             &request.inputs,
             session_scope.clone(),
+            None,
         )
         .map_err(|err| err.message)?;
         // #peer-model — optional model lane. Record a VALID lane symlink-safely
@@ -4618,6 +4629,7 @@ pub(crate) fn fork_staged_peer(
         token_budget,
         None,
         &inputs,
+        None,
         None,
     )
     .map_err(|err| format!("failed to stage the fork: {err:?}"))?;
