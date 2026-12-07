@@ -440,3 +440,50 @@ async fn bind_ingress_generation(
     }
     Ok((observed.generation, observed.lifetime))
 }
+
+async fn apply_team_revocation(
+    ws: &WsConnection,
+    state: &Arc<AppState>,
+    identity: Option<&AuthIdentity>,
+    profile_hint: Option<&str>,
+    revocation: &crate::api::team_auth::TeamRevocationEvent,
+    live: (&SharedLiveForwarders, &SharedActiveTurns, &SharedConnectionTurns),
+) {
+    let (live_forwarders, active_turns, connection_turns) = live;
+    if !matches!(identity, Some(AuthIdentity::User { id, .. }) if id == &revocation.user_id) {
+        return;
+    }
+    let _ = send_raw_notification_ephemeral(
+        ws,
+        crate::api::team_auth::TEAM_GRANT_REVOKED,
+        serde_json::to_value(revocation).unwrap_or_default(),
+    );
+    let mut forwarders = live_forwarders.lock().await;
+    let drop_keys: Vec<_> = forwarders
+        .keys()
+        .filter(|k| crate::api::team_scope::session_matches_revocation(state, identity, profile_hint, k, revocation))
+        .cloned()
+        .collect();
+    for key in drop_keys {
+        if let Some(handle) = forwarders.remove(&key) {
+            handle.abort();
+        }
+    }
+    drop(forwarders);
+    let mut turns = connection_turns.lock().await;
+    let turn_keys: Vec<_> = turns
+        .keys()
+        .filter(|k| crate::api::team_scope::session_matches_revocation(state, identity, profile_hint, k, revocation))
+        .cloned()
+        .collect();
+    for key in turn_keys {
+        if let Some(registered) = turns.remove(&key) {
+            let owned = active_turns.lock().await.get(&key).filter(|a| registered.matches(a)).cloned();
+            if let Some(active) = owned {
+                let _ = capture_turn_interrupt(active.state.clone(), active.interrupt_tx.clone(), InterruptOrigin::IngressRevoked).await;
+                active.turn_cancel.cancel();
+                active.abort.abort();
+            }
+        }
+    }
+}

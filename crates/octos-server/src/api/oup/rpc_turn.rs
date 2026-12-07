@@ -602,6 +602,16 @@ pub(super) async fn handle_turn_start_with_accept(
     accept_result: Value,
     pre_admitted_voice: Option<PreAdmittedVoice>,
 ) -> bool {
+    if let Err(error) = crate::api::team_scope::authorize_session_workspace(
+        state,
+        ws.notification_identity.as_ref(),
+        connection_profile_id.or(routed_profile_id),
+        &params.session_id,
+        crate::api::team_auth::TeamAction::Run,
+    ) {
+        let _ = send_rpc_error(ws, Some(id), error);
+        return false;
+    }
     let start = SessionTurnService::new(state, ledger)
         .start_turn(
             ws,

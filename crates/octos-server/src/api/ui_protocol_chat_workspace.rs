@@ -237,6 +237,13 @@ fn turn_send_file_tool(
 
 /// Whether a workspace at `path` would reach into any profile's chat folders.
 fn path_overlaps_chat_folders(state: &AppState, path: &Path) -> bool {
+    if state
+        .team_workspaces
+        .as_ref()
+        .is_some_and(|t| t.store().workspace_for_path(path).is_some())
+    {
+        return false;
+    }
     state
         .profiles
         .values()
