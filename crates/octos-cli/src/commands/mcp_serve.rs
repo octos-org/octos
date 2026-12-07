@@ -700,23 +700,24 @@ impl McpSessionDispatch for RealSessionDispatch {
         // the local chat + session-actor wiring — the MCP-served child
         // session must honour the same preflight-token budget and preserved
         // artifacts declared in workspace_policy.toml.
-        if let Ok(Some(workspace_policy)) = octos_agent::read_workspace_policy(&self.config.cwd) {
-            if let Some(compaction_policy) = workspace_policy.compaction.clone() {
-                use octos_agent::compaction::CompactionRunner;
-                use octos_agent::workspace_policy::CompactionSummarizerKind;
-                let runner = match compaction_policy.summarizer {
-                    CompactionSummarizerKind::LlmIterative => {
-                        CompactionRunner::with_provider(compaction_policy, llm.clone())
-                    }
-                    CompactionSummarizerKind::Extractive => {
-                        CompactionRunner::new(compaction_policy)
-                    }
+        let workspace_policy = octos_agent::read_workspace_policy(&self.config.cwd)
+            .ok()
+            .flatten();
+        if let Some(wp) = &workspace_policy
+            && let Some(compaction_policy) = wp.compaction.clone()
+        {
+            use octos_agent::compaction::CompactionRunner;
+            use octos_agent::workspace_policy::CompactionSummarizerKind;
+            let runner = match compaction_policy.summarizer {
+                CompactionSummarizerKind::LlmIterative => {
+                    CompactionRunner::with_provider(compaction_policy, llm.clone())
                 }
-                .with_workspace_policy(&workspace_policy);
-                agent = agent
-                    .with_compaction_runner(Arc::new(runner))
-                    .with_compaction_workspace(workspace_policy);
+                CompactionSummarizerKind::Extractive => CompactionRunner::new(compaction_policy),
             }
+            .with_workspace_policy(wp);
+            agent = agent
+                .with_compaction_runner(Arc::new(runner))
+                .with_compaction_workspace(wp.clone());
         }
 
         // Run the task — this is the same code path the local chat command
@@ -749,24 +750,22 @@ impl McpSessionDispatch for RealSessionDispatch {
         let task_result = match agent.run_task(&task).await {
             Ok(result) => result,
             Err(err) => {
-                observer.mark_state(TaskLifecycleState::Failed);
-                return Ok(McpSessionOutcome {
-                    final_state: TaskLifecycleState::Failed,
-                    artifact_path: None,
-                    artifact_content: None,
-                    validator_results: Vec::new(),
-                    cost: McpSessionCost::default(),
-                    error: Some(format!("llm_error: {err}")),
-                });
+                return Ok(failed_outcome(
+                    observer,
+                    Vec::new(),
+                    McpSessionCost::default(),
+                    format!("llm_error: {err}"),
+                ));
             }
         };
+
+        let cost = McpSessionCost::from(&task_result.token_usage);
 
         // `run_task` reports budget exhaustion and other soft terminal failures
         // as `Ok(TaskResult { success: false, .. })`. Do not verify a pre-existing
         // artifact in that case: accepting stale output would turn an
         // unsuccessful ARC attempt into Ready.
         if !task_result.success {
-            observer.mark_state(TaskLifecycleState::Failed);
             let detail = task_result.output.trim();
             let error = if detail.is_empty() {
                 "session_failed: agent task reported unsuccessful completion without an explanatory message"
@@ -774,14 +773,7 @@ impl McpSessionDispatch for RealSessionDispatch {
             } else {
                 format!("session_failed: agent task reported unsuccessful completion: {detail}")
             };
-            return Ok(McpSessionOutcome {
-                final_state: TaskLifecycleState::Failed,
-                artifact_path: None,
-                artifact_content: None,
-                validator_results: Vec::new(),
-                cost: McpSessionCost::from(&task_result.token_usage),
-                error: Some(error),
-            });
+            return Ok(failed_outcome(observer, Vec::new(), cost, error));
         }
 
         observer.mark_state(TaskLifecycleState::Verifying);
@@ -792,6 +784,7 @@ impl McpSessionDispatch for RealSessionDispatch {
         // records in its ledger. Missing policy → empty vec (not an error).
         let validator_results = run_completion_validators(
             &self.config.cwd,
+            workspace_policy.as_ref(),
             contract,
             &tools,
             &effective_sandbox_config,
@@ -804,30 +797,24 @@ impl McpSessionDispatch for RealSessionDispatch {
         //   3. First file in `files_to_send`.
         let artifact_path = resolve_artifact_path(
             &self.config.cwd,
+            workspace_policy.as_ref(),
             expected_artifact.as_deref(),
             artifact_name,
             &task_result.files_to_send,
         );
 
-        let cost = McpSessionCost::from(&task_result.token_usage);
-
         // Any required validator failure blocks terminal success — mirrors
         // the local `enforce_spawn_task_contract` path.
-        let required_validator_failed = validator_results
+        if validator_results
             .iter()
-            .any(|outcome| !outcome.required_gate_passed());
-        if required_validator_failed {
-            observer.mark_state(TaskLifecycleState::Failed);
-            return Ok(McpSessionOutcome {
-                final_state: TaskLifecycleState::Failed,
-                artifact_path: None,
-                artifact_content: None,
+            .any(|outcome| !outcome.required_gate_passed())
+        {
+            return Ok(failed_outcome(
+                observer,
                 validator_results,
                 cost,
-                error: Some(
-                    "contract_failed: required completion-phase validator failed; hint: inspect the validator_results entries with status != pass before delivering the artifact".into(),
-                ),
-            });
+                "contract_failed: required completion-phase validator failed; hint: inspect the validator_results entries with status != pass before delivering the artifact",
+            ));
         }
 
         match artifact_path {
@@ -838,15 +825,12 @@ impl McpSessionDispatch for RealSessionDispatch {
                 if arc_request.is_some()
                     && let Err(error) = validate_arc_artifact_location(&self.config.cwd, &path)
                 {
-                    observer.mark_state(TaskLifecycleState::Failed);
-                    return Ok(McpSessionOutcome {
-                        final_state: TaskLifecycleState::Failed,
-                        artifact_path: None,
-                        artifact_content: None,
+                    return Ok(failed_outcome(
+                        observer,
                         validator_results,
                         cost,
-                        error: Some(error.to_string()),
-                    });
+                        error.to_string(),
+                    ));
                 }
                 let artifact_content = read_small_text_artifact(&path);
                 if let Some(response_schema) = arc_request
@@ -860,27 +844,18 @@ impl McpSessionDispatch for RealSessionDispatch {
                                 .to_string()
                         })
                         .and_then(|content| {
-                            serde_json::from_str::<Value>(content)
-                                .map_err(|error| {
-                                    format!(
-                                        "artifact_schema_invalid: artifact is not valid JSON: {error}"
-                                    )
-                                })
+                            serde_json::from_str::<Value>(content).map_err(|error| {
+                                format!(
+                                    "artifact_schema_invalid: artifact is not valid JSON: {error}"
+                                )
+                            })
                         })
                         .and_then(|artifact| {
                             validate_arc_response(response_schema, &artifact)
                                 .map_err(|error| error.to_string())
                         });
                     if let Err(error) = validation {
-                        observer.mark_state(TaskLifecycleState::Failed);
-                        return Ok(McpSessionOutcome {
-                            final_state: TaskLifecycleState::Failed,
-                            artifact_path: None,
-                            artifact_content: None,
-                            validator_results,
-                            cost,
-                            error: Some(error),
-                        });
+                        return Ok(failed_outcome(observer, validator_results, cost, error));
                     }
                 }
                 observer.mark_state(TaskLifecycleState::Ready);
@@ -893,40 +868,44 @@ impl McpSessionDispatch for RealSessionDispatch {
                     error: None,
                 })
             }
-            Some(path) => {
-                observer.mark_state(TaskLifecycleState::Failed);
-                Ok(McpSessionOutcome {
-                    final_state: TaskLifecycleState::Failed,
-                    artifact_path: None,
-                    artifact_content: None,
-                    validator_results,
-                    cost,
-                    error: Some(format!(
-                        "artifact_missing: expected artifact at '{}' but the file is not present; hint: ensure the agent writes the contract artifact before returning",
-                        path.display()
-                    )),
-                })
-            }
+            Some(path) => Ok(failed_outcome(
+                observer,
+                validator_results,
+                cost,
+                format!(
+                    "artifact_missing: expected artifact at '{}' but the file is not present; hint: ensure the agent writes the contract artifact before returning",
+                    path.display()
+                ),
+            )),
             None => {
                 // No artifact path could be resolved. If the task itself
                 // succeeded we still treat this as a contract violation —
                 // MCP callers expect a concrete deliverable.
-                observer.mark_state(TaskLifecycleState::Failed);
-                let hint = if task_result.success {
-                    "contract_failed: agent finished without declaring an artifact_path; hint: pass `expected_artifact` in the MCP input or declare the contract artifact in the workspace policy"
-                } else {
-                    "session_failed: agent loop halted before producing an artifact; hint: check the agent max_iterations budget and LLM provider errors"
-                };
-                Ok(McpSessionOutcome {
-                    final_state: TaskLifecycleState::Failed,
-                    artifact_path: None,
-                    artifact_content: None,
+                Ok(failed_outcome(
+                    observer,
                     validator_results,
                     cost,
-                    error: Some(hint.to_string()),
-                })
+                    "contract_failed: agent finished without declaring an artifact_path; hint: pass `expected_artifact` in the MCP input or declare the contract artifact in the workspace policy",
+                ))
             }
         }
+    }
+}
+
+fn failed_outcome(
+    observer: &dyn SessionLifecycleObserver,
+    validator_results: Vec<ValidatorOutcome>,
+    cost: McpSessionCost,
+    error: impl Into<String>,
+) -> McpSessionOutcome {
+    observer.mark_state(TaskLifecycleState::Failed);
+    McpSessionOutcome {
+        final_state: TaskLifecycleState::Failed,
+        artifact_path: None,
+        artifact_content: None,
+        validator_results,
+        cost,
+        error: Some(error.into()),
     }
 }
 
@@ -936,16 +915,14 @@ impl McpSessionDispatch for RealSessionDispatch {
 /// returned array — the dispatch blocks terminal success on required misses.
 async fn run_completion_validators(
     workspace_root: &std::path::Path,
+    policy: Option<&octos_agent::workspace_policy::WorkspacePolicy>,
     contract: &str,
     tools: &Arc<ToolRegistry>,
     sandbox: &SandboxConfig,
 ) -> Vec<ValidatorOutcome> {
-    let Ok(Some(policy)) = octos_agent::read_workspace_policy(workspace_root) else {
+    let Some(policy) = policy.filter(|p| !p.validation.validators.is_empty()) else {
         return Vec::new();
     };
-    if policy.validation.validators.is_empty() {
-        return Vec::new();
-    }
     // Run workspace command validators *through* the same sandbox the agent's
     // tools use — otherwise a workspace-declared completion command would be an
     // unsandboxed host-exec escape on the mcp-serve path (the validator runner
@@ -971,31 +948,28 @@ async fn run_completion_validators(
 
 fn resolve_artifact_path(
     cwd: &std::path::Path,
+    policy: Option<&octos_agent::workspace_policy::WorkspacePolicy>,
     expected: Option<&std::path::Path>,
     artifact_name: &str,
     files_to_send: &[PathBuf],
 ) -> Option<PathBuf> {
-    if let Some(path) = expected {
-        let absolute = if path.is_absolute() {
+    let resolve = |path: &std::path::Path| {
+        if path.is_absolute() {
             path.to_path_buf()
         } else {
             cwd.join(path)
-        };
-        return Some(absolute);
+        }
+    };
+    if let Some(path) = expected {
+        return Some(resolve(path));
     }
-    if let Ok(Some(policy)) = octos_agent::read_workspace_policy(cwd) {
-        if let Some(pattern) = policy.artifacts.entries.get(artifact_name) {
-            let candidate = if std::path::Path::new(pattern).is_absolute() {
-                PathBuf::from(pattern)
-            } else {
-                cwd.join(pattern)
-            };
-            // Only return a direct file match — globs are deliberately left
-            // to the workspace-contract enforcement path. This keeps the
-            // MCP dispatch cheap and dependency-free.
-            if candidate.is_file() {
-                return Some(candidate);
-            }
+    if let Some(pattern) = policy.and_then(|p| p.artifacts.entries.get(artifact_name)) {
+        let candidate = resolve(std::path::Path::new(pattern));
+        // Only return a direct file match — globs are deliberately left
+        // to the workspace-contract enforcement path. This keeps the
+        // MCP dispatch cheap and dependency-free.
+        if candidate.is_file() {
+            return Some(candidate);
         }
     }
     files_to_send.iter().find(|p| p.is_file()).cloned()

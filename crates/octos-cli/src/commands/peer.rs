@@ -98,11 +98,11 @@ pub(crate) fn list_peers(data_dir: &Path, profile_id: &str) -> Vec<PeerListRow> 
     let mut rows: Vec<PeerListRow> = rows
         .into_iter()
         .map(|row| {
+            let peer_dir = peers_root.join(&row.slug);
             // RAW numbered-version count (the original `result_versions`
             // contract: count(result-<n>.md) with NO #2024 floor) — kept
             // distinct from `rounds_delivered`, which applies the floor.
-            let result_versions =
-                crate::peers::count_peer_result_versions(&peers_root.join(&row.slug));
+            let result_versions = crate::peers::count_peer_result_versions(&peer_dir);
             // LEGACY status semantics, preserved EXACTLY (outer-loop
             // review): done = a numbered result-<n>.md exists OR the bare
             // result.md exists. The blackboard row's `result` field only
@@ -123,7 +123,7 @@ pub(crate) fn list_peers(data_dir: &Path, profile_id: &str) -> Vec<PeerListRow> 
             // blackboard collapses a missing name onto the slug for
             // ADDRESSING; the CLI contract keeps the distinction.
             let raw_name = crate::peers::peer_io::read_peer_file(
-                &peers_root.join(&row.slug),
+                &peer_dir,
                 "name",
                 crate::peers::peer_io::PEER_FILE_READ_CAP_SMALL,
             )
@@ -161,11 +161,11 @@ fn render_table_line(row: &PeerListRow) -> String {
     // "?", a null outcome shows "-" — both asserted by the shared-
     // assembly test via this function.
     let execution = if row.execution == "unknown" {
-        "?".to_owned()
+        "?"
     } else {
-        row.execution.clone()
+        row.execution.as_str()
     };
-    let outcome = row.last_outcome.clone().unwrap_or_else(|| "-".to_owned());
+    let outcome = row.last_outcome.as_deref().unwrap_or("-");
     format!(
         "{:<24} {:<8} {:<8} {:<12} {:<7} {:<20} {}",
         row.slug,
