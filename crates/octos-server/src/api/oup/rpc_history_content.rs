@@ -1766,6 +1766,22 @@ pub(super) fn rest_status_to_rpc_error(
 
 /// Forward a parsed JSON body to the WS RPC result channel. Used by
 /// every Phase D-1 dispatcher after extracting the REST handler body.
+/// Send a REST service failure (status + typed reason) as the RPC error envelope.
+pub(super) fn send_rest_error(
+    ws: &WsConnection,
+    id: String,
+    method: &str,
+    status: axum::http::StatusCode,
+    reason: &str,
+    context: RestResourceContext,
+) {
+    let _ = send_rpc_error(
+        ws,
+        Some(id),
+        rest_status_to_rpc_error(method, status, Some(reason.to_owned()), &context),
+    );
+}
+
 pub(super) fn send_aux_rpc_result(ws: &WsConnection, id: String, method: &str, body: Value) {
     // The body shape MUST match the WS result schema documented in
     // `octos-core/src/ui_protocol.rs`. For methods whose Result wraps
@@ -2154,16 +2170,7 @@ pub(super) async fn handle_content_list(
     params: ContentListParams,
 ) {
     let method = octos_ui_protocol::ui_protocol::methods::CONTENT_LIST;
-    let Some(identity) = identity.cloned() else {
-        // Web PR #114 contract: SPA bridge listens for close-code 1008 to
-        // trigger `crew:auth_expired` (clears token, routes to /login). The
-        // RPC envelope alone leaves a stale-token client retrying forever.
-        // Codex BLOCK (2026-05-13): close must precede the error envelope so
-        // it survives backpressure when only one writer slot is free.
-        if close_on_auth_unavailable {
-            let _ = close_ws_with_code(ws, 1008, "auth_expired");
-        }
-        let _ = send_rpc_error(ws, Some(id), auth_unavailable_error(method));
+    let Some(identity) = auth_or_error(ws, identity, close_on_auth_unavailable, &id, method) else {
         return;
     };
     // `ContentQuery` deserializes from the same JSON the REST query
@@ -2245,14 +2252,7 @@ pub(super) async fn handle_content_delete(
     params: ContentDeleteParams,
 ) {
     let method = octos_ui_protocol::ui_protocol::methods::CONTENT_DELETE;
-    let Some(identity) = identity.cloned() else {
-        // Web PR #114 contract: see `close_ws_with_code` doc-comment. Codex
-        // BLOCK (2026-05-13): close before error so it survives writer
-        // backpressure when the channel has just one free slot.
-        if close_on_auth_unavailable {
-            let _ = close_ws_with_code(ws, 1008, "auth_expired");
-        }
-        let _ = send_rpc_error(ws, Some(id), auth_unavailable_error(method));
+    let Some(identity) = auth_or_error(ws, identity, close_on_auth_unavailable, &id, method) else {
         return;
     };
     let content_id = params.id.clone();
@@ -2299,14 +2299,7 @@ pub(super) async fn handle_content_bulk_delete(
     params: ContentBulkDeleteParams,
 ) {
     let method = octos_ui_protocol::ui_protocol::methods::CONTENT_BULK_DELETE;
-    let Some(identity) = identity.cloned() else {
-        // Web PR #114 contract: see `close_ws_with_code` doc-comment. Codex
-        // BLOCK (2026-05-13): close before error so it survives writer
-        // backpressure when the channel has just one free slot.
-        if close_on_auth_unavailable {
-            let _ = close_ws_with_code(ws, 1008, "auth_expired");
-        }
-        let _ = send_rpc_error(ws, Some(id), auth_unavailable_error(method));
+    let Some(identity) = auth_or_error(ws, identity, close_on_auth_unavailable, &id, method) else {
         return;
     };
     // Codex review 2026-05-12: reject over-cap bulk-delete requests
@@ -2466,14 +2459,7 @@ pub(super) async fn handle_memory_overview(
     params: MemoryOverviewParams,
 ) {
     let method = octos_ui_protocol::ui_protocol::methods::MEMORY_OVERVIEW;
-    let Some(identity) = identity.cloned() else {
-        // Web PR #114 contract: see `close_ws_with_code` doc-comment. Codex
-        // BLOCK (2026-05-13): close before error so it survives writer
-        // backpressure when the channel has just one free slot.
-        if close_on_auth_unavailable {
-            let _ = close_ws_with_code(ws, 1008, "auth_expired");
-        }
-        let _ = send_rpc_error(ws, Some(id), auth_unavailable_error(method));
+    let Some(identity) = auth_or_error(ws, identity, close_on_auth_unavailable, &id, method) else {
         return;
     };
     let profile_id = match resolve_memory_profile_id(
@@ -2537,14 +2523,7 @@ pub(super) async fn handle_memory_entity(
     params: MemoryEntityParams,
 ) {
     let method = octos_ui_protocol::ui_protocol::methods::MEMORY_ENTITY;
-    let Some(identity) = identity.cloned() else {
-        // Web PR #114 contract: see `close_ws_with_code` doc-comment. Codex
-        // BLOCK (2026-05-13): close before error so it survives writer
-        // backpressure when the channel has just one free slot.
-        if close_on_auth_unavailable {
-            let _ = close_ws_with_code(ws, 1008, "auth_expired");
-        }
-        let _ = send_rpc_error(ws, Some(id), auth_unavailable_error(method));
+    let Some(identity) = auth_or_error(ws, identity, close_on_auth_unavailable, &id, method) else {
         return;
     };
     let entity_name = params.name.clone();
@@ -2731,13 +2710,7 @@ pub(super) async fn handle_memory_search(
     params: MemorySearchParams,
 ) {
     let method = octos_ui_protocol::ui_protocol::methods::MEMORY_SEARCH;
-    let Some(identity) = identity.cloned() else {
-        // Web PR #114 contract: see `close_ws_with_code` doc-comment —
-        // close before error so it survives writer backpressure.
-        if close_on_auth_unavailable {
-            let _ = close_ws_with_code(ws, 1008, "auth_expired");
-        }
-        let _ = send_rpc_error(ws, Some(id), auth_unavailable_error(method));
+    let Some(identity) = auth_or_error(ws, identity, close_on_auth_unavailable, &id, method) else {
         return;
     };
     let filter = match memory_search_filter(&params) {
@@ -2824,11 +2797,7 @@ pub(super) async fn handle_memory_load(
     params: MemoryLoadParams,
 ) {
     let method = octos_ui_protocol::ui_protocol::methods::MEMORY_LOAD;
-    let Some(identity) = identity.cloned() else {
-        if close_on_auth_unavailable {
-            let _ = close_ws_with_code(ws, 1008, "auth_expired");
-        }
-        let _ = send_rpc_error(ws, Some(id), auth_unavailable_error(method));
+    let Some(identity) = auth_or_error(ws, identity, close_on_auth_unavailable, &id, method) else {
         return;
     };
     let record_id = params.id.trim().to_owned();
@@ -3095,11 +3064,7 @@ pub(super) async fn handle_memory_ingest(
     params: MemoryIngestParams,
 ) {
     let method = octos_ui_protocol::ui_protocol::methods::MEMORY_INGEST;
-    let Some(identity) = identity.cloned() else {
-        if close_on_auth_unavailable {
-            let _ = close_ws_with_code(ws, 1008, "auth_expired");
-        }
-        let _ = send_rpc_error(ws, Some(id), auth_unavailable_error(method));
+    let Some(identity) = auth_or_error(ws, identity, close_on_auth_unavailable, &id, method) else {
         return;
     };
     let session_id = params.session_id.clone();
@@ -3279,14 +3244,7 @@ pub(super) async fn handle_cron_list(
     params: CronListParams,
 ) {
     let method = octos_ui_protocol::ui_protocol::methods::CRON_LIST;
-    let Some(identity) = identity.cloned() else {
-        // Web PR #114 contract: see `close_ws_with_code` doc-comment. Codex
-        // BLOCK (2026-05-13): close before error so it survives writer
-        // backpressure when the channel has just one free slot.
-        if close_on_auth_unavailable {
-            let _ = close_ws_with_code(ws, 1008, "auth_expired");
-        }
-        let _ = send_rpc_error(ws, Some(id), auth_unavailable_error(method));
+    let Some(identity) = auth_or_error(ws, identity, close_on_auth_unavailable, &id, method) else {
         return;
     };
     let result = crate::api::cron_panel::CronApplicationService::new(state.clone())
@@ -3340,11 +3298,7 @@ pub(super) async fn handle_cron_configuration(
     cron_management: bool,
 ) {
     let method = command.method();
-    let Some(identity) = identity.cloned() else {
-        if close_on_auth_unavailable {
-            let _ = close_ws_with_code(ws, 1008, "auth_expired");
-        }
-        let _ = send_rpc_error(ws, Some(id), auth_unavailable_error(method));
+    let Some(identity) = auth_or_error(ws, identity, close_on_auth_unavailable, &id, method) else {
         return;
     };
     let service = crate::api::cron_panel::CronApplicationService::new(state.clone());
@@ -3386,11 +3340,7 @@ pub(super) async fn handle_cron_delete(
     params: octos_ui_protocol::ui_protocol::CronDeleteParams,
 ) {
     let method = octos_ui_protocol::ui_protocol::methods::CRON_DELETE;
-    let Some(identity) = identity.cloned() else {
-        if close_on_auth_unavailable {
-            let _ = close_ws_with_code(ws, 1008, "auth_expired");
-        }
-        let _ = send_rpc_error(ws, Some(id), auth_unavailable_error(method));
+    let Some(identity) = auth_or_error(ws, identity, close_on_auth_unavailable, &id, method) else {
         return;
     };
     let job_id = params.job_id.clone();
@@ -3402,13 +3352,7 @@ pub(super) async fn handle_cron_delete(
             send_aux_rpc_result(ws, id, method, json!({ "deleted": true }));
         }
         Err(error) => {
-            let detail = error.reason().to_owned();
-            let context = RestResourceContext::resource("cron_job", "delete");
-            let _ = send_rpc_error(
-                ws,
-                Some(id),
-                rest_status_to_rpc_error(method, error.status(), Some(detail), &context),
-            );
+            send_rest_error(ws, id, method, error.status(), error.reason(), RestResourceContext::resource("cron_job", "delete"));
         }
     }
 }
@@ -3423,14 +3367,7 @@ pub(super) async fn handle_cron_toggle(
     params: CronToggleParams,
 ) {
     let method = octos_ui_protocol::ui_protocol::methods::CRON_TOGGLE;
-    let Some(identity) = identity.cloned() else {
-        // Web PR #114 contract: see `close_ws_with_code` doc-comment. Codex
-        // BLOCK (2026-05-13): close before error so it survives writer
-        // backpressure when the channel has just one free slot.
-        if close_on_auth_unavailable {
-            let _ = close_ws_with_code(ws, 1008, "auth_expired");
-        }
-        let _ = send_rpc_error(ws, Some(id), auth_unavailable_error(method));
+    let Some(identity) = auth_or_error(ws, identity, close_on_auth_unavailable, &id, method) else {
         return;
     };
     let job_id = params.job_id.clone();
@@ -3453,13 +3390,7 @@ pub(super) async fn handle_cron_toggle(
             // Forward the typed reason as the error detail so clients can tell
             // the gateway-owns-the-store refusal (`detail: "gateway_running"`,
             // `rest_status: 409`) from a plain miss without matching messages.
-            let detail = error.reason().to_owned();
-            let context = RestResourceContext::resource("cron_job", job_id);
-            let _ = send_rpc_error(
-                ws,
-                Some(id),
-                rest_status_to_rpc_error(method, error.status(), Some(detail), &context),
-            );
+            send_rest_error(ws, id, method, error.status(), error.reason(), RestResourceContext::resource("cron_job", job_id));
         }
     }
 }
@@ -4234,11 +4165,7 @@ pub(super) async fn handle_smart_home_status_get(
     _params: octos_ui_protocol::ui_protocol::SmartHomeStatusGetParams,
 ) {
     let method = octos_ui_protocol::ui_protocol::methods::SMART_HOME_STATUS_GET;
-    let Some(identity) = identity.cloned() else {
-        if close_on_auth_unavailable {
-            let _ = close_ws_with_code(ws, 1008, "auth_expired");
-        }
-        let _ = send_rpc_error(ws, Some(id), auth_unavailable_error(method));
+    let Some(identity) = auth_or_error(ws, identity, close_on_auth_unavailable, &id, method) else {
         return;
     };
     let result = crate::api::smart_home_panel::SmartHomeQueryService::new(state.as_ref())
@@ -4247,13 +4174,7 @@ pub(super) async fn handle_smart_home_status_get(
     match result {
         Ok(body) => send_aux_rpc_result(ws, id, method, body),
         Err(error) => {
-            let detail = error.reason().to_owned();
-            let context = RestResourceContext::resource("smart_home", "");
-            let _ = send_rpc_error(
-                ws,
-                Some(id),
-                rest_status_to_rpc_error(method, error.status(), Some(detail), &context),
-            );
+            send_rest_error(ws, id, method, error.status(), error.reason(), RestResourceContext::resource("smart_home", ""));
         }
     }
 }
@@ -4268,11 +4189,7 @@ pub(super) async fn handle_smart_home_device_list(
     _params: octos_ui_protocol::ui_protocol::SmartHomeDeviceListParams,
 ) {
     let method = octos_ui_protocol::ui_protocol::methods::SMART_HOME_DEVICE_LIST;
-    let Some(identity) = identity.cloned() else {
-        if close_on_auth_unavailable {
-            let _ = close_ws_with_code(ws, 1008, "auth_expired");
-        }
-        let _ = send_rpc_error(ws, Some(id), auth_unavailable_error(method));
+    let Some(identity) = auth_or_error(ws, identity, close_on_auth_unavailable, &id, method) else {
         return;
     };
     let result = crate::api::smart_home_panel::SmartHomeQueryService::new(state.as_ref())
@@ -4281,13 +4198,7 @@ pub(super) async fn handle_smart_home_device_list(
     match result {
         Ok(devices) => send_aux_rpc_result(ws, id, method, json!({ "devices": devices })),
         Err(error) => {
-            let detail = error.reason().to_owned();
-            let context = RestResourceContext::resource("smart_home_device", "");
-            let _ = send_rpc_error(
-                ws,
-                Some(id),
-                rest_status_to_rpc_error(method, error.status(), Some(detail), &context),
-            );
+            send_rest_error(ws, id, method, error.status(), error.reason(), RestResourceContext::resource("smart_home_device", ""));
         }
     }
 }
@@ -4302,11 +4213,7 @@ pub(super) async fn handle_smart_home_device_command(
     params: octos_ui_protocol::ui_protocol::SmartHomeDeviceCommandParams,
 ) {
     let method = octos_ui_protocol::ui_protocol::methods::SMART_HOME_DEVICE_COMMAND;
-    let Some(identity) = identity.cloned() else {
-        if close_on_auth_unavailable {
-            let _ = close_ws_with_code(ws, 1008, "auth_expired");
-        }
-        let _ = send_rpc_error(ws, Some(id), auth_unavailable_error(method));
+    let Some(identity) = auth_or_error(ws, identity, close_on_auth_unavailable, &id, method) else {
         return;
     };
     let Some(command_params) = params.params.as_object().cloned() else {
@@ -4324,13 +4231,7 @@ pub(super) async fn handle_smart_home_device_command(
         Ok(_) => send_aux_rpc_result(ws, id, method, json!({})),
         Err(error) => {
             crate::api::smart_home_panel::log_smart_home_command_error(&error, method);
-            let detail = error.reason().to_owned();
-            let context = RestResourceContext::resource("smart_home_device", params.device_id);
-            let _ = send_rpc_error(
-                ws,
-                Some(id),
-                rest_status_to_rpc_error(method, error.status(), Some(detail), &context),
-            );
+            send_rest_error(ws, id, method, error.status(), error.reason(), RestResourceContext::resource("smart_home_device", params.device_id));
         }
     }
 }
@@ -4345,11 +4246,7 @@ pub(super) async fn handle_smart_home_camera_stream_start(
     params: octos_ui_protocol::ui_protocol::SmartHomeCameraStreamStartParams,
 ) {
     let method = octos_ui_protocol::ui_protocol::methods::SMART_HOME_CAMERA_STREAM_START;
-    let Some(identity) = identity.cloned() else {
-        if close_on_auth_unavailable {
-            let _ = close_ws_with_code(ws, 1008, "auth_expired");
-        }
-        let _ = send_rpc_error(ws, Some(id), auth_unavailable_error(method));
+    let Some(identity) = auth_or_error(ws, identity, close_on_auth_unavailable, &id, method) else {
         return;
     };
     let result = crate::api::smart_home_panel::SmartHomeCommandService::new(state.as_ref())
@@ -4359,13 +4256,7 @@ pub(super) async fn handle_smart_home_camera_stream_start(
         Ok(stream) => send_aux_rpc_result(ws, id, method, json!({ "stream": stream })),
         Err(error) => {
             crate::api::smart_home_panel::log_smart_home_command_error(&error, method);
-            let detail = error.reason().to_owned();
-            let context = RestResourceContext::resource("smart_home_camera", params.device_id);
-            let _ = send_rpc_error(
-                ws,
-                Some(id),
-                rest_status_to_rpc_error(method, error.status(), Some(detail), &context),
-            );
+            send_rest_error(ws, id, method, error.status(), error.reason(), RestResourceContext::resource("smart_home_camera", params.device_id));
         }
     }
 }
@@ -4380,11 +4271,7 @@ pub(super) async fn handle_smart_home_camera_stream_stop(
     params: octos_ui_protocol::ui_protocol::SmartHomeCameraStreamStopParams,
 ) {
     let method = octos_ui_protocol::ui_protocol::methods::SMART_HOME_CAMERA_STREAM_STOP;
-    let Some(identity) = identity.cloned() else {
-        if close_on_auth_unavailable {
-            let _ = close_ws_with_code(ws, 1008, "auth_expired");
-        }
-        let _ = send_rpc_error(ws, Some(id), auth_unavailable_error(method));
+    let Some(identity) = auth_or_error(ws, identity, close_on_auth_unavailable, &id, method) else {
         return;
     };
     let result = crate::api::smart_home_panel::SmartHomeCommandService::new(state.as_ref())
@@ -4394,13 +4281,7 @@ pub(super) async fn handle_smart_home_camera_stream_stop(
         Ok(_) => send_aux_rpc_result(ws, id, method, json!({})),
         Err(error) => {
             crate::api::smart_home_panel::log_smart_home_command_error(&error, method);
-            let detail = error.reason().to_owned();
-            let context = RestResourceContext::resource("smart_home_camera", params.device_id);
-            let _ = send_rpc_error(
-                ws,
-                Some(id),
-                rest_status_to_rpc_error(method, error.status(), Some(detail), &context),
-            );
+            send_rest_error(ws, id, method, error.status(), error.reason(), RestResourceContext::resource("smart_home_camera", params.device_id));
         }
     }
 }

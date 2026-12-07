@@ -36,7 +36,7 @@ mod memory_entries;
 mod memory_profile;
 #[path = "ui_protocol_memory_records.rs"]
 mod memory_records;
-use memory_profile::{resolve_memory_profile_id, resolve_memory_profile_runtime};
+use memory_profile::{auth_or_error, resolve_memory_profile_id, resolve_memory_profile_runtime};
 #[path = "ui_protocol_background_runs.rs"]
 pub(super) mod background_run_rpc;
 #[path = "ui_protocol_browser.rs"]
