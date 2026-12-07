@@ -462,6 +462,20 @@ impl PreviewTokens {
         sweep_expired(&mut map);
     }
 
+    /// Evict all signed-preview tokens issued to `user_id` (used on team
+    /// workspace downgrade, grant removal, member removal, or account delete).
+    pub async fn revoke_for_user(&self, user_id: &str) -> usize {
+        let mut map = self.entries.write().await;
+        let before = map.len();
+        map.retain(|_, grant| {
+            !matches!(
+                &grant.identity_snapshot,
+                AuthIdentity::User { id, .. } if id == user_id
+            )
+        });
+        before.saturating_sub(map.len())
+    }
+
     /// Spawn the background sweeper. Codex NEEDS-FOLLOWUP 6 fix.
     ///
     /// Without this, expired grants only get cleaned up on

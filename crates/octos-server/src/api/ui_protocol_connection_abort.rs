@@ -431,6 +431,48 @@ async fn bind_ingress_generation(
     Ok((observed.generation, observed.lifetime))
 }
 
+async fn apply_team_revocation_recv(
+    res: Result<
+        crate::api::team_auth::TeamRevocationEvent,
+        tokio::sync::broadcast::error::RecvError,
+    >,
+    rx: &mut Option<tokio::sync::broadcast::Receiver<crate::api::team_auth::TeamRevocationEvent>>,
+    ws: &WsConnection,
+    state: &Arc<AppState>,
+    identity: Option<&AuthIdentity>,
+    profile_hint: Option<&str>,
+    live: (
+        &SharedLiveForwarders,
+        &SharedActiveTurns,
+        &SharedConnectionTurns,
+        &UiProtocolContractStores,
+        &UiProtocolLedger,
+    ),
+) {
+    match res {
+        Ok(revocation) => {
+            apply_team_revocation(ws, state, identity, profile_hint, &revocation, live).await;
+        }
+        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+            if let Some(AuthIdentity::User { id: uid, .. }) = identity {
+                let synthetic = crate::api::team_auth::TeamRevocationEvent {
+                    membership_id: String::new(),
+                    user_id: uid.clone(),
+                    workspace_id: None,
+                    new_seat: None,
+                    member_revision: 0,
+                    grant_revision: 0,
+                    reason: "lagged".into(),
+                };
+                apply_team_revocation(ws, state, identity, profile_hint, &synthetic, live).await;
+            }
+        }
+        Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+            *rx = None;
+        }
+    }
+}
+
 async fn apply_team_revocation(
     ws: &WsConnection,
     state: &Arc<AppState>,

@@ -568,6 +568,16 @@ pub(super) async fn dispatch_ui_command(
     let connection_is_external = ctx.connection_is_external();
     let external_connection_id = ctx.external_connection_id();
 
+    if let Err(error) = crate::api::team_revocation::authorize_ui_command(
+        state,
+        connection_identity,
+        connection_profile_id.or(routed_profile_id),
+        &command,
+    ) {
+        let _ = send_rpc_error(ws, Some(id), error);
+        return;
+    }
+
     let opened = or_reply!(
         ws,
         id,
@@ -1737,18 +1747,19 @@ pub(super) async fn ui_protocol_connection(
                 // need to re-load — the Notify is private to `mark_failed`.
                 break;
             }
-            Ok(revocation) = async {
+            rev_res = async {
                 match team_revocations.as_mut() {
                     Some(rx) => rx.recv().await,
                     None => std::future::pending().await,
                 }
             } => {
-                apply_team_revocation(
+                apply_team_revocation_recv(
+                    rev_res,
+                    &mut team_revocations,
                     &ws,
                     &state,
                     connection_identity.as_ref(),
                     connection_profile_id.or(routed_profile_id).or(session_open_profile_id.as_deref()),
-                    &revocation,
                     (&live_forwarders, &active_turns, &connection_turns, &contracts, &ledger),
                 )
                 .await;
