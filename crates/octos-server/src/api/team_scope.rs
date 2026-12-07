@@ -9,6 +9,7 @@ use axum::response::{IntoResponse, Response};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use chrono::{TimeDelta, Utc};
+use octos_core::{MAIN_PROFILE_ID, SessionKey};
 use octos_store::team_auth::EffectiveGrant;
 use octos_store::team_auth_ops::TeamActor;
 use octos_ui_protocol::ui_protocol::{RpcError, RpcRequest};
@@ -20,8 +21,10 @@ use super::AppState;
 use super::preview::serve_preview_no_follow_blocking;
 use super::router::{AuthIdentity, extract_token_parts, resolve_identity_public};
 use super::team_auth::{
-    TeamAction, TeamFileToken, TeamRuntime, is_team_storage_path, team_err_to_rpc,
+    TeamAction, TeamFileToken, TeamRevocationEvent, TeamRuntime, is_team_storage_path,
+    team_err_to_rpc,
 };
+use super::ui_protocol_transport::session_workspace_root_for_profile;
 
 pub const TEAM_SCOPE_METHODS: &[&str] = &[
     "team/workspace/files/list",
@@ -72,6 +75,28 @@ fn guess_content_type(path: &Path) -> &'static str {
     }
 }
 
+pub fn check_schedule(
+    state: &AppState,
+    id: &AuthIdentity,
+    sid: &SessionKey,
+) -> Result<(), RpcError> {
+    authorize_session_workspace(state, Some(id), None, sid, TeamAction::Schedule).map(|_| ())
+}
+
+pub fn allow_http_file(
+    state: &AppState,
+    identity: Option<&AuthIdentity>,
+    path: &Path,
+    write: bool,
+) -> bool {
+    let action = if write {
+        TeamAction::Write
+    } else {
+        TeamAction::Download
+    };
+    authorize_path(state, identity, path, action).is_ok()
+}
+
 pub fn authorize_path(
     state: &AppState,
     identity: Option<&AuthIdentity>,
@@ -92,6 +117,73 @@ pub fn authorize_path(
         );
     }
     Ok(None)
+}
+
+fn resolve_session_root(
+    state: &AppState,
+    identity: Option<&AuthIdentity>,
+    profile_id: Option<&str>,
+    session_id: &SessionKey,
+) -> Option<PathBuf> {
+    let id_profile = match identity {
+        Some(AuthIdentity::User { id, .. }) => Some(id.as_str()),
+        _ => None,
+    };
+    for cand in [
+        profile_id,
+        id_profile,
+        session_id.profile_id(),
+        Some(MAIN_PROFILE_ID),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if let Some(root) =
+            session_workspace_root_for_profile(state.server_runtime(), Some(cand), session_id)
+        {
+            return Some(root);
+        }
+    }
+    None
+}
+
+pub fn authorize_session_workspace(
+    state: &AppState,
+    identity: Option<&AuthIdentity>,
+    profile_id: Option<&str>,
+    session_id: &SessionKey,
+    action: TeamAction,
+) -> Result<Option<EffectiveGrant>, RpcError> {
+    let Some(root) = resolve_session_root(state, identity, profile_id, session_id) else {
+        return Ok(None);
+    };
+    authorize_path(state, identity, &root, action)
+}
+
+pub fn can_read_team_path(state: &AppState, identity: Option<&AuthIdentity>, path: &Path) -> bool {
+    authorize_path(state, identity, path, TeamAction::Read).is_ok()
+}
+
+pub fn session_matches_revocation(
+    state: &AppState,
+    identity: Option<&AuthIdentity>,
+    profile_id: Option<&str>,
+    session_id: &SessionKey,
+    event: &TeamRevocationEvent,
+) -> bool {
+    let Some(team) = state.team_workspaces.as_ref() else {
+        return false;
+    };
+    let Some(ws_id) = resolve_session_root(state, identity, profile_id, session_id)
+        .as_deref()
+        .and_then(|p| team.store().workspace_for_path(p))
+    else {
+        return false;
+    };
+    event
+        .workspace_id
+        .as_deref()
+        .is_none_or(|target| target == ws_id)
 }
 
 fn safe_relative_path(raw: &str, allow_empty: bool) -> Result<PathBuf, RpcError> {

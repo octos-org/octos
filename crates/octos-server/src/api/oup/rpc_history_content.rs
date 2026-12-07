@@ -3246,6 +3246,18 @@ pub(super) async fn handle_cron_configuration(
     let Some(identity) = auth_or_error(ws, identity, close_on_auth_unavailable, &id, method) else {
         return;
     };
+    let cron_sid = match &command {
+        UiCommand::CronCreate(p) => Some(&p.session_id),
+        UiCommand::CronUpdate(p) => Some(&p.session_id),
+        UiCommand::CronRunNow(p) => Some(&p.session_id),
+        _ => None,
+    };
+    if let Some(sid) = cron_sid
+        && let Err(e) = crate::api::team_scope::check_schedule(state, &identity, sid)
+    {
+        let _ = send_rpc_error(ws, Some(id), e);
+        return;
+    }
     let service = crate::api::cron_panel::CronApplicationService::new(state.clone());
     let result = match command {
         UiCommand::CronCreate(params)
@@ -3288,6 +3300,10 @@ pub(super) async fn handle_cron_delete(
     let Some(identity) = auth_or_error(ws, identity, close_on_auth_unavailable, &id, method) else {
         return;
     };
+    if let Err(e) = crate::api::team_scope::check_schedule(state, &identity, &params.session_id) {
+        let _ = send_rpc_error(ws, Some(id), e);
+        return;
+    }
     let job_id = params.job_id.clone();
     let result = crate::api::cron_panel::CronApplicationService::new(state.clone())
         .delete(&identity, headers, &job_id, params)
@@ -3322,6 +3338,12 @@ pub(super) async fn handle_cron_toggle(
     let Some(identity) = auth_or_error(ws, identity, close_on_auth_unavailable, &id, method) else {
         return;
     };
+    if let Some(sid) = params.session_id.as_ref()
+        && let Err(e) = crate::api::team_scope::check_schedule(state, &identity, sid)
+    {
+        let _ = send_rpc_error(ws, Some(id), e);
+        return;
+    }
     let job_id = params.job_id.clone();
     let result = crate::api::cron_panel::CronApplicationService::new(state.clone())
         .toggle(

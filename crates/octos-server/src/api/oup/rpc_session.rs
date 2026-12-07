@@ -153,6 +153,17 @@ pub(super) async fn handle_session_open_with_mode(
     };
     let topic_scope = params.topic.clone();
 
+    if let Some(cwd) = params.cwd.as_deref()
+        && let Err(e) = crate::api::team_scope::authorize_path(
+            state,
+            ws.notification_identity.as_ref(),
+            Path::new(cwd),
+            crate::api::team_auth::TeamAction::Read,
+        )
+    {
+        let _ = send_rpc_error(ws, Some(id), e);
+        return false;
+    }
     let service = SessionTurnService::new(state, ledger);
     let mut outcome = match service
         .open(
@@ -177,6 +188,21 @@ pub(super) async fn handle_session_open_with_mode(
         }
     };
     let session_id_for_subscribe = outcome.store.wire_id.clone();
+    if let Some(ws_root) = outcome.result.opened.workspace_root.as_deref() {
+        match crate::api::team_scope::authorize_path(
+            state,
+            ws.notification_identity.as_ref(),
+            Path::new(ws_root),
+            crate::api::team_auth::TeamAction::Read,
+        ) {
+            Ok(Some(g)) => outcome.result.opened.seat = Some(g.seat.as_str().to_owned()),
+            Ok(None) => {}
+            Err(e) => {
+                let _ = send_rpc_error(ws, Some(id), e);
+                return false;
+            }
+        }
+    }
     let ledger = &outcome.store.ledger.clone();
     let live_profile_scope = outcome.profile_scope.clone();
     // A successful coding-session open joins its canonical workspace team.

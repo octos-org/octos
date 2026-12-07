@@ -130,6 +130,15 @@ pub(super) async fn page(
         ));
     }
     let params: Params = parse_raw_params(request)?;
+    if let Scope::Code { cwd } = &params.scope
+        && !crate::api::team_scope::can_read_team_path(
+            state,
+            ws.notification_identity.as_ref(),
+            Path::new(cwd),
+        )
+    {
+        return Ok(json!({ "matches": [], "next_cursor": null, "incomplete": false }));
+    }
     let query = params.query.trim();
     if query.is_empty() || query.len() > 256 || params.profile_id.trim().is_empty() {
         return Err(RpcError::invalid_params(

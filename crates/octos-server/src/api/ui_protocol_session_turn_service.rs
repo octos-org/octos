@@ -1002,6 +1002,16 @@ impl<'a> SessionTurnService<'a> {
         id: String,
         params: octos_ui_protocol::ui_protocol::ApprovalRespondParams,
     ) {
+        if let Err(error) = crate::api::team_scope::authorize_session_workspace(
+            self.state,
+            ws.notification_identity.as_ref(),
+            connection_profile_id.or(routed_profile),
+            &params.session_id,
+            crate::api::team_auth::TeamAction::Approve,
+        ) {
+            let _ = send_rpc_error(ws, Some(id), error);
+            return;
+        }
         if contracts
             .approvals
             .pending_owner(&params.session_id, &params.approval_id)

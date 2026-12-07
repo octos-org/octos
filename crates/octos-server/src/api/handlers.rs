@@ -3422,6 +3422,9 @@ pub async fn mutate_file(
     else {
         return (StatusCode::NOT_FOUND, "File not found in this profile.").into_response();
     };
+    if !super::team_scope::allow_http_file(&state, identity, &path, true) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
     let root = if let Some(owner) = upload_tmpdir_tenant(&path) {
         octos_bus::file_handle::temp_upload_root().join(owner)
     } else {
@@ -3477,6 +3480,10 @@ pub async fn serve_file_by_query(
         return StatusCode::BAD_REQUEST.into_response();
     };
     let identity = identity.as_ref().map(|ext| &ext.0);
+    if !super::team_scope::allow_http_file(&state, identity, std::path::Path::new(filename), false)
+    {
+        return StatusCode::FORBIDDEN.into_response();
+    }
     let data_dir = match resolve_file_access_data_dir(&state, &headers, identity).await {
         Ok(data_dir) => data_dir,
         Err(response) => return response,
@@ -3583,6 +3590,9 @@ pub async fn serve_file(
         Ok(data_dir) => data_dir,
         Err(response) => return response,
     };
+    if !super::team_scope::allow_http_file(&state, identity, &data_dir.join(&filename), false) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
     let auth_profile = request_owner_profile(&state, &headers, identity);
     let session = file_request_session(
         &state,

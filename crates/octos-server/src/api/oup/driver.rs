@@ -1692,6 +1692,10 @@ pub(super) async fn ui_protocol_connection(
     // below closes the connection once it goes stale.
     let mut last_inbound = std::time::Instant::now();
     let mut workflow_ready = default_agent_orchestrator().subscribe_ready();
+    let mut team_revocations = state
+        .team_workspaces
+        .as_ref()
+        .map(|t| t.subscribe_revocations());
     let mut appui_continuation_tick = appui_recovery_tick();
     // Frames the housekeeping drain lifted off the socket while an inline
     // dispatch was running. They are replayed through the per-frame path
@@ -1731,6 +1735,23 @@ pub(super) async fn ui_protocol_connection(
                 // Latch arm only fires when the connection is failed; no
                 // need to re-load — the Notify is private to `mark_failed`.
                 break;
+            }
+            Ok(revocation) = async {
+                match team_revocations.as_mut() {
+                    Some(rx) => rx.recv().await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                apply_team_revocation(
+                    &ws,
+                    &state,
+                    connection_identity.as_ref(),
+                    connection_profile_id.or(routed_profile_id).or(session_open_profile_id.as_deref()),
+                    &revocation,
+                    (&live_forwarders, &active_turns, &connection_turns),
+                )
+                .await;
+                continue;
             }
             _ = appui_continuation_tick.tick() => {
                 workspace_team_rpc::emit_updates(&ws, &state).await;
