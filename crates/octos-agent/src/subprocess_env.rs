@@ -147,8 +147,8 @@ fn sanitize_command_env_with(cmd: &mut Command, allow: impl Fn(&str) -> bool) {
             cmd.env_remove(&key);
         }
     }
-    // Remove known code-injection variables even if not present in the current
-    // process environment, also clearing values set earlier on `cmd`.
+    // Remove known code-injection variables even if they are not present in the
+    // current process environment. This also clears values set earlier on `cmd`.
     for name in BLOCKED_ENV_VARS {
         cmd.env_remove(name);
     }

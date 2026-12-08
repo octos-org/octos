@@ -167,15 +167,20 @@ fn install_bundle_files(
     manifest_json: &str,
     set_permissions: &dyn Fn(&Path) -> std::io::Result<()>,
 ) -> Result<(), (std::path::PathBuf, &'static str, std::io::Error)> {
+    // Create skill directory
     std::fs::create_dir_all(skill_dir)
         .map_err(|e| (skill_dir.to_path_buf(), "create_dir_all", e))?;
+    // Write SKILL.md
     let skill_path = skill_dir.join("SKILL.md");
     std::fs::write(&skill_path, skill_md).map_err(|e| (skill_path, "write_skill", e))?;
+    // Write manifest.json
     let manifest_path = skill_dir.join("manifest.json");
     std::fs::write(&manifest_path, manifest_json)
         .map_err(|e| (manifest_path, "write_manifest", e))?;
+    // Copy binary as "main"
     let main_path = skill_dir.join("main");
     std::fs::copy(src_binary, &main_path).map_err(|e| (main_path.clone(), "copy_binary", e))?;
+    // chmod 755 on Unix
     set_permissions(&main_path).map_err(|e| (main_path, "set_permissions", e))
 }
 

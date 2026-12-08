@@ -213,6 +213,9 @@ impl SymbolBuckets {
             },
             "javascript" | "typescript" | "tsx" => match kind {
                 "function_declaration" | "method_definition" | "arrow_function" => {
+                    // Arrow function name extraction: handles `const f = () => {}`
+                    // via variable_declarator parent. Does not cover property
+                    // assignments like `obj.method = () => {}`.
                     let name = child_text(&node, "name", source)
                         .or_else(|| {
                             node.parent()
@@ -232,6 +235,7 @@ impl SymbolBuckets {
                         self.push_named("class", name, line, None);
                     }
                 }
+                // TypeScript-specific: interfaces, type aliases, enums
                 "interface_declaration" | "type_alias_declaration" | "enum_declaration" => {
                     if let Some(name) = child_text(&node, "name", source) {
                         let tag = match kind {
@@ -252,6 +256,7 @@ impl SymbolBuckets {
             _ => {}
         }
 
+        // Recurse into children
         let mut cursor = node.walk();
         for child in node.children(&mut cursor) {
             self.collect(child, source, language);

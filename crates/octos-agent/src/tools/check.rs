@@ -364,6 +364,11 @@ fn plural(n: usize, noun: &str) -> String {
 /// was a session that shipped 15 uncompiled files because "no parseable
 /// diagnostics" told it nothing was actionable.
 fn classify_failure(raw: &str) -> Option<&'static str> {
+    // All three kernel spellings of a sandbox denial: EPERM (macOS
+    // seatbelt), EACCES (Landlock), EROFS (bwrap/Docker read-only). The
+    // note about "not recognized" ordering below matters: this arm runs
+    // FIRST because a denial often cascades into secondary errors that
+    // would otherwise match the later arms.
     const RULES: &[(&[&str], &str)] = &[
         (
             &[
@@ -554,6 +559,7 @@ impl Tool for CheckTool {
         let args: CheckArgs = serde_json::from_value(args.clone())
             .map_err(|e| eyre::eyre!("invalid arguments: {e}"))?;
 
+        // Resolve the optional scoping path inside the workspace fence.
         let scope_dir = match args.path.as_deref() {
             Some(path) => match super::resolve_path(&self.working_dir, path) {
                 Ok(resolved) if resolved.is_dir() => resolved,
@@ -567,6 +573,7 @@ impl Tool for CheckTool {
             None => self.working_dir.clone(),
         };
 
+        // Detect the project type from marker files at the scoped root.
         let Some(kind) = detect_project(&scope_dir) else {
             return Ok(ToolResult::ok(format!(
                 "no supported project detected at {} (looked for Cargo.toml, tsconfig.json, go.mod)",
@@ -574,6 +581,7 @@ impl Tool for CheckTool {
             )));
         };
 
+        // Missing checker binary is a VALID answer, not a tool failure.
         let binary_name = kind.checker_binary();
         let Some(binary) = (self.resolve_binary)(binary_name, &scope_dir) else {
             return Ok(ToolResult::ok(format!(
@@ -582,6 +590,19 @@ impl Tool for CheckTool {
             )));
         };
 
+        // Spawn the checker with scoped cwd, nulled stdin, and a sanitized
+        // environment (BLOCKED_ENV_VARS + secret strip). A real (non-no-op)
+        // session sandbox MUST confine the checker exactly like the
+        // shell/exec/bash tools — `cargo check` executes build.rs and
+        // proc-macros (arbitrary project-controlled code) and `tsc` is
+        // preferred from the workspace-writable node_modules/.bin. Mirrors
+        // the #1607 validator rules: POSIX backends wrap via `sh -c` (argv
+        // shell-quoted with shlex); Windows (`cmd /C` ignores POSIX quoting)
+        // and Docker (host checker paths don't resolve in-container) cannot
+        // wrap safely, so the check is SKIPPED as a valid answer — like a
+        // missing checker — rather than escaping to the host. Without a
+        // real sandbox the argv is spawned directly (no shell,
+        // injection-safe).
         let real_sandbox = Some(&self.sandbox).filter(|s| !s.is_noop());
         let mut cmd = match real_sandbox {
             Some(sandbox) => {
@@ -620,6 +641,12 @@ impl Tool for CheckTool {
         cmd.stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        // Own process group so the timeout path can signal the WHOLE tree
+        // (checker + rustc/linker grandchildren) with a negative-PID kill.
+        // Without this the group kill targets a group the child was never
+        // placed in (ESRCH no-op) and grandchildren keep compiling — and
+        // holding the cargo build lock — after the tool reported "timed
+        // out". Same convention as bash/exec_command/validators.
         #[cfg(unix)]
         cmd.process_group(0);
         sanitize_command_env(&mut cmd, &EnvAllowlist::empty());
@@ -645,6 +672,10 @@ impl Tool for CheckTool {
                 )));
             }
             Err(_) => {
+                // `wait_with_output` consumed the child, so kill by PID. The
+                // checker runs in its own process group, so the group signal
+                // reaches cargo's rustc/linker grandchildren and tsc workers
+                // (graceful SIGTERM first lets cargo release the build lock).
                 super::shell::terminate_process_tree(child_pid).await;
                 return Ok(ToolResult::fail(format!(
                     "{} timed out after {}s",
@@ -662,12 +693,19 @@ impl Tool for CheckTool {
             ProjectKind::Go => parse_go_vet_output(&stderr),
         };
 
+        // Raw fallback for a failed run with nothing parseable: stderr tail
+        // first (cargo/go put hard failures there), then stdout.
         let raw = if stderr.trim().is_empty() {
             stdout.as_ref()
         } else {
             stderr.as_ref()
         };
         let raw_tail = tail_chars(raw, RAW_TAIL_CHARS);
+        // The check RAN and produced an answer — diagnostics (or a raw
+        // failure tail) are the payload, not a tool failure. `success:
+        // false` is reserved for infrastructure errors (bad args, spawn
+        // failure, timeout) so an M8.8 serial batch is not cascaded-
+        // cancelled just because the project has pre-existing warnings.
         Ok(ToolResult::ok(render_report(
             kind.label(),
             &diags,

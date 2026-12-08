@@ -103,7 +103,14 @@ fn parse_questions(args: &Value) -> Result<Vec<UserQuestion>> {
             .as_object()
             .ok_or_else(|| eyre!("ask_user_question: {qctx} must be an object"))?;
 
-        // Clamp over-long headers char-boundary-safe instead of hard-failing.
+        // Header length is a COSMETIC ceiling (the picker renders a short tab
+        // label). Real LLMs routinely send a longer descriptive header
+        // ("Favorite Color") — hard-failing there made the whole call fail and
+        // the agent degrade (live mini5 soak: a DeepSeek call with a 14-char
+        // header hard-erred, then the retry fell to the text fallback). Clamp
+        // it char-boundary-safe instead of rejecting so the request stays
+        // answerable. The truncation marker keeps the label readable when it
+        // overflows.
         let header = clamp_header(req_trimmed_str(entry, "header", &qctx)?);
         let question = req_trimmed_str(entry, "question", &qctx)?.to_owned();
 

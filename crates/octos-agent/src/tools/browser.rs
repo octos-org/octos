@@ -103,15 +103,14 @@ impl BrowserSession {
             ),
         };
 
-        let builder = BrowserConfig::builder()
-            .user_data_dir(storage.path())
-            .arg("disable-dev-shm-usage")
-            .arg("disable-extensions")
-            .arg("disable-background-networking");
+        let builder = BrowserConfig::builder().user_data_dir(storage.path());
         let mut builder = if let Some(limits) = limits {
             builder
                 .new_headless_mode()
                 .arg(("remote-debugging-address", "127.0.0.1"))
+                .arg("disable-dev-shm-usage")
+                .arg("disable-extensions")
+                .arg("disable-background-networking")
                 .viewport(chromiumoxide::handler::viewport::Viewport {
                     width: limits.max_frame_width,
                     height: limits.max_frame_height,
@@ -119,7 +118,11 @@ impl BrowserSession {
                     ..Default::default()
                 })
         } else {
-            builder.arg("--headless=new")
+            builder
+                .arg("--headless=new")
+                .arg("--disable-dev-shm-usage")
+                .arg("--disable-extensions")
+                .arg("--disable-background-networking")
         };
         // Sanitize environment: clear injection vars and inherited secret env vars.
         for var in BLOCKED_ENV_VARS {
@@ -674,6 +677,7 @@ impl BrowserTool {
                 };
                 match page.find_element(selector).await {
                     Ok(element) => {
+                        // Click to focus, then type
                         if let Err(e) = element.click().await {
                             return Ok(ToolResult::fail(format!("Focus failed: {e}")));
                         }

@@ -232,11 +232,20 @@ struct WatcherCtx {
 
 impl WatcherCtx {
     async fn run_loop(&self) {
+        // Item 4 of OCTOS_M8_FIX_FIRST_CHECKLIST_2026-04-24:
+        // honour `min_runtime` before producing the first summary. Short
+        // tasks that complete inside the warm-up window never trigger a
+        // cheap-lane LLM call. We poll terminal status during the wait so
+        // the watcher exits promptly when a fast task finishes. Use
+        // `tokio::time::Instant` so `tokio::time::pause()` test fixtures
+        // see the warm-up advance with virtual time.
         let warmup_start = tokio::time::Instant::now();
         while warmup_start.elapsed() < self.min_runtime {
             if is_terminal(&self.supervisor, &self.task_id) {
                 return;
             }
+            // Cap each warm-up nap at the regular tick so terminal detection
+            // stays tight even if the operator configured a long min_runtime.
             let remaining = self.min_runtime.saturating_sub(warmup_start.elapsed());
             let nap = remaining.min(self.tick);
             if nap.is_zero() {
@@ -246,6 +255,7 @@ impl WatcherCtx {
         }
 
         let mut tick_seq: u32 = 0;
+        // #2194 review: per-watcher dedupe state — see [`LastTickSummary`].
         let mut last_emitted: Option<LastTickSummary> = None;
         loop {
             tick_seq = tick_seq.saturating_add(1);
@@ -267,8 +277,16 @@ impl WatcherCtx {
         last: &mut Option<LastTickSummary>,
     ) -> Option<String> {
         let lines = self.activity.snapshot(&self.task_id, self.window);
+        // Render the prompt FIRST: it is both the dedupe key and the exact bytes
+        // the provider would receive, so post-truncation-identical snapshots
+        // dedupe correctly.
         let prompt = build_prompt(&lines);
 
+        // Unchanged rendered prompt => identical answer. Re-emit the previous
+        // summary with its ORIGINAL production timestamp (tick_seq still advances
+        // to show the watcher is live) and skip the LLM round trip entirely. A
+        // changed prompt, an LLM failure, or an empty summary all fall through to
+        // a real call — failures never latch.
         if let Some(prev) = last.as_ref()
             && prev.prompt == prompt
         {
@@ -328,13 +346,31 @@ impl WatcherCtx {
 fn is_terminal(supervisor: &TaskSupervisor, task_id: &str) -> bool {
     match supervisor.get_task(task_id) {
         Some(task) => matches!(task.status, TaskStatus::Completed | TaskStatus::Failed),
+        // Missing tasks are treated as terminal — there is no work to watch.
         None => true,
     }
 }
 
+/// #2194 review — the rendered prompt + summary a watcher last EMITTED,
+/// kept per watcher loop so an idle tick can be answered without an LLM call.
+///
+/// An idle sub-agent rebuilds the byte-identical prompt every 30s tick
+/// (deterministic [`build_prompt`] over an unchanged activity tail). Dedupe
+/// beats caching here: a prompt-cache hit would still bill ~0.1x of the
+/// prompt, a reused summary bills nothing — and it leaves every prompt that
+/// DOES reach the provider genuinely fresh, which is what justifies
+/// [`fetch_summary`]'s cache-write opt-out.
+///
+/// Round 2: the dedupe key is the CANONICAL RENDERED PROMPT, not the raw
+/// activity lines. `build_prompt` truncates each line to 400 chars, so two
+/// snapshots that differ only past char 400 produce the same prompt — the
+/// only correct key is the exact string that would hit the provider.
 struct LastTickSummary {
     prompt: String,
     summary: String,
+    /// When the summary was actually PRODUCED (the model call that emitted
+    /// it). Reused on deduped ticks so the event's `at` never lies about
+    /// production time; tick_seq alone conveys that the watcher is live.
     produced_at: chrono::DateTime<chrono::Utc>,
 }
 

@@ -154,6 +154,17 @@ impl ShellTool {
         sanitize_command_env(cmd, &EnvAllowlist::empty());
         apply_build_cache_env(cmd, slot);
         apply_harness_event_sink_env(cmd, ctx);
+        // Place background child in its own process group so cancelling or
+        // killing it can terminate its entire descendant tree cleanly.
+        // T-0241: put the child in its OWN process group so the terminate
+        // path (turn cancel AND the pre-existing timeout kill) can signal
+        // the whole tree — `kill -- -<pid>` requires the child to be a
+        // group leader; without `process_group(0)` the negative-PID signal
+        // silently missed backgrounded grandchildren. Sandboxed wraps
+        // (bwrap/landlock helper) keep the same group, so the signal still
+        // reaches every confined process; the Docker client forwards
+        // SIGTERM to the container (`docker run --rm` cleans up), and the
+        // SIGKILL fallback is documented as client-side only.
         #[cfg(unix)]
         cmd.process_group(0);
     }
@@ -1433,8 +1444,11 @@ pub(super) async fn terminate_process_tree(child_pid: Option<u32>) {
                 .is_ok_and(|s| s.success())
         }
 
-        // 1. Send SIGTERM to process group (`--` prevents GNU kill parsing `-<pid>` as an option),
-        // then leader; after a brief grace period, SIGKILL any still-alive group or leader.
+        // 1. Send SIGTERM to process group for graceful shutdown.
+        // `--` is required before the negative PID: GNU/procps
+        // `kill` otherwise parses `-<pid>` as an option and the
+        // group signal is silently never delivered (macOS
+        // accepted the bare form, Linux did not).
         let group = format!("-{pid}");
         let pid_str = pid.to_string();
         let targets: [&[&str]; 2] = [&["--", &group], &[&pid_str]];
@@ -1443,6 +1457,12 @@ pub(super) async fn terminate_process_tree(child_pid: Option<u32>) {
             args.extend_from_slice(target);
             run_kill(&args).await;
         }
+        // 2. Brief grace period, then SIGKILL gated on a probe of
+        // the GROUP — a leader-only probe skipped the escalation
+        // when the shell died to SIGTERM while backgrounded
+        // grandchildren lived on (#1781 CI). `kill -0 -- -pgid`
+        // succeeds while ANY member is alive and cannot hit a
+        // recycled group while a member remains.
         tokio::time::sleep(Duration::from_millis(500)).await;
         for target in targets {
             let mut probe = vec!["-0"];
