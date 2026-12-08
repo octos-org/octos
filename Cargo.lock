@@ -5848,6 +5848,7 @@ dependencies = [
  "metrics",
  "oauth2",
  "octos-core",
+ "octos-kernel",
  "octos-llm",
  "octos-memory",
  "octos-plugin",

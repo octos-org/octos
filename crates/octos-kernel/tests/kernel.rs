@@ -128,7 +128,7 @@ impl Tool for Echo {
     }
 }
 
-fn agent(script: &Arc<Script>, runs: &Arc<AtomicUsize>, terminate: bool) -> Agent {
+fn agent(script: &Arc<Script>, runs: &Arc<AtomicUsize>, terminate: bool) -> Agent<'static> {
     let mut agent = Agent::new(script.clone());
     agent.compaction.context_tokens = u32::MAX;
     agent.tools.push(Arc::new(Echo {

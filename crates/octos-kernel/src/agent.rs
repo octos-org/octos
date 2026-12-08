@@ -13,10 +13,11 @@ use crate::{
 };
 
 /// A model, the tools it may call and the hooks around the loop.
-pub struct Agent {
+/// Tools and hooks may borrow from the caller for `'a`.
+pub struct Agent<'a> {
     pub provider: Arc<dyn LlmProvider>,
-    pub tools: Vec<Arc<dyn Tool>>,
-    pub hooks: Vec<Arc<dyn Hook>>,
+    pub tools: Vec<Arc<dyn Tool + 'a>>,
+    pub hooks: Vec<Arc<dyn Hook + 'a>>,
     pub chat: ChatConfig,
     pub compaction: Compaction,
 }
@@ -55,7 +56,7 @@ struct Streamed {
     cancelled: bool,
 }
 
-impl Agent {
+impl<'a> Agent<'a> {
     pub fn new(provider: Arc<dyn LlmProvider>) -> Self {
         Self {
             provider,
@@ -67,8 +68,12 @@ impl Agent {
     }
 
     pub fn with_extension(mut self, extension: &dyn Extension) -> Self {
-        self.tools.extend(extension.tools());
-        self.hooks.extend(extension.hook());
+        for tool in extension.tools() {
+            self.tools.push(tool);
+        }
+        if let Some(hook) = extension.hook() {
+            self.hooks.push(hook);
+        }
         self
     }
 
@@ -433,7 +438,7 @@ impl Agent {
     }
 
     /// `specs` are the specs of `self.tools`, in the same order.
-    fn tool(&self, specs: &[ToolSpec], name: &str) -> Option<&Arc<dyn Tool>> {
+    fn tool(&self, specs: &[ToolSpec], name: &str) -> Option<&Arc<dyn Tool + 'a>> {
         let index = specs.iter().position(|spec| spec.name == name)?;
         self.tools.get(index)
     }

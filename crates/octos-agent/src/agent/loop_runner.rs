@@ -740,7 +740,7 @@ impl Agent {
 
     /// Build a `ChatConfig` with optional `chat_max_tokens` / `chat_temperature`
     /// overrides from `AgentConfig`. Delegates to [`build_chat_config`].
-    fn chat_config(&self) -> ChatConfig {
+    pub(super) fn chat_config(&self) -> ChatConfig {
         let mut config = build_chat_config(&self.config, self.is_local_provider());
         // #2480: media paths a tool validated are re-checked when the request
         // is built, so the providers need the same workspace root the file
@@ -1009,6 +1009,9 @@ impl Agent {
                 };
                 messages.push(current_user.clone());
                 messages.extend(volatile_tail);
+                if super::kernel_tools::enabled() {
+                    return self.run_turn_on_kernel(messages, current_user, tracker).await;
+                }
 
                 // NEW-16 (codex design): append-only per-turn output log.
                 //
