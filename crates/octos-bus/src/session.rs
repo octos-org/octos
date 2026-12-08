@@ -2150,6 +2150,12 @@ impl SessionManager {
         self.load_from_disk(key).await
     }
 
+    /// Borrow a resident session from the LRU cache without touching disk,
+    /// mutating LRU recency, or materializing a missing session.
+    pub fn peek_cached(&self, key: &SessionKey) -> Option<&Session> {
+        self.cache.peek(&key.0)
+    }
+
     /// Read the cross-process deletion tombstone without creating a session,
     /// lifecycle directory, lock, or discovery record. Storage/read failures
     /// remain errors rather than being mistaken for a live or absent session.

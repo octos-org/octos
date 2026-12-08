@@ -717,6 +717,15 @@ pub(super) async fn handle_thread_graph_get(
 /// non-`unknown` state.
 // The handler consults the ledger AND the active-turn registry under the
 // caller's profile scope and negotiated features — a flat per-request
+fn committed_seqs_for_thread(messages: &[Message], target: &str) -> Vec<u64> {
+    messages
+        .iter()
+        .enumerate()
+        .filter(|(_, msg)| msg.thread_id.as_deref() == Some(target))
+        .map(|(seq, _)| seq as u64)
+        .collect()
+}
+
 // dependency list, not a missing struct.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn handle_turn_state_get(
@@ -799,40 +808,59 @@ pub(super) async fn handle_turn_state_get(
         Err(_) => None,
     };
 
-    // Cross-reference Session::messages for committed_seqs that match the
-    // turn_id via thread_id grouping (today the type system does not yet
-    // carry typed turn_id on Message; we approximate via the projection's
-    // thread_id and the message's stored thread_id).
-    let committed_seqs = if let Some(sessions) = sessions.as_ref() {
-        let mut sessions_guard = sessions.lock().await;
-        let session = sessions_guard.get_or_create(&params.session_id).await;
-        let target_thread_id = projection.as_ref().and_then(|p| p.thread_id.clone());
-        target_thread_id
-            .map(|target| {
-                session
-                    .messages
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, msg)| msg.thread_id.as_deref() == Some(target.as_str()))
-                    .map(|(seq, _)| seq as u64)
-                    .collect::<Vec<u64>>()
-            })
-            .unwrap_or_default()
+    // Cross-reference Session::messages for committed_seqs via thread_id (#2445:
+    // non-materializing read-only GET — no get_or_create, no disk persist).
+    let target_thread_id = projection.as_ref().and_then(|p| p.thread_id.as_deref());
+    let runtime = state.server_runtime();
+    let mut context_pair = if features.context_lifecycle_available() {
+        appui_context_status_fast_path(runtime, &params.session_id).map(|(c, s)| (Some(c), Some(s)))
     } else {
-        Vec::new()
+        Some((None, None))
     };
-
-    let (context, context_state) = if features.context_lifecycle_available() {
-        appui_context_status_snapshot_for_state(
-            state,
-            connection_profile_id,
-            routed_profile_id,
-            &params.session_id,
-        )
-        .await
-    } else {
-        (None, None)
-    };
+    let mut committed_seqs = Vec::new();
+    if let Some(sessions) = sessions.as_ref()
+        && (target_thread_id.is_some() || context_pair.is_none())
+    {
+        let (cached_seqs, fallback_input) = {
+            let sessions_guard = sessions.lock().await;
+            let data_dir = sessions_guard.data_dir();
+            if let Some(cached) = sessions_guard.peek_cached(&params.session_id) {
+                let seqs = target_thread_id
+                    .map(|t| committed_seqs_for_thread(&cached.messages, t))
+                    .unwrap_or_default();
+                let fallback = context_pair
+                    .is_none()
+                    .then(|| (data_dir, cached.messages.clone()));
+                (Some(seqs), fallback)
+            } else {
+                let loaded = sessions_guard.load(&params.session_id).await;
+                (None, loaded.map(|s| (data_dir, s.messages)))
+            }
+        };
+        committed_seqs = cached_seqs.unwrap_or_else(|| match (target_thread_id, &fallback_input) {
+            (Some(t), Some((_, h))) => committed_seqs_for_thread(h, t),
+            _ => Vec::new(),
+        });
+        if context_pair.is_none()
+            && let Some((data_dir, history)) = fallback_input
+        {
+            let (c, s) = appui_context_inspection_snapshot(
+                runtime,
+                &data_dir,
+                &params.session_id,
+                &history,
+                false,
+            );
+            context_pair = Some((Some(c), Some(s)));
+        }
+    }
+    let (context, context_state) = context_pair.unwrap_or_else(|| {
+        if params.session_id.profile_id().is_some() {
+            appui_context_status_snapshot_for_session(runtime, &params.session_id)
+        } else {
+            (None, None)
+        }
+    });
     let (context, context_state) = context_snapshot_for_features(context, context_state, features);
 
     // Combine: registry beats projection for `state` (live truth) but
