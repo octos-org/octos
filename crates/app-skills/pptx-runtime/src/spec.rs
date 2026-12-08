@@ -34,10 +34,6 @@ impl Canvas {
         );
         Ok(())
     }
-
-    pub(crate) fn physical_emu(&self) -> [i64; 2] {
-        [self.width_in, self.height_in].map(|inches| (inches * 914_400.).round() as i64)
-    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -433,11 +429,6 @@ fn load_with_asset_scope(
         .parent()
         .ok_or_else(|| anyhow::anyhow!("missing spec parent"))?;
     let canvas: Canvas = serde_json::from_value(v["canvas"].clone())?;
-    let roster = if crate::review_routes::per_page(ctx)? {
-        Some(crate::page_gate::plan(ctx)?)
-    } else {
-        None
-    };
     for p in v
         .get_mut("pages")
         .ok_or_else(|| anyhow::anyhow!("pages required"))?
@@ -477,25 +468,10 @@ fn load_with_asset_scope(
                 }
             }
         }
-        if asset_page.is_none_or(|selected| selected == page_id.as_str()) {
-            let assigned = roster
-                .as_ref()
-                .and_then(|v| v["pages"].as_array())
-                .and_then(|rows| rows.iter().find(|row| row["id"] == page_id))
-                .map(crate::source_artwork::assignment)
-                .transpose()?
-                .flatten();
-            if let Some(handoff) = assigned {
-                for key in ["image", "preparation", "measurements"] {
-                    ensure!(
-                        handoff[key]["sha256"].is_string(),
-                        "assigned source_artwork.{key} must be hash-bound"
-                    );
-                }
-                crate::source_artwork::inherit(ctx, p, &handoff, &ctx.root, &canvas, &mut sources)?;
-            } else if let Some(handoff) = declared_artwork {
-                crate::source_artwork::inherit(ctx, p, &handoff, base, &canvas, &mut sources)?;
-            }
+        if asset_page.is_none_or(|selected| selected == page_id.as_str())
+            && let Some(handoff) = declared_artwork
+        {
+            crate::source_artwork::inherit(ctx, p, &handoff, base, &canvas, &mut sources)?;
         }
     }
     let mut spec: Spec = serde_json::from_value(v)?;

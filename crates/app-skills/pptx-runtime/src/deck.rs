@@ -257,40 +257,33 @@ pub fn blank(doc: &Presentation) -> Presentation {
     }
     b
 }
+/// Rewrite the page's bound media paths relative to the workspace root.
+fn portable_page(ctx: &Context, page: &mut Value) -> Result<()> {
+    let relative = |asset: &mut Value| -> Result<()> {
+        let bound = ctx.verify(asset)?;
+        asset["path"] = json!(bound.strip_prefix(&ctx.root)?);
+        asset["path_base"] = json!("workspace");
+        Ok(())
+    };
+    relative(&mut page["background"])?;
+    for key in ["design", "source_ocr"] {
+        if !page[key].is_null() {
+            relative(&mut page[key])?;
+        }
+    }
+    if let Some(layers) = page.get_mut("artwork_layers").and_then(Value::as_array_mut) {
+        for layer in layers {
+            relative(&mut layer["image"])?;
+        }
+    }
+    Ok(())
+}
 pub fn build(ctx: &Context, r: &Value) -> Result<Value> {
     let spec_path = ctx.path(string(r, "spec")?)?;
     let (mut spec, mut sources) =
         crate::spec::load_with_sources(ctx, &spec_path, r["page"].as_str())?;
-    ensure!(
-        r["publish_candidate"] != true || (r["action"] == "cycle" && spec.pages.len() == 1),
-        "publish_candidate requires a one-page cycle"
-    );
-    let freeze_inputs = r["freeze_inputs"] == true
-        || (spec.pages.len() == 1
-            && crate::page_assignments::should_snapshot_build(
-                ctx,
-                &spec.pages[0].id,
-                &spec_path,
-                r["publish_candidate"] == true,
-            )?);
-    if r["publish_candidate"] == true || freeze_inputs {
-        crate::page_canvas::check(ctx, spec.canvas.physical_emu())?;
-    }
-    crate::page_gate::require_ready(ctx, spec.pages.len(), Some((&spec, &sources)))?;
     let out = ctx.path(string(r, "output")?)?;
     ensure!(!out.exists(), "use a fresh attempt directory");
-    if freeze_inputs {
-        ensure!(
-            spec.pages.len() == 1,
-            "freeze_inputs requires one page owned by the calling maker"
-        );
-        let plan = crate::page_gate::plan(ctx)?;
-        let row = crate::page_gate::maker_row(ctx, &plan, &spec.pages[0].id)?;
-        if crate::repair_gate::guarded(ctx)? {
-            crate::page_gate::admit_maker_change(ctx, &plan, row)?;
-        }
-        sources = crate::page_snapshot::freeze(ctx, &spec)?;
-    }
     let authored_rotations = crate::repair_export::authored_rotations(&spec);
     let ocr_placement = crate::ocr_placement::apply(ctx, &mut spec)?;
     let doc = from_spec(ctx, &spec)?;
@@ -306,13 +299,7 @@ pub fn build(ctx: &Context, r: &Value) -> Result<Value> {
     if let Some(intent) = r.get("repair_intent") {
         crate::repair_export::check(ctx, &full_doc, intent)?;
     }
-    let missing = crate::editable_copy::draft(ctx, &spec.pages, &full_doc)?;
-    if r["publish_candidate"] == true {
-        crate::editable_copy::require_complete(&spec.pages[0].id, &missing)?;
-    }
-    let render_width = (r["action"] == "cycle")
-        .then(|| cycle_width(ctx, r, &spec, &full_doc))
-        .transpose()?;
+    let render_width = (r["action"] == "cycle").then(|| width(r)).transpose()?;
     ctx.write_new(&full, &full_bytes)?;
     drop(full_bytes);
     let blank = ctx.write_new(
@@ -324,7 +311,7 @@ pub fn build(ctx: &Context, r: &Value) -> Result<Value> {
         .as_array_mut()
         .context("missing resolved pages")?
     {
-        crate::page_snapshot::portable_page(ctx, page, Path::new(""))?;
+        portable_page(ctx, page)?;
     }
     for source in &mut sources {
         *source = ctx.binding(ctx.verify(source)?)?;
@@ -340,9 +327,6 @@ pub fn build(ctx: &Context, r: &Value) -> Result<Value> {
     result["verified_text_rotations"] = json!(checked_rotations);
     if let Some(intent) = r.get("repair_intent") {
         result["repair_intent"] = intent.clone();
-    }
-    if !missing.is_empty() {
-        result["missing_editable_copy"] = json!(missing);
     }
     let lines = crate::source_lines::inventory(ctx, &spec)?;
     if !lines.is_empty() {
@@ -381,15 +365,7 @@ pub fn build(ctx: &Context, r: &Value) -> Result<Value> {
         }
     }
     let receipt = ctx.write_json(out.join("cycle.json"), &result)?;
-    let publication = if r["publish_candidate"] == true {
-        crate::page_gate::publish(ctx, &json!({"page":spec.pages[0].id,"cycle":receipt}))?
-    } else {
-        Value::Null
-    };
-    let mut handoff = if r["action"] == "cycle"
-        && missing.is_empty()
-        && publication["ready_for_independent_review"] != false
-    {
+    let handoff = if r["action"] == "cycle" {
         json!({"kind":"review_data_not_a_tool","cycle":ctx.binding(&receipt)?,"editable":result["editable"],
             "renders":result["renders"]["editable"]["pages"],"review_overview":result["review_overview"],"ready_for_independent_review":true,
             "quality_approved":false,"notification_sent":false,
@@ -397,14 +373,6 @@ pub fn build(ctx: &Context, r: &Value) -> Result<Value> {
     } else {
         Value::Null
     };
-    if publication["candidate"].is_object() {
-        handoff["candidate"] = publication["candidate"].clone();
-        handoff["candidate_id"] = publication["candidate_id"].clone();
-        handoff["page_id"] = json!(spec.pages[0].id);
-        if let Some(template) = publication["handoff"].get("review_request_template") {
-            handoff["review_request_template"] = template.clone();
-        }
-    }
     let attach_preview = r["attach_preview"].as_bool().unwrap_or(true);
     let media = if attach_preview && let Some(path) = result["review_overview"]["path"].as_str() {
         vec![json!(path)]
@@ -412,27 +380,8 @@ pub fn build(ctx: &Context, r: &Value) -> Result<Value> {
         vec![]
     };
     Ok(
-        json!({"receipt":ctx.binding(receipt)?,"editable":result["editable"],"blank":result["blank"],"renders":result["renders"],"review_overview":result["review_overview"],"comparisons":result["comparisons"],"inspection":result["inspection"],"native_qa":result["native_qa"],"page_publication":publication,"missing_editable_copy":missing,"peer_review_handoff":handoff,"model_media":media,"quality_approved":false}),
+        json!({"receipt":ctx.binding(receipt)?,"editable":result["editable"],"blank":result["blank"],"renders":result["renders"],"review_overview":result["review_overview"],"comparisons":result["comparisons"],"inspection":result["inspection"],"native_qa":result["native_qa"],"page_publication":null,"missing_editable_copy":{},"peer_review_handoff":handoff,"model_media":media,"quality_approved":false}),
     )
-}
-fn cycle_width(ctx: &Context, r: &Value, spec: &Spec, doc: &Presentation) -> Result<u32> {
-    if r.get("width").is_some() || !ctx.path(crate::page_gate::PLAN)?.exists() {
-        return width(r);
-    }
-    let [w, h] = [spec.canvas.width_px, spec.canvas.height_px].map(f64::round);
-    ensure!(
-        (1.0..=8192.0).contains(&w) && (1.0..=8192.0).contains(&h),
-        "page-first canvas {w}x{h} is outside the native render range (1..8192 pixels per side); specify a supported preview width"
-    );
-    let requested_scale = w / doc.slide_size.width;
-    let scale = file::image_scale(doc, requested_scale);
-    ensure!(
-        requested_scale * doc.slide_size.height <= 8192.
-            && (doc.slide_size.width * scale).round() == w
-            && (doc.slide_size.height * scale).round() == h,
-        "page-first canvas {w}x{h} cannot be rendered at the declared physical slide size; check the canvas or specify a supported preview width"
-    );
-    Ok(w as u32)
 }
 pub fn width(r: &Value) -> Result<u32> {
     let w = r
@@ -525,16 +474,6 @@ pub fn render(ctx: &Context, r: &Value) -> Result<Value> {
     drop(bytes);
     if let Some(intent) = r.get("repair_intent") {
         crate::repair_export::check(ctx, &doc, intent)?;
-    }
-    if doc.slides.len() > 1 && crate::review_routes::per_page(ctx)? {
-        let name = r["assembly"].as_str().context(
-            "rendering a compiled per_page deck requires its native assembly receipt in assembly",
-        )?;
-        let receipt = crate::page_assembly::verified_receipt(ctx, &ctx.binding(name)?)?;
-        ensure!(
-            receipt["output"] == input,
-            "final render input differs from approved assembly output"
-        );
     }
     let receipt = ctx.path(out.join("render.json"))?;
     if !receipt.exists() {
@@ -694,7 +633,6 @@ pub fn batch(ctx: &Context, r: &Value) -> Result<Value> {
         "quality_approved":false});
     if let Some(output) = r["output"].as_str() {
         ensure!(output.ends_with(".pptx"), "output must end in .pptx");
-        crate::page_gate::require_ready(ctx, s.doc()?.doc.slides.len(), None)?;
         let p = ctx.write_new(output, &file::save_bytes(&s.doc()?.doc, "pptx")?)?;
         open(ctx, &p)?;
         result["output"] = ctx.binding(p)?;

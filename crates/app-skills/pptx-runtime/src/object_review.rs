@@ -298,27 +298,15 @@ pub fn submit(ctx: &Context, request: &Value) -> Result<Value> {
             .flat_map(|p| p["signals"].as_array().into_iter().flatten())
             .cloned()
             .collect();
-        crate::relations::validate_responses_with_route(
-            &signals,
-            &observations,
-            crate::review_routes::permitted(ctx)?,
-        )?;
+        crate::relations::validate_responses_with_route(&signals, &observations, false)?;
     }
     let mut bound = bind_observations(&fresh, &observations)?;
-    let native = crate::qa::evaluate(
-        ctx,
-        cycle_path
-            .to_str()
-            .context("object_review::submit: missing required value")?,
-        &Value::Null,
-    )?;
-    crate::review_routes::adjudicated(
-        &native,
-        &bound,
-        crate::review_routes::permitted(ctx)?,
-        &spec,
-        &crate::review_routes::load_plan(ctx)?,
-    )?;
+    ensure!(
+        bound["measurement_reviews"]
+            .as_array()
+            .is_none_or(Vec::is_empty),
+        "measurement_reviews are not accepted; native findings stay as measured"
+    );
     let assessment = assess(&cycle, &spec, &bound, &json!({}))?;
     let comparison_path = pack["comparisons"]["path"].as_str();
     let comparisons = crate::comparison_review::assess_scoped(
@@ -350,12 +338,14 @@ pub fn submit(ctx: &Context, request: &Value) -> Result<Value> {
             bound["inspected"][domain] = json!(reviewed);
         }
     }
-    crate::review_routes::attest(ctx, &ctx.binding(&cycle_path)?, &mut bound)?;
+    if let Some(row) = bound.as_object_mut() {
+        row.remove("attestation");
+    }
     let path = ctx.write_json(crate::string(request, "output")?, &bound)?;
     Ok(
         json!({"review":ctx.binding(path)?,"observations":ctx.binding(observation_path)?,
         "object_coverage":assessment.summary,"comparison_coverage":comparisons.summary,"quality_approved":false,
-        "note":"Only metadata was bound. Visual observations are unchanged; missing checks remain unknown. Submit this file through evidence_record for the existing complete QA gates."}),
+        "note":"Only metadata was bound. Visual observations are unchanged; missing checks remain unknown. Run check on the cycle for the native findings."}),
     )
 }
 

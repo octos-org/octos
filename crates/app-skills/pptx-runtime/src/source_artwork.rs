@@ -67,40 +67,6 @@ pub(crate) fn pixels(rect: [f64; 4], canvas: [f64; 2], dimensions: (u32, u32)) -
     ])
 }
 
-/// Derive the handoff from existing page-job inputs when both upstream outputs
-/// are present. The maker need not repeat their paths or the individual regions.
-pub(crate) fn assignment(row: &Value) -> Result<Option<Value>> {
-    if let Some(declared) = row.get("source_artwork") {
-        return Ok(Some(declared.clone()));
-    }
-    let Some(inputs) = row["inputs"].as_array() else {
-        return Ok(None);
-    };
-    let by_role = |role: &str| -> Result<Option<&Value>> {
-        let mut files = inputs.iter().filter(|file| file["role"] == role);
-        let first = files.next();
-        ensure!(
-            files.next().is_none(),
-            "ambiguous source artwork input role {role}"
-        );
-        Ok(first)
-    };
-    let (Some(preparation), Some(measurements)) =
-        (by_role("preparation")?, by_role("measurements")?)
-    else {
-        return Ok(None);
-    };
-    let image = match row.get("reference").filter(|r| r["sha256"].is_string()) {
-        Some(reference) => reference,
-        None => {
-            by_role("design")?.context("prepared source artwork needs the bound reference image")?
-        }
-    };
-    Ok(Some(
-        json!({"image":image,"preparation":preparation,"measurements":measurements}),
-    ))
-}
-
 pub(crate) fn inherit(
     ctx: &Context,
     page: &mut Value,
