@@ -69,17 +69,17 @@ impl Agent {
                     )
                 }),
                 stop: None,
+                prompt: Vec::new(),
+                seen: 0,
             }),
         });
         let mut kernel = octos_kernel::Agent::new(Arc::new(AgentModel(steps.clone())));
         kernel.chat = self.chat_config();
-        // Compact at the threshold the agent's own loop uses for this window
-        // (70% of it, capped); the kernel keeps `reserve_tokens` below its budget.
-        let window = provider.context_window();
-        let threshold = crate::compaction::compact_threshold_tokens(window);
-        let threshold = u32::try_from(threshold).unwrap_or(u32::MAX);
-        let budget = threshold.saturating_add(kernel.compaction.reserve_tokens);
-        kernel.compaction.context_tokens = budget.min(window);
+        // The prompt is aged and compacted by the agent's prompt context
+        // manager before every model call (see `AgentModel`), which is also
+        // what persists a compaction. The kernel's own compaction stays off
+        // so the session is not summarised twice.
+        kernel.compaction.context_tokens = u32::MAX;
         for spec in self.tools.specs() {
             kernel.tools.push(Arc::new(AgentTool(spec)));
         }
@@ -181,6 +181,12 @@ struct StepState {
     failures: Option<ToolFailures>,
     /// Set when the turn has to end after the current batch.
     stop: Option<Stop>,
+    /// What the model is sent: the kernel's session after the agent's prompt
+    /// preparation. Kept across the calls of a turn, as the agent's loop keeps
+    /// its own message list, so a compaction is done once.
+    prompt: Vec<Message>,
+    /// How many messages of the kernel's session are already in `prompt`.
+    seen: usize,
 }
 
 /// Why the turn ends before the model stops asking for tools.
@@ -220,26 +226,23 @@ impl Model for AgentModel<'_> {
         let iteration = steps.iteration.load(Ordering::Relaxed);
         let mut state = steps.state.lock().await;
         let state = &mut *state;
-        let mut request = std::borrow::Cow::Borrowed(messages);
+        state
+            .prompt
+            .extend_from_slice(&messages[state.seen.min(messages.len())..]);
+        state.seen = messages.len();
+        agent
+            .prepare_model_prompt(
+                &mut state.prompt,
+                &mut state.turn,
+                iteration,
+                false,
+                steps.tracker,
+            )
+            .await;
         let (response, cost) = loop {
-            // A compaction summary is not part of the reply, so it goes to the
-            // provider directly instead of through the step that streams to
-            // the user.
-            if octos_kernel::Compaction::is_summary_request(messages) {
-                let response = agent.llm_provider().chat(messages, tools, config).await?;
-                let usage = &response.usage;
-                let cost = agent.response_usage_cost(
-                    usage.input_tokens,
-                    usage.output_tokens,
-                    usage.cache_read_tokens,
-                    usage.cache_write_tokens,
-                    response.provider_index,
-                );
-                break (response, cost);
-            }
             let spent = state.turn.total_usage().clone();
             let call = agent.call_llm_with_hooks(
-                &request,
+                &state.prompt,
                 tools,
                 config,
                 iteration,
@@ -250,12 +253,11 @@ impl Model for AgentModel<'_> {
             match call.await {
                 Ok((response, _, cost)) => break (response, cost),
                 Err(error) => {
-                    let request = request.to_mut();
                     let action = agent.handle_loop_error_with_dispatch(
                         &error,
                         &mut state.retry,
                         iteration,
-                        request,
+                        &mut state.prompt,
                     );
                     if matches!(action, LoopErrorAction::Bail) {
                         return Err(error);
