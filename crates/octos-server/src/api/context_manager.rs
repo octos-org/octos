@@ -4393,12 +4393,14 @@ fn relieve_pinned_tail_context_pressure(
     let mut aged = age_tool_rows(
         &mut messages,
         budget.min(AGING_SOFT_BUDGET_TOKENS),
+        // Gateway and OUP sessions register `recall` over this ledger.
+        true,
         |index| protected[index],
     );
     let mut tail_start = 0;
     if estimate_messages_tokens(&messages) > budget {
         tail_start = raw_rounds_start(&messages, HARD_RAW_RECENT_ROUNDS);
-        aged.extend(age_rows_before(&mut messages, tail_start, |index| {
+        aged.extend(age_rows_before(&mut messages, tail_start, true, |index| {
             protected[index]
         }));
     }

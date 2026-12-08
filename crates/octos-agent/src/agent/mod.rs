@@ -484,9 +484,9 @@ pub struct Agent {
     /// (trigger, summarizer kind, preserved artifacts). Unused when a
     /// caller-owned prompt context manager is attached.
     pub(super) compaction_runner: Option<Arc<crate::compaction::CompactionRunner>>,
-    /// Summary of the latest local compaction, until the loop saves it as an
-    /// episode.
-    pub(super) compaction_summary: std::sync::Mutex<Option<String>>,
+    /// Compaction summary and summary-call usage from prompt preparation,
+    /// until the loop saves the episode and counts the usage.
+    pub(super) compaction_output: std::sync::Mutex<crate::compaction::CompactionOutput>,
     /// Cross-turn persistent retry bucket state (Review A F-015). When
     /// present, the loop uses this shared state instead of constructing a
     /// fresh `LoopRetryState` per `process_message` / `run_task`. Callers
@@ -724,7 +724,7 @@ impl Agent {
             shutdown: Arc::new(AtomicBool::new(false)),
             turn_cancel: tokio_util::sync::CancellationToken::new(),
             compaction_runner: None,
-            compaction_summary: std::sync::Mutex::new(None),
+            compaction_output: Default::default(),
             interactive_failure_budget: false,
             persistent_retry_state: None,
             agent_definitions: Arc::new(crate::agents::AgentDefinitions::new()),

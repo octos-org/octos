@@ -23,7 +23,7 @@ use std::time::Duration;
 
 use octos_core::{Message, MessageRole};
 use octos_llm::context::{estimate_message_tokens, estimate_tokens};
-use octos_llm::{ChatConfig, LlmProvider};
+use octos_llm::{ChatConfig, LlmProvider, TokenUsage};
 use tracing::{debug, info, warn};
 
 use crate::prompt_context::{
@@ -749,8 +749,9 @@ fn files_section(messages: &[Message]) -> String {
     section
 }
 
-/// Six-section LLM summary of `messages`, capped to `budget_tokens`. Returns
-/// `None` (caller falls back to the extractive summary) on error, timeout,
+/// Six-section LLM summary of `messages`, capped to `budget_tokens`, with the
+/// call's token usage. Returns `None` (caller falls back to the extractive
+/// summary) on error, timeout,
 /// empty output, or off a multi-threaded runtime, where `block_in_place` is
 /// not hang-safe.
 pub fn llm_compaction_summary_with_budget(
@@ -758,7 +759,7 @@ pub fn llm_compaction_summary_with_budget(
     messages: &[Message],
     budget_tokens: u32,
     timeout: Duration,
-) -> Option<String> {
+) -> Option<(String, TokenUsage)> {
     if messages.is_empty() {
         return None;
     }
@@ -814,14 +815,33 @@ pub fn llm_compaction_summary_with_budget(
         "context compaction summary generated"
     );
     let summary = format!("{content}{}", files_section(messages));
-    Some(cap_summary_to_budget(
+    let summary = cap_summary_to_budget(
         &prepend_plan_block(
             summary,
             latest_plan_snapshot(messages),
             PLAN_SNAPSHOT_MAX_BYTES,
         ),
         budget_tokens,
-    ))
+    );
+    Some((summary, usage))
+}
+
+/// Add `usage` into `total`, component by component.
+pub fn add_token_usage(total: &mut TokenUsage, usage: &TokenUsage) {
+    total.input_tokens += usage.input_tokens;
+    total.output_tokens += usage.output_tokens;
+    total.reasoning_tokens += usage.reasoning_tokens;
+    total.cache_read_tokens += usage.cache_read_tokens;
+    total.cache_write_tokens += usage.cache_write_tokens;
+}
+
+/// What prompt preparation produced for the turn: the latest compaction
+/// summary (saved as an episode) and the summary calls' summed token usage.
+/// Transitional side channel until `prepare_prompt` returns it directly.
+#[derive(Debug, Default)]
+pub struct CompactionOutput {
+    pub summary: Option<String>,
+    pub usage: TokenUsage,
 }
 
 fn compaction_chat_config(model_max_output: u32, summary_budget: u32) -> ChatConfig {
@@ -927,10 +947,13 @@ pub fn raw_rounds_start(messages: &[Message], keep: usize) -> usize {
 /// Age every row before `end` that `is_protected` does not exempt: drop
 /// replayed reasoning and cut the tool output and long tool-call argument
 /// strings to their head and tail. The cuts are deterministic and
-/// idempotent. Returns the indices of the rows it changed.
+/// idempotent. `recallable`: the caller's runtime registers `recall` over a
+/// ledger of the full outputs, so the cut note may point to it. Returns the
+/// indices of the rows it changed.
 pub fn age_rows_before(
     messages: &mut [Message],
     end: usize,
+    recallable: bool,
     is_protected: impl Fn(usize) -> bool,
 ) -> Vec<usize> {
     let mut changed = Vec::new();
@@ -945,12 +968,19 @@ pub fn age_rows_before(
         if message.role == MessageRole::Tool
             && let Some(short) = shorten_for_context_pressure(&message.content)
         {
-            message.content = format!(
-                "{short}\n[context pressure: this earlier tool output was cut to its head and \
-                 tail; `recall` with tool_call_id \"{}\" returns the recorded output, or \
-                 repeat the call.]",
-                message.tool_call_id.as_deref().unwrap_or_default()
-            );
+            message.content = if recallable {
+                format!(
+                    "{short}\n[context pressure: this earlier tool output was cut to its head \
+                     and tail; `recall` with tool_call_id \"{}\" returns the recorded output, \
+                     or repeat the call.]",
+                    message.tool_call_id.as_deref().unwrap_or_default()
+                )
+            } else {
+                format!(
+                    "{short}\n[context pressure: this earlier tool output was cut to its head \
+                     and tail; repeat the call if you still need the full output.]"
+                )
+            };
             touched = true;
         }
         for call in message.tool_calls.iter_mut().flatten() {
@@ -972,6 +1002,7 @@ pub fn age_rows_before(
 pub fn age_tool_rows(
     messages: &mut [Message],
     soft_budget: usize,
+    recallable: bool,
     is_protected: impl Fn(usize) -> bool,
 ) -> Vec<usize> {
     if estimate_messages_tokens(messages) as usize <= soft_budget {
@@ -987,7 +1018,7 @@ pub fn age_tool_rows(
         return Vec::new();
     }
     let raw_from = raw_rounds_start(messages, rounds - aged_rounds);
-    age_rows_before(messages, raw_from, is_protected)
+    age_rows_before(messages, raw_from, recallable, is_protected)
 }
 
 /// Workspace-declared compaction settings for an agent without a
@@ -1069,8 +1100,9 @@ impl CompactionRunner {
 pub(crate) struct LocalPromptContext<'a> {
     pub(crate) provider: &'a Arc<dyn LlmProvider>,
     pub(crate) runner: Option<&'a CompactionRunner>,
-    /// Receives each produced summary so the loop can save it as an episode.
-    pub(crate) summary_out: &'a Mutex<Option<String>>,
+    /// Receives each produced summary (saved as an episode) and the summary
+    /// calls' usage (counted in the turn).
+    pub(crate) summary_out: &'a Mutex<CompactionOutput>,
 }
 
 impl LocalPromptContext<'_> {
@@ -1096,6 +1128,10 @@ impl LocalPromptContext<'_> {
                     SUMMARY_BUDGET_TOKENS,
                     Duration::from_secs(DEFAULT_LLM_COMPACTION_TIMEOUT_SECS),
                 )
+            })
+            .map(|(summary, usage)| {
+                add_token_usage(&mut self.output().usage, &usage);
+                summary
             })
             .unwrap_or_else(|| compact_messages(old, SUMMARY_BUDGET_TOKENS));
         if let Some(runner) = self.runner.filter(|runner| !runner.preserved.is_empty()) {
@@ -1133,11 +1169,14 @@ impl LocalPromptContext<'_> {
             messages_remaining = messages.len(),
             "compacted conversation history"
         );
-        *self
-            .summary_out
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(summary);
+        self.output().summary = Some(summary);
         true
+    }
+
+    fn output(&self) -> std::sync::MutexGuard<'_, CompactionOutput> {
+        self.summary_out
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 }
 
@@ -1149,8 +1188,13 @@ impl PromptContextManager for LocalPromptContext<'_> {
     ) -> Result<PromptContextReport, String> {
         let messages_before = messages.len();
         let threshold = self.threshold(request.context_window);
-        let aged =
-            !age_tool_rows(messages, AGING_SOFT_BUDGET_TOKENS.min(threshold), |_| false).is_empty();
+        let aged = !age_tool_rows(
+            messages,
+            AGING_SOFT_BUDGET_TOKENS.min(threshold),
+            false,
+            |_| false,
+        )
+        .is_empty();
         let mut compacted = false;
         if messages.len() > 1 + MIN_RECENT_MESSAGES
             && (request.phase == PromptContextPhase::Retry
@@ -1163,7 +1207,7 @@ impl PromptContextManager for LocalPromptContext<'_> {
         let hard_limit = (request.context_window as f64 * 0.8 / SAFETY_MARGIN) as u32;
         if estimate_messages_tokens(messages) > hard_limit {
             let raw_from = raw_rounds_start(messages, HARD_RAW_RECENT_ROUNDS);
-            compacted |= !age_rows_before(messages, raw_from, |_| false).is_empty();
+            compacted |= !age_rows_before(messages, raw_from, false, |_| false).is_empty();
         }
         if estimate_messages_tokens(messages) > hard_limit {
             let dropped = fallback_trim(messages, hard_limit);

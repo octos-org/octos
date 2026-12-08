@@ -80,7 +80,7 @@ use crate::stream_reporter::StreamResult;
 /// #2131: adapts the per-session `ContextManager` to the `RecallTool`'s
 /// ledger read-back trait, so an evicted tool output can be re-materialized by
 /// its `tool_call_id` without re-execution.
-struct SessionToolOutputLedger(Arc<StdMutex<ContextManager>>);
+pub(crate) struct SessionToolOutputLedger(pub(crate) Arc<StdMutex<ContextManager>>);
 
 impl octos_agent::tools::ToolOutputLedger for SessionToolOutputLedger {
     fn fetch(&self, tool_call_id: &str) -> Option<String> {
