@@ -557,12 +557,13 @@ pub(crate) enum ContextCompactionBudgetOutcome {
 pub(crate) struct CompactContextPolicy {
     pub(crate) policy_id: String,
     pub(crate) trigger: String,
-    /// Legacy item-count retention. Used only when `keep_recent_tokens` is
-    /// absent so old callers/tests and v1 behavior remain load-compatible.
+    /// Legacy item-count retention, kept so stored policies and retry
+    /// candidates still load; retention is by semantic blocks.
     pub(crate) keep_recent_items: usize,
-    /// Semantic compaction target for the raw retained tail. When present,
-    /// selection keeps complete semantic blocks and always preserves the
-    /// newest user turn plus everything after it.
+    /// Token target for the raw retained tail (default
+    /// `octos_agent::compaction::KEEP_RECENT_TOKENS`). Selection keeps
+    /// complete semantic blocks and always preserves the newest user turn
+    /// plus everything after it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) keep_recent_tokens: Option<usize>,
     /// Hard target for the complete installed projection (summary + retained
@@ -3979,6 +3980,11 @@ impl ContextManager {
         ))
     }
 
+    /// Retain complete semantic blocks: system instructions (when the policy
+    /// preserves them), the newest user request with everything after it, and
+    /// older closed blocks backwards while they fit in `keep_recent_tokens`
+    /// (default [`octos_agent::compaction::KEEP_RECENT_TOKENS`]). Returns the
+    /// retained items, their ids in projection order, and the dropped ids.
     fn compaction_replacement_items(
         &self,
         policy: &CompactContextPolicy,
@@ -3987,73 +3993,12 @@ impl ContextManager {
         Vec<TranscriptItemId>,
         Vec<TranscriptItemId>,
     ) {
-        if let Some(keep_recent_tokens) = policy.keep_recent_tokens {
-            return self.semantic_compaction_replacement_items(policy, keep_recent_tokens);
-        }
-
-        self.legacy_compaction_replacement_items(policy)
-    }
-
-    fn legacy_compaction_replacement_items(
-        &self,
-        policy: &CompactContextPolicy,
-    ) -> (
-        Vec<TranscriptItem>,
-        Vec<TranscriptItemId>,
-        Vec<TranscriptItemId>,
-    ) {
-        let mut retained = Vec::new();
-        let mut retained_ids = HashSet::new();
-        if policy.preserve_system_instructions {
-            for item in self
-                .items
-                .iter()
-                .filter(|item| matches!(item.kind, TranscriptItemKind::SystemInstruction { .. }))
-            {
-                retained_ids.insert(item.id.clone());
-                retained.push(item.clone());
-            }
-        }
-
-        let mut recent_start = self.items.len().saturating_sub(policy.keep_recent_items);
-        if policy.include_reasoning_in_budget {
-            // Legacy item retention must not leave half of an assistant
-            // message behind. Expand the cut to its complete semantic block.
-            let retained_tail: HashSet<_> = self
-                .items
-                .iter()
-                .skip(recent_start)
-                .map(|item| &item.id)
-                .collect();
-            for block in self.semantic_blocks() {
-                if block.item_ids.iter().any(|id| retained_tail.contains(id)) {
-                    if let Some(start) = self
-                        .items
-                        .iter()
-                        .position(|item| block.item_ids.contains(&item.id))
-                    {
-                        recent_start = recent_start.min(start);
-                    }
-                }
-            }
-        }
-        for item in self.items.iter().skip(recent_start) {
-            if retained_ids.insert(item.id.clone()) {
-                retained.push(item.clone());
-            }
-        }
-
-        let retained_item_ids = retained
-            .iter()
-            .map(|item| item.id.clone())
-            .collect::<Vec<_>>();
-        let dropped_item_ids = self
-            .items
-            .iter()
-            .filter(|item| !retained_ids.contains(&item.id))
-            .map(|item| item.id.clone())
-            .collect::<Vec<_>>();
-        (retained, retained_item_ids, dropped_item_ids)
+        self.semantic_compaction_replacement_items(
+            policy,
+            policy
+                .keep_recent_tokens
+                .unwrap_or(octos_agent::compaction::KEEP_RECENT_TOKENS),
+        )
     }
 
     fn semantic_compaction_replacement_items(
