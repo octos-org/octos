@@ -50,6 +50,9 @@ if os.path.isdir(KERNEL):
     deps = set(re.findall(r"^(octos-[\w-]+)\s*=", open(f"{KERNEL}/Cargo.toml").read(), re.M))
     if deps - {"octos-core", "octos-llm"}:
         errors.append(f"{KERNEL} may depend on octos-core and octos-llm only; found {sorted(deps)}")
+    for below in ("octos-core", "octos-llm"):
+        if "octos-kernel" in open(f"crates/{below}/Cargo.toml").read():
+            errors.append(f"crates/{below} is below the kernel and may not depend on it")
     code = [(os.path.join(d, n), line) for d, _, names in os.walk(f"{KERNEL}/src") for n in sorted(names)
             if n.endswith(".rs") for line in open(os.path.join(d, n)) if line.strip()]
     if len(code) > 3500:

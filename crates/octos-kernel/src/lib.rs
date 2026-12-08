@@ -98,6 +98,8 @@ pub enum TurnDecision {
     /// End the run now.
     End,
     /// Run one more turn even though the model asked for no tools.
+    /// The request then ends on an assistant message, which some providers
+    /// reject; a hook that asks for this should also queue a steering message.
     Continue,
 }
 

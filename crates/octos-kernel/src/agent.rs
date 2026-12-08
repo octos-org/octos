@@ -29,11 +29,17 @@ pub enum RunEnd {
     /// A hook ended the run, or every call of a tool batch asked to terminate.
     Stopped,
     Cancelled,
+    /// A model call or compaction failed; see [`RunOutcome::error`].
+    Failed,
 }
 
+/// What a run did. Usage and messages are reported on every ending, a failed
+/// run included, so nothing already spent or appended is lost.
 #[derive(Debug)]
 pub struct RunOutcome {
     pub end: RunEnd,
+    /// Set when `end` is [`RunEnd::Failed`].
+    pub error: Option<eyre::Report>,
     /// Tokens used by every model call of the run, compaction included.
     pub usage: TokenUsage,
     /// Messages the run appended, in order.
@@ -74,13 +80,31 @@ impl Agent {
         session: &mut Vec<Message>,
         prompts: Vec<Message>,
         cancel: &CancellationToken,
-    ) -> Result<RunOutcome> {
-        let specs: Vec<ToolSpec> = self.tools.iter().map(|tool| tool.spec()).collect();
+    ) -> RunOutcome {
         let mut out = RunOutcome {
             end: RunEnd::Done,
+            error: None,
             usage: TokenUsage::default(),
             messages: Vec::new(),
         };
+        match self.run_loop(session, prompts, cancel, &mut out).await {
+            Ok(end) => out.end = end,
+            Err(error) => {
+                out.end = RunEnd::Failed;
+                out.error = Some(error);
+            }
+        }
+        out
+    }
+
+    async fn run_loop(
+        &self,
+        session: &mut Vec<Message>,
+        prompts: Vec<Message>,
+        cancel: &CancellationToken,
+        out: &mut RunOutcome,
+    ) -> Result<RunEnd> {
+        let specs: Vec<ToolSpec> = self.tools.iter().map(|tool| tool.spec()).collect();
         let mut pending = prompts;
         pending.extend(self.steering().await);
         loop {
@@ -89,7 +113,7 @@ impl Agent {
             while more_tools || !pending.is_empty() {
                 self.emit(Event::TurnStart);
                 for message in pending.drain(..) {
-                    self.append(session, &mut out, message);
+                    self.append(session, out, message);
                 }
                 let compacted = self.compaction.run(&*self.provider, session, &specs);
                 if let Some(compacted) = compacted.await? {
@@ -103,14 +127,13 @@ impl Agent {
                 let streamed = self.stream(session, &specs, cancel, &mut out.usage).await?;
                 if streamed.cancelled {
                     if !streamed.message.content.is_empty() {
-                        self.append(session, &mut out, streamed.message);
+                        self.append(session, out, streamed.message);
                     }
-                    out.end = RunEnd::Cancelled;
-                    return Ok(out);
+                    return Ok(RunEnd::Cancelled);
                 }
                 let assistant = streamed.message;
                 let calls = assistant.tool_calls.clone().unwrap_or_default();
-                self.append(session, &mut out, assistant.clone());
+                self.append(session, out, assistant.clone());
 
                 let outputs = if streamed.stop == StopReason::MaxTokens {
                     // The reply was cut off, so the arguments may be truncated.
@@ -119,7 +142,7 @@ impl Agent {
                         .map(|call| self.refuse_truncated(call))
                         .collect()
                 } else {
-                    self.run_tools(&calls, &streamed.bad_arguments, cancel)
+                    self.run_tools(&specs, &calls, &streamed.bad_arguments, cancel)
                         .await
                 };
                 more_tools = !calls.is_empty() && !outputs.iter().all(|o| o.terminate);
@@ -133,7 +156,7 @@ impl Agent {
                         ..Message::user(output.content)
                     };
                     results.push(result.clone());
-                    self.append(session, &mut out, result);
+                    self.append(session, out, result);
                 }
 
                 let turn = Turn {
@@ -145,12 +168,10 @@ impl Agent {
                 let decision = self.after_turn(&turn).await;
                 self.emit(Event::TurnEnd);
                 if cancel.is_cancelled() {
-                    out.end = RunEnd::Cancelled;
-                    return Ok(out);
+                    return Ok(RunEnd::Cancelled);
                 }
                 if decision == TurnDecision::End || stopped_by_tools {
-                    out.end = RunEnd::Stopped;
-                    return Ok(out);
+                    return Ok(RunEnd::Stopped);
                 }
                 pending = self.steering().await;
                 continue_once =
@@ -158,7 +179,7 @@ impl Agent {
             }
             pending = self.follow_up().await;
             if pending.is_empty() && !continue_once {
-                return Ok(out);
+                return Ok(RunEnd::Done);
             }
         }
     }
@@ -227,10 +248,16 @@ impl Agent {
         let mut partial: BTreeMap<usize, (String, String, String, Option<serde_json::Value>)> =
             BTreeMap::new();
         let mut stop = StopReason::EndTurn;
+        // Providers report usage as a running total, so only the last one counts.
+        let mut last_usage = None;
+        let mut failure = None;
         loop {
             let event = tokio::select! {
                 biased;
-                _ = cancel.cancelled() => return Ok(Streamed::cancelled(text)),
+                _ = cancel.cancelled() => {
+                    add_usage(usage, &last_usage.unwrap_or_default());
+                    return Ok(Streamed::cancelled(text));
+                }
                 event = stream.next() => event,
             };
             match event {
@@ -261,11 +288,19 @@ impl Agent {
                 Some(StreamEvent::ToolCallMetadata { index, metadata }) => {
                     partial.entry(index).or_default().3 = Some(metadata);
                 }
-                Some(StreamEvent::Usage(delta)) => add_usage(usage, &delta),
+                Some(StreamEvent::Usage(total)) => last_usage = Some(total),
                 Some(StreamEvent::Done(reason)) => stop = reason,
-                Some(StreamEvent::Error(error)) => return Err(eyre!(error)),
+                Some(StreamEvent::Error(error)) => {
+                    failure = Some(eyre!(error));
+                    break;
+                }
                 Some(StreamEvent::ProviderIndex(_)) => {}
             }
+        }
+
+        add_usage(usage, &last_usage.unwrap_or_default());
+        if let Some(failure) = failure {
+            return Err(failure);
         }
 
         let mut bad_arguments = HashMap::new();
@@ -309,29 +344,32 @@ impl Agent {
     /// Run a batch of tool calls; outputs come back in call order.
     async fn run_tools(
         &self,
+        specs: &[ToolSpec],
         calls: &[ToolCall],
         bad_arguments: &HashMap<String, String>,
         cancel: &CancellationToken,
     ) -> Vec<ToolOutput> {
-        let sequential = calls
-            .iter()
-            .any(|call| self.tool(&call.name).is_some_and(|tool| tool.sequential()));
+        let sequential = calls.iter().any(|call| {
+            self.tool(specs, &call.name)
+                .is_some_and(|tool| tool.sequential())
+        });
         if sequential {
             let mut outputs = Vec::with_capacity(calls.len());
             for call in calls {
-                outputs.push(self.run_tool(call, bad_arguments, cancel).await);
+                outputs.push(self.run_tool(specs, call, bad_arguments, cancel).await);
             }
             outputs
         } else {
             let runs = calls
                 .iter()
-                .map(|call| self.run_tool(call, bad_arguments, cancel));
+                .map(|call| self.run_tool(specs, call, bad_arguments, cancel));
             futures::future::join_all(runs).await
         }
     }
 
     async fn run_tool(
         &self,
+        specs: &[ToolSpec],
         call: &ToolCall,
         bad_arguments: &HashMap<String, String>,
         cancel: &CancellationToken,
@@ -342,7 +380,7 @@ impl Agent {
                 "Tool call \"{}\" was not executed: its arguments are not valid JSON ({error}).",
                 call.name
             ))
-        } else if let Some(tool) = self.tool(&call.name) {
+        } else if let Some(tool) = self.tool(specs, &call.name) {
             match self.before_tool_call(call).await {
                 Some(answered) => answered,
                 None if cancel.is_cancelled() => ToolOutput::error("Operation aborted"),
@@ -387,8 +425,10 @@ impl Agent {
         None
     }
 
-    fn tool(&self, name: &str) -> Option<&Arc<dyn Tool>> {
-        self.tools.iter().find(|tool| tool.spec().name == name)
+    /// `specs` are the specs of `self.tools`, in the same order.
+    fn tool(&self, specs: &[ToolSpec], name: &str) -> Option<&Arc<dyn Tool>> {
+        let index = specs.iter().position(|spec| spec.name == name)?;
+        self.tools.get(index)
     }
 }
 

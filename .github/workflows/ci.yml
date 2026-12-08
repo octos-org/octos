@@ -250,6 +250,8 @@ jobs:
             .github
             scripts/ci-budget-check.py
             crates/octos-kernel
+            crates/octos-core/Cargo.toml
+            crates/octos-llm/Cargo.toml
           sparse-checkout-cone-mode: false
       - name: CI budget and PR rules (docs/CI_POLICY.md)
         if: always()
