@@ -78,7 +78,7 @@ fn config_for_fallback(
     Ok(fallback_config)
 }
 
-// Match the factory's default/protocol roots and registry migration, so an
+// Match the factory's default/protocol roots, so an
 // omitted URL and its explicit default still identify the same credential.
 fn credential_endpoint(
     entry: Option<&octos_llm::registry::ProviderEntry>,
@@ -98,18 +98,7 @@ fn credential_endpoint(
             _ => entry.default_base_url,
         }
     })?;
-    let migrated = if matches!(api_type, Some("anthropic" | "responses" | "responses_ws")) {
-        None
-    } else {
-        entry.and_then(|entry| octos_llm::registry::migrated_lane_base_url(entry, root))
-    };
-    Some(
-        migrated
-            .as_deref()
-            .unwrap_or(root)
-            .trim_end_matches('/')
-            .into(),
-    )
+    Some(root.trim_end_matches('/').into())
 }
 
 /// #2142: wrap a freshly-created (probe-wrapped) provider in the operator's

@@ -380,7 +380,7 @@ Octos supports 18 LLM provider families out of the box. Cloud providers require 
 4. Create a new API key
 5. Copy the key
 6. Set it: `export ZAI_API_KEY="your-key"`
-7. Note: the `zai` (`api.z.ai/api/paas/v4`) and `zai-coding` (`api.z.ai/api/coding/paas/v4`) lanes speak OpenAI Chat Completions, the only Z.AI protocol that reports prompt-cache hits. A saved `base_url` of `https://api.z.ai/api/anthropic` is migrated to the lane's OpenAI-compatible root with a warning; set `api_type: "anthropic"` to keep the (uncached) Anthropic Messages protocol
+7. Note: the `zai` (`api.z.ai/api/paas/v4`) and `zai-coding` (`api.z.ai/api/coding/paas/v4`) lanes speak OpenAI Chat Completions, the only Z.AI protocol that reports prompt-cache hits. A saved `base_url` is used verbatim, so remove an old `https://api.z.ai/api/anthropic` value; set `api_type: "anthropic"` to keep the (uncached) Anthropic Messages protocol
 
 **Nvidia NIM:**
 1. Go to [Nvidia NIM](https://build.nvidia.com/)
