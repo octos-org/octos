@@ -80,7 +80,7 @@ use crate::stream_reporter::StreamResult;
 /// #2131: adapts the per-session `ContextManager` to the `RecallTool`'s
 /// ledger read-back trait, so an evicted tool output can be re-materialized by
 /// its `tool_call_id` without re-execution.
-struct SessionToolOutputLedger(Arc<StdMutex<ContextManager>>);
+pub(crate) struct SessionToolOutputLedger(pub(crate) Arc<StdMutex<ContextManager>>);
 
 impl octos_agent::tools::ToolOutputLedger for SessionToolOutputLedger {
     fn fetch(&self, tool_call_id: &str) -> Option<String> {
@@ -3063,7 +3063,6 @@ pub struct ActorFactory {
     pub cron_service: Option<Arc<octos_bus::CronService>>,
     pub tool_registry_factory: Arc<SnapshotToolRegistryFactory>,
     pub pipeline_factory: Option<Arc<dyn PipelineToolFactory + Send + Sync>>,
-    pub max_history: Arc<std::sync::atomic::AtomicUsize>,
     pub idle_timeout: Duration,
     pub session_timeout: Duration,
     pub shutdown: Arc<AtomicBool>,
@@ -5677,7 +5676,7 @@ impl SessionActor {
         // immediately enqueue another goal turn ahead of pending user
         // input.
         let idle_state = crate::autonomy::goal_loop_runtime::RuntimeIdleState::idle()
-            .with_user_input_pending(!self.inbox.is_empty());
+            .with_user_input_pending(!self.deferred.is_empty() || !self.inbox.is_empty());
         let _ =
             orchestrator.maybe_enqueue_goal_after_turn(&self.session_key, profile_id, idle_state);
     }
@@ -7794,26 +7793,25 @@ impl SessionActor {
             // RFC-3 (#1292): innermost task-local is the lane scope so
             // each agent-loop iteration's chat() call sees both the
             // lane filter and the failover-routing context.
-            let result = octos_llm::with_router_context(
-                octos_llm::RouterContext {
+            let result = crate::runtime::TurnScopes {
+                router: Some(octos_llm::RouterContext {
                     session_id: Some(router_session_id),
                     turn_id: router_turn_id,
-                },
-                octos_llm::with_lane_context(
-                    lane_ctx,
-                    crate::runtime::model_spend::run_with_timeout(
-                        billing,
-                        session_timeout,
-                        agent.process_message_tracked_with_attachments(
-                            &content,
-                            &history_for_agent,
-                            media,
-                            attachments,
-                            std::sync::Arc::clone(&tracker),
-                        ),
-                    ),
+                }),
+                lane: Some(lane_ctx),
+                ..Default::default()
+            }
+            .run(crate::runtime::model_spend::run_with_timeout(
+                billing,
+                session_timeout,
+                agent.process_message_tracked_with_attachments(
+                    &content,
+                    &history_for_agent,
+                    media,
+                    attachments,
+                    std::sync::Arc::clone(&tracker),
                 ),
-            )
+            ))
             .await;
             eprintln!(
                 "[DEBUG] agent_task finished in {}ms, ok={}",
@@ -8338,27 +8336,28 @@ impl SessionActor {
         let _in_flight_heartbeat = AbortOnDrop(in_flight_heartbeat);
 
         let llm_start = Instant::now();
-        let result = octos_llm::with_router_context(
-            octos_llm::RouterContext {
+        let result = crate::runtime::TurnScopes {
+            router: Some(octos_llm::RouterContext {
                 session_id: Some(self.session_key.to_string()),
                 turn_id: client_message_id.clone(),
-            },
-            crate::runtime::model_spend::run_with_timeout(
-                self.spend_for_turn(&inbound),
-                self.session_timeout,
-                self.agent.process_message_tracked_with_attachments(
-                    &inbound.content,
-                    &history,
-                    image_media,
-                    self.build_turn_attachment_context(
-                        attachment_media,
-                        attachment_prompt,
-                        Self::inbound_live_video(&inbound),
-                    ),
-                    std::sync::Arc::clone(&token_tracker),
+            }),
+            ..Default::default()
+        }
+        .run(crate::runtime::model_spend::run_with_timeout(
+            self.spend_for_turn(&inbound),
+            self.session_timeout,
+            self.agent.process_message_tracked_with_attachments(
+                &inbound.content,
+                &history,
+                image_media,
+                self.build_turn_attachment_context(
+                    attachment_media,
+                    attachment_prompt,
+                    Self::inbound_live_video(&inbound),
                 ),
+                std::sync::Arc::clone(&token_tracker),
             ),
-        )
+        ))
         .await;
         let llm_latency = llm_start.elapsed();
         eprintln!(

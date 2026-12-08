@@ -1244,7 +1244,7 @@ Loaded from `.octos/config.json` (local) or `~/.config/octos/config.json` (globa
 
 Polls every 5 seconds. SHA-256 hash comparison of file contents.
 
-**Hot-reloadable**: system_prompt, max_history (applied live).
+**Hot-reloadable**: system_prompt (applied live).
 
 **Restart-required**: provider, model, base_url, api_key_env, sandbox, mcp_servers, hooks, gateway.queue_mode, channels.
 

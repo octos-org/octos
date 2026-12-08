@@ -1501,6 +1501,12 @@ pub fn write_cron_json_atomic(store_path: &Path, json: &str) -> Result<()> {
         std::process::id(),
         CRON_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
     ));
+    // #2005 — fsync the temp file BEFORE the rename, and the directory AFTER.
+    // The rename was already atomic, but not DURABLE: a hard power loss could
+    // leave a zero-length / truncated `cron.json`, which is exactly the input
+    // that used to make the service start with no jobs and then overwrite the
+    // real ones. Mirrors the pattern already used by
+    // `octos-cli::autonomy::supervisor_store` and `octos-memory::memory_store`.
     crate::session::write_json_atomic_durable(store_path, &tmp_path, json, "cron store")
 }
 

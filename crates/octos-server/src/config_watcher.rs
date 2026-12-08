@@ -15,10 +15,7 @@ use crate::profiles::{ProfileConfig, UserProfile, merge_profile_defaults};
 #[derive(Debug, Clone)]
 pub enum ConfigChange {
     /// Fields that can be applied without restart.
-    HotReload {
-        system_prompt: Option<String>,
-        max_history: Option<usize>,
-    },
+    HotReload { system_prompt: Option<String> },
     /// Fields changed that require a restart. Log warning only.
     RestartRequired(Vec<String>),
 }
@@ -237,7 +234,6 @@ impl ConfigWatcher {
         let old = &self.last_config;
         let mut restart_fields = Vec::new();
         let mut hot_prompt = None;
-        let mut hot_history = None;
         let mut has_hot = false;
 
         // Provider/model changes are hot-reloadable (switch_model tool does
@@ -296,13 +292,6 @@ impl ConfigWatcher {
             has_hot = true;
         }
 
-        let old_hist = old_gw.map(|g| g.max_history);
-        let new_hist = new_gw.map(|g| g.max_history);
-        if old_hist != new_hist {
-            hot_history = new_hist;
-            has_hot = true;
-        }
-
         // Channels are restart-required for now
         let old_channels = old_gw.map(|g| &g.channels);
         let new_channels = new_gw.map(|g| &g.channels);
@@ -324,7 +313,6 @@ impl ConfigWatcher {
             info!("Hot-reloading config changes");
             let _ = self.tx.send(Some(ConfigChange::HotReload {
                 system_prompt: hot_prompt,
-                max_history: hot_history,
             }));
         }
     }

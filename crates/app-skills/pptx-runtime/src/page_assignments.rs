@@ -249,6 +249,7 @@ pub(crate) fn start(ctx: &Context, request: &Value) -> Result<Value> {
             ".octos/continuation.json",
             ".octos/iteration-evidence.json",
             ".octos/pptx-evidence-history.json",
+            crate::qa::HISTORY,
             ".octos/continuation-state.json",
             review_routes::PLAN_PATH,
             page_gate::PLAN,

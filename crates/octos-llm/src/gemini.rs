@@ -98,6 +98,7 @@ impl GeminiProvider {
             stream_client,
             auth,
             model: model.into(),
+            // Unused in Vertex mode (endpoint is computed), kept for metadata.
             base_url: STUDIO_BASE_URL.to_string(),
         }
     }
@@ -267,6 +268,9 @@ impl GeminiProvider {
         let request = self.build_request(messages, tools, config)?;
         let url = self.build_url(streaming);
         let mut req = if streaming {
+            // Stream client: no total timeout, so a long healthy generation is not
+            // cut off. Stalls are bounded by the client's per-read timeout and the
+            // agent's stream-timeout guards (see build_streaming_http_client).
             self.stream_client.post(&url)
         } else {
             self.client
@@ -718,6 +722,8 @@ fn build_user_parts(msg: &Message, scope_root: Option<&std::path::Path>) -> Vec<
             let encoded = if vision::is_image(path) {
                 vision::encode_image(path, scope_root).ok()
             } else if vision::is_video(path) {
+                // Gemini takes video the same way it takes images: inline data with
+                // the container's MIME type.
                 vision::encode_video(path, scope_root).ok()
             } else {
                 None
@@ -997,6 +1003,8 @@ fn map_gemini_finish_reason(
             StopReason::ContentFiltered
         }
         Some("MALFORMED_FUNCTION_CALL") => {
+            // Gemini sometimes fails to format tool calls properly.
+            // Treat as empty response so the retry logic picks it up.
             let suffix = if streaming { " (streaming)" } else { "" };
             tracing::warn!("Gemini returned MALFORMED_FUNCTION_CALL{suffix}");
             StopReason::EndTurn

@@ -1000,7 +1000,7 @@ JSON 持久化位于 `.octos/cron.json`。
 
 每 5 秒轮询。通过文件内容的 SHA-256 哈希比较。
 
-**可热重载**：system_prompt、max_history（实时生效）。
+**可热重载**：system_prompt（实时生效）。
 
 **需要重启**：provider、model、base_url、api_key_env、sandbox、mcp_servers、hooks、gateway.queue_mode、channels。
 
@@ -1187,7 +1187,7 @@ crates/
 
 ### 数据安全
 
-- 工具输出清理（`sanitize.rs`）：剥离 base64 数据 URI、长十六进制字符串（64+ 字符），以及**凭据脱敏** — 7 个正则表达式覆盖 OpenAI（`sk-...`）、Anthropic（`sk-ant-...`）、AWS（`AKIA...`）、GitHub（`ghp_/gho_/ghs_/ghr_/github_pat_...`）、GitLab（`glpat-...`）、Bearer token 和通用 `password`/`api_key` 赋值
+- 工具输出清理（`sanitize.rs`）：剥离 base64 数据 URI、长十六进制字符串（64+ 字符），以及**凭据脱敏**：调用 `octos_core::secret_redaction` 的代码安全模式（`redact_secret_tokens_in_text`），替换为 `[REDACTED]`。覆盖各类 token 形态（OpenAI/Anthropic `sk-`、AWS `AKIA`/`ASIA` 与 secret key、GitHub、GitLab、Slack、JWT）、PEM 私钥、URL 中的密码、cookie 和 `Authorization`/`Bearer` 凭据。`password`/`api_key` 一类赋值在以下情况脱敏：值是带引号的字面量或 `NAME=value` 环境变量行且不少于 8 个字符，或不带引号、不少于 8 个字符且全为数字或字母数字混合；`token: String` 这类代码保持原样
 - 通过 `truncate_utf8()` 在所有工具输出和邮件正文中实现 UTF-8 安全截断
 - 通过百分号编码文件名 + 截断时的哈希后缀防止会话文件冲突
 - 会话文件按 8 MiB 滚动分段，加载上限为 `OCTOS_SESSION_LOAD_BUDGET_BYTES`（32 MiB），防止超大历史导致 OOM

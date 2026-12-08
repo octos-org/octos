@@ -42,13 +42,15 @@ impl Agent {
         }
     }
 
-    /// The summary of the most recent local compaction, handed out once so
-    /// the loop can save it as a searchable episode (#1587).
-    pub(super) fn take_compaction_summary(&self) -> Option<String> {
-        self.compaction_summary
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .take()
+    /// The latest compaction summary (saved as a searchable episode, #1587)
+    /// and the summary calls' usage, handed out once.
+    pub(super) fn take_compaction_output(&self) -> crate::compaction::CompactionOutput {
+        std::mem::take(
+            &mut *self
+                .compaction_output
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+        )
     }
 
     /// The single prompt-preparation point before every model call. Session
@@ -64,7 +66,7 @@ impl Agent {
         let local = LocalPromptContext {
             provider: &self.llm,
             runner: self.compaction_runner.as_deref(),
-            summary_out: &self.compaction_summary,
+            summary_out: &self.compaction_output,
         };
         let manager: &dyn PromptContextManager = match self.prompt_context_manager.as_deref() {
             Some(bridge) => bridge,
@@ -103,6 +105,15 @@ impl Agent {
                 );
             }
         }
+        // A bridge's own summary calls join the local ones for the turn.
+        crate::compaction::add_token_usage(
+            &mut self
+                .compaction_output
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .usage,
+            &manager.take_compaction_usage(),
+        );
         // A bridge may mutate before returning an error. Conversely,
         // prompt_replaced alone can be a no-op or append-only projection.
         self.invalidate_removed_tool_results(visible_tool_results, messages);

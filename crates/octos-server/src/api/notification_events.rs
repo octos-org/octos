@@ -30,6 +30,7 @@ struct Watch {
     cron: Option<(String, String)>,
     cron_run: Option<(Arc<octos_bus::CronService>, String)>,
     contracts: Arc<UiProtocolContractStores>,
+    team_workspace: Option<(Arc<super::team_auth::TeamRuntime>, String)>,
 }
 
 /// Dropping the run (including cancellation) releases its admission stamp.
@@ -94,14 +95,21 @@ impl NotificationEvents {
             .unwrap_or_else(|e| e.into_inner())
             .get(&data_dir.join("notification-outbox.redb"))
             .cloned();
-        let Some(outbox) = outbox else {
-            return Ok(None);
-        };
         let cwd = super::ui_protocol_transport::session_workspace_root_for_profile(
             state.server_runtime(),
             Some(profile),
             session,
         );
+        let team_workspace = cwd.as_deref().and_then(|root| {
+            state.team_workspaces.as_ref().and_then(|team| {
+                team.store()
+                    .workspace_for_path(root)
+                    .map(|ws_id| (team.clone(), ws_id))
+            })
+        });
+        if outbox.is_none() && team_workspace.is_none() {
+            return Ok(None);
+        }
         let session_ref =
             workspace_registry::admitted_session_ref(data_dir, profile, session, cwd.as_deref())?;
         let session_source = session_ref
@@ -113,11 +121,12 @@ impl NotificationEvents {
         Ok(Some(PreparedWatch {
             key: (session.clone(), turn.clone()),
             watch: Arc::new(Watch {
-                outbox: Some(outbox),
+                outbox,
                 session: session_source,
                 cron: None,
                 cron_run: None,
                 contracts: contracts.clone(),
+                team_workspace,
             }),
         }))
     }
@@ -157,6 +166,7 @@ impl NotificationEvents {
                         cron: None,
                         cron_run: None,
                         contracts: contracts.clone(),
+                        team_workspace: None,
                     }),
                 },
                 None => return Ok(None),
@@ -241,9 +251,9 @@ impl NotificationEvents {
                 tracing::warn!(%failure, %run_id, "cannot persist terminal cron outcome");
             }
         }
-        let Some(outbox) = &watch.outbox else {
+        if watch.outbox.is_none() && watch.team_workspace.is_none() {
             return Ok(());
-        };
+        }
         if interrupted || notification.topic().is_some() {
             return Ok(());
         }
@@ -276,9 +286,32 @@ impl NotificationEvents {
         let now = Utc::now();
         if let Some((source, _)) = &watch.session {
             let group = approval.and_then(|id| watch.contracts.approvals.group(id));
-            outbox.enqueue(source, event.clone(), now, group)?;
+            if let (Some(group), Some((team, team_ws_id))) = (&group, &watch.team_workspace) {
+                if let Ok(accounts) = team.store().active_writable_accounts(team_ws_id) {
+                    let targets: Vec<_> = {
+                        let guard = self.targets.lock().unwrap_or_else(|e| e.into_inner());
+                        guard
+                            .values()
+                            .filter(|t| {
+                                t.recipient.available()
+                                    && accounts.iter().any(|(uid, _)| uid == &t.profile)
+                            })
+                            .cloned()
+                            .collect()
+                    };
+                    for target in targets {
+                        let mut routed = group.clone();
+                        routed.destination_id = target.info.id.clone();
+                        let _ = target
+                            .outbox
+                            .enqueue(source, event.clone(), now, Some(routed));
+                    }
+                }
+            } else if let Some(outbox) = &watch.outbox {
+                outbox.enqueue(source, event.clone(), now, group)?;
+            }
         }
-        if let Some((job, occurrence)) = &watch.cron {
+        if let (Some(outbox), Some((job, occurrence))) = (&watch.outbox, &watch.cron) {
             let mut cron = event;
             match cron.kind {
                 EventKind::ApprovalRequested => {}
@@ -364,6 +397,14 @@ impl NotificationEvents {
         }
     }
 
+    pub(crate) fn target(&self, id: &str) -> Option<Arc<DestinationBinding>> {
+        self.targets
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(id)
+            .cloned()
+    }
+
     pub(crate) fn targets(&self, profile: &str, owner_key: &str) -> Vec<Arc<DestinationBinding>> {
         let mut targets: Vec<_> = self
             .targets
@@ -422,6 +463,56 @@ impl NotificationEvents {
     }
 }
 
+pub(super) fn group_team_workspace(
+    state: &AppState,
+    binding: &octos_store::im_group_bindings::Binding,
+) -> Option<(Arc<super::team_auth::TeamRuntime>, String)> {
+    let team = state.team_workspaces.as_ref()?;
+    let root = workspace_registry::get_workspace(
+        state,
+        &binding.workspace.profile,
+        &binding.workspace.workspace_id,
+    )
+    .ok()?;
+    let ws_id = team
+        .store()
+        .workspace_for_path(Path::new(&root.canonical_path))?;
+    Some((team.clone(), ws_id))
+}
+
+pub(super) fn team_profile_can_write(
+    state: &AppState,
+    team: &super::team_auth::TeamRuntime,
+    team_ws_id: &str,
+    profile: &str,
+) -> bool {
+    let Some(user) = state
+        .user_store
+        .as_ref()
+        .and_then(|users| users.get(profile).ok().flatten())
+    else {
+        return false;
+    };
+    team.store()
+        .resolve_grant(&user.id, user.created_at.timestamp_millis(), team_ws_id)
+        .ok()
+        .flatten()
+        .is_some_and(|grant| grant.seat.can_write())
+}
+
+pub(super) fn team_group_driver_current(
+    state: &AppState,
+    team: &super::team_auth::TeamRuntime,
+    team_ws_id: &str,
+    binding: &octos_store::im_group_bindings::Binding,
+    sender_id: &str,
+) -> bool {
+    binding
+        .member_users
+        .get(sender_id)
+        .is_some_and(|user_id| team_profile_can_write(state, team, team_ws_id, user_id))
+}
+
 pub(super) async fn group_approval_binding(
     state: &AppState,
     ledger: &UiProtocolLedger,
@@ -433,9 +524,20 @@ pub(super) async fn group_approval_binding(
         .ok()?
         .current(&group.group, &group.claim)
         .ok()??;
-    (binding.destination.id == group.destination_id
-        && owner_key(state, &binding.workspace.profile).ok()? == binding.workspace.owner)
-        .then_some(binding)
+    if owner_key(state, &binding.workspace.profile).ok()? != binding.workspace.owner {
+        return None;
+    }
+    if let Some((team, team_ws_id)) = group_team_workspace(state, &binding) {
+        return team_group_driver_current(
+            state,
+            &team,
+            &team_ws_id,
+            &binding,
+            &group.claim.sender_id,
+        )
+        .then_some(binding);
+    }
+    (binding.destination.id == group.destination_id).then_some(binding)
 }
 
 pub(super) async fn group_delivery_current(
@@ -462,6 +564,17 @@ pub(super) async fn group_delivery_current(
         .contracts
         .approvals
         .group(&octos_ui_protocol::ui_protocol::ApprovalId(id));
+    if let Some((team, team_ws_id)) = group_team_workspace(state, &binding) {
+        let Some(target) = ledger.notifications.target(&delivery.destination_id) else {
+            return false;
+        };
+        return pending
+            .as_ref()
+            .is_some_and(|p| p.group == group.group && p.claim == group.claim)
+            && target.recipient.available()
+            && owner_key(state, &target.profile).is_ok_and(|cur| cur == target.owner_key)
+            && team_profile_can_write(state, &team, &team_ws_id, &target.profile);
+    }
     pending.as_ref() == Some(group)
         && ledger
             .notifications
