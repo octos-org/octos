@@ -16,6 +16,7 @@ members = [
     "crates/octos-kernel",
     "crates/octos-agent",
     "crates/octos-ext-peers",
+    "crates/octos-ext-voice",
     "crates/octos-bus",
     "crates/octos-workflows",
     "crates/octos-store",
@@ -60,6 +61,7 @@ octos-llm = { path = "crates/octos-llm" }
 octos-kernel = { path = "crates/octos-kernel" }
 octos-agent = { path = "crates/octos-agent" }
 octos-ext-peers = { path = "crates/octos-ext-peers" }
+octos-ext-voice = { path = "crates/octos-ext-voice" }
 octos-bus = { path = "crates/octos-bus" }
 octos-workflows = { path = "crates/octos-workflows" }
 octos-store = { path = "crates/octos-store" }
