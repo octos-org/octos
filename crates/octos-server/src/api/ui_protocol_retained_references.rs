@@ -354,7 +354,7 @@ fn read_references<F: Fn(&UiProtocolLedgerEvent) -> bool>(
                 continue;
             }
             match parse_ledger_disk_record(line) {
-                Ok(ParsedLedgerDiskRecord::Record(record)) if record.v == LEDGER_DISK_VERSION => {
+                Ok(record) if record.v == LEDGER_DISK_VERSION => {
                     references.push(
                         record.seq,
                         &record.event,
@@ -362,8 +362,6 @@ fn read_references<F: Fn(&UiProtocolLedgerEvent) -> bool>(
                         record.external_prompt,
                     )?;
                 }
-                Ok(ParsedLedgerDiskRecord::LegacyMessagePersisted { v, .. })
-                    if v == LEDGER_DISK_VERSION => {}
                 _ => return Err(hydrate_references_error("invalid_record", None)),
             }
         }

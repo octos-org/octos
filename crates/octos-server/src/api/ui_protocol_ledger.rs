@@ -143,22 +143,11 @@ impl LedgerConfig {
 
 /// Anything that can sit in the ledger ring.
 ///
-/// Serialized AND deserialized with an outer `record_kind` tag (the
-/// derived impls). The earlier name `"envelope"` collided with
-/// `EnvelopeNotification.envelope` once internally-tagged `UiNotification`
-/// flattened its variant data alongside the outer tag — serde produced two
-/// `"envelope"` keys in the same object and rejected the record on replay
-/// (`duplicate field 'envelope'`, #1358). `record_kind` is disjoint from
-/// every flattened inner field name on both branches, so it is the
-/// canonical on-disk tag going forward.
-///
-/// Back-compat for the *pre-#1358* `envelope` tag is handled NOT here but
-/// at the read site (see [`LegacyLedgerDiskRecord`] and
-/// `read_session_disk_snapshot`). Both the canonical and legacy parses are
-/// DERIVED (`#[serde(tag = …)]`), so both stay STRICT: genuine duplicate
-/// keys (`record_kind` / `kind` / `session_id` / payload fields) still
-/// produce serde's `duplicate field …` error rather than being silently
-/// collapsed last-wins by a `serde_json::Value` round-trip.
+/// Serialized and deserialized strictly with derived
+/// `#[serde(tag = "record_kind", rename_all = "snake_case")]`. `record_kind`
+/// is disjoint from every flattened inner field name on both branches, and
+/// derived deserialization rejects duplicate keys rather than silently
+/// collapsing them last-wins.
 // Both variants hold their full wire payload by value so a ledger record
 // round-trips through serde without an extra indirection; records are
 // appended/replayed, never matched in a hot loop, so the size difference
@@ -318,145 +307,10 @@ struct SessionSnapshotFile {
 const SESSION_SNAPSHOT_VERSION: u32 = 1;
 const SESSION_SNAPSHOT_FILE_NAME: &str = "snapshot.json";
 
-/// Result of parsing one disk line. A pre-Stage-5 persisted-message record
-/// has no representation in the v2-only core enum, so it is explicitly
-/// surfaced as a skipped legacy row rather than being mis-routed as a live
-/// notification or treated as a fatal replay error.
-#[derive(Debug)]
-// This is a short-lived parse result; boxing `Record` would allocate once per
-// recovered ledger line, so retain the stack representation used by the
-// canonical record decoder.
-#[allow(clippy::large_enum_variant)]
-enum ParsedLedgerDiskRecord {
-    Record(LedgerDiskRecord),
-    LegacyMessagePersisted { v: u32, seq: u64 },
-}
-
-/// Minimal, derived decoder used only to recognize an on-disk legacy
-/// `message_persisted` notification after the canonical decoder rejects its
-/// removed inner variant. Keeping this typed (rather than probing through a
-/// `serde_json::Value`) preserves serde's duplicate-field checks for the
-/// discriminator fields that establish the record's identity.
-#[derive(Debug, Deserialize)]
-struct LegacyMessagePersistedDiskRecord {
-    v: u32,
-    seq: u64,
-    #[serde(rename = "event")]
-    _event: LegacyMessagePersistedLedgerEvent,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(tag = "record_kind", rename_all = "snake_case")]
-enum LegacyMessagePersistedLedgerEvent {
-    Notification(LegacyMessagePersistedNotification),
-}
-
-#[derive(Debug, Deserialize)]
-struct LegacyMessagePersistedNotification {
-    #[serde(rename = "kind")]
-    _kind: LegacyMessagePersistedKind,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "snake_case")]
-enum LegacyMessagePersistedKind {
-    MessagePersisted,
-}
-
-#[derive(Debug, Deserialize)]
-struct LegacyTaggedMessagePersistedDiskRecord {
-    v: u32,
-    seq: u64,
-    #[serde(rename = "event")]
-    _event: LegacyTaggedMessagePersistedLedgerEvent,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(tag = "envelope", rename_all = "snake_case")]
-enum LegacyTaggedMessagePersistedLedgerEvent {
-    Notification(LegacyMessagePersistedNotification),
-}
-
-/// Back-compat read shim for records written by the *pre-#1358* binary,
-/// whose `event` carried the outer discriminator under the legacy tag key
-/// `envelope` (renamed to `record_kind` in #1358 with no alias). Mirrors
-/// [`LedgerDiskRecord`] exactly except the inner event enum is tagged
-/// `envelope` instead of `record_kind`.
-///
-/// This is a DERIVED `Deserialize`, so it is just as STRICT as the
-/// canonical parse — duplicate `envelope` / `kind` / `session_id` /
-/// payload keys still error with serde's `duplicate field …`. There is no
-/// `serde_json::Value` round-trip anywhere on the read path, so duplicate
-/// keys are never silently collapsed last-wins.
-///
-/// LIMITATION (Step 0 finding, #1358): this shim CANNOT represent the
-/// legacy `UiNotification::Envelope` variant. Pre-#1358, the outer tag was
-/// `envelope` AND `EnvelopeNotification` carries a nested `envelope`
-/// OBJECT field, so internally-tagged flattening emitted TWO `envelope`
-/// keys in the same object — `duplicate field 'envelope'`. Those records
-/// were duplicate-key garbage on disk and were NEVER cleanly readable
-/// (that is precisely the bug #1358 fixed by renaming the outer tag).
-/// Recovering them is inherently impossible; the legacy shim's derived
-/// parse rejects them on the duplicate `envelope` key, so they fail
-/// gracefully and are counted in the per-file skip aggregate. This is NOT
-/// a regression — they had no clean prior representation.
-#[derive(Debug, Deserialize)]
-struct LegacyLedgerDiskRecord {
-    v: u32,
-    seq: u64,
-    event: LegacyUiProtocolLedgerEvent,
-}
-
-/// Legacy `envelope`-tagged twin of [`UiProtocolLedgerEvent`]. Derived
-/// (strict) — see [`LegacyLedgerDiskRecord`].
-#[derive(Debug, Deserialize)]
-// Mirrors `UiProtocolLedgerEvent`'s own variant sizing; this internal
-// shim is immediately converted into the canonical enum, so boxing would
-// only churn an allocation. The public enum carries the same (pre-existing)
-// profile.
-#[allow(clippy::large_enum_variant)]
-#[serde(tag = "envelope", rename_all = "snake_case")]
-enum LegacyUiProtocolLedgerEvent {
-    Notification(UiNotification),
-    Progress(UiProgressEvent),
-}
-
-impl From<LegacyUiProtocolLedgerEvent> for UiProtocolLedgerEvent {
-    fn from(legacy: LegacyUiProtocolLedgerEvent) -> Self {
-        match legacy {
-            LegacyUiProtocolLedgerEvent::Notification(n) => Self::Notification(n),
-            LegacyUiProtocolLedgerEvent::Progress(p) => Self::Progress(p),
-        }
-    }
-}
-
-impl From<LegacyLedgerDiskRecord> for LedgerDiskRecord {
-    fn from(legacy: LegacyLedgerDiskRecord) -> Self {
-        Self {
-            v: legacy.v,
-            seq: legacy.seq,
-            event: legacy.event.into(),
-            external_prompt: false,
-            recorded_at: None,
-        }
-    }
-}
-
-/// Parse one on-disk ledger line, dual-reading the outer event tag.
-///
-/// Tries the canonical [`LedgerDiskRecord`] parse (tag `record_kind`)
-/// first. If — and ONLY if — that fails because the event object is
-/// missing its `record_kind` discriminator (i.e. a *pre-#1358* legacy
-/// record tagged `envelope`), it retries via the strict
-/// [`LegacyLedgerDiskRecord`] shim. Both parses are derived and strict, so
-/// duplicate-key corruption is rejected on either path; the legacy retry
-/// only widens the *tag-key* alias, never the duplicate-key tolerance.
-///
-/// On genuine corruption the *canonical* error is returned (it reflects
-/// the format the writer actually emits) so debug logs stay meaningful.
-fn parse_ledger_disk_record(line: &str) -> Result<ParsedLedgerDiskRecord, serde_json::Error> {
+/// Parse one canonical on-disk ledger line (`record_kind` outer tag).
+fn parse_ledger_disk_record(line: &str) -> Result<LedgerDiskRecord, serde_json::Error> {
     match serde_json::from_str::<LedgerDiskRecord>(line) {
-        Ok(record) => Ok(ParsedLedgerDiskRecord::Record(record)),
+        Ok(record) => Ok(record),
         Err(canonical_err) => {
             // A tagged Serde enum buffers its payload. With serde_json's
             // arbitrary_precision feature this can turn a real JSON decimal
@@ -482,51 +336,17 @@ fn parse_ledger_disk_record(line: &str) -> Result<ParsedLedgerDiskRecord, serde_
                 && serde_json::from_str::<ProgressTag>(raw.event.get()).is_ok()
                 && let Ok(progress) = serde_json::from_str::<UiProgressEvent>(raw.event.get())
             {
-                return Ok(ParsedLedgerDiskRecord::Record(LedgerDiskRecord {
+                return Ok(LedgerDiskRecord {
                     v: raw.v,
                     seq: raw.seq,
                     event: UiProtocolLedgerEvent::Progress(progress),
                     recorded_at: raw.recorded_at,
                     external_prompt: raw.external_prompt,
-                }));
-            }
-            if let Ok(legacy) = serde_json::from_str::<LegacyMessagePersistedDiskRecord>(line) {
-                return Ok(ParsedLedgerDiskRecord::LegacyMessagePersisted {
-                    v: legacy.v,
-                    seq: legacy.seq,
                 });
-            }
-            // Only attempt the legacy `envelope`-tagged shim when the
-            // canonical parse failed specifically because the event is
-            // missing its `record_kind` discriminator — i.e. a legacy
-            // record. Any other failure (duplicate field, malformed JSON,
-            // missing payload field, unknown version handled by caller) is
-            // genuine and must surface the canonical error unchanged so
-            // strictness is preserved.
-            if is_missing_record_kind_tag(&canonical_err) {
-                if let Ok(legacy) =
-                    serde_json::from_str::<LegacyTaggedMessagePersistedDiskRecord>(line)
-                {
-                    return Ok(ParsedLedgerDiskRecord::LegacyMessagePersisted {
-                        v: legacy.v,
-                        seq: legacy.seq,
-                    });
-                }
-                if let Ok(legacy) = serde_json::from_str::<LegacyLedgerDiskRecord>(line) {
-                    return Ok(ParsedLedgerDiskRecord::Record(legacy.into()));
-                }
             }
             Err(canonical_err)
         }
     }
-}
-
-/// Whether a canonical-parse error is the "the event object lacks its
-/// `record_kind` discriminator" case — the signal that the record may be a
-/// legacy `envelope`-tagged one worth retrying. serde's internally-tagged
-/// enum reports this as `missing field \`record_kind\``.
-fn is_missing_record_kind_tag(err: &serde_json::Error) -> bool {
-    err.to_string().contains("missing field `record_kind`")
 }
 
 // ---------- Per-session state ----------
@@ -555,13 +375,10 @@ struct DiskSessionSnapshot {
     /// [`SessionLedger::external_prompts`]), rebuilt from EVERY marked
     /// record of the retained logs and snapshot, not just the ring.
     external_prompts: std::collections::HashSet<String>,
-    /// Malformed or unknown-version records. Known compatible legacy rows
-    /// are excluded; cold recovery and append must reject this history.
+    /// Malformed or unknown-version records skipped across all scanned log
+    /// files; cold recovery and append reject this history, and the total is
+    /// surfaced as an aggregate runtime warning after the scan.
     unrecoverable_records: u64,
-    /// Total records skipped across all scanned log files (unknown
-    /// version + genuinely-malformed), surfaced as an aggregate runtime
-    /// warning after the scan.
-    skipped_records: u64,
 }
 
 /// Per-session state held under the global lock. Disk writers live inside
@@ -1664,7 +1481,6 @@ impl UiProtocolLedger {
         let mut retained_entries = VecDeque::new();
         let mut external_prompts = std::collections::HashSet::new();
         let mut replay_entries = Vec::new();
-        let mut skipped_records = 0u64;
         let mut unrecoverable_records = 0u64;
         let cap = self.config.retained_per_session;
 
@@ -1813,7 +1629,6 @@ impl UiProtocolLedger {
             // scan on pre-#1358 ledgers). Per-record detail stays at
             // `debug!` for when it is needed.
             let mut skipped_unknown_version = 0u64;
-            let mut skipped_legacy_message_persisted = 0u64;
             let mut skipped_malformed = 0u64;
             for line_bytes in buf.split(|b| *b == b'\n') {
                 let line_result: std::io::Result<&str> = std::str::from_utf8(line_bytes)
@@ -1825,44 +1640,13 @@ impl UiProtocolLedger {
                 // Parse every record strictly before skipping materialization
                 // below the projection head; malformed prefix rows must not
                 // hide behind the snapshot fast path.
-                // Dual-read the outer event tag: canonical `record_kind`
-                // first, then the strict legacy `envelope`-tagged shim for
-                // pre-#1358 records (see `parse_ledger_disk_record`). Both
-                // parses are derived + strict — no `serde_json::Value`
-                // round-trip — so duplicate-key corruption is still
-                // rejected on either path.
                 let record = match parse_ledger_disk_record(line) {
-                    Ok(ParsedLedgerDiskRecord::Record(record))
-                        if record.v == LEDGER_DISK_VERSION =>
-                    {
-                        record
-                    }
-                    Ok(ParsedLedgerDiskRecord::Record(record)) if record.v == 0 => {
-                        match rule_decision::committed(line, &record)? {
-                            true => record,
-                            false => continue,
-                        }
-                    }
-                    Ok(ParsedLedgerDiskRecord::LegacyMessagePersisted { v, seq })
-                        if v == LEDGER_DISK_VERSION =>
-                    {
-                        // Stage 5 deliberately removed the old wire and
-                        // ledger variant. Preserve this row's cursor space so
-                        // a later append cannot reuse its sequence, but do
-                        // not reconstruct or route its obsolete payload.
-                        skipped_legacy_message_persisted += 1;
-                        oldest_seq.get_or_insert(seq);
-                        head_seq = head_seq.max(seq);
-                        debug!(
-                            target = "octos::ledger",
-                            session_id = %session_id.0,
-                            path = %path.display(),
-                            seq,
-                            "skipping removed legacy message/persisted ledger record"
-                        );
-                        continue;
-                    }
-                    Ok(ParsedLedgerDiskRecord::Record(record)) => {
+                    Ok(record) if record.v == LEDGER_DISK_VERSION => record,
+                    Ok(record) if record.v == 0 => match rule_decision::committed(line, &record)? {
+                        true => record,
+                        false => continue,
+                    },
+                    Ok(record) => {
                         skipped_unknown_version += 1;
                         debug!(
                             target = "octos::ledger",
@@ -1872,26 +1656,7 @@ impl UiProtocolLedger {
                         );
                         continue;
                     }
-                    Ok(ParsedLedgerDiskRecord::LegacyMessagePersisted { v, .. }) => {
-                        skipped_unknown_version += 1;
-                        debug!(
-                            target = "octos::ledger",
-                            version = v,
-                            path = %path.display(),
-                            "skipping legacy message/persisted ledger record with unknown version"
-                        );
-                        continue;
-                    }
                     Err(error) => {
-                        // Valid-JSON-but-unknown-discriminator records that
-                        // are legacy `envelope`-tagged are recovered by the
-                        // legacy shim above, so reaching this arm means
-                        // genuine corruption — OR a legacy
-                        // `UiNotification::Envelope` record, which is
-                        // inherently duplicate-key garbage (#1358 collision)
-                        // and was never cleanly readable. Either way it is
-                        // skipped, not panicked. Kept at `debug!` per-record,
-                        // aggregated into one `warn!` below.
                         skipped_malformed += 1;
                         debug!(
                             target = "octos::ledger",
@@ -1942,17 +1707,14 @@ impl UiProtocolLedger {
                 }
             }
             let skipped_unrecoverable = skipped_unknown_version + skipped_malformed;
-            unrecoverable_records = unrecoverable_records.saturating_add(skipped_unrecoverable);
-            let skipped_total = skipped_unrecoverable + skipped_legacy_message_persisted;
-            if skipped_total > 0 {
-                skipped_records = skipped_records.saturating_add(skipped_total);
+            if skipped_unrecoverable > 0 {
+                unrecoverable_records = unrecoverable_records.saturating_add(skipped_unrecoverable);
                 warn!(
                     target = "octos::ledger",
                     session_id = %session_id.0,
                     path = %path.display(),
-                    skipped = skipped_total,
+                    skipped = skipped_unrecoverable,
                     skipped_unknown_version,
-                    skipped_legacy_message_persisted,
                     skipped_malformed,
                     "skipped ledger records during scan (aggregated)"
                 );
@@ -1969,14 +1731,13 @@ impl UiProtocolLedger {
             replay_entries,
             external_prompts,
             unrecoverable_records,
-            skipped_records,
         };
-        if snapshot.skipped_records > 0 {
+        if snapshot.unrecoverable_records > 0 {
             warn!(
                 target = "octos::ledger",
                 session_id = %session_id.0,
                 path = %session_dir.display(),
-                skipped_records = snapshot.skipped_records,
+                skipped_records = snapshot.unrecoverable_records,
                 "skipped ledger records during session scan (all files)"
             );
         }
