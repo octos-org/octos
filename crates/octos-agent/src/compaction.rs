@@ -750,18 +750,18 @@ fn files_section(messages: &[Message]) -> String {
 }
 
 /// Six-section LLM summary of `messages`, capped to `budget_tokens`, with the
-/// call's token usage. Returns `None` (caller falls back to the extractive
-/// summary) on error, timeout,
-/// empty output, or off a multi-threaded runtime, where `block_in_place` is
-/// not hang-safe.
+/// call's token usage (also when the reply is empty). The summary is `None`
+/// (caller falls back to the extractive summary) on error, timeout, empty
+/// output, or off a multi-threaded runtime, where `block_in_place` is not
+/// hang-safe.
 pub fn llm_compaction_summary_with_budget(
     provider: &Arc<dyn LlmProvider>,
     messages: &[Message],
     budget_tokens: u32,
     timeout: Duration,
-) -> Option<(String, TokenUsage)> {
+) -> (Option<String>, TokenUsage) {
     if messages.is_empty() {
-        return None;
+        return (None, TokenUsage::default());
     }
     let handle = match tokio::runtime::Handle::try_current() {
         Ok(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
@@ -769,7 +769,7 @@ pub fn llm_compaction_summary_with_budget(
         }
         _ => {
             debug!("llm compaction unavailable off a multi-threaded runtime; using heuristic");
-            return None;
+            return (None, TokenUsage::default());
         }
     };
     let request = vec![
@@ -785,26 +785,21 @@ pub fn llm_compaction_summary_with_budget(
             provider.chat(&request, &[], &config),
         ))
     });
-    let (content, usage) = match response {
-        Ok(Ok(response)) => (
-            response
-                .content
-                .map(|content| content.trim().to_owned())
-                .filter(|content| !content.is_empty())?,
-            response.usage,
-        ),
+    let response = match response {
+        Ok(Ok(response)) => response,
         Ok(Err(error)) => {
             warn!(%error, "llm compaction summary failed; falling back to heuristic");
-            return None;
+            return (None, TokenUsage::default());
         }
         Err(_) => {
             warn!(
                 timeout_secs = timeout.as_secs(),
                 "llm compaction summary timed out; falling back to heuristic"
             );
-            return None;
+            return (None, TokenUsage::default());
         }
     };
+    let usage = response.usage;
     info!(
         compaction_path = "llm",
         summary_budget_tokens = budget_tokens,
@@ -812,8 +807,16 @@ pub fn llm_compaction_summary_with_budget(
         output_tokens = usage.output_tokens,
         cache_read_tokens = usage.cache_read_tokens,
         cache_write_tokens = usage.cache_write_tokens,
-        "context compaction summary generated"
+        "context compaction summary call finished"
     );
+    let Some(content) = response
+        .content
+        .map(|content| content.trim().to_owned())
+        .filter(|content| !content.is_empty())
+    else {
+        warn!("llm compaction summary was empty; falling back to heuristic");
+        return (None, usage);
+    };
     let summary = format!("{content}{}", files_section(messages));
     let summary = cap_summary_to_budget(
         &prepend_plan_block(
@@ -823,7 +826,7 @@ pub fn llm_compaction_summary_with_budget(
         ),
         budget_tokens,
     );
-    Some((summary, usage))
+    (Some(summary), usage)
 }
 
 /// Add `usage` into `total`, component by component.
@@ -1122,14 +1125,12 @@ impl LocalPromptContext<'_> {
         };
         let mut summary = provider
             .and_then(|provider| {
-                llm_compaction_summary_with_budget(
+                let (summary, usage) = llm_compaction_summary_with_budget(
                     provider,
                     old,
                     SUMMARY_BUDGET_TOKENS,
                     Duration::from_secs(DEFAULT_LLM_COMPACTION_TIMEOUT_SECS),
-                )
-            })
-            .map(|(summary, usage)| {
+                );
                 add_token_usage(&mut self.output().usage, &usage);
                 summary
             })

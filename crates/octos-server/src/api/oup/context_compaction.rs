@@ -931,21 +931,22 @@ pub(super) fn appui_compaction_summary(
     frame: &crate::context_manager::PromptFrame,
     budget_tokens: u32,
 ) -> (String, octos_llm::TokenUsage) {
-    if let Some(summary) = octos_agent::compaction::llm_compaction_summary_with_budget(
+    let (summary, usage) = octos_agent::compaction::llm_compaction_summary_with_budget(
         llm_provider,
         &frame.messages,
         budget_tokens,
         std::time::Duration::from_secs(
             octos_agent::compaction::DEFAULT_LLM_COMPACTION_TIMEOUT_SECS,
         ),
-    ) {
-        return summary;
+    );
+    if let Some(summary) = summary {
+        return (summary, usage);
     }
     info!(
         compaction_path = "heuristic_fallback",
         budget_tokens, "LLM compaction unavailable, failed, timed out, or returned empty text"
     );
-    (frame.compact_summary(budget_tokens), Default::default())
+    (frame.compact_summary(budget_tokens), usage)
 }
 
 /// Route identity for the prompt-cache epoch: the `ProviderMetadata`
