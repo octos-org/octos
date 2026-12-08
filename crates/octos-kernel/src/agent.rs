@@ -8,7 +8,9 @@ use futures::StreamExt;
 use octos_core::{Message, MessageRole, ToolCall};
 use octos_llm::{ChatConfig, LlmProvider, StopReason, StreamEvent, TokenUsage, ToolSpec};
 
-use crate::{CancellationToken, Event, Extension, Hook, Tool, ToolOutput, Turn, TurnDecision};
+use crate::{
+    CancellationToken, Compaction, Event, Extension, Hook, Tool, ToolOutput, Turn, TurnDecision,
+};
 
 /// A model, the tools it may call and the hooks around the loop.
 pub struct Agent {
@@ -16,6 +18,7 @@ pub struct Agent {
     pub tools: Vec<Arc<dyn Tool>>,
     pub hooks: Vec<Arc<dyn Hook>>,
     pub chat: ChatConfig,
+    pub compaction: Compaction,
 }
 
 /// Why a run returned.
@@ -31,7 +34,7 @@ pub enum RunEnd {
 #[derive(Debug)]
 pub struct RunOutcome {
     pub end: RunEnd,
-    /// Tokens used by every model call of the run.
+    /// Tokens used by every model call of the run, compaction included.
     pub usage: TokenUsage,
     /// Messages the run appended, in order.
     pub messages: Vec<Message>,
@@ -53,6 +56,7 @@ impl Agent {
             tools: Vec::new(),
             hooks: Vec::new(),
             chat: ChatConfig::default(),
+            compaction: Compaction::default(),
         }
     }
 
@@ -63,7 +67,8 @@ impl Agent {
     }
 
     /// Append `prompts` to `session` and run until the model stops asking for
-    /// tools. `session` is the single source of truth: it is only appended to.
+    /// tools. `session` is the single source of truth: it is appended to, and
+    /// compacted in place when the next request would not fit.
     pub async fn run(
         &self,
         session: &mut Vec<Message>,
@@ -86,6 +91,15 @@ impl Agent {
                 for message in pending.drain(..) {
                     self.append(session, &mut out, message);
                 }
+                let compacted = self.compaction.run(&*self.provider, session, &specs);
+                if let Some(compacted) = compacted.await? {
+                    add_usage(&mut out.usage, &compacted.usage);
+                    self.emit(Event::Compacted {
+                        tokens_before: compacted.tokens_before,
+                        tokens_after: compacted.tokens_after,
+                    });
+                }
+
                 let streamed = self.stream(session, &specs, cancel, &mut out.usage).await?;
                 if streamed.cancelled {
                     if !streamed.message.content.is_empty() {

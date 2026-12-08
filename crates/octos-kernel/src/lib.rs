@@ -2,11 +2,13 @@
 //!
 //! One loop: stream an assistant message from the model, run the tool calls it
 //! asks for, append the results to one linear session, repeat until the model
-//! stops asking. Everything else (approval, retries, budgets, persistence,
+//! stops asking. The session is compacted explicitly before a request that
+//! would not fit. Everything else (approval, retries, budgets, persistence,
 //! transports, product features) lives outside and reaches the loop through
 //! [`Tool`], [`Hook`] and [`Extension`].
 
 mod agent;
+mod compact;
 
 use std::sync::Arc;
 
@@ -15,6 +17,7 @@ use octos_core::{Message, ToolCall};
 use octos_llm::{StopReason, ToolSpec};
 
 pub use agent::{Agent, RunEnd, RunOutcome};
+pub use compact::Compaction;
 pub use tokio_util::sync::CancellationToken;
 
 /// What a tool hands back to the model.
@@ -70,6 +73,10 @@ pub enum Event {
     ToolEnd {
         call_id: String,
         output: ToolOutput,
+    },
+    Compacted {
+        tokens_before: u32,
+        tokens_after: u32,
     },
     TurnEnd,
 }

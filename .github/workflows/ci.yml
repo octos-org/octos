@@ -249,6 +249,7 @@ jobs:
           sparse-checkout: |
             .github
             scripts/ci-budget-check.py
+            crates/octos-kernel
           sparse-checkout-cone-mode: false
       - name: CI budget and PR rules (docs/CI_POLICY.md)
         if: always()
