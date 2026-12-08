@@ -793,11 +793,18 @@ impl GatewayRuntime {
                 );
                 tools.inject_tool_config(tool_config.clone());
 
+                // Override browser tool with gateway-configured timeout
+                // (bootstrap wires it from `profile.config.gateway.browser_timeout_secs`,
+                // so this branch only re-runs when `gw_config` carries an
+                // override; the no-op case is harmless).
                 profile_factory::register_browser_timeout(
                     &mut tools,
                     gw_config.browser_timeout_secs,
                     &tool_config,
                 );
+                // Gateway-specific top-level MCP servers (separate from
+                // the per-profile / skill MCP servers bootstrap already
+                // started against the profile's data dir).
                 profile_factory::start_mcp_servers_into(&mut tools, &config.mcp_servers, "gateway")
                     .await;
 
@@ -831,6 +838,7 @@ impl GatewayRuntime {
                 );
                 tools.inject_tool_config(tool_config.clone());
                 if !profile_search_keys.is_empty() {
+                    // Memory bank tools
                     tools.register(
                         octos_agent::WebSearchTool::new()
                             .with_config(tool_config.clone())

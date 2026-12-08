@@ -198,6 +198,7 @@ fn handle_account_update(
 
     let mut changed = Vec::new();
 
+    // Parse key=value pairs (simple split on '=')
     for pair in kv_str.split_whitespace() {
         let (key, val) = pair.split_once('=').unwrap_or((pair, ""));
         match key {

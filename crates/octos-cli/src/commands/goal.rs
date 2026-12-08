@@ -655,6 +655,7 @@ impl From<octos_fleet::Goal> for GoalStatusView {
     }
 }
 
+/// #2116 — the most recently modified goal ledger id in `dir` (mtime scan).
 fn latest_goal_ledger_id(dir: &Path) -> Option<String> {
     std::fs::read_dir(dir)
         .ok()?
@@ -667,6 +668,8 @@ fn latest_goal_ledger_id(dir: &Path) -> Option<String> {
         .map(|(_, id)| id)
 }
 
+/// Load one goal's status straight from its ledger file. Returns
+/// `Ok(None)` when the ledger file or the goal row does not exist.
 pub(crate) fn load_goal_status(data_dir: &Path, goal_id: &str) -> Result<Option<GoalStatusView>> {
     let db_path = InProcessAgentOrchestrator::goal_ledger_path(data_dir, goal_id);
     if !db_path.exists() {
@@ -677,6 +680,8 @@ pub(crate) fn load_goal_status(data_dir: &Path, goal_id: &str) -> Result<Option<
         .map(GoalStatusView::from))
 }
 
+/// Structured error payload for `--json` failures (contract: stderr JSON
+/// with an `error` field, non-zero exit).
 fn emit_error(json: bool, goal_id: Option<&str>, message: &str) -> ! {
     if json {
         let payload = serde_json::json!({ "error": message, "goal_id": goal_id });

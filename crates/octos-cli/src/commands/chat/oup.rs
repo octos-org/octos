@@ -160,6 +160,9 @@ impl ChatCommand {
             tool_profile: Some(prep.tool_profile),
             save_episodes: !self.no_session_persistence,
         };
+        // Isolate this run's transcript/runtime persistence, not its profile
+        // context. Memory, skills, tool configuration and explicit shared-state
+        // tools retain their real profile root; automatic episode saving is off.
         let state = if self.no_session_persistence {
             bootstrap_ephemeral(options, &prep.config_home).await?
         } else {

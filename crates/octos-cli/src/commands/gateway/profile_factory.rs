@@ -95,6 +95,7 @@ pub(crate) fn build_llm_stack(
                             fallback.model.as_deref().unwrap_or("<default>")
                         )
                     })?;
+            // #2142: per-fallback context-window override.
             let provider = crate::qos_catalog::apply_context_window_override(
                 provider,
                 fallback.context_window,
@@ -114,12 +115,20 @@ pub(crate) fn build_llm_stack(
                 AdaptiveRouter::new(providers, &costs, adaptive_config)
                     .with_adaptive_config(mode, qos_ranking),
             );
+            // T-0549: attach the SAME credential pool to every provider
+            // slot and install the content classifier — same wiring as
+            // `qos_catalog::build_adaptive_provider_chain`.
             crate::qos_catalog::wire_router_pool_and_classifier(
                 &router,
                 slot_count,
                 credential_pool.as_ref(),
                 content_classifier.as_ref(),
             );
+            // Wave-4c: surface AutoEscalationConfig from config.json so
+            // operators can disable the latency feedback loop on the
+            // gateway-side too. `qos_catalog::build_adaptive_provider_chain`
+            // does the equivalent for the serve / ProfileRuntime path;
+            // this is the same wiring for `commands::gateway`.
             if let Some(ar) = routing_config {
                 router.set_auto_escalation_config(octos_llm::AutoEscalationConfig::from(
                     &ar.auto_escalation,
@@ -285,6 +294,7 @@ pub(crate) fn build_plugin_env(
     env
 }
 
+/// Memory bank tools.
 pub(super) fn register_memory_bank_tools(
     tools: &mut ToolRegistry,
     memory_store: &Arc<MemoryStore>,

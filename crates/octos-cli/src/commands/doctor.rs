@@ -534,6 +534,7 @@ fn installs_check(name: &str, located: &LocatedBinaries) -> Check {
 }
 
 fn network_checks(spec: &ProductSpec, method: &InstallMethod) -> Vec<Check> {
+    // GitHub reachability (shared probe) — called once, result reused below.
     let reach = reachability(spec);
     let reachable = matches!(reach, Reachability::Reachable);
     let mut checks = vec![match reach {
@@ -549,6 +550,8 @@ fn network_checks(spec: &ProductSpec, method: &InstallMethod) -> Vec<Check> {
         ),
     }];
 
+    // Best-effort "newer release available" via the shared planner. Only attempt
+    // when GitHub looked reachable; any failure is a WARN, never a FAIL.
     if reachable {
         let release_check = match update_check(spec, method) {
             Ok(UpdatePlan::UpToDate) => Check::pass(
@@ -819,7 +822,15 @@ fn provider_checks(config: &crate::config::Config, with_network: bool) -> Vec<Ch
             ),
         });
 
+        // Families that are a local OpenAI-compatible server (unified `local`
+        // plus the engine-branded `ollama`/`vllm`), where `/models` discovery
+        // applies. Local model servers all answer the OpenAI `GET /v1/models`
+        // shape — one request verifies the server AND surfaces the loaded
+        // model ids.
         if matches!(canonical, "local" | "ollama" | "vllm") {
+            // Authenticate exactly as the runtime would (auth store → env
+            // chain): a `llama-server --api-key` deployment must list models
+            // instead of false-alarming with 401 (codex + adversarial pass).
             let api_key = config
                 .get_api_key_with_env(canonical, config.api_key_env.as_deref())
                 .ok();
@@ -1300,6 +1311,12 @@ fn store_lock_check(category: &'static str, name: String, path: &Path) -> Option
             format!("cannot read store file: {error}"),
             "check the file's permissions/ownership",
         ),
+        // Advisory file lock via `fs2` (flock / LockFileEx — the same OS
+        // mechanism redb's single-writer lock uses), shared + non-blocking.
+        // Fully-qualified trait calls: std 1.89 grew inherent methods of the same
+        // names which would otherwise win resolution, and the workspace MSRV is
+        // 1.85 (codex r2 P1). Contention is compared against the platform's
+        // canonical contended errno rather than string/kind matching.
         Ok(file) => match fs2::FileExt::try_lock_shared(&file) {
             Ok(()) => {
                 let _ = fs2::FileExt::unlock(&file);
@@ -1596,6 +1613,8 @@ fn session_tail_parses(path: &Path, len: u64, tail: &mut Vec<u8>) -> Option<bool
     Some(serde_json::from_slice::<serde::de::IgnoredAny>(line).is_ok())
 }
 
+/// JSON whitespace (RFC 8259): space, tab, CR, LF — deliberately NOT the full
+/// ASCII whitespace set.
 fn is_json_whitespace(byte: u8) -> bool {
     matches!(byte, b' ' | b'\t' | b'\r' | b'\n')
 }
@@ -1713,6 +1732,9 @@ fn session_checks(data_dir: &Path, profiles: &[DiscoveredProfile]) -> Vec<Check>
     checks
 }
 
+/// Outcome of the bounded disk walk. `capped`/`unreadable` make the summary
+/// honest: a truncated or partially-unreadable walk must not read as a
+/// complete measurement (codex false-green).
 #[derive(Default)]
 struct DiskUsage {
     bytes: u64,
@@ -1721,6 +1743,8 @@ struct DiskUsage {
     unreadable: bool,
 }
 
+/// Sum file sizes under `roots` (recursive), visiting at most
+/// [`DISK_WALK_MAX_ENTRIES`] entries. Symlinks are not followed.
 fn disk_usage(roots: &[PathBuf]) -> DiskUsage {
     let mut usage = DiskUsage::default();
     let mut visited = 0usize;
@@ -1746,6 +1770,7 @@ fn disk_usage(roots: &[PathBuf]) -> DiskUsage {
                 usage.files += 1;
                 usage.bytes += entry.metadata().map(|m| m.len()).unwrap_or(0);
             }
+            // Symlinks are intentionally not followed.
         }
     }
     usage
@@ -1923,11 +1948,18 @@ fn mcp_checks(config: &crate::config::Config) -> Vec<Check> {
         format!("{} configured", servers.len()),
     )];
     for (index, server) in servers.iter().take(MAX_PROFILE_ROWS).enumerate() {
+        // Transport precedence mirrors the runtime: `url` wins whenever it is
+        // set (`McpServerConfig` dispatch), so a server with BOTH gets its
+        // HTTP row, not a stdio false-green (codex r2).
         checks.push(match (&server.url, &server.command) {
+            // Display-sanitized: an MCP URL may carry a token in its
+            // userinfo/query, which must not land in the support bundle.
             (Some(url), _) => Check::pass(CAT_MCP, format!("mcp[{index}]"), "HTTP transport")
                 .with_value(sanitize_url_for_display(url)),
             (None, Some(command)) => {
                 let name = format!("mcp[{index}] {command}");
+                // A configured command may be an absolute path or a bare
+                // name. PATH resolution only — executability is not probed.
                 if Path::new(command).is_file() || binary_on_path(&dirs, command) {
                     Check::pass(CAT_MCP, name, "stdio command resolvable")
                 } else {

@@ -211,6 +211,7 @@ impl Executable for AccountCommand {
 
                 let mut changed = Vec::new();
 
+                // Update Telegram channel
                 if let Some(ref token) = telegram_token {
                     set_telegram_channel(
                         &mut profile,
@@ -226,6 +227,7 @@ impl Executable for AccountCommand {
                     changed.push("telegram senders");
                 }
 
+                // Update Feishu channel
                 if feishu_app_id.is_some() || feishu_app_secret.is_some() {
                     upsert_feishu_channel(
                         &mut profile,
@@ -389,6 +391,7 @@ pub(crate) fn set_telegram_channel(
     allowed_senders: String,
 ) {
     let env_name = format!("TELEGRAM_BOT_TOKEN_{}", profile_name_slug(profile));
+    // Remove existing Telegram channel if any
     profile
         .config
         .channels
@@ -401,6 +404,7 @@ pub(crate) fn set_telegram_channel(
 }
 
 pub(crate) fn update_telegram_senders(profile: &mut UserProfile, senders: &str) -> bool {
+    // Update allowed_senders on existing Telegram channel
     let mut found = false;
     for ch in &mut profile.config.channels {
         if let ChannelCredentials::Telegram {

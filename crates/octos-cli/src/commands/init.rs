@@ -180,6 +180,11 @@ fn provider_config_json(
     config
 }
 
+/// A fully-resolved custom (self-hosted / proxy) provider selection.
+///
+/// The preset providers in `PROVIDERS` are written via [`provider_config_json`] which
+/// keys off a [`ProviderInfo`]; the custom path has no static `ProviderInfo`,
+/// so it carries its own owned fields here and serializes via [`Self::to_json`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct SelectedProvider {
     provider: String,
@@ -443,17 +448,24 @@ fn prompt_custom_provider() -> Result<SelectedProvider> {
     })
 }
 
-/// Write the resolved config plus the bootstrap scaffolding (gitignore,
-/// AGENTS.md/SOUL.md/USER.md templates, subdirectories, final hints).
-///
-/// Shared by the preset path (config built via [`build_config`]) and the
-/// custom path (config built via [`SelectedProvider::to_json`]) so both flows
-/// Outcome of the init-time API-key capture offer.
+/// Init-time credential offer, mirroring the runtime resolution order:
+/// env var set → done; global auth store already holds a NON-EXPIRED
+/// credential → done; otherwise, on an interactive TTY run, offer to
+/// paste the key now (Enter skips). Non-interactive runs (`--defaults`,
+/// flag-driven custom, no TTY) keep the old export hint — they must
+/// never block on a read (codex: `--defaults` is documented to skip
+/// interactive prompts).
 fn offer_api_key_capture(provider: &str, api_key_env: &str, interactive: bool) {
     use std::io::IsTerminal as _;
 
     let auth_home = crate::config_context::resolve_config_context(None).auth_home;
     let store = crate::auth::AuthStore::at(&auth_home);
+    // Preflight, mirroring the runtime resolution order in
+    // `Config::get_api_key`: a set env var or a non-expired stored credential
+    // means the setup already works; anything else (nothing stored, or only an
+    // EXPIRED credential — which `get_api_key` rejects) warrants the capture
+    // offer (codex: an expired OAuth credential must not suppress the offer
+    // and then fail at runtime).
     if std::env::var(api_key_env).is_ok() {
         println!("{} {} is set", "✓".green(), api_key_env);
         return;
@@ -477,6 +489,11 @@ fn offer_api_key_capture(provider: &str, api_key_env: &str, interactive: bool) {
     let saved = match store {
         Ok(mut s) if interactive && io::stdin().is_terminal() && !provider.is_empty() => {
             println!("Paste your {provider} API key now to save it securely (Enter to skip):");
+            // Empty input skips; anything else is trimmed and saved as a
+            // `paste_token` credential for `provider` — byte-for-byte the same
+            // credential shape `octos auth login --provider <name>` stores, so
+            // `Config::get_api_key` (auth store first, env second) resolves it
+            // for chat/serve/gateway without any exported env var.
             prompt_line("> ")
                 .ok()
                 .map(|l| l.trim().to_string())
@@ -512,6 +529,11 @@ fn offer_api_key_capture(provider: &str, api_key_env: &str, interactive: bool) {
     }
 }
 
+/// Write the resolved config plus the bootstrap scaffolding (gitignore,
+/// AGENTS.md/SOUL.md/USER.md templates, subdirectories, final hints).
+///
+/// Shared by the preset path (config built via [`provider_config_json`]) and the
+/// custom path (config built via [`SelectedProvider::to_json`]) so both flows
 /// produce an identical, fully-bootstrapped octos home.
 fn write_init_files(
     config_dir: PathBuf,
@@ -1002,6 +1024,7 @@ impl Executable for InitCommand {
         } else {
             // Interactive prompts
             println!("{}\n", "Configure your LLM provider".green());
+            // Show auto-detected provider if any
             let detected = detect_from_env();
             if let Some(d) = detected {
                 println!(
@@ -1077,6 +1100,13 @@ impl Executable for InitCommand {
                 selection
             };
 
+            // Model selection — show from catalog if available (disk or the
+            // embedded compile-time copy). Without catalog entries there is
+            // NO default: "auto" is not a real model on any provider API
+            // (#1541 item 3), so manual entry requires an explicit name and
+            // is FINAL — no second confirm prompt after it (codex: a
+            // fall-through re-prompt consumed the next piped stdin answer,
+            // writing e.g. the env-var reply as the model).
             let model = match catalog.get(info.name).filter(|m| !m.is_empty()) {
                 Some(models) => {
                     println!("\nAvailable models for {} (from catalog):", info.display);

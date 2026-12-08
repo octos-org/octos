@@ -72,6 +72,7 @@ pub async fn process_media(
         let Some(asr_bin) = asr_binary else {
             continue;
         };
+        // Show "listening" indicator while transcribing voice
         if let Some(ch) = channel_mgr.get_channel(&inbound.channel) {
             let _ = ch.send_listening(&inbound.chat_id).await;
         }
@@ -114,11 +115,14 @@ pub async fn process_media(
     .collect::<Vec<_>>()
     .join("\n\n");
 
+    // Tag voice messages in metadata for auto-TTS downstream
     let has_audio = !audio_filenames.is_empty();
     if has_audio && let Some(obj) = inbound.metadata.as_object_mut() {
         obj.insert("voice_message".into(), serde_json::Value::Bool(true));
     }
 
+    // A successful empty ASR result is only terminal when this message contains
+    // no other user input. Mixed text/audio and attachment turns must proceed.
     let rejected_audio_only = has_audio
         && all_audio_transcripts_rejected
         && inbound.content.trim().is_empty()
@@ -217,6 +221,8 @@ fn has_pdf_magic(path: &Path) -> bool {
 fn render_pdf_pages_as_images_blocking(pdf_path: &Path) -> Result<Vec<String>, String> {
     let upload_root = octos_bus::file_handle::temp_upload_root();
     let output_dir = upload_root.join("pdf-page-images");
+    // PDF rendering can bypass the upload handlers. Validate the root first so
+    // a foreign-owned root is rejected before creating any private page data.
     octos_bus::media::ensure_private_dir(&upload_root)
         .and_then(|()| octos_bus::media::ensure_private_dir(&output_dir))
         .map_err(|error| format!("failed to create rendered-page directory: {error}"))?;
@@ -234,6 +240,8 @@ fn render_pdf_pages_as_images_blocking(pdf_path: &Path) -> Result<Vec<String>, S
     ])
     .arg(pdf_path)
     .arg(output_dir.join(&prefix_name));
+    // R-17: a bare `.output()` waits forever; a stuck renderer parked the
+    // preprocessing thread (and with it the inbound message) indefinitely.
     let (status, stderr) =
         crate::process_util::run_with_deadline(&mut cmd, crate::process_util::RENDERER_DEADLINE)
             .map_err(|error| match &error {

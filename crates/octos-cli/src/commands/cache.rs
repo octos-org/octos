@@ -156,6 +156,8 @@ impl CacheCommand {
     /// Whether any subcommand was asked for JSON output — drives stdout
     /// reservation (tracing logs must never corrupt a JSON stream).
     pub(crate) fn emits_json(&self) -> bool {
+        // `release` prints exactly one human line; parseable text, not
+        // JSON, is its contract.
         matches!(
             &self.action,
             Some(
@@ -167,6 +169,10 @@ impl CacheCommand {
         )
     }
 
+    /// Resolve the config the same way every other command does, then keep
+    /// only the `[build_cache]` section (defaults when absent), plus the pool
+    /// root: `<data_dir>/build-cache`, the same derivation every
+    /// acquire/release site uses (`crate::peers::build_cache_peer::pool_root`).
     fn resolve_pool(&self) -> Result<(BuildCacheConfig, PathBuf)> {
         let cwd = self
             .cwd
@@ -181,6 +187,10 @@ impl CacheCommand {
             ctx.data_dir.join("build-cache"),
         ))
     }
+
+    // ------------------------------------------------------------------
+    // status
+    // ------------------------------------------------------------------
 
     fn run_status(&self, json: bool) -> Result<()> {
         let (config, pool_root) = self.resolve_pool()?;
@@ -256,6 +266,12 @@ impl CacheCommand {
             let slots: Vec<_> = reports
                 .iter()
                 .map(|r| {
+                    // `freed_bytes`: bytes actually freed (Reclaimed rows
+                    // only). `would_free_bytes`: bytes a subsequent `--apply`
+                    // would free right now — equals `freed_bytes` for
+                    // reclaimed rows, carries the reclaimable size for
+                    // `stale` rows so a report-only run still says WHAT would
+                    // go (D1).
                     serde_json::json!({
                         "slot_path": r.slot_path,
                         "outcome": r.outcome.as_str(),
@@ -362,6 +378,10 @@ impl CacheCommand {
             format!("gate: failed to create pool root {}", pool_root.display())
         })?;
 
+        // Fail-closed is decided by the SAME pool-core helper acquire uses
+        // (`check_free_space` → `space_gate`): below threshold or
+        // measurement failure are both refusals. Render + exit from the
+        // typed error so gate can never drift from the acquire path.
         match pool::check_free_space(&pool_root, min_free_gb) {
             Ok(()) => {
                 let available = measure_free_space(&pool_root);
@@ -384,6 +404,8 @@ impl CacheCommand {
             }
             Err(err) => {
                 if json {
+                    // D5: available bytes come straight from the typed
+                    // error (measured u64), never re-derived from rounded GB.
                     let available = match &err {
                         BuildCacheError::FreeSpaceLow {
                             available_bytes, ..
@@ -399,6 +421,8 @@ impl CacheCommand {
                         ))?
                     );
                 }
+                // The refusal reason goes to stderr so stdout stays clean
+                // for either rendering mode.
                 eprintln!("{}\n{err}", "gate failed".red().bold());
                 std::process::exit(2);
             }
@@ -490,6 +514,9 @@ impl CacheCommand {
         Ok(())
     }
 
+    /// `octos cache release --slot <dir>` — idempotent (outcome
+    /// `Completed`), refuses paths outside the pool root or missing the
+    /// slot's `.lock` (see `pool::release_detached`).
     fn run_release(&self, slot: &Path, token: &str) -> Result<()> {
         let pool_root = super::resolve_command_context(self.data_dir.clone())?
             .data_dir
@@ -581,6 +608,7 @@ struct FreeJson {
     available_gb: u64,
 }
 
+/// The exact payload `octos cache status --json` prints.
 #[derive(Debug, serde::Serialize)]
 struct StatusJson {
     pool_root: PathBuf,
@@ -617,6 +645,9 @@ fn shell_quoted(path: &Path) -> String {
     format!("'{}'", text.replace('\'', "'\\''"))
 }
 
+/// The exact payload `octos cache gate --json` prints, pass or fail. On
+/// failure the raw measured bytes come from the typed `FreeSpaceLow`, never
+/// re-derived from rounded GB; on pass, the (re)measured free bytes.
 #[derive(Debug, serde::Serialize)]
 struct GateJson {
     passed: bool,

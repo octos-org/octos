@@ -384,6 +384,11 @@ fn read_secret_line<R: std::io::BufRead>(mut reader: R, prompt: &str) -> std::io
     use std::io::Write as _;
     print!("{prompt}");
     std::io::stdout().flush()?;
+    // #2234/45c — tty probe without unsafe: `rpassword`'s public API has no
+    // isatty, but /dev/tty reachability is a faithful proxy — when stdin is
+    // redirected, opening the CONTROLLING tty succeeds while reading stdin
+    // would come from the pipe (the case tests inject). Simple heuristic: a
+    // Stdio `is_terminal()` (std, 1.70+, safe).
     #[cfg(unix)]
     {
         use std::io::IsTerminal as _;
@@ -427,6 +432,7 @@ fn replace_secret(account: &str, secret: &str) -> Result<Option<String>> {
 /// rollback without touching the real profile store.
 fn set_key(name: &str, value: Option<String>, profile_id: Option<&str>) -> Result<()> {
     let store = open_profile_store()?;
+    // Get the secret value: from argument or interactive prompt
     let secret = match value {
         Some(v) => v,
         None => {
@@ -439,8 +445,16 @@ fn set_key(name: &str, value: Option<String>, profile_id: Option<&str>) -> Resul
         }
     };
 
+    // Keychain-backed credentials (e.g. a Vertex SA JSON, even under a custom
+    // env name) are stored under a PER-PROFILE account so distinct profiles
+    // never share — and overwrite — one keychain item. Other keys keep a single
+    // shared account.
     let scoped = should_scope(name, &secret);
     let profiles = get_profiles(&store, profile_id)?;
+    // #2234/45b — the explicit-`--profile` guard runs BEFORE any secret is
+    // written: an unreferenced name under an explicit profile id is almost
+    // certainly a typo (the issue's exact failure mode), so refuse up front
+    // instead of storing an orphan secret.
     if let Some(id) = profile_id
         && !profiles.iter().any(|p| profile_references_key(p, name))
     {
@@ -451,11 +465,14 @@ fn set_key(name: &str, value: Option<String>, profile_id: Option<&str>) -> Resul
         );
     }
 
+    // Shared keys: store once up front (also covers the orphan / no-profile
+    // case). Scoped keys are stored per profile in the loop below.
     let shared_previous = (!scoped)
         .then(|| replace_secret(name, &secret))
         .transpose()?
         .flatten();
 
+    // Update profile(s) to use the keychain marker
     let mut updated_count = 0;
     for mut profile in profiles {
         if !profile_references_key(&profile, name) {
@@ -470,6 +487,9 @@ fn set_key(name: &str, value: Option<String>, profile_id: Option<&str>) -> Resul
         profile.config.env_vars.insert(name.to_string(), marker);
         profile.updated_at = chrono::Utc::now();
         if let Err(save_err) = store.save(&profile) {
+            // Per-account rollback, not an all-profile transaction: earlier
+            // successful saves remain committed. In particular, a shared key
+            // must stay available once any successful save references it.
             if !scoped && updated_count > 0 {
                 eyre::bail!(
                     "profile '{}' save failed; {updated_count} profile(s) updated; shared secret retained for those profiles: {save_err}",
@@ -495,6 +515,8 @@ fn set_key(name: &str, value: Option<String>, profile_id: Option<&str>) -> Resul
         );
     }
 
+    // A scoped key is only ever written inside the per-profile loop, so if no
+    // profile referenced it nothing was stored — don't claim otherwise.
     if scoped && updated_count == 0 {
         println!(
             "{} No profile references {}; nothing stored. Add the key to a profile \
@@ -592,6 +614,8 @@ fn list_keys(profile_id: Option<&str>) -> Result<()> {
 
 fn remove_key(name: &str, profile_id: Option<&str>) -> Result<()> {
     let store = open_profile_store()?;
+    // Load ALL profiles (not just the target) so we can tell whether a shared
+    // bare keychain account is still referenced by a profile we're NOT removing.
     let all_profiles = store.list()?;
     if let Some(id) = profile_id
         && !all_profiles.iter().any(|p| p.id == id)
@@ -599,6 +623,11 @@ fn remove_key(name: &str, profile_id: Option<&str>) -> Result<()> {
         eyre::bail!("{}", super::profile_not_found_message(&all_profiles, id));
     }
 
+    // `is_target` selects the profiles being removed from. The subtle case: a
+    // **bare** account (`VERTEX_SA_JSON`) can be shared by many legacy
+    // profiles, so it is only deleted when no *non-target* profile still
+    // references it. A **scoped** account (`VERTEX_SA_JSON::<id>`) is unique
+    // to one profile and always safe to delete.
     let is_target = |pid: &str| profile_id.is_none_or(|id| pid == id);
     let bare_shared_by_other = all_profiles.iter().any(|p| {
         !is_target(&p.id)
@@ -630,6 +659,8 @@ fn remove_key(name: &str, profile_id: Option<&str>) -> Result<()> {
     for account in &accounts_to_delete {
         deleted |= keychain::delete_secret(account).unwrap_or(false);
     }
+    // A global removal (no `--profile`) also cleans up a legacy/orphan bare
+    // account not referenced by any profile.
     if profile_id.is_none() {
         deleted |= keychain::delete_secret(name).unwrap_or(false);
     }
@@ -637,6 +668,8 @@ fn remove_key(name: &str, profile_id: Option<&str>) -> Result<()> {
     if updated_count == 0 && !deleted {
         println!("No {} key found to remove.", name.cyan());
     } else {
+        // Distinguish "deleted the keychain account" from "removed the env var
+        // but kept a shared account another profile still uses".
         let keychain_note = if deleted {
             "keychain account removed"
         } else {
@@ -685,6 +718,8 @@ fn issue_work_secret(
     let token = generate_ingress_token()?;
     let grant = store.issue(session, &token, api_base_url, ttl, profile)?;
     let secret = WorkSecret::new(api_base_url, token);
+    // stdout stays the encoded secret and nothing else (scripts and the docs
+    // both rely on that); operator-facing notes go to stderr.
     println!("{}", secret.encode()?);
     eprintln!(
         "Grant for session '{}' expires {} (ttl {}). Re-issuing for the same session replaces it: the earlier grant is removed, not kept as a revoked entry. Revoke early: octos auth revoke-work-secret '<secret>'. See docs/OCTOS_WORK_SECRET_SESSION_INGRESS.md.",
