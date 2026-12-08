@@ -36,42 +36,9 @@ pub const ENTRY: ProviderEntry = ProviderEntry {
 /// Z.AI's OpenAI-compatible root (versioned: `.../v4`).
 pub(crate) const DEFAULT_BASE_URL: &str = "https://api.z.ai/api/paas/v4";
 
-/// Z.AI's Anthropic-compatible root, which these lanes targeted before they
-/// moved to the OpenAI protocol. Saved routes still carry it as `base_url`.
-pub(crate) const LEGACY_ANTHROPIC_ROOT: &str = "https://api.z.ai/api/anthropic";
-
-/// Whether a saved `base_url` names Z.AI's Anthropic-compatible root.
-pub(crate) fn is_legacy_anthropic_root(url: &str) -> bool {
-    url.trim()
-        .trim_end_matches('/')
-        .eq_ignore_ascii_case(LEGACY_ANTHROPIC_ROOT)
-}
-
-/// Migrate a saved z.ai `base_url` that still names the Anthropic-compatible
-/// root. The lane now speaks OpenAI Chat Completions, and sending that shape
-/// to `/api/anthropic` fails with a 404, so the override is mapped to the
-/// lane's OpenAI-compatible root and the migration is logged once per
-/// provider build. Any other override is kept verbatim. A route that
-/// explicitly sets `api_type: anthropic` never reaches this lane: the
-/// api_type dispatch keeps it on the Anthropic protocol at its own URL (or,
-/// without one, at this legacy root via
-/// `registry::anthropic_api_type_default_root`), which remains the
-/// (uncached) fallback for anyone who wants it.
-pub(crate) fn migrate_legacy_anthropic_root(url: &str, replacement: &str, lane: &str) -> String {
-    let trimmed = url.trim().trim_end_matches('/');
-    if is_legacy_anthropic_root(url) {
-        tracing::warn!(
-            lane,
-            from = trimmed,
-            to = replacement,
-            "z.ai route base_url names the Anthropic-compatible root, which the {lane} lane no \
-             longer speaks (OpenAI Chat Completions is the only Z.AI root that reports its \
-             prompt cache); using the OpenAI-compatible root instead — update the saved route"
-        );
-        return replacement.to_owned();
-    }
-    url.to_owned()
-}
+/// Z.AI's Anthropic-compatible root, served only to routes that set
+/// `api_type: "anthropic"` (see `registry::anthropic_api_type_default_root`).
+pub(crate) const ANTHROPIC_ROOT: &str = "https://api.z.ai/api/anthropic";
 
 fn create(p: CreateParams) -> Result<Arc<dyn LlmProvider>> {
     let http_timeout = p.http_timeout();
@@ -87,10 +54,7 @@ fn create(p: CreateParams) -> Result<Arc<dyn LlmProvider>> {
                 ENTRY.name
             )
         })?;
-    let url = p
-        .base_url
-        .map(|url| migrate_legacy_anthropic_root(&url, DEFAULT_BASE_URL, ENTRY.name))
-        .unwrap_or_else(|| DEFAULT_BASE_URL.into());
+    let url = p.base_url.unwrap_or_else(|| DEFAULT_BASE_URL.into());
     // Plain OpenAI chat shape: no `cache_control` (Z.AI's OpenAI root rejects
     // the field) and no `prompt_cache_key` affinity (not implemented by
     // Z.AI); caching is server-side and automatic.

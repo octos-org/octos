@@ -238,7 +238,7 @@ impl LedgerConnection {
 
 impl TurnConnection for LedgerConnection {
     fn spend_identity(&self) -> Option<&AuthIdentity> {
-        self.group.as_ref().map(|group| &group.owner)
+        self.group.as_ref().map(|group| &group.driver)
     }
 
     fn group(&self) -> Option<&super::external_turns::AdmittedGroup> {

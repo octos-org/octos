@@ -228,13 +228,7 @@ pub fn resolve_model_discovery(
                     base_url,
                 };
             }
-            // A saved root the family's factory migrates (z.ai's legacy
-            // Anthropic root) is probed where inference actually goes.
-            DiscoveryRoute {
-                discovery: entry.model_discovery,
-                base_url: base_url
-                    .and_then(|root| crate::registry::migrated_lane_base_url(entry, root)),
-            }
+            entry.model_discovery.into()
         }
         // Unknown family / `custom` without an anthropic override: the runtime
         // builds an OpenAI-compatible provider, so discovery matches that.

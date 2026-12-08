@@ -448,6 +448,10 @@ impl OpenAIProvider {
         self
     }
 
+    /// POST a chat request; the streaming form adds `stream` +
+    /// `stream_options`. Factored so the graceful image-modality fallback
+    /// can re-send a rebuilt (text-only) request without duplicating the
+    /// wire setup.
     async fn post_wire(
         &self,
         request: &OpenAIRequest<'_>,
@@ -469,6 +473,9 @@ impl OpenAIProvider {
                 "stream_options".into(),
                 serde_json::json!({"include_usage": true}),
             );
+            // Stream client: no total timeout, so a long healthy generation is not
+            // cut off. Stalls are bounded by the client's per-read timeout and the
+            // agent's stream-timeout guards (see build_streaming_http_client).
             self.stream_client
                 .post(url)
                 .header("Authorization", auth)
@@ -497,6 +504,17 @@ impl OpenAIProvider {
         let mut request = self.build_request(messages, tools, config, false);
         let (mut response, mut attempt) = self.post_wire(&request, streaming).await?;
         let suffix = if streaming { " (stream)" } else { "" };
+
+        // Graceful image-modality fallback: a vision-capable model behind a
+        // proxy that rejects `image_url` parts (or a genuinely text-only
+        // model) returns a 400 when images are present. Retry once text-only
+        // so the turn proceeds instead of erroring — the agent can still
+        // `read_file` the attachment via the media note. See
+        // `is_image_modality_error` / `ModelHints::detect`.
+        // The same for video: an image-capable endpoint that does not take
+        // `video_url` (DeepSeek answers 422 naming the part) gets the request
+        // again with the video parts replaced by a note, so the turn proceeds
+        // and the model is told what it did not get to see.
 
         if response.status().as_u16() == 413
             && !self.hints.lacks_vision
@@ -568,6 +586,19 @@ impl OpenAIProvider {
         }
 
         if !response.status().is_success() {
+            // Route through LlmError so the loop-boundary classifier
+            // (`HarnessError::classify_report`) can downcast and pick the
+            // correct user-facing variant (auth / quota / bad-request /
+            // rate-limited / server) instead of falling through to
+            // Internal/Bug. The truncated body is preserved so the
+            // operator sees the provider's actual error payload.
+            //
+            // Codex round-2 MINOR: thread the provider_label so the
+            // operator sees e.g. "minimax/MiniMax-M2.5-highspeed"
+            // instead of just "MiniMax-M2.5-highspeed". This is the
+            // lane label the AdaptiveRouter and failover ledger use,
+            // so the wire envelope can be cross-referenced with the
+            // router events.
             return Err(crate::provider::response_http_error(
                 response,
                 &self.provider_label,
@@ -638,10 +669,35 @@ impl OpenAIProvider {
         // on the wire only, never persisted — naming the calls it answers.
         let mut pending_media: Vec<OpenAIContentPart> = Vec::new();
         let mut pending_notes: Vec<String> = Vec::new();
+        // Preserve provider continuation fields according to the selected
+        // protocol, not a blanket assumption that prior reasoning is waste.
+        // DeepSeek's tool-enabled API requires prior reasoning on ALL
+        // assistant rows, including answers without tool calls:
+        // https://api-docs.deepseek.com/guides/thinking_mode/
+        // Without tools, DeepSeek ignores that field. The route's hints
+        // remain authoritative for compatible/non-official endpoints.
+        //
+        // With thinking enabled kimi-k2 (a)
+        // returns 400 "reasoning_content is missing in assistant tool call
+        // message" if the field is absent, AND (b) per kimi's docs preserves
+        // historical assistant reasoning for multi-step tool-use continuity
+        // (K3's quickstart likewise mandates "add the complete assistant
+        // message returned by the API to the next request. Do not keep only
+        // `content`"). So for kimi-k2/k3 we keep the REAL reasoning when
+        // present, and fall back to a minimal "." stub only to satisfy the
+        // presence check when it's absent.
+        //
+        // kimi-k2/k3 are detected via fixed_temperature + model name
+        // containing "kimi-k2"/"kimi-k3". Only Kimi receives a fabricated
+        // stub; missing DeepSeek history stays missing rather than being
+        // replaced with invented reasoning.
         let model_lower = self.model.to_lowercase();
         let needs_reasoning_stub = self.hints.fixed_temperature
             && (model_lower.contains("kimi-k2")
                 || model_lower.contains("kimi-k3")
+                // Kimi Code API ids: bare `k3`/`k3-256k` and the
+                // K2.7 Code alias — thinking is always on for them,
+                // so assistant tool-call messages need the stub too.
                 || model_lower == "k3"
                 || model_lower.starts_with("k3-")
                 || model_lower.starts_with("kimi-for-coding"));
@@ -661,6 +717,7 @@ impl OpenAIProvider {
                 openai_messages.push(media_turn(&mut pending_media, &mut pending_notes));
             }
             let role = m.role.as_str();
+            // Convert tool_calls from octos_core format to OpenAI format
             let tool_calls = m.tool_calls.as_ref().map(|tcs| {
                 tcs.iter()
                     .map(|tc| OpenAIToolCall {
@@ -674,6 +731,14 @@ impl OpenAIProvider {
                     .collect()
             });
             let reasoning = if role == "assistant" && deepseek_tool_continuation {
+                // DeepSeek checks that the field is PRESENT on every assistant
+                // row of a tool-enabled thinking request and answers HTTP 400
+                // "The `reasoning_content` in the thinking mode must be passed
+                // back to the API" when any row lacks it, e.g. a step the
+                // model answered without thinking, whose empty reasoning was
+                // not retained in history. An empty string satisfies the check
+                // (verified against api.deepseek.com, 2026-11-22), so a
+                // missing value is sent as "" rather than invented reasoning.
                 Some(m.reasoning_content.as_deref().unwrap_or(""))
             } else if role == "assistant" && needs_reasoning_stub {
                 Some(
@@ -1057,6 +1122,10 @@ pub(crate) enum OpenAIContentPart {
     Text { text: String },
     #[serde(rename = "image_url")]
     ImageUrl { image_url: OpenAIImageUrl },
+    /// A video as a data URL. The part the multimodal OpenAI-compatible
+    /// endpoints take (GLM's coding endpoint, Kimi); a text-or-image-only
+    /// endpoint rejects the request naming `video_url`, and the retry in
+    /// `chat()` / `chat_stream()` then resends without it.
     #[serde(rename = "video_url")]
     VideoUrl { video_url: OpenAIVideoUrl },
 }
@@ -1415,6 +1484,11 @@ fn media_turn<'a>(
     }
 }
 
+/// Translate the provider-agnostic `reasoning_effort` into the chat-path
+/// request fields the model's ReasoningStyle expects. Enabled effort is
+/// emitted only for a declared style. Explicitly disabled reasoning is
+/// also forwarded to generic OpenAI-compatible endpoints because local
+/// servers such as Ollama accept the standard `reasoning_effort: "none"`.
 fn resolve_reasoning_controls(
     effort: Option<crate::config::ReasoningEffort>,
     style: ReasoningStyle,
@@ -1426,10 +1500,16 @@ fn resolve_reasoning_controls(
     let toggle = |t: &str| Some(serde_json::json!({ "type": t }));
     if effort == RE::Disabled {
         return match style {
+            // Toggle-based providers disable thinking through their
+            // native binary control and reject reasoning_effort.
             ReasoningStyle::ThinkingToggle | ReasoningStyle::EffortAndThinkingToggle => {
                 (None, toggle("disabled"))
             }
+            // Standard and generic OpenAI-compatible endpoints use
+            // reasoning_effort:"none" to disable reasoning.
             ReasoningStyle::Effort | ReasoningStyle::None => (Some("none"), None),
+            // Kimi K3 and MiniMax M4 have no off value (reject `"none"`).
+            // Omitting the control preserves the provider default.
             ReasoningStyle::EffortLowHighMax
             | ReasoningStyle::EffortAlwaysOn
             | ReasoningStyle::EffortMaxOnly => (None, None),
@@ -1443,7 +1523,10 @@ fn resolve_reasoning_controls(
         RE::Disabled => unreachable!(),
     };
     match style {
+        // GLM-4.5+/5.x: binary thinking toggle, NO reasoning_effort.
         ReasoningStyle::ThinkingToggle => (None, toggle("enabled")),
+        // Kimi K3: low|high|max (no medium tier → clamp up to high;
+        // Max stays "max", NOT clamped to "high"). Thinking always on.
         ReasoningStyle::EffortLowHighMax => (
             Some(if effort == RE::Medium {
                 "high"
@@ -1452,9 +1535,13 @@ fn resolve_reasoning_controls(
             }),
             None,
         ),
+        // MiniMax M4: low|medium|high|max (thinking always on).
         ReasoningStyle::EffortAlwaysOn => (Some(std_str), None),
+        // Legacy manual-override: everything → "max".
         ReasoningStyle::EffortMaxOnly => (Some("max"), None),
+        // DeepSeek V4: reasoning_effort + `thinking` toggle.
         ReasoningStyle::EffortAndThinkingToggle => (Some(std_str), toggle("enabled")),
+        // OpenAI/Grok: low|medium|high, no max tier → clamp to high.
         ReasoningStyle::Effort => (Some(if effort == RE::Max { "high" } else { std_str }), None),
         ReasoningStyle::None => (None, None),
     }
@@ -1524,12 +1611,16 @@ pub(crate) fn openai_response_to_chat_response(
         _ => StopReason::EndTurn,
     };
 
+    // Strip <think> tags from content (DeepSeek, MiniMax, Qwen thinking models
+    // embed chain-of-thought in <think> tags instead of reasoning_content).
     let (content, reasoning_content) = if strip_think {
         match choice.message.content {
             Some(text) => {
                 let (cleaned, thinking) = crate::types::strip_think_tags(&text);
                 (
                     (!cleaned.is_empty()).then_some(cleaned),
+                    // Prefer the structured reasoning_content if the provider sent one;
+                    // otherwise use what we extracted from <think> tags.
                     choice.message.reasoning_content.or(thinking),
                 )
             }
@@ -1545,6 +1636,11 @@ pub(crate) fn openai_response_to_chat_response(
         )
     };
 
+    // OpenAI reports cached tokens INSIDE prompt_tokens; the
+    // TokenUsage contract is disjoint (Anthropic-style: total
+    // prompt = input + cache_read), so subtract at the boundary.
+    // Same normalization as the shared SSE parse — a cache hit must
+    // not report different usage depending on the stream flag.
     let ptd = api_response.usage.prompt_tokens_details.as_ref();
     let cached = ptd.map_or(0, |d| d.cached_tokens);
     let cache_write = ptd.map_or(0, |d| d.cache_write_tokens);
@@ -1610,6 +1706,11 @@ pub(crate) struct ResponseMessage {
 #[derive(Serialize, Deserialize)]
 pub(crate) struct OpenAIToolCall {
     pub(crate) id: String,
+    /// `"function"` on every call. Required by the OpenAI chat schema and
+    /// enforced by some upstreams behind OpenRouter: Z.AI rejects a replayed
+    /// assistant `tool_calls` entry without it (`1214 Tool type cannot be
+    /// empty`), which killed every agent turn on `z-ai/*` models at the
+    /// first tool result. Defaulted on deserialize for upstreams that omit it.
     #[serde(rename = "type", default = "default_function_type")]
     pub(crate) call_type: String,
     pub(crate) function: FunctionCall,
@@ -1629,8 +1730,15 @@ pub(crate) struct FunctionCall {
 pub(crate) struct Usage {
     pub(crate) prompt_tokens: u32,
     pub(crate) completion_tokens: u32,
+    /// Automatic prompt-cache breakdown. `cached_tokens` counts the portion
+    /// of `prompt_tokens` served from the provider's cache (INCLUDED in
+    /// `prompt_tokens`, unlike Anthropic's disjoint accounting), hence the
+    /// subtraction at the boundary. Compat and OpenRouter upstream
+    /// providers that omit the object parse as `None`.
     #[serde(default)]
     pub(crate) prompt_tokens_details: Option<PromptTokensDetails>,
+    /// Reasoning is already included in completion_tokens; retain this
+    /// diagnostic breakdown without adding it to the billed output total.
     #[serde(default)]
     pub(crate) completion_tokens_details: Option<CompletionTokensDetails>,
 }

@@ -37,6 +37,21 @@ pub trait PromptSegmentProvider: Send + Sync {
         let _ = query;
         self.refresh().await
     }
+
+    /// Optional stable text kept in the System prompt when this provider
+    /// splits per-turn volatile payload out of System to preserve the
+    /// prompt-cache prefix (#2389). Default `None` keeps the rendered
+    /// segment verbatim in System.
+    fn stable_system_replacement(&self) -> Option<String> {
+        None
+    }
+
+    /// Optional non-System tail message carrying the volatile half of
+    /// `rendered` when [`Self::stable_system_replacement`] returns `Some`.
+    /// Default `None` emits no tail message.
+    fn volatile_tail_message(&self, _rendered: &str) -> Option<octos_core::Message> {
+        None
+    }
 }
 
 /// One prompt segment: optional name + raw content.
@@ -120,14 +135,14 @@ impl PromptSegments {
 
     /// Render the full prompt.
     pub(super) fn render(&self) -> String {
-        self.render_with_named_replacement(None)
+        self.render_with_named_replacements(&[])
     }
 
     /// Render a snapshot while replacing one named segment without mutating
     /// the live Agent. OUP uses this to keep stable memory policy in System
     /// while projecting the refreshed memory payload as tail context.
     pub(super) fn render_replacing_named(&self, name: &str, replacement: &str) -> String {
-        self.render_with_named_replacement(Some((name, replacement)))
+        self.render_with_named_replacements(&[(name, replacement)])
     }
 
     pub(super) fn named_content(&self, name: &str) -> Option<String> {
@@ -137,12 +152,18 @@ impl PromptSegments {
             .map(|segment| segment.content.clone())
     }
 
-    fn render_with_named_replacement(&self, replacement: Option<(&str, &str)>) -> String {
+    fn render_with_named_replacements(&self, replacements: &[(&str, &str)]) -> String {
         let mut out = String::new();
         for seg in &self.segments {
-            let content = replacement
-                .filter(|(name, _)| seg.name.as_deref() == Some(*name))
-                .map(|(_, content)| content)
+            let content = seg
+                .name
+                .as_deref()
+                .and_then(|seg_name| {
+                    replacements
+                        .iter()
+                        .find(|(name, _)| *name == seg_name)
+                        .map(|(_, content)| *content)
+                })
                 .unwrap_or(&seg.content);
             if content.is_empty() {
                 continue;
@@ -160,5 +181,84 @@ impl PromptSegments {
             }
         }
         out
+    }
+}
+
+const MEMORY_SNAPSHOT_EVENT_PREFIX: &str =
+    "<context_event kind=\"memory_update\" label=\"memory-snapshot\">";
+
+fn should_append_volatile_tail(
+    history: &[octos_core::Message],
+    candidate: &octos_core::Message,
+) -> bool {
+    if candidate.role != octos_core::MessageRole::User
+        || !candidate.content.starts_with(MEMORY_SNAPSHOT_EVENT_PREFIX)
+    {
+        return true;
+    }
+    !history
+        .iter()
+        .rev()
+        .find(|m| {
+            m.role == octos_core::MessageRole::User
+                && m.content.starts_with(MEMORY_SNAPSHOT_EVENT_PREFIX)
+        })
+        .is_some_and(|prev| prev.content == candidate.content)
+}
+
+impl super::Agent {
+    /// Compose the turn's System prompt and any volatile tail messages for
+    /// providers that keep stable instructions in System while projecting
+    /// per-turn volatile data (e.g. re-ranked memory) at the tail, keeping
+    /// the prompt-cache prefix intact across turns (#2389).
+    pub(super) fn compose_turn_system_prompt(
+        &self,
+        history: &[octos_core::Message],
+    ) -> (String, Vec<octos_core::Message>) {
+        let composed = super::execution::compose_system_prompt(self);
+        let providers = self
+            .segment_providers
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if providers.is_empty() {
+            return (composed, Vec::new());
+        }
+        let segments = self.system_prompt.read().unwrap_or_else(|e| {
+            tracing::warn!("system prompt lock was poisoned, recovering");
+            e.into_inner()
+        });
+        let mut owned_replacements: Vec<(&str, String)> = Vec::new();
+        let mut volatile_tail: Vec<octos_core::Message> = Vec::new();
+        for provider in &providers {
+            let Some(stable) = provider.stable_system_replacement() else {
+                continue;
+            };
+            let name = provider.segment_name();
+            if let Some(rendered) = segments.named_content(name) {
+                if let Some(tail_msg) = provider.volatile_tail_message(&rendered) {
+                    if should_append_volatile_tail(history, &tail_msg) {
+                        volatile_tail.push(tail_msg);
+                    }
+                }
+            }
+            owned_replacements.push((name, stable));
+        }
+        if owned_replacements.is_empty() {
+            return (composed, volatile_tail);
+        }
+        let full_snapshot = segments.render();
+        let Some(suffix) = composed.strip_prefix(&full_snapshot) else {
+            return (composed, Vec::new());
+        };
+        let replacement_refs: Vec<(&str, &str)> = owned_replacements
+            .iter()
+            .map(|(name, stable)| (*name, stable.as_str()))
+            .collect();
+        let stable_snapshot = segments.render_with_named_replacements(&replacement_refs);
+        let mut system = String::with_capacity(stable_snapshot.len() + suffix.len());
+        system.push_str(&stable_snapshot);
+        system.push_str(suffix);
+        (system, volatile_tail)
     }
 }

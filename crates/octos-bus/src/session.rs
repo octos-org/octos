@@ -297,6 +297,16 @@ fn content_display_text(content: &str) -> String {
         .unwrap_or_else(|| plain.to_string())
 }
 
+/// N194: no stored user message keeps a credential (same rules as the model path).
+fn redact_user_message(message: &mut Message) {
+    if matches!(message.role, MessageRole::User)
+        && let std::borrow::Cow::Owned(redacted) =
+            octos_core::secret_redaction::redact_user_input(&message.content)
+    {
+        message.content = redacted;
+    }
+}
+
 /// UPCR-2026-RF506E103: whether `message` is a workspace peer message recorded
 /// in its recipient's history. The row has the `user` role because the model
 /// was prompted with it, but another agent wrote it. It is therefore not the
@@ -425,6 +435,34 @@ enum SessionControlRecord {
     /// [`SessionManager::rollback_last_n_user_turns`] and replayed on every
     /// load (append-only, never a truncation).
     Rollback { num_turns: u32, at: DateTime<Utc> },
+}
+
+/// Serialize a message row for the session JSONL with secrets redacted.
+/// The in-memory message (what the model sees this run) keeps the raw text;
+/// only the stored transcript is scrubbed.
+fn message_row_json(message: &Message) -> serde_json::Result<String> {
+    use octos_core::secret_redaction::redact_secret_tokens_in_text as redact;
+    fn redact_strings(value: &mut serde_json::Value) {
+        match value {
+            serde_json::Value::String(text) => {
+                if let std::borrow::Cow::Owned(clean) = redact(text) {
+                    *text = clean;
+                }
+            }
+            serde_json::Value::Array(items) => items.iter_mut().for_each(redact_strings),
+            serde_json::Value::Object(map) => map.values_mut().for_each(redact_strings),
+            _ => {}
+        }
+    }
+    let mut row = message.clone();
+    row.content = redact(&row.content).into_owned();
+    if let Some(reasoning) = row.reasoning_content.as_mut() {
+        *reasoning = redact(reasoning).into_owned();
+    }
+    for call in row.tool_calls.iter_mut().flatten() {
+        redact_strings(&mut call.arguments);
+    }
+    serde_json::to_string(&row)
 }
 
 /// Serialize a rollback control record to its single-line JSONL form.
@@ -1207,7 +1245,7 @@ fn rewrite_active_from_window(active: &Path, session: &Session, meta: SessionMet
     let mut content = serde_json::to_string(&meta)?;
     content.push('\n');
     for msg in &session.messages {
-        content.push_str(&serde_json::to_string(msg)?);
+        content.push_str(&message_row_json(msg)?);
         content.push('\n');
     }
     let tmp_path = rewrite_tmp_path(active);
@@ -1255,6 +1293,101 @@ fn rewrite_active_from_window(active: &Path, session: &Session, meta: SessionMet
         fsync_dir(&dir);
     }
     Ok(remaining_sealed)
+}
+
+/// The meta line of a session file, bounded to the first 64 KiB.
+fn read_session_meta_bounded(path: &Path) -> Option<SessionMeta> {
+    use std::io::{BufRead, BufReader, Read};
+    let file = std::fs::File::open(path).ok()?;
+    let mut first = String::new();
+    BufReader::new(file.take(64 * 1024))
+        .read_line(&mut first)
+        .ok()?;
+    serde_json::from_str(first.trim_end()).ok()
+}
+
+/// Iterate every `.jsonl` file directly inside `dir`, yielding `(path, file_stem)`.
+fn for_each_jsonl_in(dir: &Path, mut f: impl FnMut(PathBuf, &str)) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("jsonl") {
+            continue;
+        }
+        if let Some(stem) = path.file_stem().and_then(|n| n.to_str()).map(str::to_owned) {
+            f(path, &stem);
+        }
+    }
+}
+
+/// Iterate every per-user `.jsonl` under `{users_dir}/{encoded_base}/sessions/{encoded_topic}.jsonl`,
+/// yielding `(path, decoded_base_key, decoded_topic)`.
+fn for_each_user_session_jsonl(users_dir: &Path, mut f: impl FnMut(PathBuf, &str, &str)) {
+    let Ok(user_entries) = std::fs::read_dir(users_dir) else {
+        return;
+    };
+    for user_entry in user_entries.flatten() {
+        let user_path = user_entry.path();
+        if !user_path.is_dir() {
+            continue;
+        }
+        let Some(base_enc) = user_path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        let base_key = SessionManager::decode_filename(base_enc);
+        for_each_jsonl_in(&user_path.join("sessions"), |file_path, topic_enc| {
+            let topic = SessionManager::decode_filename(topic_enc);
+            f(file_path, &base_key, &topic);
+        });
+    }
+}
+
+fn format_user_session_key(base_key: &str, topic: &str) -> String {
+    if topic == "default" {
+        base_key.to_string()
+    } else {
+        format!("{base_key}#{topic}")
+    }
+}
+
+fn stamp_new_write_thread_id(message: &mut Message, history: &[Message]) -> Result<()> {
+    if message.thread_id.is_none() {
+        match derive_thread_id_for_new_write(message, history) {
+            Ok(tid) => message.thread_id = tid,
+            Err(error) => {
+                record_session_persist("rejected_unbound_assistant");
+                return Err(error);
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn rewrite_snapshot_durable(
+    root: PathBuf,
+    epoch: lifecycle::Epoch,
+    path: PathBuf,
+    snapshot: Session,
+    meta: SessionMeta,
+) -> Result<()> {
+    let key_display = snapshot.key.to_string();
+    let msg_count = snapshot.messages.len();
+    let rewrite_result = tokio::task::spawn_blocking(move || {
+        let lifecycle = lifecycle::Guard::acquire(&root, &snapshot.key)?;
+        lifecycle.check_live(&epoch)?;
+        rewrite_active_from_window(&path, &snapshot, meta).map(|_| ())
+    })
+    .await
+    .map_err(|e| eyre::eyre!("spawn_blocking join error: {e}"))?;
+    if let Err(error) = rewrite_result {
+        record_session_rewrite("failed");
+        return Err(error);
+    }
+    debug!(key = %key_display, messages = msg_count, "Rewrote session to disk");
+    record_session_rewrite("committed");
+    Ok(())
 }
 
 /// The meta line of a session file, read without slurping the file.
@@ -2050,71 +2183,37 @@ impl SessionManager {
         let mut result = Vec::new();
 
         // 1. Legacy flat layout: data/sessions/*.jsonl
-        if let Ok(entries) = std::fs::read_dir(&self.sessions_dir) {
-            for entry in entries.flatten() {
-                let path = entry.path();
-                if path.extension().and_then(|e| e.to_str()) == Some("jsonl") {
-                    if let Some(name) = path.file_stem().and_then(|n| n.to_str()) {
-                        let decoded = Self::decode_filename(name);
-                        if skip_internal_topics && Self::is_internal_session_key(&decoded) {
-                            continue;
-                        }
-                        let count = Self::count_lines(&path);
-                        if seen.insert(decoded.clone()) {
-                            result.push((decoded, count));
-                        }
-                    }
-                }
+        for_each_jsonl_in(&self.sessions_dir, |path, name| {
+            let decoded = Self::decode_filename(name);
+            if skip_internal_topics && Self::is_internal_session_key(&decoded) {
+                return;
             }
-        }
+            let count = Self::count_lines(&path);
+            if seen.insert(decoded.clone()) {
+                result.push((decoded, count));
+            }
+        });
 
         // 2. Per-user layout: data/users/{base_key}/sessions/{topic}.jsonl
-        let users_dir = self.data_dir().join("users");
-        if let Ok(user_entries) = std::fs::read_dir(&users_dir) {
-            for user_entry in user_entries.flatten() {
-                let user_path = user_entry.path();
-                if !user_path.is_dir() {
-                    continue;
+        for_each_user_session_jsonl(
+            &self.data_dir().join("users"),
+            |file_path, base_key, topic| {
+                if skip_internal_topics && Self::is_internal_session_topic(topic) {
+                    // Skip child-* and *.tasks files BEFORE counting
+                    // lines: line counting opens every file, and on
+                    // user dirs with tens of thousands of spawn
+                    // children the cumulative I/O blocks the
+                    // /api/sessions handler for tens of seconds.
+                    return;
                 }
-                let base_key_encoded = match user_path.file_name().and_then(|n| n.to_str()) {
-                    Some(n) => n,
-                    None => continue,
-                };
-                let base_key = Self::decode_filename(base_key_encoded);
-                let sessions_subdir = user_path.join("sessions");
-                if let Ok(session_files) = std::fs::read_dir(&sessions_subdir) {
-                    for file_entry in session_files.flatten() {
-                        let file_path = file_entry.path();
-                        if file_path.extension().and_then(|e| e.to_str()) != Some("jsonl") {
-                            continue;
-                        }
-                        let topic_encoded = match file_path.file_stem().and_then(|n| n.to_str()) {
-                            Some(n) => n,
-                            None => continue,
-                        };
-                        let topic = Self::decode_filename(topic_encoded);
-                        if skip_internal_topics && Self::is_internal_session_topic(&topic) {
-                            // Skip child-* and *.tasks files BEFORE counting
-                            // lines: line counting opens every file, and on
-                            // user dirs with tens of thousands of spawn
-                            // children the cumulative I/O blocks the
-                            // /api/sessions handler for tens of seconds.
-                            continue;
-                        }
-                        // Reconstruct the full session key
-                        let session_key = if topic == "default" {
-                            base_key.clone()
-                        } else {
-                            format!("{base_key}#{topic}")
-                        };
-                        let count = Self::count_lines(&file_path);
-                        if seen.insert(session_key.clone()) {
-                            result.push((session_key, count));
-                        }
-                    }
+                // Reconstruct the full session key
+                let session_key = format_user_session_key(base_key, topic);
+                let count = Self::count_lines(&file_path);
+                if seen.insert(session_key.clone()) {
+                    result.push((session_key, count));
                 }
-            }
-        }
+            },
+        );
 
         result
     }
@@ -2508,6 +2607,7 @@ impl SessionManager {
         mut message: Message,
         delivery_workspace: Option<DeliveryWorkspaceHandle>,
     ) -> Result<usize> {
+        redact_user_message(&mut message);
         // Canonical per-user records also accept independent SessionHandle
         // writers. Refresh a resident mirror under the SAME per-key lock
         // before deriving metadata or seq so alternating writers cannot erase
@@ -2561,13 +2661,7 @@ impl SessionManager {
         // a mis-routed thread.
         if message.thread_id.is_none() {
             let session = self.get_or_create(key).await;
-            match derive_thread_id_for_new_write(&message, &session.messages) {
-                Ok(tid) => message.thread_id = tid,
-                Err(error) => {
-                    record_session_persist("rejected_unbound_assistant");
-                    return Err(error);
-                }
-            }
+            stamp_new_write_thread_id(&mut message, &session.messages)?;
         }
 
         let next_seq = self.get_or_create(key).await.next_seq();
@@ -2665,17 +2759,7 @@ impl SessionManager {
             // Cheap meta-line read for lineage: buffered, bounded to the
             // first 64KB — a sweep over many/large session files must not
             // slurp whole transcripts just to peek at line one.
-            let parent_key = std::fs::File::open(&path)
-                .ok()
-                .and_then(|file| {
-                    use std::io::{BufRead, BufReader, Read};
-                    let mut first = String::new();
-                    BufReader::new(file.take(64 * 1024))
-                        .read_line(&mut first)
-                        .ok()?;
-                    serde_json::from_str::<SessionMeta>(first.trim_end()).ok()
-                })
-                .and_then(|m| m.parent_key);
+            let parent_key = read_session_meta_bounded(&path).and_then(|m| m.parent_key);
 
             let entry = by_key
                 .entry(key_str.clone())
@@ -2696,59 +2780,23 @@ impl SessionManager {
         };
 
         // Legacy flat layout: sessions/{encoded_full_key}.jsonl
-        if let Ok(entries) = std::fs::read_dir(&self.sessions_dir) {
-            for entry in entries.flatten() {
-                let path = entry.path();
-                if path.extension().is_none_or(|e| e != "jsonl") {
-                    continue;
-                }
-                let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
-                    continue;
-                };
-                let decoded = Self::decode_filename(stem);
-                // Truncated names carry a `_{16 hex}` suffix and cannot be
-                // decoded back to the real key.
-                if Self::flat_stem_is_truncated(stem) {
-                    tracing::warn!(
-                        file = %path.display(),
-                        "skipping truncated legacy session filename in analysis sweep"
-                    );
-                    continue;
-                }
-                record(decoded, path);
+        for_each_jsonl_in(&self.sessions_dir, |path, stem| {
+            // Truncated names carry a `_{16 hex}` suffix and cannot be
+            // decoded back to the real key.
+            if Self::flat_stem_is_truncated(stem) {
+                tracing::warn!(
+                    file = %path.display(),
+                    "skipping truncated legacy session filename in analysis sweep"
+                );
+                return;
             }
-        }
+            record(Self::decode_filename(stem), path);
+        });
 
         // Canonical per-user layout: users/{base}/sessions/{topic}.jsonl
-        let users_root = self.data_dir().join("users");
-        if let Ok(users) = std::fs::read_dir(&users_root) {
-            for user in users.flatten() {
-                let Some(encoded_base) = user.file_name().to_str().map(str::to_string) else {
-                    continue;
-                };
-                let base = Self::decode_filename(&encoded_base);
-                let sessions = user.path().join("sessions");
-                let Ok(files) = std::fs::read_dir(&sessions) else {
-                    continue;
-                };
-                for file in files.flatten() {
-                    let path = file.path();
-                    if path.extension().is_none_or(|e| e != "jsonl") {
-                        continue;
-                    }
-                    let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
-                        continue;
-                    };
-                    let topic = Self::decode_filename(stem);
-                    let key_str = if topic == "default" {
-                        base.clone()
-                    } else {
-                        format!("{base}#{topic}")
-                    };
-                    record(key_str, path);
-                }
-            }
-        }
+        for_each_user_session_jsonl(&self.data_dir().join("users"), |path, base, topic| {
+            record(format_user_session_key(base, topic), path);
+        });
 
         let mut out: Vec<AnalysisSession> = by_key.into_values().collect();
         for session in &mut out {
@@ -2801,20 +2849,11 @@ impl SessionManager {
         let per_user = per_user_session_path(data_dir, key);
         // Legacy flat files encode the WHOLE key, not the topic stem.
         let legacy = Self::session_path_static(&data_dir.join("sessions"), key);
-        let read_meta = |path: &Path| -> Option<SessionMeta> {
-            let file = std::fs::File::open(path).ok()?;
-            use std::io::{BufRead, BufReader, Read};
-            let mut first = String::new();
-            BufReader::new(file.take(64 * 1024))
-                .read_line(&mut first)
-                .ok()?;
-            serde_json::from_str::<SessionMeta>(first.trim_end()).ok()
-        };
         // alan0x r2: merge like the canonical loader — a valid fork may
         // carry lineage only in the flat copy (or vice versa).
-        read_meta(&per_user)
+        read_session_meta_bounded(&per_user)
             .and_then(|m| m.parent_key)
-            .or_else(|| read_meta(&legacy).and_then(|m| m.parent_key))
+            .or_else(|| read_session_meta_bounded(&legacy).and_then(|m| m.parent_key))
             .map(SessionKey)
     }
 
@@ -2834,18 +2873,9 @@ impl SessionManager {
             // question, no positional fill: later rows, rollbacks and
             // truncation cannot move the boundary, and a legacy fork record
             // without the field gets NO inherited grant.
-            let Some(refs) = std::fs::File::open(&path)
-                .ok()
-                .and_then(|file| {
-                    use std::io::{BufRead, BufReader};
-                    BufReader::new(file).lines().next()?.ok()
-                })
-                .and_then(|line| serde_json::from_str::<SessionMeta>(&line).ok())
-                .map(|meta| meta.fork_inherited_media)
-            else {
-                continue;
-            };
-            references.extend(refs);
+            if let Some(meta) = read_session_meta(&path) {
+                references.extend(meta.fork_inherited_media);
+            }
         }
         references
     }
@@ -3137,7 +3167,7 @@ impl SessionManager {
             }
         };
         let key_str = key.0.clone();
-        let msg_json = serde_json::to_string(message)?;
+        let msg_json = message_row_json(message)?;
 
         let root = self.data_dir();
         let epoch = self
@@ -3218,32 +3248,15 @@ impl SessionManager {
             session_key: key.0.clone(),
             ..SessionMeta::from_session(session)
         };
-        let msg_count = session.messages.len();
-        let key_display = key.to_string();
         // The window rewrite needs the session across the blocking boundary.
         let snapshot = session.clone();
-
         let root = self.data_dir();
         let epoch = self
             .epochs
             .get(&key.0)
             .cloned()
             .unwrap_or_else(|| lifecycle::capture(&root, key));
-        let rewrite_result = tokio::task::spawn_blocking(move || {
-            let lifecycle = lifecycle::Guard::acquire(&root, &snapshot.key)?;
-            lifecycle.check_live(&epoch)?;
-            rewrite_active_from_window(&path, &snapshot, meta).map(|_| ())
-        })
-        .await
-        .map_err(|e| eyre::eyre!("spawn_blocking join error: {e}"))?;
-        if let Err(error) = rewrite_result {
-            record_session_rewrite("failed");
-            return Err(error);
-        }
-
-        debug!(key = %key_display, messages = msg_count, "Rewrote session to disk");
-        record_session_rewrite("committed");
-        Ok(())
+        rewrite_snapshot_durable(root, epoch, path, snapshot, meta).await
     }
 
     /// Fork a session: create a new session that copies the last N messages from the parent.
@@ -4530,6 +4543,7 @@ impl SessionHandle {
         mut message: Message,
         persist_state: &mut PersistState,
     ) -> Result<usize> {
+        redact_user_message(&mut message);
         // Auto-derive title from first user message before persistence so the
         // first append_to_disk includes the title in the JSONL meta line.
         // Manual titles set via update_title elsewhere are preserved.
@@ -4559,15 +4573,7 @@ impl SessionHandle {
         //
         // PR F (M8.10): fail-closed for Assistant/Tool. See the matching
         // comment in [`SessionManager::add_message_with_seq`].
-        if message.thread_id.is_none() {
-            match derive_thread_id_for_new_write(&message, &self.session.messages) {
-                Ok(tid) => message.thread_id = tid,
-                Err(error) => {
-                    record_session_persist("rejected_unbound_assistant");
-                    return Err(error);
-                }
-            }
-        }
+        stamp_new_write_thread_id(&mut message, &self.session.messages)?;
 
         // UPCR-2026-012: write to disk BEFORE the in-memory push so any
         // append failure leaves disk and RAM in lockstep. Previously the
@@ -4696,29 +4702,14 @@ impl SessionHandle {
     /// Snapshot-and-rename without taking the persist lock — the caller
     /// must already hold it.
     async fn rewrite_unlocked(&self) -> Result<()> {
-        let meta = SessionMeta::from_session(&self.session);
-        let msg_count = self.session.messages.len();
-        let path = self.session_path();
-        let key_display = self.session.key.to_string();
-        let snapshot = self.session.clone();
-
-        let root = self.observer_root.clone();
-        let epoch = self.epoch.clone();
-        let rewrite_result = tokio::task::spawn_blocking(move || {
-            let lifecycle = lifecycle::Guard::acquire(&root, &snapshot.key)?;
-            lifecycle.check_live(&epoch)?;
-            rewrite_active_from_window(&path, &snapshot, meta).map(|_| ())
-        })
+        rewrite_snapshot_durable(
+            self.observer_root.clone(),
+            self.epoch.clone(),
+            self.session_path(),
+            self.session.clone(),
+            SessionMeta::from_session(&self.session),
+        )
         .await
-        .map_err(|e| eyre::eyre!("spawn_blocking join error: {e}"))?;
-        if let Err(error) = rewrite_result {
-            record_session_rewrite("failed");
-            return Err(error);
-        }
-
-        debug!(key = %key_display, messages = msg_count, "Rewrote session to disk");
-        record_session_rewrite("committed");
-        Ok(())
     }
 
     /// Path for the append-only background task ledger sidecar.
@@ -4801,7 +4792,7 @@ impl SessionHandle {
         let path = self.session_path();
         let template = SessionMeta::from_session(&self.session);
         let key_str = self.session.key.0.clone();
-        let msg_json = serde_json::to_string(message)?;
+        let msg_json = message_row_json(message)?;
 
         let root = self.observer_root.clone();
         let epoch = self.epoch.clone();
@@ -4857,50 +4848,41 @@ pub struct SessionListEntry {
 }
 
 impl SessionManager {
+    fn collect_session_list_entries(
+        dir: &Path,
+        mut topic_for_stem: impl FnMut(&str) -> Option<Option<String>>,
+    ) -> Vec<SessionListEntry> {
+        let mut entries = Vec::new();
+        for_each_jsonl_in(dir, |path, name| {
+            let Some(topic) = topic_for_stem(name) else {
+                return;
+            };
+            let Some(meta) = read_session_meta(&path) else {
+                return;
+            };
+            entries.push(SessionListEntry {
+                topic,
+                message_count: listing_message_count(&path),
+                updated_at: meta.updated_at,
+                summary: meta.summary,
+                title: meta.title,
+            });
+        });
+        entries.sort_by_key(|entry| std::cmp::Reverse(entry.updated_at));
+        entries
+    }
+
     /// List all sessions belonging to a specific chat (base key without topic).
     ///
     /// Scans the sessions directory for files matching the base key or base key + topic suffix.
     /// Returns entries sorted by updated_at descending (most recent first).
     pub(crate) fn list_sessions_for_chat(&self, base_key: &str) -> Vec<SessionListEntry> {
-        let mut entries = Vec::new();
-        let Ok(dir) = std::fs::read_dir(&self.sessions_dir) else {
-            return entries;
-        };
-
-        for entry in dir.flatten() {
-            let path = entry.path();
-            if path.extension().and_then(|e| e.to_str()) != Some("jsonl") {
-                continue;
-            }
-            let Some(name) = path.file_stem().and_then(|n| n.to_str()) else {
-                continue;
-            };
-
+        Self::collect_session_list_entries(&self.sessions_dir, |name| {
             let decoded = Self::decode_filename(name);
-
             // Check if this session belongs to the given base key
             let session_base = decoded.split('#').next().unwrap_or(&decoded);
-            if session_base != base_key {
-                continue;
-            }
-
-            let Some(meta) = read_session_meta(&path) else {
-                continue;
-            };
-            let message_count = listing_message_count(&path);
-            let topic = decoded.split_once('#').map(|(_, t)| t.to_string());
-
-            entries.push(SessionListEntry {
-                topic,
-                message_count,
-                updated_at: meta.updated_at,
-                summary: meta.summary,
-                title: meta.title,
-            });
-        }
-
-        entries.sort_by_key(|entry| std::cmp::Reverse(entry.updated_at));
-        entries
+            (session_base == base_key).then(|| decoded.split_once('#').map(|(_, t)| t.to_string()))
+        })
     }
 
     /// List sessions for a chat, merging per-user and legacy flat layouts.
@@ -4933,41 +4915,13 @@ impl SessionManager {
 
     /// Scan a sessions directory and return entries sorted by updated_at descending.
     fn scan_sessions_dir(dir: &Path) -> Vec<SessionListEntry> {
-        let mut entries = Vec::new();
-        let Ok(read_dir) = std::fs::read_dir(dir) else {
-            return entries;
-        };
-
-        for entry in read_dir.flatten() {
-            let path = entry.path();
-            if path.extension().and_then(|e| e.to_str()) != Some("jsonl") {
-                continue;
-            }
-            let Some(name) = path.file_stem().and_then(|n| n.to_str()) else {
-                continue;
-            };
-
-            let Some(meta) = read_session_meta(&path) else {
-                continue;
-            };
-            let message_count = listing_message_count(&path);
-            let topic = if name == "default" {
+        Self::collect_session_list_entries(dir, |name| {
+            Some(if name == "default" {
                 None
             } else {
                 Some(Self::decode_filename(name))
-            };
-
-            entries.push(SessionListEntry {
-                topic,
-                message_count,
-                updated_at: meta.updated_at,
-                summary: meta.summary,
-                title: meta.title,
-            });
-        }
-
-        entries.sort_by_key(|entry| std::cmp::Reverse(entry.updated_at));
-        entries
+            })
+        })
     }
 }
 
@@ -5090,18 +5044,7 @@ impl ActiveSessionStore {
             std::process::id(),
             ACTIVE_SESSIONS_TMP_SEQ.fetch_add(1, Ordering::Relaxed),
         ));
-        if let Err(error) = write_and_sync(&tmp, &json) {
-            let _ = std::fs::remove_file(&tmp);
-            return Err(error.wrap_err("failed to write active session store temp"));
-        }
-        if let Err(error) = std::fs::rename(&tmp, &self.path) {
-            let _ = std::fs::remove_file(&tmp);
-            return Err(eyre::Report::new(error).wrap_err("failed to rename active session store"));
-        }
-        if let Some(dir) = self.path.parent() {
-            fsync_dir(dir);
-        }
-        Ok(())
+        write_json_atomic_durable(&self.path, &tmp, &json, "active session store")
     }
 }
 
@@ -5123,6 +5066,15 @@ static ACTIVE_SESSIONS_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 /// corruption, and leaving the file in place is no worse than the pre-#2013
 /// behaviour.
 fn quarantine_active_session_store(path: &Path) {
+    quarantine_corrupt_store(
+        path,
+        "active session store",
+        "recover topic mappings from it",
+    );
+}
+
+/// Move a corrupt JSON store aside so the next save cannot overwrite it.
+pub(crate) fn quarantine_corrupt_store(path: &Path, label: &str, recovery_hint: &str) {
     let stamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis())
@@ -5131,14 +5083,36 @@ fn quarantine_active_session_store(path: &Path) {
     match std::fs::rename(path, &quarantined) {
         Ok(()) => tracing::error!(
             quarantined = %quarantined.display(),
-            "corrupt active session store preserved here — recover topic mappings from it",
+            "corrupt {label} preserved here — {recovery_hint}",
         ),
         Err(error) => tracing::error!(
             path = %path.display(),
             %error,
-            "could not quarantine the corrupt active session store",
+            "could not quarantine the corrupt {label}",
         ),
     }
+}
+
+/// Write `json` to `tmp_path`, fsync it, atomically rename onto `dest_path`,
+/// and fsync the parent directory. Removes `tmp_path` on write or rename error.
+pub(crate) fn write_json_atomic_durable(
+    dest_path: &Path,
+    tmp_path: &Path,
+    json: &str,
+    label: &str,
+) -> Result<()> {
+    if let Err(error) = write_and_sync(tmp_path, json) {
+        let _ = std::fs::remove_file(tmp_path);
+        return Err(error.wrap_err(format!("failed to write {label} temp")));
+    }
+    if let Err(error) = std::fs::rename(tmp_path, dest_path) {
+        let _ = std::fs::remove_file(tmp_path);
+        return Err(eyre::Report::new(error).wrap_err(format!("failed to rename {label}")));
+    }
+    if let Some(dir) = dest_path.parent() {
+        fsync_dir(dir);
+    }
+    Ok(())
 }
 
 /// Write `json` to `path` and fsync the FILE before it is renamed into place.

@@ -6110,6 +6110,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "octos-kernel"
+version = "2.1.0"
+dependencies = [
+ "async-trait",
+ "eyre",
+ "futures",
+ "octos-core",
+ "octos-llm",
+ "serde_json",
+ "tokio",
+ "tokio-util",
+]
+
+[[package]]
 name = "octos-llm"
 version = "2.1.0"
 dependencies = [

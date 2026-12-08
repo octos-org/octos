@@ -70,6 +70,8 @@ pub struct Binding {
     pub group: VerifiedGroup,
     pub destination: Destination,
     pub members: BTreeMap<String, Role>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub member_users: BTreeMap<String, String>,
     pub revision: u64,
     pub activated_at: DateTime<Utc>,
 }
@@ -91,6 +93,8 @@ pub enum Mutation {
         destination: Destination,
         expected_revision: u64,
         members: BTreeMap<String, Role>,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        member_users: BTreeMap<String, String>,
     },
     Revoke {
         binding_id: Uuid,
@@ -264,6 +268,7 @@ impl GroupBindings {
                     destination,
                     expected_revision,
                     members,
+                    member_users,
                 } if *expected_revision == state.revision => set(
                     table,
                     workspace,
@@ -271,6 +276,7 @@ impl GroupBindings {
                     target,
                     destination,
                     members,
+                    member_users,
                     now,
                 )?,
                 Mutation::Revoke {
@@ -343,6 +349,12 @@ impl GroupBindings {
 
     pub fn claim(&self, message: &Message<'_>) -> Result<Decision> {
         self.claim_with_clock(message, Utc::now)
+    }
+
+    pub fn binding(&self, group: &Group) -> Result<Option<Binding>> {
+        let tx = self.0.begin_read()?;
+        let table = tx.open_table(ROWS)?;
+        find_binding(&table, group)
     }
 
     pub fn current(&self, group: &Group, claim: &Claim) -> Result<Option<Binding>> {
@@ -495,9 +507,15 @@ fn set(
     target: &Target,
     destination: &Destination,
     members: &BTreeMap<String, Role>,
+    member_users: &BTreeMap<String, String>,
     now: DateTime<Utc>,
 ) -> Result<Result<AppliedChange, Rejection>> {
-    if members.len() > MAX_MEMBERS || !members.keys().all(|id| identifier(id)) {
+    if members.len() > MAX_MEMBERS
+        || !members.keys().all(|id| identifier(id))
+        || !member_users
+            .iter()
+            .all(|(sender_id, user_id)| members.contains_key(sender_id) && identifier(user_id))
+    {
         return Ok(Err(Rejection::Invalid));
     }
     let revision = next_revision(state)?;
@@ -529,6 +547,7 @@ fn set(
                 group: group.clone(),
                 destination: destination.clone(),
                 members: members.clone(),
+                member_users: member_users.clone(),
                 revision,
                 activated_at: now,
             };
@@ -545,6 +564,7 @@ fn set(
                 return Ok(Err(Rejection::DestinationChanged));
             }
             binding.members.clone_from(members);
+            binding.member_users.clone_from(member_users);
             binding.revision = revision;
             binding.clone()
         }

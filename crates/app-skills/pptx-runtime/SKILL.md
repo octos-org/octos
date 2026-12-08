@@ -67,9 +67,13 @@ and `shape.replaceWithLayout`. Use these when the reference stroke, legal text b
 or replacement layout is known. The runtime chooses the physical edits and
 returns their results. See `help` with `topic:"batch"` for the parameter names.
 
-`cycle` also emits native QA for every text object. `evidence_record` independently
-remeasures the actual PPTX and cannot clear machine failures through model
-pass/dismissal claims. Use `qa_check` for a standalone check (CLI exit 2 means
+`cycle` also emits native QA for every text object. After each `cycle`, run
+`{"action":"check","cycle":"<attempt>/cycle.json"}` once: it remeasures the
+actual PPTX and returns every native problem in one bounded list (`findings`,
+`by_code`, `diagnosis`); model pass/dismissal claims cannot clear it. Add
+`"record":true` once content and layout are settled so later attempts are held
+to those constraints. `evidence_record`, `evidence_retarget` and `review_merge`
+are retired and return `status:"retired"` without evaluating. Use `qa_check` for a standalone check (CLI exit 2 means
 fail/unknown). Call `action: qa_help` for the embedded constraint schemas,
 repair feedback, coverage limits and the distinction between mechanical and visual
 acceptance. No extra model-written harness or checking script is needed.
@@ -87,7 +91,7 @@ matched before/current contextual crops for changed objects, and the persistent,
 new and no-longer-detected mechanical findings. The report never labels a blank
 as a design reference. Read the images using the host's image-capable tool and
 give the pack to the existing independent peer; generating it is not inspection.
-`pages` / `page_numbers` selects a page batch. Unscoped multi-page requests return a lightweight plan without crops. Submit the page reviews, then use `review_merge` to combine their attested evidence before `evidence_record`; final review must cover all pages. See [review lifecycle](references/review-lifecycle.md).
+`pages` / `page_numbers` selects a page batch. Unscoped multi-page requests return a lightweight plan without crops. Submit the page reviews, then run `check` on the same cycle; final review must cover all pages. See [review lifecycle](references/review-lifecycle.md).
 Changed acceptance targets or measurement criteria cannot count as repaired defects.
 
 `review_pack` also produces a detector-independent inventory of **every** text
