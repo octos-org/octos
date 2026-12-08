@@ -917,11 +917,8 @@ fn sanitize_schema_recursive(value: &mut serde_json::Value, depth: usize) {
             obj.remove("enum");
         }
         // Recurse into nested objects
-        let keys: Vec<String> = obj.keys().cloned().collect();
-        for key in keys {
-            if let Some(v) = obj.get_mut(&key) {
-                sanitize_schema_recursive(v, depth + 1);
-            }
+        for v in obj.values_mut() {
+            sanitize_schema_recursive(v, depth + 1);
         }
     } else if let Some(arr) = value.as_array_mut() {
         for item in arr {
@@ -974,6 +971,23 @@ struct GeminiUsageMetadata {
     thoughts_token_count: u32,
     #[serde(rename = "cachedContentTokenCount", default)]
     cached_content_token_count: u32,
+}
+
+impl GeminiUsageMetadata {
+    fn into_token_usage(self) -> TokenUsage {
+        TokenUsage {
+            // Gemini reports cached tokens INSIDE promptTokenCount; the
+            // TokenUsage contract is disjoint (Anthropic-style: total prompt
+            // = input + cache_read), so subtract at the boundary.
+            input_tokens: self
+                .prompt_token_count
+                .saturating_sub(self.cached_content_token_count),
+            output_tokens: self.candidates_token_count,
+            reasoning_tokens: self.thoughts_token_count,
+            cache_read_tokens: self.cached_content_token_count,
+            ..Default::default()
+        }
+    }
 }
 
 fn map_gemini_finish_reason(
@@ -1073,18 +1087,7 @@ fn gemini_response_to_chat_response(
         reasoning_content,
         tool_calls,
         stop_reason,
-        usage: TokenUsage {
-            // Gemini reports cached tokens INSIDE promptTokenCount; the
-            // TokenUsage contract is disjoint (Anthropic-style: total prompt
-            // = input + cache_read), so subtract at the boundary.
-            input_tokens: usage
-                .prompt_token_count
-                .saturating_sub(usage.cached_content_token_count),
-            output_tokens: usage.candidates_token_count,
-            reasoning_tokens: usage.thoughts_token_count,
-            cache_read_tokens: usage.cached_content_token_count,
-            ..Default::default()
-        },
+        usage: usage.into_token_usage(),
         provider_index: None,
     })
 }

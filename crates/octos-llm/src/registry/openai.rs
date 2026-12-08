@@ -3,11 +3,10 @@ use std::sync::Arc;
 use eyre::Result;
 
 use crate::local_context_probe::LocalContextProbe;
-use crate::openai::OpenAIProvider;
 use crate::openai_responses::{OpenAIResponsesProvider, is_responses_capable};
 use crate::provider::LlmProvider;
 
-use super::{CreateParams, ProviderEntry};
+use super::{CreateParams, ProviderEntry, build_openai_provider, require_key, resolve_model};
 
 pub const ENTRY: ProviderEntry = ProviderEntry {
     name: "openai",
@@ -26,18 +25,8 @@ pub const ENTRY: ProviderEntry = ProviderEntry {
 
 fn create(p: CreateParams) -> Result<Arc<dyn LlmProvider>> {
     let http_timeout = p.http_timeout();
-    let key = p
-        .api_key
-        .ok_or_else(|| eyre::eyre!("OPENAI_API_KEY not set"))?;
-    let model = p
-        .model
-        .or_else(|| ENTRY.default_model().map(str::to_string))
-        .ok_or_else(|| {
-            eyre::eyre!(
-                "{}: no model given and the catalog declares no default for this family",
-                ENTRY.name
-            )
-        })?;
+    let key = require_key(p.api_key, "OPENAI_API_KEY not set")?;
+    let model = resolve_model(ENTRY.name, p.model)?;
 
     // Auto-detect: use Responses API for capable models when talking to OpenAI directly
     // (no custom base_url set, or base_url explicitly set to the official OpenAI endpoint).
@@ -62,17 +51,14 @@ fn create(p: CreateParams) -> Result<Arc<dyn LlmProvider>> {
         .as_deref()
         .filter(|url| Some(url.trim_end_matches('/')) != ENTRY.default_base_url)
         .map(str::to_owned);
-    let mut provider = OpenAIProvider::new(&key, &model);
-    if let Some(url) = p.base_url {
-        provider = provider.with_base_url(&url);
-    }
-    if let Some(hints) = p.model_hints {
-        provider = provider.with_hints(hints);
-    }
-    if let Some((t, c)) = http_timeout {
-        provider = provider.with_http_timeout(t, c);
-    }
-    let provider: Arc<dyn LlmProvider> = Arc::new(provider);
+    let provider: Arc<dyn LlmProvider> = Arc::new(build_openai_provider(
+        None,
+        &key,
+        &model,
+        p.base_url.as_deref(),
+        p.model_hints,
+        http_timeout,
+    ));
     if let Some(url) = probe_url {
         return Ok(LocalContextProbe::new(
             provider,
