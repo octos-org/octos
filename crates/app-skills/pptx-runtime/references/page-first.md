@@ -163,7 +163,7 @@ while its review is pending; use that exact digest rather than guessing it.
 The reviewer must be separate from the coordinator and **every** page maker.
 Evidence includes the actual observations and applicable native review receipts;
 the example score is a schema illustration, not an awarded score. This admission
-check does not replace `review_pack`/`review_submit`, required object observations,
+check does not replace required object observations,
 the agreed rubric, or final independent review.
 
 Call `{"action":"page_gate"}` to see current per-page reasons. With the plan

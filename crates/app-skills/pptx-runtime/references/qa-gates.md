@@ -56,9 +56,8 @@ No clean mechanical result sets `quality_approved` to true.
 
 ## Diagnose before another repair cycle
 
-`cycle`, `qa_check` and `review_pack`
-return `diagnosis` alongside the native result (under `finding_summary` for a
-review pack). The categories are computed by Rust, not supplied by a model:
+`cycle`, `check` and `qa_check`
+return `diagnosis` alongside the native result. The categories are computed by Rust, not supplied by a model:
 
 - `measured_constraint_violations`: a measured declared requirement failed.
   Repair against the recorded target and verify the actual result. The target's
@@ -230,28 +229,10 @@ labeled. Without `spec`, geometry returns image pixels and a conversion warning.
 Never treat crop-local coordinates as full-page coordinates; the tool rejects
 aspect mismatches but cannot identify a same-aspect crop from dimensions alone.
 
-```json
-{"action":"review_pack","cycle":"attempt-b/cycle.json",
- "previous_cycle":"attempt-a/cycle.json","output":"review-b"}
-```
-
-This creates readable, separate actual-render/blank/design crops at the same
-normalized viewport, with four overlapping views per selected page. They cover
-unflagged regions too. It also creates matched before/current context images for
-changed native objects and compares the hash-bound mechanical reports. The
-optional `pages` list selects an intermediate scope; omission means all pages.
-Alternatively pass `page_numbers` with the user's 1-based display page numbers;
-do not combine it with `pages`. The tool returns `page_map` binding every display
-number to its source ID, editable render and blank render for this exact cycle.
-Crop records also include `page_number`. Use those bindings to locate source
-objects and review images, rather than guessing an ID from a displayed number.
-No page IDs, copy or coordinates from a production deck are built into this tool.
-
-`finding_changes` distinguishes persistent/new/no-longer-detected measurements.
-Changed criteria, engine, constraints or measurement coverage make the reports
-incomparable; they do not create repair credit. A local image change is not a
-visual verdict. The tool does not call a model or mark pictures inspected. Supply these images to the existing producer
-and independent peer through the host's image-capable tools.
+For contextual views use one `review_sheet` with the overview and every suspect
+region; `compare_cycle` compares two cycles. The tool does not call a model or
+mark pictures inspected. Supply these images to the existing producer and
+independent peer through the host's image-capable tools.
 
 The earlier Python scripts had these additional mechanisms; native-qa-v3.5 adds
 the first two with explicit evidence limits:
@@ -270,7 +251,7 @@ the first two with explicit evidence limits:
   `raster_overlap` action performs that join and produces matched design/blank/render
   crops for the existing peer. Its candidate queue is not a verdict. OCR currently
   requires macOS; zero candidates does not establish residual-text clearance.
-- `review_pack` automatically joins blank OCR with actual ink envelopes. It also
+- Cycle inspection joins blank OCR with actual ink envelopes. It also
   exposes `RASTER_STROKE_CONTACT`, measured by intersecting isolated glyph alpha
   with contrast edges of the actual derived-blank render. This channel does not
   require OCR, an author-supplied obstacle, or an extra model-written script.

@@ -14,20 +14,13 @@ the exact pending/stale page; `doctor.page_first_gate` reports support/activatio
 This checks declared ownership/evidence, not actual peer execution or visual
 truth. See [independent pages](independent-pages.md) for coordinator behavior.
 
-For current visual evidence, `review_pack` includes full-page context plus matched
-native-pixel crops for every text object, even with no detector finding. Follow
-[object visual review](object-visual-review.md); merge the generated template's
-`object_reviews` into the cycle review. Use `review_submit` to bind authored observations to the reviewed pack without copying hashes; inspect and disposition `relation_signals` before submission. `review_submit` reports missing/stale
-object observations as `object_coverage` unknowns. Existing comparison/QA checks
-remain required; the template is intentionally not an approval.
-
-Comparison observations also use that receipt: fill `comparisons` in the same
-template, identifying each page/region/label finding. Rust binds `comparison_key`
-and `evidence_sha256` rather than asking the model to transcribe hidden digests.
-Changed panels, stale receipts and unknown IDs are rejected. Missing observations
-stay unknown; a valid receipt does not establish visual quality. For a separate
-`compare_cycle` report, pass its manifest as `comparisons` to `review_pack`;
-preserve that exact report during review.
+After each `cycle`, run `{"action":"check","cycle":"<attempt>/cycle.json"}`
+once. It returns every native problem of that candidate in one bounded list;
+the full report goes to `output`. Add `"record":true` once content and layout
+are settled. For visual evidence put the overview and every suspect region into
+one `review_sheet`. `review_pack`, `review_view`, `review_submit`,
+`review_merge`, `evidence_record` and `evidence_retarget` are retired and return
+`status:"retired"` without evaluating anything.
 
 ## Build and render
 
@@ -117,18 +110,6 @@ are workspace paths, validated and snapshotted by Octos. A failed media attachme
 is explicit; paths alone are not visible pixels. Do not recrop an unchanged region
 or rerun OCR to recover an image lost from history: read its saved image/result.
 
-After `review_pack`, use `review_view` to read the indexed evidence groups together
-with their measurement candidates, without separate JSON/image reads:
-
-```json
-{"action":"review_view","cycle":"attempts/a/cycle.json","index":"review/a/view-index.json","groups":[0,1]}
-```
-
-Group indexes are zero-based. Select related regions that can be evaluated together;
-retain separate findings for each object. Keep full-page sweeps for unexpected
-regressions. Grouping does not waive independent review or compare quality scores.
-
-Pass `previous_cycle` to the next `review_pack` for matched before/current crops.
 Cached processing is not a cached visual verdict. For a repeated crop, set `receipt` to save the
 processing record, then pass its `{path,sha256}` binding as `reuse` in a later
 crop request. Exact source bytes, algorithm and viewport must match; changed
@@ -330,8 +311,7 @@ Older cycles can be checked without rebuilding or modifying them:
 {"action":"compare_cycle","cycle":"attempts/old/cycle.json","output":"checks/old-comparisons"}
 ```
 
-Supply `"comparisons":"checks/old-comparisons/manifest.json"` on their
-`review_pack` call.
+Read the returned comparison images with the host's image-capable tool.
 
 For older cycles, first run `inspect` with that `cycle` and a fresh `output` if
 isolated native glyph bounds are needed, then pass `"inspection":"checks/inspection.json"`

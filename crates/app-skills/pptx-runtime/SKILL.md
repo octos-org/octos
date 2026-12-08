@@ -67,9 +67,12 @@ and `shape.replaceWithLayout`. Use these when the reference stroke, legal text b
 or replacement layout is known. The runtime chooses the physical edits and
 returns their results. See `help` with `topic:"batch"` for the parameter names.
 
-`cycle` also emits native QA for every text object. `evidence_record` independently
-remeasures the actual PPTX and cannot clear machine failures through model
-pass/dismissal claims. Use `qa_check` for a standalone check (CLI exit 2 means
+`cycle` also emits native QA for every text object. After each `cycle`, run
+`{"action":"check","cycle":"<attempt>/cycle.json"}` once: it remeasures the
+actual PPTX and returns every native problem in one bounded list (`findings`,
+`by_code`, `diagnosis`); model pass/dismissal claims cannot clear it. Add
+`"record":true` once content and layout are settled so later attempts are held
+to those constraints. Use `qa_check` for a standalone check (CLI exit 2 means
 fail/unknown). Call `action: qa_help` for the embedded constraint schemas,
 repair feedback, coverage limits and the distinction between mechanical and visual
 acceptance. No extra model-written harness or checking script is needed.
@@ -80,42 +83,22 @@ owner boundary is not automatically a misplaced label; a raster-contact question
 is not automatically an intentional overlay. Diagnosis changes neither acceptance
 nor the existing exit policy. See `references/qa-gates.md`.
 
-For readable whole-page coverage, call `review_pack` with `cycle` and a fresh
-`output` directory. Supply `previous_cycle` after a revision. It writes separate,
-unresized current/blank/design quadrant images independent of detector findings,
-matched before/current contextual crops for changed objects, and the persistent,
-new and no-longer-detected mechanical findings. The report never labels a blank
-as a design reference. Read the images using the host's image-capable tool and
-give the pack to the existing independent peer; generating it is not inspection.
-`pages` / `page_numbers` selects a page batch. Unscoped multi-page requests return a lightweight plan without crops. Submit the page reviews, then use `review_merge` to combine their attested evidence before `evidence_record`; final review must cover all pages. See [review lifecycle](references/review-lifecycle.md).
-Changed acceptance targets or measurement criteria cannot count as repaired defects.
+For visual review, put the overview and every suspect region of all pages into
+one `review_sheet` call and read it with the host's image-capable tool;
+generating it is not inspection. Review ownership, containment, alignment,
+direction and typography against the original, the blank and the actual render.
+Changed acceptance targets or measurement criteria cannot count as repaired
+defects. `review_pack`, `review_view`, `review_submit`, `review_merge`,
+`evidence_record` and `evidence_retarget` are retired: they return
+`status:"retired"` without evaluating anything. See
+[review lifecycle](references/review-lifecycle.md).
 
-`review_pack` also produces a detector-independent inventory of **every** text
-object, matched native-pixel crops, small `view_batches`, and an unreviewed
-`object-review-template.json`. Follow [object visual review](references/object-visual-review.md).
-Review requires current object-level observations for ownership,
-containment, alignment, direction and typography; missing/stale observations stay
-unknown. Whole-page claims cannot substitute for this evidence. Use the selected
-model's own vision; no additional vision service is introduced.
-
-See [review lifecycle](references/review-lifecycle.md) for the review pack/submit
-flow and peer collaboration.
-
-The index also includes `relation_signals`: local surface directions/offsets and
-canonical-text OCR reference candidates. Treat them as measured questions, not
-automatic defects. `intentional` requires a measured `support_id` from that
-signal's `intentional_options`; a prose explanation alone cannot close it.
-No supported explanation means unknown or defect, never an invented pass.
 Raster OCR/ink overlap is collected automatically. Native glyph contact with
-blank-image contrast edges is measured without OCR and also checked afresh by
-the final native QA gate. Read the returned contact points and local crops;
-contact is a candidate interference, not proof that the artwork is an arrow or
-that an overlap is unintended. Keep unresolved overlays unknown, not silently
-passed or automatically erased.
-Submit authored object and relation observations through
-`review_submit` with `pack`, `observations` and a fresh `output`; Rust binds hashes
-and checks disposition consistency. OCR-assisted anchors currently require macOS
-Vision; surface measurements work without OCR. Missing evidence is not approval.
+blank-image contrast edges is measured without OCR and checked afresh by
+`check`. Contact is a candidate interference, not proof that the artwork is an
+arrow or that an overlap is unintended. Keep unresolved overlays unknown, not
+silently passed or automatically erased. OCR-assisted anchors currently require
+macOS Vision. Missing evidence is not approval.
 
 When text fits but its visible glyphs are misplaced, use `fit` with
 `ink_align: "top" | "middle" | "bottom"` and optional
@@ -233,9 +216,7 @@ Before a repair cycle, read [review lifecycle](references/review-lifecycle.md).
 Use `operations` with ordered `steps` (ordinary action requests) and optional workspace
 `images` to return crops/OCR/patch/cycle results and actual pixels in one tool
 response. It stops at the first failure and reports completed steps; no rollback.
-Use `review_view` with `cycle`, `index` (view-index.json) and zero-based `groups`
-to return bound reference/current images with measurement candidates. These
-operations never approve visual quality.
+It never approves visual quality.
 
 For repeated numeric font/position trials, use `fit` or `layout_region` on the
 whole same-role group. `layout_region` returns the reference context and each

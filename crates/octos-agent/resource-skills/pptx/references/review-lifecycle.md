@@ -1,99 +1,36 @@
-# Review pack, submit, and collaboration
+# Check, review and collaboration
 
-These operations preserve observations; they do not prove the model understood
-an image. Use the task's selected vision model. Maker edits, Reviewer judges,
-Supervisor routes work using the original evidence.
+Tools measure; they do not prove the model understood an image. Use the task's
+selected vision model. Maker edits, Reviewer judges, Supervisor routes work
+using the original evidence.
 
-## Review a cycle
-
-```json
-{"action":"review_pack","cycle":"attempt-b/cycle.json","output":"review/b",
- "previous_cycle":"attempt-a/cycle.json"}
-```
-
-Read `view_index` and author the returned `observations_template`, preserving its
-`review_id`. Review every object in `objects_requiring_review` together with the
-all-page overview/sweep views and every changed region with its neighbors.
-Changed pixels are only evidence that a change occurred. Reviewer must still
-inspect the actual result and surrounding objects before claiming resolution.
-
-## Choose the verification route before work
-
-Default `evidence_init` is strict. Where the intended acceptance combines native
-measurements with independent visual verification of unsupported boundaries,
-the task policy owner initializes with (the coordinator for a shared-workspace
-page fleet; the maker for an independent single-maker task):
+## One check per cycle
 
 ```json
-{"action":"evidence_init","task_id":"deck-task","stagnant_attempts":3,
- "deliverables":["exports/editable.pptx"],"verification_mode":"independent_visual",
- "reviewer_agent":"EXACT-REVIEWER-SESSION-FROM-HOST"}
+{"action":"check","cycle":"attempt-b/cycle.json","output":"attempt-b/check.json"}
 ```
 
-Omit `owner_agent` under Octos: the host binds the actual policy-owner identity.
-Freeze a different Reviewer identity; in a page fleet it must also be separate
-from every page maker. Do not replace an existing policy or retarget the
-route after encountering failures. A legacy strict task stays strict.
-Read `view_index` and author the returned `observations_template`, preserving its
-`review_id`. Review every object in `objects_requiring_review` together with the
-all-page overview/sweep views and every changed region with its neighbors.
+`check` returns every open native finding of the cycle in one response:
+`status`, `failed`, `unknown`, `by_code`, `diagnosis` and up to 40 `findings`
+(`omitted_findings` counts the rest; the full report goes to `output`). Model
+claims cannot clear a measured failure. Unknowns are missing measurement, not
+confirmed defects.
 
-Reviewer reads original/blank/current crops and complete object boundaries,
-including neighboring labels. Surface/OCR candidates can identify shadows,
-glows, or the wrong side of a ribbon; they do not establish semantic ownership.
-Use `view-index.json` measurements as questions to check against all three images.
+Add `"record":true` once the content and layout are settled. Later checks keep
+those constraints, so moving or deleting a recorded target reports
+`CONSTRAINT_CHANGED` instead of clearing a failure.
 
-Relation responses use `defect`, `intentional` or `unknown` with a concrete
-`basis`. `intentional` requires a measured `support_id`; keep actual defects or
-uncertainty as `defect`/`unknown`.
+## Look at the pixels once
 
-A positive artwork-contact count samples nontransparent glyph pixels, not spaces
-between letters. Inspect the reported sample points on the actual glyphs. The
-2-render-pixel contrast probe can reflect benign proximity or texture, so it
-does not alone prove occlusion; explain that distinction using original, blank
-and current pixels. Do not dismiss glyph samples as whitespace.
+Put the overview and every suspect region of all pages into one `review_sheet`
+call (normalized `0..1` boxes, `.jpg` output). Inspect ownership, containment,
+alignment, direction and typography against the original, the blank and the
+actual render, including neighbors. Changed pixels only show that something
+changed; judge the result, not the diff.
 
-For pages with complete bound whole-page comparison observations, review_submit
-also fills missing inspected-page coverage arrays. It carries observed coverage,
-not a pass verdict. Incomplete comparisons and object checks remain blocking.
-An attestation proves provenance, not visual correctness or hostile-write security.
-
-## Review in bounded page batches
-
-An unscoped multi-page `review_pack` now returns `mode: "page_batches"`,
-`pack_created: false`, a bound plan, and executable per-page `batches` requests.
-It generates no crops or observations. Dispatch those requests through the
-already frozen independent review route; do not create a second full-deck pack.
-`pages` / `page_numbers` scope images, comparisons and native measurement
-candidates together. Deck-wide findings remain visible. `all_pages: true` is an
-explicit opt-in for a combined pack, not the default final-review workflow.
-Final coverage must still include every page.
-
-Reviewer reads each page's actual evidence and calls `review_submit` for that
-page. After every required page is submitted, the coordinator combines the
-bound results without re-authoring observations:
-
-```json
-{"action":"review_merge","cycle":"final/cycle.json",
- "reviews":["reviews/page-001-bound.json","reviews/page-002-bound.json"],
- "output":"reviews/final-bound.json"}
-```
-
-Then call `evidence_record` with that merged review, followed by `evidence_status`
-on a subsequent tool turn. A deck score or `accepted: true` report does not
-replace structured object, comparison, relation or measurement observations.
-Do this evidence handoff on the first page before producing the full deck, so
-interface failures surface early rather than after all pages have been scored.
-
-`review_merge` accepts only direct `review_submit` outputs for the exact same
-cycle from the frozen independent Reviewer/Arbiter. It preserves provenance and
-unknowns, rejects conflicting overlapping rows, stale/tampered inputs and scores,
-and cannot turn missing checks into passes. Source reviews and receipts remain
-required artifacts; keep them with the final QA evidence. Nested merges are not
-supported. Merge receipts do not impersonate an Arbiter for new arbitration.
-Reviews from earlier cycles are not merged across cycles. Do not change identities or reset the policy to make
-aggregation succeed. After repair, resubmit a replacement page review and merge
-the current set once; do not combine contradictory old and replacement rows.
+`review_pack`, `review_view`, `review_submit`, `review_merge`,
+`evidence_record` and `evidence_retarget` are retired. They return
+`status:"retired"` without evaluating anything; use `check` and `review_sheet`.
 
 ## Local repair
 
@@ -122,4 +59,6 @@ Publication alone does not start a new peer turn — dispatch follow-up work via
 `peer_send_input` (which wakes an idle peer into its next turn). Do not resend
 the same assignment while its peer is still working.
 
-For reconstructions with a registered source line inventory, the review draft includes `source_line_reviews` for the current candidate, including lines with no native object. Use the original region indicated by `source.box` or `source.polygon`, its coordinate canvas, the current render and the linked text. Submit each observed `page`, `source_line_id`, `status` and a specific `observation`. Use `native` for verified editable text, `defect` for a visible discrepancy, `unknown` for unresolved evidence, `not_text` for a detected non-text mark, and `illegible_artwork` for an unreadable marking visibly preserved as artwork. If review discovers a new line, register it and review a new cycle containing it.
+For reconstructions with registered source lines, keep the returned source IDs
+on editable objects and repair by the same IDs. If review discovers a new line,
+register it with `source_lines` and check a new cycle containing it.
