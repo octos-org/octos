@@ -56,28 +56,11 @@ use serde_json::Value;
 
 use crate::manifest::PluginManifest;
 
-/// Which schema on a tool definition failed validation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SchemaKind {
-    /// `tool.input_schema`.
-    Input,
-}
-
-impl fmt::Display for SchemaKind {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            SchemaKind::Input => f.write_str("input_schema"),
-        }
-    }
-}
-
 /// A single manifest schema validation failure.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ManifestSchemaError {
     /// The tool whose schema failed.
     pub tool_name: String,
-    /// Whether the failure was on `input_schema`.
-    pub schema_kind: SchemaKind,
     /// JSON-pointer-style path within the schema (e.g.
     /// `/anyOf/0`, `/properties/city`).
     pub path: String,
@@ -94,9 +77,8 @@ impl fmt::Display for ManifestSchemaError {
         };
         write!(
             f,
-            "tool '{tool}' {kind} at {path}: {msg}",
+            "tool '{tool}' input_schema at {path}: {msg}",
             tool = self.tool_name,
-            kind = self.schema_kind,
             path = path,
             msg = self.message
         )
@@ -149,13 +131,7 @@ pub fn validate_manifest_schemas_with(
         // `input_schema` is `serde_json::Value` on `ToolDefinition`.
         // An empty object is the legacy default — we treat it as
         // "schema absent" and require a real schema.
-        validate_one_schema(
-            &tool.name,
-            SchemaKind::Input,
-            &tool.input_schema,
-            profile,
-            &mut errors,
-        );
+        validate_one_schema(&tool.name, &tool.input_schema, profile, &mut errors);
     }
 
     if errors.is_empty() {
@@ -170,18 +146,16 @@ pub fn validate_manifest_schemas_with(
 /// `PluginManifest`.
 pub fn validate_schema(
     tool_name: &str,
-    schema_kind: SchemaKind,
     schema: &Value,
     profile: ValidationProfile,
 ) -> Vec<ManifestSchemaError> {
     let mut errors = Vec::new();
-    validate_one_schema(tool_name, schema_kind, schema, profile, &mut errors);
+    validate_one_schema(tool_name, schema, profile, &mut errors);
     errors
 }
 
 fn validate_one_schema(
     tool_name: &str,
-    schema_kind: SchemaKind,
     schema: &Value,
     profile: ValidationProfile,
     errors: &mut Vec<ManifestSchemaError>,
@@ -197,7 +171,6 @@ fn validate_one_schema(
     if !schema.is_object() {
         errors.push(ManifestSchemaError {
             tool_name: tool_name.to_string(),
-            schema_kind,
             path: String::new(),
             message: format!("schema must be a JSON object, found {}", kind_label(schema)),
         });
@@ -213,7 +186,7 @@ fn validate_one_schema(
         .is_some_and(|s| s.contains("draft-07"));
 
     // Layer 1: Draft 07 sanity — always run.
-    walk_draft07(tool_name, schema_kind, schema, "", errors);
+    walk_draft07(tool_name, schema, "", errors);
 
     // Layer 2: octos strict rules — run unless explicitly relaxed.
     if matches!(profile, ValidationProfile::Strict) {
@@ -225,15 +198,14 @@ fn validate_one_schema(
         if schema.as_object().is_some_and(|o| o.is_empty()) {
             errors.push(ManifestSchemaError {
                 tool_name: tool_name.to_string(),
-                schema_kind,
                 path: String::new(),
                 message: "schema is empty — tools must declare `\"type\": \"object\"` and at least an empty `properties` map".to_string(),
             });
             return;
         }
         // Root-schema-only rules.
-        check_root(tool_name, schema_kind, schema, errors);
-        walk_strict(tool_name, schema_kind, schema, "", explicit_draft07, errors);
+        check_root(tool_name, schema, errors);
+        walk_strict(tool_name, schema, "", explicit_draft07, errors);
     }
 }
 
@@ -241,7 +213,6 @@ fn validate_one_schema(
 
 fn walk_draft07(
     tool_name: &str,
-    schema_kind: SchemaKind,
     schema: &Value,
     path: &str,
     errors: &mut Vec<ManifestSchemaError>,
@@ -254,18 +225,12 @@ fn walk_draft07(
     // whose mis-typed declarations are easy to ship and hard to spot.
     if let Some(v) = obj.get("required") {
         if !v.is_array() {
-            errors.push(err(
-                tool_name,
-                schema_kind,
-                path,
-                "`required` must be an array",
-            ));
+            errors.push(err(tool_name, path, "`required` must be an array"));
         } else {
             for (i, item) in v.as_array().unwrap().iter().enumerate() {
                 if !item.is_string() {
                     errors.push(err(
                         tool_name,
-                        schema_kind,
                         &join(path, &format!("required/{i}")),
                         &format!("`required[{i}]` must be a string"),
                     ));
@@ -276,7 +241,7 @@ fn walk_draft07(
 
     if let Some(v) = obj.get("enum") {
         if !v.is_array() {
-            errors.push(err(tool_name, schema_kind, path, "`enum` must be an array"));
+            errors.push(err(tool_name, path, "`enum` must be an array"));
         }
     }
 
@@ -290,7 +255,6 @@ fn walk_draft07(
                 if !is_valid_draft07_type(s) {
                     errors.push(err(
                         tool_name,
-                        schema_kind,
                         path,
                         &format!(
                             "`type: \"{s}\"` is not a valid JSON Schema Draft 07 type (must be one of: null, boolean, object, array, number, string, integer)"
@@ -304,7 +268,6 @@ fn walk_draft07(
                         Some(s) if is_valid_draft07_type(s) => {}
                         Some(s) => errors.push(err(
                             tool_name,
-                            schema_kind,
                             &join(path, &format!("type/{i}")),
                             &format!(
                                 "`type[{i}]: \"{s}\"` is not a valid JSON Schema Draft 07 type"
@@ -312,7 +275,6 @@ fn walk_draft07(
                         )),
                         None => errors.push(err(
                             tool_name,
-                            schema_kind,
                             &join(path, &format!("type/{i}")),
                             "`type` array items must be strings",
                         )),
@@ -321,7 +283,6 @@ fn walk_draft07(
             }
             _ => errors.push(err(
                 tool_name,
-                schema_kind,
                 path,
                 "`type` must be a string or array of strings",
             )),
@@ -330,12 +291,7 @@ fn walk_draft07(
 
     if let Some(v) = obj.get("properties") {
         if !v.is_object() {
-            errors.push(err(
-                tool_name,
-                schema_kind,
-                path,
-                "`properties` must be an object",
-            ));
+            errors.push(err(tool_name, path, "`properties` must be an object"));
         }
     }
 
@@ -343,7 +299,6 @@ fn walk_draft07(
         if !(v.is_object() || v.is_array()) {
             errors.push(err(
                 tool_name,
-                schema_kind,
                 path,
                 "`items` must be a schema object or array of schemas",
             ));
@@ -355,7 +310,6 @@ fn walk_draft07(
             if !v.is_array() {
                 errors.push(err(
                     tool_name,
-                    schema_kind,
                     path,
                     &format!("`{combinator}` must be an array"),
                 ));
@@ -369,18 +323,13 @@ fn walk_draft07(
     // somebody adds a new sub-schema-bearing keyword they only need
     // to update one place.
     for_each_subschema(obj, path, |sub, sub_path| {
-        walk_draft07(tool_name, schema_kind, sub, &sub_path, errors);
+        walk_draft07(tool_name, sub, &sub_path, errors);
     });
 }
 
 // ── Layer 2: strict octos rules ──────────────────────────────────────
 
-fn check_root(
-    tool_name: &str,
-    schema_kind: SchemaKind,
-    schema: &Value,
-    errors: &mut Vec<ManifestSchemaError>,
-) {
+fn check_root(tool_name: &str, schema: &Value, errors: &mut Vec<ManifestSchemaError>) {
     let Some(obj) = schema.as_object() else {
         return;
     };
@@ -389,7 +338,6 @@ fn check_root(
         Some(Value::String(s)) => {
             errors.push(err(
                 tool_name,
-                schema_kind,
                 "",
                 &format!(
                     "root schema must have `type: \"object\"` (found `{s}`); tools always receive a JSON object payload"
@@ -399,7 +347,6 @@ fn check_root(
         Some(_) => {
             errors.push(err(
                 tool_name,
-                schema_kind,
                 "",
                 "root schema `type` must be the string `\"object\"`",
             ));
@@ -407,7 +354,6 @@ fn check_root(
         None => {
             errors.push(err(
                 tool_name,
-                schema_kind,
                 "",
                 "root schema must declare `type: \"object\"`",
             ));
@@ -417,7 +363,6 @@ fn check_root(
 
 fn walk_strict(
     tool_name: &str,
-    schema_kind: SchemaKind,
     schema: &Value,
     path: &str,
     draft07_opt_in: bool,
@@ -436,7 +381,6 @@ fn walk_strict(
         if obj.contains_key(forbidden) && !draft07_opt_in {
             errors.push(err(
                 tool_name,
-                schema_kind,
                 path,
                 &format!(
                     "`{forbidden}` is not allowed unless the root schema sets `\"$schema\": \"http://json-schema.org/draft-07/schema#\"`"
@@ -456,7 +400,6 @@ fn walk_strict(
             if !seen.insert(key) {
                 errors.push(err(
                     tool_name,
-                    schema_kind,
                     &join(path, &format!("enum/{i}")),
                     &format!("`enum` values must be unique (duplicate: {v})"),
                 ));
@@ -479,7 +422,6 @@ fn walk_strict(
                 if !has_type_or_combinator {
                     errors.push(err(
                         tool_name,
-                        schema_kind,
                         &sub_path,
                         &format!(
                             "property `{k}` must declare a `type` (or `anyOf`/`oneOf`/`allOf`/`enum`/`const`); strict provider validators reject untyped properties"
@@ -489,7 +431,6 @@ fn walk_strict(
             } else {
                 errors.push(err(
                     tool_name,
-                    schema_kind,
                     &sub_path,
                     &format!("property `{k}` must be a schema object"),
                 ));
@@ -510,7 +451,6 @@ fn walk_strict(
                     if !has_type {
                         errors.push(err(
                             tool_name,
-                            schema_kind,
                             &branch_path,
                             &format!(
                                 "`{combinator}` branch must declare a `type` (or `enum`/`const`); strict provider validators reject untyped branches — this is today's mofa-slides v0.5.0 bug shape"
@@ -527,14 +467,7 @@ fn walk_strict(
     // keyword (e.g. a future Draft 07 extension) updates both layers
     // automatically.
     for_each_subschema(obj, path, |sub, sub_path| {
-        walk_strict(
-            tool_name,
-            schema_kind,
-            sub,
-            &sub_path,
-            draft07_opt_in,
-            errors,
-        );
+        walk_strict(tool_name, sub, &sub_path, draft07_opt_in, errors);
     });
 }
 
@@ -633,10 +566,9 @@ where
     }
 }
 
-fn err(tool_name: &str, schema_kind: SchemaKind, path: &str, message: &str) -> ManifestSchemaError {
+fn err(tool_name: &str, path: &str, message: &str) -> ManifestSchemaError {
     ManifestSchemaError {
         tool_name: tool_name.to_string(),
-        schema_kind,
         path: path.to_string(),
         message: message.to_string(),
     }

@@ -4,15 +4,6 @@ use serde::{Deserialize, Serialize};
 
 use crate::manifest::PluginManifest;
 
-/// Where a plugin was discovered from.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum PluginOrigin {
-    /// User-installed (`~/.octos/plugins/` and per-profile plugin dirs; the
-    /// loader tags every discovery root with this origin today).
-    User,
-}
-
 /// Whether a plugin is available to be loaded.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
@@ -30,8 +21,6 @@ pub struct DiscoveredPlugin {
     pub manifest: PluginManifest,
     /// Absolute path to the plugin directory.
     pub path: PathBuf,
-    /// Where this plugin was found.
-    pub origin: PluginOrigin,
     /// Whether the plugin passed gating checks.
     pub status: PluginStatus,
 }
