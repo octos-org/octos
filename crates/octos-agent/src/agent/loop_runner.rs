@@ -214,6 +214,7 @@ fn compose_turn_user_content(
     is_video_call: bool,
     prompt_summary: Option<&str>,
 ) -> String {
+    let user_content = &*octos_core::secret_redaction::redact_user_input(user_content);
     let base_content = if user_content.is_empty() {
         if is_video_call {
             VIDEO_CALL_NOTE.to_string()

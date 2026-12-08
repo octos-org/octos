@@ -297,6 +297,16 @@ fn content_display_text(content: &str) -> String {
         .unwrap_or_else(|| plain.to_string())
 }
 
+/// N194: no stored user message keeps a credential (same rules as the model path).
+fn redact_user_message(message: &mut Message) {
+    if matches!(message.role, MessageRole::User)
+        && let std::borrow::Cow::Owned(redacted) =
+            octos_core::secret_redaction::redact_user_input(&message.content)
+    {
+        message.content = redacted;
+    }
+}
+
 /// UPCR-2026-RF506E103: whether `message` is a workspace peer message recorded
 /// in its recipient's history. The row has the `user` role because the model
 /// was prompted with it, but another agent wrote it. It is therefore not the
@@ -2597,6 +2607,7 @@ impl SessionManager {
         mut message: Message,
         delivery_workspace: Option<DeliveryWorkspaceHandle>,
     ) -> Result<usize> {
+        redact_user_message(&mut message);
         // Canonical per-user records also accept independent SessionHandle
         // writers. Refresh a resident mirror under the SAME per-key lock
         // before deriving metadata or seq so alternating writers cannot erase
@@ -4532,6 +4543,7 @@ impl SessionHandle {
         mut message: Message,
         persist_state: &mut PersistState,
     ) -> Result<usize> {
+        redact_user_message(&mut message);
         // Auto-derive title from first user message before persistence so the
         // first append_to_disk includes the title in the JSONL meta line.
         // Manual titles set via update_title elsewhere are preserved.
