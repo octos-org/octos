@@ -55,7 +55,7 @@ pub(super) async fn rpc(
                 RpcError::invalid_params("expected_revision is required; list the team first")
             })?,
         ),
-        _ => teams.get(&runtime.data_dir, &workspace, &params.session_id),
+        _ => teams.projection_snapshot(&runtime.data_dir, &workspace, &params.session_id),
     }
     .map_err(RpcError::invalid_request)?;
     if request.method == team::MESSAGE {
@@ -127,7 +127,8 @@ pub(super) async fn rpc(
         }
         return Ok(json!({"session_id": params.session_id, "receipts": receipts}));
     }
-    let result = projection(state, &runtime, &params.session_id, &snapshot).await;
+    let busy = active_turn_sessions(&state.server_runtime().active_turns).await;
+    let result = projection(&params.session_id, &snapshot, &busy);
     teams.watch(
         ws.connection_id().0,
         &runtime.profile_id,
@@ -137,20 +138,24 @@ pub(super) async fn rpc(
     Ok(result)
 }
 
-async fn projection(
-    state: &AppState,
-    runtime: &crate::runtime::ProfileRuntime,
+fn projection(
     caller: &SessionKey,
-    snapshot: &team::Team,
+    snapshot: &team::TeamProjectionSnapshot,
+    busy: &HashSet<SessionKey>,
 ) -> Value {
-    let busy = active_turn_sessions(&state.server_runtime().active_turns).await;
-    let members: Vec<_> = snapshot.members.iter().map(|m| json!({
-        "agent_id": m.agent_id, "session_id": m.session_id,
-        "role": if m.agent_id == snapshot.leader { "coordinator" } else { "member" },
-        "attached": state.ui_protocol.workspace_teams.attached(&runtime.data_dir, &snapshot.workspace, &m.session_id),
-        "status": if busy.contains(&m.session_id) { "running" } else { "idle" },
-        "result_turn_id": m.result_turn_id,
-    })).collect();
+    let members: Vec<_> = snapshot
+        .members
+        .iter()
+        .map(|m| {
+            json!({
+                "agent_id": m.agent_id, "session_id": m.session_id,
+                "role": if m.agent_id == snapshot.leader { "coordinator" } else { "member" },
+                "attached": m.attached,
+                "status": if busy.contains(&m.session_id) { "running" } else { "idle" },
+                "result_turn_id": m.result_turn_id,
+            })
+        })
+        .collect();
     json!({"session_id": caller, "workspace": snapshot.workspace,
         "revision": snapshot.revision, "leader": snapshot.leader, "members": members})
 }
@@ -159,7 +164,12 @@ async fn projection(
 /// Re-list after reconnect recovers the complete authoritative snapshot.
 pub(super) async fn emit_updates(ws: &WsConnection, state: &Arc<AppState>) {
     let teams = &state.ui_protocol.workspace_teams;
-    for ((profile, session), previous) in teams.watches(ws.connection_id().0) {
+    let watches = teams.watches(ws.connection_id().0);
+    if watches.is_empty() {
+        return;
+    }
+    let busy = active_turn_sessions(&state.server_runtime().active_turns).await;
+    for ((profile, session), previous) in watches {
         let Some(runtime) = resolve_session_profile_runtime(state, Some(&profile)) else {
             continue;
         };
@@ -168,10 +178,11 @@ pub(super) async fn emit_updates(ws: &WsConnection, state: &Arc<AppState>) {
         else {
             continue;
         };
-        let Ok(team) = teams.get(&runtime.data_dir, &workspace, &session) else {
+        let Ok(snapshot) = teams.projection_snapshot(&runtime.data_dir, &workspace, &session)
+        else {
             continue;
         };
-        let next = projection(state, &runtime, &session, &team).await;
+        let next = projection(&session, &snapshot, &busy);
         if &next != previous.as_ref()
             && send_raw_notification_ephemeral(ws, team::UPDATED, next.clone()).is_ok()
         {

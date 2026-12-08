@@ -4,6 +4,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use octos_core::SessionKey;
@@ -163,6 +164,28 @@ impl Team {
     }
 }
 
+pub(crate) struct MemberSummary {
+    pub agent_id: String,
+    pub session_id: SessionKey,
+    pub attached: bool,
+    pub result_turn_id: Option<String>,
+}
+
+pub(crate) struct TeamProjectionSnapshot {
+    pub workspace: PathBuf,
+    pub revision: u64,
+    pub leader: String,
+    pub members: Vec<MemberSummary>,
+}
+
+impl TeamProjectionSnapshot {
+    pub fn member(&self, id: &str) -> Option<&MemberSummary> {
+        self.members
+            .iter()
+            .find(|m| m.agent_id == id || m.session_id.0 == id)
+    }
+}
+
 type TeamWatches = HashMap<(String, SessionKey), Arc<serde_json::Value>>;
 
 #[derive(Default)]
@@ -170,12 +193,68 @@ struct State {
     teams: HashMap<PathBuf, Team>,
     // Presence is deliberately not durable. Restart does not imply that old
     // clients are connected. Multiple UIs on one session remain one member.
-    connections: HashMap<(PathBuf, SessionKey), HashSet<u64>>,
+    connections: HashMap<PathBuf, HashMap<SessionKey, HashSet<u64>>>,
     watches: HashMap<u64, TeamWatches>,
+    /// Refcount of open teams containing each session, so `record_result` can
+    /// reject non-team sessions in O(1) without calling `canonicalize()`.
+    member_sessions: HashMap<SessionKey, usize>,
+    /// Per-workspace write/load serialization locks. Always acquired BEFORE
+    /// `WorkspaceTeams::state` so blocking disk I/O (`read_peer_file`,
+    /// `persist` + `fsync`) never stalls other workspaces or in-memory reads.
+    io_locks: HashMap<PathBuf, Arc<Mutex<()>>>,
+}
+
+impl State {
+    fn commit_team(&mut self, dir: PathBuf, team: Team, open_teams: &AtomicUsize) {
+        if let Some(previous) = self.teams.insert(dir, team.clone()) {
+            for member in &previous.members {
+                if let Some(count) = self.member_sessions.get_mut(&member.session_id) {
+                    *count = count.saturating_sub(1);
+                    if *count == 0 {
+                        self.member_sessions.remove(&member.session_id);
+                    }
+                }
+            }
+        } else {
+            open_teams.store(self.teams.len(), Ordering::Release);
+        }
+        for member in &team.members {
+            *self
+                .member_sessions
+                .entry(member.session_id.clone())
+                .or_insert(0) += 1;
+        }
+    }
 }
 
 #[derive(Default)]
-pub(crate) struct WorkspaceTeams(Mutex<State>);
+pub(crate) struct WorkspaceTeams {
+    state: Mutex<State>,
+    open_teams: AtomicUsize,
+    active_watchers: AtomicUsize,
+}
+
+fn build_projection_snapshot(
+    team: &Team,
+    attached_map: Option<&HashMap<SessionKey, HashSet<u64>>>,
+) -> TeamProjectionSnapshot {
+    let members = team
+        .members
+        .iter()
+        .map(|m| MemberSummary {
+            agent_id: m.agent_id.clone(),
+            session_id: m.session_id.clone(),
+            attached: attached_map.is_some_and(|conns| conns.contains_key(&m.session_id)),
+            result_turn_id: m.result_turn_id.clone(),
+        })
+        .collect();
+    TeamProjectionSnapshot {
+        workspace: team.workspace.clone(),
+        revision: team.revision,
+        leader: team.leader.clone(),
+        members,
+    }
+}
 
 fn location(profile_data: &Path, workspace: &Path) -> Result<(PathBuf, PathBuf), String> {
     let workspace = workspace
@@ -225,16 +304,15 @@ fn next_agent_number(team: &Team) -> usize {
 /// full team stays a full team.
 fn evict_stale_members_for_join(
     team: &mut Team,
-    connections: &HashMap<(PathBuf, SessionKey), HashSet<u64>>,
+    connections: Option<&HashMap<SessionKey, HashSet<u64>>>,
     turn_active: &HashSet<SessionKey>,
-    dir: &Path,
 ) -> Vec<Member> {
     let surplus = team.members.len() + 1 - MAX_MEMBERS;
     let mut stale: Vec<usize> = (0..team.members.len())
         .filter(|&i| {
             !turn_active.contains(&team.members[i].session_id)
                 && connections
-                    .get(&(dir.to_path_buf(), team.members[i].session_id.clone()))
+                    .and_then(|dir_conns| dir_conns.get(&team.members[i].session_id))
                     .is_none_or(|seats| seats.is_empty())
         })
         .collect();
@@ -271,6 +349,18 @@ fn evict_stale_members_for_join(
 }
 
 impl WorkspaceTeams {
+    fn io_lock(&self, dir: &Path) -> Result<Arc<Mutex<()>>, String> {
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| "workspace team lock poisoned")?;
+        Ok(state
+            .io_locks
+            .entry(dir.to_path_buf())
+            .or_insert_with(|| Arc::new(Mutex::new(())))
+            .clone())
+    }
+
     /// `turn_active` carries the sessions with a turn in flight (the
     /// process-global active-turn registry); eviction never takes a seat
     /// whose turn could still record a result into the team.
@@ -283,9 +373,21 @@ impl WorkspaceTeams {
         turn_active: &HashSet<SessionKey>,
     ) -> Result<Team, String> {
         let (dir, workspace) = location(profile_data, workspace)?;
-        let mut state = self.0.lock().map_err(|_| "workspace team lock poisoned")?;
-        let mut team = if let Some(team) = state.teams.get(&dir) {
-            team.clone()
+        let io_lock = self.io_lock(&dir)?;
+        let _io = io_lock
+            .lock()
+            .map_err(|_| "workspace team io lock poisoned")?;
+
+        let cached = {
+            let state = self
+                .state
+                .lock()
+                .map_err(|_| "workspace team lock poisoned")?;
+            state.teams.get(&dir).cloned()
+        };
+        let mut needs_commit = cached.is_none();
+        let mut team = if let Some(team) = cached {
+            team
         } else if dir.join("team.json").exists() {
             let body = super::peer_io::read_peer_file(&dir, "team.json", 32 * 1024 * 1024)
                 .ok_or("cannot read workspace team")?;
@@ -306,8 +408,17 @@ impl WorkspaceTeams {
         };
         if team.member(&session.0).is_none() {
             if team.members.len() >= MAX_MEMBERS {
-                let evicted =
-                    evict_stale_members_for_join(&mut team, &state.connections, turn_active, &dir);
+                let evicted = {
+                    let state = self
+                        .state
+                        .lock()
+                        .map_err(|_| "workspace team lock poisoned")?;
+                    evict_stale_members_for_join(
+                        &mut team,
+                        state.connections.get(&dir),
+                        turn_active,
+                    )
+                };
                 if evicted.is_empty() {
                     return Err("workspace team member limit reached".into());
                 }
@@ -330,6 +441,7 @@ impl WorkspaceTeams {
             });
             team.revision += 1;
             persist(&dir, &team)?;
+            needs_commit = true;
             if team.members.len() >= CAPACITY_WARN_AT {
                 tracing::warn!(
                     seats = team.members.len(),
@@ -338,21 +450,35 @@ impl WorkspaceTeams {
                 );
             }
         }
-        state.teams.insert(dir.clone(), team.clone());
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| "workspace team lock poisoned")?;
+        if needs_commit {
+            state.commit_team(dir.clone(), team.clone(), &self.open_teams);
+        }
         state
             .connections
-            .entry((dir, session.clone()))
+            .entry(dir)
+            .or_default()
+            .entry(session.clone())
             .or_default()
             .insert(connection);
         Ok(team)
     }
 
     pub fn disconnect(&self, connection: u64) {
-        if let Ok(mut state) = self.0.lock() {
-            state.watches.remove(&connection);
-            state.connections.retain(|_, ids| {
-                ids.remove(&connection);
-                !ids.is_empty()
+        if let Ok(mut state) = self.state.lock() {
+            if state.watches.remove(&connection).is_some() {
+                self.active_watchers
+                    .store(state.watches.len(), Ordering::Release);
+            }
+            state.connections.retain(|_, sessions| {
+                sessions.retain(|_, ids| {
+                    ids.remove(&connection);
+                    !ids.is_empty()
+                });
+                !sessions.is_empty()
             });
         }
     }
@@ -364,17 +490,22 @@ impl WorkspaceTeams {
         session: &SessionKey,
         snapshot: serde_json::Value,
     ) {
-        if let Ok(mut state) = self.0.lock() {
+        if let Ok(mut state) = self.state.lock() {
             state
                 .watches
                 .entry(connection)
                 .or_default()
                 .insert((profile.to_owned(), session.clone()), Arc::new(snapshot));
+            self.active_watchers
+                .store(state.watches.len(), Ordering::Release);
         }
     }
 
     pub fn watches(&self, connection: u64) -> TeamWatches {
-        self.0
+        if self.active_watchers.load(Ordering::Acquire) == 0 {
+            return HashMap::new();
+        }
+        self.state
             .lock()
             .ok()
             .and_then(|state| state.watches.get(&connection).cloned())
@@ -388,7 +519,10 @@ impl WorkspaceTeams {
         caller: &SessionKey,
     ) -> Result<Team, String> {
         let (dir, _) = location(profile_data, workspace)?;
-        let state = self.0.lock().map_err(|_| "workspace team lock poisoned")?;
+        let state = self
+            .state
+            .lock()
+            .map_err(|_| "workspace team lock poisoned")?;
         let team = state
             .teams
             .get(&dir)
@@ -399,14 +533,28 @@ impl WorkspaceTeams {
         Ok(team.clone())
     }
 
-    pub fn attached(&self, profile_data: &Path, workspace: &Path, session: &SessionKey) -> bool {
-        let Ok((dir, _)) = location(profile_data, workspace) else {
-            return false;
-        };
-        self.0
+    /// Lightweight projection snapshot for `peer/team/list` and `emit_updates`:
+    /// resolves `location` and locks once instead of per member, and skips
+    /// cloning `Member.result` payloads.
+    pub fn projection_snapshot(
+        &self,
+        profile_data: &Path,
+        workspace: &Path,
+        caller: &SessionKey,
+    ) -> Result<TeamProjectionSnapshot, String> {
+        let (dir, _) = location(profile_data, workspace)?;
+        let state = self
+            .state
             .lock()
-            .ok()
-            .is_some_and(|s| s.connections.contains_key(&(dir, session.clone())))
+            .map_err(|_| "workspace team lock poisoned")?;
+        let team = state
+            .teams
+            .get(&dir)
+            .ok_or("open the session before using its workspace team")?;
+        if team.member(&caller.0).is_none() {
+            return Err("session is not a workspace team member".into());
+        }
+        Ok(build_projection_snapshot(team, state.connections.get(&dir)))
     }
 
     pub fn set_leader(
@@ -416,32 +564,50 @@ impl WorkspaceTeams {
         caller: &SessionKey,
         target: &str,
         expected_revision: u64,
-    ) -> Result<Team, String> {
+    ) -> Result<TeamProjectionSnapshot, String> {
         let (dir, _) = location(profile_data, workspace)?;
-        let mut state = self.0.lock().map_err(|_| "workspace team lock poisoned")?;
-        let old = state.teams.get(&dir).ok_or("workspace team is not open")?;
-        if old.member(&caller.0).is_none() {
-            return Err("session is not a workspace team member".into());
-        }
-        if old.revision != expected_revision {
-            return Err(
-                "team revision changed; refresh /agents and select the leader again".into(),
-            );
-        }
-        let target = old
-            .member(target)
-            .ok_or("unknown workspace team member")?
-            .agent_id
-            .clone();
-        let mut team = old.clone();
-        if team.leader != target {
+        let io_lock = self.io_lock(&dir)?;
+        let _io = io_lock
+            .lock()
+            .map_err(|_| "workspace team io lock poisoned")?;
+
+        let updated = {
+            let state = self
+                .state
+                .lock()
+                .map_err(|_| "workspace team lock poisoned")?;
+            let old = state.teams.get(&dir).ok_or("workspace team is not open")?;
+            if old.member(&caller.0).is_none() {
+                return Err("session is not a workspace team member".into());
+            }
+            if old.revision != expected_revision {
+                return Err(
+                    "team revision changed; refresh /agents and select the leader again".into(),
+                );
+            }
+            let target = old
+                .member(target)
+                .ok_or("unknown workspace team member")?
+                .agent_id
+                .clone();
+            if old.leader == target {
+                return Ok(build_projection_snapshot(old, state.connections.get(&dir)));
+            }
+            let mut team = old.clone();
             team.leader = target;
             team.leadership_epoch += 1;
             team.revision += 1;
-            persist(&dir, &team)?;
-            state.teams.insert(dir, team.clone());
-        }
-        Ok(team)
+            team
+        };
+
+        persist(&dir, &updated)?;
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| "workspace team lock poisoned")?;
+        let snapshot = build_projection_snapshot(&updated, state.connections.get(&dir));
+        state.teams.insert(dir, updated);
+        Ok(snapshot)
     }
 
     /// Linearizes coordinator admission with user-driven leader transfers.
@@ -455,7 +621,10 @@ impl WorkspaceTeams {
         admit: impl FnOnce(&Team) -> Result<T, String>,
     ) -> Result<T, String> {
         let (dir, _) = location(profile_data, workspace)?;
-        let state = self.0.lock().map_err(|_| "workspace team lock poisoned")?;
+        let state = self
+            .state
+            .lock()
+            .map_err(|_| "workspace team lock poisoned")?;
         let team = state.teams.get(&dir).ok_or("workspace team is not open")?;
         if team.leadership_epoch != epoch
             || team
@@ -475,23 +644,75 @@ impl WorkspaceTeams {
         turn: &str,
         result: &str,
     ) -> Result<(), String> {
+        if self.open_teams.load(Ordering::Acquire) == 0 {
+            return Ok(());
+        }
+        {
+            let state = self
+                .state
+                .lock()
+                .map_err(|_| "workspace team lock poisoned")?;
+            if !state.member_sessions.contains_key(session) {
+                return Ok(());
+            }
+        }
         let (dir, _) = location(profile_data, workspace)?;
-        let mut state = self.0.lock().map_err(|_| "workspace team lock poisoned")?;
-        let Some(old) = state.teams.get(&dir) else {
-            return Ok(());
+        let io_lock = {
+            let mut state = self
+                .state
+                .lock()
+                .map_err(|_| "workspace team lock poisoned")?;
+            let Some(old) = state.teams.get(&dir) else {
+                return Ok(());
+            };
+            if old.members.iter().all(|m| &m.session_id != session) {
+                return Ok(());
+            }
+            state
+                .io_locks
+                .entry(dir.clone())
+                .or_insert_with(|| Arc::new(Mutex::new(())))
+                .clone()
         };
-        let mut team = old.clone();
-        let Some(member) = team.members.iter_mut().find(|m| &m.session_id == session) else {
-            return Ok(());
-        };
+        let _io = io_lock
+            .lock()
+            .map_err(|_| "workspace team io lock poisoned")?;
+
         let mut end = result.len().min(MAX_RESULT_BYTES);
         while !result.is_char_boundary(end) {
             end -= 1;
         }
-        member.result = Some(result[..end].to_owned());
-        member.result_turn_id = Some(turn.to_owned());
-        persist(&dir, &team)?;
-        state.teams.insert(dir, team);
+        let truncated = &result[..end];
+
+        let updated = {
+            let state = self
+                .state
+                .lock()
+                .map_err(|_| "workspace team lock poisoned")?;
+            let Some(old) = state.teams.get(&dir) else {
+                return Ok(());
+            };
+            let Some(pos) = old.members.iter().position(|m| &m.session_id == session) else {
+                return Ok(());
+            };
+            let existing = &old.members[pos];
+            if existing.result.as_deref() == Some(truncated)
+                && existing.result_turn_id.as_deref() == Some(turn)
+            {
+                return Ok(());
+            }
+            let mut team = old.clone();
+            team.members[pos].result = Some(truncated.to_owned());
+            team.members[pos].result_turn_id = Some(turn.to_owned());
+            team
+        };
+
+        persist(&dir, &updated)?;
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| "workspace team lock poisoned")?;
+        state.teams.insert(dir, updated);
         Ok(())
     }
 }
