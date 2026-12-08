@@ -7,7 +7,9 @@
 
 mod abort;
 pub mod bounded_read;
+pub mod chat_config;
 pub mod gateway;
+pub mod llm_types;
 pub mod media;
 pub mod resource_rules;
 mod resume;
