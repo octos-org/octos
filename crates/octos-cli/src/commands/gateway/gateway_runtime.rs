@@ -27,7 +27,7 @@ use tracing::{info, warn};
 use super::build_system_prompt;
 use super::message_preprocessing;
 use super::profile_factory::{
-    ProfileActorFactoryBuilder, apply_config_tool_filters, build_plugin_env,
+    self, ProfileActorFactoryBuilder, apply_config_tool_filters, build_plugin_env,
     build_research_synthesis_config, profile_plugin_env, profile_search_provider_keys,
     register_fallback_sub_providers,
 };
@@ -797,24 +797,16 @@ impl GatewayRuntime {
                 // (bootstrap wires it from `profile.config.gateway.browser_timeout_secs`,
                 // so this branch only re-runs when `gw_config` carries an
                 // override; the no-op case is harmless).
-                if let Some(secs) = gw_config.browser_timeout_secs {
-                    tools.register(
-                        octos_agent::BrowserTool::with_timeout(std::time::Duration::from_secs(
-                            secs,
-                        ))
-                        .with_config(tool_config.clone()),
-                    );
-                }
-
+                profile_factory::register_browser_timeout(
+                    &mut tools,
+                    gw_config.browser_timeout_secs,
+                    &tool_config,
+                );
                 // Gateway-specific top-level MCP servers (separate from
                 // the per-profile / skill MCP servers bootstrap already
                 // started against the profile's data dir).
-                if !config.mcp_servers.is_empty() {
-                    match octos_agent::McpClient::start(&config.mcp_servers).await {
-                        Ok(client) => client.register_tools(&mut tools),
-                        Err(e) => warn!("gateway MCP initialization failed: {e}"),
-                    }
-                }
+                profile_factory::start_mcp_servers_into(&mut tools, &config.mcp_servers, "gateway")
+                    .await;
 
                 // Synthesize `plugin_result` from the bootstrap's
                 // recorded outputs so downstream gateway wiring (system
@@ -853,21 +845,13 @@ impl GatewayRuntime {
                     );
                 }
 
-                if let Some(secs) = gw_config.browser_timeout_secs {
-                    tools.register(
-                        octos_agent::BrowserTool::with_timeout(std::time::Duration::from_secs(
-                            secs,
-                        ))
-                        .with_config(tool_config.clone()),
-                    );
-                }
-
-                if !config.mcp_servers.is_empty() {
-                    match octos_agent::McpClient::start(&config.mcp_servers).await {
-                        Ok(client) => client.register_tools(&mut tools),
-                        Err(e) => warn!("MCP initialization failed: {e}"),
-                    }
-                }
+                profile_factory::register_browser_timeout(
+                    &mut tools,
+                    gw_config.browser_timeout_secs,
+                    &tool_config,
+                );
+                profile_factory::start_mcp_servers_into(&mut tools, &config.mcp_servers, "gateway")
+                    .await;
 
                 let plugin_work_dir = data_dir.join("skill-output");
                 let mut plugin_dirs = crate::skills_scope::build_account_plugin_dirs(&data_dir);
@@ -908,12 +892,12 @@ impl GatewayRuntime {
                         .wrap_err("HTTP tool discovery failed at gateway boot")?;
                 }
 
-                if !plugin_result.mcp_servers.is_empty() {
-                    match octos_agent::McpClient::start(&plugin_result.mcp_servers).await {
-                        Ok(client) => client.register_tools(&mut tools),
-                        Err(e) => warn!("skill MCP initialization failed: {e}"),
-                    }
-                }
+                profile_factory::start_mcp_servers_into(
+                    &mut tools,
+                    &plugin_result.mcp_servers,
+                    "skill",
+                )
+                .await;
                 plugin_dirs_for_spawn = plugin_dirs;
             }
 
@@ -1024,24 +1008,13 @@ impl GatewayRuntime {
             // The DOT engine is no longer linked into Octos.
             pipeline_factory = None;
 
-            // Memory bank tools
-            tools.register(
-                octos_agent::RecallMemoryTool::new(memory_store.clone())
-                    .with_recall(recall.clone(), gateway_embedder.clone()),
+            profile_factory::register_memory_bank_tools(
+                &mut tools,
+                &memory_store,
+                &recall,
+                &gateway_embedder,
+                crate::config::MemoryConfig::refresh_enabled(config.memory.as_ref()),
             );
-            tools.register(octos_agent::MemorySearchTool::new(
-                recall.clone(),
-                gateway_embedder.clone(),
-            ));
-            tools.register(octos_agent::MemoryLoadTool::new(
-                recall.clone(),
-                memory_store.clone(),
-            ));
-            tools.register(octos_agent::SaveMemoryTool::new(memory_store.clone()));
-            tools.register(octos_agent::RecordMemoryUseTool::new(memory_store.clone()));
-            if crate::config::MemoryConfig::refresh_enabled(config.memory.as_ref()) {
-                tools.register(octos_agent::MemoryNoteTool::new(memory_store.clone()));
-            }
 
             // Runtime model switching tool (`model_check`) is registered per
             // session in `ActorFactory::spawn` with a session-scoped

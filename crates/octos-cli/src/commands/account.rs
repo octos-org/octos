@@ -212,71 +212,29 @@ impl Executable for AccountCommand {
                 let mut changed = Vec::new();
 
                 // Update Telegram channel
-                let name_slug = profile.name.to_uppercase().replace([' ', '-'], "_");
                 if let Some(ref token) = telegram_token {
-                    let env_name = format!("TELEGRAM_BOT_TOKEN_{name_slug}");
-                    // Remove existing Telegram channel if any
-                    profile
-                        .config
-                        .channels
-                        .retain(|ch| !matches!(ch, ChannelCredentials::Telegram { .. }));
-                    let senders = telegram_senders.clone().unwrap_or_default();
-                    profile.config.channels.push(ChannelCredentials::Telegram {
-                        token_env: env_name.clone(),
-                        allowed_senders: senders,
-                    });
-                    profile.config.env_vars.insert(env_name, token.clone());
+                    set_telegram_channel(
+                        &mut profile,
+                        token,
+                        telegram_senders.clone().unwrap_or_default(),
+                    );
                     changed.push("telegram channel");
                 } else if let Some(ref senders) = telegram_senders {
-                    // Update allowed_senders on existing Telegram channel
-                    let mut found = false;
-                    for ch in &mut profile.config.channels {
-                        if let ChannelCredentials::Telegram {
-                            allowed_senders, ..
-                        } = ch
-                        {
-                            *allowed_senders = senders.clone();
-                            found = true;
-                        }
-                    }
-                    if found {
-                        changed.push("telegram senders");
-                    } else {
-                        bail!(
-                            "no Telegram channel to update senders on. Add --telegram-token first."
-                        );
-                    }
+                    eyre::ensure!(
+                        update_telegram_senders(&mut profile, senders),
+                        "no Telegram channel to update senders on. Add --telegram-token first."
+                    );
+                    changed.push("telegram senders");
                 }
 
                 // Update Feishu channel
                 if feishu_app_id.is_some() || feishu_app_secret.is_some() {
-                    let app_id = feishu_app_id.unwrap_or_default();
-                    let app_secret = feishu_app_secret.unwrap_or_default();
-
-                    let id_env = format!("LARK_APP_ID_{name_slug}");
-                    let secret_env = format!("LARK_APP_SECRET_{name_slug}");
-
-                    // Remove existing Feishu channel if any
-                    profile
-                        .config
-                        .channels
-                        .retain(|ch| !matches!(ch, ChannelCredentials::Feishu { .. }));
-                    profile.config.channels.push(ChannelCredentials::Feishu {
-                        app_id_env: id_env.clone(),
-                        app_secret_env: secret_env.clone(),
-                        mode: "webhook".to_string(),
-                        region: String::new(),
-                        webhook_port: None,
-                        verification_token_env: String::new(),
-                        encrypt_key_env: String::new(),
-                    });
-
-                    if !app_id.is_empty() {
-                        profile.config.env_vars.insert(id_env, app_id);
-                    }
-                    if !app_secret.is_empty() {
-                        profile.config.env_vars.insert(secret_env, app_secret);
-                    }
+                    upsert_feishu_channel(
+                        &mut profile,
+                        feishu_app_id.as_deref(),
+                        feishu_app_secret.as_deref(),
+                        true,
+                    );
                     changed.push("feishu channel");
                 }
 
@@ -421,6 +379,90 @@ fn delete_sub_account(store: &ProfileStore, id: &str) -> Result<()> {
     crate::profiles::release_deleted_profiles_keychain_items(store, std::iter::once(&profile));
     println!("Deleted sub-account: {id}");
     Ok(())
+}
+
+fn profile_name_slug(profile: &UserProfile) -> String {
+    profile.name.to_uppercase().replace([' ', '-'], "_")
+}
+
+pub(crate) fn set_telegram_channel(
+    profile: &mut UserProfile,
+    token: &str,
+    allowed_senders: String,
+) {
+    let env_name = format!("TELEGRAM_BOT_TOKEN_{}", profile_name_slug(profile));
+    // Remove existing Telegram channel if any
+    profile
+        .config
+        .channels
+        .retain(|ch| !matches!(ch, ChannelCredentials::Telegram { .. }));
+    profile.config.channels.push(ChannelCredentials::Telegram {
+        token_env: env_name.clone(),
+        allowed_senders,
+    });
+    profile.config.env_vars.insert(env_name, token.to_string());
+}
+
+pub(crate) fn update_telegram_senders(profile: &mut UserProfile, senders: &str) -> bool {
+    // Update allowed_senders on existing Telegram channel
+    let mut found = false;
+    for ch in &mut profile.config.channels {
+        if let ChannelCredentials::Telegram {
+            allowed_senders, ..
+        } = ch
+        {
+            *allowed_senders = senders.to_string();
+            found = true;
+        }
+    }
+    found
+}
+
+pub(crate) fn upsert_feishu_channel(
+    profile: &mut UserProfile,
+    app_id: Option<&str>,
+    app_secret: Option<&str>,
+    replace_existing: bool,
+) {
+    let slug = profile_name_slug(profile);
+    let (id_env, secret_env) = (
+        format!("LARK_APP_ID_{slug}"),
+        format!("LARK_APP_SECRET_{slug}"),
+    );
+    if let Some(v) = app_id.filter(|v| !replace_existing || !v.is_empty()) {
+        profile
+            .config
+            .env_vars
+            .insert(id_env.clone(), v.to_string());
+    }
+    if let Some(v) = app_secret.filter(|v| !replace_existing || !v.is_empty()) {
+        profile
+            .config
+            .env_vars
+            .insert(secret_env.clone(), v.to_string());
+    }
+    if replace_existing {
+        profile
+            .config
+            .channels
+            .retain(|ch| !matches!(ch, ChannelCredentials::Feishu { .. }));
+    }
+    if !profile
+        .config
+        .channels
+        .iter()
+        .any(|ch| matches!(ch, ChannelCredentials::Feishu { .. }))
+    {
+        profile.config.channels.push(ChannelCredentials::Feishu {
+            app_id_env: id_env,
+            app_secret_env: secret_env,
+            mode: "webhook".to_string(),
+            region: String::new(),
+            webhook_port: None,
+            verification_token_env: String::new(),
+            encrypt_key_env: String::new(),
+        });
+    }
 }
 
 pub(crate) fn channel_type(ch: &ChannelCredentials) -> &'static str {

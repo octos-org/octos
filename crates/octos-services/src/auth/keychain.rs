@@ -448,9 +448,61 @@ mod test_store {
     }
 }
 
+/// Upper bound for one `security` call. A locked login keychain in a
+/// session with no GUI (e.g. SSH) makes `security` wait for an unlock dialog
+/// that never appears; without a bound, `octos init` and every other caller
+/// hang forever.
+#[cfg(target_os = "macos")]
+const SECURITY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Run the `security` CLI with no stdin and a hard timeout. On timeout the
+/// child is killed and reaped, so it cannot outlive the caller and keep an
+/// SSH session's output pipes open.
 #[cfg(target_os = "macos")]
 fn run_security(args: &[&str]) -> std::io::Result<std::process::Output> {
-    std::process::Command::new("security").args(args).output()
+    use std::io::Read as _;
+    use std::process::Stdio;
+
+    let mut child = std::process::Command::new("security")
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let deadline = std::time::Instant::now() + SECURITY_TIMEOUT;
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break status;
+        }
+        if std::time::Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                format!(
+                    "`security {}` did not finish within {}s (keychain locked with no GUI to unlock it?)",
+                    args.first().copied().unwrap_or_default(),
+                    SECURITY_TIMEOUT.as_secs()
+                ),
+            ));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    };
+    // `security` output is a few lines at most, well under the pipe buffer,
+    // so reading after exit cannot deadlock.
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    if let Some(mut out) = child.stdout.take() {
+        out.read_to_end(&mut stdout)?;
+    }
+    if let Some(mut err) = child.stderr.take() {
+        err.read_to_end(&mut stderr)?;
+    }
+    Ok(std::process::Output {
+        status,
+        stdout,
+        stderr,
+    })
 }
 
 /// Unlock the login keychain so subsequent operations succeed from SSH.

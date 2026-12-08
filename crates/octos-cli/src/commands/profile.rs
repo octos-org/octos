@@ -27,36 +27,7 @@ pub struct ProfileCommand {
 #[derive(Debug, Subcommand)]
 enum ProfileAction {
     /// Render the resolved local config as a scannable profile QR.
-    Qr {
-        /// Include resolved provider API keys in the payload. Forces the
-        /// PIN-encrypted OCTOS1E format unless --plain-secrets is given.
-        #[arg(long)]
-        include_secrets: bool,
-        /// DANGEROUS with --include-secrets: emit secrets in the plain
-        /// OCTOS1 format (anyone who photographs the QR owns the keys).
-        #[arg(long, requires = "include_secrets")]
-        plain_secrets: bool,
-        /// PIN for the encrypted format (default: auto-generated 6 digits,
-        /// printed beside the QR).
-        #[arg(long)]
-        pin: Option<String>,
-        /// Serve endpoint the scanning client should connect to
-        /// (e.g. https://ada.crew.example.com).
-        #[arg(long)]
-        endpoint: Option<String>,
-        /// Profile id embedded in the payload.
-        #[arg(long, default_value = "local")]
-        id: String,
-        /// Human-readable profile name embedded in the payload.
-        #[arg(long)]
-        name: Option<String>,
-        /// Also write the encoded payload string to this file.
-        #[arg(long)]
-        out: Option<PathBuf>,
-        /// Print only the encoded payload (no QR art, no summary).
-        #[arg(long)]
-        payload_only: bool,
-    },
+    Qr(QrOptions),
     /// Decode an OCTOS1/OCTOS1E payload and print the profile JSON.
     Decode {
         /// The payload string ("-" to read from stdin).
@@ -73,25 +44,7 @@ enum ProfileAction {
 impl Executable for ProfileCommand {
     fn execute(self) -> Result<()> {
         match self.action {
-            ProfileAction::Qr {
-                include_secrets,
-                plain_secrets,
-                pin,
-                endpoint,
-                id,
-                name,
-                out,
-                payload_only,
-            } => run_qr(QrOptions {
-                include_secrets,
-                plain_secrets,
-                pin,
-                endpoint,
-                id,
-                name,
-                out,
-                payload_only,
-            }),
+            ProfileAction::Qr(opts) => run_qr(opts),
             ProfileAction::Decode {
                 payload,
                 pin,
@@ -101,14 +54,35 @@ impl Executable for ProfileCommand {
     }
 }
 
+#[derive(Debug, Args)]
 struct QrOptions {
+    /// Include resolved provider API keys in the payload. Forces the
+    /// PIN-encrypted OCTOS1E format unless --plain-secrets is given.
+    #[arg(long)]
     include_secrets: bool,
+    /// DANGEROUS with --include-secrets: emit secrets in the plain
+    /// OCTOS1 format (anyone who photographs the QR owns the keys).
+    #[arg(long, requires = "include_secrets")]
     plain_secrets: bool,
+    /// PIN for the encrypted format (default: auto-generated 6 digits,
+    /// printed beside the QR).
+    #[arg(long)]
     pin: Option<String>,
+    /// Serve endpoint the scanning client should connect to
+    /// (e.g. https://ada.crew.example.com).
+    #[arg(long)]
     endpoint: Option<String>,
+    /// Profile id embedded in the payload.
+    #[arg(long, default_value = "local")]
     id: String,
+    /// Human-readable profile name embedded in the payload.
+    #[arg(long)]
     name: Option<String>,
+    /// Also write the encoded payload string to this file.
+    #[arg(long)]
     out: Option<PathBuf>,
+    /// Print only the encoded payload (no QR art, no summary).
+    #[arg(long)]
     payload_only: bool,
 }
 

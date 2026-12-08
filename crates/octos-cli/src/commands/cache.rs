@@ -24,7 +24,7 @@ use eyre::{Result, WrapErr};
 use super::Executable;
 use crate::build_cache::pool::{
     self, BuildCacheConfig, BuildCacheError, GcPolicy, HolderInfo, HolderMeta, ReclaimOutcome,
-    ReclaimReport, SlotKind, SlotOutcome,
+    SlotKind, SlotOutcome,
 };
 
 /// `octos cache` — inspect and reclaim the build-cache pool.
@@ -156,21 +156,24 @@ impl CacheCommand {
     /// Whether any subcommand was asked for JSON output — drives stdout
     /// reservation (tracing logs must never corrupt a JSON stream).
     pub(crate) fn emits_json(&self) -> bool {
-        match &self.action {
-            Some(CacheAction::Status { json })
-            | Some(CacheAction::Gc { json, .. })
-            | Some(CacheAction::Gate { json, .. })
-            | Some(CacheAction::Acquire { json, .. }) => *json,
-            // `release` prints exactly one human line; parseable text, not
-            // JSON, is its contract.
-            Some(CacheAction::Release { .. }) => false,
-            None => false,
-        }
+        // `release` prints exactly one human line; parseable text, not
+        // JSON, is its contract.
+        matches!(
+            &self.action,
+            Some(
+                CacheAction::Status { json: true }
+                    | CacheAction::Gc { json: true, .. }
+                    | CacheAction::Gate { json: true, .. }
+                    | CacheAction::Acquire { json: true, .. }
+            )
+        )
     }
 
     /// Resolve the config the same way every other command does, then keep
-    /// only the `[build_cache]` section (defaults when absent).
-    fn build_cache_config(&self) -> Result<BuildCacheConfig> {
+    /// only the `[build_cache]` section (defaults when absent), plus the pool
+    /// root: `<data_dir>/build-cache`, the same derivation every
+    /// acquire/release site uses (`crate::peers::build_cache_peer::pool_root`).
+    fn resolve_pool(&self) -> Result<(BuildCacheConfig, PathBuf)> {
         let cwd = self
             .cwd
             .clone()
@@ -179,14 +182,10 @@ impl CacheCommand {
         let ctx = super::resolve_command_context(self.data_dir.clone())?;
         let config = crate::config::Config::load_with_context(&cwd, &ctx)
             .wrap_err("failed to load config for [build_cache]")?;
-        Ok(config.build_cache.clone().unwrap_or_default())
-    }
-
-    /// The pool root: `<data_dir>/build-cache`, the same derivation every
-    /// acquire/release site uses (`crate::peers::build_cache_peer::pool_root`).
-    fn pool_root(&self) -> Result<PathBuf> {
-        let ctx = super::resolve_command_context(self.data_dir.clone())?;
-        Ok(ctx.data_dir.join("build-cache"))
+        Ok((
+            config.build_cache.clone().unwrap_or_default(),
+            ctx.data_dir.join("build-cache"),
+        ))
     }
 
     // ------------------------------------------------------------------
@@ -194,13 +193,19 @@ impl CacheCommand {
     // ------------------------------------------------------------------
 
     fn run_status(&self, json: bool) -> Result<()> {
-        let config = self.build_cache_config()?;
-        let pool_root = self.pool_root()?;
+        let (config, pool_root) = self.resolve_pool()?;
         let free = measure_free_space(&pool_root);
         let repos = collect_pool_status(&pool_root, &config);
 
         if json {
-            let payload = StatusJson::build(pool_root, free, repos);
+            let payload = StatusJson {
+                pool_root,
+                free: free.map(|available_bytes| FreeJson {
+                    available_bytes,
+                    available_gb: available_bytes / GIB,
+                }),
+                repos,
+            };
             println!("{}", serde_json::to_string_pretty(&payload)?);
             return Ok(());
         }
@@ -251,15 +256,38 @@ impl CacheCommand {
     // ------------------------------------------------------------------
 
     fn run_gc(&self, json: bool, stale_hours: Option<u64>, apply: bool) -> Result<()> {
-        let config = self.build_cache_config()?;
+        let (config, pool_root) = self.resolve_pool()?;
         let stale_hours = resolve_stale_hours(stale_hours, config.stale_hours)?;
         let policy = GcPolicy { stale_hours, apply };
-        let pool_root = self.pool_root()?;
         let reports = pool::reclaim_stale(&pool_root, &policy, &config)
             .wrap_err("build-cache gc walk failed")?;
 
         if json {
-            let payload = GcJson::build(pool_root, policy.stale_hours, apply, &reports);
+            let slots: Vec<_> = reports
+                .iter()
+                .map(|r| {
+                    // `freed_bytes`: bytes actually freed (Reclaimed rows
+                    // only). `would_free_bytes`: bytes a subsequent `--apply`
+                    // would free right now — equals `freed_bytes` for
+                    // reclaimed rows, carries the reclaimable size for
+                    // `stale` rows so a report-only run still says WHAT would
+                    // go (D1).
+                    serde_json::json!({
+                        "slot_path": r.slot_path,
+                        "outcome": r.outcome.as_str(),
+                        "freed_bytes": r.freed_bytes,
+                        "would_free_bytes": r.would_free_bytes,
+                    })
+                })
+                .collect();
+            let payload = serde_json::json!({
+                "pool_root": pool_root,
+                "stale_hours": policy.stale_hours,
+                "apply": apply,
+                "reclaimed_bytes": reports.iter().map(|r| r.freed_bytes).sum::<u64>(),
+                "would_free_bytes": reports.iter().map(|r| r.would_free_bytes).sum::<u64>(),
+                "slots": slots,
+            });
             println!("{}", serde_json::to_string_pretty(&payload)?);
             return Ok(());
         }
@@ -339,9 +367,8 @@ impl CacheCommand {
     // ------------------------------------------------------------------
 
     fn run_gate(&self, json: bool, min_free_gb: Option<u64>) -> Result<()> {
-        let config = self.build_cache_config()?;
+        let (config, pool_root) = self.resolve_pool()?;
         let min_free_gb = min_free_gb.unwrap_or(config.min_free_gb);
-        let pool_root = self.pool_root()?;
 
         // D5 premise, same as acquire: a fresh install has no pool root yet,
         // and statvfs needs an existing path. Creating the (empty) root is
@@ -359,8 +386,10 @@ impl CacheCommand {
             Ok(()) => {
                 let available = measure_free_space(&pool_root);
                 if json {
-                    let payload = GateJson::passed_with(min_free_gb, available);
-                    println!("{}", serde_json::to_string_pretty(&payload)?);
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&GateJson::new(true, min_free_gb, available))?
+                    );
                 } else {
                     println!(
                         "{} free space {} ≥ {} GB",
@@ -377,13 +406,24 @@ impl CacheCommand {
                 if json {
                     // D5: available bytes come straight from the typed
                     // error (measured u64), never re-derived from rounded GB.
-                    let payload = GateJson::failed(min_free_gb, &err);
-                    println!("{}", serde_json::to_string_pretty(&payload)?);
+                    let available = match &err {
+                        BuildCacheError::FreeSpaceLow {
+                            available_bytes, ..
+                        } => Some(*available_bytes),
+                        _ => None,
+                    };
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&GateJson::new(
+                            false,
+                            min_free_gb,
+                            available
+                        ))?
+                    );
                 }
                 // The refusal reason goes to stderr so stdout stays clean
                 // for either rendering mode.
-                eprintln!("{}", "gate failed".red().bold());
-                eprintln!("{err}");
+                eprintln!("{}\n{err}", "gate failed".red().bold());
                 std::process::exit(2);
             }
         }
@@ -414,8 +454,7 @@ impl CacheCommand {
         note: Option<String>,
         pid: Option<u32>,
     ) -> Result<()> {
-        let config = self.build_cache_config()?;
-        let pool_root = self.pool_root()?;
+        let (config, pool_root) = self.resolve_pool()?;
         let repo_key = crate::build_cache::repo_key_for_path(repo).ok_or_else(|| {
             eyre::eyre!(
                 "cannot derive a build-cache repo key from {} (canonicalization failed — does \
@@ -442,19 +481,28 @@ impl CacheCommand {
         let slot = pool::acquire_detached(&pool_root, &repo_key, &config, &holder)
             .wrap_err("acquire: could not allocate a verify slot")?;
 
-        let release_cmd = release_command(&slot);
+        let release_cmd = format!(
+            "octos cache release --slot {} --token {}",
+            shell_quoted(&slot.path),
+            slot.claim_token
+        );
         if json {
-            let payload = AcquireJson {
-                slot: &slot.path,
-                target: &slot.target_dir,
-                release: release_cmd.as_str(),
-                pid,
-            };
+            let payload = serde_json::json!({
+                "slot": slot.path,
+                "target": slot.target_dir,
+                "release": release_cmd,
+                // The pid recorded in `holder.json` — whose liveness keeps the
+                // slot held (#6 truth model). Mirrored here so scripts can
+                // assert the holder they expect.
+                "pid": pid,
+            });
             println!("{}", serde_json::to_string_pretty(&payload)?);
         } else {
-            println!("SLOT {}", slot.path.display());
-            println!("TARGET {}", slot.target_dir.display());
-            println!("RELEASE {release_cmd}");
+            println!(
+                "SLOT {}\nTARGET {}\nRELEASE {release_cmd}",
+                slot.path.display(),
+                slot.target_dir.display()
+            );
             eprintln!(
                 "{} export CARGO_TARGET_DIR={} && export CARGO_INCREMENTAL=0",
                 "next".dimmed(),
@@ -473,7 +521,9 @@ impl CacheCommand {
     /// `Completed`), refuses paths outside the pool root or missing the
     /// slot's `.lock` (see `pool::release_detached`).
     fn run_release(&self, slot: &Path, token: &str) -> Result<()> {
-        let pool_root = self.pool_root()?;
+        let pool_root = super::resolve_command_context(self.data_dir.clone())?
+            .data_dir
+            .join("build-cache");
         match pool::release_detached(pool_root.as_path(), slot, token, SlotOutcome::Completed) {
             Ok(disposition) => {
                 let label = match disposition {
@@ -501,14 +551,6 @@ impl CacheCommand {
                 .wrap_err_with(|| format!("release: could not release {}", slot.display())),
         }
     }
-}
-
-fn release_command(slot: &pool::DetachedSlot) -> String {
-    format!(
-        "octos cache release --slot {} --token {}",
-        shell_quoted(&slot.path),
-        slot.claim_token
-    )
 }
 
 const GIB: u64 = 1024 * 1024 * 1024;
@@ -569,90 +611,13 @@ struct FreeJson {
     available_gb: u64,
 }
 
+/// The exact payload `octos cache status --json` prints.
 #[derive(Debug, serde::Serialize)]
 struct StatusJson {
     pool_root: PathBuf,
     #[serde(skip_serializing_if = "Option::is_none")]
     free: Option<FreeJson>,
     repos: Vec<RepoStatus>,
-}
-
-impl StatusJson {
-    /// The exact payload `octos cache status --json` prints (D3: run path
-    /// and tests share one constructor, so the field mapping itself is
-    /// under test).
-    fn build(pool_root: PathBuf, free: Option<u64>, repos: Vec<RepoStatus>) -> Self {
-        Self {
-            pool_root,
-            free: free.map(|bytes| FreeJson {
-                available_bytes: bytes,
-                available_gb: bytes / GIB,
-            }),
-            repos,
-        }
-    }
-}
-
-#[derive(Debug, serde::Serialize)]
-struct GcSlotJson<'a> {
-    slot_path: &'a Path,
-    outcome: &'a str,
-    /// Bytes actually freed (Reclaimed rows only).
-    freed_bytes: u64,
-    /// Bytes a subsequent `--apply` would free right now. Equals
-    /// `freed_bytes` for reclaimed rows; carries the reclaimable size for
-    /// `stale` rows so a report-only run still says WHAT would go (D1).
-    would_free_bytes: u64,
-}
-
-#[derive(Debug, serde::Serialize)]
-struct GcJson<'a> {
-    pool_root: PathBuf,
-    stale_hours: u64,
-    apply: bool,
-    reclaimed_bytes: u64,
-    /// Total bytes `--apply` would free in this state (D1): meaningful in
-    /// report mode, equal to `reclaimed_bytes` under `--apply`.
-    would_free_bytes: u64,
-    slots: Vec<GcSlotJson<'a>>,
-}
-
-impl<'a> GcJson<'a> {
-    /// The exact payload `octos cache gc --json` prints (D3).
-    fn build(
-        pool_root: PathBuf,
-        stale_hours: u64,
-        apply: bool,
-        reports: &'a [ReclaimReport],
-    ) -> Self {
-        Self {
-            pool_root,
-            stale_hours,
-            apply,
-            reclaimed_bytes: reports.iter().map(|r| r.freed_bytes).sum::<u64>(),
-            would_free_bytes: reports.iter().map(|r| r.would_free_bytes).sum::<u64>(),
-            slots: reports
-                .iter()
-                .map(|r| GcSlotJson {
-                    slot_path: &r.slot_path,
-                    outcome: r.outcome.as_str(),
-                    freed_bytes: r.freed_bytes,
-                    would_free_bytes: r.would_free_bytes,
-                })
-                .collect(),
-        }
-    }
-}
-
-#[derive(Debug, serde::Serialize)]
-struct AcquireJson<'a> {
-    slot: &'a Path,
-    target: &'a Path,
-    release: &'a str,
-    /// The pid recorded in `holder.json` — whose liveness keeps the slot
-    /// held (#6 truth model). Mirrored here so scripts can assert the
-    /// holder they expect.
-    pid: u32,
 }
 
 /// Parent pid of this one-shot CLI (the invoking shell / outer-loop driver),
@@ -683,6 +648,9 @@ fn shell_quoted(path: &Path) -> String {
     format!("'{}'", text.replace('\'', "'\\''"))
 }
 
+/// The exact payload `octos cache gate --json` prints, pass or fail. On
+/// failure the raw measured bytes come from the typed `FreeSpaceLow`, never
+/// re-derived from rounded GB; on pass, the (re)measured free bytes.
 #[derive(Debug, serde::Serialize)]
 struct GateJson {
     passed: bool,
@@ -701,24 +669,6 @@ impl GateJson {
             available_bytes: available,
             available_gb: available.map(|b| b / GIB),
         }
-    }
-
-    /// The exact failure payload `octos cache gate --json` prints (D3):
-    /// the raw measured bytes come from the typed `FreeSpaceLow`, never
-    /// re-derived from rounded GB.
-    fn failed(min_free_gb: u64, err: &BuildCacheError) -> Self {
-        let available = match err {
-            BuildCacheError::FreeSpaceLow {
-                available_bytes, ..
-            } => Some(*available_bytes),
-            _ => None,
-        };
-        Self::new(false, min_free_gb, available)
-    }
-
-    /// Pass-arm payload with the (re)measured free bytes.
-    fn passed_with(min_free_gb: u64, available: Option<u64>) -> Self {
-        Self::new(true, min_free_gb, available)
     }
 }
 

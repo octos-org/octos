@@ -317,6 +317,7 @@ pub(crate) fn unregister_profile(data_dir: &Path) {
 /// Remove any server-owned chat-workspace directories belonging to `profile_id`
 /// and unregister its layout tracking. Skips symlinks and returns removed paths
 /// with reclaimed byte counts.
+#[cfg(feature = "api")]
 pub(crate) fn purge_profile_server_chats(data_dir: &Path, profile_id: &str) -> Vec<(PathBuf, u64)> {
     let roots = server_profile_roots(data_dir, profile_id);
     unregister_profile(data_dir);
@@ -336,6 +337,7 @@ pub(crate) fn purge_profile_server_chats(data_dir: &Path, profile_id: &str) -> V
     removed
 }
 
+#[cfg(feature = "api")]
 fn dir_tree_bytes(path: &Path) -> u64 {
     let Ok(entries) = std::fs::read_dir(path) else {
         return 0;

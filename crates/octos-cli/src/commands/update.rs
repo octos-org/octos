@@ -22,6 +22,7 @@ use eyre::Result;
 use octos_diagnostics::{InstallMethod, ProductSpec, UpdatePlan, detect, update_check};
 
 use super::Executable;
+use super::doctor::octos_server_spec;
 
 /// Exit code emitted by `--check` when a newer release is available.
 const EXIT_UPDATE_AVAILABLE: i32 = 10;
@@ -38,22 +39,6 @@ pub struct UpdateCommand {
     /// Emit the check result as machine-readable JSON.
     #[arg(long)]
     pub json: bool,
-}
-
-/// Build the octos-server [`ProductSpec`]. `current_version` is the CLI's OWN
-/// `CARGO_PKG_VERSION`, passed IN here — never the diagnostics crate's.
-fn octos_server_spec() -> ProductSpec {
-    ProductSpec::new(
-        "octos",                   // binary on PATH
-        "octos",                   // package / display name
-        env!("CARGO_PKG_VERSION"), // passed IN — octos-cli's own version
-        "octos-org/octos",         // github repo
-        "octos-bundle",            // asset prefix → octos-bundle-<triple>
-    )
-    .with_github_token_env("OCTOS_GITHUB_TOKEN")
-    .with_brew_formula("octos-org/octos/octos")
-    .with_cargo_install("octos-cli")
-    .with_cargo_dist_app("octos")
 }
 
 impl Executable for UpdateCommand {
