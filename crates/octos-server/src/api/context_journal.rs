@@ -326,6 +326,7 @@ fn persist_checkpoint_locked(
     );
     let mut snapshot = manager.snapshot();
     snapshot.journal_checkpoint_id = Some(id.clone());
+    redact_items_for_storage(&mut snapshot.items);
     let bytes = serde_json::to_vec_pretty(&snapshot).map_err(|e| e.to_string())?;
     let next_journal = journal_for(&root, &id);
     atomic_write_bytes(&next_journal, &[])?;
@@ -375,13 +376,15 @@ fn persist_incremental_bounded(
     let journal = journal_for(&root, &checkpoint_id);
     persist_tool_output_artifacts(data_dir, manager)?;
     let from = cursor.dirty_from.min(manager.ledger_items.len());
+    let mut items = manager.ledger_items[from..].to_vec();
+    redact_items_for_storage(&mut items);
     let transition = Transition {
         schema: TRANSITION_SCHEMA.into(),
         checkpoint_id,
         offset: cursor.offset,
         previous_items: cursor.items,
         tail_from: from,
-        items: manager.ledger_items[from..].to_vec(),
+        items,
         active_item_ids: manager.items.iter().map(|item| item.id.clone()).collect(),
         state: manager.state(),
         source_history: manager.source_history.clone(),
@@ -499,4 +502,28 @@ pub(super) fn bind_loaded(
         .unwrap_or(persisted_items.len().min(manager.ledger_items.len()));
     manager.journal.dirty(first_difference);
     first_difference < persisted_items.len() || first_difference < manager.ledger_items.len()
+}
+
+/// The form an item kind is stored in: every string passed through the
+/// code-safe secret redactor. Transcript hashes use it too, so the raw
+/// in-memory transcript and its redacted checkpoint and journal agree.
+pub(super) fn stored_kind(kind: &TranscriptItemKind) -> std::borrow::Cow<'_, TranscriptItemKind> {
+    let Ok(mut value) = serde_json::to_value(kind) else {
+        return std::borrow::Cow::Borrowed(kind);
+    };
+    if !octos_core::secret_redaction::redact_secret_tokens_in_value_strings(&mut value) {
+        return std::borrow::Cow::Borrowed(kind);
+    }
+    serde_json::from_value(value)
+        .map(std::borrow::Cow::Owned)
+        .unwrap_or(std::borrow::Cow::Borrowed(kind))
+}
+
+/// Redact items in place before they are written to disk.
+fn redact_items_for_storage(items: &mut [TranscriptItem]) {
+    for item in items {
+        if let std::borrow::Cow::Owned(kind) = stored_kind(&item.kind) {
+            item.kind = kind;
+        }
+    }
 }

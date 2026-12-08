@@ -4228,14 +4228,14 @@ fn fit_summary_to_compaction_budget(
 #[derive(Debug, Serialize)]
 struct StableTranscriptHashItem<'a> {
     id: &'a str,
-    kind: &'a TranscriptItemKind,
+    kind: std::borrow::Cow<'a, TranscriptItemKind>,
 }
 
 impl<'a> From<&'a TranscriptItem> for StableTranscriptHashItem<'a> {
     fn from(item: &'a TranscriptItem) -> Self {
         Self {
             id: item.id.as_str(),
-            kind: &item.kind,
+            kind: context_journal::stored_kind(&item.kind),
         }
     }
 }
@@ -4841,7 +4841,7 @@ fn source_head_hash_for_items(items: &[TranscriptItem]) -> String {
                 "session_id": source_ref.session_id,
                 "thread_id": source_ref.thread_id,
                 "source_seq": source_ref.source_seq,
-                "kind": item.kind,
+                "kind": context_journal::stored_kind(&item.kind),
             }))
         })
         .collect::<Vec<_>>();
