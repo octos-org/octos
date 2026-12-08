@@ -20,49 +20,6 @@ impl Drop for WorkspaceLock {
 pub(crate) const MAX_FILE_BYTES: u64 = 256 * 1024 * 1024;
 
 impl Context {
-    /// Save validated routing evidence before publishing the workspace head.
-    /// The host supplies this peer-generation directory outside the workspace.
-    /// A head without a matching private receipt never authorizes replay.
-    pub(crate) fn prepare_workflow_receipt(
-        &self,
-        action: &str,
-        sha: &str,
-        result: &Value,
-    ) -> Result<()> {
-        let Some(dir) = &self.workflow_receipts_dir else {
-            return Ok(());
-        };
-        fs::create_dir_all(dir)?;
-        ensure!(
-            !dir.canonicalize()?.starts_with(&self.root),
-            "workflow receipts must be outside the workspace"
-        );
-        ensure!(
-            sha.len() == 64 && sha.bytes().all(|b| b.is_ascii_hexdigit()),
-            "invalid receipt hash"
-        );
-        let owner = self
-            .continuation_owner
-            .as_deref()
-            .context("missing workflow peer identity")?;
-        let plan = self.binding(".octos/pptx-page-plan.json")?;
-        let route = self.binding(".octos/pptx-verification-plan.json")?;
-        let envelope = serde_json::json!({"action":action,"owner":owner,"plan":plan,"route":route,"result":result});
-        let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
-        serde_json::to_writer(&mut tmp, &envelope)?;
-        tmp.as_file().sync_all()?;
-        // Re-submitting the same verdict after arbitration must not overwrite
-        // its original transition with the later decision's route.
-        if let Err(error) = tmp.persist_noclobber(dir.join(format!("{action}-{sha}.json")))
-            && error.error.kind() != std::io::ErrorKind::AlreadyExists
-        {
-            return Err(error.error.into());
-        }
-        #[cfg(unix)]
-        fs::File::open(dir)?.sync_all()?;
-        Ok(())
-    }
-
     fn open_lock(&self, name: &str) -> Result<std::fs::File> {
         let path = self.path(name)?;
         let parent = path.parent().context("missing lock directory")?;
@@ -74,23 +31,6 @@ impl Context {
             .write(true)
             .open(self.path(path)?)?;
         Ok(file)
-    }
-
-    pub(crate) fn wait_for_lock(&self, name: &str) -> Result<WorkspaceLock> {
-        let file = self.open_lock(name)?;
-        fs2::FileExt::lock_exclusive(&file)?;
-        Ok(WorkspaceLock(file))
-    }
-
-    pub(crate) fn try_lock_file(&self, name: &str) -> Result<Option<WorkspaceLock>> {
-        let file = self.open_lock(name)?;
-        match fs2::FileExt::try_lock_exclusive(&file) {
-            Ok(()) => Ok(Some(WorkspaceLock(file))),
-            Err(error) if error.raw_os_error() == fs2::lock_contended_error().raw_os_error() => {
-                Ok(None)
-            }
-            Err(error) => Err(error.into()),
-        }
     }
 
     pub(crate) fn lock_file(&self, name: &str) -> Result<WorkspaceLock> {

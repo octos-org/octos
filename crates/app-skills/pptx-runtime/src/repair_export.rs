@@ -32,38 +32,6 @@ fn index<'a>(shapes: &'a [Shape], objects: &mut BTreeMap<&'a str, Vec<&'a Shape>
 
 pub(crate) type PageRotations = BTreeMap<String, BTreeMap<String, f64>>;
 
-pub(crate) fn check_artwork_owned(
-    ids: &BTreeSet<String>,
-    doc: &Presentation,
-    page: &crate::spec::Page,
-) -> Result<()> {
-    if ids.is_empty() {
-        return Ok(());
-    }
-    ensure!(
-        doc.slides.len() == 1,
-        "artwork ownership needs the page's own export"
-    );
-    let mut objects = BTreeMap::new();
-    index(&doc.slides[0].shapes, &mut objects);
-    let mut names = ids.clone();
-    names.extend(
-        page.texts
-            .iter()
-            .filter(|t| t.copy_id.as_ref().is_some_and(|id| ids.contains(id)))
-            .map(|t| t.id.clone()),
-    );
-    let retained: Vec<_> = names
-        .iter()
-        .filter(|id| objects.contains_key(id.as_str()))
-        .collect();
-    ensure!(
-        retained.is_empty(),
-        "source review assigned these occurrences to artwork; the PPTX still contains native overlays: {retained:?}"
-    );
-    Ok(())
-}
-
 pub(crate) fn authored_rotations(spec: &Spec) -> PageRotations {
     spec.pages
         .iter()
@@ -204,45 +172,6 @@ pub(crate) fn check(ctx: &Context, doc: &Presentation, binding: &Value) -> Resul
         remaining.is_empty(),
         "repair_execution_conflict: {}. Compare source-copy reconstruction with the maker's patch. Preserve required editable lettering when choosing an alternative correction. Resolve the conflict before another visual review.",
         remaining.join("; ")
-    );
-    Ok(())
-}
-
-/// A resumed maker may publish a native cycle from before the direction check.
-/// For its original artifact the audit already records the exact bad rotation.
-pub(crate) fn check_prior_cycle(ctx: &Context, build: &Value, artifact: &Value) -> Result<()> {
-    if build["verified_text_rotations"].is_u64() {
-        return Ok(());
-    }
-    let mut flipped: BTreeMap<_, _> = build["ocr_placement"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|edit| {
-            let before = edit["original_rotation"].as_f64()?;
-            let after = edit["resolved_rotation"].as_f64()?;
-            (geometry::angle(after, before).abs() >= 90.)
-                .then_some((edit["text_id"].as_str()?, before))
-        })
-        .collect();
-    if !flipped.is_empty() && artifact["sha256"] != build["editable"]["sha256"] {
-        let doc = crate::deck::open(ctx, &ctx.verify(artifact)?)?;
-        ensure!(doc.slides.len() == 1, "expected a single post-build page");
-        let mut objects = BTreeMap::new();
-        index(&doc.slides[0].shapes, &mut objects);
-        flipped.retain(|id, before| {
-            objects.get(id).is_some_and(|shapes| {
-                shapes.iter().any(|sh| {
-                    sh.xfrm
-                        .as_ref()
-                        .is_none_or(|x| geometry::angle(x.rot, *before).abs() >= 90.)
-                })
-            })
-        });
-    }
-    ensure!(
-        flipped.is_empty(),
-        "older cycle changed native reading direction for {flipped:?}; rebuild from the authored spec before review"
     );
     Ok(())
 }

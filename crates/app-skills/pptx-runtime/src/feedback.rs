@@ -504,10 +504,7 @@ pub fn create(ctx: &Context, r: &Value) -> Result<Value> {
                 .is_some_and(|v| !v.is_empty())
     });
     let mut draft = template.clone();
-    let native_candidates = crate::review_routes::candidates(
-        &json!({"findings":selected_findings}),
-        &crate::review_routes::load_plan(ctx)?,
-    );
+    let native_candidates = json!([]);
     // Keep native-review IDs alongside the other editable observations. Asking
     // the model to transcribe them from a second report loses rows and wastes
     // calls; Rust supplies identity, never the visual decision or basis.
