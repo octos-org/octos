@@ -196,7 +196,8 @@ pub struct GoalOperatorTransitionParams {
     pub profile_id: Option<String>,
 }
 
-/// `loop/create` params.
+/// `loop/create` params. The recurring command accepts both the canonical
+/// `command` field and the `input` synonym used by earlier clients.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct LoopCreateParams {
     pub session_id: SessionKey,
@@ -204,7 +205,12 @@ pub struct LoopCreateParams {
     pub profile_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        alias = "command",
+        alias = "input",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub command: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub interval_seconds: Option<u64>,
