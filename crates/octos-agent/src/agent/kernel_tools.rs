@@ -6,8 +6,8 @@
 //! this agent's existing executor, so approval, sandboxing, hooks and progress
 //! reporting behave as they do under the agent's own loop.
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use eyre::Result;
@@ -17,7 +17,6 @@ use octos_llm::{ChatResponse, StopReason, ToolSpec};
 
 use super::{Agent, AssistantSegmentProvenance, ConversationResponse, TokenTracker};
 use crate::progress::ProgressEvent;
-use crate::tools::ConcurrencyClass;
 
 /// Set to `1` to run conversation turns on the `octos-kernel` loop instead of
 /// this agent's own loop. Off by default.
@@ -45,14 +44,13 @@ impl Agent {
             .context_tokens
             .min(provider.context_window());
         for spec in self.tools.specs() {
-            let sequential =
-                self.tools.concurrency_class(&spec.name) == ConcurrencyClass::Exclusive;
-            kernel.tools.push(Arc::new(AgentTool {
-                agent: self,
-                spec,
-                sequential,
-            }));
+            kernel.tools.push(Arc::new(AgentTool(spec)));
         }
+        let batches = Arc::new(Batches {
+            agent: self,
+            done: Mutex::default(),
+        });
+        kernel.hooks.push(batches.clone());
         kernel.hooks.push(Arc::new(StreamProgress {
             agent: self,
             iteration: AtomicU32::new(0),
@@ -62,21 +60,25 @@ impl Agent {
         let out = kernel
             .run(&mut messages, Vec::new(), &self.turn_cancel)
             .await;
+        let done = std::mem::take(&mut *batches.done.lock().unwrap_or_else(|e| e.into_inner()));
+        let mut usage = out.usage.clone();
+        usage.input_tokens += done.tokens.input_tokens;
+        usage.output_tokens += done.tokens.output_tokens;
+        usage.cache_read_tokens += done.tokens.cache_read_tokens;
+        usage.cache_write_tokens += done.tokens.cache_write_tokens;
         if let Some(tracker) = tracker {
             use Ordering::Relaxed;
-            tracker.input_tokens.store(out.usage.input_tokens, Relaxed);
-            tracker
-                .output_tokens
-                .store(out.usage.output_tokens, Relaxed);
+            tracker.input_tokens.store(usage.input_tokens, Relaxed);
+            tracker.output_tokens.store(usage.output_tokens, Relaxed);
             tracker
                 .reasoning_tokens
-                .store(out.usage.reasoning_tokens, Relaxed);
+                .store(usage.reasoning_tokens, Relaxed);
             tracker
                 .cache_read_tokens
-                .store(out.usage.cache_read_tokens, Relaxed);
+                .store(usage.cache_read_tokens, Relaxed);
             tracker
                 .cache_write_tokens
-                .store(out.usage.cache_write_tokens, Relaxed);
+                .store(usage.cache_write_tokens, Relaxed);
         }
         if let Some(error) = out.error {
             return Err(error);
@@ -109,63 +111,101 @@ impl Agent {
             reasoning_content: None,
             provider_metadata: None,
             token_usage: octos_core::TokenUsage {
-                input_tokens: out.usage.input_tokens,
-                output_tokens: out.usage.output_tokens,
-                reasoning_tokens: out.usage.reasoning_tokens,
-                cache_read_tokens: out.usage.cache_read_tokens,
-                cache_write_tokens: out.usage.cache_write_tokens,
+                input_tokens: usage.input_tokens,
+                output_tokens: usage.output_tokens,
+                reasoning_tokens: usage.reasoning_tokens,
+                cache_read_tokens: usage.cache_read_tokens,
+                cache_write_tokens: usage.cache_write_tokens,
             },
             estimated_spend_usd: None,
-            files_modified: Vec::new(),
-            files_to_send: Vec::new(),
+            files_modified: done.files_modified,
+            files_to_send: done.files_to_send,
             streamed: out.end != RunEnd::Cancelled,
             messages: rows,
             assistant_segments,
-            tool_results: Vec::new(),
+            tool_results: done.tool_results,
             synthesized_from_spawn_only: false,
             pending_approval: None,
         })
     }
 }
 
-struct AgentTool<'a> {
-    agent: &'a Agent,
-    spec: ToolSpec,
-    sequential: bool,
-}
+/// A tool as the kernel sees it: its declaration. Calls reach the agent's
+/// executor as whole batches through [`Batches`], never one by one.
+struct AgentTool(ToolSpec);
 
 #[async_trait]
-impl Tool for AgentTool<'_> {
+impl Tool for AgentTool {
     fn spec(&self) -> ToolSpec {
-        self.spec.clone()
-    }
-
-    fn sequential(&self) -> bool {
-        self.sequential
+        self.0.clone()
     }
 
     async fn execute(&self, call: &ToolCall, _cancel: &CancellationToken) -> ToolOutput {
-        // The executor takes a model response; hand it this one call.
+        ToolOutput::error(format!("Tool {} was not run", call.name))
+    }
+}
+
+/// What the tool batches of one turn produced besides their results.
+#[derive(Default)]
+struct BatchesDone {
+    files_modified: Vec<std::path::PathBuf>,
+    files_to_send: Vec<std::path::PathBuf>,
+    tool_results: Vec<(String, serde_json::Value)>,
+    tokens: octos_llm::TokenUsage,
+}
+
+/// Runs every tool batch on the agent's executor, which admits, times out and
+/// snapshots a batch as a whole.
+struct Batches<'a> {
+    agent: &'a Agent,
+    done: Mutex<BatchesDone>,
+}
+
+#[async_trait]
+impl Hook for Batches<'_> {
+    async fn run_tool_batch(
+        &self,
+        calls: &[ToolCall],
+        _cancel: &CancellationToken,
+    ) -> Option<Vec<ToolOutput>> {
         let batch = ChatResponse {
             content: None,
             reasoning_content: None,
-            tool_calls: vec![call.clone()],
+            tool_calls: calls.to_vec(),
             stop_reason: StopReason::ToolUse,
             usage: octos_llm::TokenUsage::default(),
             provider_index: None,
         };
-        match self.agent.execute_tools_with_progress(&batch, false).await {
-            Ok((messages, _, _, _, _, outcomes, _)) => match messages.into_iter().next() {
+        let ran = self.agent.execute_tools_with_progress(&batch, false).await;
+        let (messages, files_modified, files_to_send, tokens, tool_results, outcomes, _) = match ran
+        {
+            Ok(ran) => ran,
+            Err(error) => {
+                let failed = ToolOutput::error(format!("{error:#}"));
+                return Some(vec![failed; calls.len()]);
+            }
+        };
+        let mut done = self.done.lock().unwrap_or_else(|e| e.into_inner());
+        done.files_modified.extend(files_modified);
+        done.files_to_send.extend(files_to_send);
+        done.tool_results.extend(tool_results);
+        done.tokens.input_tokens += tokens.input_tokens;
+        done.tokens.output_tokens += tokens.output_tokens;
+        done.tokens.cache_read_tokens += tokens.cache_read_tokens;
+        done.tokens.cache_write_tokens += tokens.cache_write_tokens;
+        let output = |call: &ToolCall| {
+            let id = Some(call.id.as_str());
+            match messages.iter().find(|m| m.tool_call_id.as_deref() == id) {
                 Some(message) => ToolOutput {
-                    content: message.content,
-                    media: message.media,
-                    is_error: outcomes.first().is_some_and(|(_, success)| !success),
+                    content: message.content.clone(),
+                    media: message.media.clone(),
+                    is_error: outcomes.iter().any(|(id, ok)| *id == call.id && !ok),
                     terminate: false,
                 },
                 None => ToolOutput::error(format!("Tool {} returned no result", call.name)),
-            },
-            Err(error) => ToolOutput::error(format!("{error:#}")),
-        }
+            }
+        };
+        Some(calls.iter().map(output).collect())
     }
 }
 

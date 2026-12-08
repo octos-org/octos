@@ -361,6 +361,9 @@ impl<'a> Agent<'a> {
         bad_arguments: &HashMap<String, String>,
         cancel: &CancellationToken,
     ) -> Vec<ToolOutput> {
+        if let Some(outputs) = self.run_batch(specs, calls, bad_arguments, cancel).await {
+            return outputs;
+        }
         let sequential = calls.iter().any(|call| {
             self.tool(specs, &call.name)
                 .is_some_and(|tool| tool.sequential())
@@ -377,6 +380,53 @@ impl<'a> Agent<'a> {
                 .map(|call| self.run_tool(specs, call, bad_arguments, cancel));
             futures::future::join_all(runs).await
         }
+    }
+
+    /// Offer the calls the loop would execute to the hooks as one batch. The
+    /// calls it would refuse still get their error result from `run_tool`.
+    async fn run_batch(
+        &self,
+        specs: &[ToolSpec],
+        calls: &[ToolCall],
+        bad_arguments: &HashMap<String, String>,
+        cancel: &CancellationToken,
+    ) -> Option<Vec<ToolOutput>> {
+        let runnable = |call: &ToolCall| {
+            !bad_arguments.contains_key(&call.id) && self.tool(specs, &call.name).is_some()
+        };
+        let batch: Vec<ToolCall> = calls
+            .iter()
+            .filter(|call| runnable(call))
+            .cloned()
+            .collect();
+        if batch.is_empty() || cancel.is_cancelled() {
+            return None;
+        }
+        let mut ran = None;
+        for hook in &self.hooks {
+            ran = hook.run_tool_batch(&batch, cancel).await;
+            if ran.is_some() {
+                break;
+            }
+        }
+        let mut ran = ran
+            .filter(|outputs| outputs.len() == batch.len())?
+            .into_iter();
+        let mut outputs = Vec::with_capacity(calls.len());
+        for call in calls {
+            if !runnable(call) {
+                outputs.push(self.run_tool(specs, call, bad_arguments, cancel).await);
+                continue;
+            }
+            let output = ran.next().unwrap_or_default();
+            self.emit(Event::ToolStart(call.clone()));
+            self.emit(Event::ToolEnd {
+                call_id: call.id.clone(),
+                output: output.clone(),
+            });
+            outputs.push(output);
+        }
+        Some(outputs)
     }
 
     async fn run_tool(
