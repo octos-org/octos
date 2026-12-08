@@ -6068,6 +6068,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "octos-ext-voice"
+version = "2.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "dirs",
+ "futures",
+ "octos-agent",
+ "octos-bus",
+ "octos-core",
+ "octos-llm",
+ "octos-services",
+ "octos-ui-protocol",
+ "reqwest 0.12.28",
+ "rustls",
+ "rustls-native-certs",
+ "serde_json",
+ "tokio",
+ "tokio-tungstenite 0.26.2",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
 name = "octos-fleet"
 version = "2.1.0"
 dependencies = [
@@ -6295,6 +6318,7 @@ dependencies = [
  "octos-diagnostics",
  "octos-embed-llama",
  "octos-ext-peers",
+ "octos-ext-voice",
  "octos-fleet",
  "octos-fleet-worker",
  "octos-llm",

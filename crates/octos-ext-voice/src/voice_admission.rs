@@ -14,19 +14,19 @@ use octos_ui_protocol::ui_protocol::TurnId;
 const VOICE_ADMISSION_TTL: Duration = Duration::from_secs(120);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct VoiceAdmissionIssued {
-    pub(crate) admission_id: String,
-    pub(crate) transcript: String,
+pub struct VoiceAdmissionIssued {
+    pub admission_id: String,
+    pub transcript: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum VoiceAdmissionClaim {
+pub enum VoiceAdmissionClaim {
     Start(String),
     AlreadyCommitted,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum VoiceAdmissionClaimError {
+pub enum VoiceAdmissionClaimError {
     MissingOrExpired,
     Mismatch,
     AlreadyInProgress,
@@ -34,7 +34,7 @@ pub(crate) enum VoiceAdmissionClaimError {
 }
 
 impl VoiceAdmissionClaimError {
-    pub(crate) fn message(self) -> &'static str {
+    pub fn message(self) -> &'static str {
         match self {
             Self::MissingOrExpired => "voice admission is missing or expired",
             Self::Mismatch => "voice admission does not match this session, turn, or audio",
@@ -63,12 +63,12 @@ struct VoiceAdmissionRecord {
 }
 
 #[derive(Debug, Default)]
-pub(crate) struct VoiceAdmissionStore {
+pub struct VoiceAdmissionStore {
     records: Mutex<HashMap<String, VoiceAdmissionRecord>>,
 }
 
 impl VoiceAdmissionStore {
-    pub(crate) fn issue(
+    pub fn issue(
         &self,
         request_id: String,
         session_id: SessionKey,
@@ -114,7 +114,7 @@ impl VoiceAdmissionStore {
         issued
     }
 
-    pub(crate) fn claim(
+    pub fn claim(
         &self,
         admission_id: &str,
         session_id: &SessionKey,
@@ -153,7 +153,7 @@ impl VoiceAdmissionStore {
         }
     }
 
-    pub(crate) fn release(&self, admission_id: &str, turn_id: &TurnId) {
+    pub fn release(&self, admission_id: &str, turn_id: &TurnId) {
         let mut records = self
             .records
             .lock()
@@ -165,7 +165,7 @@ impl VoiceAdmissionStore {
         }
     }
 
-    pub(crate) fn finalize(&self, admission_id: &str, turn_id: &TurnId) {
+    pub fn finalize(&self, admission_id: &str, turn_id: &TurnId) {
         let mut records = self
             .records
             .lock()

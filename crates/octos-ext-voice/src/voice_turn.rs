@@ -9,10 +9,10 @@ use std::path::{Path, PathBuf};
 use octos_core::{Message, MessageRole};
 use octos_llm::ominix::OminixClient;
 
-use crate::config::CloudTtsConfig;
+use octos_services::config::CloudTtsConfig;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum VoiceAsrStatus {
+pub enum VoiceAsrStatus {
     NoAudio,
     Speech,
     NoSpeech,
@@ -20,16 +20,16 @@ pub(crate) enum VoiceAsrStatus {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub(crate) struct VoiceAsrOutcome {
-    pub(crate) audio_count: usize,
-    pub(crate) accepted_transcripts: Vec<String>,
-    pub(crate) rejected_count: usize,
-    pub(crate) failed_count: usize,
-    pub(crate) reject_reasons: Vec<String>,
+pub struct VoiceAsrOutcome {
+    pub audio_count: usize,
+    pub accepted_transcripts: Vec<String>,
+    pub rejected_count: usize,
+    pub failed_count: usize,
+    pub reject_reasons: Vec<String>,
 }
 
 impl VoiceAsrOutcome {
-    pub(crate) fn status(&self) -> VoiceAsrStatus {
+    pub fn status(&self) -> VoiceAsrStatus {
         if !self.accepted_transcripts.is_empty() {
             VoiceAsrStatus::Speech
         } else if self.audio_count == 0 {
@@ -45,17 +45,16 @@ impl VoiceAsrOutcome {
 /// 解析批量 ASR 服务基址。`ASR_API_URL` 指向独立 ASR 时优先；未设置时回退到
 /// OminiX，保留既有部署行为。
 fn asr_base_url() -> String {
-    crate::skills_scope::discover_asr_url().unwrap_or_else(|| "http://127.0.0.1:8081".to_string())
+    crate::discover_asr_url().unwrap_or_else(|| "http://127.0.0.1:8081".to_string())
 }
 
 /// TTS remains on OminiX even when ASR is redirected to a separate service.
 fn ominix_base_url() -> String {
-    crate::skills_scope::discover_ominix_url()
-        .unwrap_or_else(|| "http://127.0.0.1:8081".to_string())
+    crate::discover_ominix_url().unwrap_or_else(|| "http://127.0.0.1:8081".to_string())
 }
 
 /// 从混合媒体路径里挑出音频文件，保持原顺序。
-pub(crate) fn audio_paths(media: &[String]) -> Vec<String> {
+pub fn audio_paths(media: &[String]) -> Vec<String> {
     media
         .iter()
         .filter(|p| octos_bus::media::is_audio(p))
@@ -64,10 +63,7 @@ pub(crate) fn audio_paths(media: &[String]) -> Vec<String> {
 }
 
 /// 转写 turn 内全部音频媒体，并保留拒绝/失败的轮次级状态。
-pub(crate) async fn transcribe_audio_media(
-    media: &[String],
-    language: Option<&str>,
-) -> VoiceAsrOutcome {
+pub async fn transcribe_audio_media(media: &[String], language: Option<&str>) -> VoiceAsrOutcome {
     let base_url = asr_base_url();
     let audios = audio_paths(media);
     if audios.is_empty() {
@@ -202,7 +198,7 @@ fn spoken_math_operator(c: char, speaks_chinese: bool) -> Option<&'static str> {
 /// URLs (keeping the visible text), emphasis/heading/list/quote markers, emoji /
 /// pictographs / stray symbols, verbalizes common math operators, and collapses
 /// leftover whitespace.
-pub(crate) fn clean_for_tts(text: &str) -> String {
+pub fn clean_for_tts(text: &str) -> String {
     let speaks_chinese = prefers_chinese_speech(text);
     let mut out = String::with_capacity(text.len());
     let mut in_fence = false;
@@ -291,7 +287,7 @@ pub(crate) fn clean_for_tts(text: &str) -> String {
 /// Rich-output kind. `Html` goes to the focused LLM authoring call; the rest
 /// go to mofa skills.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum VisualKind {
+pub enum VisualKind {
     Html,
     /// Realistic illustration embedded inside interactive HTML (two-stage:
     /// `mofa_image` generates a PNG → inlined into an `author_html` document).
@@ -312,7 +308,7 @@ impl VisualKind {
     }
 
     /// Wire token for the `visual/generating` event (`kind` field).
-    pub(crate) fn as_str(self) -> &'static str {
+    pub fn as_str(self) -> &'static str {
         match self {
             Self::Html => "html",
             Self::Illustrated => "illustrated",
@@ -324,7 +320,7 @@ impl VisualKind {
 
 /// A parsed in-band rich-output directive.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct VisualDirective {
+pub struct VisualDirective {
     pub kind: VisualKind,
     pub brief: String,
 }
@@ -332,7 +328,7 @@ pub(crate) struct VisualDirective {
 /// Parse a trailing `[[VISUAL:kind|brief]]` marker from the model reply.
 /// Returns `None` (treat as a plain spoken reply) when absent, the kind is
 /// unrecognized, the marker is malformed, or the brief is empty.
-pub(crate) fn parse_visual_marker(reply: &str) -> Option<VisualDirective> {
+pub fn parse_visual_marker(reply: &str) -> Option<VisualDirective> {
     // The marker is appended AFTER the spoken reply, so only accept it when its
     // closing `]]` ends the (right-trimmed) reply. This stops a mid-reply
     // mention or quote of the `[[VISUAL:...]]` syntax from triggering an artifact.
@@ -437,7 +433,8 @@ fn drain_sentences(buf: &mut String) -> Vec<String> {
 /// Streams speakable text apart from a trailing `[[VISUAL:...]]` marker. Once
 /// `[[` appears, everything from there on is held back from TTS (it may be the
 /// marker); at the end the directive is parsed from the accumulated full text.
-pub(crate) struct VoiceReplySplitter {
+#[derive(Default)]
+pub struct VoiceReplySplitter {
     /// Text seen but not yet emitted to TTS. Speakable sentences are drained
     /// from its front each push; a (possibly partial) trailing marker is held
     /// back here until `finish` decides whether it was a real marker.
@@ -447,7 +444,7 @@ pub(crate) struct VoiceReplySplitter {
 }
 
 impl VoiceReplySplitter {
-    pub(crate) fn new() -> Self {
+    pub fn new() -> Self {
         Self {
             pending: String::new(),
             full: String::new(),
@@ -455,7 +452,7 @@ impl VoiceReplySplitter {
     }
 
     /// Feed a streamed token; returns the complete sentences ready for TTS now.
-    pub(crate) fn push(&mut self, token: &str) -> Vec<String> {
+    pub fn push(&mut self, token: &str) -> Vec<String> {
         self.full.push_str(token);
         self.pending.push_str(token);
 
@@ -488,7 +485,7 @@ impl VoiceReplySplitter {
     /// End of stream: returns the remaining speakable tail + parsed directive.
     /// If no real trailing marker parsed, any held-back text is recovered as
     /// speech so nothing is lost to a mid-reply `[[` or stray partial.
-    pub(crate) fn finish(self) -> (Option<String>, Option<VisualDirective>) {
+    pub fn finish(self) -> (Option<String>, Option<VisualDirective>) {
         let directive = parse_visual_marker(&self.full);
         // Drop ALL real trailing control markers (visual and/or exit, in either
         // order) from the spoken tail so neither reaches TTS — a stacked
@@ -523,7 +520,7 @@ impl VoiceReplySplitter {
 /// the **non-streamed fallback** (whole-reply synth) so the marker isn't read
 /// aloud as text. Only a TRAILING marker is stripped (consistent with
 /// [`parse_visual_marker`]); a mid-reply mention is left intact.
-pub(crate) fn strip_visual_marker(reply: &str) -> &str {
+pub fn strip_visual_marker(reply: &str) -> &str {
     if parse_visual_marker(reply).is_some() {
         let i = reply.rfind("[[VISUAL:").expect("trailing marker present");
         reply[..i].trim_end()
@@ -536,7 +533,7 @@ pub(crate) fn strip_visual_marker(reply: &str) -> &str {
 /// (UPCR-2026-025). Trailing-only: the marker must end the right-trimmed reply,
 /// so a mid-reply mention / quote of the syntax never triggers an exit (mirrors
 /// [`parse_visual_marker`]).
-pub(crate) fn parse_exit_marker(reply: &str) -> bool {
+pub fn parse_exit_marker(reply: &str) -> bool {
     let trimmed = reply.trim_end();
     match trimmed.rfind(EXIT_MARKER) {
         Some(start) => start + EXIT_MARKER.len() == trimmed.len(),
@@ -547,7 +544,7 @@ pub(crate) fn parse_exit_marker(reply: &str) -> bool {
 /// Drop a trailing `[[EXIT]]` marker, returning the speakable prefix. Only a
 /// TRAILING marker is stripped (consistent with [`parse_exit_marker`]); a
 /// mid-reply mention is left intact.
-pub(crate) fn strip_exit_marker(reply: &str) -> &str {
+pub fn strip_exit_marker(reply: &str) -> &str {
     if parse_exit_marker(reply) {
         let i = reply
             .rfind(EXIT_MARKER)
@@ -566,7 +563,7 @@ pub(crate) fn strip_exit_marker(reply: &str) -> &str {
 /// marker. Returns the parsed directive for background dispatch, or `None` (and
 /// leaves everything intact) when there is no real trailing marker. The frontend
 /// learns a visual is coming from the typed `visual/generating` event instead.
-pub(crate) fn strip_visual_directive(
+pub fn strip_visual_directive(
     content: &mut String,
     messages: &mut [Message],
 ) -> Option<VisualDirective> {
@@ -592,7 +589,7 @@ pub(crate) fn strip_visual_directive(
 /// typed `voice/exit` event), or `false` (leaving everything intact) otherwise.
 /// Mirrors [`strip_visual_directive`]; the client learns to leave the voice
 /// screen from the typed `voice/exit` event, not from the marker text.
-pub(crate) fn strip_exit_directive(content: &mut String, messages: &mut [Message]) -> bool {
+pub fn strip_exit_directive(content: &mut String, messages: &mut [Message]) -> bool {
     if !parse_exit_marker(content) {
         return false;
     }
@@ -618,7 +615,7 @@ pub(crate) fn strip_exit_directive(content: &mut String, messages: &mut [Message
 /// for the visual case — never dispatch it. So this loops, peeling whichever
 /// marker is currently trailing, until neither is. Reuses (and supersedes on the
 /// turn path) the per-marker [`strip_visual_directive`] / [`strip_exit_directive`].
-pub(crate) fn strip_control_directives(
+pub fn strip_control_directives(
     content: &mut String,
     messages: &mut [Message],
 ) -> (Option<VisualDirective>, bool) {
@@ -659,7 +656,8 @@ fn visible_prefix_len(full: &str) -> usize {
 /// back any trailing (or still-forming) `[[VISUAL:...]]` marker, so the live
 /// `message/delta` wire never carries the internal control protocol (the
 /// durable surfaces are stripped separately by [`strip_visual_directive`]).
-pub(crate) struct VisibleDeltaFilter {
+#[derive(Default)]
+pub struct VisibleDeltaFilter {
     /// All text seen so far.
     full: String,
     /// Byte count already emitted as deltas (monotonic).
@@ -667,7 +665,7 @@ pub(crate) struct VisibleDeltaFilter {
 }
 
 impl VisibleDeltaFilter {
-    pub(crate) fn new() -> Self {
+    pub fn new() -> Self {
         Self {
             full: String::new(),
             emitted: 0,
@@ -676,7 +674,7 @@ impl VisibleDeltaFilter {
 
     /// Feed a streamed token; returns the newly-visible marker-free text to emit
     /// as a delta now (empty when the token only extended a held-back marker).
-    pub(crate) fn push(&mut self, token: &str) -> String {
+    pub fn push(&mut self, token: &str) -> String {
         self.full.push_str(token);
         let visible = visible_prefix_len(&self.full);
         if visible > self.emitted {
@@ -692,7 +690,7 @@ impl VisibleDeltaFilter {
     /// real trailing marker (a rare mid-reply `[[VISUAL:` / `[[EXIT]]` quote), so
     /// nothing is lost. A real trailing control marker (visual or exit) yields
     /// `""` for that span (stays off the wire).
-    pub(crate) fn finish(self) -> String {
+    pub fn finish(self) -> String {
         // Peel ALL real trailing control markers (visual and/or exit, in either
         // order) so a stacked `…[[VISUAL:…]][[EXIT]]` never leaks the inner one
         // onto the `message/delta` wire.
@@ -764,7 +762,7 @@ fn image_skill_call(
 ///
 /// `ref_images` (e.g. this turn's camera frame) are forwarded to ground the
 /// illustration on the real subject; omitted from the args entirely when empty.
-pub(crate) async fn run_illustration_image(
+pub async fn run_illustration_image(
     registry: &std::sync::Arc<octos_agent::ToolRegistry>,
     brief: &str,
     out_dir: &Path,
@@ -803,7 +801,7 @@ pub(crate) async fn run_illustration_image(
 /// its own `tokio::spawn`, latency-insensitive), returning the produced files'
 /// relative names. Skill not installed / execution failed → empty vec. The
 /// caller delivers them via files_attached.
-pub(crate) async fn run_image_skill(
+pub async fn run_image_skill(
     registry: &std::sync::Arc<octos_agent::ToolRegistry>,
     d: &VisualDirective,
     out_dir: &Path,
@@ -877,7 +875,7 @@ struct VolcanoTts {
     endpoint: String,
 }
 
-pub(crate) fn cloud_audio_file_extension(encoding: &str) -> &'static str {
+pub fn cloud_audio_file_extension(encoding: &str) -> &'static str {
     match encoding {
         "wav" => "wav",
         "pcm" => "pcm",
@@ -886,7 +884,7 @@ pub(crate) fn cloud_audio_file_extension(encoding: &str) -> &'static str {
     }
 }
 
-pub(crate) fn cloud_audio_content_type(encoding: &str) -> &'static str {
+pub fn cloud_audio_content_type(encoding: &str) -> &'static str {
     match encoding {
         "wav" => "audio/wav",
         "pcm" => "audio/pcm",
@@ -902,7 +900,7 @@ fn wants_cloud(provider: &str) -> bool {
 
 /// The effective TTS route for pre-flight readiness reporting.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum TtsRoute {
+pub enum TtsRoute {
     /// Cloud Volcano. For explicit `cloud`/`volcano` this is reported even when
     /// the credentials are missing, so a pre-flight check can flag "cloud
     /// chosen but not configured" instead of masking it behind the silent
@@ -918,7 +916,7 @@ pub(crate) enum TtsRoute {
 /// `cloud`/`volcano` always reports cloud (so missing creds surface as a
 /// not-ready cloud leg, matching the user's chosen route); everything else
 /// (`local`, legacy `sovits`/`qwen3`, unknown) is on-device.
-pub(crate) fn classify_tts_route(provider: &str, cloud_configured: bool) -> TtsRoute {
+pub fn classify_tts_route(provider: &str, cloud_configured: bool) -> TtsRoute {
     match provider {
         "cloud" | "volcano" => TtsRoute::Cloud,
         "auto" => {
@@ -936,7 +934,7 @@ pub(crate) fn classify_tts_route(provider: &str, cloud_configured: bool) -> TtsR
 /// token + appid resolve and the endpoint is in the HTTPS allowlist. This is
 /// exactly what [`synthesize_reply`] needs to actually take the cloud path, so
 /// it is the authoritative "cloud TTS ready" signal for pre-flight checks.
-pub(crate) fn cloud_tts_configured(cloud: Option<&CloudTtsConfig>) -> bool {
+pub fn cloud_tts_configured(cloud: Option<&CloudTtsConfig>) -> bool {
     resolve_volcano(cloud).is_some()
 }
 
@@ -989,7 +987,7 @@ fn build_volcano(
 /// SSRF / token-exfiltration boundary for the partly tenant-controlled endpoint.
 /// Shared with the ws_binary streaming path ([`crate::api::volcano_ws`]) so both
 /// transports enforce the same boundary.
-pub(crate) const VOLCANO_ALLOWED_HOSTS: &[&str] = &["openspeech.bytedance.com"];
+pub const VOLCANO_ALLOWED_HOSTS: &[&str] = &["openspeech.bytedance.com"];
 
 /// True only for an `https://` URL whose host is in [`VOLCANO_ALLOWED_HOSTS`].
 fn is_allowed_volcano_endpoint(endpoint: &str) -> bool {
@@ -1121,7 +1119,7 @@ async fn synthesize_volcano(cfg: &VolcanoTts, text: &str, out_dir: &Path) -> Opt
 /// Only the cloud (`"auto"`/`"cloud"`/`"volcano"`) route streams; on-device
 /// engines keep the whole-file path. Voice/speed come from the same resolved
 /// cloud config as the non-streaming cloud path.
-pub(crate) async fn synthesize_reply_streaming(
+pub async fn synthesize_reply_streaming(
     text: &str,
     provider: &str,
     cloud: Option<&CloudTtsConfig>,
@@ -1136,7 +1134,7 @@ pub(crate) async fn synthesize_reply_streaming(
     }
     let cfg = resolve_volcano(cloud)?;
     let mime = cloud_audio_content_type(&cfg.encoding);
-    crate::api::volcano_ws::synthesize_ws_stream(
+    crate::volcano_ws::synthesize_ws_stream(
         &cfg.appid,
         &cfg.token,
         &cfg.cluster,
@@ -1150,7 +1148,7 @@ pub(crate) async fn synthesize_reply_streaming(
 
 static LOCAL_TTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
 
-pub(crate) async fn synthesize_reply(
+pub async fn synthesize_reply(
     text: &str,
     voice: &str,
     provider: &str,
@@ -1230,7 +1228,7 @@ const SPEAK_EMPTY: &str = "我好像没太听清，再说一遍？";
 /// raw-detail substring scan so the most common 429 still hits the right
 /// line. `ContentFiltered` is never spoken as "didn't catch that". Returns a
 /// `&'static str` so the caller feeds it straight through the normal TTS path.
-pub(crate) fn voice_error_speech(f: &octos_agent::TurnFailure) -> &'static str {
+pub fn voice_error_speech(f: &octos_agent::TurnFailure) -> &'static str {
     use octos_agent::{HarnessError as H, TurnFailure};
     let (error, raw) = match f {
         TurnFailure::EmptyResponse => return SPEAK_EMPTY,

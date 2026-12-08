@@ -37,7 +37,7 @@ pub(crate) mod diff;
 pub(crate) mod questions;
 pub(crate) mod sanitize;
 pub(crate) mod scope;
-pub(crate) mod voice_admission;
+pub(crate) use octos_ext_voice::voice_admission;
 
 #[derive(Default)]
 pub(crate) struct UiProtocolContractStores {

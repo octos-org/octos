@@ -47,7 +47,7 @@ fn make_tls_connector() -> Option<tokio_tungstenite::Connector> {
 }
 
 /// True only for a `wss://` URL whose host is in the shared Volcano allowlist
-/// ([`crate::api::voice_turn::VOLCANO_ALLOWED_HOSTS`]). This is the same SSRF /
+/// ([`crate::voice_turn::VOLCANO_ALLOWED_HOSTS`]). This is the same SSRF /
 /// token-exfiltration boundary the HTTP path enforces before sending the
 /// token: the `Authorization: Bearer;{token}` header and the body token ride
 /// this URL, so an off-allowlist (or plaintext `ws://`) override must never
@@ -57,7 +57,7 @@ fn is_allowed_ws_endpoint(endpoint: &str) -> bool {
         Ok(u) => {
             u.scheme() == "wss"
                 && u.host_str()
-                    .is_some_and(|h| crate::api::voice_turn::VOLCANO_ALLOWED_HOSTS.contains(&h))
+                    .is_some_and(|h| crate::voice_turn::VOLCANO_ALLOWED_HOSTS.contains(&h))
         }
         Err(_) => false,
     }
@@ -66,7 +66,7 @@ fn is_allowed_ws_endpoint(endpoint: &str) -> bool {
 /// Resolve the ws endpoint. An unset/empty `VOLC_TTS_WS_ENDPOINT` yields the
 /// default; a set override must pass [`is_allowed_ws_endpoint`] or it is
 /// REFUSED (`None` — the token is never attached), and the caller degrades to
-/// the allowlist-validated HTTP path in [`crate::api::voice_turn`].
+/// the allowlist-validated HTTP path in [`crate::voice_turn`].
 fn ws_endpoint() -> Option<String> {
     match std::env::var("VOLC_TTS_WS_ENDPOINT") {
         Ok(ep) if !ep.is_empty() => {
@@ -90,7 +90,7 @@ fn ws_endpoint() -> Option<String> {
 /// transport/protocol failure. Shared by the collect→file path (`synthesize_ws`,
 /// test-only) and the ⑤ push-to-client path.
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn synthesize_ws_stream(
+pub async fn synthesize_ws_stream(
     appid: &str,
     token: &str,
     cluster: &str,
