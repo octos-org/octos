@@ -2070,7 +2070,9 @@ async fn session_files_response(
     {
         return response;
     }
-    if let Some(resp) = super::team_scope::deny_personal_session_http(&state, identity_ref, &id) {
+    if let Some(resp) =
+        super::team_scope::deny_personal_session_http(&state, identity_ref, &params.session_id)
+    {
         return resp;
     }
 

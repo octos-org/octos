@@ -86,7 +86,7 @@ pub(super) async fn list(
             let canonical = match dunce::canonicalize(root) {
                 Ok(p)
                     if validate_session_workspace_allowed(state, Some(&profile.id), &p).is_ok()
-                        && super::team_scope::can_read_team_path(state, identity, &p) =>
+                        && crate::api::team_scope::can_read_team_path(state, identity, &p) =>
                 {
                     p
                 }
