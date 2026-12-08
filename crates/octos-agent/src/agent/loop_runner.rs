@@ -14,7 +14,7 @@ use tracing::{Instrument, info, info_span, warn};
 use super::activity::{ActivityTrackingReporter, LoopActivityState};
 use super::budget::BudgetStop;
 use super::loop_compaction::{prepare_conversation_messages, prepare_task_messages};
-use super::loop_state::{LoopDecision, LoopRetryState, SHELL_SPIRAL_VARIANT};
+use super::loop_state::{LoopDecision, LoopRetryState};
 use super::message_repair::sanitize_tool_call_id;
 use super::progress_budget::mutation_response_eligible;
 use super::turn_state::{LoopRetryReason, LoopTurnState, attach_partial_usage};
@@ -55,7 +55,6 @@ const PARTIAL_OUTPUT_MARKER: &str =
 /// Terminal message when empty-`MaxTokens` recovery is exhausted. Surfaced
 /// instead of an empty success so the turn never silently dead-ends (#2174).
 const MAX_TOKENS_EMPTY_EXHAUSTED_MESSAGE: &str = "[The model repeatedly reached the output token limit without producing any text or tool call — a degenerate or looping generation. Try a stronger model, reduce the context size, or configure an anti-repetition sampler (a non-zero temperature or a repeat penalty).]";
-const SHELL_RETRY_RECOVERY_THRESHOLD: usize = 4;
 
 /// Keep the exact child transcript on all exits, including errors and a
 /// dropped model future. The terminal answer is appended before returning.
@@ -311,20 +310,6 @@ fn split_tool_calls(
     tool_calls.chunks(batch_size).collect()
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ShellRetryRecoveryKind {
-    DiffLikeSuccess,
-    UsefulSuccess,
-    ValidationSuccess,
-    RetryLimit,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct ShellRetryRecovery {
-    pub(crate) kind: ShellRetryRecoveryKind,
-    pub(crate) content: String,
-}
-
 /// Coarse-grained control-flow hint returned by
 /// [`Agent::handle_loop_error_with_dispatch`]: the caller acts on this
 /// without having to re-match on [`LoopDecision`] at every error site.
@@ -481,72 +466,6 @@ impl Agent {
             .and_then(|ctx| ctx.session_id)
             .unwrap_or_else(|| "unknown".to_string());
         (session_id, "agent".to_string())
-    }
-
-    /// Shell-spiral dispatch (M6.2, issue #489). Routes the existing shell
-    /// retry recovery through the [`LoopRetryState`] state machine so
-    /// operators see one coherent retry ledger and the spiral bucket is
-    /// bounded. Returns the recovered shell output when the detector finds a
-    /// stable response, or `None` when no spiral is in progress.
-    ///
-    /// Behavior preserved from the pre-M6.2 free-standing
-    /// `recover_shell_retry` call site: identical detection input produces
-    /// identical content bytes — the only new side effects are
-    ///   1. an increment on `octos_loop_retry_total{variant="shell_spiral",decision="escalate"}`, and
-    ///   2. a `HarnessEventPayload::Retry` event written to the harness sink.
-    pub(crate) fn dispatch_shell_retry_recovery(
-        &self,
-        messages: &[Message],
-        retry_state: &mut LoopRetryState,
-        iteration: u32,
-    ) -> Option<ShellSpiralOutcome> {
-        // Fix #1 (2026-05-10, codex round 2): the spiral detector must be
-        // INTRA-TURN. Two prior bugs:
-        //   (a) the unconditional dispatch scanned the entire session's
-        //       message history, so once any past turn accumulated a
-        //       4-shell streak with failures, every subsequent turn was
-        //       force-ended regardless of its tool;
-        //   (b) gating only on `latest_completed_tool_name == shell`
-        //       would (i) miss multi-tool batches like
-        //       `[shell, read_file]` where the trailing Tool message is
-        //       `read_file`, AND (ii) trip on a single fresh shell call
-        //       in a new user turn that happens to come AFTER stale
-        //       history.
-        //
-        // Restrict the scan to the slice from the most recent
-        // `MessageRole::User` onward (the current user turn) and gate on
-        // "did the latest completed Tool BATCH contain shell". With both
-        // in place the detector matches its intent: the LLM is currently
-        // spiraling on shell within this turn.
-        let window_start = current_user_turn_start(messages);
-        let window = &messages[window_start..];
-        if !latest_tool_batch_contains(window, "shell") {
-            return None;
-        }
-        let recovery = recover_shell_retry(window, SHELL_RETRY_RECOVERY_THRESHOLD)?;
-        let decision = retry_state.observe_shell_spiral();
-        tracing::warn!(
-            recovery_kind = ?recovery.kind,
-            decision = %decision,
-            "shell spiral detected; routing through LoopRetryState"
-        );
-
-        if let Some(sink) = self.harness_event_sink.as_deref() {
-            let (session_id, task_id) = self.harness_error_context();
-            let event = retry_state.emit_event(
-                SHELL_SPIRAL_VARIANT,
-                decision,
-                session_id,
-                task_id,
-                /* workflow */ None,
-                /* phase */ None,
-                Some(iteration),
-            );
-            if let Err(error) = write_event_to_sink(sink, &event) {
-                tracing::debug!(error = %error, "failed to write shell-spiral retry event");
-            }
-        }
-        Some(ShellSpiralOutcome { recovery, decision })
     }
 
     /// Classify an error escaping the loop and drive it through the
@@ -1472,9 +1391,9 @@ impl Agent {
                                     <= MALFORMED_TOOLCALL_FEEDBACK_LIMIT
                                 {
                                     let diagnostic = format!(
-                                        "Your previous tool call was REJECTED because its \\
-                                         arguments could not be parsed. Fix the JSON and call \\
-                                         the tool again. Diagnostic (attempt \\
+                                        "Your previous tool call was REJECTED because its \
+                                         arguments could not be parsed. Fix the JSON and call \
+                                         the tool again. Diagnostic (attempt \
                                          {malformed_feedback_used}/{MALFORMED_TOOLCALL_FEEDBACK_LIMIT}): {e:#}"
                                     );
                                     messages.push(Message::user(diagnostic));
@@ -1780,67 +1699,6 @@ impl Agent {
                                     LoopErrorAction::Retry => continue,
                                     LoopErrorAction::Bail => return Err(attach_conversation_progress(e, &turn, &turn_output_log)),
                                 }
-                            }
-
-                            let spiral_iteration = turn.iteration();
-                            if let Some(outcome) = self.dispatch_shell_retry_recovery(
-                                &messages,
-                                &mut retry_state,
-                                spiral_iteration,
-                            ) {
-                                // Fix #2 (codex round 2): see
-                                // ShellSpiralOutcome doc — only splice +
-                                // continue on (RetryLimit, Escalate).
-                                // Everything else (RetryLimit+Exhausted,
-                                // success-kind extractions) returns the
-                                // recovery content as the terminal assistant
-                                // reply, matching original behaviour for the
-                                // success kinds and bounding the LLM-summary
-                                // attempt to a single shot for RetryLimit.
-                                let should_splice = matches!(
-                                    (&outcome.recovery.kind, outcome.decision),
-                                    (
-                                        ShellRetryRecoveryKind::RetryLimit,
-                                        LoopDecision::Escalate,
-                                    ),
-                                );
-                                if should_splice {
-                                    // Codex round-2 #d: target latest SHELL
-                                    // Tool, not last Tool. See pre-execution
-                                    // call site for rationale.
-                                    if let Some(idx) =
-                                        latest_tool_batch_index(&messages, "shell")
-                                    {
-                                        messages[idx].content = outcome.recovery.content;
-                                        warn!(
-                                            "shell spiral fired post-execution; injected recovery notice into latest shell Tool and continuing for LLM summary"
-                                        );
-                                        continue;
-                                    }
-                                }
-                                let terminal_content = if matches!(
-                                    outcome.recovery.kind,
-                                    ShellRetryRecoveryKind::RetryLimit,
-                                ) {
-                                    shell_retry_terminal_user_message(&outcome.recovery.content)
-                                } else {
-                                    outcome.recovery.content
-                                };
-                                warn!(
-                                    recovery_kind = ?outcome.recovery.kind,
-                                    decision = %outcome.decision,
-                                    "shell spiral terminal: returning recovered content as final assistant reply"
-                                );
-                                self.emit_cost_update(&turn, &response, attributed_cost);
-                                return Ok(ConversationResponse {
-                                    provider_metadata: Some(self.llm.provider_metadata_for_index(response.provider_index)),
-                                    ..turn_output_log.response(
-                                        &turn,
-                                        terminal_content,
-                                        artifacts,
-                                        streamed,
-                                    )
-                                });
                             }
 
                             // Codex round-2 MAJOR 1 (PR #1187 fixup):
@@ -3168,8 +3026,7 @@ impl Agent {
 ///   `Tool::pre_flight_validate` hook returned `Err`).
 /// - `"[POLICY DENIED] …"` / `"[HOOK DENIED] …"` — registry / lifecycle-hook
 ///   refusals at the call boundary.
-/// - `"[SESSION LIMIT] …"` / `"[SHELL RETRY LIMIT] …"` — session-scoped
-///   limiter refusals.
+/// - `"[SESSION LIMIT] …"` — session-scoped limiter refusals.
 /// - `"Tool '<name>' panicked …"` / `"Tool '<name>' timed out …"` /
 ///   `"Tool '<name>' cancelled due to earlier sibling error …"` — synthetic
 ///   results minted by `panic_result` / the batch timeout path /
@@ -3197,7 +3054,6 @@ pub(super) fn is_error_tool_message(content: &str) -> bool {
         || trimmed.starts_with("[POLICY DENIED]")
         || trimmed.starts_with("[HOOK DENIED]")
         || trimmed.starts_with("[SESSION LIMIT]")
-        || trimmed.starts_with("[SHELL RETRY LIMIT]")
     {
         return true;
     }
@@ -3245,7 +3101,7 @@ pub(super) fn is_error_tool_message(content: &str) -> bool {
 /// blocked-by-session-limit and other synthesised messages constructed
 /// outside `execute_tools` (see `session_limit_message` /
 /// `merge_tool_messages_in_order`) which never carry an executed `success`
-/// bit but DO start with `[SESSION LIMIT]` / `[SHELL RETRY LIMIT]` so the
+/// bit but DO start with `[SESSION LIMIT]` so the
 /// content classifier still gates them correctly.
 fn any_tool_invocation_errored(
     messages: &[Message],
@@ -3297,7 +3153,6 @@ fn is_productive_tool_message(content: &str) -> bool {
     if trimmed.starts_with("Error:")
         || trimmed.starts_with("[HOOK DENIED]")
         || trimmed.starts_with("[SESSION LIMIT]")
-        || trimmed.starts_with("[SHELL RETRY LIMIT]")
         || trimmed.starts_with("Path outside working directory")
         || trimmed.starts_with("(no output)")
         || trimmed.starts_with("File not found")
@@ -3318,330 +3173,6 @@ fn is_productive_tool_message(content: &str) -> bool {
     trimmed.len() >= 128 && !trimmed.to_ascii_lowercase().contains("failed to")
 }
 
-fn recover_shell_retry(
-    messages: &[Message],
-    min_shell_streak: usize,
-) -> Option<ShellRetryRecovery> {
-    let recent = recent_tool_results(messages, min_shell_streak * 3);
-    let shell_results: Vec<&str> = recent
-        .iter()
-        .filter(|(tool_name, _)| *tool_name == "shell")
-        .map(|(_, content)| content.as_str())
-        .collect();
-
-    if shell_results.len() < min_shell_streak {
-        return None;
-    }
-
-    let failed_shells = shell_results
-        .iter()
-        .filter(|content| !is_successful_shell_output(content))
-        .count();
-
-    // Every recovery arm below is gated on `failed_shells` because this is a
-    // shell-SPIRAL detector: it only intervenes when the model is stuck
-    // retrying failing shell calls, not when it is deliberately running a
-    // streak of successful commands. DiffLikeSuccess must be gated too —
-    // otherwise a legitimate turn that runs `git diff`/`git show` >= threshold
-    // times (all exit 0) is short-circuited, surfacing the raw diff as the
-    // assistant answer and terminating the turn before the model can reply. A
-    // genuine stuck-on-identical-success loop is caught by the separate
-    // loop-detector, not here. `>= 1` mirrors the UsefulSuccess sibling.
-    (failed_shells >= 1)
-        .then(|| {
-            shell_results
-                .iter()
-                .find(|content| is_diff_like_shell_output(content))
-        })
-        .flatten()
-        .map(|content| ShellRetryRecovery {
-            kind: ShellRetryRecoveryKind::DiffLikeSuccess,
-            content: strip_success_exit_suffix(content),
-        })
-        .or_else(|| {
-            (failed_shells >= 2)
-                .then(|| {
-                    shell_results
-                        .iter()
-                        .find(|content| is_validation_like_shell_output(content))
-                })
-                .flatten()
-                .map(|content| ShellRetryRecovery {
-                    kind: ShellRetryRecoveryKind::ValidationSuccess,
-                    content: strip_success_exit_suffix(content),
-                })
-        })
-        .or_else(|| {
-            (failed_shells >= 1)
-                .then(|| {
-                    shell_results
-                        .iter()
-                        .find(|content| is_recoverable_non_diff_shell_output(content))
-                })
-                .flatten()
-                .map(|content| ShellRetryRecovery {
-                    kind: ShellRetryRecoveryKind::UsefulSuccess,
-                    content: strip_success_exit_suffix(content),
-                })
-        })
-        .or_else(|| {
-            // A retry spiral means the model re-runs the SAME command against
-            // the same failure. Agentic models (kimi k3) legitimately fan out
-            // many DISTINCT commands per turn where several exit non-zero
-            // (grep with no match exits 1) — counting any N failures killed
-            // those turns mid-task, so the failures must also concentrate on
-            // one repeated command (or one repeated failure text) before the
-            // limit fires.
-            (failed_shells >= min_shell_streak.saturating_sub(1)
-                && max_identical_failed_shell_signature(messages, min_shell_streak * 3)
-                    >= min_shell_streak.saturating_sub(1))
-            .then(|| shell_results.first().copied())
-            .flatten()
-            .map(|content| ShellRetryRecovery {
-                kind: ShellRetryRecoveryKind::RetryLimit,
-                content: shell_retry_limit_message(content),
-            })
-        })
-}
-
-/// Strongest "not converging" repeat signal among FAILING shell calls in the
-/// most recent `limit` tool results: the max of
-///
-///  - identical commands (whitespace-normalized) — the model re-runs the same
-///    command against the same failure (timeout retries), and
-///  - identical non-empty failure texts (output minus the exit-code suffix) —
-///    the model shuffles flags but keeps hitting the same wall (`cargo test`
-///    → `cargo test --all` → … all "could not find Cargo.toml").
-///
-/// Distinct failing commands with distinct (or empty — a no-match grep) error
-/// texts each count 1 and never reach the spiral threshold.
-fn max_identical_failed_shell_signature(messages: &[Message], limit: usize) -> usize {
-    let mut command_counts: std::collections::HashMap<String, usize> =
-        std::collections::HashMap::new();
-    let mut failure_counts: std::collections::HashMap<String, usize> =
-        std::collections::HashMap::new();
-    let mut seen = 0usize;
-    for idx in (0..messages.len()).rev() {
-        let message = &messages[idx];
-        if message.role != MessageRole::Tool {
-            continue;
-        }
-        let Some(tool_name) = resolve_tool_name(messages, idx) else {
-            continue;
-        };
-        seen += 1;
-        if tool_name == "shell" && !is_successful_shell_output(&message.content) {
-            if let Some(key) = resolve_shell_command_key(messages, idx) {
-                *command_counts.entry(key).or_default() += 1;
-            }
-            let failure_text = strip_exit_code_suffix(&message.content);
-            if !failure_text.is_empty() {
-                *failure_counts.entry(failure_text).or_default() += 1;
-            }
-        }
-        if seen >= limit {
-            break;
-        }
-    }
-    command_counts
-        .values()
-        .chain(failure_counts.values())
-        .copied()
-        .max()
-        .unwrap_or(0)
-}
-
-/// Identity key for the shell command behind the Tool message at
-/// `tool_msg_index`: the `command` argument with whitespace collapsed, or the
-/// full arguments JSON for non-standard shapes (so identical repeats still
-/// match).
-fn resolve_shell_command_key(messages: &[Message], tool_msg_index: usize) -> Option<String> {
-    let tool_call_id = messages.get(tool_msg_index)?.tool_call_id.as_deref()?;
-    messages[..tool_msg_index].iter().rev().find_map(|message| {
-        if message.role != MessageRole::Assistant {
-            return None;
-        }
-        message.tool_calls.as_ref().and_then(|tool_calls| {
-            tool_calls
-                .iter()
-                .find(|tool_call| tool_call.id == tool_call_id)
-                .map(|tool_call| {
-                    let (_, arguments) = crate::tools::dispatcher::logical_call(
-                        &tool_call.name,
-                        &tool_call.arguments,
-                    );
-                    arguments
-                        .get("command")
-                        .and_then(|value| value.as_str())
-                        .map(|command| command.split_whitespace().collect::<Vec<_>>().join(" "))
-                        .unwrap_or_else(|| arguments.to_string())
-                })
-        })
-    })
-}
-
-/// Failure text of a shell output: the content with any trailing
-/// `Exit code: N` line removed and whitespace trimmed. Empty for outputs
-/// that carry nothing but the exit code — including the shell tool's
-/// "(no output)" sentinel (shell.rs renders empty stdout+stderr as
-/// literally "(no output)\n\nExit code: N"), so several DISTINCT no-match
-/// probes all sharing that sentinel count as no failure text at all and
-/// never concentrate into a spiral signature.
-fn strip_exit_code_suffix(content: &str) -> String {
-    let trimmed = content.trim_end();
-    let without_exit = match trimmed.rsplit_once("Exit code:") {
-        Some((head, tail)) if tail.trim().chars().all(|ch| ch.is_ascii_digit()) => head,
-        _ => trimmed,
-    };
-    let failure = without_exit.trim();
-    if failure == "(no output)" {
-        String::new()
-    } else {
-        failure.to_string()
-    }
-}
-
-fn recent_tool_results(messages: &[Message], limit: usize) -> Vec<(String, String)> {
-    let mut results = Vec::new();
-
-    for idx in (0..messages.len()).rev() {
-        let message = &messages[idx];
-        if message.role != MessageRole::Tool {
-            continue;
-        }
-        let Some(tool_name) = resolve_tool_name(messages, idx) else {
-            continue;
-        };
-        results.push((tool_name.to_string(), message.content.clone()));
-        if results.len() >= limit {
-            break;
-        }
-    }
-
-    results
-}
-
-fn resolve_tool_name(messages: &[Message], tool_msg_index: usize) -> Option<&str> {
-    let tool_call_id = messages.get(tool_msg_index)?.tool_call_id.as_deref()?;
-
-    messages[..tool_msg_index].iter().rev().find_map(|message| {
-        if message.role != MessageRole::Assistant {
-            return None;
-        }
-        message.tool_calls.as_ref().and_then(|tool_calls| {
-            tool_calls
-                .iter()
-                .find(|tool_call| tool_call.id == tool_call_id)
-                .map(|tool_call| {
-                    crate::tools::dispatcher::logical_call(&tool_call.name, &tool_call.arguments).0
-                })
-        })
-    })
-}
-
-/// Outcome of `dispatch_shell_retry_recovery`. The caller branches on
-/// `(recovery.kind, decision)`:
-///
-///  - `(RetryLimit, Escalate)` → first spiral hit on a non-converging
-///    streak. Splice `recovery.content` (system-shaped instruction) into
-///    the latest Tool message and continue the loop so the LLM gets one
-///    iteration to produce a real user-facing summary.
-///  - `(RetryLimit, Exhausted)` → second spiral hit; the model already
-///    had its summary chance and ignored it. Terminate the turn with
-///    `recovery.content` as the assistant reply (the system-shaped string
-///    is at least better than another infinite loop).
-///  - `(DiffLikeSuccess | ValidationSuccess | UsefulSuccess, _)` →
-///    `recovery.content` is RAW shell output extracted from the
-///    spiraling noise. It IS useful as a user-facing reply; keep the
-///    original return-as-content path. Do NOT splice — that would
-///    mis-attribute older successful output to the latest shell call.
-pub(crate) struct ShellSpiralOutcome {
-    pub(crate) recovery: ShellRetryRecovery,
-    pub(crate) decision: LoopDecision,
-}
-
-/// Index of the most recent `MessageRole::User` message in `messages`,
-/// or `0` if there is no User message yet (e.g. early agent boot). The
-/// returned index marks the start of the current user turn — anything
-/// before it belongs to past turns and is OUT OF SCOPE for the
-/// shell-spiral detector.
-fn current_user_turn_start(messages: &[Message]) -> usize {
-    messages
-        .iter()
-        .enumerate()
-        .rev()
-        .find_map(|(idx, msg)| (msg.role == MessageRole::User).then_some(idx))
-        .unwrap_or(0)
-}
-
-/// Walk backward from the end of `messages` collecting names attached to
-/// the trailing run of Tool messages (the "latest tool batch"). Returns
-/// true if any of those names matches `target`. Returns false if the
-/// trailing run is empty (no Tool message at the tail) or none of the
-/// resolved names match.
-///
-/// Multi-tool batch awareness: the LLM can emit several tool calls in a
-/// single response (`[shell, read_file]`), and they are appended to
-/// messages as a contiguous run of Tool entries. Gating on only the
-/// LATEST one would suppress legitimate shell-spiral detection just
-/// because a non-shell tool happened to be appended last.
-fn latest_tool_batch_contains(messages: &[Message], target: &str) -> bool {
-    latest_tool_batch_index(messages, target).is_some()
-}
-
-/// Index of the most recent Tool message in the trailing batch whose
-/// resolved tool name is `target`, or `None` if the trailing batch
-/// contains no such Tool. Mirrors the walk in
-/// `latest_tool_batch_contains` but returns the index so callers can
-/// mutate that specific message.
-///
-/// Used by the spiral-recovery splice path: when a `[shell, read_file]`
-/// batch trips the detector, the recovery notice must overwrite the
-/// SHELL Tool's content, not whichever Tool happened to be appended
-/// last. Otherwise we mis-attribute the system-shaped instruction to
-/// `read_file` and silently drop the actual shell output that the
-/// notice is supposed to reference.
-fn latest_tool_batch_index(messages: &[Message], target: &str) -> Option<usize> {
-    for idx in (0..messages.len()).rev() {
-        let msg = &messages[idx];
-        if msg.role != MessageRole::Tool {
-            return None;
-        }
-        if resolve_tool_name(messages, idx) == Some(target) {
-            return Some(idx);
-        }
-    }
-    None
-}
-
-/// Sanitize the system-shaped `[SHELL RETRY LIMIT]` content for the
-/// terminal Exhausted path so the user-facing assistant reply isn't a
-/// raw LLM-instruction string. Strips the fixed prefix that
-/// `shell_retry_limit_message` prepends and wraps the latest shell
-/// output in a short user-readable framing.
-///
-/// Codex round-3 BLOCK: the prefix can NEST. After the Escalate splice
-/// overwrites a shell Tool's content with `[SHELL RETRY LIMIT] ... +
-/// original output`, a follow-up recovery wraps that already-prefixed
-/// content again, producing two layers of the system prefix. We strip
-/// recursively until no prefix remains so the user-facing assistant
-/// reply never leaks an inner `[SHELL RETRY LIMIT] ... Stop retrying
-/// shell ...` instruction.
-fn shell_retry_terminal_user_message(content: &str) -> String {
-    const PREFIX: &str = "[SHELL RETRY LIMIT] Repeated shell repair attempts did not converge. Stop retrying shell and summarize the blocker.\n\nLatest shell output:\n";
-    let mut tail = content;
-    while let Some(stripped) = tail.strip_prefix(PREFIX) {
-        tail = stripped;
-    }
-    if tail.trim().is_empty() {
-        "I tried multiple shell approaches but couldn't converge on an answer. Please rephrase or give me a more specific direction.".to_string()
-    } else {
-        format!(
-            "I tried multiple shell approaches but couldn't converge on an answer. Latest output:\n\n{tail}"
-        )
-    }
-}
-
 /// A tool that has already exhausted its own retries can mark the failure as
 /// terminal for the current user turn. If the model asks for it again, stop
 /// before execution even when it rewrites the arguments. This message is
@@ -3652,68 +3183,6 @@ fn terminal_tool_retry_message(tool_name: &str) -> String {
     format!(
         "The requested operation already exhausted its internal retries. I stopped a repeated '{tool_name}' call in this turn so you do not have to wait for the same work again. Please send a new message if you want to retry."
     )
-}
-
-fn is_useful_shell_output(content: &str) -> bool {
-    let trimmed = content.trim();
-    content.contains("Exit code: 0")
-        && !trimmed.is_empty()
-        && trimmed != "Exit code: 0"
-        && !trimmed.starts_with("(no output)")
-}
-
-fn is_successful_shell_output(content: &str) -> bool {
-    content.contains("Exit code: 0")
-}
-
-fn is_diff_like_shell_output(content: &str) -> bool {
-    is_useful_shell_output(content)
-        && (content.contains("diff --git")
-            || (content.contains("\n--- ") && content.contains("\n+++ "))
-            || content.contains("\n@@ "))
-}
-
-fn is_validation_like_shell_output(content: &str) -> bool {
-    is_useful_shell_output(content)
-        && [
-            "test result: ok",
-            "0 failed",
-            "All tests passed",
-            "BUILD SUCCESS",
-            "build succeeded",
-            "Tests passed",
-            "PASS ",
-            " passed in ",
-            " passing",
-        ]
-        .iter()
-        .any(|marker| content.contains(marker))
-}
-
-fn is_recoverable_non_diff_shell_output(content: &str) -> bool {
-    is_useful_shell_output(content) && content.lines().any(is_git_status_short_line)
-}
-
-fn is_git_status_short_line(line: &str) -> bool {
-    let line = line.trim_end();
-    let bytes = line.as_bytes();
-    if bytes.len() < 4 || !bytes[2].is_ascii_whitespace() {
-        return false;
-    }
-
-    let status = &line[..2];
-    let has_status = status.chars().any(|ch| ch != ' ');
-    let valid_status = status
-        .chars()
-        .all(|ch| matches!(ch, ' ' | 'M' | 'A' | 'D' | 'R' | 'C' | 'U' | '?' | '!'));
-    has_status && valid_status && !line[3..].trim().is_empty()
-}
-
-fn strip_success_exit_suffix(content: &str) -> String {
-    content
-        .strip_suffix("\n\nExit code: 0")
-        .unwrap_or(content)
-        .to_string()
 }
 
 fn push_max_tokens_continuation(messages: &mut Vec<Message>, response: &ChatResponse) {
@@ -3744,14 +3213,6 @@ fn response_with_max_token_fragments(
     let mut combined = response.clone();
     combined.content = Some(combined_parts.join("\n"));
     combined
-}
-
-fn shell_retry_limit_message(content: &str) -> String {
-    let latest_output =
-        octos_core::truncated_utf8(content.trim(), 1200, "\n... (shell output truncated)");
-    format!(
-        "[SHELL RETRY LIMIT] Repeated shell repair attempts did not converge. Stop retrying shell and summarize the blocker.\n\nLatest shell output:\n{latest_output}"
-    )
 }
 
 /// Build a `ChatConfig` from an `AgentConfig`, applying the optional
