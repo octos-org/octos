@@ -599,7 +599,7 @@ crates/
 - Prompt injection guard (`prompt_guard.rs`): 5 threat categories (SystemOverride, RoleConfusion, ToolCallInjection, SecretExtraction, InstructionInjection), 10 detection patterns. Sanitizes threats by wrapping in `[injection-blocked:...]`.
 
 ### Data Safety
-- Tool output sanitization (`sanitize.rs`): strips base64 data URIs, long hex strings (64+ chars), and **credential redaction** with 7 regex patterns covering OpenAI (`sk-...`), Anthropic (`sk-ant-...`), AWS (`AKIA...`), GitHub (`ghp_/gho_/ghs_/ghr_/github_pat_...`), GitLab (`glpat-...`), Bearer tokens, and generic `password`/`api_key` assignments
+- Tool output sanitization (`sanitize.rs`): strips base64 data URIs, long hex strings (64+ chars), and **credential redaction** through `octos_core::secret_redaction` in code-safe mode (`redact_secret_tokens_in_text`). It replaces with `[REDACTED]`: token shapes (OpenAI/Anthropic `sk-`, AWS `AKIA`/`ASIA` and secret keys, GitHub, GitLab, Slack, JWT), PEM private keys, URL passwords, cookies and `Authorization`/`Bearer` credentials. A `password`/`api_key`-style assignment is redacted when its value is a quoted literal or `NAME=value` env line of 8+ characters, or an unquoted value of 8+ characters that is all digits or mixes letters and digits; code such as `token: String` stays unchanged
 - UTF-8 safe truncation via `truncate_utf8()` across all tool outputs and email bodies
 - Session file collision prevention via percent-encoded filenames with hash suffix on truncation
 - Session files roll into 8 MiB segments and loads stop at `OCTOS_SESSION_LOAD_BUDGET_BYTES` (32 MiB), preventing OOM on oversized histories

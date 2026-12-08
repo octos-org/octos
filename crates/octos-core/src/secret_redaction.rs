@@ -173,9 +173,10 @@ pub fn redact_secrets_in_text(text: &str) -> Cow<'_, str> {
 /// Code-safe variant of [`redact_secrets_in_text`] for text a model reads or
 /// writes back verbatim (tool output, file content, transcripts). Token
 /// shapes, PEM blocks, URL passwords, cookies and bearer credentials are
-/// redacted as usual, but a `key = value` / `key: value` pair is redacted only
-/// when the value itself looks like a secret (letters and digits, no `.`,
-/// `::` or call), so source such as `token: String` or
+/// redacted as usual. A `key = value` / `key: value` pair is redacted when the
+/// value is a quoted literal or a `NAME=value` env line of 8+ characters, or
+/// an unquoted value of 8+ characters that is all digits or mixes letters and
+/// digits without `.`, `::` or a call. Source such as `token: String` or
 /// `password = os.environ["X"]` stays byte-identical.
 pub fn redact_secret_tokens_in_text(text: &str) -> Cow<'_, str> {
     let mut scanner = Scanner::new(text);
@@ -590,12 +591,19 @@ fn looks_like_opaque_token(token: &str) -> bool {
     (token.len() >= 12 && mixed_case) || token.len() >= 32
 }
 
-/// Code-safe `key = value` check: a literal secret mixes letters and digits
-/// and is not an expression (`config.api_key2`, `Foo::new1`).
-fn looks_like_secret_value(value: &str) -> bool {
+/// Code-safe `key = value` check. A quoted literal or env-file value only
+/// needs 8+ characters. An unquoted value is a secret when it is all digits,
+/// or mixes letters and digits without being an expression
+/// (`config.api_key2`, `Foo::new1`).
+fn looks_like_secret_value(value: &str, literal: bool) -> bool {
     let bytes = value.as_bytes();
-    value.len() >= 8
-        && bytes.iter().any(u8::is_ascii_digit)
+    if value.len() < 8 {
+        return false;
+    }
+    if literal || bytes.iter().all(u8::is_ascii_digit) {
+        return true;
+    }
+    bytes.iter().any(u8::is_ascii_digit)
         && bytes.iter().any(u8::is_ascii_alphabetic)
         && !value.contains('.')
         && !value.contains("::")
@@ -903,12 +911,12 @@ impl<'a> Scanner<'a> {
         }
         let len = self.bytes.len();
         let mut value_start = self.skip_auth_scheme(value_start, len);
-        let (start, end, resume) = 'span: {
+        let (start, end, resume, quoted) = 'span: {
             if let Some(vq) = self.quote_at(value_start) {
                 let content_start = value_start + vq.len();
                 if let Some(close) = self.find_closing_quote(content_start, vq) {
                     let start = self.skip_auth_scheme(content_start, close);
-                    break 'span (start, close, close + vq.len());
+                    break 'span (start, close, close + vq.len(), true);
                 }
                 value_start = self.skip_auth_scheme(content_start, len);
             }
@@ -925,7 +933,7 @@ impl<'a> Scanner<'a> {
             {
                 return None;
             }
-            (value_start, end, end)
+            (value_start, end, end, false)
         };
         let (start, end) = if basic_auth_flag {
             // Keep the user name visible; only the password half is secret.
@@ -937,10 +945,14 @@ impl<'a> Scanner<'a> {
         if is_exempt_secret_value(&self.text[start..end]) {
             return None;
         }
+        // A quoted literal or a shell/.env `NAME=value` line is never code, so
+        // only the length floor applies there.
+        let literal = quoted
+            || (quote.is_none() && is_env_name(key) && self.bytes.get(cursor) == Some(&b'='));
         if self.code_safe
             && kind == KeyKind::Secret
             && !basic_auth_flag
-            && !looks_like_secret_value(&self.text[start..end])
+            && !looks_like_secret_value(&self.text[start..end], literal)
         {
             return None;
         }
@@ -1115,5 +1127,54 @@ impl<'a> Scanner<'a> {
             return None;
         }
         Some(label_end + 5)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::redact_secret_tokens_in_text as redact;
+
+    #[test]
+    fn code_safe_mode_keeps_code_and_redacts_literal_secrets() {
+        let hex = "0123456789abcdef".repeat(4);
+        let unchanged = [
+            "let api_key = config.api_key.clone();".to_owned(),
+            "token: String,".to_owned(),
+            r#"password = os.environ["DB_PASSWORD"]"#.to_owned(),
+            "const token = await getToken();".to_owned(),
+            "api_key: Option<String>,".to_owned(),
+            "secret_key = settings.SECRET_KEY".to_owned(),
+            "auth: AuthConfig::default(),".to_owned(),
+            format!(r#"sha256 = "{hex}""#),
+            "fn token(&self) -> &str { &self.token }".to_owned(),
+            "password = new_password".to_owned(),
+        ];
+        for line in &unchanged {
+            assert_eq!(redact(line), line.as_str(), "must stay byte-identical");
+        }
+        let redacted = [
+            (format!("ADMIN_TOKEN={hex}"), "ADMIN_TOKEN=[REDACTED]"),
+            (
+                r#"api_key = "abcd12340099""#.to_owned(),
+                r#"api_key = "[REDACTED]""#,
+            ),
+            ("token: tok_live_1234567890".to_owned(), "token: [REDACTED]"),
+            (
+                "DB_PASSWORD=supersecretpassword".to_owned(),
+                "DB_PASSWORD=[REDACTED]",
+            ),
+            ("password=84629173".to_owned(), "password=[REDACTED]"),
+            (
+                r#"api_key = "abc123.def456""#.to_owned(),
+                r#"api_key = "[REDACTED]""#,
+            ),
+            (
+                r#"client_secret = "AbCdEfGhIjKlMnOp""#.to_owned(),
+                r#"client_secret = "[REDACTED]""#,
+            ),
+        ];
+        for (line, want) in &redacted {
+            assert_eq!(redact(line), *want, "{line}");
+        }
     }
 }
