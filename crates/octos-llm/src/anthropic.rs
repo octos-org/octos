@@ -51,14 +51,10 @@ const OFFICIAL_ANTHROPIC_BASE_URL: &str = "https://api.anthropic.com";
 impl AnthropicProvider {
     /// Create a new Anthropic provider.
     pub fn new(api_key: impl Into<String>, model: impl Into<String>) -> Self {
+        let (client, stream_client) = crate::provider::default_http_clients();
         Self {
-            client: crate::provider::build_http_client(
-                crate::provider::DEFAULT_LLM_TIMEOUT_SECS,
-                crate::provider::DEFAULT_LLM_CONNECT_TIMEOUT_SECS,
-            ),
-            stream_client: crate::provider::build_streaming_http_client(
-                crate::provider::DEFAULT_LLM_CONNECT_TIMEOUT_SECS,
-            ),
+            client,
+            stream_client,
             output_probe: Default::default(),
             api_key: SecretString::from(api_key.into()),
             model: model.into(),
@@ -89,8 +85,8 @@ impl AnthropicProvider {
     /// it never takes a total timeout, so a long streamed generation is not
     /// capped regardless of this value.
     pub fn with_http_timeout(mut self, timeout_secs: u64, connect_timeout_secs: u64) -> Self {
-        self.client = crate::provider::build_http_client(timeout_secs, connect_timeout_secs);
-        self.stream_client = crate::provider::build_streaming_http_client(connect_timeout_secs);
+        (self.client, self.stream_client) =
+            crate::provider::build_http_clients(timeout_secs, connect_timeout_secs);
         self
     }
 
@@ -120,6 +116,66 @@ impl AnthropicProvider {
     pub fn with_prompt_caching(mut self, enabled: bool) -> Self {
         self.prompt_caching = enabled;
         self
+    }
+
+    async fn send_request(
+        &self,
+        messages: &[Message],
+        tools: &[ToolSpec],
+        config: &ChatConfig,
+        streaming: bool,
+    ) -> Result<reqwest::Response> {
+        let max_tokens = self.output_budget(messages, tools, config).await;
+        let request = self.build_request(messages, tools, config, max_tokens);
+        let url = format!("{}/v1/messages", self.base_url);
+        let req =
+            if streaming {
+                let mut body = serde_json::to_value(&request).wrap_err_with(|| {
+                    self.operational_message(crate::provider::OperationalStage::SerializeRequest)
+                })?;
+                body.as_object_mut()
+                    .ok_or_else(|| {
+                        eyre::Report::msg(self.operational_message(
+                            crate::provider::OperationalStage::BuildRequestBody,
+                        ))
+                    })?
+                    .insert("stream".into(), true.into());
+                // Stream client: no total timeout, so a long healthy generation is not
+                // cut off. Stalls are bounded by the client's per-read timeout and the
+                // agent's stream-timeout guards (see build_streaming_http_client).
+                self.stream_client.post(url).json(&body)
+            } else {
+                self.client
+                    .post(url)
+                    .timeout(std::time::Duration::from_secs(
+                        crate::provider::DEFAULT_LLM_TIMEOUT_SECS,
+                    ))
+                    .json(&request)
+            };
+        let response = req
+            .header("x-api-key", self.api_key.expose_secret())
+            .header("anthropic-version", "2023-06-01")
+            .header("content-type", "application/json")
+            .send()
+            .await
+            .wrap_err_with(|| {
+                crate::provider::transport_error_message(
+                    streaming,
+                    &self.provider_label,
+                    &self.model,
+                    crate::provider::ApiStyle::AnthropicMessages,
+                )
+            })?;
+        if !response.status().is_success() {
+            return Err(crate::provider::response_http_error(
+                response,
+                &self.provider_label,
+                &self.model,
+                crate::provider::ApiStyle::AnthropicMessages,
+            )
+            .await);
+        }
+        Ok(response)
     }
 
     fn operational_message(&self, stage: crate::provider::OperationalStage) -> String {
@@ -400,49 +456,10 @@ impl LlmProvider for AnthropicProvider {
         tools: &[ToolSpec],
         config: &ChatConfig,
     ) -> Result<ChatResponse> {
-        let max_tokens = self.output_budget(messages, tools, config).await;
-        let request = self.build_request(messages, tools, config, max_tokens);
-
-        let response = self
-            .client
-            .post(format!("{}/v1/messages", self.base_url))
-            .header("x-api-key", self.api_key.expose_secret())
-            .header("anthropic-version", "2023-06-01")
-            .header("content-type", "application/json")
-            .timeout(std::time::Duration::from_secs(
-                crate::provider::DEFAULT_LLM_TIMEOUT_SECS,
-            ))
-            .json(&request)
-            .send()
-            .await
-            .wrap_err_with(|| {
-                crate::provider::transport_error_message(
-                    false,
-                    &self.provider_label,
-                    &self.model,
-                    crate::provider::ApiStyle::AnthropicMessages,
-                )
-            })?;
-
-        if !response.status().is_success() {
-            let status = response.status();
-            let retry_after = crate::error::LlmError::parse_retry_after_secs(response.headers());
-            let body = response.text().await.unwrap_or_default();
-            let body = crate::provider::truncate_error_body(&body);
-            return Err(crate::error::LlmError::from_status_with_label(
-                status.as_u16(),
-                &body,
-                format!("{}/{}", self.provider_label, self.model),
-            )
-            .with_retry_after(retry_after)
-            .with_api_style(crate::provider::ApiStyle::AnthropicMessages)
-            .into());
-        }
-
+        let response = self.send_request(messages, tools, config, false).await?;
         let api_response: AnthropicResponse = response.json().await.wrap_err_with(|| {
             self.operational_message(crate::provider::OperationalStage::ParseResponse)
         })?;
-
         Ok(anthropic_response_to_chat_response(api_response))
     }
 
@@ -452,62 +469,11 @@ impl LlmProvider for AnthropicProvider {
         tools: &[ToolSpec],
         config: &ChatConfig,
     ) -> Result<ChatStream> {
-        let max_tokens = self.output_budget(messages, tools, config).await;
-        let request = self.build_request(messages, tools, config, max_tokens);
-
-        let mut body = serde_json::to_value(&request).wrap_err_with(|| {
-            self.operational_message(crate::provider::OperationalStage::SerializeRequest)
-        })?;
-        body.as_object_mut()
-            .ok_or_else(|| {
-                eyre::Report::msg(
-                    self.operational_message(crate::provider::OperationalStage::BuildRequestBody),
-                )
-            })?
-            .insert("stream".into(), true.into());
-
-        // Stream client: no total timeout, so a long healthy generation is not
-        // cut off. Stalls are bounded by the client's per-read timeout and the
-        // agent's stream-timeout guards (see build_streaming_http_client).
-        let response = self
-            .stream_client
-            .post(format!("{}/v1/messages", self.base_url))
-            .header("x-api-key", self.api_key.expose_secret())
-            .header("anthropic-version", "2023-06-01")
-            .header("content-type", "application/json")
-            .json(&body)
-            .send()
-            .await
-            .wrap_err_with(|| {
-                crate::provider::transport_error_message(
-                    true,
-                    &self.provider_label,
-                    &self.model,
-                    crate::provider::ApiStyle::AnthropicMessages,
-                )
-            })?;
-
-        if !response.status().is_success() {
-            let status = response.status();
-            let retry_after = crate::error::LlmError::parse_retry_after_secs(response.headers());
-            let text = response.text().await.unwrap_or_default();
-            let body = crate::provider::truncate_error_body(&text);
-            return Err(crate::error::LlmError::from_status_with_label(
-                status.as_u16(),
-                &body,
-                format!("{}/{}", self.provider_label, self.model),
-            )
-            .with_retry_after(retry_after)
-            .with_api_style(crate::provider::ApiStyle::AnthropicMessages)
-            .into());
-        }
-
+        let response = self.send_request(messages, tools, config, true).await?;
         let sse_stream = crate::sse::parse_sse_response(response);
-        let state = AnthropicStreamState::default();
         let event_stream = sse_stream
-            .scan(state, |state, event| {
-                let events = map_anthropic_sse(state, &event);
-                futures::future::ready(Some(events))
+            .scan(AnthropicStreamState::default(), |state, event| {
+                futures::future::ready(Some(map_anthropic_sse(state, &event)))
             })
             .flat_map(futures::stream::iter);
 
@@ -1127,7 +1093,7 @@ fn build_anthropic_content(
         if non_image.is_empty() && videos.is_empty() {
             return AnthropicContent::Text(msg.content.clone());
         }
-        if non_image.is_empty() {
+        let note = if non_image.is_empty() {
             let names: Vec<String> = videos
                 .iter()
                 .map(|p| {
@@ -1137,39 +1103,29 @@ fn build_anthropic_content(
                         .unwrap_or_else(|| (*p).clone())
                 })
                 .collect();
-            let note = format!(
+            format!(
                 "[video attachments this model cannot view: {}. Say so if asked about them; do not guess their contents.]",
                 names.join(", ")
-            );
-            let text = if msg.content.is_empty() {
-                note
-            } else {
-                format!("{}\n{note}", msg.content)
-            };
-            return AnthropicContent::Text(text);
-        }
-        // Mini5 2026-05-12: the prior note ("Use read_file to access them.")
-        // caused DeepSeek/Anthropic to refuse paths under /private/var/...
-        // because the LLM compared them to its declared workspace root and
-        // assumed the file was off-limits. The phrasing here makes the
-        // authorization explicit so the model goes straight to `read_file`
-        // instead of attempting a `shell cp` workaround.
-        let note = format!(
-            "[user-uploaded files: {}. These are authenticated attachments — \
-             call read_file with this exact path. The path is whitelisted \
-             even if it lies outside the workspace root.]",
-            non_image
-                .iter()
-                .map(|p| p.as_str())
-                .collect::<Vec<_>>()
-                .join(", ")
-        );
-        let text = if msg.content.is_empty() {
-            note
+            )
         } else {
-            format!("{}\n{note}", msg.content)
+            // Mini5 2026-05-12: the prior note ("Use read_file to access them.")
+            // caused DeepSeek/Anthropic to refuse paths under /private/var/...
+            // because the LLM compared them to its declared workspace root and
+            // assumed the file was off-limits. The phrasing here makes the
+            // authorization explicit so the model goes straight to `read_file`
+            // instead of attempting a `shell cp` workaround.
+            format!(
+                "[user-uploaded files: {}. These are authenticated attachments — \
+                 call read_file with this exact path. The path is whitelisted \
+                 even if it lies outside the workspace root.]",
+                non_image
+                    .iter()
+                    .map(|p| p.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )
         };
-        return AnthropicContent::Text(text);
+        return AnthropicContent::Text(crate::tool_media::with_note(&msg.content, Some(&note)));
     }
 
     let mut parts = Vec::new();

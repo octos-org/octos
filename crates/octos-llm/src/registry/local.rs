@@ -3,10 +3,9 @@ use std::sync::Arc;
 use eyre::Result;
 
 use crate::local_context_probe::LocalContextProbe;
-use crate::openai::OpenAIProvider;
 use crate::provider::LlmProvider;
 
-use super::{CreateParams, ProviderEntry};
+use super::{CreateParams, ProviderEntry, build_openai_provider};
 
 use crate::local_discovery::{DEFAULT_BASE_URL, PLACEHOLDER_MODEL};
 
@@ -57,15 +56,14 @@ fn create(p: CreateParams) -> Result<Arc<dyn LlmProvider>> {
     // before the placeholder default.
     let probe_key = p.api_key.clone();
     let key = p.api_key.unwrap_or_else(|| "no-key".into());
-    let mut provider = OpenAIProvider::new(&key, &model)
-        .with_provider_label("local")
-        .with_base_url(&url);
-    if let Some(hints) = p.model_hints {
-        provider = provider.with_hints(hints);
-    }
-    if let Some((t, c)) = http_timeout {
-        provider = provider.with_http_timeout(t, c);
-    }
+    let provider = build_openai_provider(
+        Some("local"),
+        &key,
+        &model,
+        Some(&url),
+        p.model_hints,
+        http_timeout,
+    );
     // The catalog row for this family is a guess (the operator's server was
     // not running at registration time); the running server knows its real
     // window. The probe wrapper asks it and corrects the budget — see

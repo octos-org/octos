@@ -8,7 +8,7 @@ use std::sync::{Arc, OnceLock};
 
 use eyre::Result;
 
-use crate::openai::ModelHints;
+use crate::openai::{ModelHints, OpenAIProvider};
 use crate::provider::LlmProvider;
 
 // ── Family defaults, from the catalog ───────────────────────────────────────
@@ -68,28 +68,128 @@ pub(crate) fn catalog_default_model(family: &str) -> Option<&'static str> {
 // ── Provider sub-modules ────────────────────────────────────────────────────
 
 mod anthropic;
-mod dashscope;
-mod deepseek;
 mod gemini;
-mod groq;
 mod local;
-mod minimax;
-mod minimax_cn;
-mod minimax_coding;
-mod moonshot;
-mod moonshot_coding;
-mod nvidia;
 mod oasp;
 mod ollama;
 mod openai;
 mod openrouter;
-mod orcarouter;
 pub(crate) mod r9s;
 mod vertex;
 mod vllm;
-pub(crate) mod zai;
-pub(crate) mod zai_coding;
-mod zhipu;
+
+// ── Shared construction helpers ─────────────────────────────────────────────
+
+pub(super) fn require_key(api_key: Option<String>, msg: &str) -> Result<String> {
+    api_key.ok_or_else(|| eyre::eyre!("{msg}"))
+}
+
+pub(super) fn resolve_model(family: &str, model: Option<String>) -> Result<String> {
+    model
+        .or_else(|| catalog_default_model(family).map(str::to_string))
+        .ok_or_else(|| {
+            eyre::eyre!(
+                "{family}: no model given and the catalog declares no default for this family"
+            )
+        })
+}
+
+pub(super) fn build_openai_provider(
+    label: Option<&str>,
+    key: &str,
+    model: &str,
+    url: Option<&str>,
+    hints: Option<ModelHints>,
+    http_timeout: Option<(u64, u64)>,
+) -> OpenAIProvider {
+    let mut provider = OpenAIProvider::new(key, model);
+    if let Some(label) = label {
+        provider = provider.with_provider_label(label);
+    }
+    if let Some(url) = url {
+        provider = provider.with_base_url(url);
+    }
+    if let Some(hints) = hints {
+        provider = provider.with_hints(hints);
+    }
+    if let Some((t, c)) = http_timeout {
+        provider = provider.with_http_timeout(t, c);
+    }
+    provider
+}
+
+fn create_openai_compat(
+    name: &str,
+    default_url: &str,
+    missing_key_msg: &str,
+    default_hints: Option<fn(&str) -> ModelHints>,
+    p: CreateParams,
+) -> Result<Arc<dyn LlmProvider>> {
+    let http_timeout = p.http_timeout();
+    let key = require_key(p.api_key, missing_key_msg)?;
+    let model = resolve_model(name, p.model)?;
+    let url = p.base_url.unwrap_or_else(|| default_url.into());
+    let hints = p
+        .model_hints
+        .or_else(|| default_hints.map(|detect| detect(&model)));
+    Ok(Arc::new(build_openai_provider(
+        Some(name),
+        &key,
+        &model,
+        Some(&url),
+        hints,
+        http_timeout,
+    )))
+}
+
+macro_rules! openai_compat_entry {
+    (
+        name: $name:expr,
+        aliases: $aliases:expr,
+        api_key_env: $env:expr,
+        key_env_aliases: $key_aliases:expr,
+        default_base_url: $url:expr,
+        detect_patterns: $detect:expr,
+        missing_key: $missing:expr
+        $(, default_hints: $hints_fn:expr)? $(,)?
+    ) => {
+        ProviderEntry {
+            name: $name,
+            aliases: $aliases,
+            api_key_env: Some($env),
+            key_env_aliases: $key_aliases,
+            default_base_url: Some($url),
+            requires_api_key: true,
+            requires_base_url: false,
+            requires_model: false,
+            detect_patterns: $detect,
+            model_discovery: crate::discovery::OPENAI_MODELS,
+            model_discovery_for_model: None,
+            create: |p| {
+                let default_hints: Option<fn(&str) -> ModelHints> = None $(.or(Some($hints_fn)))?;
+                create_openai_compat($name, $url, $missing, default_hints, p)
+            },
+        }
+    };
+}
+
+/// Z.AI's Anthropic-compatible root, served only to routes that set
+/// `api_type: "anthropic"` (see [`anthropic_api_type_default_root`]).
+const ZAI_ANTHROPIC_ROOT: &str = "https://api.z.ai/api/anthropic";
+
+fn orcarouter_default_hints(model: &str) -> ModelHints {
+    // #2219 review — hints must be derived from the UPSTREAM model name
+    // (`gpt-5`), not the full provider-prefixed id (`openai/gpt-5`).
+    ModelHints::detect(model.rsplit('/').next().unwrap_or(model))
+}
+
+fn zai_coding_default_hints(model: &str) -> ModelHints {
+    // GLM Coding Plan rejects non-text content parts with code 1210;
+    // explicit route overrides still win via `p.model_hints`.
+    let mut hints = ModelHints::detect(model);
+    hints.lacks_vision = true;
+    hints
+}
 
 // ── Public types ────────────────────────────────────────────────────────────
 
@@ -201,23 +301,132 @@ static ALL: &[ProviderEntry] = &[
     vertex::ENTRY,
     r9s::ENTRY,
     openrouter::ENTRY,
-    orcarouter::ENTRY,
-    deepseek::ENTRY,
-    groq::ENTRY,
+    // #2219 — OrcaRouter: OpenAI-compatible aggregator (`openai/…`, `anthropic/…`).
+    openai_compat_entry! {
+        name: "orcarouter",
+        aliases: &[],
+        api_key_env: "ORCAROUTER_API_KEY",
+        key_env_aliases: &[],
+        default_base_url: "https://api.orcarouter.ai/v1",
+        detect_patterns: &[],
+        missing_key: "ORCAROUTER_API_KEY not set",
+        default_hints: orcarouter_default_hints,
+    },
+    openai_compat_entry! {
+        name: "deepseek",
+        aliases: &[],
+        api_key_env: "DEEPSEEK_API_KEY",
+        key_env_aliases: &[],
+        default_base_url: "https://api.deepseek.com/v1",
+        detect_patterns: &["deepseek"],
+        missing_key: "DEEPSEEK_API_KEY not set",
+    },
+    openai_compat_entry! {
+        name: "groq",
+        aliases: &[],
+        api_key_env: "GROQ_API_KEY",
+        key_env_aliases: &[],
+        default_base_url: "https://api.groq.com/openai/v1",
+        detect_patterns: &["llama", "mixtral"],
+        missing_key: "GROQ_API_KEY not set",
+    },
     // Coding-plan families FIRST so an explicit `moonshot-coding` / `zai-coding`
     // resolves to the coding endpoint before the base family's name/aliases.
-    moonshot_coding::ENTRY,
-    moonshot::ENTRY,
-    dashscope::ENTRY,
+    openai_compat_entry! {
+        name: "moonshot-coding",
+        aliases: &["kimi-coding"],
+        api_key_env: "KIMI_CODING_API_KEY",
+        key_env_aliases: &["KIMI_API_KEY", "MOONSHOT_API_KEY"],
+        default_base_url: "https://api.kimi.com/coding/v1",
+        detect_patterns: &[],
+        missing_key: "KIMI_CODING_API_KEY (Kimi coding plan) not set",
+    },
+    openai_compat_entry! {
+        name: "moonshot",
+        aliases: &["kimi"],
+        api_key_env: "MOONSHOT_API_KEY",
+        key_env_aliases: &["KIMI_API_KEY"],
+        default_base_url: "https://api.moonshot.ai/v1",
+        detect_patterns: &["kimi", "moonshot"],
+        missing_key: "MOONSHOT_API_KEY not set",
+    },
+    openai_compat_entry! {
+        name: "dashscope",
+        aliases: &["qwen"],
+        api_key_env: "DASHSCOPE_API_KEY",
+        key_env_aliases: &[],
+        default_base_url: "https://dashscope.aliyuncs.com/compatible-mode/v1",
+        detect_patterns: &["qwen"],
+        missing_key: "DASHSCOPE_API_KEY not set",
+    },
     // Region-variant families FIRST so an explicit `minimax-cn` resolves to
     // the China endpoint before the base family's name/aliases.
-    minimax_cn::ENTRY,
-    minimax_coding::ENTRY,
-    minimax::ENTRY,
-    zai_coding::ENTRY,
-    zhipu::ENTRY,
-    zai::ENTRY,
-    nvidia::ENTRY,
+    openai_compat_entry! {
+        name: "minimax-cn",
+        aliases: &["minimaxi"],
+        api_key_env: "MINIMAX_CN_API_KEY",
+        key_env_aliases: &["MINIMAX_API_KEY"],
+        default_base_url: "https://api.minimaxi.com/v1",
+        detect_patterns: &[],
+        missing_key: "MINIMAX_CN_API_KEY (MiniMax China) not set",
+    },
+    openai_compat_entry! {
+        name: "minimax-coding",
+        aliases: &["minimax-m-plan", "minimax-token-plan"],
+        api_key_env: "MINIMAX_CODING_API_KEY",
+        key_env_aliases: &[],
+        default_base_url: "https://api.minimax.io/v1",
+        detect_patterns: &[],
+        missing_key: "MINIMAX_CODING_API_KEY (MiniMax M Plan Subscription Key) not set",
+    },
+    openai_compat_entry! {
+        name: "minimax",
+        aliases: &[],
+        api_key_env: "MINIMAX_API_KEY",
+        key_env_aliases: &[],
+        default_base_url: "https://api.minimax.io/v1",
+        detect_patterns: &["minimax"],
+        missing_key: "MINIMAX_API_KEY not set",
+    },
+    // Z.AI GLM Coding Plan (versioned `.../v4` OpenAI-compatible root for implicit caching).
+    openai_compat_entry! {
+        name: "zai-coding",
+        aliases: &["z.ai-coding", "glm-coding"],
+        api_key_env: "ZAI_CODING_API_KEY",
+        key_env_aliases: &["ZAI_API_KEY"],
+        default_base_url: "https://api.z.ai/api/coding/paas/v4",
+        detect_patterns: &[],
+        missing_key: "ZAI_CODING_API_KEY (Z.AI GLM coding plan) not set",
+        default_hints: zai_coding_default_hints,
+    },
+    openai_compat_entry! {
+        name: "zhipu",
+        aliases: &["glm"],
+        api_key_env: "ZHIPU_API_KEY",
+        key_env_aliases: &[],
+        default_base_url: "https://open.bigmodel.cn/api/paas/v4",
+        detect_patterns: &["glm"],
+        missing_key: "ZHIPU_API_KEY not set",
+    },
+    // Z.AI general pay-as-you-go OpenAI-compatible root (`.../v4`).
+    openai_compat_entry! {
+        name: "zai",
+        aliases: &["z.ai"],
+        api_key_env: "ZAI_API_KEY",
+        key_env_aliases: &[],
+        default_base_url: "https://api.z.ai/api/paas/v4",
+        detect_patterns: &[],
+        missing_key: "ZAI_API_KEY not set",
+    },
+    openai_compat_entry! {
+        name: "nvidia",
+        aliases: &["nim"],
+        api_key_env: "NVIDIA_API_KEY",
+        key_env_aliases: &[],
+        default_base_url: "https://integrate.api.nvidia.com/v1",
+        detect_patterns: &[],
+        missing_key: "NVIDIA_API_KEY not set",
+    },
     ollama::ENTRY,
     vllm::ENTRY,
     oasp::ENTRY,
@@ -244,7 +453,7 @@ pub fn lookup(name: &str) -> Option<&'static ProviderEntry> {
 /// instead of posting `/v1/messages` to the OpenAI root.
 pub fn anthropic_api_type_default_root(entry: &ProviderEntry) -> Option<&'static str> {
     match entry.name {
-        "zai" | "zai-coding" => Some(zai::ANTHROPIC_ROOT),
+        "zai" | "zai-coding" => Some(ZAI_ANTHROPIC_ROOT),
         _ => entry.default_base_url,
     }
 }

@@ -5,7 +5,7 @@ use eyre::Result;
 use crate::gemini::GeminiProvider;
 use crate::provider::LlmProvider;
 
-use super::{CreateParams, ProviderEntry};
+use super::{CreateParams, ProviderEntry, require_key, resolve_model};
 
 pub const ENTRY: ProviderEntry = ProviderEntry {
     name: "gemini",
@@ -24,18 +24,8 @@ pub const ENTRY: ProviderEntry = ProviderEntry {
 
 fn create(p: CreateParams) -> Result<Arc<dyn LlmProvider>> {
     let http_timeout = p.http_timeout();
-    let key = p
-        .api_key
-        .ok_or_else(|| eyre::eyre!("GEMINI_API_KEY not set"))?;
-    let model = p
-        .model
-        .or_else(|| ENTRY.default_model().map(str::to_string))
-        .ok_or_else(|| {
-            eyre::eyre!(
-                "{}: no model given and the catalog declares no default for this family",
-                ENTRY.name
-            )
-        })?;
+    let key = require_key(p.api_key, "GEMINI_API_KEY not set")?;
+    let model = resolve_model(ENTRY.name, p.model)?;
     let mut provider = GeminiProvider::new(&key, &model);
     if let Some(url) = p.base_url {
         provider = provider.with_base_url(&url);
