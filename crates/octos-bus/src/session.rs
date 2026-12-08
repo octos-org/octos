@@ -2189,8 +2189,14 @@ impl SessionManager {
             &self.data_dir().join("users"),
             |file_path, base_key, topic| {
                 if skip_internal_topics && Self::is_internal_session_topic(topic) {
+                    // Skip child-* and *.tasks files BEFORE counting
+                    // lines: line counting opens every file, and on
+                    // user dirs with tens of thousands of spawn
+                    // children the cumulative I/O blocks the
+                    // /api/sessions handler for tens of seconds.
                     return;
                 }
+                // Reconstruct the full session key
                 let session_key = format_user_session_key(base_key, topic);
                 let count = Self::count_lines(&file_path);
                 if seen.insert(session_key.clone()) {
@@ -2739,6 +2745,9 @@ impl SessionManager {
             let Ok(modified) = meta.modified() else {
                 return;
             };
+            // Cheap meta-line read for lineage: buffered, bounded to the
+            // first 64KB — a sweep over many/large session files must not
+            // slurp whole transcripts just to peek at line one.
             let parent_key = read_session_meta_bounded(&path).and_then(|m| m.parent_key);
 
             let entry = by_key
@@ -2759,7 +2768,10 @@ impl SessionManager {
             }
         };
 
+        // Legacy flat layout: sessions/{encoded_full_key}.jsonl
         for_each_jsonl_in(&self.sessions_dir, |path, stem| {
+            // Truncated names carry a `_{16 hex}` suffix and cannot be
+            // decoded back to the real key.
             if Self::flat_stem_is_truncated(stem) {
                 tracing::warn!(
                     file = %path.display(),
@@ -2770,6 +2782,7 @@ impl SessionManager {
             record(Self::decode_filename(stem), path);
         });
 
+        // Canonical per-user layout: users/{base}/sessions/{topic}.jsonl
         for_each_user_session_jsonl(&self.data_dir().join("users"), |path, base, topic| {
             record(format_user_session_key(base, topic), path);
         });
@@ -2823,19 +2836,32 @@ impl SessionManager {
     /// fail-closed `None` on any miss.
     pub fn session_parent_key(data_dir: &Path, key: &SessionKey) -> Option<SessionKey> {
         let per_user = per_user_session_path(data_dir, key);
+        // Legacy flat files encode the WHOLE key, not the topic stem.
         let legacy = Self::session_path_static(&data_dir.join("sessions"), key);
+        // alan0x r2: merge like the canonical loader — a valid fork may
+        // carry lineage only in the flat copy (or vice versa).
         read_session_meta_bounded(&per_user)
             .and_then(|m| m.parent_key)
             .or_else(|| read_session_meta_bounded(&legacy).and_then(|m| m.parent_key))
             .map(SessionKey)
     }
 
+    /// The attachment paths the session's (rollback-folded) history
+    /// references — the media entries of its durable rows. T-0754 r2: the
+    /// fork child's download grant is limited to references it actually
+    /// inherited. Bounded read, fail-closed empty on any miss.
     pub fn session_media_references(data_dir: &Path, key: &SessionKey) -> Vec<InheritedMediaRef> {
         let mut references = Vec::new();
         for path in [
             per_user_session_path(data_dir, key),
             Self::session_path_static(&data_dir.join("sessions"), key),
         ] {
+            // T-0754 r5 (alan0x P1/P2): the grant comes from the server-owned
+            // `fork_inherited_media` meta list — written once at fork time —
+            // never from the child's mutable transcript. No scan, no 8 MiB
+            // question, no positional fill: later rows, rollbacks and
+            // truncation cannot move the boundary, and a legacy fork record
+            // without the field gets NO inherited grant.
             if let Some(meta) = read_session_meta(&path) {
                 references.extend(meta.fork_inherited_media);
             }
@@ -3205,10 +3231,13 @@ impl SessionManager {
             .cache
             .peek(&key.0)
             .ok_or_else(|| eyre::eyre!("session not in cache: {}", key))?;
+
+        // Build the full content string synchronously (no I/O)
         let meta = SessionMeta {
             session_key: key.0.clone(),
             ..SessionMeta::from_session(session)
         };
+        // The window rewrite needs the session across the blocking boundary.
         let snapshot = session.clone();
         let root = self.data_dir();
         let epoch = self
@@ -4831,14 +4860,24 @@ impl SessionManager {
         entries
     }
 
+    /// List all sessions belonging to a specific chat (base key without topic).
+    ///
+    /// Scans the sessions directory for files matching the base key or base key + topic suffix.
+    /// Returns entries sorted by updated_at descending (most recent first).
     pub(crate) fn list_sessions_for_chat(&self, base_key: &str) -> Vec<SessionListEntry> {
         Self::collect_session_list_entries(&self.sessions_dir, |name| {
             let decoded = Self::decode_filename(name);
+            // Check if this session belongs to the given base key
             let session_base = decoded.split('#').next().unwrap_or(&decoded);
             (session_base == base_key).then(|| decoded.split_once('#').map(|(_, t)| t.to_string()))
         })
     }
 
+    /// List sessions for a chat, merging per-user and legacy flat layouts.
+    ///
+    /// Scans `{data_dir}/users/{base_key}/sessions/` for JSONL files and
+    /// also includes any sessions from the legacy flat `{data_dir}/sessions/`
+    /// directory that aren't already present in the per-user layout.
     pub fn list_user_sessions(&self, base_key: &str) -> Vec<SessionListEntry> {
         let user_sessions_dir = user_sessions_dir(&self.data_dir(), base_key);
 
@@ -4848,6 +4887,7 @@ impl SessionManager {
             Vec::new()
         };
 
+        // Merge legacy flat layout sessions that don't exist in per-user dir
         let legacy = self.list_sessions_for_chat(base_key);
         let existing_topics: std::collections::HashSet<Option<String>> =
             entries.iter().map(|e| e.topic.clone()).collect();
@@ -4861,6 +4901,7 @@ impl SessionManager {
         entries
     }
 
+    /// Scan a sessions directory and return entries sorted by updated_at descending.
     fn scan_sessions_dir(dir: &Path) -> Vec<SessionListEntry> {
         Self::collect_session_list_entries(dir, |name| {
             Some(if name == "default" {
@@ -5003,8 +5044,15 @@ struct StoredActiveSessions {
     previous: std::collections::HashMap<String, String>,
 }
 
+/// Per-process counter for unique active-session-store temp-file names
+/// (same collision argument as `REWRITE_TMP_COUNTER` above, for the
+/// `active_sessions.json` rewrite in `ActiveSessionStore::save`).
 static ACTIVE_SESSIONS_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
+/// Move a corrupt active-session store aside so the next save cannot
+/// overwrite it. Best-effort: if the rename fails we have still logged the
+/// corruption, and leaving the file in place is no worse than the pre-#2013
+/// behaviour.
 fn quarantine_active_session_store(path: &Path) {
     quarantine_corrupt_store(
         path,
@@ -5060,11 +5108,15 @@ fn write_and_sync(path: &Path, json: &str) -> Result<()> {
     use std::io::Write as _;
     let mut file = std::fs::File::create(path)?;
     file.write_all(json.as_bytes())?;
+    // `flush()` on a std File is a no-op (no userspace buffer) — `sync_all` is
+    // what actually gets the bytes to stable storage.
     file.sync_all()?;
     Ok(())
 }
 
-/// fsync a directory so a rename into it is durable.
+/// fsync a directory so a rename into it is durable. Best-effort: on non-Unix
+/// std cannot open a directory for syncing, so the rename there is only as
+/// durable as the filesystem makes it (it stays atomic either way).
 fn fsync_dir(dir: &Path) {
     #[cfg(unix)]
     {
