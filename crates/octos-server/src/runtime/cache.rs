@@ -179,7 +179,7 @@ struct CacheEntry {
 
 impl CacheEntry {
     fn touch(&self, now_us: u64) {
-        self.last_used_us.store(now_us, Ordering::Relaxed);
+        self.last_used_us.fetch_max(now_us, Ordering::Relaxed);
     }
 
     fn last_used_us(&self) -> u64 {
@@ -298,7 +298,7 @@ impl CacheState {
 }
 
 enum ProbeOutcome {
-    Hit(Arc<SessionRuntime>, u64),
+    Hit(Arc<SessionRuntime>),
     StaleProfile,
     StaleEntry(Arc<SessionRuntime>),
     Miss,
@@ -623,7 +623,7 @@ impl SessionRuntimeCache {
                         || self.session_generation(&session_key) != permissions_epoch
                     {
                         entry.touch(elapsed_us(self.created_at));
-                        ProbeOutcome::Hit(Arc::clone(&entry.runtime), entry.estimated_bytes)
+                        ProbeOutcome::Hit(Arc::clone(&entry.runtime))
                     } else {
                         ProbeOutcome::StaleEntry(Arc::clone(&entry.runtime))
                     }
@@ -632,12 +632,11 @@ impl SessionRuntimeCache {
                 }
             };
             match probe {
-                ProbeOutcome::Hit(runtime, cached_bytes) => {
+                ProbeOutcome::Hit(runtime) => {
                     // Check app/chat bindings outside the cache lock so
                     // filesystem checks never stall concurrent readers.
                     if runtime.app_binding_is_current() && runtime.chat_binding_is_current() {
-                        self.refresh_entry_weight(&key, &runtime, cached_bytes)
-                            .await;
+                        self.refresh_entry_weight(&key, &runtime).await;
                         return Ok(runtime);
                     }
                     let mut guard = self.inner.write().await;
@@ -789,27 +788,30 @@ impl SessionRuntimeCache {
 
     /// Refresh a hit's transcript weight without holding the cache lock while
     /// waiting for the SessionManager lock (delete takes those in the opposite
-    /// order). If invalidation/replacement wins meanwhile, there is nothing to
-    /// update and the already-returned Arc remains valid outside the cache.
-    async fn refresh_entry_weight(
-        &self,
-        key: &CacheKey,
-        runtime: &Arc<SessionRuntime>,
-        cached_bytes: u64,
-    ) {
+    /// order). After measuring, confirm under the shared read lock whether the
+    /// live entry for this exact runtime actually changed weight before taking
+    /// the write lock; if invalidation/replacement wins meanwhile or the live
+    /// weight already matches, skip the write lock without risking stale-snapshot
+    /// under/over-accounting.
+    async fn refresh_entry_weight(&self, key: &CacheKey, runtime: &Arc<SessionRuntime>) {
         let transcript_bytes = {
             let sessions = runtime.sessions.lock().await;
             sessions.estimated_cached_transcript_bytes(&runtime.session_key)
         };
         let estimated_bytes = SESSION_RUNTIME_BASE_BYTES.saturating_add(transcript_bytes);
-        if estimated_bytes == cached_bytes {
-            return;
+        {
+            let guard = self.inner.read().await;
+            let needs_update = guard.get(key).is_some_and(|entry| {
+                Arc::ptr_eq(&entry.runtime, runtime) && entry.estimated_bytes != estimated_bytes
+            });
+            if !needs_update {
+                return;
+            }
         }
         let mut guard = self.inner.write().await;
-        if guard
-            .get(key)
-            .is_some_and(|entry| Arc::ptr_eq(&entry.runtime, runtime))
-        {
+        if guard.get(key).is_some_and(|entry| {
+            Arc::ptr_eq(&entry.runtime, runtime) && entry.estimated_bytes != estimated_bytes
+        }) {
             guard.update_weight(key, estimated_bytes);
             guard.evict_lru_until_within_budget(self.byte_budget);
         }
@@ -867,15 +869,14 @@ impl SessionRuntimeCache {
                 && entry.peer_permissions == peer_permissions
             {
                 entry.touch(now_us);
-                Some((Arc::clone(&entry.runtime), entry.estimated_bytes))
+                Some(Arc::clone(&entry.runtime))
             } else {
                 None
             }
         });
-        if let Some((canonical, cached_bytes)) = existing {
+        if let Some(canonical) = existing {
             drop(guard);
-            self.refresh_entry_weight(&key, &canonical, cached_bytes)
-                .await;
+            self.refresh_entry_weight(&key, &canonical).await;
             return canonical;
         }
 
@@ -1056,8 +1057,8 @@ impl SessionRuntimeCache {
     /// Returns how many cached entries were refreshed (0 when the Session is
     /// not cached, which needs no keep-alive).
     pub async fn keep_session_alive(&self, session: &SessionKey) -> usize {
-        let now_us = elapsed_us(self.created_at);
         let guard = self.inner.read().await;
+        let now_us = elapsed_us(self.created_at);
         let mut refreshed = 0usize;
         for (_, entry) in guard.iter().filter(|((_, key, _), _)| key == session) {
             entry.touch(now_us);
@@ -1102,8 +1103,8 @@ async fn background_sweep_loop(
         tokio::select! {
             _ = shutdown.notified() => break,
             _ = tokio::time::sleep(BACKGROUND_SWEEP_INTERVAL) => {
-                let now_us = elapsed_us(created_at);
                 let mut guard = inner.write().await;
+                let now_us = elapsed_us(created_at);
                 guard.retain(|_, entry| now_us.saturating_sub(entry.last_used_us()) < ttl_us);
                 let remaining_profiles: std::collections::HashSet<String> = guard
                     .entries
