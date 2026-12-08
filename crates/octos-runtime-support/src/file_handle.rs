@@ -149,45 +149,30 @@ pub fn resolve_workspace_file_handle(workspace_root: &Path, handle: &str) -> Opt
     canonicalize_under(workspace_root, &relative)
 }
 
-pub fn resolve_legacy_file_request(base_dir: &Path, raw: &str) -> Option<PathBuf> {
+fn resolve_absolute_in_roots(raw: &str, roots: &[&Path]) -> Option<PathBuf> {
     let candidate = Path::new(raw);
     if candidate.is_absolute() {
         let canonical = std::fs::canonicalize(candidate).ok()?;
-        let profile_root = canonical_root(base_dir);
-        let upload_root = canonical_root(&temp_upload_root());
-        if canonical.is_file()
-            && (canonical.starts_with(&profile_root) || canonical.starts_with(&upload_root))
-        {
-            return Some(canonical);
-        }
-        return None;
+        return (canonical.is_file()
+            && roots
+                .iter()
+                .any(|r| canonical.starts_with(canonical_root(r))))
+        .then_some(canonical);
     }
+    canonicalize_under(&temp_upload_root(), &safe_relative_path(raw)?)
+}
 
-    let relative = safe_relative_path(raw)?;
-    canonicalize_under(&temp_upload_root(), &relative)
+pub fn resolve_legacy_file_request(base_dir: &Path, raw: &str) -> Option<PathBuf> {
+    let upload_root = temp_upload_root();
+    resolve_absolute_in_roots(raw, &[base_dir, &upload_root])
 }
 
 pub fn resolve_upload_reference(raw: &str) -> Option<PathBuf> {
+    let upload_root = temp_upload_root();
     match decode_file_handle(raw) {
-        Some(FileHandleScope::TempUpload(relative)) => {
-            canonicalize_under(&temp_upload_root(), &relative)
-        }
-        Some(FileHandleScope::ProfileRelative(_)) => None,
-        Some(FileHandleScope::WorkspaceRelative(_)) => None,
-        None => {
-            let candidate = Path::new(raw);
-            if candidate.is_absolute() {
-                let canonical = std::fs::canonicalize(candidate).ok()?;
-                let upload_root = canonical_root(&temp_upload_root());
-                if canonical.is_file() && canonical.starts_with(&upload_root) {
-                    return Some(canonical);
-                }
-                return None;
-            }
-
-            let relative = safe_relative_path(raw)?;
-            canonicalize_under(&temp_upload_root(), &relative)
-        }
+        Some(FileHandleScope::TempUpload(relative)) => canonicalize_under(&upload_root, &relative),
+        Some(FileHandleScope::ProfileRelative(_) | FileHandleScope::WorkspaceRelative(_)) => None,
+        None => resolve_absolute_in_roots(raw, &[&upload_root]),
     }
 }
 
@@ -229,40 +214,31 @@ pub fn resolve_tool_path(
     profile_root: Option<&Path>,
     user_path: &str,
 ) -> Result<ResolvedToolPath, ToolPathError> {
+    let upload_root = temp_upload_root();
     // 1) Try decoding as a scoped file handle (up/... or pf/...).
-    match decode_file_handle(user_path) {
-        Some(FileHandleScope::TempUpload(relative)) => {
-            return canonicalize_under(&temp_upload_root(), &relative)
-                .map(|absolute| ResolvedToolPath {
-                    absolute,
-                    scope: ToolPathScope::UploadTmpdir,
-                })
-                .ok_or(ToolPathError::OutsideAllowedRoots);
-        }
-        Some(FileHandleScope::ProfileRelative(relative)) => {
-            let Some(profile_root) = profile_root else {
-                // A pf/... handle was supplied but the caller doesn't
-                // have a profile root to anchor it against. Surface as a
-                // decode-shaped failure so callers can fall back to
-                // their own legacy paths if any.
-                return Err(ToolPathError::DecodeFailed);
-            };
-            return canonicalize_under(profile_root, &relative)
-                .map(|absolute| ResolvedToolPath {
-                    absolute,
-                    scope: ToolPathScope::Profile,
-                })
-                .ok_or(ToolPathError::OutsideAllowedRoots);
-        }
-        Some(FileHandleScope::WorkspaceRelative(relative)) => {
-            return canonicalize_under(workspace_root, &relative)
-                .map(|absolute| ResolvedToolPath {
-                    absolute,
-                    scope: ToolPathScope::Workspace,
-                })
-                .ok_or(ToolPathError::OutsideAllowedRoots);
-        }
-        None => {}
+    if let Some(scope) = decode_file_handle(user_path) {
+        let (root, relative, tool_scope) = match scope {
+            FileHandleScope::TempUpload(rel) => {
+                (upload_root.as_path(), rel, ToolPathScope::UploadTmpdir)
+            }
+            // A pf/... handle supplied without a profile root to anchor it
+            // against surfaces as a decode-shaped failure so callers can
+            // fall back to their own legacy paths if any.
+            FileHandleScope::ProfileRelative(rel) => (
+                profile_root.ok_or(ToolPathError::DecodeFailed)?,
+                rel,
+                ToolPathScope::Profile,
+            ),
+            FileHandleScope::WorkspaceRelative(rel) => {
+                (workspace_root, rel, ToolPathScope::Workspace)
+            }
+        };
+        return canonicalize_under(root, &relative)
+            .map(|absolute| ResolvedToolPath {
+                absolute,
+                scope: tool_scope,
+            })
+            .ok_or(ToolPathError::OutsideAllowedRoots);
     }
 
     let candidate = Path::new(user_path);
@@ -270,27 +246,19 @@ pub fn resolve_tool_path(
     // 2) Absolute paths must lie inside an allowed root.
     if candidate.is_absolute() {
         let candidate_canon = canonicalize_lossy(candidate);
-        let upload_root_canon = canonical_root(&temp_upload_root());
-        if candidate_canon.starts_with(&upload_root_canon) {
-            return Ok(ResolvedToolPath {
-                absolute: candidate_canon,
-                scope: ToolPathScope::UploadTmpdir,
-            });
-        }
-        let workspace_canon = canonical_root(workspace_root);
-        if candidate_canon.starts_with(&workspace_canon) {
-            return Ok(ResolvedToolPath {
-                absolute: candidate_canon,
-                scope: ToolPathScope::Workspace,
-            });
-        }
-        if let Some(profile_root) = profile_root {
-            let profile_canon = canonical_root(profile_root);
-            if candidate_canon.starts_with(&profile_canon) {
-                return Ok(ResolvedToolPath {
-                    absolute: candidate_canon,
-                    scope: ToolPathScope::Profile,
-                });
+        let allowed = [
+            (Some(upload_root.as_path()), ToolPathScope::UploadTmpdir),
+            (Some(workspace_root), ToolPathScope::Workspace),
+            (profile_root, ToolPathScope::Profile),
+        ];
+        for (root, scope) in allowed {
+            if let Some(root) = root {
+                if candidate_canon.starts_with(canonical_root(root)) {
+                    return Ok(ResolvedToolPath {
+                        absolute: candidate_canon,
+                        scope,
+                    });
+                }
             }
         }
         return Err(ToolPathError::OutsideAllowedRoots);
@@ -377,35 +345,20 @@ fn normalize_lexical(path: &Path) -> PathBuf {
 /// up front makes the containment check honest (codex review round 4
 /// P2, 2026-05-13).
 fn canonicalize_lossy(path: &Path) -> PathBuf {
+    // Lexically collapse `..` and `.` BEFORE walking parents so an input like
+    // `/workspace/missing/../../secret.txt` never re-attaches `..` onto an
+    // existing ancestor.
+    //
     // Step 1: lexical normalisation — collapses `..` and `.` without
     // touching the filesystem. After this step the path has no `..`
     // components so `starts_with(allowed_root)` is an honest
     // containment check.
-    let normalised = normalize_lexical(path);
-    if let Ok(canon) = std::fs::canonicalize(&normalised) {
-        return canon;
-    }
-    // Step 2: walk parents to find the longest existing prefix and
-    // re-attach the remainder. The remainder cannot contain `..` (it
-    // was already collapsed in step 1) so the result is a real
-    // would-be on-disk location, not a traversal expression.
-    let mut existing: &Path = &normalised;
-    let mut suffix = PathBuf::new();
-    while let Some(parent) = existing.parent() {
-        if let Some(name) = existing.file_name() {
-            let mut next_suffix = PathBuf::from(name);
-            next_suffix.push(&suffix);
-            suffix = next_suffix;
-        }
-        existing = parent;
-        if let Ok(canon) = std::fs::canonicalize(existing) {
-            return canon.join(suffix);
-        }
-        if existing.as_os_str().is_empty() {
-            break;
-        }
-    }
-    normalised
+    // Step 2 (`session_scope::canonicalize_lossy`): walk parents to find
+    // the longest existing prefix and re-attach the remainder. The
+    // remainder cannot contain `..` (it was already collapsed in step 1)
+    // so the result is a real would-be on-disk location, not a traversal
+    // expression.
+    crate::session_scope::canonicalize_lossy(&normalize_lexical(path))
 }
 
 fn encode_scoped_handle(prefix: &str, relative: &Path, display_name: &str) -> Option<String> {

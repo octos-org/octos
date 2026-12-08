@@ -72,59 +72,35 @@ impl FleetKernelStore {
         request: WorktreeBindRequest,
         now_ms: u64,
     ) -> Result<BindWorktreeOutcome> {
-        ensure_key_safe(&[fleet_id, child_id, attempt_id])?;
-        let db = self.db.clone();
-        let fleet_id = fleet_id.to_string();
-        let child_id = child_id.to_string();
-        let attempt_id = attempt_id.to_string();
-        let held = self.io_gate.clone().lock_owned().await;
-        tokio::task::spawn_blocking(move || -> Result<BindWorktreeOutcome> {
-            let _held = held;
-            let wtx = db.begin_write()?;
-            let binding = {
-                let mut children = wtx.open_table(FLEET_CHILDREN)?;
-                let attempts = wtx.open_table(ATTEMPTS)?;
-                let fleets = wtx.open_table(FLEETS)?;
-                let Some((mut child, _, fleet)) = current_attempt(
-                    &children,
-                    &attempts,
-                    &fleets,
-                    &fleet_id,
-                    &child_id,
-                    &attempt_id,
-                    owner_epoch,
-                )?
-                else {
-                    return Ok(BindWorktreeOutcome::Superseded);
-                };
-
-                if let Some(existing) = child.worktree.as_ref() {
-                    if existing.generation == fleet.generation {
-                        return Ok(BindWorktreeOutcome::Bound(existing.clone()));
+        let out = self
+            .mutate_live_child(
+                "bind_worktree",
+                fleet_id,
+                child_id,
+                attempt_id,
+                owner_epoch,
+                now_ms,
+                move |child, fleet| {
+                    if let Some(existing) = child.worktree.as_ref() {
+                        if existing.generation == fleet.generation {
+                            return Ok(Some((existing.clone(), false)));
+                        }
                     }
-                }
-                let binding = WorktreeBinding {
-                    generation: fleet.generation,
-                    repo_root: request.repo_root,
-                    branch: request.branch,
-                    checkout: request.checkout,
-                    base_commit: request.base_commit,
-                    base_tree: request.base_tree,
-                    populated: false,
-                };
-                child.worktree = Some(binding.clone());
-                child.updated_at_ms = now_ms;
-                children.insert(
-                    child_key(&fleet_id, &child_id).as_str(),
-                    serde_json::to_string(&child)?.as_str(),
-                )?;
-                binding
-            };
-            wtx.commit()?;
-            Ok(BindWorktreeOutcome::Bound(binding))
-        })
-        .await
-        .wrap_err("join bind_worktree")?
+                    let binding = WorktreeBinding {
+                        generation: fleet.generation,
+                        repo_root: request.repo_root,
+                        branch: request.branch,
+                        checkout: request.checkout,
+                        base_commit: request.base_commit,
+                        base_tree: request.base_tree,
+                        populated: false,
+                    };
+                    child.worktree = Some(binding.clone());
+                    Ok(Some((binding, true)))
+                },
+            )
+            .await?;
+        Ok(out.map_or(BindWorktreeOutcome::Superseded, BindWorktreeOutcome::Bound))
     }
 
     /// Record that `checkout` now holds the task's tree: the worker finished
@@ -143,54 +119,34 @@ impl FleetKernelStore {
         checkout: &str,
         now_ms: u64,
     ) -> Result<CompleteOutcome> {
-        ensure_key_safe(&[fleet_id, child_id, attempt_id])?;
-        let db = self.db.clone();
-        let fleet_id = fleet_id.to_string();
-        let child_id = child_id.to_string();
-        let attempt_id = attempt_id.to_string();
+        let fleet_id_owned = fleet_id.to_string();
+        let child_id_owned = child_id.to_string();
         let checkout = checkout.to_string();
-        let held = self.io_gate.clone().lock_owned().await;
-        tokio::task::spawn_blocking(move || -> Result<CompleteOutcome> {
-            let _held = held;
-            let wtx = db.begin_write()?;
-            {
-                let mut children = wtx.open_table(FLEET_CHILDREN)?;
-                let attempts = wtx.open_table(ATTEMPTS)?;
-                let fleets = wtx.open_table(FLEETS)?;
-                let Some((mut child, _, fleet)) = current_attempt(
-                    &children,
-                    &attempts,
-                    &fleets,
-                    &fleet_id,
-                    &child_id,
-                    &attempt_id,
-                    owner_epoch,
-                )?
-                else {
-                    return Ok(CompleteOutcome::Superseded);
-                };
-                let generation = fleet.generation;
-                match child.worktree.as_mut() {
-                    Some(binding) if binding.generation == generation => {
-                        binding.checkout = checkout;
-                        binding.populated = true;
+        let out = self
+            .mutate_live_child(
+                "mark_worktree_populated",
+                fleet_id,
+                child_id,
+                attempt_id,
+                owner_epoch,
+                now_ms,
+                move |child, fleet| {
+                    let generation = fleet.generation;
+                    match child.worktree.as_mut() {
+                        Some(binding) if binding.generation == generation => {
+                            binding.checkout = checkout;
+                            binding.populated = true;
+                            Ok(Some(((), true)))
+                        }
+                        _ => bail!(
+                            "mark_worktree_populated: {fleet_id_owned}/{child_id_owned} has no worktree bound \
+                             for generation {generation}"
+                        ),
                     }
-                    _ => bail!(
-                        "mark_worktree_populated: {fleet_id}/{child_id} has no worktree bound \
-                         for generation {generation}"
-                    ),
-                }
-                child.updated_at_ms = now_ms;
-                children.insert(
-                    child_key(&fleet_id, &child_id).as_str(),
-                    serde_json::to_string(&child)?.as_str(),
-                )?;
-            }
-            wtx.commit()?;
-            Ok(CompleteOutcome::Completed)
-        })
-        .await
-        .wrap_err("join mark_worktree_populated")?
+                },
+            )
+            .await?;
+        Ok(out.map_or(CompleteOutcome::Superseded, |()| CompleteOutcome::Completed))
     }
 
     /// The outcome already committed for an exact run, if there is one.
@@ -241,65 +197,47 @@ impl FleetKernelStore {
         request: VerificationRequest,
         now_ms: u64,
     ) -> Result<BeginVerification> {
-        ensure_key_safe(&[fleet_id, child_id, attempt_id])?;
-        let db = self.db.clone();
-        let fleet_id = fleet_id.to_string();
-        let child_id = child_id.to_string();
-        let attempt_id = attempt_id.to_string();
+        let attempt_id_owned = attempt_id.to_string();
         let op_id = Uuid::new_v4().to_string();
-        let held = self.io_gate.clone().lock_owned().await;
-        tokio::task::spawn_blocking(move || -> Result<BeginVerification> {
-            let _held = held;
-            let wtx = db.begin_write()?;
-            let unknown_prior = {
-                let mut children = wtx.open_table(FLEET_CHILDREN)?;
-                let attempts = wtx.open_table(ATTEMPTS)?;
-                let fleets = wtx.open_table(FLEETS)?;
-                let Some((mut child, _, fleet)) = current_attempt(
-                    &children,
-                    &attempts,
-                    &fleets,
-                    &fleet_id,
-                    &child_id,
-                    &attempt_id,
-                    owner_epoch,
-                )?
-                else {
-                    return Ok(BeginVerification::Superseded);
-                };
-                let generation = fleet.generation;
-                let unknown_prior = child
-                    .verifications
-                    .iter()
-                    .filter(|r| r.is_run(generation, &request) && r.result.is_none())
-                    .count();
-                child.verifications.push(VerificationRecord {
-                    op_id: op_id.clone(),
-                    attempt_id: attempt_id.clone(),
-                    generation,
-                    phase: request.phase,
-                    criterion_id: request.criterion_id,
-                    command: request.command,
-                    commit: request.commit,
-                    tree_digest: request.tree_digest,
-                    started_at_ms: now_ms,
-                    result: None,
-                });
-                child.updated_at_ms = now_ms;
-                children.insert(
-                    child_key(&fleet_id, &child_id).as_str(),
-                    serde_json::to_string(&child)?.as_str(),
-                )?;
-                unknown_prior
-            };
-            wtx.commit()?;
-            Ok(BeginVerification::Run {
+        let op_id_for_cb = op_id.clone();
+        let out = self
+            .mutate_live_child(
+                "begin_verification",
+                fleet_id,
+                child_id,
+                attempt_id,
+                owner_epoch,
+                now_ms,
+                move |child, fleet| {
+                    let generation = fleet.generation;
+                    let unknown_prior = child
+                        .verifications
+                        .iter()
+                        .filter(|r| r.is_run(generation, &request) && r.result.is_none())
+                        .count();
+                    child.verifications.push(VerificationRecord {
+                        op_id: op_id_for_cb,
+                        attempt_id: attempt_id_owned,
+                        generation,
+                        phase: request.phase,
+                        criterion_id: request.criterion_id,
+                        command: request.command,
+                        commit: request.commit,
+                        tree_digest: request.tree_digest,
+                        started_at_ms: now_ms,
+                        result: None,
+                    });
+                    Ok(Some((unknown_prior, true)))
+                },
+            )
+            .await?;
+        Ok(match out {
+            Some(unknown_prior) => BeginVerification::Run {
                 op_id,
                 unknown_prior,
-            })
+            },
+            None => BeginVerification::Superseded,
         })
-        .await
-        .wrap_err("join begin_verification")?
     }
 
     /// Commit the outcome of the run recorded as `op_id`, returning the
@@ -319,59 +257,83 @@ impl FleetKernelStore {
         output_sha256: String,
         now_ms: u64,
     ) -> Result<Option<VerificationRecord>> {
-        ensure_key_safe(&[fleet_id, child_id, attempt_id])?;
-        let db = self.db.clone();
-        let fleet_id = fleet_id.to_string();
-        let child_id = child_id.to_string();
-        let attempt_id = attempt_id.to_string();
+        let attempt_id_owned = attempt_id.to_string();
         let op_id = op_id.to_string();
-        let held = self.io_gate.clone().lock_owned().await;
-        tokio::task::spawn_blocking(move || -> Result<Option<VerificationRecord>> {
-            let _held = held;
-            let wtx = db.begin_write()?;
-            let record = {
-                let mut children = wtx.open_table(FLEET_CHILDREN)?;
-                let attempts = wtx.open_table(ATTEMPTS)?;
-                let fleets = wtx.open_table(FLEETS)?;
-                let Some((mut child, _, _)) = current_attempt(
-                    &children,
-                    &attempts,
-                    &fleets,
-                    &fleet_id,
-                    &child_id,
-                    &attempt_id,
-                    owner_epoch,
-                )?
-                else {
-                    return Ok(None);
-                };
+        self.mutate_live_child(
+            "commit_verification",
+            fleet_id,
+            child_id,
+            attempt_id,
+            owner_epoch,
+            now_ms,
+            move |child, _| {
                 let Some(record) = child
                     .verifications
                     .iter_mut()
-                    .find(|r| r.op_id == op_id && r.attempt_id == attempt_id)
+                    .find(|r| r.op_id == op_id && r.attempt_id == attempt_id_owned)
                 else {
                     return Ok(None);
                 };
                 if record.result.is_some() {
-                    return Ok(Some(record.clone()));
+                    return Ok(Some((record.clone(), false)));
                 }
                 record.result = Some(VerificationResult {
                     exit_status,
                     output_sha256,
                     finished_at_ms: now_ms,
                 });
-                let record = record.clone();
-                child.updated_at_ms = now_ms;
-                children.insert(
-                    child_key(&fleet_id, &child_id).as_str(),
-                    serde_json::to_string(&child)?.as_str(),
-                )?;
-                record
+                Ok(Some((record.clone(), true)))
+            },
+        )
+        .await
+    }
+
+    async fn mutate_live_child<T: Send + 'static>(
+        &self,
+        op_name: &'static str,
+        fleet_id: &str,
+        child_id: &str,
+        attempt_id: &str,
+        owner_epoch: u64,
+        now_ms: u64,
+        f: impl FnOnce(&mut FleetChildRecord, &FleetRecord) -> Result<Option<(T, bool)>>
+        + Send
+        + 'static,
+    ) -> Result<Option<T>> {
+        ensure_key_safe(&[fleet_id, child_id, attempt_id])?;
+        let fleet_id = fleet_id.to_string();
+        let child_id = child_id.to_string();
+        let attempt_id = attempt_id.to_string();
+        self.with_write_txn(op_name, move |wtx| {
+            let mut children = wtx.open_table(FLEET_CHILDREN)?;
+            let attempts = wtx.open_table(ATTEMPTS)?;
+            let fleets = wtx.open_table(FLEETS)?;
+            let Some((mut child, _, fleet)) = current_attempt(
+                &children,
+                &attempts,
+                &fleets,
+                &fleet_id,
+                &child_id,
+                &attempt_id,
+                owner_epoch,
+            )?
+            else {
+                return Ok((None, false));
             };
-            wtx.commit()?;
-            Ok(Some(record))
+            match f(&mut child, &fleet)? {
+                Some((out, true)) => {
+                    child.updated_at_ms = now_ms;
+                    write_row(
+                        &mut children,
+                        child_key(&fleet_id, &child_id).as_str(),
+                        &child,
+                    )?;
+                    Ok((Some(out), true))
+                }
+                Some((out, false)) => Ok((Some(out), false)),
+                None => Ok((None, false)),
+            }
         })
         .await
-        .wrap_err("join commit_verification")?
     }
 }
