@@ -8,10 +8,14 @@ description = "Peer collaboration and host-routed app tools for octos"
 
 [dependencies]
 octos-agent = { workspace = true }
+octos-core = { workspace = true }
 async-trait = { workspace = true }
 eyre = { workspace = true }
+futures = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+sha2 = { workspace = true }
+tokio = { workspace = true }
 
 [lints]
 workspace = true

@@ -925,15 +925,7 @@ pub mod memory_load;
 pub mod memory_note;
 pub mod memory_search;
 pub mod message;
-pub mod peer_close;
-pub mod peer_fork;
-pub mod peer_gather;
-pub mod peer_handoff;
 pub mod peer_host_tool;
-pub mod peer_list;
-pub mod peer_reopen;
-pub mod peer_respond;
-pub mod peer_send_input;
 pub mod read_file;
 pub mod read_task_output;
 pub mod recall;
@@ -991,26 +983,9 @@ pub use memory_load::MemoryLoadTool;
 pub use memory_note::MemoryNoteTool;
 pub use memory_search::MemorySearchTool;
 pub use message::MessageTool;
-pub use peer_close::{PeerCloseCallback, PeerCloseTool};
-pub use peer_fork::PeerForkTool;
-pub use peer_gather::{PeerGatherCallback, PeerGatherTool};
-mod peer_publish;
-pub use peer_handoff::{
-    PeerHandoffCallback, PeerHandoffRequest, PeerHandoffStaged, PeerHandoffTool,
-};
 pub use peer_host_tool::{
     HostRoutedTool, HostToolAudit, HostToolCall, HostToolCallOutcome, HostToolCaller,
     HostToolConfirm, HostToolDecl, HostToolRisk, HostToolRouter, OccurrenceClaim,
-};
-pub use peer_list::{PeerListCallback, PeerListTool};
-pub use peer_publish::PeerPublishTool;
-pub use peer_reopen::PeerReopenTool;
-pub use peer_respond::{
-    PeerRespondAnswer, PeerRespondCallback, PeerRespondRequest, PeerRespondTool,
-};
-pub use peer_send_input::{
-    PeerSendInputAnswerCallback, PeerSendInputCallback, PeerSendInputDelivery,
-    PeerSendInputRefusal, PeerSendInputRequest, PeerSendInputTool,
 };
 pub use read_file::ReadFileTool;
 pub use read_task_output::ReadTaskOutputTool;

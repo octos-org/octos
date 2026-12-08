@@ -215,10 +215,10 @@ impl PeerSendInputEnqueueOutcome {
     pub(crate) fn into_callback_result(
         self,
         slug: &str,
-    ) -> Result<octos_agent::PeerSendInputDelivery, String> {
+    ) -> Result<octos_ext_peers::PeerSendInputDelivery, String> {
         match self {
-            Self::Queued => Ok(octos_agent::PeerSendInputDelivery::Queued),
-            Self::Duplicate => Ok(octos_agent::PeerSendInputDelivery::AlreadyQueued),
+            Self::Queued => Ok(octos_ext_peers::PeerSendInputDelivery::Queued),
+            Self::Duplicate => Ok(octos_ext_peers::PeerSendInputDelivery::AlreadyQueued),
             Self::PersistFailed => Err(format!(
                 "failed to durably queue input for peer '{slug}' (storage write \
                  error) — the injection was not delivered; try again"

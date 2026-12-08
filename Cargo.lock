@@ -6078,9 +6078,13 @@ version = "2.1.0"
 dependencies = [
  "async-trait",
  "eyre",
+ "futures",
  "octos-agent",
+ "octos-core",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
+ "tokio",
 ]
 
 [[package]]

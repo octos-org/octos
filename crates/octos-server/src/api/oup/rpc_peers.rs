@@ -1593,10 +1593,10 @@ pub(super) fn deliver_peer_send_input(
     peers_root: &Path,
     origin_session: &str,
     turn_id: &TurnId,
-    req: octos_agent::PeerSendInputRequest,
+    req: octos_ext_peers::PeerSendInputRequest,
     input_scope: Option<std::sync::Arc<octos_runtime_support::SessionScope>>,
     caller_connection: u64,
-) -> Result<octos_agent::PeerSendInputDelivery, String> {
+) -> Result<octos_ext_peers::PeerSendInputDelivery, String> {
     // Resolve the identifier (peer NAME or slug) to the actual
     // slug BEFORE any auth / path / wire op — names are the
     // primary address. Unknown identifier → a clear error.
@@ -1684,12 +1684,12 @@ pub(super) fn deliver_peer_send_input(
             &req.message,
         )?;
         if delivery == crate::peers::host_tools::PeerInputDelivery::AlreadySent {
-            return Ok(octos_agent::PeerSendInputDelivery::AlreadyQueued);
+            return Ok(octos_ext_peers::PeerSendInputDelivery::AlreadyQueued);
         }
         if let Some(dir) = staged_peer_dir(peers_root, &slug) {
             crate::peers::record_peer_brief(&dir, &req.message);
         }
-        return Ok(octos_agent::PeerSendInputDelivery::Queued);
+        return Ok(octos_ext_peers::PeerSendInputDelivery::Queued);
     }
     // Record the instruction as a numbered round (#2026), once,
     // BEFORE the path split so BOTH delivery routes (gateway
@@ -1731,7 +1731,7 @@ pub(super) fn deliver_peer_send_input(
         };
         return tx
             .try_send(actor_msg)
-            .map(|()| octos_agent::PeerSendInputDelivery::Queued)
+            .map(|()| octos_ext_peers::PeerSendInputDelivery::Queued)
             .map_err(|e| format!("peer session '{slug}' inbox is full or closed: {e}"));
     }
 
@@ -1772,8 +1772,8 @@ pub(super) fn deliver_peer_send_input(
             server_runtime.notify_autonomous_peer(&target);
             match delivery {
                 // Say so when nothing looked at the files the message declares.
-                octos_agent::PeerSendInputDelivery::Queued if unchecked => {
-                    octos_agent::PeerSendInputDelivery::QueuedUnchecked
+                octos_ext_peers::PeerSendInputDelivery::Queued if unchecked => {
+                    octos_ext_peers::PeerSendInputDelivery::QueuedUnchecked
                 }
                 delivery => delivery,
             }
@@ -1788,13 +1788,13 @@ pub(super) fn peer_send_input_answer_callback(
     origin_session: String,
     turn_id: TurnId,
     wait: std::time::Duration,
-) -> octos_agent::PeerSendInputAnswerCallback {
-    Arc::new(move |req: octos_agent::PeerSendInputRequest| {
+) -> octos_ext_peers::PeerSendInputAnswerCallback {
+    Arc::new(move |req: octos_ext_peers::PeerSendInputRequest| {
         let input_id = peer_send_input_occurrence_id(&origin_session, &turn_id, &req.occurrence_id);
         Box::pin(async move {
             crate::peers::host_tools::await_peer_input_answer(&input_id, wait)
                 .await
-                .map(|rejection| octos_agent::PeerSendInputRefusal(rejection.describe()))
+                .map(|rejection| octos_ext_peers::PeerSendInputRefusal(rejection.describe()))
         })
     })
 }
@@ -4247,7 +4247,7 @@ pub(super) fn build_peer_gather_callback_for_turn(
     peers_root: PathBuf,
     consumption: Option<(SessionKey, GatheredPeerResults)>,
     profile_id: String,
-) -> octos_agent::PeerGatherCallback {
+) -> octos_ext_peers::PeerGatherCallback {
     Arc::new(move |idents: Option<Vec<String>>| {
         // The model may pass peer NAMES or slugs; resolve each to a slug for
         // the blackboard filter (an unresolved identifier matches nothing).
@@ -4513,7 +4513,7 @@ pub(super) fn build_peer_close_callback(
     contracts: Arc<UiProtocolContractStores>,
     emit_closed: Arc<dyn Fn(PeerClosedEvent) + Send + Sync>,
     emit_cancelled: Arc<dyn Fn(UiNotification) + Send + Sync>,
-) -> octos_agent::PeerCloseCallback {
+) -> octos_ext_peers::PeerCloseCallback {
     Arc::new(move |ident: String| {
         let server_runtime = server_runtime.clone();
         let peers_root = peers_root.clone();
