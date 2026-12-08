@@ -210,16 +210,7 @@ impl PluginLoader {
         // `runtime/profile.rs::ProfileFactory`), so a stale per-profile
         // install would shadow a freshly-deployed global skill. We hit
         // this twice in 2026 (yangmi, douwentao) before consolidating.
-        let mut sources: Vec<octos_plugin::PluginSource> = Vec::with_capacity(dirs.len());
-        for dir in dirs {
-            if !dir.exists() {
-                continue;
-            }
-            sources.push(octos_plugin::PluginSource {
-                path: dir.clone(),
-                origin: octos_plugin::PluginOrigin::User,
-            });
-        }
+        let sources: Vec<PathBuf> = dirs.iter().filter(|dir| dir.exists()).cloned().collect();
         let extra_env_map: std::collections::HashMap<String, String> = extra_env
             .iter()
             .map(|(k, v)| (k.clone(), v.clone()))
@@ -991,7 +982,6 @@ fn validate_manifest_tool_schemas_with(
     for tool in &manifest.tools {
         errors.extend(octos_plugin::validate_schema(
             &tool.name,
-            octos_plugin::SchemaKind::Input,
             &tool.input_schema,
             profile,
         ));
