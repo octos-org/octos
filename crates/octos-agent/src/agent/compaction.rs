@@ -57,7 +57,8 @@ impl Agent {
         }
 
         let window = self.llm.context_window();
-        let budget = (window as f64 * 0.8 / crate::compaction::SAFETY_MARGIN) as u32;
+        let budget = ((window as f64 * 0.8 / crate::compaction::SAFETY_MARGIN) as u32)
+            .min(octos_llm::context::DEFAULT_COMPACT_THRESHOLD_CAP_TOKENS as u32);
 
         let total = estimate_messages_tokens(messages);
         if total <= budget {

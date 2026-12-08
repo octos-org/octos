@@ -798,8 +798,7 @@ pub(super) fn appui_context_compact_threshold_tokens(
 ) -> usize {
     appui_compact_threshold_tokens_for(
         env_usize("OCTOS_CONTEXT_COMPACT_THRESHOLD_TOKENS"),
-        llm_provider.context_window() as usize * APPUI_CONTEXT_COMPACT_RATIO_NUMERATOR
-            / APPUI_CONTEXT_COMPACT_RATIO_DENOMINATOR,
+        octos_llm::context::default_compact_threshold_tokens(llm_provider.context_window()),
     )
 }
 
@@ -1822,9 +1821,7 @@ impl AppUiPromptContextBridge {
             .ok()
             .and_then(|raw| raw.parse::<usize>().ok())
             .unwrap_or_else(|| {
-                (request.context_window as usize * APPUI_CONTEXT_COMPACT_RATIO_NUMERATOR
-                    / APPUI_CONTEXT_COMPACT_RATIO_DENOMINATOR)
-                    .max(1)
+                octos_llm::context::default_compact_threshold_tokens(request.context_window)
             })
     }
 

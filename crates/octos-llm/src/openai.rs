@@ -306,8 +306,7 @@ pub struct OpenAIProvider {
     /// operator kill-switch (`OCTOS_PROMPT_CACHING`) is evaluated per request.
     prompt_cache_affinity: bool,
     /// Whether a builder call explicitly selected the affinity mode. An
-    /// explicit opt-in/out must survive either builder-call order (mirrors
-    /// `AnthropicProvider::prompt_caching_override`).
+    /// explicit opt-in/out must survive either builder-call order.
     prompt_cache_affinity_override: Option<bool>,
 }
 
