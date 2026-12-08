@@ -508,10 +508,8 @@ pub(super) fn appui_context_inspection_snapshot(
     data_dir: &Path,
     session_id: &SessionKey,
     history: &[Message],
+    persist: bool,
 ) -> (Value, UiContextState) {
-    // A status/hydrate read during an active turn reports the live
-    // model-visible generation and must not overwrite its ledger file. The
-    // live check, load, and persist share the session writer lock.
     let persist_lock = appui_context_persist_lock(runtime, session_id);
     let persist_guard = persist_lock
         .lock()
@@ -519,14 +517,9 @@ pub(super) fn appui_context_inspection_snapshot(
     if session_id.profile_id().is_some()
         && let Some(live) = live_appui_session_context_manager(runtime, session_id)
     {
-        // Other paths use manager → persist lock order, so release the writer
-        // lock before taking the live-manager mutex.
+        // Other paths use manager → persist lock order; drop writer lock first.
         drop(persist_guard);
-        let manager = live
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .clone();
-        return appui_context_reports(runtime, session_id, &manager, true);
+        return appui_context_reports_from_live(runtime, session_id, &live, true);
     }
     let _persist_guard = persist_guard;
     let (manager, ledger_status) =
@@ -534,21 +527,19 @@ pub(super) fn appui_context_inspection_snapshot(
     tracing::debug!(
         session = %session_id.0,
         ledger_status = ?ledger_status,
+        persist,
         "appui context manager loaded for inspection"
     );
-    // A read may migrate or repair a ledger. A verified, unchanged checkpoint
-    // already contains this exact state, just as it does on session/open.
-    if session_id.profile_id().is_some()
+    // Hydrate (`persist = true`) repairs missing/stale checkpoints (UPCR-2026-R523FBCDA);
+    // read-only GET paths (`persist = false`, #2445) never write to disk.
+    if persist
+        && session_id.profile_id().is_some()
         && (ledger_status != crate::context_manager::ContextLedgerLoadStatus::Loaded
             || manager.snapshot_repaired())
         && let Err(error) =
             persist_context_manager_snapshot(data_dir, &session_id.to_string(), &manager)
     {
-        warn!(
-            session = %session_id.0,
-            error = %error,
-            "failed to persist appui context manager inspection snapshot"
-        );
+        warn!(session = %session_id.0, error = %error, "failed to persist appui context manager inspection snapshot");
     }
     appui_context_reports(
         runtime,
@@ -556,6 +547,38 @@ pub(super) fn appui_context_inspection_snapshot(
         &manager,
         session_id.profile_id().is_some(),
     )
+}
+
+fn appui_context_reports_from_live(
+    runtime: &ServerRuntime,
+    session_id: &SessionKey,
+    live: &StdMutex<ContextManager>,
+    publish: bool,
+) -> (Value, UiContextState) {
+    let (status, state) = {
+        let guard = live.lock().unwrap_or_else(|e| e.into_inner());
+        let state = guard.state();
+        (appui_context_status_with_state(&guard, &state), state)
+    };
+    finalize_context_reports(runtime, session_id, status, state, publish)
+}
+
+pub(super) fn appui_context_status_fast_path(
+    runtime: &ServerRuntime,
+    session_id: &SessionKey,
+) -> Option<(Value, UiContextState)> {
+    session_id.profile_id()?;
+    if let (Some(c), Some(s)) = appui_context_status_snapshot_for_session(runtime, session_id) {
+        return Some((c, s));
+    }
+    let live = {
+        let lock = appui_context_persist_lock(runtime, session_id);
+        let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        live_appui_session_context_manager(runtime, session_id)?
+    };
+    Some(appui_context_reports_from_live(
+        runtime, session_id, &live, true,
+    ))
 }
 
 /// Produce legacy status and the typed view from the same semantic projection.
@@ -566,7 +589,17 @@ pub(super) fn appui_context_reports(
     publish: bool,
 ) -> (Value, UiContextState) {
     let state = manager.state();
-    let mut status = appui_context_status_with_state(manager, &state);
+    let status = appui_context_status_with_state(manager, &state);
+    finalize_context_reports(runtime, session_id, status, state, publish)
+}
+
+fn finalize_context_reports(
+    runtime: &ServerRuntime,
+    session_id: &SessionKey,
+    mut status: Value,
+    state: crate::context_manager::ContextState,
+    publish: bool,
+) -> (Value, UiContextState) {
     if publish {
         update_session_context_status(runtime, session_id, status.clone());
         if let Some(published) = runtime.session_context_statuses.get(session_id) {
@@ -604,10 +637,7 @@ pub(super) async fn appui_context_status_snapshot_for_state(
     // the process-global context cache; raw ids rebuild from the authorized
     // profile's manager below instead of reading another profile's snapshot.
     let runtime = state.server_runtime();
-    if session_id.profile_id().is_some()
-        && let (Some(context), Some(context_state)) =
-            appui_context_status_snapshot_for_session(runtime, session_id)
-    {
+    if let Some((context, context_state)) = appui_context_status_fast_path(runtime, session_id) {
         return (Some(context), Some(context_state));
     }
     if let Some(sessions) =
@@ -621,14 +651,14 @@ pub(super) async fn appui_context_status_snapshot_for_state(
                 sessions_guard
                     .load(session_id)
                     .await
-                    .map(|session| (data_dir, session.messages.clone()))
+                    .map(|session| (data_dir, session.messages))
             } else {
                 None
             }
         };
         if let Some((data_dir, history)) = snapshot_input {
             let (context, context_state) =
-                appui_context_inspection_snapshot(runtime, &data_dir, session_id, &history);
+                appui_context_inspection_snapshot(runtime, &data_dir, session_id, &history, false);
             return (Some(context), Some(context_state));
         }
     }
@@ -1066,12 +1096,8 @@ pub(super) fn appui_context_open_snapshot(
         .unwrap_or_else(|error| error.into_inner());
     if let Some(live) = live_appui_session_context_manager(runtime, session_id) {
         drop(persist_guard);
-        let manager = live
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .clone();
         let scoped = session_id.profile_id().is_some();
-        let (status, state) = appui_context_reports(runtime, session_id, &manager, scoped);
+        let (status, state) = appui_context_reports_from_live(runtime, session_id, &live, scoped);
         if !scoped {
             update_session_context_status(runtime, session_id, status.clone());
         }

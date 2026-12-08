@@ -739,11 +739,14 @@ impl TurnAdmission {
         session_id: &SessionKey,
         turn_id: &TurnId,
     ) -> bool {
-        runtime
+        let admissions = runtime
             .turn_admissions
             .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .contains_key(&(session_id.0.clone(), turn_id.0.to_string()))
+            .unwrap_or_else(|p| p.into_inner());
+        if admissions.is_empty() {
+            return false;
+        }
+        admissions.contains_key(&(session_id.0.clone(), turn_id.0.to_string()))
     }
 }
 

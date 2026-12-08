@@ -370,6 +370,7 @@ async fn handle_session_hydrate(
                 &data_dir,
                 &params.session_id,
                 &session.messages,
+                true,
             );
             context_snapshot_for_features(Some(context), Some(context_state), features)
         } else {
