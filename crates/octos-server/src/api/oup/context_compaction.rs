@@ -786,36 +786,6 @@ pub(super) fn appui_compact_threshold_tokens_for(
     env_override.map_or_else(|| derived_threshold.max(1), |requested| requested.max(1))
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum OupSemanticContextRolloutMode {
-    Off,
-    Shadow,
-    On,
-}
-
-pub(super) fn parse_oup_semantic_context_rollout_mode(
-    raw: Option<&str>,
-) -> OupSemanticContextRolloutMode {
-    match raw.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
-        Some("off") | Some("0") | Some("false") => OupSemanticContextRolloutMode::Off,
-        Some("shadow") => OupSemanticContextRolloutMode::Shadow,
-        Some("on") | Some("1") | Some("true") => OupSemanticContextRolloutMode::On,
-        None => OupSemanticContextRolloutMode::On,
-        Some(other) => {
-            tracing::warn!(
-                value = other,
-                "invalid OCTOS_OUP_SEMANTIC_CONTEXT_MODE; using semantic boundary mode"
-            );
-            OupSemanticContextRolloutMode::On
-        }
-    }
-}
-
-pub(super) fn oup_semantic_context_rollout_mode() -> OupSemanticContextRolloutMode {
-    let value = std::env::var("OCTOS_OUP_SEMANTIC_CONTEXT_MODE").ok();
-    parse_oup_semantic_context_rollout_mode(value.as_deref())
-}
-
 /// Token budgets shared by every AppUI compaction site for one threshold.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct AppUiCompactionBudgets {
@@ -872,37 +842,14 @@ pub(super) fn appui_semantic_compact_policy(
     trigger: impl Into<String>,
     budgets: AppUiCompactionBudgets,
 ) -> CompactContextPolicy {
-    let mode = oup_semantic_context_rollout_mode();
-    appui_semantic_compact_policy_for_mode(
-        trigger,
-        budgets.target_after,
-        budgets.semantic_target,
-        mode,
-    )
-}
-
-pub(super) fn appui_semantic_compact_policy_for_mode(
-    trigger: impl Into<String>,
-    target_after: usize,
-    semantic_target: usize,
-    mode: OupSemanticContextRolloutMode,
-) -> CompactContextPolicy {
     CompactContextPolicy {
-        policy_id: match mode {
-            OupSemanticContextRolloutMode::Off => "legacy-item-boundary-v1",
-            OupSemanticContextRolloutMode::Shadow => "semantic-boundary-shadow-v1",
-            OupSemanticContextRolloutMode::On => "semantic-boundary-v1",
-        }
-        .to_owned(),
+        policy_id: "semantic-boundary-v1".to_owned(),
         trigger: trigger.into(),
         // Reserve room for the summary itself. The newest user turn and any
         // open tool interaction remain raw even if they exceed this soft tail
         // target; ContextManager never splits those semantic blocks.
-        keep_recent_tokens: (mode == OupSemanticContextRolloutMode::On).then_some(semantic_target),
-        semantic_shadow_keep_recent_tokens: (mode == OupSemanticContextRolloutMode::Shadow)
-            .then_some(semantic_target),
-        target_tokens_after_compaction: (mode == OupSemanticContextRolloutMode::On)
-            .then_some(target_after),
+        keep_recent_tokens: Some(budgets.semantic_target),
+        target_tokens_after_compaction: Some(budgets.target_after),
         ..CompactContextPolicy::default()
     }
 }

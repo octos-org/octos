@@ -18,7 +18,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-const LEGACY_CONTEXT_MANAGER_SCHEMA: &str = "octos.context-manager.v1";
 const CONTEXT_MANAGER_SCHEMA: &str = "octos.context-manager.v2";
 const DEFAULT_TOOL_OUTPUT_POLICY_ID: &str = "tool-output-v2";
 const TOOL_OUTPUT_UI_PREVIEW_MAX_BYTES: usize = 512;
@@ -566,11 +565,6 @@ pub(crate) struct CompactContextPolicy {
     /// newest user turn plus everything after it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) keep_recent_tokens: Option<usize>,
-    /// In rollout `shadow` mode the legacy item projection remains effective,
-    /// while this target computes and logs the semantic candidate for a
-    /// redacted comparison. It never changes model-visible content.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) semantic_shadow_keep_recent_tokens: Option<usize>,
     /// Hard target for the complete installed projection (summary + retained
     /// raw rows). Unlike `keep_recent_tokens`, this includes the summary
     /// envelope and is checked against the same estimate exposed in state.
@@ -589,7 +583,6 @@ impl Default for CompactContextPolicy {
             trigger: "manual".to_owned(),
             keep_recent_items: 8,
             keep_recent_tokens: None,
-            semantic_shadow_keep_recent_tokens: None,
             target_tokens_after_compaction: None,
             preserve_system_instructions: true,
             include_reasoning_in_budget: false,
@@ -1267,12 +1260,11 @@ fn expected_v2_active_projection(
         compaction_summary_insert_index(&installed),
         summary_item.clone(),
     );
-    if (record.token_estimate_after
+    if record.token_estimate_after
         != Some(estimate_items_tokens_for_reasoning(
             &installed,
             record.includes_reasoning_in_budget,
         ))
-        && record.token_estimate_after != Some(legacy_estimate_items_tokens(&installed)))
         || record.installed_transcript_hash.as_deref()
             != Some(
                 transcript_hash_for_projection(
@@ -1310,8 +1302,7 @@ fn v2_active_projection_is_coherent(
     let projected_ids = projected.iter().map(|item| &item.id).collect::<Vec<_>>();
     if projected_ids != expected_ids
         || snapshot.state.item_count != projected.len()
-        || (snapshot.state.token_estimate != estimate_items_tokens(projected)
-            && snapshot.state.token_estimate != legacy_estimate_items_tokens(projected))
+        || snapshot.state.token_estimate != estimate_items_tokens(projected)
         || snapshot.state.transcript_hash
             != transcript_hash_for_projection(
                 &snapshot.state.session_id,
@@ -2056,24 +2047,15 @@ impl ContextManager {
         rebuild_semantic_tool_groups(&mut canonical_items);
         let requested_projection =
             project_canonical_items(&canonical_items, &snapshot.active_item_ids);
-        let expected_projection = (snapshot.schema == CONTEXT_MANAGER_SCHEMA)
-            .then(|| expected_v2_active_projection(&snapshot, &canonical_items))
-            .flatten();
+        let expected_projection = expected_v2_active_projection(&snapshot, &canonical_items);
         let projection_is_coherent = match (&expected_projection, &requested_projection) {
             (Some(expected), Some(projected)) => {
                 v2_active_projection_is_coherent(&snapshot, expected, projected, &canonical_items)
             }
             _ => false,
         };
-        let repaired_projection =
-            snapshot.schema == CONTEXT_MANAGER_SCHEMA && !projection_is_coherent;
-        let items = if snapshot.schema == LEGACY_CONTEXT_MANAGER_SCHEMA {
-            if snapshot.active_item_ids.is_empty() {
-                canonical_items.clone()
-            } else {
-                requested_projection.unwrap_or_else(|| canonical_items.clone())
-            }
-        } else if projection_is_coherent {
+        let repaired_projection = !projection_is_coherent;
+        let items = if projection_is_coherent {
             requested_projection.expect("coherent projection was materialized")
         } else if let Some(expected) = expected_projection {
             expected
@@ -2110,7 +2092,6 @@ impl ContextManager {
             ledger_rebuilt: false,
             source_history: snapshot.source_history,
             snapshot_repaired: repaired_projection
-                || snapshot.schema == LEGACY_CONTEXT_MANAGER_SCHEMA
                 || snapshot.source_head_hash.is_none()
                 || snapshot.journal_checkpoint_id.is_none(),
         }
@@ -3205,21 +3186,6 @@ impl ContextManager {
         let checkpoint_id = self.next_checkpoint_id();
         let policy_id = policy.policy_id.clone();
         let trigger = policy.trigger.clone();
-        if let Some(shadow_tokens) = policy.semantic_shadow_keep_recent_tokens {
-            let (_, semantic_retained, semantic_dropped) =
-                self.semantic_compaction_replacement_items(&policy, shadow_tokens);
-            let (_, legacy_retained, legacy_dropped) =
-                self.legacy_compaction_replacement_items(&policy);
-            tracing::trace!(
-                target: "octos.prompt_cache",
-                session = %self.session_id,
-                semantic_retained_count = semantic_retained.len(),
-                semantic_dropped_count = semantic_dropped.len(),
-                legacy_retained_count = legacy_retained.len(),
-                legacy_dropped_count = legacy_dropped.len(),
-                "semantic compaction shadow comparison"
-            );
-        }
         let (mut retained, retained_item_ids, dropped_item_ids) =
             self.compaction_replacement_items(&policy);
         let candidate = compaction_candidate_for(&policy, &dropped_item_ids);
@@ -4852,18 +4818,6 @@ fn estimate_items_tokens_for_reasoning(items: &[TranscriptItem], include_reasoni
         } else {
             0
         }
-}
-
-fn legacy_estimate_items_tokens(items: &[TranscriptItem]) -> usize {
-    let bytes = items
-        .iter()
-        .map(|item| {
-            serde_json::to_vec(&item.kind)
-                .map(|bytes| bytes.len())
-                .unwrap_or_default()
-        })
-        .sum::<usize>();
-    estimate_tokens_from_bytes(bytes)
 }
 
 fn transcript_item_kind_name(kind: &TranscriptItemKind) -> &'static str {
