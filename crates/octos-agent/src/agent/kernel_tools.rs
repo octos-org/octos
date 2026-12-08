@@ -14,10 +14,13 @@ use std::time::Instant;
 use async_trait::async_trait;
 use eyre::Result;
 use octos_core::{Message, MessageRole, ToolCall};
-use octos_kernel::{CancellationToken, Event, Hook, RunEnd, Tool, ToolOutput, Turn, TurnDecision};
-use octos_llm::{ChatResponse, StopReason, ToolSpec};
+use octos_kernel::{
+    CancellationToken, Event, Hook, Model, ModelStream, RunEnd, StreamEvent, Tool, ToolOutput,
+    Turn, TurnDecision,
+};
+use octos_llm::{ChatConfig, ChatResponse, StopReason, ToolSpec};
 
-use super::loop_runner::terminal_tool_retry_message;
+use super::loop_runner::{LoopErrorAction, terminal_tool_retry_message};
 use super::loop_state::LoopRetryState;
 use super::message_repair::sanitize_tool_call_id;
 use super::tool_failures::ToolFailures;
@@ -45,19 +48,10 @@ impl Agent {
         tracker: Option<&TokenTracker>,
     ) -> Result<ConversationResponse> {
         let provider = self.llm_provider();
-        let mut kernel =
-            octos_kernel::Agent::new(Arc::new(octos_kernel::LlmModel(provider.clone())));
-        kernel.chat = self.chat_config();
-        kernel.compaction.context_tokens = kernel
-            .compaction
-            .context_tokens
-            .min(provider.context_window());
-        for spec in self.tools.specs() {
-            kernel.tools.push(Arc::new(AgentTool(spec)));
-        }
         let steps = Arc::new(ToolSteps {
             agent: self,
             tracker,
+            iteration: AtomicU32::new(0),
             state: tokio::sync::Mutex::new(StepState {
                 turn: LoopTurnState::new_with_budget(Instant::now(), &self.config),
                 retry: LoopRetryState::new(),
@@ -75,14 +69,18 @@ impl Agent {
                     )
                 }),
                 stop: None,
-                model_usage: octos_core::TokenUsage::default(),
             }),
         });
+        let mut kernel = octos_kernel::Agent::new(Arc::new(AgentModel(steps.clone())));
+        kernel.chat = self.chat_config();
+        kernel.compaction.context_tokens = kernel
+            .compaction
+            .context_tokens
+            .min(provider.context_window());
+        for spec in self.tools.specs() {
+            kernel.tools.push(Arc::new(AgentTool(spec)));
+        }
         kernel.hooks.push(steps.clone());
-        kernel.hooks.push(Arc::new(StreamProgress {
-            agent: self,
-            iteration: AtomicU32::new(0),
-        }));
         tracing::info!(model = %provider.model_id(), "running the turn on octos-kernel");
 
         let out = kernel
@@ -92,31 +90,7 @@ impl Agent {
         let Some(steps) = Arc::into_inner(steps) else {
             eyre::bail!("the kernel run still holds the turn's tool state");
         };
-        let mut done = steps.state.into_inner();
-        // A model call that failed or was cancelled never reached `after_turn`;
-        // what it spent is the part of the run's usage not recorded yet.
-        let recorded = &done.model_usage;
-        let unrecorded = octos_core::TokenUsage {
-            input_tokens: out.usage.input_tokens.saturating_sub(recorded.input_tokens),
-            output_tokens: out
-                .usage
-                .output_tokens
-                .saturating_sub(recorded.output_tokens),
-            reasoning_tokens: out
-                .usage
-                .reasoning_tokens
-                .saturating_sub(recorded.reasoning_tokens),
-            cache_read_tokens: out
-                .usage
-                .cache_read_tokens
-                .saturating_sub(recorded.cache_read_tokens),
-            cache_write_tokens: out
-                .usage
-                .cache_write_tokens
-                .saturating_sub(recorded.cache_write_tokens),
-        };
-        let cost = self.usage_cost(&unrecorded);
-        done.turn.record_usage(&unrecorded, tracker, cost);
+        let done = steps.state.into_inner();
         let usage = done.turn.total_usage().clone();
         if let Some(error) = out.error {
             return Err(error);
@@ -204,8 +178,6 @@ struct StepState {
     failures: Option<ToolFailures>,
     /// Set when the turn has to end after the current batch.
     stop: Option<Stop>,
-    /// Model usage recorded so far, tool usage excluded.
-    model_usage: octos_core::TokenUsage,
 }
 
 /// Why the turn ends before the model stops asking for tools.
@@ -215,25 +187,116 @@ enum Stop {
     Reply(String),
 }
 
-impl Agent {
-    fn usage_cost(&self, usage: &octos_core::TokenUsage) -> Option<f64> {
-        self.response_usage_cost(
-            usage.input_tokens,
-            usage.output_tokens,
-            usage.cache_read_tokens,
-            usage.cache_write_tokens,
-            None,
-        )
-    }
-}
-
 /// Runs every tool batch through the agent loop's own tool step, so approval
 /// rules, duplicate-call removal, the per-batch call cap, repeat detection
 /// and usage accounting are the ones the agent's loop applies.
 struct ToolSteps<'a> {
     agent: &'a Agent,
     tracker: Option<&'a TokenTracker>,
+    /// The kernel turn in progress, numbered from 1.
+    iteration: AtomicU32,
     state: tokio::sync::Mutex<StepState>,
+}
+
+/// The kernel's model: one call of the agent loop's own model step, so its
+/// hooks, retries, provider failover, progress reporting and usage accounting
+/// are the ones the agent's loop applies. The finished response is replayed to
+/// the kernel as a stream.
+struct AgentModel<'a>(Arc<ToolSteps<'a>>);
+
+#[async_trait]
+impl Model for AgentModel<'_> {
+    async fn stream(
+        &self,
+        messages: &[Message],
+        tools: &[ToolSpec],
+        config: &ChatConfig,
+    ) -> Result<ModelStream> {
+        let steps = &*self.0;
+        let agent = steps.agent;
+        let iteration = steps.iteration.load(Ordering::Relaxed);
+        let mut state = steps.state.lock().await;
+        let state = &mut *state;
+        let mut request = std::borrow::Cow::Borrowed(messages);
+        let (response, cost) = loop {
+            // The kernel sends no tools only when it asks for a compaction
+            // summary. That text is not part of the reply, so it goes to the
+            // provider directly instead of through the step that streams to
+            // the user.
+            if tools.is_empty() {
+                let response = agent.llm_provider().chat(messages, tools, config).await?;
+                let usage = &response.usage;
+                let cost = agent.response_usage_cost(
+                    usage.input_tokens,
+                    usage.output_tokens,
+                    usage.cache_read_tokens,
+                    usage.cache_write_tokens,
+                    response.provider_index,
+                );
+                break (response, cost);
+            }
+            let spent = state.turn.total_usage().clone();
+            let call = agent.call_llm_with_hooks(
+                &request,
+                tools,
+                config,
+                iteration,
+                &spent,
+                &mut state.turn,
+                steps.tracker,
+            );
+            match call.await {
+                Ok((response, _, cost)) => break (response, cost),
+                Err(error) => {
+                    let request = request.to_mut();
+                    let action = agent.handle_loop_error_with_dispatch(
+                        &error,
+                        &mut state.retry,
+                        iteration,
+                        request,
+                    );
+                    if matches!(action, LoopErrorAction::Bail) {
+                        return Err(error);
+                    }
+                }
+            }
+        };
+        let usage = octos_core::TokenUsage {
+            input_tokens: response.usage.input_tokens,
+            output_tokens: response.usage.output_tokens,
+            reasoning_tokens: response.usage.reasoning_tokens,
+            cache_read_tokens: response.usage.cache_read_tokens,
+            cache_write_tokens: response.usage.cache_write_tokens,
+        };
+        state.turn.record_usage(&usage, steps.tracker, cost);
+
+        let mut events = Vec::with_capacity(response.tool_calls.len() + 4);
+        if let Some(reasoning) = response.reasoning_content {
+            events.push(StreamEvent::ReasoningDelta(reasoning));
+        }
+        if let Some(text) = response.content {
+            events.push(StreamEvent::TextDelta(text));
+        }
+        for (index, call) in response.tool_calls.into_iter().enumerate() {
+            events.push(StreamEvent::ToolCallDelta {
+                index,
+                id: Some(call.id),
+                name: Some(call.name),
+                arguments_delta: call.arguments.to_string(),
+            });
+            if let Some(metadata) = call.metadata {
+                events.push(StreamEvent::ToolCallMetadata { index, metadata });
+            }
+        }
+        events.push(StreamEvent::Usage(response.usage));
+        events.push(StreamEvent::Done(response.stop_reason));
+        Ok(Box::pin(futures::stream::iter(events)))
+    }
+
+    fn estimate_tokens(&self, messages: &[Message], tools: &[ToolSpec]) -> u32 {
+        let provider = self.0.agent.llm_provider();
+        provider.estimate_request_tokens(messages, tools)
+    }
 }
 
 #[async_trait]
@@ -341,22 +404,8 @@ impl Hook for ToolSteps<'_> {
         calls.iter().map(output).collect()
     }
 
-    async fn after_turn(&self, turn: &Turn<'_>) -> TurnDecision {
-        let usage = octos_core::TokenUsage {
-            input_tokens: turn.usage.input_tokens,
-            output_tokens: turn.usage.output_tokens,
-            reasoning_tokens: turn.usage.reasoning_tokens,
-            cache_read_tokens: turn.usage.cache_read_tokens,
-            cache_write_tokens: turn.usage.cache_write_tokens,
-        };
-        let cost = self.agent.usage_cost(&usage);
-        let mut state = self.state.lock().await;
-        state.turn.record_usage(&usage, self.tracker, cost);
-        state.model_usage.input_tokens += usage.input_tokens;
-        state.model_usage.output_tokens += usage.output_tokens;
-        state.model_usage.reasoning_tokens += usage.reasoning_tokens;
-        state.model_usage.cache_read_tokens += usage.cache_read_tokens;
-        state.model_usage.cache_write_tokens += usage.cache_write_tokens;
+    async fn after_turn(&self, _turn: &Turn<'_>) -> TurnDecision {
+        let state = self.state.lock().await;
         // A batch can hold calls the kernel answered itself, whose results do
         // not ask to stop; the turn still ends when the step said so.
         if state.stop.is_some() || state.pending_approval.is_some() {
@@ -364,33 +413,15 @@ impl Hook for ToolSteps<'_> {
         }
         TurnDecision::Natural
     }
-}
 
-/// Forwards the kernel's streamed text to the agent's progress reporter. Tool
-/// start and completion are already reported by the executor.
-struct StreamProgress<'a> {
-    agent: &'a Agent,
-    /// The kernel turn being streamed, numbered from 1.
-    iteration: AtomicU32,
-}
-
-impl Hook for StreamProgress<'_> {
+    /// Streamed text is reported by the model step and tool progress by the
+    /// executor; only the start of a turn is reported here.
     fn on_event(&self, event: &Event) {
-        let iteration = self.iteration.load(Ordering::Relaxed);
-        let event = match event {
-            Event::TurnStart => ProgressEvent::Thinking {
-                iteration: self.iteration.fetch_add(1, Ordering::Relaxed) + 1,
-            },
-            Event::TextDelta(text) => ProgressEvent::StreamChunk {
-                text: text.clone(),
-                iteration,
-            },
-            Event::ReasoningDelta(text) => ProgressEvent::ReasoningChunk {
-                text: text.clone(),
-                iteration,
-            },
-            _ => return,
-        };
-        self.agent.reporter().report(event);
+        if matches!(event, Event::TurnStart) {
+            let iteration = self.iteration.fetch_add(1, Ordering::Relaxed) + 1;
+            self.agent
+                .reporter()
+                .report(ProgressEvent::Thinking { iteration });
+        }
     }
 }
