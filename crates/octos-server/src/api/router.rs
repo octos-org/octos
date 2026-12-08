@@ -1182,7 +1182,7 @@ fn trust_proxy_profile_header_enabled() -> bool {
 /// Issue #3494: query-token auth is allowed unless a host-managed serve was
 /// started with `--disable-query-token`. Plain serve and host-managed
 /// serves without the flag keep the compatibility behaviour unchanged.
-fn query_token_allowed(state: &AppState) -> bool {
+pub(crate) fn query_token_allowed(state: &AppState) -> bool {
     state
         .host_managed
         .as_ref()

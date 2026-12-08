@@ -620,6 +620,46 @@ impl TeamStore {
         })
     }
 
+    /// Active `(user_id, account_created_ms)` accounts that currently hold a
+    /// writable seat (`Owner` or `Editor`) on `workspace_id`.
+    pub fn active_writable_accounts(
+        &self,
+        workspace_id: &str,
+    ) -> Result<Vec<(String, i64)>, TeamAuthError> {
+        self.tx(|tx| {
+            let exists = tx
+                .query_row(
+                    "SELECT 1 FROM team_workspaces WHERE id = ?1 AND tenant_id = ?2",
+                    params![workspace_id, &self.tenant_id],
+                    |_| Ok(()),
+                )
+                .optional()
+                .map_err(map_sql)?
+                .is_some();
+            if !exists {
+                return Ok(Vec::new());
+            }
+            let mut stmt = tx
+                .prepare(
+                    "SELECT m.user_id, m.account_created_ms
+                     FROM team_members m
+                     LEFT JOIN team_grants g
+                       ON g.membership_id = m.id AND g.workspace_id = ?2
+                     WHERE m.tenant_id = ?1
+                       AND m.status = 'active'
+                       AND (m.is_owner = 1 OR g.seat = 'editor')
+                     ORDER BY m.created_ms ASC",
+                )
+                .map_err(map_sql)?;
+            let rows = stmt
+                .query_map(params![&self.tenant_id, workspace_id], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+                })
+                .map_err(map_sql)?;
+            rows.collect::<Result<Vec<_>, _>>().map_err(map_sql)
+        })
+    }
+
     pub fn list_grants_for_account(
         &self,
         user_id: &str,

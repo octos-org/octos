@@ -10,7 +10,7 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use colored::Colorize;
@@ -214,7 +214,6 @@ pub(super) struct GatewayRuntime {
 
     // Config / hot-reload
     system_prompt: Arc<std::sync::RwLock<crate::commands::gateway::prompt::GatewayPromptParts>>,
-    max_history: Arc<AtomicUsize>,
     config_rx: tokio::sync::watch::Receiver<Option<ConfigChange>>,
     tool_config: Arc<octos_agent::ToolConfigStore>,
     shutdown: Arc<AtomicBool>,
@@ -1202,8 +1201,6 @@ impl GatewayRuntime {
                 .with_max_sessions(gw_config.max_sessions),
         ));
 
-        let max_history = Arc::new(std::sync::atomic::AtomicUsize::new(gw_config.max_history));
-
         // Active session store for multi-session support
         let active_sessions = Arc::new(RwLock::new(
             ActiveSessionStore::open(&data_dir).wrap_err("failed to open active session store")?,
@@ -1262,7 +1259,6 @@ impl GatewayRuntime {
             cron_service: Some(cron_service.clone()),
             tool_registry_factory,
             pipeline_factory,
-            max_history: max_history.clone(),
             idle_timeout: Duration::from_secs(crate::session_actor::DEFAULT_IDLE_TIMEOUT_SECS),
             session_timeout: Duration::from_secs(session_timeout_secs),
             shutdown: shutdown.clone(),
@@ -1346,7 +1342,6 @@ impl GatewayRuntime {
                     cron_service: cron_service.clone(),
                     tool_registry_factory: actor_factory.tool_registry_factory.clone(),
                     pipeline_factory: actor_factory.pipeline_factory.clone(),
-                    max_history: max_history.clone(),
                     session_timeout_secs,
                     shutdown: shutdown.clone(),
                     cwd: cwd.clone(),
@@ -1662,7 +1657,6 @@ impl GatewayRuntime {
             profile_store,
             active_sessions,
             system_prompt,
-            max_history,
             config_rx,
             tool_config,
             shutdown,
@@ -1716,10 +1710,7 @@ impl GatewayRuntime {
             if self.config_rx.has_changed().unwrap_or(false) {
                 if let Some(change) = self.config_rx.borrow_and_update().clone() {
                     match change {
-                        ConfigChange::HotReload {
-                            system_prompt,
-                            max_history: new_max,
-                        } => {
+                        ConfigChange::HotReload { system_prompt } => {
                             if let Some(prompt) = system_prompt {
                                 // A hot-reloaded config prompt replaces the
                                 // PRE-memory half only; the built post half
@@ -1733,10 +1724,6 @@ impl GatewayRuntime {
                                 info!(
                                     "System prompt updated via hot-reload (new actors will use it)"
                                 );
-                            }
-                            if let Some(new_max) = new_max {
-                                self.max_history.store(new_max, Ordering::Release);
-                                info!("Max history updated to {new_max} via hot-reload");
                             }
                         }
                         ConfigChange::RestartRequired(_) => {

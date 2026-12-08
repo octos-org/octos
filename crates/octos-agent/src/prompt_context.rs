@@ -76,4 +76,10 @@ pub trait PromptContextManager: Send + Sync {
     /// route prediction. Implementations may rotate their epoch here; the
     /// default keeps non-OUP callers unchanged.
     fn observe_effective_provider_route(&self, _provider_name: &str, _model_id: &str) {}
+
+    /// Token usage of model calls made while preparing prompts (compaction
+    /// summaries) since the last call, handed out once so the turn counts it.
+    fn take_compaction_usage(&self) -> octos_llm::TokenUsage {
+        octos_llm::TokenUsage::default()
+    }
 }

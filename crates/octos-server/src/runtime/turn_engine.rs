@@ -22,7 +22,8 @@ use octos_agent::sandbox::SandboxConfig;
 use octos_agent::subagent_output::SubAgentOutputRouter;
 use octos_agent::subagent_summary::AgentSummaryGenerator;
 use octos_agent::tools::{
-    TOOL_APPROVAL_CTX, ToolApprovalRequester, USER_QUESTION_CTX, UserQuestionRequester,
+    BROWSER_EFFECT_CTX, BrowserEffectBridge, TOOL_APPROVAL_CTX, ToolApprovalRequester,
+    USER_QUESTION_CTX, UserQuestionRequester,
 };
 use octos_agent::{
     Agent, AgentConfig, AgentVerifierConfig, CancellationToken, ConversationResponse, HookContext,
@@ -264,6 +265,71 @@ pub(crate) fn save_retry_state(path: &Path, state: &LoopRetryState) {
     }
 }
 
+/// Inline approval callback a group turn installs for its tools.
+pub type InlineToolApproval = Arc<
+    dyn Fn(
+            octos_agent::approval::PendingApprovalDraft,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send>>
+        + Send
+        + Sync,
+>;
+
+/// The task-local scopes one agent turn runs under. Every transport (OUP,
+/// gateway, in-process) installs them through [`TurnScopes::run`]; a `None`
+/// field leaves that scope uninstalled.
+#[derive(Default)]
+pub struct TurnScopes {
+    pub call_policy: Option<octos_llm::LlmCallPolicy>,
+    pub router: Option<octos_llm::RouterContext>,
+    pub lane: Option<octos_llm::LaneContext>,
+    pub approval: Option<Arc<dyn ToolApprovalRequester>>,
+    pub inline_approval: Option<InlineToolApproval>,
+    /// Billing sink and the provider connect timeout in seconds.
+    pub billing: Option<(Arc<dyn octos_llm::openai::OpenAiBilling>, u64)>,
+    pub browser_effect: Option<Arc<dyn BrowserEffectBridge>>,
+    pub user_question: Option<Arc<dyn UserQuestionRequester>>,
+}
+
+impl TurnScopes {
+    /// Run `future` with every configured scope installed around it.
+    pub async fn run<'a, T: Send + 'a>(
+        self,
+        future: impl std::future::Future<Output = T> + Send + 'a,
+    ) -> T {
+        let mut fut: std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send + 'a>> =
+            Box::pin(future);
+        if let Some(requester) = self.user_question {
+            fut = Box::pin(USER_QUESTION_CTX.scope(requester, fut));
+        }
+        if let Some(bridge) = self.browser_effect {
+            fut = Box::pin(BROWSER_EFFECT_CTX.scope(bridge, fut));
+        }
+        if let Some((billing, connect_timeout)) = self.billing {
+            fut = Box::pin(octos_llm::openai::with_turn_billing(
+                Some(billing),
+                connect_timeout,
+                fut,
+            ));
+        }
+        if let Some(approve) = self.inline_approval {
+            fut = Box::pin(Agent::with_inline_tool_approval(Some(approve), fut));
+        }
+        if let Some(requester) = self.approval {
+            fut = Box::pin(TOOL_APPROVAL_CTX.scope(requester, fut));
+        }
+        if let Some(lane) = self.lane {
+            fut = Box::pin(octos_llm::with_lane_context(lane, fut));
+        }
+        if let Some(router) = self.router {
+            fut = Box::pin(octos_llm::with_router_context(router, fut));
+        }
+        if let Some(policy) = self.call_policy {
+            fut = Box::pin(octos_llm::with_llm_call_policy(policy, fut));
+        }
+        fut.await
+    }
+}
+
 /// Request payload for a direct in-process turn executed through [`TurnEngine`].
 pub struct TurnRequest {
     pub prompt: String,
@@ -328,23 +394,19 @@ impl TurnEngine {
         let token_tracker = Arc::new(TokenTracker::new());
         let attachments = TurnAttachmentContext::default();
 
-        let fut = agent.process_message_tracked_with_attachments(
+        let result = TurnScopes {
+            approval: request.approval_requester,
+            user_question: request.user_question_requester,
+            ..Default::default()
+        }
+        .run(agent.process_message_tracked_with_attachments(
             &prompt,
             &history,
             media.clone(),
             attachments,
             token_tracker,
-        );
-        let fut: std::pin::Pin<
-            Box<dyn std::future::Future<Output = Result<ConversationResponse>> + Send + '_>,
-        > = match request.user_question_requester {
-            Some(requester) => Box::pin(USER_QUESTION_CTX.scope(requester, fut)),
-            None => Box::pin(fut),
-        };
-        let result = match request.approval_requester {
-            Some(requester) => TOOL_APPROVAL_CTX.scope(requester, fut).await,
-            None => fut.await,
-        };
+        ))
+        .await;
 
         self.session.agent_deps.persist_retry_state();
         let response = result?;

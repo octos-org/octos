@@ -872,11 +872,9 @@ pub struct EventBroadcaster {
 `create_bus() -> (AgentHandle, BusPublisher)` 通过 mpsc 通道连接（容量 256）。AgentHandle 接收 InboundMessage；BusPublisher 分发 OutboundMessage。
 
 **队列模式**（通过 `gateway.queue_mode` 配置）：
-- `Followup`：FIFO — 逐条处理排队消息
-- `Collect`（默认）：按会话合并排队消息，拼接内容后再处理
-- `Latest`：仅保留最新一条排队消息，丢弃更早的消息（由 `Steer` 改名；`steer` serde 别名保持旧配置可解析）
-- `Interrupt`：取消进行中的回合，立即处理新消息
-- `Speculative`：在当前回合未结束时，为新消息并行发起一个投机回合
+- `Followup`（默认）：FIFO — 逐条处理排队消息
+- `Latest`：仅保留最新一条排队消息，丢弃更早的消息（`steer` 别名保持旧配置可解析）
+- 已退役的名称仍可解析：`collect` 与 `speculative` 加载为 `Followup`，`interrupt` 加载为 `Latest`
 
 ### 频道 Trait
 
@@ -1002,7 +1000,7 @@ JSON 持久化位于 `.octos/cron.json`。
 
 每 5 秒轮询。通过文件内容的 SHA-256 哈希比较。
 
-**可热重载**：system_prompt、max_history（实时生效）。
+**可热重载**：system_prompt（实时生效）。
 
 **需要重启**：provider、model、base_url、api_key_env、sandbox、mcp_servers、hooks、gateway.queue_mode、channels。
 
@@ -1298,7 +1296,7 @@ Dashboard (octos serve)
 - **单元测试**：类型 serde 往返、工具参数解析、配置验证、提供商检测、工具策略、压缩、合并、BM25 评分、L2 归一化、SSE 解析
 - **自适应路由**：Off/Hedge/Lane 模式、熔断器、故障转移、评分、指标、提供商竞速（19 个测试）
 - **响应性**：基线学习、劣化检测、恢复、阈值边界（8 个测试）
-- **队列模式**：Followup、Collect、Latest、Interrupt、Speculative 溢出、自动升级/降级（9 个测试）
+- **队列模式**：Followup、Latest、对冲竞速的自动升级/降级
 - **会话持久化**：JSONL 存储、LRU 淘汰、分支、重写、时间戳排序、并发访问（28 个测试）
 - **集成测试**：CLI 命令、文件工具、定时任务、会话分支、插件加载
 - **安全测试**：沙箱路径注入、环境清理、SSRF 阻断、符号链接拒绝（O_NOFOLLOW）、私有 IP 检测、去重溢出、工具参数大小限制、会话分段滚动与加载预算、熔断器阈值边界、MCP schema 验证
