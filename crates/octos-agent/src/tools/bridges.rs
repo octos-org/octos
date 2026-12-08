@@ -88,6 +88,9 @@ pub struct BrowserDownloadDestination {
 pub trait BrowserEffectBridge: Send + Sync {
     fn download_destination(&self) -> Option<BrowserDownloadDestination>;
     async fn deliver_file(&self, path: &std::path::Path, caption: &str) -> eyre::Result<()>;
+    fn turn_scope_id(&self) -> Option<String> {
+        None
+    }
 }
 
 tokio::task_local! {
