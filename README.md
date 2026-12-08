@@ -109,18 +109,16 @@ The CLI/server uses native `search` and `deep_crawl` for research. `run_pipeline
 and the DOT engine are retired from the runtime. The unused standalone
 `octos-pipeline` crate was removed in #3044; see git history.
 
-From a checkout, build the native agent library or a library for a non-Rust host:
+From a checkout, build the native agent library:
 
 ```bash
 cargo build --release -p octos-agent
-cargo build --release -p octos-ffi
 ```
 
 Pin related Octos crates to the same Git revision when integrating them into
-another workspace. For other host languages, use the
-[C ABI](crates/octos-ffi/README.md), which produces shared and static libraries.
-It exposes task execution; OUP provides the session, turn, supervision, and
-replay interface described below.
+another workspace. Other host languages run `octos serve --stdio` and speak OUP,
+which provides the session, turn, supervision, and replay interface described
+below.
 
 ### Platforms and architectures
 

@@ -33,7 +33,6 @@ members = [
     "crates/octos-fleet",
     "crates/octos-fleet-worker",
     "crates/octos-embed-llama",
-    "crates/octos-ffi",
 ]
 [workspace.package]
 version = "2.1.0"
