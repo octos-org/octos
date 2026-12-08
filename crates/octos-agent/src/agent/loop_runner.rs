@@ -40,13 +40,13 @@ const MAX_PARALLEL_TOOL_CALLS_PER_BATCH: usize = 8;
 /// back to the model as a user message (self-correction buffer). Cumulative
 /// across tools (same defect, not per-tool); resets at the next turn.
 const MALFORMED_TOOLCALL_FEEDBACK_LIMIT: u32 = 3;
-const MAX_TOKENS_CONTINUATION_LIMIT: usize = 2;
+pub(super) const MAX_TOKENS_CONTINUATION_LIMIT: usize = 2;
 const MAX_TOKENS_CONTINUATION_PROMPT: &str = "Your output was truncated at the token limit. Continue directly from where you stopped. Do not repeat or summarize what you already wrote.";
 /// Nudge issued when a `MaxTokens` response carried NO content and NO tool call
 /// — a degenerate generation that consumed the whole output budget producing
 /// nothing usable (#2174). Unlike the truncation-continuation prompt, there is
 /// nothing to "continue from", so this asks for a single concise next action.
-const MAX_TOKENS_EMPTY_RECOVERY_PROMPT: &str = "Your previous response reached the output token limit without producing any text or tool call. Respond concisely: take your single next action now — call one tool or give a brief answer. Do not repeat yourself.";
+pub(super) const MAX_TOKENS_EMPTY_RECOVERY_PROMPT: &str = "Your previous response reached the output token limit without producing any text or tool call. Respond concisely: take your single next action now — call one tool or give a brief answer. Do not repeat yourself.";
 /// Marker `build_result` prefixes when the provider hit max_output_tokens
 /// mid-answer. The budget-grace path re-applies it too: its forced-terminal
 /// stop reason would otherwise hide the truncation from `build_result`.
@@ -54,7 +54,7 @@ const PARTIAL_OUTPUT_MARKER: &str =
     "[partial output: max_output_tokens reached before a final answer]";
 /// Terminal message when empty-`MaxTokens` recovery is exhausted. Surfaced
 /// instead of an empty success so the turn never silently dead-ends (#2174).
-const MAX_TOKENS_EMPTY_EXHAUSTED_MESSAGE: &str = "[The model repeatedly reached the output token limit without producing any text or tool call — a degenerate or looping generation. Try a stronger model, reduce the context size, or configure an anti-repetition sampler (a non-zero temperature or a repeat penalty).]";
+pub(super) const MAX_TOKENS_EMPTY_EXHAUSTED_MESSAGE: &str = "[The model repeatedly reached the output token limit without producing any text or tool call — a degenerate or looping generation. Try a stronger model, reduce the context size, or configure an anti-repetition sampler (a non-zero temperature or a repeat penalty).]";
 
 /// Keep the exact child transcript on all exits, including errors and a
 /// dropped model future. The terminal answer is appended before returning.
@@ -183,8 +183,19 @@ fn attach_evidence_progress(
     error
 }
 
+/// The one-off notice sent when a run nears its iteration cap (#1691).
+pub(super) fn budget_reminder(iteration: u32, max_iters: u32) -> Message {
+    let remaining = max_iters.saturating_sub(iteration);
+    Message::user(format!(
+        "[budget notice] ~{remaining} tool iteration(s) left before this \
+         run is force-stopped at {max_iters}. Stop exploring now and \
+         deliver: write your result with write_file / edit_file (or state \
+         your final answer) before you run out."
+    ))
+}
+
 /// Sent as the last user row before a budget-grace call (#1691, #2359).
-const GRACE_FINAL_ITERATION_NOTICE: &str = "[budget notice] This is your FINAL iteration — the run stops \
+pub(super) const GRACE_FINAL_ITERATION_NOTICE: &str = "[budget notice] This is your FINAL iteration — the run stops \
      immediately after it, and tools are disabled in this response. \
      Do NOT start new work; give your final answer NOW: what you \
      completed and validated, which files you changed, and what \
@@ -1010,7 +1021,8 @@ impl Agent {
                 messages.push(current_user.clone());
                 messages.extend(volatile_tail);
                 if super::kernel_tools::enabled() {
-                    return self.run_turn_on_kernel(messages, current_user, tracker).await;
+                    let run = self.run_turn_on_kernel(messages, current_user, tracker, &activity);
+                    return run.await;
                 }
 
                 // NEW-16 (codex design): append-only per-turn output log.
@@ -1252,13 +1264,7 @@ impl Agent {
                         && max_iters > 0
                         && iteration.saturating_mul(5) >= max_iters.saturating_mul(4)
                     {
-                        let remaining = max_iters.saturating_sub(iteration);
-                        messages.push(Message::user(format!(
-                            "[budget notice] ~{remaining} tool iteration(s) left before this \
-                             run is force-stopped at {max_iters}. Stop exploring now and \
-                             deliver: write your result with write_file / edit_file (or state \
-                             your final answer) before you run out."
-                        )));
+                        messages.push(budget_reminder(iteration, max_iters));
                         budget_reminder_sent = true;
                     }
                     self.reporter()

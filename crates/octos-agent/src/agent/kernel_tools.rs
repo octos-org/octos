@@ -20,13 +20,20 @@ use octos_kernel::{
 };
 use octos_llm::{ChatConfig, ChatResponse, StopReason, ToolSpec};
 
-use super::loop_runner::{LoopErrorAction, terminal_tool_retry_message};
+use super::activity::LoopActivityState;
+use super::loop_runner::{
+    GRACE_FINAL_ITERATION_NOTICE, LoopErrorAction, MAX_TOKENS_CONTINUATION_LIMIT,
+    MAX_TOKENS_EMPTY_EXHAUSTED_MESSAGE, MAX_TOKENS_EMPTY_RECOVERY_PROMPT, budget_reminder,
+    terminal_tool_retry_message,
+};
 use super::loop_state::LoopRetryState;
 use super::message_repair::sanitize_tool_call_id;
 use super::tool_failures::ToolFailures;
-use super::turn_state::LoopTurnState;
+use super::turn_state::{LoopTurnState, attach_partial_usage};
 use super::verifier::TurnLedger;
-use super::{Agent, AssistantSegmentProvenance, ConversationResponse, TokenTracker};
+use super::{
+    Agent, AssistantSegmentProvenance, ConversationResponse, IncompleteResponseError, TokenTracker,
+};
 use crate::loop_detect::LoopDetector;
 use crate::progress::ProgressEvent;
 
@@ -46,11 +53,13 @@ impl Agent {
         mut messages: Vec<Message>,
         user: Message,
         tracker: Option<&TokenTracker>,
+        activity: &LoopActivityState,
     ) -> Result<ConversationResponse> {
         let provider = self.llm_provider();
         let steps = Arc::new(ToolSteps {
             agent: self,
             tracker,
+            activity,
             iteration: AtomicU32::new(0),
             state: tokio::sync::Mutex::new(StepState {
                 turn: LoopTurnState::new_with_budget(Instant::now(), &self.config),
@@ -71,6 +80,8 @@ impl Agent {
                 stop: None,
                 prompt: Vec::new(),
                 seen: 0,
+                reminded: false,
+                empty_replies: 0,
             }),
         });
         let mut kernel = octos_kernel::Agent::new(Arc::new(AgentModel(steps.clone())));
@@ -95,13 +106,24 @@ impl Agent {
         };
         let done = steps.state.into_inner();
         let usage = done.turn.total_usage().clone();
-        if let Some(error) = out.error {
-            return Err(error);
-        }
-        let stopped_with = match done.stop {
-            Some(Stop::Fail(error)) => return Err(error),
-            Some(Stop::Reply(reply)) => Some(reply),
-            None => None,
+        // A stop the adapter asked for ends the kernel run with an error of
+        // its own making; the stop says how the turn really ended.
+        let mut cut_off = None;
+        let stopped_with = match (done.stop, out.error) {
+            (Some(Stop::Fail(error)), _) | (None, Some(error)) => return Err(error),
+            (Some(Stop::Reply(reply)), _) => Some(reply),
+            (
+                Some(Stop::CutOff {
+                    reply,
+                    reasoning,
+                    provider,
+                }),
+                _,
+            ) => {
+                cut_off = Some((reasoning, self.llm.provider_metadata_for_index(provider)));
+                Some(reply)
+            }
+            (None, None) => None,
         };
 
         let content = stopped_with.unwrap_or_else(|| {
@@ -128,7 +150,7 @@ impl Agent {
                     .push((index, iteration));
             }
         }
-        Ok(ConversationResponse {
+        let mut response = ConversationResponse {
             content,
             reasoning_content: None,
             provider_metadata: None,
@@ -148,7 +170,17 @@ impl Agent {
             tool_results: done.tool_results,
             synthesized_from_spawn_only: false,
             pending_approval: done.pending_approval,
-        })
+        };
+        // A reply cut off at the output limit is an error that carries what
+        // was produced, as it is under the agent's own loop.
+        let Some((reasoning, provider)) = cut_off else {
+            return Ok(response);
+        };
+        response.reasoning_content = reasoning;
+        response.provider_metadata = Some(provider);
+        let total = response.token_usage.clone();
+        let error = IncompleteResponseError { partial: response };
+        Err(attach_partial_usage(error.into(), total))
     }
 }
 
@@ -165,6 +197,12 @@ impl Tool for AgentTool {
     async fn execute(&self, call: &ToolCall, _cancel: &CancellationToken) -> ToolOutput {
         ToolOutput::error(format!("Tool {} was not run", call.name))
     }
+}
+
+/// Whether a response has neither text nor a tool call.
+fn is_empty(response: &ChatResponse) -> bool {
+    let text = response.content.as_deref();
+    text.is_none_or(|text| text.trim().is_empty()) && response.tool_calls.is_empty()
 }
 
 /// What the agent's own loop keeps for the tool steps of one turn.
@@ -187,6 +225,10 @@ struct StepState {
     prompt: Vec<Message>,
     /// How many messages of the kernel's session are already in `prompt`.
     seen: usize,
+    /// Whether the model has been told the iteration cap is near.
+    reminded: bool,
+    /// Replies cut off at the output limit with nothing in them, so far.
+    empty_replies: usize,
 }
 
 /// Why the turn ends before the model stops asking for tools.
@@ -194,6 +236,13 @@ enum Stop {
     Fail(eyre::Report),
     /// End the turn with this reply.
     Reply(String),
+    /// The reply was cut off at the output limit: the turn fails, carrying
+    /// what was produced.
+    CutOff {
+        reply: String,
+        reasoning: Option<String>,
+        provider: Option<usize>,
+    },
 }
 
 /// Runs every tool batch through the agent loop's own tool step, so approval
@@ -202,6 +251,7 @@ enum Stop {
 struct ToolSteps<'a> {
     agent: &'a Agent,
     tracker: Option<&'a TokenTracker>,
+    activity: &'a LoopActivityState,
     /// The kernel turn in progress, numbered from 1.
     iteration: AtomicU32,
     state: tokio::sync::Mutex<StepState>,
@@ -223,13 +273,35 @@ impl Model for AgentModel<'_> {
     ) -> Result<ModelStream> {
         let steps = &*self.0;
         let agent = steps.agent;
-        let iteration = steps.iteration.load(Ordering::Relaxed);
         let mut state = steps.state.lock().await;
         let state = &mut *state;
         state
             .prompt
             .extend_from_slice(&messages[state.seen.min(messages.len())..]);
         state.seen = messages.len();
+        // Out of budget: the turn ends with the budget's message, or, once
+        // per turn, with one last call that may not use tools.
+        let mut last_call = None;
+        if let Some(stop) = state.turn.check_budget(agent, steps.activity) {
+            let at = state.turn.iteration();
+            if !agent.try_budget_grace_call(&stop, &mut state.turn, &mut state.retry, at) {
+                state.turn.record_budget_stop(&stop);
+                state.stop = Some(Stop::Reply(stop.message()));
+                eyre::bail!("the turn is out of budget");
+            }
+            state
+                .prompt
+                .push(Message::user(GRACE_FINAL_ITERATION_NOTICE));
+            last_call = Some(stop.message());
+        }
+        let tools = if last_call.is_some() { &[] } else { tools };
+        let iteration = state.turn.advance_iteration();
+        let limit = agent.config.max_iterations;
+        let near = limit > 0 && iteration.saturating_mul(5) >= limit.saturating_mul(4);
+        if near && !state.reminded {
+            state.prompt.push(budget_reminder(iteration, limit));
+            state.reminded = true;
+        }
         agent
             .prepare_model_prompt(
                 &mut state.prompt,
@@ -239,7 +311,7 @@ impl Model for AgentModel<'_> {
                 steps.tracker,
             )
             .await;
-        let (response, cost) = loop {
+        let (mut response, cost) = loop {
             let spent = state.turn.total_usage().clone();
             let call = agent.call_llm_with_hooks(
                 &state.prompt,
@@ -251,7 +323,29 @@ impl Model for AgentModel<'_> {
                 steps.tracker,
             );
             match call.await {
-                Ok((response, _, cost)) => break (response, cost),
+                Ok((mut response, _, cost)) => {
+                    Agent::normalize_inline_invokes(&mut response);
+                    // A reply cut off with nothing in it: ask again, a
+                    // bounded number of times.
+                    let retry = last_call.is_none()
+                        && response.stop_reason == StopReason::MaxTokens
+                        && is_empty(&response)
+                        && state.empty_replies < MAX_TOKENS_CONTINUATION_LIMIT;
+                    if !retry {
+                        break (response, cost);
+                    }
+                    state.empty_replies += 1;
+                    state
+                        .turn
+                        .record_llm_usage(&response.usage, steps.tracker, cost);
+                    let mut assistant = Message::assistant(String::new());
+                    assistant.reasoning_content = response.reasoning_content;
+                    state.prompt.push(assistant);
+                    state
+                        .prompt
+                        .push(Message::user(MAX_TOKENS_EMPTY_RECOVERY_PROMPT));
+                    tracing::warn!(iteration, "empty reply at the output limit; asking again");
+                }
                 Err(error) => {
                     let action = agent.handle_loop_error_with_dispatch(
                         &error,
@@ -265,14 +359,44 @@ impl Model for AgentModel<'_> {
                 }
             }
         };
-        let usage = octos_core::TokenUsage {
-            input_tokens: response.usage.input_tokens,
-            output_tokens: response.usage.output_tokens,
-            reasoning_tokens: response.usage.reasoning_tokens,
-            cache_read_tokens: response.usage.cache_read_tokens,
-            cache_write_tokens: response.usage.cache_write_tokens,
-        };
-        state.turn.record_usage(&usage, steps.tracker, cost);
+        state
+            .turn
+            .record_llm_usage(&response.usage, steps.tracker, cost);
+        agent.emit_cost_update(&state.turn, &response, cost);
+        if let Some(message) = last_call {
+            // The last call's text is the answer; it cannot ask for tools.
+            response.stop_reason = StopReason::EndTurn;
+            response.tool_calls.clear();
+            if is_empty(&response) {
+                response.content = Some(message);
+            }
+            state.stop = Some(Stop::Reply(response.content.clone().unwrap_or_default()));
+        }
+        match response.stop_reason {
+            StopReason::MaxTokens => {
+                let reply = if is_empty(&response) {
+                    MAX_TOKENS_EMPTY_EXHAUSTED_MESSAGE.to_string()
+                } else {
+                    response.content.unwrap_or_default()
+                };
+                state.stop = Some(Stop::CutOff {
+                    reply,
+                    reasoning: response.reasoning_content,
+                    provider: response.provider_index,
+                });
+                eyre::bail!("the model's output was cut off at the output limit");
+            }
+            StopReason::ContentFiltered => {
+                tracing::warn!("content filtered by provider safety/moderation after retries");
+                response.tool_calls.clear();
+                response.content.get_or_insert_with(|| {
+                    "[Content was blocked by the model's safety filter. \
+                     Please rephrase your request.]"
+                        .to_string()
+                });
+            }
+            _ => {}
+        }
 
         let mut events = Vec::with_capacity(response.tool_calls.len() + 4);
         if let Some(reasoning) = response.reasoning_content {
