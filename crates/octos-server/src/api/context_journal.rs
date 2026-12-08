@@ -81,18 +81,11 @@ fn path_lock(path: &Path) -> Arc<Mutex<()>> {
     lock
 }
 
-pub(super) fn journal_path(data_dir: &Path, session_id: &str) -> PathBuf {
-    let root = context_ledger_path(data_dir, session_id);
-    journal_for(&root, checkpoint_id(&root).ok().flatten().as_deref())
-}
-
-fn journal_for(root: &Path, id: Option<&str>) -> PathBuf {
+fn journal_for(root: &Path, id: &str) -> PathBuf {
     // A checkpoint owns a distinct sidecar. A crash between root promotion
     // and old-sidecar cleanup cannot mix two lineages, even if the obsolete
     // file ends in partial or corrupt bytes. Hashing also confines filenames.
-    let suffix = id
-        .map(|id| sha256_prefixed(id.as_bytes()).replace(':', "-"))
-        .unwrap_or_else(|| "legacy".into());
+    let suffix = sha256_prefixed(id.as_bytes()).replace(':', "-");
     let session = journal_session_prefix(root);
     root.with_file_name(format!("{session}{suffix}.transitions.jsonl"))
 }
@@ -252,11 +245,15 @@ fn decode(bytes: &[u8]) -> Result<Transition, String> {
 // An incomplete final write is not committed; only that suffix may be repaired.
 fn verify_cursor(
     root: &Path,
-    journal: &Path,
+    disk_id: Option<&str>,
     cursor: &Cursor,
     rebuilt: bool,
 ) -> Result<(), String> {
-    let size = file_len(journal)?;
+    let journal = disk_id.map(|id| journal_for(root, id));
+    let size = match journal.as_deref() {
+        Some(path) => file_len(path)?,
+        None => 0,
+    };
     if cursor.path.as_deref() != Some(root) || cursor.checkpoint_id.is_none() {
         if size > 0 && !rebuilt {
             return Err(
@@ -266,7 +263,7 @@ fn verify_cursor(
         }
         return Ok(());
     }
-    if checkpoint_id(root)? != cursor.checkpoint_id {
+    if disk_id != cursor.checkpoint_id.as_deref() {
         return Err("stale context checkpoint lineage".into());
     }
     if size == cursor.offset {
@@ -275,10 +272,11 @@ fn verify_cursor(
     if size < cursor.offset {
         return Err("context journal shortened since last acknowledgement".into());
     }
+    let journal = journal.expect("matching checkpoint id has a journal path");
     let mut file = std::fs::OpenOptions::new()
         .read(true)
         .write(true)
-        .open(journal)
+        .open(&journal)
         .map_err(|e| e.to_string())?;
     file.seek(SeekFrom::Start(cursor.offset))
         .map_err(|e| e.to_string())?;
@@ -311,10 +309,10 @@ fn persist_checkpoint_locked(
         return Err("context checkpoint session mismatch".into());
     }
     let root = context_ledger_path(data_dir, session_id);
-    let journal = journal_path(data_dir, session_id);
+    let disk_id = checkpoint_id(&root)?;
     verify_cursor(
         &root,
-        &journal,
+        disk_id.as_deref(),
         &manager.journal.get(),
         manager.ledger_rebuilt,
     )?;
@@ -329,7 +327,7 @@ fn persist_checkpoint_locked(
     let mut snapshot = manager.snapshot();
     snapshot.journal_checkpoint_id = Some(id.clone());
     let bytes = serde_json::to_vec_pretty(&snapshot).map_err(|e| e.to_string())?;
-    let next_journal = journal_for(&root, Some(&id));
+    let next_journal = journal_for(&root, &id);
     atomic_write_bytes(&next_journal, &[])?;
     atomic_write_bytes(&root, &bytes)?;
     // Root now names the new journal. Every OTHER sidecar for this session
@@ -369,16 +367,17 @@ fn persist_incremental_bounded(
     let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
     let cursor = manager.journal.get();
     if cursor.path.as_deref() != Some(root.as_path()) || cursor.checkpoint_id.is_none() {
-        // Legacy/missing checkpoint migration installs a complete baseline.
         return persist_checkpoint_locked(data_dir, session_id, manager);
     }
-    let journal = journal_path(data_dir, session_id);
-    verify_cursor(&root, &journal, &cursor, false)?;
+    let disk_id = checkpoint_id(&root)?;
+    verify_cursor(&root, disk_id.as_deref(), &cursor, false)?;
+    let checkpoint_id = cursor.checkpoint_id.clone().unwrap();
+    let journal = journal_for(&root, &checkpoint_id);
     persist_tool_output_artifacts(data_dir, manager)?;
     let from = cursor.dirty_from.min(manager.ledger_items.len());
     let transition = Transition {
         schema: TRANSITION_SCHEMA.into(),
-        checkpoint_id: cursor.checkpoint_id.clone().unwrap(),
+        checkpoint_id,
         offset: cursor.offset,
         previous_items: cursor.items,
         tail_from: from,
@@ -422,50 +421,6 @@ fn persist_incremental_bounded(
     Ok(root)
 }
 
-/// One-shot warning when a root snapshot without a checkpoint id leaves a
-/// non-legacy sidecar unread. The one-shot is keyed on the canonical journal
-/// root (NOT the bare session id) and consumed only when an ignored sidecar
-/// is actually present: a root whose first load found nothing still warns
-/// when a sidecar appears later, and two roots sharing one session each
-/// stay individually visible.
-fn warn_orphan_sidecar_ignored(root: &Path, session_id: &str) -> bool {
-    use std::collections::HashSet;
-    use std::path::PathBuf;
-    static WARNED: std::sync::Mutex<Option<HashSet<PathBuf>>> = std::sync::Mutex::new(None);
-    let prefix = journal_session_prefix(root);
-    let Some(parent) = root.parent() else {
-        return false;
-    };
-    let Ok(entries) = std::fs::read_dir(parent) else {
-        return false;
-    };
-    let ignored = entries
-        .flatten()
-        .filter(|entry| {
-            let name = entry.file_name();
-            let name = name.to_string_lossy();
-            name.starts_with(&prefix)
-                && name.ends_with(".transitions.jsonl")
-                && !name.starts_with(&format!("{prefix}legacy"))
-        })
-        .count();
-    if ignored == 0 {
-        return false;
-    }
-    let mut warned = WARNED.lock().unwrap_or_else(|e| e.into_inner());
-    let warned = warned.get_or_insert_with(HashSet::new);
-    if !warned.insert(root.to_path_buf()) {
-        return false;
-    }
-    tracing::warn!(
-        session = session_id,
-        root = %root.display(),
-        ignored,
-        "context journal root lacks a checkpoint id — non-legacy sidecar(s) ignored"
-    );
-    true
-}
-
 pub(super) fn load_snapshot(
     data_dir: &Path,
     session_id: &str,
@@ -479,21 +434,13 @@ pub(super) fn load_snapshot(
     let mut snapshot: ContextSnapshot =
         serde_json::from_slice(&std::fs::read(&root).map_err(|e| e.to_string())?)
             .map_err(|e| format!("parse context checkpoint: {e}"))?;
-    if snapshot.state.session_id != session_id
-        || (snapshot.schema != CONTEXT_MANAGER_SCHEMA
-            && snapshot.schema != LEGACY_CONTEXT_MANAGER_SCHEMA)
-    {
+    if snapshot.state.session_id != session_id || snapshot.schema != CONTEXT_MANAGER_SCHEMA {
         return Err("context checkpoint session/schema mismatch".into());
     }
-    let journal = journal_path(data_dir, session_id);
     let Some(id) = snapshot.journal_checkpoint_id.clone() else {
-        // The root predates checkpoint ids (or lost its header). Any
-        // non-legacy sidecar for this session is then IGNORED — it can never
-        // be matched without the id. Surface that downgrade once per session
-        // per process so silent transition loss is observable.
-        let _ = warn_orphan_sidecar_ignored(&root, session_id);
-        return Ok(Some((snapshot, 0)));
+        return Err("context checkpoint missing journal_checkpoint_id".into());
     };
+    let journal = journal_for(&root, &id);
     let bytes = match std::fs::read(&journal) {
         Ok(bytes) => bytes,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
