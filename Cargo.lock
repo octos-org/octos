@@ -5973,6 +5973,7 @@ dependencies = [
  "octos-core",
  "octos-diagnostics",
  "octos-embed-llama",
+ "octos-ext-admin",
  "octos-fleet",
  "octos-llm",
  "octos-memory",
@@ -6053,6 +6054,21 @@ dependencies = [
  "llama-cpp-2",
  "octos-llm",
  "self_cell",
+ "tokio",
+]
+
+[[package]]
+name = "octos-ext-admin"
+version = "2.1.0"
+dependencies = [
+ "async-trait",
+ "eyre",
+ "futures",
+ "octos-agent",
+ "octos-llm",
+ "reqwest 0.12.28",
+ "serde",
+ "serde_json",
  "tokio",
 ]
 

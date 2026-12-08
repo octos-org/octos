@@ -15,7 +15,7 @@ use std::sync::Arc;
 use eyre::Result;
 use serde::Deserialize;
 
-use super::{Tool, ToolRegistry, ToolResult};
+use octos_agent::tools::{Tool, ToolRegistry, ToolResult};
 
 /// Shared context for all admin API tools.
 pub struct AdminApiContext {
@@ -81,11 +81,11 @@ macro_rules! admin_tool_struct {
     ($($vis:vis $name:ident),+ $(,)?) => {
         $(
             $vis struct $name {
-                ctx: std::sync::Arc<crate::tools::admin::AdminApiContext>,
+                ctx: std::sync::Arc<crate::AdminApiContext>,
             }
 
             impl $name {
-                pub fn new(ctx: std::sync::Arc<crate::tools::admin::AdminApiContext>) -> Self {
+                pub fn new(ctx: std::sync::Arc<crate::AdminApiContext>) -> Self {
                     Self { ctx }
                 }
             }

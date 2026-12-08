@@ -178,10 +178,8 @@ pub use tools::{
     ToolApprovalDecision, ToolApprovalOutcome, ToolApprovalRequest, ToolApprovalRequester,
     ToolConfigStore, ToolOrigin, ToolPolicy, ToolRegistry, ToolResult, TurnAttachmentContext,
     UserQuestionOutcome, UserQuestionRequest, UserQuestionRequester, WebFetchTool, WebSearchTool,
-    WriteFileTool,
-    admin::{AdminApiContext, register_admin_api_tools},
-    install_robot_registry, keep_tool_in_slides_session, make_dispatcher_with_entries,
-    record_dispatch,
+    WriteFileTool, install_robot_registry, keep_tool_in_slides_session,
+    make_dispatcher_with_entries, record_dispatch,
 };
 pub use turn::{Turn, TurnKind, turns_to_messages};
 pub use validators::{
