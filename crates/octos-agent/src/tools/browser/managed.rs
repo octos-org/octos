@@ -26,10 +26,12 @@ use super::handoff::{
     BrowserInputEvent, ControlMode, ControlSnapshot, HandoffError, dispatch_cdp_input,
     origins_match,
 };
+use super::nav_filter::ManagedFilterContext;
+use super::observe::{AgentActionSnapshot, ObservedSnapshot};
 use super::profiles::{
     PersistentProfilePaths, PersistentProfileStore, checkpoint_cookies, restore_cookies,
 };
-use super::view::{BrowserViewConfig, FrameViewport, capture, document};
+use super::view::{BrowserViewConfig, Document, FrameViewport, capture, document};
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct BrowserBinding {
@@ -135,9 +137,12 @@ impl SessionBrowsers {
             forgotten_epoch: AtomicU64::new(0),
             state: watch::Sender::new(initial),
             action: Mutex::new(()),
-            rejected_navigation: AtomicU64::new(0),
+            rejected_navigation: Arc::new(AtomicU64::new(0)),
             dispatched_actions: StdMutex::new(HashSet::new()),
             download_active: AtomicBool::new(false),
+            observed: StdMutex::new(None),
+            step_tracker: StdMutex::new((String::new(), 0)),
+            action_seq: AtomicU64::new(0),
         });
         map.insert(binding, Arc::downgrade(&browser));
         browser
@@ -155,6 +160,7 @@ pub struct BrowserUpdate {
     pub frame: Option<Arc<BrowserFrame>>,
     pub control: ControlSnapshot,
     pub effect: BrowserEffectSnapshot,
+    pub agent_action: AgentActionSnapshot,
 }
 
 impl BrowserUpdate {
@@ -236,9 +242,12 @@ pub struct SessionBrowser {
     forgotten_epoch: AtomicU64,
     state: watch::Sender<BrowserUpdate>,
     pub(super) action: Mutex<()>,
-    pub(super) rejected_navigation: AtomicU64,
+    pub(super) rejected_navigation: Arc<AtomicU64>,
     dispatched_actions: StdMutex<HashSet<String>>,
     pub download_active: AtomicBool,
+    observed: StdMutex<Option<ObservedSnapshot>>,
+    step_tracker: StdMutex<(String, u32)>,
+    action_seq: AtomicU64,
 }
 
 impl SessionBrowser {
@@ -248,6 +257,83 @@ impl SessionBrowser {
 
     pub fn subscribe_state(&self) -> watch::Receiver<BrowserUpdate> {
         self.state.subscribe()
+    }
+
+    pub fn workspace_root(&self) -> &Path {
+        &self.binding.workspace
+    }
+
+    pub(super) fn sync_live_document(&self, doc: &Document) -> Result<(u64, u64)> {
+        let origin = doc.origin();
+        let mut out = None;
+        self.state.send_modify(|s| {
+            let Some(bgen) = s.browser_generation else {
+                return;
+            };
+            if s.origin != origin || s.page_generation.is_none() {
+                s.page_generation = Some(self.generations.fetch_add(1, Ordering::Relaxed));
+                s.origin = origin.clone();
+                s.frame = None;
+                s.updated_at = chrono::Utc::now();
+            }
+            if let Some(pgen) = s.page_generation {
+                out = Some((bgen, pgen));
+            }
+        });
+        out.ok_or_else(|| eyre::eyre!("Session browser is not running"))
+    }
+
+    pub(super) fn set_observed(&self, snap: ObservedSnapshot) {
+        *self.observed.lock().unwrap_or_else(|e| e.into_inner()) = Some(snap);
+    }
+
+    pub fn observed_snapshot(&self) -> Option<ObservedSnapshot> {
+        self.observed
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    pub(super) fn agent_step_status(&self) -> (u32, u32) {
+        let (_, used) = &*self.step_tracker.lock().unwrap_or_else(|e| e.into_inner());
+        (*used, self.config.max_agent_actions_per_turn)
+    }
+
+    pub(super) fn reset_agent_steps(&self) {
+        let mut guard = self.step_tracker.lock().unwrap_or_else(|e| e.into_inner());
+        guard.1 = 0;
+    }
+
+    pub(super) fn record_agent_action(
+        &self,
+        kind: &str,
+        x: Option<f64>,
+        y: Option<f64>,
+        label: Option<String>,
+        status: &str,
+        detail: Option<String>,
+    ) {
+        let (steps_used, max_steps) = self.agent_step_status();
+        let seq = self.action_seq.fetch_add(1, Ordering::Relaxed) + 1;
+        let now = chrono::Utc::now();
+        self.state.send_modify(|s| {
+            if s.control.private {
+                return;
+            }
+            s.agent_action = AgentActionSnapshot {
+                sequence: seq,
+                kind: Some(kind.to_owned()),
+                x,
+                y,
+                label: label.clone(),
+                status: status.to_owned(),
+                detail: detail.clone(),
+                at: Some(now),
+                steps_used,
+                max_steps,
+            };
+            s.updated_at = now;
+        });
     }
 
     pub fn update_effect(&self, f: impl FnOnce(&mut BrowserEffectSnapshot)) {
@@ -472,6 +558,10 @@ impl SessionBrowser {
         let mut chrome = BrowserSession::launch(
             Some(&self.config.limits),
             persisted.as_ref().map(|(_, p)| p.chrome_dir.clone()),
+            Some(ManagedFilterContext {
+                config: self.config.clone(),
+                rejected_navigation: self.rejected_navigation.clone(),
+            }),
         )
         .await
         .map_err(|_| {
@@ -553,6 +643,7 @@ impl SessionBrowser {
             return;
         }
         if let Some(running) = live.take() {
+            *self.observed.lock().unwrap_or_else(|e| e.into_inner()) = None;
             let reason = if self.deleted.load(Ordering::Acquire) {
                 Some("session_deleted")
             } else {
@@ -631,9 +722,13 @@ impl SessionBrowser {
             s.control.resume_requires_origin_confirm |= private;
             if private {
                 s.frame = None;
+                s.agent_action = AgentActionSnapshot::default();
             }
             s.updated_at = now;
         });
+        if private {
+            *self.observed.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        }
         Ok(self.state.borrow().clone())
     }
 
@@ -701,6 +796,9 @@ impl SessionBrowser {
                 checkpoint_cookies(&running.chrome.page, &paths.cookies_file).await;
             }
         }
+        if resume {
+            self.reset_agent_steps();
+        }
         let now = chrono::Utc::now();
         self.state.send_modify(|s| {
             s.control.controller_conn = None;
@@ -750,6 +848,7 @@ impl SessionBrowser {
             }
         }
         running.last_action = Instant::now();
+        self.reset_agent_steps();
         let now = chrono::Utc::now();
         self.state.send_modify(|s| {
             s.control.mode = ControlMode::Agent;

@@ -15,6 +15,8 @@ pub struct BrowserViewConfig {
     pub enabled: bool,
     pub handoff_enabled: bool,
     pub effects_enabled: bool,
+    pub agent_input_enabled: bool,
+    pub max_agent_actions_per_turn: u32,
     pub profile_storage_dir: Option<PathBuf>,
     pub control_lease_seconds: u64,
     pub remembered_login_ttl_days: u64,
@@ -30,6 +32,8 @@ impl Default for BrowserViewConfig {
             enabled: false,
             handoff_enabled: false,
             effects_enabled: false,
+            agent_input_enabled: false,
+            max_agent_actions_per_turn: 20,
             profile_storage_dir: None,
             control_lease_seconds: 60,
             remembered_login_ttl_days: 7,
@@ -86,8 +90,16 @@ impl BrowserViewConfig {
                 "browser_view.effects_enabled requires browser_view.enabled and browser_view.handoff_enabled"
             );
         }
+        if self.agent_input_enabled && !(self.enabled && self.handoff_enabled) {
+            bail!(
+                "browser_view.agent_input_enabled requires browser_view.enabled and browser_view.handoff_enabled"
+            );
+        }
         if !self.enabled {
             return Ok(());
+        }
+        if self.max_agent_actions_per_turn == 0 || self.max_agent_actions_per_turn > 50 {
+            bail!("browser_view.max_agent_actions_per_turn must be between 1 and 50");
         }
         if self.control_lease_seconds == 0 || self.control_lease_seconds > 60 {
             bail!("browser_view.control_lease_seconds must be between 1 and 60");

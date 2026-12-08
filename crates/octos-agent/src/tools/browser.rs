@@ -9,6 +9,8 @@ mod effect_submit;
 pub mod effects;
 pub mod handoff;
 pub mod managed;
+mod nav_filter;
+pub mod observe;
 pub mod profiles;
 pub mod view;
 
@@ -55,6 +57,7 @@ struct BrowserSession {
     page: Page,
     last_used: Instant,
     _handler: tokio::task::JoinHandle<()>,
+    _nav_filter: tokio::task::JoinHandle<()>,
     storage: ProfileDir,
 }
 
@@ -62,6 +65,7 @@ impl BrowserSession {
     async fn launch(
         limits: Option<&view::BrowserViewLimits>,
         persistent_dir: Option<std::path::PathBuf>,
+        managed_filter: Option<nav_filter::ManagedFilterContext>,
     ) -> Result<Self> {
         let storage = match persistent_dir {
             Some(dir) => {
@@ -135,12 +139,16 @@ impl BrowserSession {
             .map_err(|e| eyre::eyre!("failed to create page: {e}"))?;
 
         let _ = downloads::set_download_behavior_deny(&browser).await;
+        let nav_filter_handle = nav_filter::install(&page, managed_filter)
+            .await
+            .wrap_err("failed to install browser navigation filter")?;
 
         Ok(Self {
             browser,
             page,
             last_used: Instant::now(),
             _handler: handle,
+            _nav_filter: nav_filter_handle,
             storage,
         })
     }
@@ -154,6 +162,7 @@ impl BrowserSession {
     }
 
     async fn shutdown(mut self) {
+        self._nav_filter.abort();
         if tokio::time::timeout(Duration::from_secs(2), self.browser.close())
             .await
             .is_ok()
@@ -172,6 +181,7 @@ impl BrowserSession {
 /// task is cleaned up.
 impl Drop for BrowserSession {
     fn drop(&mut self) {
+        self._nav_filter.abort();
         self._handler.abort();
     }
 }
@@ -242,7 +252,7 @@ impl BrowserTool {
                 s.shutdown().await;
             }
         }
-        *guard = Some(BrowserSession::launch(None, None).await?);
+        *guard = Some(BrowserSession::launch(None, None, None).await?);
         Ok(())
     }
 }
@@ -279,7 +289,7 @@ impl Tool for BrowserTool {
             "properties": {
                 "action": {
                     "type": "string",
-                    "enum": ["navigate", "get_text", "get_html", "click", "type", "screenshot", "evaluate", "find_elements", "get_links", "submit", "download", "close"],
+                    "enum": ["navigate", "get_text", "get_html", "click", "type", "screenshot", "observe", "evaluate", "find_elements", "get_links", "submit", "download", "close"],
                     "description": "Action to perform"
                 },
                 "url": {
@@ -315,6 +325,7 @@ impl Tool for BrowserTool {
             "click",
             "type",
             "screenshot",
+            "observe",
             "evaluate",
             "find_elements",
             "get_links",
@@ -378,15 +389,8 @@ impl Tool for BrowserTool {
             if !skip_ssrf && let Some(msg) = check_ssrf(url).await {
                 return Ok(ToolResult::fail(msg));
             }
-            // KNOWN RESIDUAL (tracked separately): this validates only the
-            // INITIAL navigation URL. Headless Chrome then follows HTTP 30x,
-            // <meta refresh>, and JS `location=` redirects internally with no
-            // per-hop SSRF re-check, so an allowed page that redirects to a
-            // private host is still reachable. Unlike the reqwest-based tools
-            // (deep_search / mcp_agent), the fix here needs CDP request
-            // interception (`Fetch.enable` / `Network.setRequestInterception`)
-            // to re-validate every navigation — a larger change that needs
-            // real-browser validation and is out of scope for this SSRF pass.
+            // Per-hop redirects (HTTP 30x, <meta refresh>, JS location=) and
+            // subresources are also checked via CDP Fetch.enable in `nav_filter`.
         }
 
         if let Some(browser) = &self.managed
@@ -412,6 +416,9 @@ impl Tool for BrowserTool {
         // Wrap the entire session-holding section with a timeout to prevent
         // a stuck Chrome from blocking the agent indefinitely.
         if let Some(browser) = &self.managed {
+            if input.action == "observe" {
+                return observe::run_managed_observe(browser).await;
+            }
             if input.action == "submit" {
                 return effect_submit::run_managed_submit(browser, input.selector.as_deref()).await;
             }
@@ -533,9 +540,9 @@ impl Tool for BrowserTool {
                 }
             };
         }
-        if matches!(input.action.as_str(), "submit" | "download") {
+        if matches!(input.action.as_str(), "submit" | "download" | "observe") {
             return Ok(failed_action(
-                "Browser submit and download require a managed session browser",
+                "Browser observe, submit, and download require a managed session browser",
             ));
         }
         let session_arc = self.session.clone();
