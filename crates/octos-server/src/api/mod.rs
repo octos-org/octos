@@ -7,6 +7,7 @@
 //! exclusively. The harness/admin and swarm event surfaces still use a
 //! process-wide [`EventBroadcaster`] over SSE (admin-only).
 
+pub mod activity_audit;
 pub mod admin;
 pub mod admin_audit;
 pub mod admin_setup;
