@@ -31,6 +31,7 @@ Opt-in deployment-scoped team workspaces (`OCTOS_TEAM_WORKSPACES=1`, disabled in
 | `team/roster/get` | Owner | `{}` | `{ tenant_id, owner_member_id, members: [{ membership_id, user_id, email, is_owner, revision, grants }], pending_invitations: [{ invitation_id, email, workspace_id, workspace_label, seat, expires_at, issuer_member_id, state: "pending"\|"expired"\|"revoked" }] }` |
 | `team/member/seat/set` | Owner | `membership_id`, `workspace_id`, `seat` (`"editor"\|"reviewer"\|null`), optional paired `member_revision` + `grant_revision` | `{ membership_id, workspace_id, seat, member_revision, grant_revision }` |
 | `team/member/remove` | Owner | `membership_id`, optional `member_revision` | `{ membership_id, removed: true, member_revision }` |
+| `team/member/login_link` | Owner | `membership_id` | `{ membership_id, token, expires_at }`: one-time login link (24 h), refused for deployment admins |
 | `team/workspace/files/list` | Member | `workspace_id`, `path?` | `{ workspace_id, seat, entries }` |
 | `team/workspace/files/search` | Authenticated | `query`, `workspace_id?` | `{ matches }` (empty for unauthorized third account) |
 | `team/workspace/file/read` | Member | `workspace_id`, `path` | `{ workspace_id, path, content }` |

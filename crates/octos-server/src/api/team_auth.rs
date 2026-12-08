@@ -44,6 +44,7 @@ pub const TEAM_METHODS: &[&str] = &[
     "team/roster/get",
     "team/member/seat/set",
     "team/member/remove",
+    "team/member/login_link",
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -849,6 +850,48 @@ pub async fn rpc(
             Ok(
                 json!({ "membership_id": out.membership_id, "removed": true, "member_revision": out.member_revision }),
             )
+        }
+        "team/member/login_link" => {
+            let mid = req_field(p.membership_id, "membership_id")?;
+            let roster = team.store.roster(actor).map_err(map_err!(
+                None,
+                "member.login_link",
+                Some(&mid),
+                false
+            ))?;
+            let member = roster
+                .members
+                .iter()
+                .find(|m| m.membership_id == mid)
+                .ok_or_else(|| {
+                    RpcError::invalid_request("member not found")
+                        .with_data(json!({ "kind": "not_found" }))
+                })?;
+            let target = state
+                .user_store
+                .as_ref()
+                .and_then(|us| us.get(&member.user_id).ok().flatten())
+                .ok_or_else(|| RpcError::invalid_request("member account not found"))?;
+            // A team owner signs in as team members only, never as a
+            // deployment admin.
+            if matches!(target.role, UserRole::Admin) {
+                return Err(RpcError::permission_denied(
+                    "login links for deployment admins come from the admin page",
+                ));
+            }
+            let auth = state
+                .auth_manager
+                .as_ref()
+                .ok_or_else(|| RpcError::internal_error("auth manager unavailable"))?;
+            let (token, expires_at) = auth.create_login_link(&target.id).await;
+            team.audit(TeamAuditInput::allowed(
+                &u.id,
+                roster.owner_member_id.as_deref(),
+                None,
+                "member.login_link",
+                Some(&mid),
+            ));
+            Ok(json!({ "membership_id": mid, "token": token, "expires_at": expires_at }))
         }
         _ => Err(RpcError::method_not_found(request.method.clone())),
     }
