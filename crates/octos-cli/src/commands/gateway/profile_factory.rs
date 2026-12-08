@@ -86,42 +86,30 @@ pub(crate) fn build_llm_stack(
             vec![Arc::new(RetryProvider::new(base_provider))];
         let mut costs: Vec<f64> = vec![0.0]; // primary cost unknown
         for fallback in &config.fallback_models {
-            match crate::qos_catalog::create_fallback_provider(config, &provider_name, fallback) {
-                Ok(provider) => {
-                    // #2142: per-fallback context-window override.
-                    let provider = crate::qos_catalog::apply_context_window_override(
-                        provider,
-                        fallback.context_window,
-                        "fallback",
-                    );
-                    providers.push(Arc::new(RetryProvider::new(provider)));
-                    costs.push(fallback.cost_per_m.unwrap_or(0.0));
-                }
-                Err(error) => {
-                    return Err(error).wrap_err_with(|| {
+            let provider =
+                crate::qos_catalog::create_fallback_provider(config, &provider_name, fallback)
+                    .wrap_err_with(|| {
                         format!(
                             "configured profile fallback construction failed (operation=build_fallback_lane provider={} model={})",
                             fallback.provider,
                             fallback.model.as_deref().unwrap_or("<default>")
                         )
-                    });
-                }
-            }
+                    })?;
+            // #2142: per-fallback context-window override.
+            let provider = crate::qos_catalog::apply_context_window_override(
+                provider,
+                fallback.context_window,
+                "fallback",
+            );
+            providers.push(Arc::new(RetryProvider::new(provider)));
+            costs.push(fallback.cost_per_m.unwrap_or(0.0));
         }
 
         if providers.len() > 1 {
-            let adaptive_config = config
-                .adaptive_routing
-                .as_ref()
-                .map(AdaptiveConfig::from)
-                .unwrap_or_default();
             let routing_config = config.adaptive_routing.as_ref();
-            let mode = routing_config
-                .map(|value| value.mode.into())
-                .unwrap_or(octos_llm::AdaptiveMode::Lane);
-            let qos_ranking = routing_config
-                .map(|value| value.qos_ranking)
-                .unwrap_or(true);
+            let adaptive_config = routing_config.map(AdaptiveConfig::from).unwrap_or_default();
+            let mode = routing_config.map_or(octos_llm::AdaptiveMode::Lane, |v| v.mode.into());
+            let qos_ranking = routing_config.map_or(true, |v| v.qos_ranking);
             let slot_count = providers.len();
             let router = Arc::new(
                 AdaptiveRouter::new(providers, &costs, adaptive_config)
@@ -304,6 +292,60 @@ pub(crate) fn build_plugin_env(
     }
 
     env
+}
+
+/// Memory bank tools.
+pub(super) fn register_memory_bank_tools(
+    tools: &mut ToolRegistry,
+    memory_store: &Arc<MemoryStore>,
+    recall: &Arc<octos_memory::RecallStore>,
+    embedder: &Option<Arc<dyn octos_llm::EmbeddingProvider>>,
+    refresh_enabled: bool,
+) {
+    tools.register(
+        octos_agent::RecallMemoryTool::new(memory_store.clone())
+            .with_recall(recall.clone(), embedder.clone()),
+    );
+    tools.register(octos_agent::MemorySearchTool::new(
+        recall.clone(),
+        embedder.clone(),
+    ));
+    tools.register(octos_agent::MemoryLoadTool::new(
+        recall.clone(),
+        memory_store.clone(),
+    ));
+    tools.register(octos_agent::SaveMemoryTool::new(memory_store.clone()));
+    tools.register(octos_agent::RecordMemoryUseTool::new(memory_store.clone()));
+    if refresh_enabled {
+        tools.register(octos_agent::MemoryNoteTool::new(memory_store.clone()));
+    }
+}
+
+pub(super) async fn start_mcp_servers_into(
+    tools: &mut ToolRegistry,
+    servers: &[octos_agent::McpServerConfig],
+    label: &str,
+) {
+    if servers.is_empty() {
+        return;
+    }
+    match octos_agent::McpClient::start(servers).await {
+        Ok(client) => client.register_tools(tools),
+        Err(e) => warn!("{label} MCP initialization failed: {e}"),
+    }
+}
+
+pub(super) fn register_browser_timeout(
+    tools: &mut ToolRegistry,
+    secs: Option<u64>,
+    tool_config: &Arc<octos_agent::ToolConfigStore>,
+) {
+    if let Some(secs) = secs {
+        tools.register(
+            octos_agent::BrowserTool::with_timeout(Duration::from_secs(secs))
+                .with_config(tool_config.clone()),
+        );
+    }
 }
 
 /// Apply `config`'s tool policy, context-based tag filter and provider-specific
@@ -526,186 +568,167 @@ impl ProfileActorFactoryBuilder {
         // Child bots with admin_mode=true reuse the parent's tool registry snapshot
         // (which already has full tools + admin API). Child bots with admin_mode=false
         // build their own fresh registry (full tools, no admin API).
-        let tool_registry_factory: Arc<SnapshotToolRegistryFactory> = if effective_profile
-            .config
-            .admin_mode
-        {
-            self.tool_registry_factory.clone()
-        } else {
-            let mut sandbox_config = self.sandbox_config.clone();
-            if sandbox_config.read_allow_paths.is_empty() {
-                sandbox_config
-                    .read_allow_paths
-                    .push(self.project_dir.to_string_lossy().into_owned());
-            }
-            let sandbox = octos_agent::create_sandbox(&sandbox_config);
-            let mut tools = ToolRegistry::with_builtins_and_sandbox(&profile_data_dir, sandbox);
-            tools.set_output_dir_hint(
-                profile_data_dir
-                    .join("skill-output")
-                    .to_string_lossy()
-                    .to_string(),
-            );
-            tools.inject_tool_config(self.tool_config.clone());
-            if let Some(secs) = effective_profile.config.gateway.browser_timeout_secs {
-                tools.register(
-                    octos_agent::BrowserTool::with_timeout(std::time::Duration::from_secs(secs))
-                        .with_config(self.tool_config.clone()),
-                );
-            }
-
-            if !profile_config.mcp_servers.is_empty() {
-                match octos_agent::McpClient::start(&profile_config.mcp_servers).await {
-                    Ok(client) => client.register_tools(&mut tools),
-                    Err(e) => warn!(profile_id, "child bot MCP initialization failed: {e}"),
-                }
-            }
-
-            // Load plugins
-            let plugin_work_dir = profile_data_dir.join("skill-output");
-            let mut plugin_env = build_plugin_env(&profile_config, &provider_name);
-            plugin_env.extend(profile_plugin_env(&effective_profile));
-            crate::skills_scope::push_runtime_plugin_env(
-                &mut plugin_env,
-                &profile_data_dir,
-                &self.project_dir,
-                Some(profile_id),
-                crate::skills_scope::discover_ominix_url().as_deref(),
-            );
-            let plugin_dirs = crate::skills_scope::build_account_plugin_dirs(&profile_data_dir);
-            if !plugin_dirs.is_empty() {
-                // S2 plumbing: pass profile-scoped synthesis config so per-tenant
-                // routing of synthesis credentials works.
-                let synthesis_config = build_research_synthesis_config(&profile_config);
-                match octos_agent::PluginLoader::load_into_with_options_and_filter(
-                    &mut tools,
-                    &plugin_dirs,
-                    &plugin_env,
-                    octos_agent::PluginLoadOptions {
-                        work_dir: Some(&plugin_work_dir),
-                        synthesis_config,
-                        // Section B: opt-in strict signature enforcement.
-                        // Honours `plugins.require_signed` from the
-                        // profile-derived config; default is `false`
-                        // (backward compatible — unsigned plugins still
-                        // load with a warning).
-                        require_signed: profile_config.plugins.require_signed,
-                    },
-                    skill_filter.as_ref(),
-                ) {
-                    Ok(result) => {
-                        child_plugin_prompt_fragments = result.prompt_fragments;
-                        child_plugin_hooks = result.hooks;
-                        if !result.mcp_servers.is_empty() {
-                            match octos_agent::McpClient::start(&result.mcp_servers).await {
-                                Ok(client) => client.register_tools(&mut tools),
-                                Err(e) => warn!(
-                                    profile_id,
-                                    "child bot skill MCP initialization failed: {e}"
-                                ),
-                            }
-                        }
-                    }
-                    Err(e) => warn!(profile_id, "child bot plugin loading failed: {e}"),
-                }
-                // SPEC-VENDOR-NODE-V1 HTTP tool discovery — hard-fail per
-                // @ymote's Finding 2 contract (see chat.rs).
-                octos_agent::plugins::register_http_skills_on_startup(&mut tools, &plugin_dirs)
-                    .await
-                    .wrap_err_with(|| {
-                        format!("HTTP tool discovery failed for child bot profile {profile_id}")
-                    })?;
-            }
-            actor_plugin_dirs = plugin_dirs.clone();
-            actor_plugin_env = plugin_env;
-            let search_provider_keys = profile_search_provider_keys(&effective_profile);
-            if !search_provider_keys.is_empty() {
-                tools.register(
-                    octos_agent::WebSearchTool::new()
-                        .with_config(self.tool_config.clone())
-                        .with_provider_keys(search_provider_keys.clone()),
-                );
-            }
-
-            tools.register(
-                octos_agent::DeepSearchTool::new(profile_data_dir.join("research"))
-                    .with_provider_keys(search_provider_keys),
-            );
-            tools.register(octos_agent::SynthesizeResearchTool::new(
-                llm.clone(),
-                profile_data_dir.clone(),
-            ));
-            tools.register(octos_agent::ManageSkillsTool::new(
-                profile_data_dir.join("skills"),
-            ));
-            tools.register(
-                octos_agent::RecallMemoryTool::new(self.memory_store.clone())
-                    .with_recall(profile_recall.clone(), profile_embedder.clone()),
-            );
-            tools.register(octos_agent::MemorySearchTool::new(
-                profile_recall.clone(),
-                profile_embedder.clone(),
-            ));
-            tools.register(octos_agent::MemoryLoadTool::new(
-                profile_recall.clone(),
-                self.memory_store.clone(),
-            ));
-            tools.register(octos_agent::SaveMemoryTool::new(self.memory_store.clone()));
-            tools.register(octos_agent::RecordMemoryUseTool::new(
-                self.memory_store.clone(),
-            ));
-            if memory_refresh_enabled {
-                tools.register(octos_agent::MemoryNoteTool::new(self.memory_store.clone()));
-            }
-            apply_config_tool_filters(&mut tools, &profile_config, &provider_name, &model_id);
-            worker_prompt = Some(crate::commands::load_prompt(
-                "worker",
-                octos_agent::DEFAULT_WORKER_PROMPT,
-            ));
-            provider_policy = tools.provider_policy().cloned();
-
-            let child_router = if self.provider_router.is_some() {
-                self.provider_router.clone()
-            } else if profile_config.fallback_models.is_empty() {
-                None
+        let tool_registry_factory: Arc<SnapshotToolRegistryFactory> =
+            if effective_profile.config.admin_mode {
+                self.tool_registry_factory.clone()
             } else {
-                let router = Arc::new(ProviderRouter::new());
-                router.register_with_full_meta(
-                    &model_id,
-                    llm.clone(),
-                    Some("Primary model".into()),
-                    None,
-                    None,
+                let mut sandbox_config = self.sandbox_config.clone();
+                if sandbox_config.read_allow_paths.is_empty() {
+                    sandbox_config
+                        .read_allow_paths
+                        .push(self.project_dir.to_string_lossy().into_owned());
+                }
+                let sandbox = octos_agent::create_sandbox(&sandbox_config);
+                let mut tools = ToolRegistry::with_builtins_and_sandbox(&profile_data_dir, sandbox);
+                tools.set_output_dir_hint(
+                    profile_data_dir
+                        .join("skill-output")
+                        .to_string_lossy()
+                        .to_string(),
                 );
-                let registered = 1 + register_fallback_sub_providers(
-                    &router,
-                    &profile_config,
-                    &provider_name,
+                tools.inject_tool_config(self.tool_config.clone());
+                register_browser_timeout(
+                    &mut tools,
+                    effective_profile.config.gateway.browser_timeout_secs,
+                    &self.tool_config,
+                );
+                start_mcp_servers_into(
+                    &mut tools,
+                    &profile_config.mcp_servers,
+                    &format!("child bot ({profile_id})"),
+                )
+                .await;
+
+                // Load plugins
+                let plugin_work_dir = profile_data_dir.join("skill-output");
+                let mut plugin_env = build_plugin_env(&profile_config, &provider_name);
+                plugin_env.extend(profile_plugin_env(&effective_profile));
+                crate::skills_scope::push_runtime_plugin_env(
+                    &mut plugin_env,
+                    &profile_data_dir,
+                    &self.project_dir,
                     Some(profile_id),
+                    crate::skills_scope::discover_ominix_url().as_deref(),
                 );
-                if registered > 1 { Some(router) } else { None }
+                let plugin_dirs = crate::skills_scope::build_account_plugin_dirs(&profile_data_dir);
+                if !plugin_dirs.is_empty() {
+                    // S2 plumbing: pass profile-scoped synthesis config so per-tenant
+                    // routing of synthesis credentials works.
+                    let synthesis_config = build_research_synthesis_config(&profile_config);
+                    match octos_agent::PluginLoader::load_into_with_options_and_filter(
+                        &mut tools,
+                        &plugin_dirs,
+                        &plugin_env,
+                        octos_agent::PluginLoadOptions {
+                            work_dir: Some(&plugin_work_dir),
+                            synthesis_config,
+                            // Section B: opt-in strict signature enforcement.
+                            // Honours `plugins.require_signed` from the
+                            // profile-derived config; default is `false`
+                            // (backward compatible — unsigned plugins still
+                            // load with a warning).
+                            require_signed: profile_config.plugins.require_signed,
+                        },
+                        skill_filter.as_ref(),
+                    ) {
+                        Ok(result) => {
+                            child_plugin_prompt_fragments = result.prompt_fragments;
+                            child_plugin_hooks = result.hooks;
+                            start_mcp_servers_into(
+                                &mut tools,
+                                &result.mcp_servers,
+                                &format!("child bot ({profile_id}) skill"),
+                            )
+                            .await;
+                        }
+                        Err(e) => warn!(profile_id, "child bot plugin loading failed: {e}"),
+                    }
+                    // SPEC-VENDOR-NODE-V1 HTTP tool discovery — hard-fail per
+                    // @ymote's Finding 2 contract (see chat.rs).
+                    octos_agent::plugins::register_http_skills_on_startup(&mut tools, &plugin_dirs)
+                        .await
+                        .wrap_err_with(|| {
+                            format!("HTTP tool discovery failed for child bot profile {profile_id}")
+                        })?;
+                }
+                actor_plugin_dirs = plugin_dirs.clone();
+                actor_plugin_env = plugin_env;
+                let search_provider_keys = profile_search_provider_keys(&effective_profile);
+                if !search_provider_keys.is_empty() {
+                    tools.register(
+                        octos_agent::WebSearchTool::new()
+                            .with_config(self.tool_config.clone())
+                            .with_provider_keys(search_provider_keys.clone()),
+                    );
+                }
+
+                tools.register(
+                    octos_agent::DeepSearchTool::new(profile_data_dir.join("research"))
+                        .with_provider_keys(search_provider_keys),
+                );
+                tools.register(octos_agent::SynthesizeResearchTool::new(
+                    llm.clone(),
+                    profile_data_dir.clone(),
+                ));
+                tools.register(octos_agent::ManageSkillsTool::new(
+                    profile_data_dir.join("skills"),
+                ));
+                register_memory_bank_tools(
+                    &mut tools,
+                    &self.memory_store,
+                    &profile_recall,
+                    &profile_embedder,
+                    memory_refresh_enabled,
+                );
+                apply_config_tool_filters(&mut tools, &profile_config, &provider_name, &model_id);
+                worker_prompt = Some(crate::commands::load_prompt(
+                    "worker",
+                    octos_agent::DEFAULT_WORKER_PROMPT,
+                ));
+                provider_policy = tools.provider_policy().cloned();
+
+                let child_router = if self.provider_router.is_some() {
+                    self.provider_router.clone()
+                } else if profile_config.fallback_models.is_empty() {
+                    None
+                } else {
+                    let router = Arc::new(ProviderRouter::new());
+                    router.register_with_full_meta(
+                        &model_id,
+                        llm.clone(),
+                        Some("Primary model".into()),
+                        None,
+                        None,
+                    );
+                    let registered = 1 + register_fallback_sub_providers(
+                        &router,
+                        &profile_config,
+                        &provider_name,
+                        Some(profile_id),
+                    );
+                    if registered > 1 { Some(router) } else { None }
+                };
+                provider_router = child_router.clone();
+
+                // RFC-0 (#1289): LRU tool deferral + the `activate_tools`
+                // meta-tool were removed. Every enabled tool is emitted every
+                // turn (full schema) — no base-tool pin list or auto-defer pass.
+
+                // PR #688 follow-up — codex finding: re-apply tool_policy
+                // AFTER all base-registry tools have been registered. The
+                // first pass at line ~648 ran before some late-registered base
+                // tools existed, so a `tool_policy.deny` entry targeting them
+                // was bypassed at the base level. Per-session re-apply in
+                // `ActorFactory::spawn` still covers `run_pipeline`.
+                if let Some(ref policy) = profile_config.tool_policy {
+                    tools.apply_policy(policy);
+                }
+
+                // Child profiles must not bring back retired DOT execution.
+                pipeline_factory = None;
+
+                Arc::new(SnapshotToolRegistryFactory::new(tools))
             };
-            provider_router = child_router.clone();
-
-            // RFC-0 (#1289): LRU tool deferral + the `activate_tools`
-            // meta-tool were removed. Every enabled tool is emitted every
-            // turn (full schema) — no base-tool pin list or auto-defer pass.
-
-            // PR #688 follow-up — codex finding: re-apply tool_policy
-            // AFTER all base-registry tools have been registered. The
-            // first pass at line ~648 ran before some late-registered base
-            // tools existed, so a `tool_policy.deny` entry targeting them
-            // was bypassed at the base level. Per-session re-apply in
-            // `ActorFactory::spawn` still covers `run_pipeline`.
-            if let Some(ref policy) = profile_config.tool_policy {
-                tools.apply_policy(policy);
-            }
-
-            // Child profiles must not bring back retired DOT execution.
-            pipeline_factory = None;
-
-            Arc::new(SnapshotToolRegistryFactory::new(tools))
-        };
 
         if !child_plugin_prompt_fragments.is_empty() {
             for fragment in &child_plugin_prompt_fragments {

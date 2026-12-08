@@ -121,7 +121,7 @@ pub struct DoctorCommand {
 
 /// Build the octos-server [`ProductSpec`]. `current_version` is the CLI's OWN
 /// `CARGO_PKG_VERSION`, passed IN here — never the diagnostics crate's.
-fn octos_server_spec() -> ProductSpec {
+pub(super) fn octos_server_spec() -> ProductSpec {
     ProductSpec::new(
         "octos",                   // binary on PATH
         "octos",                   // package / display name
@@ -457,16 +457,21 @@ fn locate_with_octos_bin(spec: &ProductSpec) -> LocatedBinaries {
 /// Best-effort install-method guess from a binary's on-disk path.
 fn install_method_for_path(path: &Path) -> &'static str {
     let p = path.to_string_lossy();
-    if p.contains("/.cargo/bin/") {
-        "cargo"
-    } else if p.contains("node_modules") {
-        "npm"
-    } else if p.contains("/homebrew/") || p.contains("/Cellar/") || p.starts_with("/usr/local/") {
+    const PATTERNS: &[(&[&str], &str)] = &[
+        (&["/.cargo/bin/"], "cargo"),
+        (&["node_modules"], "npm"),
+        (&["/homebrew/", "/Cellar/"], "brew"),
+        (&["/.octos/bin/"], "octoscode auto-install"),
+        (&["/.local/bin/"], "shell installer"),
+    ];
+    if let Some((_, label)) = PATTERNS
+        .iter()
+        .find(|(needles, _)| needles.iter().any(|n| p.contains(n)))
+    {
+        return label;
+    }
+    if p.starts_with("/usr/local/") {
         "brew"
-    } else if p.contains("/.octos/bin/") {
-        "octoscode auto-install"
-    } else if p.contains("/.local/bin/") {
-        "shell installer"
     } else if p.starts_with("/usr/bin/") || p.starts_with("/bin/") {
         "system"
     } else {
@@ -531,60 +536,59 @@ fn installs_check(name: &str, located: &LocatedBinaries) -> Check {
 }
 
 fn network_checks(spec: &ProductSpec, method: &InstallMethod) -> Vec<Check> {
-    let mut checks = Vec::new();
-
     // GitHub reachability (shared probe) — called once, result reused below.
     let reach = reachability(spec);
     let reachable = matches!(reach, Reachability::Reachable);
-    match reach {
-        Reachability::Reachable => checks.push(
+    let mut checks = vec![match reach {
+        Reachability::Reachable => {
             Check::pass(CAT_NETWORK, "GitHub reachable", "api.github.com responded")
-                .with_value("https://api.github.com".to_string()),
-        ),
-        Reachability::Unreachable { reason } => checks.push(Check::warn(
+                .with_value("https://api.github.com".to_string())
+        }
+        Reachability::Unreachable { reason } => Check::warn(
             CAT_NETWORK,
             "GitHub reachable",
             format!("could not reach api.github.com: {reason}"),
             "check network/proxy/DNS, or set OCTOS_GITHUB_TOKEN to dodge rate limits",
-        )),
-    }
+        ),
+    }];
 
     // Best-effort "newer release available" via the shared planner. Only attempt
     // when GitHub looked reachable; any failure is a WARN, never a FAIL.
     if reachable {
-        match update_check(spec, method) {
-            Ok(UpdatePlan::UpToDate) => checks.push(Check::pass(
+        let release_check = match update_check(spec, method) {
+            Ok(UpdatePlan::UpToDate) => Check::pass(
                 CAT_NETWORK,
                 "latest release",
                 format!("up to date (v{})", spec.current_version),
-            )),
-            Ok(UpdatePlan::UpdateAvailable { latest }) => checks.push(Check::warn(
+            ),
+            Ok(UpdatePlan::UpdateAvailable { latest }) => Check::warn(
                 CAT_NETWORK,
                 "latest release",
                 format!("a newer octos is available: v{latest}"),
                 method
                     .upgrade_hint(spec)
                     .unwrap_or_else(|| "run `octos update --check`".to_string()),
-            )),
-            Ok(UpdatePlan::DeferToPackageManager { cmd }) => checks.push(Check::warn(
+            ),
+            Ok(UpdatePlan::DeferToPackageManager { cmd }) => Check::warn(
                 CAT_NETWORK,
                 "latest release",
                 "a newer octos is available",
                 cmd,
-            )),
-            Ok(UpdatePlan::SelfUpdateAllowed) => checks.push(Check::warn(
+            ),
+            Ok(UpdatePlan::SelfUpdateAllowed) => Check::warn(
                 CAT_NETWORK,
                 "latest release",
                 "a newer octos is available (this install can self-update in Stage 3)",
                 "run `octos update --check`",
-            )),
-            Err(err) => checks.push(Check::warn(
+            ),
+            Err(err) => Check::warn(
                 CAT_NETWORK,
                 "latest release",
                 format!("could not check for a newer release: {err}"),
                 "retry when online, or set OCTOS_GITHUB_TOKEN if rate-limited",
-            )),
-        }
+            ),
+        };
+        checks.push(release_check);
     }
 
     checks
@@ -605,44 +609,38 @@ fn config_parse_check(
     ctx: &crate::config_context::ConfigContext,
 ) -> (Check, Option<crate::config::Config>) {
     let exists = config_path.is_file();
+    let value = config_path.display().to_string();
     match crate::config::Config::load_with_context(cwd, ctx) {
-        Ok(config) if exists => {
-            let provider = config.provider.as_deref().unwrap_or("(unset)");
-            let model = config.model.as_deref().unwrap_or("(unset)");
-            let api_type = config.api_type.as_deref().unwrap_or("(default)");
-            let check = Check::pass(
-                CAT_CONFIG,
-                "config.json",
-                format!("parsed — provider {provider} · model {model} · api_type {api_type}"),
-            )
-            .with_value(config_path.display().to_string());
-            (check, Some(config))
-        }
         Ok(config) => {
-            let check = Check::pass(
-                CAT_CONFIG,
-                "config.json",
-                "no config file — built-in defaults in effect (run `octos init` for a quickstart)",
+            let detail = if exists {
+                format!(
+                    "parsed — provider {} · model {} · api_type {}",
+                    config.provider.as_deref().unwrap_or("(unset)"),
+                    config.model.as_deref().unwrap_or("(unset)"),
+                    config.api_type.as_deref().unwrap_or("(default)"),
+                )
+            } else {
+                "no config file — built-in defaults in effect (run `octos init` for a quickstart)"
+                    .to_string()
+            };
+            (
+                Check::pass(CAT_CONFIG, "config.json", detail).with_value(value),
+                Some(config),
             )
-            .with_value(config_path.display().to_string());
-            (check, Some(config))
         }
-        Err(error) => {
-            let check = Check::fail(
+        Err(error) => (
+            Check::fail(
                 CAT_CONFIG,
                 "config.json",
                 format!(
                     "failed to load: {}",
                     redact_quoted_literals(&format!("{error:#}"))
                 ),
-                format!(
-                    "edit {} (inspect with `octos config show`), then rerun octos doctor",
-                    config_path.display()
-                ),
+                format!("edit {value} (inspect with `octos config show`), then rerun octos doctor"),
             )
-            .with_value(config_path.display().to_string());
-            (check, None)
-        }
+            .with_value(value),
+            None,
+        ),
     }
 }
 
@@ -801,41 +799,37 @@ fn provider_checks(config: &crate::config::Config, with_network: bool) -> Vec<Ch
 
     // Endpoint reachability (advisory; skipped offline/tests).
     if with_network {
-        match endpoint.as_deref() {
+        checks.push(match endpoint.as_deref() {
             Some(url) => {
                 let display = endpoint_display.unwrap_or_else(|| "(unparseable URL)".into());
                 match probe_endpoint(url) {
-                    Ok(status) => checks.push(
-                        Check::pass(
-                            CAT_PROVIDER,
-                            "endpoint reachable",
-                            format!("HTTP {status} from the LLM endpoint"),
-                        )
-                        .with_value(display),
+                    Ok(status) => Check::pass(
+                        CAT_PROVIDER,
+                        "endpoint reachable",
+                        format!("HTTP {status} from the LLM endpoint"),
                     ),
-                    Err(error) => checks.push(
-                        Check::warn(
-                            CAT_PROVIDER,
-                            "endpoint reachable",
-                            format!("could not reach {display}: {error}"),
-                            "check network/proxy/DNS, or fix \"base_url\" in config.json",
-                        )
-                        .with_value(display),
+                    Err(error) => Check::warn(
+                        CAT_PROVIDER,
+                        "endpoint reachable",
+                        format!("could not reach {display}: {error}"),
+                        "check network/proxy/DNS, or fix \"base_url\" in config.json",
                     ),
                 }
+                .with_value(display)
             }
-            None => checks.push(Check::pass(
+            None => Check::pass(
                 CAT_PROVIDER,
                 "endpoint reachable",
-                format!(
-                    "no default endpoint known for {canonical} — set \"base_url\" to enable the probe"
-                ),
-            )),
-        }
+                format!("no default endpoint known for {canonical} — set \"base_url\" to enable the probe"),
+            ),
+        });
 
-        // Local model servers all answer the OpenAI `GET /v1/models` shape —
-        // one request verifies the server AND surfaces the loaded model ids.
-        if is_local_server_family(canonical) {
+        // Families that are a local OpenAI-compatible server (unified `local`
+        // plus the engine-branded `ollama`/`vllm`), where `/models` discovery
+        // applies. Local model servers all answer the OpenAI `GET /v1/models`
+        // shape — one request verifies the server AND surfaces the loaded
+        // model ids.
+        if matches!(canonical, "local" | "ollama" | "vllm") {
             // Authenticate exactly as the runtime would (auth store → env
             // chain): a `llama-server --api-key` deployment must list models
             // instead of false-alarming with 401 (codex + adversarial pass).
@@ -852,12 +846,6 @@ fn provider_checks(config: &crate::config::Config, with_network: bool) -> Vec<Ch
     }
 
     checks
-}
-
-/// Families that are a local OpenAI-compatible server (unified `local` plus
-/// the engine-branded `ollama`/`vllm`), where `/models` discovery applies.
-fn is_local_server_family(canonical: &str) -> bool {
-    matches!(canonical, "local" | "ollama" | "vllm")
 }
 
 /// `/models` discovery for a local server: reachability with a model list on
@@ -1317,57 +1305,42 @@ fn store_lock_check(category: &'static str, name: String, path: &Path) -> Option
     if !path.is_file() {
         return None;
     }
-    let file = match std::fs::File::open(path) {
-        Ok(file) => file,
-        Err(error) => {
-            return Some(
-                Check::warn(
-                    category,
-                    name,
-                    format!("cannot read store file: {error}"),
-                    "check the file's permissions/ownership",
-                )
-                .with_value(path.display().to_string()),
-            );
-        }
-    };
-    // Advisory file lock via `fs2` (flock / LockFileEx — the same OS
-    // mechanism redb's single-writer lock uses), shared + non-blocking.
-    // Fully-qualified trait calls: std 1.89 grew inherent methods of the same
-    // names which would otherwise win resolution, and the workspace MSRV is
-    // 1.85 (codex r2 P1). Contention is compared against the platform's
-    // canonical contended errno rather than string/kind matching.
-    match fs2::FileExt::try_lock_shared(&file) {
-        Ok(()) => {
-            let _ = fs2::FileExt::unlock(&file);
-            Some(
+    let val = path.display().to_string();
+    let check = match std::fs::File::open(path) {
+        Err(error) => Check::warn(
+            category,
+            name,
+            format!("cannot read store file: {error}"),
+            "check the file's permissions/ownership",
+        ),
+        // Advisory file lock via `fs2` (flock / LockFileEx — the same OS
+        // mechanism redb's single-writer lock uses), shared + non-blocking.
+        // Fully-qualified trait calls: std 1.89 grew inherent methods of the same
+        // names which would otherwise win resolution, and the workspace MSRV is
+        // 1.85 (codex r2 P1). Contention is compared against the platform's
+        // canonical contended errno rather than string/kind matching.
+        Ok(file) => match fs2::FileExt::try_lock_shared(&file) {
+            Ok(()) => {
+                let _ = fs2::FileExt::unlock(&file);
                 Check::pass(category, name, "present, not locked by another process")
-                    .with_value(path.display().to_string()),
-            )
-        }
-        Err(error)
-            if error.raw_os_error() == fs2::lock_contended_error().raw_os_error() =>
-        {
-            Some(
+            }
+            Err(error) if error.raw_os_error() == fs2::lock_contended_error().raw_os_error() => {
                 Check::warn(
                     category,
                     name,
                     "in use by another octos process (an `octos serve` on this data-dir?)",
                     "expected while a serve runs; a SECOND serve on the same data-dir will fail to start",
                 )
-                .with_value(path.display().to_string()),
-            )
-        }
-        Err(error) => Some(
-            Check::warn(
+            }
+            Err(error) => Check::warn(
                 category,
                 name,
                 format!("lock state unknown: {error}"),
                 "check the filesystem (network mounts may not support file locks)",
-            )
-            .with_value(path.display().to_string()),
-        ),
-    }
+            ),
+        },
+    };
+    Some(check.with_value(val))
 }
 
 fn profile_base(
@@ -1651,12 +1624,12 @@ fn is_json_whitespace(byte: u8) -> bool {
 fn trim_json_whitespace(bytes: &[u8]) -> &[u8] {
     let start = bytes
         .iter()
-        .position(|&byte| !is_json_whitespace(byte))
+        .position(|&b| !is_json_whitespace(b))
         .unwrap_or(bytes.len());
     let end = bytes
         .iter()
-        .rposition(|&byte| !is_json_whitespace(byte))
-        .map_or(start, |pos| pos + 1);
+        .rposition(|&b| !is_json_whitespace(b))
+        .map_or(start, |p| p + 1);
     &bytes[start..end]
 }
 
@@ -1764,6 +1737,7 @@ fn session_checks(data_dir: &Path, profiles: &[DiscoveredProfile]) -> Vec<Check>
 /// Outcome of the bounded disk walk. `capped`/`unreadable` make the summary
 /// honest: a truncated or partially-unreadable walk must not read as a
 /// complete measurement (codex false-green).
+#[derive(Default)]
 struct DiskUsage {
     bytes: u64,
     files: u64,
@@ -1774,21 +1748,13 @@ struct DiskUsage {
 /// Sum file sizes under `roots` (recursive), visiting at most
 /// [`DISK_WALK_MAX_ENTRIES`] entries. Symlinks are not followed.
 fn disk_usage(roots: &[PathBuf]) -> DiskUsage {
-    let mut usage = DiskUsage {
-        bytes: 0,
-        files: 0,
-        capped: false,
-        unreadable: false,
-    };
+    let mut usage = DiskUsage::default();
     let mut visited = 0usize;
     let mut stack: Vec<PathBuf> = roots.iter().filter(|r| r.exists()).cloned().collect();
     while let Some(dir) = stack.pop() {
-        let entries = match std::fs::read_dir(&dir) {
-            Ok(entries) => entries,
-            Err(_) => {
-                usage.unreadable = true;
-                continue;
-            }
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            usage.unreadable = true;
+            continue;
         };
         for entry in entries.flatten() {
             visited += 1;
@@ -1987,39 +1953,33 @@ fn mcp_checks(config: &crate::config::Config) -> Vec<Check> {
         // Transport precedence mirrors the runtime: `url` wins whenever it is
         // set (`McpServerConfig` dispatch), so a server with BOTH gets its
         // HTTP row, not a stdio false-green (codex r2).
-        match (&server.url, &server.command) {
-            (Some(url), _) => checks.push(
-                // Display-sanitized: an MCP URL may carry a token in its
-                // userinfo/query, which must not land in the support bundle.
-                Check::pass(CAT_MCP, format!("mcp[{index}]"), "HTTP transport")
-                    .with_value(sanitize_url_for_display(url)),
-            ),
+        checks.push(match (&server.url, &server.command) {
+            // Display-sanitized: an MCP URL may carry a token in its
+            // userinfo/query, which must not land in the support bundle.
+            (Some(url), _) => Check::pass(CAT_MCP, format!("mcp[{index}]"), "HTTP transport")
+                .with_value(sanitize_url_for_display(url)),
             (None, Some(command)) => {
+                let name = format!("mcp[{index}] {command}");
                 // A configured command may be an absolute path or a bare
                 // name. PATH resolution only — executability is not probed.
-                let resolvable = Path::new(command).is_file() || binary_on_path(&dirs, command);
-                if resolvable {
-                    checks.push(Check::pass(
-                        CAT_MCP,
-                        format!("mcp[{index}] {command}"),
-                        "stdio command resolvable",
-                    ));
+                if Path::new(command).is_file() || binary_on_path(&dirs, command) {
+                    Check::pass(CAT_MCP, name, "stdio command resolvable")
                 } else {
-                    checks.push(Check::warn(
+                    Check::warn(
                         CAT_MCP,
-                        format!("mcp[{index}] {command}"),
+                        name,
                         "stdio command not found on PATH",
                         "install it or fix mcp_servers[].command in config.json",
-                    ));
+                    )
                 }
             }
-            (None, None) => checks.push(Check::warn(
+            (None, None) => Check::warn(
                 CAT_MCP,
                 format!("mcp[{index}]"),
                 "neither command nor url configured",
                 "set mcp_servers[].command (stdio) or .url (HTTP) in config.json",
-            )),
-        }
+            ),
+        });
     }
     checks
 }

@@ -196,7 +196,6 @@ fn handle_account_update(
         Err(msg) => return msg,
     };
 
-    let name_slug = profile.name.to_uppercase().replace([' ', '-'], "_");
     let mut changed = Vec::new();
 
     // Parse key=value pairs (simple split on '=')
@@ -204,72 +203,32 @@ fn handle_account_update(
         let (key, val) = pair.split_once('=').unwrap_or((pair, ""));
         match key {
             "telegram-token" => {
-                let env_name = format!("TELEGRAM_BOT_TOKEN_{name_slug}");
-                profile.config.channels.retain(|ch| {
-                    !matches!(ch, crate::profiles::ChannelCredentials::Telegram { .. })
-                });
-                profile
-                    .config
-                    .channels
-                    .push(crate::profiles::ChannelCredentials::Telegram {
-                        token_env: env_name.clone(),
-                        allowed_senders: String::new(),
-                    });
-                profile.config.env_vars.insert(env_name, val.to_string());
+                crate::commands::account::set_telegram_channel(&mut profile, val, String::new());
                 changed.push("telegram channel");
             }
             "telegram-senders" => {
-                let mut found = false;
-                for ch in &mut profile.config.channels {
-                    if let crate::profiles::ChannelCredentials::Telegram {
-                        allowed_senders, ..
-                    } = ch
-                    {
-                        *allowed_senders = val.to_string();
-                        found = true;
-                    }
-                }
-                if found {
-                    changed.push("telegram senders");
-                } else {
+                if !crate::commands::account::update_telegram_senders(&mut profile, val) {
                     return "No Telegram channel to update senders on. Set telegram-token first."
                         .to_string();
                 }
+                changed.push("telegram senders");
             }
-            "feishu-app-id" | "feishu-app-secret" => {
-                let id_env = format!("LARK_APP_ID_{name_slug}");
-                let secret_env = format!("LARK_APP_SECRET_{name_slug}");
-                if key == "feishu-app-id" {
-                    profile
-                        .config
-                        .env_vars
-                        .insert(id_env.clone(), val.to_string());
-                } else {
-                    profile
-                        .config
-                        .env_vars
-                        .insert(secret_env.clone(), val.to_string());
-                }
-                // Ensure Feishu channel exists
-                if !profile
-                    .config
-                    .channels
-                    .iter()
-                    .any(|ch| matches!(ch, crate::profiles::ChannelCredentials::Feishu { .. }))
-                {
-                    profile
-                        .config
-                        .channels
-                        .push(crate::profiles::ChannelCredentials::Feishu {
-                            app_id_env: id_env,
-                            app_secret_env: secret_env,
-                            mode: "webhook".to_string(),
-                            region: String::new(),
-                            webhook_port: None,
-                            verification_token_env: String::new(),
-                            encrypt_key_env: String::new(),
-                        });
-                }
+            "feishu-app-id" => {
+                crate::commands::account::upsert_feishu_channel(
+                    &mut profile,
+                    Some(val),
+                    None,
+                    false,
+                );
+                changed.push("feishu channel");
+            }
+            "feishu-app-secret" => {
+                crate::commands::account::upsert_feishu_channel(
+                    &mut profile,
+                    None,
+                    Some(val),
+                    false,
+                );
                 changed.push("feishu channel");
             }
             "system-prompt" => {

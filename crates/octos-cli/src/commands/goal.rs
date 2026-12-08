@@ -109,6 +109,27 @@ struct GoalOperatorControlResponse {
     warning: Option<String>,
 }
 
+#[cfg(all(unix, feature = "api"))]
+impl GoalOperatorControlResponse {
+    fn err(msg: impl Into<String>) -> Self {
+        Self {
+            ok: false,
+            result: None,
+            error: Some(msg.into()),
+            warning: None,
+        }
+    }
+}
+
+#[cfg(all(unix, feature = "api"))]
+fn remove_file_if_exists(path: &Path) -> Result<()> {
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error.into()),
+    }
+}
+
 const GOAL_OPERATOR_CONTROL_SOCKET: &str = ".octos-goal-control.sock";
 const GOAL_OPERATOR_TRANSITION_METHOD: &str = "session/goal/operator_transition";
 
@@ -202,23 +223,10 @@ fn publish_goal_control_socket(data_dir: &Path, socket: &GoalControlSocketPath) 
     let resolved = std::fs::canonicalize(data_dir).unwrap_or_else(|_| data_dir.to_path_buf());
     let pointer = resolved.join(GOAL_OPERATOR_CONTROL_SOCKET_POINTER);
     if !socket.relocated {
-        match std::fs::remove_file(&pointer) {
-            Ok(()) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error.into()),
-        }
-        return Ok(());
+        return remove_file_if_exists(&pointer);
     }
     let stage = resolved.join(".octos-goal-control.sock.path.tmp");
-    std::fs::write(
-        &stage,
-        format!(
-            "{}
-",
-            socket.path.display()
-        ),
-    )
-    .wrap_err_with(|| {
+    std::fs::write(&stage, format!("{}\n", socket.path.display())).wrap_err_with(|| {
         format!(
             "failed to stage goal-control socket pointer at {}",
             stage.display()
@@ -338,27 +346,20 @@ fn operator_control_response(
     ledger_status: Option<String>,
     target_status: &str,
 ) -> GoalOperatorControlResponse {
-    if live_status.as_deref() == Some(target_status)
+    let reconciled = live_status.as_deref() == Some(target_status)
         && supervisor_status == live_status
-        && ledger_status == live_status
-    {
-        GoalOperatorControlResponse {
-            ok: true,
-            result: Some(result),
-            error: None,
-            warning: None,
-        }
-    } else {
-        GoalOperatorControlResponse {
-            ok: true,
-            result: Some(result),
-            error: None,
-            warning: Some(format!(
+        && ledger_status == live_status;
+    GoalOperatorControlResponse {
+        ok: true,
+        result: Some(result),
+        error: None,
+        warning: (!reconciled).then(|| {
+            format!(
                 "transition committed but three-way reconciliation failed: \
                  live={live_status:?}, supervisor={supervisor_status:?}, \
                  ledger={ledger_status:?}"
-            )),
-        }
+            )
+        }),
     }
 }
 
@@ -370,11 +371,7 @@ pub(crate) fn spawn_goal_operator_control(
     use std::os::unix::fs::PermissionsExt;
 
     let socket = goal_control_bind_path(data_dir)?;
-    match std::fs::remove_file(&socket.path) {
-        Ok(()) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error.into()),
-    }
+    remove_file_if_exists(&socket.path)?;
     let listener = tokio::net::UnixListener::bind(&socket.path).map_err(|error| {
         eyre!(
             "failed to bind goal operator-control socket at {}: {error}",
@@ -472,26 +469,11 @@ async fn serve_goal_operator_connection(
                         request.action_target_status(),
                     )
                 }
-                Err(error) => GoalOperatorControlResponse {
-                    ok: false,
-                    result: None,
-                    error: Some(error),
-                    warning: None,
-                },
+                Err(error) => GoalOperatorControlResponse::err(error),
             }
         }
-        Ok(_) => GoalOperatorControlResponse {
-            ok: false,
-            result: None,
-            error: Some("unsupported local control method".into()),
-            warning: None,
-        },
-        Err(error) => GoalOperatorControlResponse {
-            ok: false,
-            result: None,
-            error: Some(format!("invalid request: {error}")),
-            warning: None,
-        },
+        Ok(_) => GoalOperatorControlResponse::err("unsupported local control method"),
+        Err(error) => GoalOperatorControlResponse::err(format!("invalid request: {error}")),
     };
     let mut bytes = serde_json::to_vec(&response)?;
     bytes.push(b'\n');
@@ -673,31 +655,17 @@ impl From<octos_fleet::Goal> for GoalStatusView {
     }
 }
 
-/// Structured error payload for `--json` failures (contract: stderr JSON
-/// with an `error` field, non-zero exit).
-#[derive(Debug, Serialize)]
-struct GoalStatusError {
-    error: String,
-    goal_id: Option<String>,
-}
-
 /// #2116 — the most recently modified goal ledger id in `dir` (mtime scan).
 fn latest_goal_ledger_id(dir: &Path) -> Option<String> {
-    let mut best: Option<(std::time::SystemTime, String)> = None;
-    for entry in std::fs::read_dir(dir).ok()?.flatten() {
-        let file_name = entry.file_name();
-        let name = file_name.to_string_lossy();
-        let Some(id) = name.strip_suffix(".db") else {
-            continue;
-        };
-        let Ok(mtime) = entry.metadata().and_then(|m| m.modified()) else {
-            continue;
-        };
-        if best.as_ref().is_none_or(|(b, _)| mtime > *b) {
-            best = Some((mtime, id.to_owned()));
-        }
-    }
-    best.map(|(_, id)| id)
+    std::fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .filter_map(|entry| {
+            let id = entry.file_name().to_str()?.strip_suffix(".db")?.to_owned();
+            Some((entry.metadata().ok()?.modified().ok()?, id))
+        })
+        .max_by_key(|(mtime, _)| *mtime)
+        .map(|(_, id)| id)
 }
 
 /// Load one goal's status straight from its ledger file. Returns
@@ -707,16 +675,16 @@ pub(crate) fn load_goal_status(data_dir: &Path, goal_id: &str) -> Result<Option<
     if !db_path.exists() {
         return Ok(None);
     }
-    let ledger = octos_fleet::GoalLedger::open(&db_path)?;
-    Ok(ledger.get_goal(goal_id)?.map(GoalStatusView::from))
+    Ok(octos_fleet::GoalLedger::open(&db_path)?
+        .get_goal(goal_id)?
+        .map(GoalStatusView::from))
 }
 
+/// Structured error payload for `--json` failures (contract: stderr JSON
+/// with an `error` field, non-zero exit).
 fn emit_error(json: bool, goal_id: Option<&str>, message: &str) -> ! {
     if json {
-        let payload = GoalStatusError {
-            error: message.to_owned(),
-            goal_id: goal_id.map(str::to_owned),
-        };
+        let payload = serde_json::json!({ "error": message, "goal_id": goal_id });
         eprintln!("{}", serde_json::to_string(&payload).expect("error json"));
     } else {
         eprintln!("error: {message}");
@@ -725,17 +693,18 @@ fn emit_error(json: bool, goal_id: Option<&str>, message: &str) -> ! {
 }
 
 fn print_table(view: &GoalStatusView) {
-    println!("goal_id:       {}", view.goal_id);
-    println!("status:        {}", view.status);
-    println!("objective:     {}", view.objective);
-    println!(
-        "tokens:        {} / {}",
-        view.tokens_used, view.token_budget
+    print!(
+        "goal_id:       {}\nstatus:        {}\nobjective:     {}\ntokens:        {} / {}\ntime_seconds:  {}\ncontinuations: {}\ncreated_at_ms: {}\nupdated_at_ms: {}\n",
+        view.goal_id,
+        view.status,
+        view.objective,
+        view.tokens_used,
+        view.token_budget,
+        view.time_used_seconds,
+        view.continuations_used,
+        view.created_at_ms,
+        view.updated_at_ms,
     );
-    println!("time_seconds:  {}", view.time_used_seconds);
-    println!("continuations: {}", view.continuations_used);
-    println!("created_at_ms: {}", view.created_at_ms);
-    println!("updated_at_ms: {}", view.updated_at_ms);
 }
 
 impl Executable for GoalCommand {

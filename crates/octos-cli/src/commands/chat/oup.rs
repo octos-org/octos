@@ -9,9 +9,7 @@ use octos_ui_protocol::ui_protocol::{
 };
 
 use crate::commands::oup_session::{OupFrontend, OupSession};
-use crate::runtime::local_oup::{
-    LocalOupOptions, bootstrap, bootstrap_ephemeral, local_profile, resolve_stored_profile,
-};
+use crate::runtime::local_oup::{LocalOupOptions, bootstrap, bootstrap_ephemeral};
 
 struct TerminalFrontend {
     json: bool,
@@ -146,90 +144,27 @@ impl Drop for SignalTask {
 
 impl ChatCommand {
     pub(super) async fn run_oup(mut self) -> Result<()> {
-        self.message = reconcile_one_shot_prompt(self.message.take(), self.prompt.take())?;
-        if self.json && self.message.is_none() {
-            eyre::bail!("--json requires --message (interactive --json is not supported)");
-        }
-        let cwd = match self.cwd.take() {
-            Some(p) => p,
-            None => std::env::current_dir()?,
-        }
-        .canonicalize()
-        .wrap_err("resolve chat workspace")?;
-        let ctx = super::super::resolve_command_context(self.data_dir.take())?;
-        let stored_profile = resolve_stored_profile(self.profile.as_deref(), &ctx.data_dir)?;
-        let mut config = if let Some(file) = &self.config {
-            Config::from_file(file)?
-        } else if let Some(profile) = &stored_profile {
-            crate::profiles::config_from_profile(profile, None)
-        } else {
-            Config::load_with_context(&cwd, &ctx)?
+        let prep = self.prepare_chat_bootstrap("octos-chat-oup-")?;
+        let cwd = prep.cwd;
+        let data_dir = prep.data_dir;
+        let permissions = prep.permissions;
+        let _ephemeral = prep.ephemeral;
+        let profile_id = prep.profile.id.clone();
+        let options = LocalOupOptions {
+            config: prep.config,
+            profile: prep.profile,
+            data_dir: data_dir.clone(),
+            config_home: prep.config_home.clone(),
+            no_retry: self.no_retry,
+            provider: None,
+            tool_profile: Some(prep.tool_profile),
+            save_episodes: !self.no_session_persistence,
         };
-        detach_route_on_provider_override(&mut config, self.provider.as_deref());
-        config.provider = self.provider.take().or(config.provider);
-        config.model = self.model.take().or(config.model);
-        config.base_url = self.base_url.take().or(config.base_url);
-        config.api_type = self.api_type.take().or(config.api_type);
-        config.max_iterations = Some(self.max_iterations);
-        if let Some(effort) = self.effort {
-            config
-                .gateway
-                .get_or_insert_with(Default::default)
-                .reasoning_effort = Some(effort.into());
-        }
-        let mut tool_profile = match resolve_profile(&self.profile) {
-            Ok((profile, _)) => profile,
-            Err(_) if stored_profile.is_some() => resolve_profile(&None)?.0,
-            Err(error) => return Err(error),
-        };
-        if self.goals {
-            let mut wanted = CHAT_GOAL_TOOLS.to_vec();
-            if self.peers {
-                wanted.extend_from_slice(CHAT_PEER_TOOLS);
-            }
-            widen_allow_list(&mut tool_profile.tools, &wanted);
-        }
-        let permissions = resolve_chat_permissions(
-            self.dangerously_bypass_approvals_and_sandbox,
-            self.sandbox,
-            self.ask_for_approval,
-        )?;
-        if permissions.is_dangerous() {
-            eprintln!(
-                "{}",
-                "⚠ full access — host writes and network without approval"
-                    .red()
-                    .bold()
-            );
-        }
         // Isolate this run's transcript/runtime persistence, not its profile
         // context. Memory, skills, tool configuration and explicit shared-state
         // tools retain their real profile root; automatic episode saving is off.
-        let ephemeral = self
-            .no_session_persistence
-            .then(|| tempfile::Builder::new().prefix("octos-chat-oup-").tempdir())
-            .transpose()?;
-        let data_dir = ephemeral
-            .as_ref()
-            .map(|dir| dir.path().to_owned())
-            .unwrap_or_else(|| ctx.data_dir.clone());
-        let mut profile =
-            stored_profile.unwrap_or_else(|| local_profile(octos_core::MAIN_PROFILE_ID, &config));
-        profile.config.env_vars = config.env_vars.clone();
-        profile.config.gateway.max_iterations = config.max_iterations;
-        let profile_id = profile.id.clone();
-        let options = LocalOupOptions {
-            config,
-            profile,
-            data_dir: data_dir.clone(),
-            config_home: ctx.data_dir.clone(),
-            no_retry: self.no_retry,
-            provider: None,
-            tool_profile: Some(tool_profile),
-            save_episodes: !self.no_session_persistence,
-        };
         let state = if self.no_session_persistence {
-            bootstrap_ephemeral(options, &ctx.data_dir).await?
+            bootstrap_ephemeral(options, &prep.config_home).await?
         } else {
             bootstrap(options).await?
         };

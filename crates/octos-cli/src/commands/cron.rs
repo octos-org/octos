@@ -21,6 +21,34 @@ pub struct CronCommand {
     pub subcommand: CronSubcommand,
 }
 
+#[derive(Debug, Args)]
+pub struct CronAddArgs {
+    /// Job name.
+    #[arg(short, long)]
+    pub name: String,
+    /// Message to send when the job fires.
+    #[arg(short, long)]
+    pub message: String,
+    /// Run every N seconds (recurring).
+    #[arg(long)]
+    pub every: Option<i64>,
+    /// Cron expression with seconds first; weekday 0/7=Sun, 1-5=Mon-Fri.
+    #[arg(long)]
+    pub cron: Option<String>,
+    /// Run once at this ISO timestamp.
+    #[arg(long)]
+    pub at: Option<String>,
+    /// Deliver response to channel.
+    #[arg(short, long)]
+    pub deliver: bool,
+    /// Target channel name.
+    #[arg(long)]
+    pub channel: Option<String>,
+    /// Target chat ID.
+    #[arg(long)]
+    pub to: Option<String>,
+}
+
 #[derive(Debug, Subcommand)]
 pub enum CronSubcommand {
     /// List scheduled jobs.
@@ -30,32 +58,7 @@ pub enum CronSubcommand {
         all: bool,
     },
     /// Add a new scheduled job.
-    Add {
-        /// Job name.
-        #[arg(short, long)]
-        name: String,
-        /// Message to send when the job fires.
-        #[arg(short, long)]
-        message: String,
-        /// Run every N seconds (recurring).
-        #[arg(long)]
-        every: Option<i64>,
-        /// Cron expression with seconds first; weekday 0/7=Sun, 1-5=Mon-Fri.
-        #[arg(long)]
-        cron: Option<String>,
-        /// Run once at this ISO timestamp.
-        #[arg(long)]
-        at: Option<String>,
-        /// Deliver response to channel.
-        #[arg(short, long)]
-        deliver: bool,
-        /// Target channel name.
-        #[arg(long)]
-        channel: Option<String>,
-        /// Target chat ID.
-        #[arg(long)]
-        to: Option<String>,
-    },
+    Add(CronAddArgs),
     /// Remove a scheduled job.
     Remove {
         /// Job ID to remove.
@@ -81,26 +84,7 @@ impl Executable for CronCommand {
 
         match self.subcommand {
             CronSubcommand::List { all } => cmd_list(&store_path, all),
-            CronSubcommand::Add {
-                name,
-                message,
-                every,
-                cron,
-                at,
-                deliver,
-                channel,
-                to,
-            } => cmd_add(
-                &store_path,
-                name,
-                message,
-                every,
-                cron,
-                at,
-                deliver,
-                channel,
-                to,
-            ),
+            CronSubcommand::Add(args) => cmd_add(&store_path, args),
             CronSubcommand::Remove { job_id } => cmd_remove(&store_path, &job_id),
             CronSubcommand::Enable { job_id, disable } => {
                 cmd_enable(&store_path, &job_id, !disable)
@@ -229,18 +213,17 @@ fn cmd_list(store_path: &std::path::Path, include_disabled: bool) -> Result<()> 
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
-fn cmd_add(
-    store_path: &std::path::Path,
-    name: String,
-    message: String,
-    every: Option<i64>,
-    cron: Option<String>,
-    at: Option<String>,
-    deliver: bool,
-    channel: Option<String>,
-    to: Option<String>,
-) -> Result<()> {
+fn cmd_add(store_path: &std::path::Path, args: CronAddArgs) -> Result<()> {
+    let CronAddArgs {
+        name,
+        message,
+        every,
+        cron,
+        at,
+        deliver,
+        channel,
+        to,
+    } = args;
     // Capture a single `now` and reuse it for overflow validation, creation, and
     // scheduling — otherwise a boundary-sized interval can pass a check taken at
     // one instant and then overflow the addition taken a moment later.
