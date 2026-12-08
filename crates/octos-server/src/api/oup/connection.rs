@@ -1949,6 +1949,9 @@ impl ConnectionUiFeatures {
         if self.spend_access {
             spend_rpc::advertise(&mut capabilities);
         }
+        if self.admin_llm_operator {
+            doctor_rpc::advertise(&mut capabilities);
+        }
         if chat_connector::available(state, self) {
             push_capability_feature(
                 &mut capabilities.supported_features,
