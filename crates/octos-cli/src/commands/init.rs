@@ -834,12 +834,22 @@ fn seed_init_profile(state_dir: &std::path::Path, config: &Value, api_key_env: &
             && crate::auth::keychain::is_available()
         {
             let account = crate::auth::keychain::scoped_account(api_key_env_trimmed, &profile_id);
-            crate::auth::keychain::set_secret(&account, secret.trim())
-                .wrap_err("failed to store profile credential during octos init")?;
-            profile.config.env_vars.insert(
-                api_key_env_trimmed.to_owned(),
-                crate::auth::keychain::marker_for(&account),
-            );
+            match crate::auth::keychain::set_secret(&account, secret.trim()) {
+                Ok(()) => {
+                    profile.config.env_vars.insert(
+                        api_key_env_trimmed.to_owned(),
+                        crate::auth::keychain::marker_for(&account),
+                    );
+                }
+                // A locked keychain with no GUI (e.g. over SSH) must not block
+                // or fail init: skip the copy and keep reading the key from
+                // `api_key_env` at runtime, as before the keychain seed.
+                Err(error) => eprintln!(
+                    "warning: could not store {api_key_env_trimmed} in the secret store ({}: {error:#}); \
+                     the default profile will read it from the environment instead",
+                    crate::auth::keychain::backend_name()
+                ),
+            }
         }
     }
     match profile.config.llm.as_mut() {
