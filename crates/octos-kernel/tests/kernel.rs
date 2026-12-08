@@ -38,7 +38,7 @@ impl Model for Script {
         _: &[ToolSpec],
         _: &ChatConfig,
     ) -> eyre::Result<ModelStream> {
-        if messages[0].content.starts_with("You summarize") {
+        if Compaction::is_summary_request(messages) {
             self.summaries.lock().unwrap().push(messages.to_vec());
             let usage = TokenUsage {
                 input_tokens: 7,

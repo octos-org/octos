@@ -73,10 +73,13 @@ impl Agent {
         });
         let mut kernel = octos_kernel::Agent::new(Arc::new(AgentModel(steps.clone())));
         kernel.chat = self.chat_config();
-        kernel.compaction.context_tokens = kernel
-            .compaction
-            .context_tokens
-            .min(provider.context_window());
+        // Compact at the threshold the agent's own loop uses for this window
+        // (70% of it, capped); the kernel keeps `reserve_tokens` below its budget.
+        let window = provider.context_window();
+        let threshold = crate::compaction::compact_threshold_tokens(window);
+        let threshold = u32::try_from(threshold).unwrap_or(u32::MAX);
+        let budget = threshold.saturating_add(kernel.compaction.reserve_tokens);
+        kernel.compaction.context_tokens = budget.min(window);
         for spec in self.tools.specs() {
             kernel.tools.push(Arc::new(AgentTool(spec)));
         }
@@ -219,11 +222,10 @@ impl Model for AgentModel<'_> {
         let state = &mut *state;
         let mut request = std::borrow::Cow::Borrowed(messages);
         let (response, cost) = loop {
-            // The kernel sends no tools only when it asks for a compaction
-            // summary. That text is not part of the reply, so it goes to the
+            // A compaction summary is not part of the reply, so it goes to the
             // provider directly instead of through the step that streams to
             // the user.
-            if tools.is_empty() {
+            if octos_kernel::Compaction::is_summary_request(messages) {
                 let response = agent.llm_provider().chat(messages, tools, config).await?;
                 let usage = &response.usage;
                 let cost = agent.response_usage_cost(
