@@ -22,6 +22,40 @@ use serde_json::{Value, json};
 
 use super::{Tool, ToolResult};
 
+pub(super) fn trim_non_empty(opt: Option<&str>) -> Option<String> {
+    opt.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
+pub(super) fn parse_peer_args<T: serde::de::DeserializeOwned>(
+    args: &Value,
+    tool: &str,
+    hint: &str,
+) -> Result<T, ToolResult> {
+    serde_json::from_value(args.clone()).map_err(|e| {
+        if hint.is_empty() {
+            ToolResult::fail(format!("invalid {tool} arguments: {e}"))
+        } else {
+            ToolResult::fail(format!("invalid {tool} arguments: {e}. {hint}"))
+        }
+    })
+}
+
+pub(super) fn slug_only_schema(description: &str) -> Value {
+    json!({
+        "type": "object",
+        "required": ["slug"],
+        "properties": {
+            "slug": {
+                "type": "string",
+                "minLength": 1,
+                "description": description
+            }
+        }
+    })
+}
+
 /// Host list callback. Takes NO arguments — it always lists ALL of the
 /// caller's peers. Returns the composed plain-text index (the host owns
 /// formatting and caps), or a model-visible error string. Synchronous by
@@ -41,10 +75,6 @@ impl PeerListTool {
     pub fn new(list: PeerListCallback) -> Self {
         Self { list }
     }
-}
-
-fn failure(output: impl Into<String>) -> ToolResult {
-    ToolResult::fail(output)
 }
 
 #[async_trait]
@@ -82,9 +112,6 @@ impl Tool for PeerListTool {
 
     async fn execute(&self, _args: &Value) -> Result<ToolResult> {
         // No arguments: `peer_list` always lists every peer the caller has.
-        match (self.list)() {
-            Ok(text) => Ok(ToolResult::ok(text)),
-            Err(err) => Ok(failure(err)),
-        }
+        Ok((self.list)().map_or_else(ToolResult::fail, ToolResult::ok))
     }
 }

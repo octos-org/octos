@@ -486,6 +486,33 @@ pub(crate) fn resolve_workspace_contract_artifact_paths(
         .collect())
 }
 
+impl WorkspaceContractStatus {
+    fn unready(
+        repo: &WorkspaceRepo,
+        repo_label: String,
+        policy_managed: bool,
+        revision: Option<String>,
+        dirty: bool,
+        error: Option<String>,
+    ) -> Self {
+        Self {
+            repo_label,
+            kind: repo.kind.display_name().to_string(),
+            slug: repo.slug.clone(),
+            policy_managed,
+            revision,
+            dirty,
+            ready: false,
+            error,
+            turn_end_checks: Vec::new(),
+            completion_checks: Vec::new(),
+            artifacts: Vec::new(),
+            validator_outcomes: Vec::new(),
+            optional_validator_warnings: 0,
+        }
+    }
+}
+
 pub fn inspect_workspace_contract(repo: &WorkspaceRepo) -> WorkspaceContractStatus {
     let repo_label = format!("{}/{}", repo.kind.directory_name(), repo.slug);
     let revision = git_head_revision(&repo.root);
@@ -494,61 +521,35 @@ pub fn inspect_workspace_contract(repo: &WorkspaceRepo) -> WorkspaceContractStat
     let policy = match read_workspace_policy(&repo.root) {
         Ok(Some(policy)) => policy,
         Ok(None) => {
-            return WorkspaceContractStatus {
-                repo_label,
-                kind: repo.kind.display_name().to_string(),
-                slug: repo.slug.clone(),
-                policy_managed: false,
-                revision,
-                dirty,
-                ready: false,
-                error: None,
-                turn_end_checks: Vec::new(),
-                completion_checks: Vec::new(),
-                artifacts: Vec::new(),
-                validator_outcomes: Vec::new(),
-                optional_validator_warnings: 0,
-            };
+            return WorkspaceContractStatus::unready(
+                repo, repo_label, false, revision, dirty, None,
+            );
         }
         Err(error) => {
-            return WorkspaceContractStatus {
+            return WorkspaceContractStatus::unready(
+                repo,
                 repo_label,
-                kind: repo.kind.display_name().to_string(),
-                slug: repo.slug.clone(),
-                policy_managed: true,
+                true,
                 revision,
                 dirty,
-                ready: false,
-                error: Some(error.to_string()),
-                turn_end_checks: Vec::new(),
-                completion_checks: Vec::new(),
-                artifacts: Vec::new(),
-                validator_outcomes: Vec::new(),
-                optional_validator_warnings: 0,
-            };
+                Some(error.to_string()),
+            );
         }
     };
 
     if !policy.workspace.kind.matches_project_kind(repo.kind) {
-        return WorkspaceContractStatus {
+        return WorkspaceContractStatus::unready(
+            repo,
             repo_label,
-            kind: repo.kind.display_name().to_string(),
-            slug: repo.slug.clone(),
-            policy_managed: true,
+            true,
             revision,
             dirty,
-            ready: false,
-            error: Some(format!(
+            Some(format!(
                 "workspace policy kind mismatch: expected {}, found {}",
                 WorkspacePolicyKind::from(repo.kind).as_str(),
                 policy.workspace.kind.as_str()
             )),
-            turn_end_checks: Vec::new(),
-            completion_checks: Vec::new(),
-            artifacts: Vec::new(),
-            validator_outcomes: Vec::new(),
-            optional_validator_warnings: 0,
-        };
+        );
     }
 
     inspect_managed_workspace_contract(repo, revision, dirty, &policy)
@@ -867,19 +868,7 @@ fn normalize_turn_summary(summary: &str) -> String {
         compact
     };
 
-    truncate_utf8_boundary(&fallback, 72)
-}
-
-fn truncate_utf8_boundary(s: &str, max_len: usize) -> String {
-    if s.len() <= max_len {
-        return s.to_string();
-    }
-
-    let mut end = max_len;
-    while end > 0 && !s.is_char_boundary(end) {
-        end -= 1;
-    }
-    format!("{}...", &s[..end])
+    octos_core::truncated_utf8(&fallback, 72, "...")
 }
 
 /// Stage everything and commit it when the index differs from `HEAD`, all

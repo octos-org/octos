@@ -352,6 +352,25 @@ impl DelegateTool {
     }
 
     /// Attach a runtime-owned context manager factory for delegated children.
+    fn emit_outcome(
+        &self,
+        sink: Option<&str>,
+        depth: u32,
+        child_task_id: &str,
+        outcome: DelegationOutcome,
+    ) {
+        record_delegation(depth, outcome);
+        let _ = emit_delegation_event(
+            sink,
+            &DelegationEvent::new(
+                depth,
+                self.parent_task_id.clone().unwrap_or_default(),
+                child_task_id,
+                outcome,
+            ),
+        );
+    }
+
     pub fn with_child_prompt_context_manager_factory(
         mut self,
         factory: ChildPromptContextManagerFactory,
@@ -512,30 +531,20 @@ impl Tool for DelegateTool {
             .as_deref()
             .or(self.harness_event_sink.as_deref());
 
-        // Step 1: depth guard. A parent whose budget is already exhausted
-        // must reject synchronously, without spawning.
         let child_budget = match self.depth_budget.increment() {
             Ok(child) => child,
             Err(error) => {
-                record_delegation(
+                self.emit_outcome(
+                    effective_sink,
                     self.depth_budget.child_depth(),
+                    "",
                     DelegationOutcome::DepthExceeded,
                 );
-                let event = DelegationEvent::new(
-                    self.depth_budget.child_depth(),
-                    self.parent_task_id.clone().unwrap_or_default(),
-                    String::new(),
-                    DelegationOutcome::DepthExceeded,
-                );
-                let _ = emit_delegation_event(effective_sink, &event);
                 warn!(
                     parent_depth = self.depth_budget.current,
                     max = self.depth_budget.max,
                     "delegate_task rejected: depth budget exhausted"
                 );
-                // Surface the typed variant through eyre so synchronous
-                // callers can downcast. Report the human-facing message as
-                // well so string-only callers stay readable.
                 return Err(eyre::Report::new(error));
             }
         };
@@ -558,15 +567,11 @@ impl Tool for DelegateTool {
             None => TaskId::new().to_string(),
         };
 
-        record_delegation(child_budget.current, DelegationOutcome::Accepted);
-        let _ = emit_delegation_event(
+        self.emit_outcome(
             effective_sink,
-            &DelegationEvent::new(
-                child_budget.current,
-                self.parent_task_id.clone().unwrap_or_default(),
-                &child_task_id,
-                DelegationOutcome::Accepted,
-            ),
+            child_budget.current,
+            &child_task_id,
+            DelegationOutcome::Accepted,
         );
         info!(
             child_task_id = %child_task_id,
@@ -804,15 +809,11 @@ impl Tool for DelegateTool {
         } else {
             DelegationOutcome::Failed
         };
-        record_delegation(child_budget.current, terminal_outcome);
-        let _ = emit_delegation_event(
+        self.emit_outcome(
             effective_sink,
-            &DelegationEvent::new(
-                child_budget.current,
-                self.parent_task_id.clone().unwrap_or_default(),
-                &child_task_id,
-                terminal_outcome,
-            ),
+            child_budget.current,
+            &child_task_id,
+            terminal_outcome,
         );
 
         Ok(ToolResult {

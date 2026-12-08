@@ -23,8 +23,8 @@ use async_trait::async_trait;
 use eyre::Result;
 use serde::Deserialize;
 use serde_json::Value;
-use serde_json::json;
 
+use super::peer_list::{parse_peer_args, slug_only_schema};
 use super::{Tool, ToolResult};
 
 /// Host callback that reopens a closed peer. The argument is the trimmed
@@ -75,37 +75,21 @@ impl Tool for PeerReopenTool {
     }
 
     fn input_schema(&self) -> Value {
-        json!({
-            "type": "object",
-            "required": ["slug"],
-            "properties": {
-                "slug": {
-                    "type": "string",
-                    "minLength": 1,
-                    "description": "Peer NAME (or slug) to reopen, as reported by peer_list (closed peers)."
-                }
-            }
-        })
+        slug_only_schema("Peer NAME (or slug) to reopen, as reported by peer_list (closed peers).")
     }
 
     async fn execute(&self, args: &Value) -> Result<ToolResult> {
-        let input: Input = match serde_json::from_value(args.clone()) {
-            Ok(i) => i,
-            Err(e) => {
-                return Ok(ToolResult::fail(format!(
-                    "invalid peer_reopen arguments: {e}. Required: {{\"slug\": string}}"
-                )));
-            }
-        };
+        let input: Input =
+            match parse_peer_args(args, "peer_reopen", "Required: {\"slug\": string}") {
+                Ok(i) => i,
+                Err(err) => return Ok(err),
+            };
         let ident = input.slug.trim();
         if ident.is_empty() {
             return Ok(ToolResult::fail(
                 "peer_reopen requires a non-empty peer name or slug",
             ));
         }
-        match (self.reopen)(ident.to_owned()) {
-            Ok(message) => Ok(ToolResult::ok(message)),
-            Err(message) => Ok(ToolResult::fail(message)),
-        }
+        Ok((self.reopen)(ident.to_owned()).map_or_else(ToolResult::fail, ToolResult::ok))
     }
 }

@@ -223,26 +223,18 @@ impl Tool for ReadTaskOutputTool {
 
         let body = match input.mode {
             ReadMode::File { path, mode } => self.read_file(&task, &path, *mode)?,
-            // Codex P2 (round 1): tail mode for multi-megabyte logs must
-            // sample the END of the file, not the first 1 MiB. Pass the
-            // mode hint into the read helper so it can seek-from-end.
             inline_mode => {
-                let mut text = self.read_router_text(&task, mode_hint(&inline_mode))?;
-                // Black-hole fix: a background `spawn` child's transcript
-                // never flows through the SubAgentOutputRouter (only
-                // spawn_only tools append to it), so for such tasks the
-                // router file is absent and this tool silently returned an
-                // empty string — models concluded the child's result "was
-                // lost" and re-did (or overwrote) its work. Fall back to the
-                // supervisor-recorded final output so head/tail/grep operate
-                // on the child's actual result.
-                if text.is_empty() {
-                    if let Some(final_output) = task.final_output.as_deref() {
-                        text = final_output.to_string();
-                    }
+                let mut text = self
+                    .router_path_for(&task)
+                    .map(|p| read_capped_file(&p, mode_hint(&inline_mode), false))
+                    .transpose()?
+                    .unwrap_or_default();
+                if text.is_empty()
+                    && let Some(final_output) = task.final_output.as_deref()
+                {
+                    text = final_output.to_string();
                 }
                 if text.is_empty() {
-                    // Say WHY there is nothing rather than returning "".
                     format!(
                         "(no captured output for task '{}' yet; status={} — a \
                          running task's result is recorded when it finishes)",
@@ -255,7 +247,8 @@ impl Tool for ReadTaskOutputTool {
             }
         };
 
-        let trimmed = truncate_to_cap(body);
+        let mut trimmed = body;
+        octos_core::truncate_utf8(&mut trimmed, MAX_OUTPUT_BYTES, "\n…[truncated]");
         Ok(ToolResult::ok(trimmed))
     }
 }
@@ -263,22 +256,8 @@ impl Tool for ReadTaskOutputTool {
 impl ReadTaskOutputTool {
     fn router_path_for(&self, task: &crate::task_supervisor::BackgroundTask) -> Option<PathBuf> {
         let router = self.output_router.as_ref()?;
-        // Mirror the session_id used by `execution.rs` when wiring the router
-        // for spawn_only background tasks: `agent:<tool_call_id>`.
         let session_id = format!("agent:{}", task.tool_call_id);
         Some(router.path_for(&session_id, &task.id))
-    }
-
-    fn read_router_text(
-        &self,
-        task: &crate::task_supervisor::BackgroundTask,
-        hint: ReadDirection,
-    ) -> Result<String> {
-        let path = match self.router_path_for(task) {
-            Some(p) => p,
-            None => return Ok(String::new()),
-        };
-        read_capped(&path, hint)
     }
 
     fn read_file(
@@ -357,7 +336,7 @@ impl ReadTaskOutputTool {
         // reader must seek to the END of multi-megabyte files; otherwise
         // tail returns the last lines of the first 1 MiB. Mirror the
         // router-side hint logic.
-        let text = read_capped_no_follow(&resolved, mode_hint(&mode))?;
+        let text = read_capped_file(&resolved, mode_hint(&mode), true)?;
         apply_mode(&text, mode)
     }
 }
@@ -574,50 +553,25 @@ fn mode_hint(mode: &ReadMode) -> ReadDirection {
     }
 }
 
-/// Read a file from disk, capped at `MAX_READ_BYTES`. Returns an empty
-/// string if the file does not exist (the task may not have produced
-/// output yet). When `direction` is `FromEnd`, seeks to the end of the
-/// file and reads the trailing window — required for `tail` mode against
-/// multi-megabyte logs.
-fn read_capped(path: &Path, direction: ReadDirection) -> Result<String> {
-    let file = match std::fs::File::open(path) {
-        Ok(f) => f,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(String::new()),
-        Err(e) => return Err(eyre::eyre!("failed to open {}: {e}", path.display())),
-    };
-    read_capped_with_direction(file, direction, path)
-}
-
-/// O_NOFOLLOW variant for `file` mode: a symlink inside the workspace must
-/// not redirect the read to a file outside the workspace boundary.
-/// Mirrors the safety the built-in `read_file` tool gets.
-fn read_capped_no_follow(path: &Path, direction: ReadDirection) -> Result<String> {
+fn read_capped_file(path: &Path, direction: ReadDirection, no_follow: bool) -> Result<String> {
     let mut opts = std::fs::OpenOptions::new();
     opts.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(libc::O_NOFOLLOW);
-    }
-    #[cfg(not(unix))]
-    {
+    if no_follow {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.custom_flags(libc::O_NOFOLLOW);
+        }
+        #[cfg(not(unix))]
         if path.symlink_metadata().is_ok_and(|m| m.is_symlink()) {
             eyre::bail!("symlink rejected: {}", path.display());
         }
     }
-    let file = match opts.open(path) {
+    let mut file = match opts.open(path) {
         Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(String::new()),
         Err(e) => return Err(eyre::eyre!("failed to open {}: {e}", path.display())),
     };
-    read_capped_with_direction(file, direction, path)
-}
-
-fn read_capped_with_direction(
-    mut file: std::fs::File,
-    direction: ReadDirection,
-    path: &Path,
-) -> Result<String> {
     let len = file
         .metadata()
         .map(|m| m.len())
@@ -627,23 +581,9 @@ fn read_capped_with_direction(
             .wrap_err_with(|| format!("seek {}", path.display()))?;
     }
     let mut buf = Vec::with_capacity(MAX_READ_BYTES.min(64 * 1024));
-    let mut limited = file.by_ref().take(MAX_READ_BYTES as u64);
-    limited
+    file.by_ref()
+        .take(MAX_READ_BYTES as u64)
         .read_to_end(&mut buf)
         .wrap_err_with(|| format!("read {}", path.display()))?;
     Ok(String::from_utf8_lossy(&buf).into_owned())
-}
-
-/// Cap the final tool output at `MAX_OUTPUT_BYTES`, byte-safe (UTF-8 boundary).
-fn truncate_to_cap(mut s: String) -> String {
-    if s.len() <= MAX_OUTPUT_BYTES {
-        return s;
-    }
-    let mut cut = MAX_OUTPUT_BYTES;
-    while cut > 0 && !s.is_char_boundary(cut) {
-        cut -= 1;
-    }
-    s.truncate(cut);
-    s.push_str("\n…[truncated]");
-    s
 }

@@ -147,8 +147,7 @@ fn is_sensitive_rel(rel: &str) -> bool {
         || lower.ends_with(".key")
 }
 
-fn dir_disk_bytes(root: &Path) -> u64 {
-    let mut total = 0u64;
+fn walk_tree(root: &Path, skip_symlinks: bool, mut visit: impl FnMut(&Path, &std::fs::Metadata)) {
     let mut stack = vec![root.to_path_buf()];
     while let Some(dir) = stack.pop() {
         let Ok(entries) = std::fs::read_dir(&dir) else {
@@ -159,16 +158,24 @@ fn dir_disk_bytes(root: &Path) -> u64 {
             let Ok(meta) = std::fs::symlink_metadata(&p) else {
                 continue;
             };
-            if meta.file_type().is_symlink() {
+            if skip_symlinks && meta.file_type().is_symlink() {
                 continue;
             }
             if meta.is_dir() {
-                stack.push(p);
-            } else if meta.is_file() {
-                total = total.saturating_add(meta.len());
+                stack.push(p.clone());
             }
+            visit(&p, &meta);
         }
     }
+}
+
+fn dir_disk_bytes(root: &Path) -> u64 {
+    let mut total = 0u64;
+    walk_tree(root, true, |_, meta| {
+        if meta.is_file() {
+            total = total.saturating_add(meta.len());
+        }
+    });
     total
 }
 
@@ -320,15 +327,8 @@ pub struct SnapshotInfo {
 /// Stable 16-hex-char hash of a workspace path, used as the snapshot
 /// git-dir name so distinct workspaces sharing one data dir never mix.
 pub fn workspace_hash(workspace: &Path) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(workspace.to_string_lossy().as_bytes());
-    let digest = hasher.finalize();
-    let mut out = String::with_capacity(16);
-    for byte in digest.iter().take(8) {
-        use std::fmt::Write;
-        let _ = write!(out, "{byte:02x}");
-    }
-    out
+    let digest = Sha256::digest(workspace.to_string_lossy().as_bytes());
+    format!("{:x}", digest)[..16].to_string()
 }
 
 /// Process-wide cached `git` binary discovery (`which`/`where` semantics
@@ -972,21 +972,17 @@ impl SnapshotManager {
             .split('\0')
             .filter(|p| !p.is_empty() && !in_any(&hidden, p))
         {
-            let path = Path::new(rel);
             // git emits workspace-relative paths; refuse anything absolute
             // or traversing (defence in depth against a tampered snapshot
             // repo).
-            let suspicious = path.is_absolute()
-                || path
-                    .components()
-                    .any(|c| !matches!(c, Component::Normal(_)));
-            if suspicious {
+            if !is_safe_rel(rel) {
                 tracing::warn!(
                     path = rel,
                     "skipping suspicious path during snapshot restore"
                 );
                 continue;
             }
+            let path = Path::new(rel);
             match std::fs::remove_file(self.workspace.join(path)) {
                 Ok(()) => {}
                 Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
@@ -1061,15 +1057,10 @@ impl SnapshotManager {
             self.run_git_without(&["diff", "--name-only", "-z", full, &current.0], &hidden)?;
         let mut conflicts: Vec<String> = Vec::new();
         for rel in changed.split('\0').filter(|p| !p.is_empty()) {
-            let path = Path::new(rel);
-            if path.is_absolute()
-                || path
-                    .components()
-                    .any(|c| !matches!(c, Component::Normal(_)))
-            {
+            if !is_safe_rel(rel) {
                 continue;
             }
-            let abs = self.workspace.join(path);
+            let abs = self.workspace.join(rel);
             let current_blob = if abs.is_file() {
                 self.run_git(&["hash-object", "--", rel])?
                     .trim()
@@ -1251,31 +1242,29 @@ impl SnapshotManager {
         });
 
         let mut last_disk_check = Instant::now();
-        let abort_child = |child: &mut std::process::Child| {
+        let abort_child = |child: &mut std::process::Child,
+                           stdin_h: Option<std::thread::JoinHandle<()>>,
+                           stdout_h: std::thread::JoinHandle<Vec<u8>>,
+                           stderr_h: std::thread::JoinHandle<Vec<u8>>| {
             let _ = child.kill();
             let _ = child.wait();
             self.cleanup_temp_files();
+            if let Some(h) = stdin_h {
+                let _ = h.join();
+            }
+            let _ = stdout_h.join();
+            let _ = stderr_h.join();
         };
         let status = loop {
             if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
-                abort_child(&mut child);
-                if let Some(h) = stdin_handle {
-                    let _ = h.join();
-                }
-                let _ = stdout_handle.join();
-                let _ = stderr_handle.join();
+                abort_child(&mut child, stdin_handle, stdout_handle, stderr_handle);
                 return Err(SnapshotCancelled.into());
             }
             if enforce_disk_cap && last_disk_check.elapsed() >= Duration::from_millis(200) {
                 last_disk_check = Instant::now();
                 let used = dir_disk_bytes(&self.git_dir);
                 if used > self.max_bytes {
-                    abort_child(&mut child);
-                    if let Some(h) = stdin_handle {
-                        let _ = h.join();
-                    }
-                    let _ = stdout_handle.join();
-                    let _ = stderr_handle.join();
+                    abort_child(&mut child, stdin_handle, stdout_handle, stderr_handle);
                     return Err(SnapshotLimitExceeded {
                         actual_bytes: used,
                         max_bytes: self.max_bytes,
@@ -1287,7 +1276,7 @@ impl SnapshotManager {
                 Ok(Some(status)) => break status,
                 Ok(None) => std::thread::sleep(Duration::from_millis(25)),
                 Err(err) => {
-                    abort_child(&mut child);
+                    abort_child(&mut child, stdin_handle, stdout_handle, stderr_handle);
                     return Err(err).wrap_err("failed waiting on snapshot git process");
                 }
             }
@@ -1316,29 +1305,17 @@ impl SnapshotManager {
             return;
         }
         let _ = std::fs::remove_file(self.git_dir.join("index.lock"));
-        let mut stack = vec![self.git_dir.join("objects")];
-        while let Some(dir) = stack.pop() {
-            let Ok(entries) = std::fs::read_dir(&dir) else {
-                continue;
-            };
-            for entry in entries.flatten() {
-                let p = entry.path();
-                let Ok(meta) = std::fs::symlink_metadata(&p) else {
-                    continue;
-                };
-                if meta.is_dir() {
-                    stack.push(p);
-                } else if meta.is_file()
-                    && entry.file_name().to_str().is_some_and(|n| {
-                        n.starts_with("tmp_obj")
-                            || n.starts_with("tmp_pack")
-                            || n.starts_with("tmp_idx")
-                    })
-                {
-                    let _ = std::fs::remove_file(p);
-                }
+        walk_tree(&self.git_dir.join("objects"), false, |p, meta| {
+            if meta.is_file()
+                && p.file_name().and_then(|s| s.to_str()).is_some_and(|n| {
+                    n.starts_with("tmp_obj")
+                        || n.starts_with("tmp_pack")
+                        || n.starts_with("tmp_idx")
+                })
+            {
+                let _ = std::fs::remove_file(p);
             }
-        }
+        });
     }
 
     /// Read-only list of tracked paths from the user's own Git index (if any),
@@ -1538,32 +1515,16 @@ impl SnapshotManager {
     #[cfg(unix)]
     fn restrict_permissions(&self) {
         use std::os::unix::fs::PermissionsExt;
-        let root_mode = 0o700;
-        if let Ok(meta) = std::fs::symlink_metadata(&self.git_dir)
-            && meta.permissions().mode() & 0o777 != root_mode
-        {
-            let _ =
-                std::fs::set_permissions(&self.git_dir, std::fs::Permissions::from_mode(root_mode));
-        }
-        let mut stack = vec![self.git_dir.clone()];
-        while let Some(dir) = stack.pop() {
-            let Ok(entries) = std::fs::read_dir(&dir) else {
-                continue;
-            };
-            for entry in entries.flatten() {
-                let path = entry.path();
-                let Ok(meta) = std::fs::symlink_metadata(&path) else {
-                    continue;
-                };
-                if meta.is_dir() {
-                    stack.push(path.clone());
-                }
-                let mode = if meta.is_dir() { 0o700 } else { 0o600 };
-                if meta.permissions().mode() & 0o777 != mode {
-                    let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode));
-                }
+        let fix = |path: &Path, meta: &std::fs::Metadata| {
+            let mode = if meta.is_dir() { 0o700 } else { 0o600 };
+            if meta.permissions().mode() & 0o777 != mode {
+                let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode));
             }
+        };
+        if let Ok(meta) = std::fs::symlink_metadata(&self.git_dir) {
+            fix(&self.git_dir, &meta);
         }
+        walk_tree(&self.git_dir, false, fix);
     }
 
     #[cfg(not(unix))]

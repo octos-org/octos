@@ -127,29 +127,34 @@ impl Tool for HostConfinedImage {
     }
 }
 
+const DIR_FLAGS: OFlags = OFlags::RDONLY
+    .union(OFlags::DIRECTORY)
+    .union(OFlags::NOFOLLOW)
+    .union(OFlags::CLOEXEC);
+const FILE_FLAGS: OFlags = OFlags::RDONLY
+    .union(OFlags::NOFOLLOW)
+    .union(OFlags::CLOEXEC)
+    .union(OFlags::NONBLOCK);
+
+fn open_regular_at(dir: &File, name: impl rustix::path::Arg) -> Option<File> {
+    openat(dir, name, FILE_FLAGS, Mode::empty())
+        .ok()
+        .map(File::from)
+        .filter(|file| file.metadata().is_ok_and(|metadata| metadata.is_file()))
+}
+
 fn open_root(root: &Path) -> Result<File> {
     if !root.is_absolute() || root.canonicalize()?.as_path() != root {
         return Err(eyre!("workspace changed"));
     }
-    Ok(File::from(openat(
-        CWD,
-        root,
-        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-        Mode::empty(),
-    )?))
+    Ok(File::from(openat(CWD, root, DIR_FLAGS, Mode::empty())?))
 }
 fn open_dir(root: &File, path: &Path) -> Result<File> {
     let mut dir = root.try_clone()?;
     for part in path.components() {
         match part {
             Component::Normal(name) => {
-                let fd = openat(
-                    &dir,
-                    name,
-                    OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-                    Mode::empty(),
-                )?;
-                dir = File::from(fd);
+                dir = File::from(openat(&dir, name, DIR_FLAGS, Mode::empty())?);
             }
             Component::CurDir => {}
             _ => return Err(eyre!("path outside workspace")),
@@ -161,13 +166,7 @@ fn open_file(root: &File, path: &Path) -> Result<File> {
     let parent = path.parent().ok_or_else(|| eyre!("invalid file path"))?;
     let name = path.file_name().ok_or_else(|| eyre!("invalid file path"))?;
     let dir = open_dir(root, parent)?;
-    let fd = openat(
-        &dir,
-        name,
-        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
-        Mode::empty(),
-    )?;
-    let file = File::from(fd);
+    let file = File::from(openat(&dir, name, FILE_FLAGS, Mode::empty())?);
     if !file.metadata()?.is_file() {
         return Err(eyre!("not a regular file"));
     }
@@ -236,19 +235,9 @@ struct IgnoreLayer {
 /// Build matchers from already-open directories. Never let the ignore crate
 /// reopen a workspace path: a concurrent shell may replace an ancestor.
 fn ignore_file(dir: &File, name: &str, base: &Path, used: &mut u64) -> Result<Option<Gitignore>> {
-    let fd = match openat(
-        dir,
-        name,
-        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
-        Mode::empty(),
-    ) {
-        Ok(fd) => fd,
-        Err(_) => return Ok(None),
-    };
-    let file = File::from(fd);
-    if !file.metadata().is_ok_and(|metadata| metadata.is_file()) {
+    let Some(file) = open_regular_at(dir, name) else {
         return Ok(None);
-    }
+    };
     let cap = MAX_IGNORE_BYTES.min(MAX_IGNORE_TOTAL.saturating_sub(*used));
     let mut bytes = Vec::new();
     file.take(cap + 1).read_to_end(&mut bytes)?;
@@ -269,33 +258,14 @@ fn ignore_file(dir: &File, name: &str, base: &Path, used: &mut u64) -> Result<Op
 }
 
 fn ignore_layer(dir: &File, base: &Path, used: &mut u64) -> Result<IgnoreLayer> {
-    let git_dir = openat(
-        dir,
-        ".git",
-        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-        Mode::empty(),
-    )
-    .ok()
-    .map(File::from);
-    let git_file = git_dir.is_none()
-        && openat(
-            dir,
-            ".git",
-            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
-            Mode::empty(),
-        )
+    let git_dir = openat(dir, ".git", DIR_FLAGS, Mode::empty())
         .ok()
-        .map(File::from)
-        .is_some_and(|file| file.metadata().is_ok_and(|metadata| metadata.is_file()));
+        .map(File::from);
+    let git_file = git_dir.is_none() && open_regular_at(dir, ".git").is_some();
     let info = git_dir.as_ref().and_then(|git| {
-        openat(
-            git,
-            "info",
-            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-            Mode::empty(),
-        )
-        .ok()
-        .map(File::from)
+        openat(git, "info", DIR_FLAGS, Mode::empty())
+            .ok()
+            .map(File::from)
     });
     let exclude = match info {
         Some(info) => ignore_file(&info, "exclude", base, used)?,
@@ -309,48 +279,40 @@ fn ignore_layer(dir: &File, base: &Path, used: &mut u64) -> Result<IgnoreLayer> 
     })
 }
 
+fn match_layers(
+    layers: &[IgnoreLayer],
+    path: &Path,
+    is_dir: bool,
+    stop_at_git: bool,
+    pick: impl Fn(&IgnoreLayer) -> Option<&Gitignore>,
+) -> Option<bool> {
+    for layer in layers.iter().rev() {
+        if let Some(matcher) = pick(layer) {
+            match matcher.matched(path, is_dir) {
+                Match::Ignore(_) => return Some(true),
+                Match::Whitelist(_) => return Some(false),
+                Match::None => {}
+            }
+        }
+        if stop_at_git && layer.has_git {
+            break;
+        }
+    }
+    None
+}
+
 fn ignored(layers: &[IgnoreLayer], path: &Path, is_dir: bool) -> bool {
     // Like Octos's `ignore` walker, .ignore wins over .gitignore regardless
     // of depth; within one kind, the nearest directory wins.
-    for matcher in layers
-        .iter()
-        .rev()
-        .filter_map(|layer| layer.ignore.as_ref())
-    {
-        match matcher.matched(path, is_dir) {
-            Match::Ignore(_) => return true,
-            Match::Whitelist(_) => return false,
-            Match::None => {}
-        }
+    if let Some(decision) = match_layers(layers, path, is_dir, false, |l| l.ignore.as_ref()) {
+        return decision;
     }
     if !layers.iter().any(|layer| layer.has_git) {
         return false;
     }
-    for layer in layers.iter().rev() {
-        if let Some(matcher) = &layer.gitignore {
-            match matcher.matched(path, is_dir) {
-                Match::Ignore(_) => return true,
-                Match::Whitelist(_) => return false,
-                Match::None => {}
-            }
-        }
-        if layer.has_git {
-            break;
-        }
-    }
-    for layer in layers.iter().rev() {
-        if let Some(matcher) = &layer.exclude {
-            match matcher.matched(path, is_dir) {
-                Match::Ignore(_) => return true,
-                Match::Whitelist(_) => return false,
-                Match::None => {}
-            }
-        }
-        if layer.has_git {
-            break;
-        }
-    }
-    false
+    match_layers(layers, path, is_dir, true, |l| l.gitignore.as_ref())
+        .or_else(|| match_layers(layers, path, is_dir, true, |l| l.exclude.as_ref()))
+        .unwrap_or(false)
 }
 
 struct Walk {
@@ -386,12 +348,7 @@ impl Walk {
                 Component::Normal(name) => {
                     self.layers
                         .push(ignore_layer(&dir, &base, &mut self.ignore_read)?);
-                    dir = File::from(openat(
-                        &dir,
-                        name,
-                        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-                        Mode::empty(),
-                    )?);
+                    dir = File::from(openat(&dir, name, DIR_FLAGS, Mode::empty())?);
                     base.push(name);
                 }
                 Component::CurDir => {}
@@ -440,15 +397,9 @@ impl Walk {
                 self.truncated = true;
                 break;
             }
-            let dir_flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-            let (fd, is_dir) = match openat(dir, &name, dir_flags, Mode::empty()) {
+            let (fd, is_dir) = match openat(dir, &name, DIR_FLAGS, Mode::empty()) {
                 Ok(fd) => (fd, true),
-                Err(_) => match openat(
-                    dir,
-                    &name,
-                    OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
-                    Mode::empty(),
-                ) {
+                Err(_) => match openat(dir, &name, FILE_FLAGS, Mode::empty()) {
                     Ok(fd) => (fd, false),
                     Err(_) => continue,
                 },
@@ -535,23 +486,8 @@ impl HostConfinedSearch {
                         walk.truncated = true;
                         break;
                     }
-                    let directory = openat(
-                        &dir,
-                        name,
-                        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-                        Mode::empty(),
-                    )
-                    .is_ok();
-                    let regular = !directory
-                        && openat(
-                            &dir,
-                            name,
-                            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
-                            Mode::empty(),
-                        )
-                        .ok()
-                        .map(File::from)
-                        .is_some_and(|f| f.metadata().is_ok_and(|m| m.is_file()));
+                    let directory = openat(&dir, name, DIR_FLAGS, Mode::empty()).is_ok();
+                    let regular = !directory && open_regular_at(&dir, name).is_some();
                     if directory || regular {
                         output_bytes += name_text.len() + 8;
                         lines.push(format!(

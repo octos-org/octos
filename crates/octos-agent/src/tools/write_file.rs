@@ -5,7 +5,6 @@ use std::path::PathBuf;
 use async_trait::async_trait;
 use eyre::{Result, WrapErr};
 use serde::Deserialize;
-use tracing::warn;
 
 use super::turn_write::TurnWriter;
 use super::write_grant::WritePathGrant;
@@ -518,34 +517,16 @@ impl WriteFileTool {
         // `fenced` (set on the confined-write path above) is true iff a fence
         // is bound: reaching here with `write_grant` Some implies `fenced`.
 
-        // #1774: opt-in post-edit formatting. Runs BEFORE cache invalidation
-        // and the git snapshot so both observe the final on-disk content.
-        // Best-effort by contract — a formatter failure never fails the write.
-        // Never runs under a fence (see above).
-        let format_note = if ctx.format_after_edit && !fenced {
-            crate::format::post_edit_format_note(&path, &input.content).await
-        } else {
-            None
-        };
-
-        // M8.4: invalidate any stale cache entry for this path — the file's
-        // contents (and mtime) just changed, so previous reads must not serve
-        // a [FILE_UNCHANGED] stub on the next read.
-        if let Some(cache) = ctx.file_state_cache.as_ref() {
-            cache.invalidate(&path);
-        }
-
-        if !fenced {
-            if let Err(error) =
-                crate::workspace_git::snapshot_workspace_change(&self.base_dir, &path, "write_file")
-            {
-                warn!(
-                    path = %input.path,
-                    error = %error,
-                    "workspace git snapshot failed after write_file"
-                );
-            }
-        }
+        let format_note = super::turn_write::finalize_file_write(
+            ctx,
+            &self.base_dir,
+            &path,
+            &input.path,
+            &input.content,
+            "write_file",
+            fenced,
+        )
+        .await;
 
         // #1638 (c): a successful whole-file write makes the on-disk content
         // exactly what the model supplied, so record the view COMPLETE at

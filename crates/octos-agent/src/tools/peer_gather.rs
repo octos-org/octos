@@ -22,6 +22,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
+use super::peer_list::parse_peer_args;
 use super::{Tool, ToolResult};
 
 /// Host gather callback. `None` reads every staged peer; `Some(slugs)`
@@ -83,10 +84,6 @@ fn cursor(board: &str) -> String {
     )
 }
 
-fn failure(output: impl Into<String>) -> ToolResult {
-    ToolResult::fail(output)
-}
-
 #[async_trait]
 impl Tool for PeerGatherTool {
     fn name(&self) -> &str {
@@ -135,20 +132,19 @@ impl Tool for PeerGatherTool {
     }
 
     async fn execute(&self, args: &Value) -> Result<ToolResult> {
-        let input: Input = match serde_json::from_value(args.clone()) {
+        let input: Input = match parse_peer_args(
+            args,
+            "peer_gather",
+            "Optional: {\"slugs\": [string]} — omit to read every staged peer.",
+        ) {
             Ok(input) => input,
-            Err(err) => {
-                return Ok(failure(format!(
-                    "invalid peer_gather arguments: {err}. Optional: {{\"slugs\": [string]}} \
-                     — omit to read every staged peer."
-                )));
-            }
+            Err(err) => return Ok(err),
         };
         if input.wait_ms > 60_000 {
-            return Ok(failure("wait_ms must be at most 60000"));
+            return Ok(ToolResult::fail("wait_ms must be at most 60000"));
         }
         if input.wait_ms > 0 && self.probe.is_none() {
-            return Ok(failure(
+            return Ok(ToolResult::fail(
                 "This host does not support waiting; call peer_gather without wait_ms.",
             ));
         }
@@ -168,7 +164,7 @@ impl Tool for PeerGatherTool {
             let probe = self.probe.as_ref().unwrap();
             let initial = match probe(slugs.clone()) {
                 Ok(v) => v,
-                Err(e) => return Ok(failure(e)),
+                Err(e) => return Ok(ToolResult::fail(e)),
             };
             let end = tokio::time::Instant::now() + std::time::Duration::from_millis(input.wait_ms);
             let mut changed = input
@@ -183,22 +179,17 @@ impl Tool for PeerGatherTool {
                 tokio::time::sleep(std::time::Duration::from_millis(250).min(end - now)).await;
                 changed = match probe(slugs.clone()) {
                     Ok(v) => v != initial,
-                    Err(e) => return Ok(failure(e)),
+                    Err(e) => return Ok(ToolResult::fail(e)),
                 };
             }
         }
-        match (self.gather)(slugs) {
-            Ok(text) => Ok(ToolResult {
-                output: if input.with_cursor || input.after_cursor.is_some() {
-                    format!("cursor: {}\n{text}", cursor(&text))
-                } else {
-                    text
-                },
-                success: true,
-                ..Default::default()
-            }),
-            Err(err) => Ok(failure(err)),
-        }
+        Ok((self.gather)(slugs).map_or_else(ToolResult::fail, |text| {
+            ToolResult::ok(if input.with_cursor || input.after_cursor.is_some() {
+                format!("cursor: {}\n{text}", cursor(&text))
+            } else {
+                text
+            })
+        }))
     }
 }
 

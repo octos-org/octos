@@ -38,6 +38,7 @@ use serde::Deserialize;
 use serde_json::Value;
 use serde_json::json;
 
+use super::peer_list::parse_peer_args;
 use super::{Tool, ToolResult};
 
 /// Hard cap on the message payload (bytes).
@@ -263,14 +264,13 @@ impl Tool for PeerSendInputTool {
                 },
             });
         }
-        let input: Input = match serde_json::from_value(args.clone()) {
+        let input: Input = match parse_peer_args(
+            args,
+            "peer_send_input",
+            "Required: {\"slug\": string, \"message\": string}",
+        ) {
             Ok(i) => i,
-            Err(e) => {
-                return Ok(ToolResult::fail(format!(
-                    "invalid peer_send_input arguments: {e}. \
-                         Required: {{\"slug\": string, \"message\": string}}"
-                )));
-            }
+            Err(err) => return Ok(err),
         };
 
         let slug = input.slug.trim();

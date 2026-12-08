@@ -35,6 +35,40 @@ pub(super) fn unsupported(ctx: &ToolContext) {
     }
 }
 
+/// Shared post-write sequence for `write_file`, `edit_file`, and `diff_edit`:
+/// optional post-edit formatting (skipped under a write fence), file-state
+/// cache invalidation, and best-effort workspace git snapshotting (also
+/// skipped under a write fence).
+pub(super) async fn finalize_file_write(
+    ctx: &ToolContext,
+    base_dir: &Path,
+    path: &Path,
+    user_path: &str,
+    content: &str,
+    tool_name: &str,
+    fenced: bool,
+) -> Option<String> {
+    let format_note = if ctx.format_after_edit && !fenced {
+        crate::format::post_edit_format_note(path, content).await
+    } else {
+        None
+    };
+    if let Some(cache) = ctx.file_state_cache.as_ref() {
+        cache.invalidate(path);
+    }
+    if !fenced
+        && let Err(error) =
+            crate::workspace_git::snapshot_workspace_change(base_dir, path, tool_name)
+    {
+        tracing::warn!(
+            path = %user_path,
+            error = %error,
+            "workspace git snapshot failed after {tool_name}"
+        );
+    }
+    format_note
+}
+
 /// A Git status probe can consult configured clean filters. During a
 /// reviewed turn, confine the receipt's probes to the same read-only view.
 pub(super) async fn snapshot_command_paths(
