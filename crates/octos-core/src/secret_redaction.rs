@@ -201,6 +201,27 @@ pub fn redact_user_input(text: &str) -> Cow<'_, str> {
     }
 }
 
+/// Code-safe redaction of every string inside `value`, in place. Returns
+/// whether anything changed.
+pub fn redact_secret_tokens_in_value_strings(value: &mut Value) -> bool {
+    match value {
+        Value::String(text) => match redact_secret_tokens_in_text(text) {
+            Cow::Owned(clean) => {
+                *text = clean;
+                true
+            }
+            Cow::Borrowed(_) => false,
+        },
+        Value::Array(items) => items.iter_mut().fold(false, |changed, item| {
+            redact_secret_tokens_in_value_strings(item) | changed
+        }),
+        Value::Object(map) => map.values_mut().fold(false, |changed, item| {
+            redact_secret_tokens_in_value_strings(item) | changed
+        }),
+        _ => false,
+    }
+}
+
 fn redact_text(mut scanner: Scanner<'_>) -> Cow<'_, str> {
     let text = scanner.text;
     let mut output: Option<String> = None;

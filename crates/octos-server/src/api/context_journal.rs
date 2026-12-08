@@ -503,3 +503,27 @@ pub(super) fn bind_loaded(
     manager.journal.dirty(first_difference);
     first_difference < persisted_items.len() || first_difference < manager.ledger_items.len()
 }
+
+/// The form an item kind is stored in: every string passed through the
+/// code-safe secret redactor. Transcript hashes use it too, so the raw
+/// in-memory transcript and its redacted checkpoint and journal agree.
+pub(super) fn stored_kind(kind: &TranscriptItemKind) -> std::borrow::Cow<'_, TranscriptItemKind> {
+    let Ok(mut value) = serde_json::to_value(kind) else {
+        return std::borrow::Cow::Borrowed(kind);
+    };
+    if !octos_core::secret_redaction::redact_secret_tokens_in_value_strings(&mut value) {
+        return std::borrow::Cow::Borrowed(kind);
+    }
+    serde_json::from_value(value)
+        .map(std::borrow::Cow::Owned)
+        .unwrap_or(std::borrow::Cow::Borrowed(kind))
+}
+
+/// Redact items in place before they are written to disk.
+fn redact_items_for_storage(items: &mut [TranscriptItem]) {
+    for item in items {
+        if let std::borrow::Cow::Owned(kind) = stored_kind(&item.kind) {
+            item.kind = kind;
+        }
+    }
+}

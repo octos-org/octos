@@ -442,25 +442,13 @@ enum SessionControlRecord {
 /// only the stored transcript is scrubbed.
 fn message_row_json(message: &Message) -> serde_json::Result<String> {
     use octos_core::secret_redaction::redact_secret_tokens_in_text as redact;
-    fn redact_strings(value: &mut serde_json::Value) {
-        match value {
-            serde_json::Value::String(text) => {
-                if let std::borrow::Cow::Owned(clean) = redact(text) {
-                    *text = clean;
-                }
-            }
-            serde_json::Value::Array(items) => items.iter_mut().for_each(redact_strings),
-            serde_json::Value::Object(map) => map.values_mut().for_each(redact_strings),
-            _ => {}
-        }
-    }
     let mut row = message.clone();
     row.content = redact(&row.content).into_owned();
     if let Some(reasoning) = row.reasoning_content.as_mut() {
         *reasoning = redact(reasoning).into_owned();
     }
     for call in row.tool_calls.iter_mut().flatten() {
-        redact_strings(&mut call.arguments);
+        octos_core::secret_redaction::redact_secret_tokens_in_value_strings(&mut call.arguments);
     }
     serde_json::to_string(&row)
 }
