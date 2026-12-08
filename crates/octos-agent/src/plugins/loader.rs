@@ -513,11 +513,7 @@ impl PluginLoader {
             }
             source_runtime::sync_dev_skill(plugin_dir, &dev)?;
         }
-        let manifest_path = plugin_dir.join("manifest.json");
-        let content = std::fs::read_to_string(&manifest_path)
-            .map_err(|e| eyre::eyre!("no manifest.json: {e}"))?;
-        let manifest: PluginManifest = serde_json::from_str(&content)
-            .map_err(|e| eyre::eyre!("invalid manifest.json: {e}"))?;
+        let manifest = read_plugin_manifest(plugin_dir)?;
         if octos_plugin::is_retired_slides_skill(&manifest.name) {
             eyre::bail!("{} was retired; install pptx-runtime", manifest.name);
         }
@@ -653,18 +649,7 @@ impl PluginLoader {
                 );
             }
             None => {
-                // Section B: when `require_signed` is on, reject the plugin
-                // immediately instead of the legacy "warn and proceed". The
-                // operator opted into strict integrity and an undeclared
-                // hash means we cannot prove the bytes on disk came from a
-                // known good source.
-                if require_signed {
-                    eyre::bail!(
-                        "plugin '{}' rejected: `plugins.require_signed` is enabled \
-                         and manifest.json has no `sha256` field",
-                        manifest.name,
-                    );
-                }
+                // `require_signed && manifest.sha256.is_none()` already bailed above.
                 warn!(
                     plugin = %manifest.name,
                     version = %manifest.version,
@@ -703,27 +688,18 @@ impl PluginLoader {
         // manifest.tools. Schema validation has already rejected provider-
         // incompatible tool schemas; tools that fail registration hygiene
         // below are skipped, so drop them from spawn_only metadata too.
-        let spawn_only_names: Vec<String> = manifest
+        let mut spawn_only_names = Vec::new();
+        let mut spawn_only_msgs = std::collections::HashMap::new();
+        for t in manifest
             .tools
             .iter()
             .filter(|t| t.spawn_only && t.validate_for_registration().is_ok())
-            .map(|t| t.name.clone())
-            .collect();
-        let spawn_only_msgs: std::collections::HashMap<String, String> = manifest
-            .tools
-            .iter()
-            .filter(|t| {
-                t.spawn_only
-                    && t.spawn_only_message.is_some()
-                    && t.validate_for_registration().is_ok()
-            })
-            .map(|t| {
-                (
-                    t.name.clone(),
-                    t.spawn_only_message.clone().unwrap_or_default(),
-                )
-            })
-            .collect();
+        {
+            spawn_only_names.push(t.name.clone());
+            if let Some(msg) = &t.spawn_only_message {
+                spawn_only_msgs.insert(t.name.clone(), msg.clone());
+            }
+        }
 
         let plugin_name = manifest.canonical_id().to_string();
         // RFC-1: snapshot the dispatcher metadata BEFORE `manifest.tools`
@@ -1018,17 +994,19 @@ fn apply_builtin_env_allowlist(plugin_name: &str, mut def: PluginToolDef) -> Plu
     def
 }
 
+fn read_plugin_manifest(plugin_dir: &Path) -> Result<PluginManifest> {
+    let content = std::fs::read_to_string(plugin_dir.join("manifest.json"))
+        .map_err(|e| eyre::eyre!("no manifest.json: {e}"))?;
+    serde_json::from_str(&content).map_err(|e| eyre::eyre!("invalid manifest.json: {e}"))
+}
+
 /// Ensure a plugin directory has a runnable executable for manifests that
 /// declare tools. Returns `true` if a fallback executable was created.
 pub(crate) fn ensure_plugin_executable(plugin_dir: &Path) -> Result<bool> {
-    let manifest_path = plugin_dir.join("manifest.json");
-    if !manifest_path.exists() {
+    if !plugin_dir.join("manifest.json").exists() {
         return Ok(false);
     }
-    let content = std::fs::read_to_string(&manifest_path)
-        .map_err(|e| eyre::eyre!("no manifest.json: {e}"))?;
-    let manifest: PluginManifest =
-        serde_json::from_str(&content).map_err(|e| eyre::eyre!("invalid manifest.json: {e}"))?;
+    let manifest = read_plugin_manifest(plugin_dir)?;
     ensure_plugin_executable_for_manifest(plugin_dir, &manifest)
 }
 

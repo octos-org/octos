@@ -4,7 +4,7 @@ use std::path::Path;
 
 use tokio::process::Command;
 
-use super::{BLOCKED_ENV_VARS, DockerConfig, MountMode, Sandbox};
+use super::{BLOCKED_ENV_VARS, DockerConfig, MountMode, Sandbox, sandbox_error_command};
 
 /// Bind mount sources that could lead to container escape or host compromise.
 const BLOCKED_DOCKER_BIND_SOURCES: &[&str] = &[
@@ -380,19 +380,13 @@ impl DockerSandbox {
                 cwd = %raw_cwd,
                 "cwd cannot be normalized for a Docker mount, refusing to execute"
             );
-            let mut fail = Command::new("sh");
-            fail.arg("-c")
-                .arg("echo 'sandbox error: cwd contains invalid characters' >&2; exit 1");
-            return fail;
+            return sandbox_error_command("cwd contains invalid characters");
         };
         if mount_source_has_injection(&cwd_str) {
             tracing::error!(
                 "cwd contains invalid characters for Docker mount, refusing to execute"
             );
-            let mut fail = Command::new("sh");
-            fail.arg("-c")
-                .arg("echo 'sandbox error: cwd contains invalid characters' >&2; exit 1");
-            return fail;
+            return sandbox_error_command("cwd contains invalid characters");
         }
         // Validate cwd against dangerous mount sources
         if is_blocked_bind_source(&cwd_str) {
@@ -400,10 +394,7 @@ impl DockerSandbox {
                 cwd = %cwd_str,
                 "cwd is a blocked bind mount source, refusing to execute"
             );
-            let mut fail = Command::new("sh");
-            fail.arg("-c")
-                .arg("echo 'sandbox error: dangerous bind mount source blocked' >&2; exit 1");
-            return fail;
+            return sandbox_error_command("dangerous bind mount source blocked");
         }
 
         let mut workspace_dests: Vec<String> = Vec::new();
@@ -501,8 +492,5 @@ impl DockerSandbox {
 }
 
 fn cache_mount_refusal() -> Command {
-    let mut cmd = Command::new("sh");
-    cmd.arg("-c")
-        .arg("echo 'sandbox error: build-cache target cannot be mounted' >&2; exit 1");
-    cmd
+    sandbox_error_command("build-cache target cannot be mounted")
 }

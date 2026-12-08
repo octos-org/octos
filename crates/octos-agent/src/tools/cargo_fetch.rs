@@ -29,10 +29,18 @@ pub(crate) struct CargoResponse {
     body: Vec<u8>,
 }
 
-impl CargoResponse {
-    fn new(status: u16, body: Vec<u8>) -> Self {
-        Self { status, body }
-    }
+fn is_valid_cargo_ident(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 64
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+fn is_http_without_creds(url: &Url) -> bool {
+    matches!(url.scheme(), "http" | "https")
+        && url.username().is_empty()
+        && url.password().is_none()
 }
 
 #[async_trait]
@@ -76,7 +84,10 @@ impl CargoTransport for PinnedTransport {
         let mut response = response.map_err(|_| "registry network request failed".to_string())?;
         let status = response.status().as_u16();
         if !response.status().is_success() {
-            return Ok(CargoResponse::new(status, Vec::new()));
+            return Ok(CargoResponse {
+                status,
+                body: Vec::new(),
+            });
         }
         let mut body = Vec::new();
         while let Some(chunk) = response
@@ -89,7 +100,7 @@ impl CargoTransport for PinnedTransport {
             }
             body.extend_from_slice(&chunk);
         }
-        Ok(CargoResponse::new(status, body))
+        Ok(CargoResponse { status, body })
     }
 }
 
@@ -109,18 +120,6 @@ impl Default for ArtifactPolicy {
             filesystem_scope: FilesystemScope::Workspace,
             write_grant: None,
         }
-    }
-}
-
-impl ArtifactPolicy {
-    fn with_file_access(mut self, access: FileAccessMode) -> Self {
-        self.file_access = access;
-        self
-    }
-
-    fn with_write_grant(mut self, grant: WritePathGrant) -> Self {
-        self.write_grant = Some(grant);
-        self
     }
 }
 
@@ -156,12 +155,12 @@ impl CargoFetchTool {
     }
 
     pub fn with_file_access(mut self, access: FileAccessMode) -> Self {
-        self.policy = self.policy.with_file_access(access);
+        self.policy.file_access = access;
         self
     }
 
     pub fn with_write_grant(mut self, grant: WritePathGrant) -> Self {
-        self.policy = self.policy.with_write_grant(grant);
+        self.policy.write_grant = Some(grant);
         self
     }
 
@@ -174,20 +173,12 @@ impl CargoFetchTool {
         if !self.policy.file_access.allows_write() {
             return Err("cargo_fetch artifact creation requires read-write file access".into());
         }
-        if input.package.is_empty()
-            || input.package.len() > 64
-            || !input
-                .package
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-        {
+        if !is_valid_cargo_ident(&input.package) {
             return Err("package must be a valid Cargo package name".into());
         }
         let registry = input.registry.unwrap_or_else(|| DEFAULT_REGISTRY.into());
         let mut registry_url = Url::parse(&registry).map_err(|_| "invalid registry URL")?;
-        if !matches!(registry_url.scheme(), "http" | "https")
-            || !registry_url.username().is_empty()
-            || registry_url.password().is_some()
+        if !is_http_without_creds(&registry_url)
             || registry_url.query().is_some()
             || registry_url.fragment().is_some()
         {
@@ -333,12 +324,7 @@ fn configured_registry_credential_with(
     registry: &Url,
     lookup: impl Fn(&str) -> Option<String>,
 ) -> Option<String> {
-    if name.is_empty()
-        || name.len() > 64
-        || !name
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
-    {
+    if !is_valid_cargo_ident(name) {
         return None;
     }
     let key = name
@@ -451,10 +437,7 @@ fn download_url(
         )
     };
     let parsed = Url::parse(&url).map_err(|_| "invalid registry download URL")?;
-    if !matches!(parsed.scheme(), "http" | "https")
-        || !parsed.username().is_empty()
-        || parsed.password().is_some()
-    {
+    if !is_http_without_creds(&parsed) {
         return Err("registry download URL must not contain credentials".into());
     }
     Ok(parsed)

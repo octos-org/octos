@@ -29,68 +29,45 @@ fn is_confined_prompt_pattern(pattern: &str) -> bool {
 }
 
 fn read_confined_prompt_fragment(entry: &Path, canonical_skill_dir: &Path) -> Option<String> {
-    let meta = match std::fs::symlink_metadata(entry) {
-        Ok(m) => m,
-        Err(e) => {
-            warn!(path = %entry.display(), error = %e, "failed to stat prompt fragment");
-            return None;
+    let read_result = (|| -> Result<String, String> {
+        let meta = std::fs::symlink_metadata(entry)
+            .map_err(|e| format!("failed to stat prompt fragment: {e}"))?;
+        if !meta.file_type().is_file() {
+            return Err("refusing non-regular file or symlink in prompts.include".into());
         }
-    };
-    if !meta.file_type().is_file() {
-        warn!(
-            path = %entry.display(),
-            "refusing non-regular file or symlink in prompts.include"
-        );
-        return None;
-    }
-    let canonical = match std::fs::canonicalize(entry) {
-        Ok(c) => c,
-        Err(e) => {
-            warn!(path = %entry.display(), error = %e, "failed to canonicalize prompt fragment");
-            return None;
+        let canonical = std::fs::canonicalize(entry)
+            .map_err(|e| format!("failed to canonicalize prompt fragment: {e}"))?;
+        if !canonical.starts_with(canonical_skill_dir) {
+            return Err(format!(
+                "refusing prompts.include match escaping skill directory {}",
+                canonical_skill_dir.display()
+            ));
         }
-    };
-    if !canonical.starts_with(canonical_skill_dir) {
-        warn!(
-            path = %entry.display(),
-            skill_dir = %canonical_skill_dir.display(),
-            "refusing prompts.include match escaping skill directory"
-        );
-        return None;
-    }
-
-    let mut opts = std::fs::OpenOptions::new();
-    opts.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(libc::O_NOFOLLOW);
-    }
-    let file = match opts.open(entry) {
-        Ok(f) => f,
-        Err(e) => {
-            warn!(path = %entry.display(), error = %e, "failed to open prompt fragment");
-            return None;
+        let mut opts = std::fs::OpenOptions::new();
+        opts.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.custom_flags(libc::O_NOFOLLOW);
         }
-    };
-    let mut buf = Vec::new();
-    let mut reader = file.take((MAX_PROMPT_FRAGMENT_BYTES + 1) as u64);
-    if let Err(e) = reader.read_to_end(&mut buf) {
-        warn!(path = %entry.display(), error = %e, "failed to read prompt fragment");
-        return None;
-    }
-    if buf.len() > MAX_PROMPT_FRAGMENT_BYTES {
-        warn!(
-            path = %entry.display(),
-            max_bytes = MAX_PROMPT_FRAGMENT_BYTES,
-            "prompt fragment exceeds maximum allowed size, skipping"
-        );
-        return None;
-    }
-    match String::from_utf8(buf) {
+        let file = opts
+            .open(entry)
+            .map_err(|e| format!("failed to open prompt fragment: {e}"))?;
+        let mut buf = Vec::new();
+        file.take((MAX_PROMPT_FRAGMENT_BYTES + 1) as u64)
+            .read_to_end(&mut buf)
+            .map_err(|e| format!("failed to read prompt fragment: {e}"))?;
+        if buf.len() > MAX_PROMPT_FRAGMENT_BYTES {
+            return Err(format!(
+                "prompt fragment exceeds maximum allowed size ({MAX_PROMPT_FRAGMENT_BYTES} bytes), skipping"
+            ));
+        }
+        String::from_utf8(buf).map_err(|e| format!("prompt fragment is not valid UTF-8: {e}"))
+    })();
+    match read_result {
         Ok(content) => Some(content),
-        Err(e) => {
-            warn!(path = %entry.display(), error = %e, "prompt fragment is not valid UTF-8");
+        Err(reason) => {
+            warn!(path = %entry.display(), "{reason}");
             None
         }
     }
@@ -266,12 +243,11 @@ fn render_skill_card(
         .collect::<Vec<_>>()
         .join(", ");
 
-    let mut card = String::with_capacity(256);
-    card.push_str(&format!("- name: {}\n", manifest.name));
-    card.push_str(&format!("  purpose: {purpose}\n"));
-    card.push_str(&format!("  tools: {tools}\n"));
-    card.push_str(&format!("  skill_dir: {}", skill_dir.display()));
-    card
+    format!(
+        "- name: {}\n  purpose: {purpose}\n  tools: {tools}\n  skill_dir: {}",
+        manifest.name,
+        skill_dir.display()
+    )
 }
 
 /// Resolve a `./`/`../`-prefixed relative path against the skill dir;

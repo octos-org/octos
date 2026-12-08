@@ -368,16 +368,5 @@ fn strip_frontmatter(content: &str) -> String {
 
 /// Check if a binary exists on PATH.
 fn which_exists(bin: &str) -> bool {
-    #[cfg(windows)]
-    let prog = "where";
-    #[cfg(not(windows))]
-    let prog = "which";
-
-    std::process::Command::new(prog)
-        .arg(bin)
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false)
+    crate::format::binary_on_path(bin)
 }

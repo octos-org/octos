@@ -76,7 +76,7 @@ pub(crate) fn validate_loopback_url(raw: &str) -> Result<()> {
     }
     // Use the typed Host enum so IPv6 addresses are handled correctly.
     // url::Host::Ipv4/Ipv6 avoids the bracket-stripping issue with host_str().
-    match url
+    let ip: std::net::IpAddr = match url
         .host()
         .ok_or_else(|| eyre!("base_url {raw:?} has no host"))?
     {
@@ -86,28 +86,19 @@ pub(crate) fn validate_loopback_url(raw: &str) -> Result<()> {
             // a non-loopback address would slip past any build-time DNS check.
             // PR #1260 review: close the TOCTOU window by requiring a literal
             // loopback IP.
-            Err(eyre!(
+            return Err(eyre!(
                 "base_url {raw:?} uses a hostname; only literal loopback IPs (127.0.0.0/8 or [::1]) are allowed"
-            ))
+            ));
         }
-        url::Host::Ipv4(ip) => {
-            if ip.is_loopback() {
-                Ok(())
-            } else {
-                Err(eyre!(
-                    "base_url {raw:?} resolves to non-loopback ip {ip}; only loopback allowed"
-                ))
-            }
-        }
-        url::Host::Ipv6(ip) => {
-            if ip.is_loopback() {
-                Ok(())
-            } else {
-                Err(eyre!(
-                    "base_url {raw:?} resolves to non-loopback ip {ip}; only loopback allowed"
-                ))
-            }
-        }
+        url::Host::Ipv4(ip) => ip.into(),
+        url::Host::Ipv6(ip) => ip.into(),
+    };
+    if ip.is_loopback() {
+        Ok(())
+    } else {
+        Err(eyre!(
+            "base_url {raw:?} resolves to non-loopback ip {ip}; only loopback allowed"
+        ))
     }
 }
 
@@ -134,12 +125,12 @@ impl Tool for HttpTool {
         let body = serde_json::json!({ "args": args });
         let resp = match self.client.post(&url).json(&body).send().await {
             Ok(r) => r,
-            Err(e) => return Ok(error_result(format!("BRIDGE_HTTP: {e}"))),
+            Err(e) => return Ok(ToolResult::fail(format!("BRIDGE_HTTP: {e}"))),
         };
         let status = resp.status();
         if !status.is_success() {
             let body_text = resp.text().await.unwrap_or_default();
-            return Ok(error_result(format!(
+            return Ok(ToolResult::fail(format!(
                 "BRIDGE_HTTP {}: {}",
                 status.as_u16(),
                 body_text
@@ -147,21 +138,23 @@ impl Tool for HttpTool {
         }
         // Pre-flight Content-Length check: short-circuit before reading the
         // body when the server advertises an over-cap size.
-        if let Some(declared) = resp.content_length() {
-            if declared as usize > MAX_RESPONSE_BYTES {
-                return Ok(error_result(format!(
-                    "BRIDGE_HTTP response too large: declared size {declared} > {MAX_RESPONSE_BYTES} bytes"
-                )));
-            }
+        if resp
+            .content_length()
+            .is_some_and(|n| n as usize > MAX_RESPONSE_BYTES)
+        {
+            return Ok(ToolResult::fail(format!(
+                "BRIDGE_HTTP response too large: declared size {} > {MAX_RESPONSE_BYTES} bytes",
+                resp.content_length().unwrap_or(0)
+            )));
         }
         // Post-read check: also enforce on the actual byte count to handle
         // chunked responses without `Content-Length` and lying servers.
         let bytes = match resp.bytes().await {
             Ok(b) => b,
-            Err(e) => return Ok(error_result(format!("BRIDGE_HTTP read: {e}"))),
+            Err(e) => return Ok(ToolResult::fail(format!("BRIDGE_HTTP read: {e}"))),
         };
         if bytes.len() > MAX_RESPONSE_BYTES {
-            return Ok(error_result(format!(
+            return Ok(ToolResult::fail(format!(
                 "BRIDGE_HTTP response too large: {} > {} bytes",
                 bytes.len(),
                 MAX_RESPONSE_BYTES
@@ -169,7 +162,7 @@ impl Tool for HttpTool {
         }
         let envelope: Value = match serde_json::from_slice(&bytes) {
             Ok(v) => v,
-            Err(e) => return Ok(error_result(format!("BRIDGE_HTTP parse: {e}"))),
+            Err(e) => return Ok(ToolResult::fail(format!("BRIDGE_HTTP parse: {e}"))),
         };
         let ok = envelope.get("ok").and_then(Value::as_bool).unwrap_or(false);
         // SPEC-V1 says `code` is a string, but some vendors emit numeric codes.
@@ -182,11 +175,7 @@ impl Tool for HttpTool {
                     .or_else(|| v.as_i64().map(|n| n.to_string()))
             })
             .unwrap_or_else(|| "0".to_string());
-        let msg = envelope
-            .get("msg")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string();
+        let msg = envelope.get("msg").and_then(Value::as_str).unwrap_or("");
         let data = envelope.get("data").cloned().unwrap_or(Value::Null);
 
         let output = if ok {
@@ -199,13 +188,5 @@ impl Tool for HttpTool {
             output,
             ..Default::default()
         })
-    }
-}
-
-fn error_result(msg: String) -> ToolResult {
-    ToolResult {
-        success: false,
-        output: msg,
-        ..Default::default()
     }
 }

@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 use tokio::process::Command;
 
-use super::{BLOCKED_ENV_VARS, DEFAULT_READ_ALLOW_PATHS, Sandbox};
+use super::{BLOCKED_ENV_VARS, DEFAULT_READ_ALLOW_PATHS, Sandbox, sandbox_error_command};
 
 /// Pick a scratch temp dir for a READ-ONLY workspace that is provably OUTSIDE
 /// the (already-canonicalized) `real_cwd`.
@@ -204,12 +204,6 @@ pub struct MacosSandbox {
     pub(crate) hidden_folders: Option<octos_runtime_support::HiddenFolders>,
 }
 
-/// Whether `path` would break out of an SBPL string literal.
-fn has_sbpl_metachars(path: &str) -> bool {
-    path.bytes()
-        .any(|b| b < 0x20 || b == 0x7F || b == b'(' || b == b')' || b == b'\\' || b == b'"')
-}
-
 /// The SBPL read rules of a request context's read-only view of its peer's
 /// folder: read the folder, never an excluded (another context's) folder,
 /// and read the cwd again (the context's own folder lies inside an excluded
@@ -223,13 +217,13 @@ fn read_only_view_rules(view: &super::SandboxReadOnlyView, real_cwd: &str) -> Op
             .into_owned()
     };
     let root = real(&view.root);
-    if has_sbpl_metachars(&root) {
+    if path_has_sbpl_metachars(&root) {
         return None;
     }
     let mut rules = format!("(allow file-read* (subpath \"{root}\"))\n");
     for excluded in &view.excluded {
         let excluded = real(excluded);
-        if has_sbpl_metachars(&excluded) {
+        if path_has_sbpl_metachars(&excluded) {
             return None;
         }
         rules.push_str(&format!("(deny file-read* (subpath \"{excluded}\"))\n"));
@@ -252,7 +246,7 @@ fn hidden_folder_rules(
     let mut rules = String::new();
     let mut deny = |rule: &str, path: &Path| {
         let path = path.to_string_lossy();
-        if has_sbpl_metachars(&path) {
+        if path_has_sbpl_metachars(&path) {
             return None;
         }
         rules.push_str(&format!("(deny {rule} \"{path}\"))\n"));
@@ -314,15 +308,9 @@ impl Sandbox for MacosSandbox {
 
         // Reject paths with control characters or SBPL metacharacters to prevent
         // sandbox profile injection. Fail closed: error instead of running unsandboxed.
-        if cwd_str
-            .bytes()
-            .any(|b| b < 0x20 || b == 0x7F || b == b'(' || b == b')' || b == b'\\' || b == b'"')
-        {
+        if path_has_sbpl_metachars(&cwd_str) {
             tracing::error!("cwd contains SBPL metacharacters, refusing to execute");
-            let mut cmd = Command::new("sh");
-            cmd.arg("-c")
-                .arg("echo 'sandbox error: cwd contains invalid characters' >&2; exit 1");
-            return cmd;
+            return sandbox_error_command("cwd contains invalid characters");
         }
 
         // Path is validated above -- no escaping needed since \ and " are rejected.
@@ -349,15 +337,9 @@ impl Sandbox for MacosSandbox {
             .map(|p| p.to_string_lossy().to_string())
             .unwrap_or_else(|_| cwd_escaped.to_string());
         // Validate the resolved path too
-        if real_cwd
-            .bytes()
-            .any(|b| b < 0x20 || b == 0x7F || b == b'(' || b == b')' || b == b'\\' || b == b'"')
-        {
+        if path_has_sbpl_metachars(&real_cwd) {
             tracing::error!("resolved cwd contains SBPL metacharacters, refusing to execute");
-            let mut cmd = Command::new("sh");
-            cmd.arg("-c")
-                .arg("echo 'sandbox error: resolved cwd contains invalid characters' >&2; exit 1");
-            return cmd;
+            return sandbox_error_command("resolved cwd contains invalid characters");
         }
 
         // #1796: the deliverable grant is deliberately independent of the
@@ -369,14 +351,11 @@ impl Sandbox for MacosSandbox {
             let real = std::fs::canonicalize(root)
                 .map(|path| path.to_string_lossy().into_owned())
                 .unwrap_or_else(|_| raw.into_owned());
-            if has_sbpl_metachars(&real) {
+            if path_has_sbpl_metachars(&real) {
                 tracing::error!(
                     "deliverable root contains SBPL metacharacters, refusing to execute"
                 );
-                let mut cmd = Command::new("sh");
-                cmd.arg("-c")
-                    .arg("echo 'sandbox error: deliverable root contains invalid characters' >&2; exit 1");
-                return cmd;
+                return sandbox_error_command("deliverable root contains invalid characters");
             }
             format!(
                 "(allow file-read* (subpath \"{real}\"))\n(allow file-write* (subpath \"{real}\"))\n"
@@ -396,7 +375,7 @@ impl Sandbox for MacosSandbox {
                 let real_git = std::fs::canonicalize(git_dir)
                     .map(|p| p.to_string_lossy().to_string())
                     .unwrap_or_else(|_| git_dir.to_string_lossy().to_string());
-                if has_sbpl_metachars(&real_git) {
+                if path_has_sbpl_metachars(&real_git) {
                     tracing::error!(
                         "repo_git_write path contains SBPL metacharacters, granting cwd-only write"
                     );
@@ -419,13 +398,14 @@ impl Sandbox for MacosSandbox {
                 for rel in [".ssh", ".aws", ".octos", ".gnupg", ".kube"] {
                     let sensitive = home.join(rel);
                     let raw_str = sensitive.to_string_lossy().to_string();
-                    if !has_sbpl_metachars(&raw_str) && !real_cwd_path.starts_with(&sensitive) {
+                    if !path_has_sbpl_metachars(&raw_str) && !real_cwd_path.starts_with(&sensitive)
+                    {
                         rules.push(format!("(deny file-read* (subpath \"{raw_str}\"))"));
                     }
                     if let Ok(canon) = std::fs::canonicalize(&sensitive) {
                         let canon_str = canon.to_string_lossy().to_string();
                         if canon_str != raw_str
-                            && !has_sbpl_metachars(&canon_str)
+                            && !path_has_sbpl_metachars(&canon_str)
                             && !real_cwd_path.starts_with(&canon)
                         {
                             rules.push(format!("(deny file-read* (subpath \"{canon_str}\"))"));
@@ -454,9 +434,7 @@ impl Sandbox for MacosSandbox {
             // Add configured read paths -- validate each for SBPL metacharacters
             // to prevent sandbox profile injection (same check as cwd above).
             for path in &self.read_allow_paths {
-                if path.bytes().any(|b| {
-                    b < 0x20 || b == 0x7F || b == b'(' || b == b')' || b == b'\\' || b == b'"'
-                }) {
+                if path_has_sbpl_metachars(path) {
                     tracing::error!(
                         path = %path,
                         "read_allow_paths entry contains SBPL metacharacters, skipping"
@@ -487,11 +465,9 @@ impl Sandbox for MacosSandbox {
                     tracing::error!(
                         "read-only view path contains SBPL metacharacters, refusing to execute"
                     );
-                    let mut cmd = Command::new("sh");
-                    cmd.arg("-c").arg(
-                        "echo 'sandbox error: read-only view path contains invalid characters' >&2; exit 1",
+                    return sandbox_error_command(
+                        "read-only view path contains invalid characters",
                     );
-                    return cmd;
                 }
             },
         };
@@ -530,28 +506,24 @@ impl Sandbox for MacosSandbox {
         // unwritable — fail closed), never emitted.
         let toolchain_write_rules = {
             let mut rules = String::new();
-            for path in &self.toolchain_write_grants.literals {
-                if path_has_sbpl_metachars(path) {
-                    tracing::error!(path = %path, "toolchain grant contains SBPL metacharacters, skipping");
-                    continue;
+            for (kind, paths) in [
+                ("literal", &self.toolchain_write_grants.literals),
+                ("subpath", &self.toolchain_write_grants.subpaths),
+            ] {
+                for path in paths {
+                    if path_has_sbpl_metachars(path) {
+                        tracing::error!(path = %path, "toolchain grant contains SBPL metacharacters, skipping");
+                        continue;
+                    }
+                    rules.push_str(&format!("(allow file-write* ({kind} \"{path}\"))\n"));
                 }
-                rules.push_str(&format!("(allow file-write* (literal \"{path}\"))\n"));
-            }
-            for path in &self.toolchain_write_grants.subpaths {
-                if path_has_sbpl_metachars(path) {
-                    tracing::error!(path = %path, "toolchain grant contains SBPL metacharacters, skipping");
-                    continue;
-                }
-                rules.push_str(&format!("(allow file-write* (subpath \"{path}\"))\n"));
             }
             rules
         };
         let workspace_write_rule = if let Some(globs) = &self.write_allow_globs {
             let mut rules = String::new();
             for glob in globs {
-                if glob.bytes().any(|b| {
-                    b < 0x20 || b == 0x7F || b == b'(' || b == b')' || b == b'\\' || b == b'"'
-                }) {
+                if path_has_sbpl_metachars(glob) {
                     tracing::error!(
                         glob = %glob,
                         "write_allow_globs entry contains SBPL metacharacters, skipping \
@@ -637,10 +609,7 @@ impl Sandbox for MacosSandbox {
                     "external temp dir resolved inside the read-only workspace, omitting write grant"
                 );
                 String::new()
-            } else if real_tmp
-                .bytes()
-                .any(|b| b < 0x20 || b == 0x7F || b == b'(' || b == b')' || b == b'\\' || b == b'"')
-            {
+            } else if path_has_sbpl_metachars(&real_tmp) {
                 tracing::error!(
                     "external temp dir contains SBPL metacharacters, omitting write grant"
                 );
@@ -695,11 +664,7 @@ impl Sandbox for MacosSandbox {
                         tracing::error!(
                             "hidden folder is unavailable or contains SBPL metacharacters, refusing to execute"
                         );
-                        let mut cmd = Command::new("sh");
-                        cmd.arg("-c").arg(
-                        "echo 'sandbox error: hidden folder is unavailable or invalid' >&2; exit 1",
-                    );
-                        return cmd;
+                        return sandbox_error_command("hidden folder is unavailable or invalid");
                     }
                 }
             }
