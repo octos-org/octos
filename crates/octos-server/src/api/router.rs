@@ -401,8 +401,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/files", get(handlers::serve_file_by_query))
         // M7.9 / W2 — task supervisor exposure (kept REST). NOT an AppUI
         // duplicate of the WS `task/cancel` method: this is the channel/CLI
-        // task-cancel path, also backed by the octos-bus API channel
-        // (crates/octos-bus/src/api_channel.rs). See octos#1371 + spec §11.
+        // task-cancel path. See octos#1371 + spec §11.
         .route("/api/tasks/{task_id}/cancel", post(handlers::cancel_task))
         .route(
             "/api/tasks/{task_id}/restart-from-node",
@@ -712,7 +711,6 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/admin/system/metrics", get(admin::system_metrics))
         .route("/api/admin/serve/logs", get(admin::serve_logs))
         .route("/api/admin/operator/summary", get(admin::operator_summary))
-        .route("/api/admin/operator/tasks", get(admin::operator_tasks))
         // Monitor control
         .route("/api/admin/monitor/status", get(admin::monitor_status))
         .route("/api/admin/monitor/watchdog", post(admin::toggle_watchdog))

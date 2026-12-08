@@ -1,8 +1,7 @@
 //! Delete the store named by the catalog, independent of the last socket to open the key.
 use super::*;
 use crate::api::{
-    session_mutation_proxy, ui_protocol_reasoning_effort, ui_protocol_transport, webhook_proxy,
-    workspace_registry,
+    session_mutation_proxy, ui_protocol_reasoning_effort, ui_protocol_transport, workspace_registry,
 };
 use octos_ui_protocol::ui_protocol::SessionRefRecord;
 
@@ -11,7 +10,6 @@ pub(super) async fn delete_project(
     key: &SessionKey,
     row: &SessionRefRecord,
     multiple: bool,
-    gateway: Option<&(String, crate::process_manager::GatewayApiEndpoint)>,
 ) -> Result<bool, Response> {
     let conflict = || {
         (
@@ -51,9 +49,7 @@ pub(super) async fn delete_project(
     if root != crate::runtime::session::project_sessions_root(&cwd, &row.profile_id) {
         return if multiple { Err(conflict()) } else { Ok(false) };
     }
-    if dunce::canonicalize(&root).ok().as_ref() != Some(&root)
-        || shared_session_gateway(gateway, &root, key)?.is_some()
-    {
+    if dunce::canonicalize(&root).ok().as_ref() != Some(&root) {
         return Err(conflict());
     }
     let manager = if let Some(runtime) = state
@@ -115,12 +111,6 @@ pub(crate) async fn delete_session(
             Ok(target) => target,
             Err(response) => return response,
         };
-    let gateway = match session_mutation_gateway(state, headers, identity, id, canonical).await {
-        Ok(gateway) => gateway,
-        Err(response) => return response,
-    };
-    let mut deleted = false;
-    let mut delegated = false;
 
     // #924 BLOCK 3: route each candidate through the profile-aware
     // SessionManager resolver — turn persistence writes to the
@@ -164,7 +154,7 @@ pub(crate) async fn delete_session(
             .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.message).into_response())
         };
         if let Some(row) = &row {
-            match delete_project(state, &key, row, multiple, gateway.as_ref()).await {
+            match delete_project(state, &key, row, multiple).await {
                 Ok(true) => return StatusCode::NO_CONTENT.into_response(),
                 Err(response) => return response,
                 Ok(false) => {}
@@ -225,50 +215,6 @@ pub(crate) async fn delete_session(
             Ok(guard) => guard,
             Err(_) => return session_mutation_proxy::busy_response(),
         };
-        match shared_session_gateway(gateway.as_ref(), &sess.data_dir(), &key) {
-            Err(response) => return response,
-            Ok(Some(endpoint)) => {
-                delegated = true;
-                let permission_data_dir = ui_protocol_transport::resolve_session_profile_runtime(
-                    state,
-                    Some(&candidate_profile_id),
-                )
-                .map(|runtime| runtime.data_dir.clone())
-                .unwrap_or_else(|| sess.data_dir());
-                let root = sess.data_dir();
-                let response = session_mutation_proxy::delegate(
-                    state.clone(),
-                    sess,
-                    key.clone(),
-                    endpoint,
-                    None,
-                    Some((candidate_profile_id.clone(), permission_data_dir)),
-                )
-                .await;
-                if !response.status().is_success() {
-                    return response;
-                }
-                deleted = true;
-                state
-                    .session_cache
-                    .invalidate_store(&candidate_profile_id, &key, &root)
-                    .await;
-                state
-                    .session_cache
-                    .invalidate(&candidate_profile_id, &key)
-                    .await;
-                ui_protocol_transport::clear_session_side_metadata(
-                    state,
-                    &candidate_profile_id,
-                    &key,
-                );
-                if let Err(response) = finish() {
-                    return response;
-                }
-                continue; // The worker also cleared the sidecar before replying.
-            }
-            Ok(None) => {}
-        }
         // A chat's folder goes before its transcript and its record after it,
         // so a folder that cannot be removed leaves the whole chat, and
         // deleting it again retries (UPCR-2026-R1EFC56A3).
@@ -295,17 +241,14 @@ pub(crate) async fn delete_session(
                 return chat_workspace_not_deleted();
             }
         }
-        let existed = match sess.clear_existing(&key).await {
-            Ok(existed) => existed,
-            Err(e) => {
-                tracing::error!(session_key = %key, error = %e, "delete session from profile-scoped store failed");
-                return (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "could not delete session",
-                )
-                    .into_response();
-            }
-        };
+        if let Err(e) = sess.clear_existing(&key).await {
+            tracing::error!(session_key = %key, error = %e, "delete session from profile-scoped store failed");
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "could not delete session",
+            )
+                .into_response();
+        }
         // `SessionManager::clear` removes only the chat JSONL. The
         // per-session reasoning/thinking effort lives in a sidecar
         // (`<topic>.reasoning_effort.json`) next to it, keyed off the same
@@ -352,7 +295,6 @@ pub(crate) async fn delete_session(
             )
                 .into_response();
         }
-        deleted |= existed;
         // Cache hits take the manager lock when refreshing transcript weight.
         // Release it before acquiring the cache's write lock.
         drop(sess);
@@ -368,20 +310,6 @@ pub(crate) async fn delete_session(
             .invalidate(&candidate_profile_id, &key)
             .await;
         ui_protocol_transport::clear_session_side_metadata(state, &candidate_profile_id, &key);
-    }
-
-    if let Some((profile_id, endpoint)) = gateway.filter(|_| !canonical && !delegated) {
-        let path = format!("/sessions/{}", encode_api_session_path_id(id));
-        let response =
-            webhook_proxy::api_delete_proxy(state, endpoint.port, &path, endpoint.token.as_deref())
-                .await;
-        if !response.status().is_success() {
-            if !deleted {
-                return response;
-            }
-            tracing::warn!(profile = %profile_id, status = %response.status(),
-                "gateway deletion synchronization failed after local success");
-        }
     }
 
     StatusCode::NO_CONTENT.into_response()

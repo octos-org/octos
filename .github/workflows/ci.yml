@@ -207,9 +207,8 @@ jobs:
               exit 1
             fi
           }
-          run 19 \
+          run 18 \
             serve_host_managed::disable_query_token_rejects_url_token_but_bearer_works \
-            api::handlers::session_mutation_tests::session_mutation_unreachable_gateway_preserves_only_actual_local_success \
             commands::office::tests::accept_changes_rejects_non_utf8_input_with_context \
             api::ui_protocol_transport::im_bridge::tests::a_deleted_chat_runs_nothing_more \
             api::ui_protocol_transport::file_mutation_diff_toctou_tests::untracked_preview_never_follows_a_parent_swapped_after_validation \

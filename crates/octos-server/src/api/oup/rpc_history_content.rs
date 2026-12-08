@@ -1858,7 +1858,7 @@ pub(super) async fn handle_session_status_get(
     let session_id_str = params.session_id.clone();
     let session_key = status_params_session_key(&params);
     let result = crate::api::handlers::SessionQueryService::new(state.clone())
-        .status(headers, identity, &params.session_id, params.topic.clone())
+        .status(headers, identity, &params.session_id)
         .await;
     let method = octos_ui_protocol::ui_protocol::methods::SESSION_STATUS_GET;
     let context = RestResourceContext::session(session_id_str);
@@ -1981,7 +1981,7 @@ pub(super) async fn handle_session_tasks_list(
 ) {
     let session_id_str = params.session_id.clone();
     let result = crate::api::handlers::SessionQueryService::new(state.clone())
-        .tasks(headers, identity, &params.session_id, params.topic.clone())
+        .tasks(headers, identity, &params.session_id)
         .await;
     let method = octos_ui_protocol::ui_protocol::methods::SESSION_TASKS_LIST;
     let context = RestResourceContext::session(session_id_str);
@@ -2041,7 +2041,7 @@ pub(super) async fn handle_session_snapshot(
     let method = octos_ui_protocol::ui_protocol::methods::SESSION_SNAPSHOT;
     let session_id_str = params.session_id.clone();
     let service = crate::api::handlers::SessionQueryService::new(state.clone());
-    let status_fut = service.status(headers, identity, &params.session_id, params.topic.clone());
+    let status_fut = service.status(headers, identity, &params.session_id);
     // Snapshot keeps the legacy flat files shape: no tree params.
     let snapshot_files_params = octos_ui_protocol::ui_protocol::SessionFilesListParams {
         session_id: params.session_id.clone(),
@@ -2051,7 +2051,7 @@ pub(super) async fn handle_session_snapshot(
         cursor: None,
     };
     let files_fut = service.files(headers, identity, &snapshot_files_params);
-    let tasks_fut = service.tasks(headers, identity, &params.session_id, params.topic.clone());
+    let tasks_fut = service.tasks(headers, identity, &params.session_id);
     let (status_resp, files_resp, tasks_resp) = tokio::join!(status_fut, files_fut, tasks_fut);
     let status = match status_resp {
         Ok(v) => v,

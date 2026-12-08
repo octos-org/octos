@@ -534,60 +534,6 @@ pub(crate) fn authorized_routed_profile_id_from_headers(
     Ok(Some(profile_id))
 }
 
-/// Resolve API port for a specific profile, or fall back to first available.
-/// Profile is identified by X-Profile-Id header (set by Caddy from subdomain).
-async fn resolve_api_port(state: &AppState, headers: &HeaderMap) -> Option<(String, u16)> {
-    let pm = state.process_manager.as_ref()?;
-
-    if let Some(profile_id) = routed_profile_id_from_headers(state, headers) {
-        if let Some(port) = pm.api_port(&profile_id).await {
-            return Some((profile_id, port));
-        }
-        tracing::warn!(profile = profile_id, "no API port for requested profile");
-    }
-
-    // Fall back to first available
-    pm.first_api_port().await
-}
-
-/// #995 follow-up — authorization-aware wrapper around
-/// [`resolve_api_port`]. Returns `Err(403)` when the header-resolved
-/// profile is not one the authenticated identity is authorized for.
-///
-/// The header authorization check runs FIRST — even if no
-/// `process_manager` is wired (standalone mode) the call site still
-/// needs to authorize a cross-tenant `X-Profile-Id`, because the
-/// authorization gate is the only thing keeping a forged header from
-/// reaching the standalone path's storage helpers downstream.
-///
-/// Falls back to the gateway's first available port when no header
-/// resolved to a profile, matching the legacy `resolve_api_port`
-/// contract — that fallback never touches a tenant-scoped route, so
-/// there is no header to authorize.
-#[allow(clippy::result_large_err)]
-async fn resolve_api_port_authorized(
-    state: &AppState,
-    headers: &HeaderMap,
-    identity: Option<&AuthIdentity>,
-) -> Result<Option<(String, u16)>, Response> {
-    let authorized_profile_id =
-        authorized_routed_profile_id_from_headers(state, headers, identity)?;
-
-    let pm = match state.process_manager.as_ref() {
-        Some(pm) => pm,
-        None => return Ok(None),
-    };
-
-    if let Some(profile_id) = authorized_profile_id {
-        if let Some(port) = pm.api_port(&profile_id).await {
-            return Ok(Some((profile_id, port)));
-        }
-        tracing::warn!(profile = profile_id, "no API port for requested profile");
-    }
-
-    Ok(pm.first_api_port().await)
-}
-
 /// #995 follow-up round 3 — authorization-aware profile resolver for
 /// the API channel. Returns `Err(403)` when the header resolves to a
 /// profile the identity is not authorized for; falls back to
@@ -744,10 +690,6 @@ fn standalone_api_session_key_candidates_with_topic(
     }
     candidates.dedup_by(|left, right| left.0 == right.0);
     Ok(candidates)
-}
-
-pub(crate) fn encode_api_session_path_id(id: &str) -> String {
-    octos_bus::session::encode_path_component(id)
 }
 
 /// Result entry shape for the WS `session/list` RPC method (formerly the
@@ -1026,7 +968,6 @@ impl SessionQueryService {
         headers: &HeaderMap,
         identity: Option<&AuthIdentity>,
         id: &str,
-        topic: Option<String>,
     ) -> Result<Value, SessionQueryError> {
         session_query_json(
             session_status_response(
@@ -1034,7 +975,6 @@ impl SessionQueryService {
                 headers.clone(),
                 identity.cloned(),
                 id.to_owned(),
-                topic,
             )
             .await,
         )
@@ -1046,7 +986,6 @@ impl SessionQueryService {
         headers: &HeaderMap,
         identity: Option<&AuthIdentity>,
         id: &str,
-        topic: Option<String>,
     ) -> Result<Value, SessionQueryError> {
         session_query_json(
             session_tasks_response(
@@ -1054,7 +993,6 @@ impl SessionQueryService {
                 headers.clone(),
                 identity.cloned(),
                 id.to_owned(),
-                topic,
             )
             .await,
         )
@@ -1198,7 +1136,7 @@ async fn list_sessions_response(
     // for legacy entries).
     //
     // Resolve the profile data dir. The solo/stdio connection carries no
-    // HTTP routing header, so the header/identity + gateway resolver
+    // HTTP routing header, so the header/identity resolver
     // (`resolve_profile_data_dir`) returns `Err` there — pre-fix the
     // per-profile `sessions/` dir was never scanned and the TUI
     // `/resume` picker showed "No prior sessions" even with sessions on
@@ -1305,59 +1243,6 @@ async fn list_sessions_response(
         ));
     }
 
-    // Also fetch from gateway if available.
-    // #995 follow-up — routed_profile_id used to walk the per-profile
-    // gateway is authorized above; the `resolve_api_port_authorized`
-    // call re-checks header authorization belt-and-suspenders.
-    let api_port = if let Some(profile_id) = connection_scoped_profile_id {
-        // The frozen connection scope is authoritative on localhost. Never
-        // fall back to the first running gateway, which may belong to a
-        // different profile.
-        match state.process_manager.as_ref() {
-            Some(pm) => pm
-                .api_port(profile_id)
-                .await
-                .map(|port| (profile_id.to_string(), port)),
-            None => None,
-        }
-    } else {
-        match resolve_api_port_authorized(&state, &headers, identity_ref).await {
-            Ok(port) => port,
-            Err(response) => return response,
-        }
-    };
-    if let Some((_profile_id, port)) = api_port {
-        let proxy_resp = super::webhook_proxy::api_get_proxy(&state, port, "/sessions").await;
-        if proxy_resp.status().is_success() {
-            if let Ok(body) = axum::body::to_bytes(proxy_resp.into_body(), 10 * 1024 * 1024).await {
-                if let Ok(gateway_sessions) = serde_json::from_slice::<Vec<SessionInfo>>(&body) {
-                    // Merge, dedup by id (per-profile / standalone wins).
-                    let existing: std::collections::HashSet<String> =
-                        all.iter().map(|s| s.id.clone()).collect();
-                    all.extend(
-                        gateway_sessions
-                            .into_iter()
-                            .filter(|s| {
-                                !existing.contains(&s.id) && !is_internal_api_session_id(&s.id)
-                            })
-                            // The gateway is a separate process with its own
-                            // registry, so trust its flag when it sets one and
-                            // otherwise fall back to ours.
-                            .map(|mut s| {
-                                s.active_turn = s.active_turn
-                                    || session_id_has_active_turn(
-                                        active_turns,
-                                        effective_profile_id,
-                                        &s.id,
-                                    );
-                                s
-                            }),
-                    );
-                }
-            }
-        }
-    }
-
     if all.is_empty() && state.sessions.is_none() {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
@@ -1458,39 +1343,6 @@ fn default_page_limit() -> usize {
     100
 }
 
-fn append_topic_query(path: &mut String, topic: Option<&str>) {
-    if let Some(topic) = topic.filter(|value| !value.is_empty()) {
-        path.push_str(if path.contains('?') {
-            "&topic="
-        } else {
-            "?topic="
-        });
-        path.push_str(&octos_bus::session::encode_path_component(topic));
-    }
-}
-
-fn session_messages_proxy_path(
-    id: &str,
-    limit: usize,
-    offset: usize,
-    source: Option<&str>,
-    since_seq: Option<usize>,
-    topic: Option<&str>,
-) -> String {
-    let encoded_id = encode_api_session_path_id(id);
-    let mut path = format!("/sessions/{encoded_id}/messages?limit={limit}&offset={offset}");
-    if let Some(source) = source {
-        path.push_str("&source=");
-        path.push_str(source);
-    }
-    if let Some(since_seq) = since_seq {
-        path.push_str("&since_seq=");
-        path.push_str(&since_seq.to_string());
-    }
-    append_topic_query(&mut path, topic);
-    path
-}
-
 pub async fn session_messages(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -1515,7 +1367,7 @@ async fn session_messages_response(
     let offset = params.offset.min(10_000);
     let identity_ref = identity.as_ref();
 
-    // source=full: always proxy to gateway, which owns the canonical JSONL history.
+    // source=full has no local reader; it falls through to 503 below.
     let use_full = params.source.as_deref() == Some("full");
 
     // #995 follow-up round 3 — Layer-2 authorization gate BEFORE any
@@ -1659,32 +1511,8 @@ async fn session_messages_response(
                 // session — does NOT flip to a sibling candidate).
                 return Json(messages).into_response();
             }
-            // Fall through to gateway if no candidate has any history.
         }
     } // !use_full
-
-    // Proxy to gateway.
-    // #995 follow-up — authorize routed profile against identity
-    // before walking the gateway.
-    let api_port = match resolve_api_port_authorized(&state, &headers, identity_ref).await {
-        Ok(port) => port,
-        Err(response) => return response,
-    };
-    if let Some((_profile_id, port)) = api_port {
-        let path = session_messages_proxy_path(
-            &id,
-            limit,
-            offset,
-            if use_full {
-                Some("full")
-            } else {
-                params.source.as_deref()
-            },
-            params.since_seq,
-            params.topic.as_deref(),
-        );
-        return super::webhook_proxy::api_get_proxy(&state, port, &path).await;
-    }
 
     (StatusCode::SERVICE_UNAVAILABLE, "Sessions not available").into_response()
 }
@@ -1730,25 +1558,15 @@ async fn session_status_response(
     headers: HeaderMap,
     identity: Option<AuthIdentity>,
     id: String,
-    topic: Option<String>,
 ) -> Response {
     let identity_ref = identity.as_ref();
     if let Some(resp) = super::team_scope::deny_personal_session_http(&state, identity_ref, &id) {
         return resp;
     }
-    // Proxy to gateway (session actors live there).
-    // #995 follow-up — authorize routed profile against identity
-    // before walking the gateway. Pre-fix the gateway routing read the
-    // raw header.
-    let api_port = match resolve_api_port_authorized(&state, &headers, identity_ref).await {
-        Ok(port) => port,
-        Err(response) => return response,
-    };
-    if let Some((_profile_id, port)) = api_port {
-        let encoded_id = encode_api_session_path_id(&id);
-        let mut path = format!("/sessions/{encoded_id}/status");
-        append_topic_query(&mut path, topic.as_deref());
-        return super::webhook_proxy::api_get_proxy(&state, port, &path).await;
+    // #995 follow-up — authorize routed profile against identity.
+    if let Err(response) = authorized_routed_profile_id_from_headers(&state, &headers, identity_ref)
+    {
+        return response;
     }
 
     // Standalone mode — no active task tracking
@@ -1763,23 +1581,15 @@ async fn session_tasks_response(
     headers: HeaderMap,
     identity: Option<AuthIdentity>,
     id: String,
-    topic: Option<String>,
 ) -> Response {
     let identity_ref = identity.as_ref();
     if let Some(resp) = super::team_scope::deny_personal_session_http(&state, identity_ref, &id) {
         return resp;
     }
-    // Proxy to gateway (task supervisor lives there).
     // #995 follow-up — authorize routed profile against identity.
-    let api_port = match resolve_api_port_authorized(&state, &headers, identity_ref).await {
-        Ok(port) => port,
-        Err(response) => return response,
-    };
-    if let Some((_profile_id, port)) = api_port {
-        let encoded_id = encode_api_session_path_id(&id);
-        let mut path = format!("/sessions/{encoded_id}/tasks");
-        append_topic_query(&mut path, topic.as_deref());
-        return super::webhook_proxy::api_get_proxy(&state, port, &path).await;
+    if let Err(response) = authorized_routed_profile_id_from_headers(&state, &headers, identity_ref)
+    {
+        return response;
     }
 
     // Standalone mode — no background tasks
@@ -1805,23 +1615,11 @@ pub async fn cancel_task(
     axum::extract::Path(task_id): axum::extract::Path<String>,
 ) -> Response {
     let identity_ref = identity.as_ref().map(|ext| &ext.0);
-    // Gateway-mode: forward to the gateway process that owns the
-    // supervisor. #995 follow-up — authorize routed profile against
-    // identity before forwarding (a forged header could otherwise
-    // cancel a victim's task on a TRUSTED hop).
-    let api_port = match resolve_api_port_authorized(&state, &headers, identity_ref).await {
-        Ok(port) => port,
-        Err(response) => return response,
-    };
-    if let Some((_profile_id, port)) = api_port {
-        let path = format!("/tasks/{}/cancel", encode_api_session_path_id(&task_id));
-        return super::webhook_proxy::api_post_proxy_json(
-            &state,
-            port,
-            &path,
-            serde_json::json!({}),
-        )
-        .await;
+    // #995 follow-up — authorize routed profile against identity (a forged
+    // header could otherwise cancel a victim's task on a TRUSTED hop).
+    if let Err(response) = authorized_routed_profile_id_from_headers(&state, &headers, identity_ref)
+    {
+        return response;
     }
 
     let Some(store) = state.task_query_store.as_ref() else {
@@ -1894,19 +1692,9 @@ pub async fn restart_task_from_node(
     // #995 follow-up — authorize routed profile against identity. A
     // forged header could otherwise relaunch a victim's task on a
     // TRUSTED hop.
-    let api_port = match resolve_api_port_authorized(&state, &headers, identity_ref).await {
-        Ok(port) => port,
-        Err(response) => return response,
-    };
-    if let Some((_profile_id, port)) = api_port {
-        let path = format!(
-            "/tasks/{}/restart-from-node",
-            encode_api_session_path_id(&task_id)
-        );
-        let proxied_body = serde_json::json!({
-            "node_id": body.node_id,
-        });
-        return super::webhook_proxy::api_post_proxy_json(&state, port, &path, proxied_body).await;
+    if let Err(response) = authorized_routed_profile_id_from_headers(&state, &headers, identity_ref)
+    {
+        return response;
     }
 
     let Some(store) = state.task_query_store.as_ref() else {
@@ -2649,11 +2437,9 @@ async fn resolve_file_access_data_dir(
     headers: &HeaderMap,
     identity: Option<&AuthIdentity>,
 ) -> Result<std::path::PathBuf, Response> {
-    // A localhost client remains profile-scoped even when this process is not
-    // the multi-profile gateway. In that topology there is no profile API port,
-    // so `resolve_profile_data_dir` returns 503. Falling back to the process-wide
-    // SessionManager root would make session metadata visible while file APIs
-    // silently scan a different directory.
+    // A localhost client remains profile-scoped. Falling back to the
+    // process-wide SessionManager root would make session metadata visible
+    // while file APIs silently scan a different directory.
     if let Some(AuthIdentity::User { id, .. }) = identity
         && state.profile_store.is_some()
     {
@@ -2765,66 +2551,6 @@ async fn session_mutation_key_candidates(
     Ok((vec![key], true))
 }
 
-#[allow(clippy::result_large_err)]
-async fn session_mutation_gateway(
-    state: &AppState,
-    headers: &HeaderMap,
-    identity: Option<&AuthIdentity>,
-    id: &str,
-    canonical: bool,
-) -> Result<Option<(String, crate::process_manager::GatewayApiEndpoint)>, Response> {
-    let key = SessionKey(id.to_owned());
-    let owner = if canonical {
-        key.profile_id().unwrap_or(MAIN_PROFILE_ID).to_owned()
-    } else {
-        request_owner_profile(state, headers, identity).ok_or_else(|| {
-            (StatusCode::FORBIDDEN, "session access is not authorized").into_response()
-        })?
-    };
-    let Some(manager) = &state.process_manager else {
-        return Ok(None);
-    };
-    // Never substitute another running profile when this owner's gateway is
-    // absent. Capture its port and credential together before local mutation.
-    Ok(manager
-        .api_endpoint(&owner)
-        .await
-        .map(|endpoint| (owner, endpoint)))
-}
-
-#[allow(clippy::result_large_err)]
-fn shared_session_gateway<'a>(
-    gateway: Option<&'a (String, crate::process_manager::GatewayApiEndpoint)>,
-    data_dir: &std::path::Path,
-    key: &SessionKey,
-) -> Result<Option<&'a crate::process_manager::GatewayApiEndpoint>, Response> {
-    let Some((_, endpoint)) = gateway else {
-        return Ok(None);
-    };
-    // Gateway actors only persist API keys; a raw legacy key is serve-owned.
-    if key.channel() != "api" {
-        return Ok(None);
-    }
-    let same_store = if endpoint.data_dir == data_dir {
-        true
-    } else {
-        let canonical = || -> std::io::Result<bool> {
-            Ok(endpoint.data_dir.canonicalize()? == data_dir.canonicalize()?)
-        };
-        canonical().map_err(|error| {
-            tracing::error!(%error, "resolve gateway session store failed");
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "could not resolve session store",
-            )
-                .into_response()
-        })?
-    };
-    // The child's actor and mutation handler share a process-local persist lock.
-    // Never rewrite its transcript from serve, even if proxying fails.
-    Ok(same_store.then_some(endpoint))
-}
-
 async fn update_session_title_response(
     state: Arc<AppState>,
     headers: HeaderMap,
@@ -2841,12 +2567,11 @@ async fn update_session_title_response(
     }
 
     let mut updated = false;
-    let mut delegated = false;
     let identity_ref = identity.as_ref();
     // #995 follow-up — authorize routed profile against identity
     // before using it as `SessionManager` routing context. Pre-fix the
-    // raw header value flowed straight into `resolve_sessions_for_lookup`
-    // and the gateway proxy below, letting a forged
+    // raw header value flowed straight into `resolve_sessions_for_lookup`,
+    // letting a forged
     // `X-Profile-Id: <victim>` rename a victim's sessions on a TRUSTED
     // hop.
     let routed_profile_id =
@@ -2857,11 +2582,6 @@ async fn update_session_title_response(
     let (candidates, canonical) =
         match session_mutation_key_candidates(&state, &headers, identity_ref, &id).await {
             Ok(target) => target,
-            Err(response) => return response,
-        };
-    let gateway =
-        match session_mutation_gateway(&state, &headers, identity_ref, &id, canonical).await {
-            Ok(gateway) => gateway,
             Err(response) => return response,
         };
 
@@ -2907,28 +2627,6 @@ async fn update_session_title_response(
             Ok(guard) => guard,
             Err(_) => return super::session_mutation_proxy::busy_response(),
         };
-        match shared_session_gateway(gateway.as_ref(), &sess.data_dir(), &key) {
-            Err(response) => return response,
-            Ok(Some(endpoint)) => {
-                delegated = true;
-                let response = super::session_mutation_proxy::delegate(
-                    state.clone(),
-                    sess,
-                    key.clone(),
-                    endpoint,
-                    Some(title.clone()),
-                    None,
-                )
-                .await;
-                if response.status().is_success() {
-                    updated = true;
-                } else if response.status() != StatusCode::NOT_FOUND {
-                    return response;
-                }
-                continue;
-            }
-            Ok(None) => {}
-        }
         match sess.update_title_existing(&key, title.clone()).await {
             Ok(existed) => updated |= existed,
             Err(e) => {
@@ -2939,29 +2637,6 @@ async fn update_session_title_response(
                 )
                     .into_response();
             }
-        }
-    }
-
-    // A legacy gateway may own the only copy, or just mirror a local session.
-    // Its failure must not discard an already persisted local success.
-    if let Some((profile_id, endpoint)) = gateway.filter(|_| !canonical && !delegated) {
-        let path = format!("/sessions/{}/title", encode_api_session_path_id(&id));
-        let body_json = serde_json::json!({ "title": title }).to_string();
-        let response = super::webhook_proxy::api_patch_proxy(
-            &state,
-            endpoint.port,
-            &path,
-            body_json,
-            endpoint.token.as_deref(),
-        )
-        .await;
-        if response.status().is_success() {
-            updated = true;
-        } else if !updated {
-            return response;
-        } else {
-            tracing::warn!(profile = %profile_id, status = %response.status(),
-                "gateway title synchronization failed after local success");
         }
     }
 
@@ -4171,39 +3846,35 @@ async fn resolve_profile_data_dir(
     headers: &HeaderMap,
     identity: Option<&AuthIdentity>,
 ) -> Result<std::path::PathBuf, Response> {
-    if let Some((_profile_id, _port)) = resolve_api_port(state, headers).await {
-        if let Some(ref ps) = state.profile_store {
-            let header_profile_id = routed_profile_id_from_headers(state, headers);
-            let identity_profile_id = match identity {
-                Some(AuthIdentity::User { id, .. }) => Some(id.as_str()),
-                Some(AuthIdentity::Admin) => Some(ADMIN_PROFILE_ID),
-                None => None,
-            };
+    if let Some(ref ps) = state.profile_store {
+        let header_profile_id = routed_profile_id_from_headers(state, headers);
+        let identity_profile_id = match identity {
+            Some(AuthIdentity::User { id, .. }) => Some(id.as_str()),
+            Some(AuthIdentity::Admin) => Some(ADMIN_PROFILE_ID),
+            None => None,
+        };
 
-            let pid = decide_resolved_profile_id(
-                state,
-                identity,
-                header_profile_id.as_deref(),
-                identity_profile_id,
-            )?;
-            match ps.get(&pid) {
-                Ok(Some(profile)) => return Ok(ps.resolve_data_dir(&profile)),
-                Ok(None) => {
-                    return Err((StatusCode::NOT_FOUND, "profile not found").into_response());
-                }
-                Err(error) => {
-                    return Err((
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        format!("profile lookup failed: {error}"),
-                    )
-                        .into_response());
-                }
+        let pid = decide_resolved_profile_id(
+            state,
+            identity,
+            header_profile_id.as_deref(),
+            identity_profile_id,
+        )?;
+        match ps.get(&pid) {
+            Ok(Some(profile)) => return Ok(ps.resolve_data_dir(&profile)),
+            Ok(None) => {
+                return Err((StatusCode::NOT_FOUND, "profile not found").into_response());
+            }
+            Err(error) => {
+                return Err((
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("profile lookup failed: {error}"),
+                )
+                    .into_response());
             }
         }
-        return Err((StatusCode::SERVICE_UNAVAILABLE, "no profile store").into_response());
     }
-
-    Err((StatusCode::SERVICE_UNAVAILABLE, "no gateway").into_response())
+    Err((StatusCode::SERVICE_UNAVAILABLE, "no profile store").into_response())
 }
 
 // The `Err` variant is a fully-built axum `Response` (large by design);
@@ -5915,6 +5586,6 @@ fn extract_bearer_from_request(headers: &HeaderMap) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
-#[cfg(any(test, feature = "test-util"))]
+#[cfg(test)]
 #[path = "session_mutation_tests.rs"]
-pub mod session_mutation_tests;
+mod session_mutation_tests;
