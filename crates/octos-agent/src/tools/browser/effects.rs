@@ -154,7 +154,8 @@ const isSubmitEl = (node) => {
   const t = (b.tagName || '').toUpperCase();
   const ty = (b.getAttribute('type') || '').toLowerCase();
   if (t === 'INPUT' && (ty === 'submit' || ty === 'image')) return true;
-  if (t === 'BUTTON' && (ty === '' || ty === 'submit') && (b.form || b.closest('form') || b.hasAttribute('formaction'))) return true;
+  // `b.type` is the browser's resolved state: a missing or unknown type attribute is a submit button.
+  if (t === 'BUTTON' && b.type === 'submit' && (b.form || b.closest('form') || b.hasAttribute('formaction'))) return true;
   return !!(b.hasAttribute && b.hasAttribute('formaction'));
 };
 const isDownloadEl = (node) => !!(node && node.closest && node.closest('a[download]'));
@@ -202,15 +203,22 @@ pub async fn classify_click_target(page: &Page, selector: &str) -> Result<ClickE
     let script = format!(
         "(()=>{{{TARGET_RESOLVER_JS}\
         const e=deepQuery({sel});if(!e)return'missing';\
-        if(isDownloadEl(e))return'download';\
-        if(isJsLinkEl(e))return'javascript_link';\
-        if(isSubmitEl(e))return'submit';\
-        if(e.closest('label')){{\
-          const r=resolveLabelTargets(e);\
-          if(r.targets.some(isSubmitEl))return'submit';\
-          if(r.targets.some(isDownloadEl))return'download';\
-          if(r.targets.some(isJsLinkEl))return'javascript_link';\
-          if(r.unresolved)return'unresolved_label';\
+        e.scrollIntoView({{block:'center',inline:'center'}});\
+        const b=e.getBoundingClientRect(),x=b.left+b.width/2,y=b.top+b.height/2;\
+        let h=document.elementFromPoint(x,y);\
+        while(h&&h.shadowRoot){{const i=h.shadowRoot.elementFromPoint(x,y);if(!i||i===h)break;h=i;}}\
+        for(const n of [e,h]){{\
+          if(!n)continue;\
+          if(isDownloadEl(n))return'download';\
+          if(isJsLinkEl(n))return'javascript_link';\
+          if(isSubmitEl(n))return'submit';\
+          if(n.closest('label')){{\
+            const r=resolveLabelTargets(n);\
+            if(r.targets.some(isSubmitEl))return'submit';\
+            if(r.targets.some(isDownloadEl))return'download';\
+            if(r.targets.some(isJsLinkEl))return'javascript_link';\
+            if(r.unresolved)return'unresolved_label';\
+          }}\
         }}\
         return'normal';}})()"
     );
