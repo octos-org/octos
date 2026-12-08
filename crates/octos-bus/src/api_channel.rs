@@ -883,6 +883,15 @@ impl Channel for ApiChannel {
             )
         });
 
+        let require_turn_ctx = |event_name: &str| {
+            turn_context.as_ref().ok_or_else(|| {
+                eyre!(
+                    "refusing to emit {event_name} without required thread_id for session {}",
+                    msg.chat_id
+                )
+            })
+        };
+
         if !msg.media.is_empty() {
             if !history_already_persisted
                 && self
@@ -950,13 +959,8 @@ impl Channel for ApiChannel {
                         "metadata_with_media",
                         "session_result",
                     );
-                    let ctx = turn_context.as_ref().ok_or_else(|| {
-                        eyre!(
-                            "refusing to emit session_result without required thread_id for session {}",
-                            msg.chat_id
-                        )
-                    })?;
-                    self.broadcast_session_event(ctx, event).await;
+                    self.broadcast_session_event(require_turn_ctx("session_result")?, event)
+                        .await;
                 }
                 return Ok(());
             }
@@ -967,14 +971,8 @@ impl Channel for ApiChannel {
                     "committed_media_message",
                     "session_result",
                 );
-                let ctx = turn_context.as_ref().ok_or_else(|| {
-                    eyre!(
-                        "refusing to emit session_result without required thread_id for session {}",
-                        msg.chat_id
-                    )
-                })?;
                 self.broadcast_session_event(
-                    ctx,
+                    require_turn_ctx("session_result")?,
                     build_session_result_event_from_message(message, topic),
                 )
                 .await;
@@ -996,13 +994,8 @@ impl Channel for ApiChannel {
                 serde_json::from_str::<serde_json::Value>(task_json).unwrap_or_default(),
                 topic,
             );
-            let ctx = turn_context.as_ref().ok_or_else(|| {
-                eyre!(
-                    "refusing to emit task_status without required thread_id for session {}",
-                    msg.chat_id
-                )
-            })?;
-            self.broadcast_session_event(ctx, event).await;
+            self.broadcast_session_event(require_turn_ctx("task_status")?, event)
+                .await;
             return Ok(());
         }
 
@@ -1012,12 +1005,7 @@ impl Channel for ApiChannel {
                 sess.data_dir()
             };
             if let Some(event) = build_session_result_event(result, &data_dir, None, topic) {
-                let ctx = turn_context.as_ref().ok_or_else(|| {
-                    eyre!(
-                        "refusing to emit session_result without required thread_id for session {}",
-                        msg.chat_id
-                    )
-                })?;
+                let ctx = require_turn_ctx("session_result")?;
                 record_result_delivery("session_result_event", "metadata", "session_result");
                 self.broadcast_session_event(ctx, event).await;
             }
@@ -2014,24 +2002,31 @@ async fn replay_committed_session_results(
     // and fallback=T1,T3,T5), replay surfaced T0,T2,T4,T1,T3,T5 instead of
     // T0..T5. The web client renders bubbles in delivery order, so the
     // mis-sort manifested as a "leap back in time" mid-replay.
-    let mut candidate_events: Vec<(chrono::DateTime<chrono::Utc>, String)> = Vec::new();
+    let push_displayable =
+        |messages: &[octos_core::Message],
+         min_seq: Option<usize>,
+         event_topic: Option<&str>,
+         out: &mut Vec<(chrono::DateTime<chrono::Utc>, String)>| {
+            for (seq, message) in messages.iter().enumerate() {
+                if min_seq.is_none_or(|since| seq > since)
+                    && message.role == MessageRole::Assistant
+                    && assistant_message_has_displayable_content(message)
+                {
+                    let payload = build_session_result_event_from_message(
+                        // Assistant-only lane: no tool rows, no media projection.
+                        message_info_from_history_message(message, None, &data_dir, seq),
+                        event_topic,
+                    )
+                    .to_string();
+                    out.push((message.timestamp, payload));
+                }
+            }
+        };
+
+    let mut candidate_events = Vec::new();
     for candidate in &candidates {
         if let Some(session) = session_loader.load(candidate).await {
-            for (seq, message) in session.messages.iter().enumerate() {
-                let passes = since_seq.is_none_or(|since| seq > since)
-                    && message.role == MessageRole::Assistant
-                    && assistant_message_has_displayable_content(message);
-                if !passes {
-                    continue;
-                }
-                let payload = build_session_result_event_from_message(
-                    // Assistant-only lane: no tool rows, no media projection.
-                    message_info_from_history_message(message, None, &data_dir, seq),
-                    topic,
-                )
-                .to_string();
-                candidate_events.push((message.timestamp, payload));
-            }
+            push_displayable(&session.messages, since_seq, topic, &mut candidate_events);
             // Stop at the first resolved candidate file even if it produced
             // zero displayable events — we do not want to layer multiple
             // candidate JSONLs on top of each other; the fallback below
@@ -2045,9 +2040,9 @@ async fn replay_committed_session_results(
     // without a topic, none of the topic-less candidates above resolves to
     // that file. Scan every per-user JSONL for these candidates' base_keys
     // and union the assistant messages so the audio bubble re-materialises.
-    let mut fallback_events: Vec<(chrono::DateTime<chrono::Utc>, String)> = Vec::new();
+    let mut fallback_events = Vec::new();
     if topic.is_none() {
-        let mut scanned: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut scanned = std::collections::HashSet::new();
         for candidate in &candidates {
             let base_key = candidate.base_key();
             if !scanned.insert(base_key.to_string()) {
@@ -2060,72 +2055,45 @@ async fn replay_committed_session_results(
                 let Some(session) = session_loader.load(&topic_key).await else {
                     continue;
                 };
-                let topic_str = topic_key.topic().map(str::to_string);
-                for (seq, message) in session.messages.iter().enumerate() {
-                    // NOTE: we deliberately do NOT apply `since_seq` here.
-                    // `since_seq` is a per-watcher cursor measured against the
-                    // unified replay sequence — comparing it to a per-file
-                    // index is the wrong axis (a cursor of 5 must NOT mean
-                    // "skip 5 messages of EACH topic file"). The fallback's
-                    // job is to re-materialise spawn_only file deliveries on
-                    // a topic-less reconnect; tracking per-file cursors is
-                    // meaningless here and was silently dropping legitimate
-                    // assistant rows.
-                    let passes = message.role == MessageRole::Assistant
-                        && assistant_message_has_displayable_content(message);
-                    if !passes {
-                        continue;
-                    }
-                    let payload = build_session_result_event_from_message(
-                        // Assistant-only lane: no tool rows, no media projection.
-                        message_info_from_history_message(message, None, &data_dir, seq),
-                        topic_str.as_deref(),
-                    )
-                    .to_string();
-                    fallback_events.push((message.timestamp, payload));
-                }
+                // NOTE: we deliberately do NOT apply `since_seq` here.
+                // `since_seq` is a per-watcher cursor measured against the
+                // unified replay sequence — comparing it to a per-file
+                // index is the wrong axis (a cursor of 5 must NOT mean
+                // "skip 5 messages of EACH topic file"). The fallback's
+                // job is to re-materialise spawn_only file deliveries on
+                // a topic-less reconnect; tracking per-file cursors is
+                // meaningless here and was silently dropping legitimate
+                // assistant rows.
+                push_displayable(
+                    &session.messages,
+                    None,
+                    topic_key.topic(),
+                    &mut fallback_events,
+                );
             }
         }
     }
 
-    if !candidate_events.is_empty() && !fallback_events.is_empty() {
-        // Both branches produced events — globally sort by timestamp so the
-        // unified set surfaces in true chronological order. (See top-of-fn
-        // comment for the previous out-of-order shape.)
-        let mut combined: Vec<(chrono::DateTime<chrono::Utc>, String)> = candidate_events;
-        combined.extend(fallback_events);
-        combined.sort_by_key(|(timestamp, _)| *timestamp);
-        let payloads: Vec<String> = combined.into_iter().map(|(_, payload)| payload).collect();
-        record_replay(
-            "session_result",
-            "emitted_with_topic_fallback",
-            payloads.len(),
-        );
-        return payloads;
-    }
-
-    if !candidate_events.is_empty() {
-        candidate_events.sort_by_key(|(timestamp, _)| *timestamp);
-        let payloads: Vec<String> = candidate_events
-            .into_iter()
-            .map(|(_, payload)| payload)
-            .collect();
-        record_replay("session_result", "emitted", payloads.len());
-        return payloads;
-    }
-
-    if !fallback_events.is_empty() {
-        fallback_events.sort_by_key(|(timestamp, _)| *timestamp);
-        let payloads: Vec<String> = fallback_events
-            .into_iter()
-            .map(|(_, payload)| payload)
-            .collect();
-        record_replay("session_result", "emitted_topic_fallback", payloads.len());
-        return payloads;
-    }
-
-    record_replay("session_result", "missing_session", 1);
-    Vec::new()
+    let label = match (candidate_events.is_empty(), fallback_events.is_empty()) {
+        (false, false) => "emitted_with_topic_fallback",
+        (false, true) => "emitted",
+        (true, false) => "emitted_topic_fallback",
+        (true, true) => {
+            record_replay("session_result", "missing_session", 1);
+            return Vec::new();
+        }
+    };
+    // When both branches produced events, globally sort by timestamp so the
+    // unified set surfaces in true chronological order. (See top-of-fn
+    // comment for the previous out-of-order shape.)
+    candidate_events.extend(fallback_events);
+    candidate_events.sort_by_key(|(timestamp, _)| *timestamp);
+    let payloads: Vec<String> = candidate_events
+        .into_iter()
+        .map(|(_, payload)| payload)
+        .collect();
+    record_replay("session_result", label, payloads.len());
+    payloads
 }
 
 /// GET /sessions/:id/status — check if a session has an active task.
@@ -2187,6 +2155,13 @@ fn json_resp(status: StatusCode, body: serde_json::Value) -> Response {
     (status, Json(body)).into_response()
 }
 
+fn task_err_resp(status: StatusCode, error: &str, task_id: &str) -> Response {
+    json_resp(
+        status,
+        serde_json::json!({ "error": error, "task_id": task_id }),
+    )
+}
+
 /// `POST /tasks/{task_id}/cancel` — forwards to the wired
 /// `with_task_cancel` callback. Maps the structured outcome onto HTTP
 /// status codes.
@@ -2202,33 +2177,20 @@ async fn handle_task_cancel(
     let Some(ref cancel_fn) = state.task_cancel else {
         return json_resp(
             StatusCode::SERVICE_UNAVAILABLE,
-            serde_json::json!({
-                "error": "task supervisor not wired",
-            }),
+            serde_json::json!({ "error": "task supervisor not wired" }),
         );
     };
     match cancel_fn(&task_id) {
         TaskCancelOutcome::Cancelled => json_resp(
             StatusCode::OK,
-            serde_json::json!({
-                "task_id": task_id,
-                "status": "cancelled",
-            }),
+            serde_json::json!({ "task_id": task_id, "status": "cancelled" }),
         ),
-        TaskCancelOutcome::NotFound => json_resp(
-            StatusCode::NOT_FOUND,
-            serde_json::json!({
-                "error": "task_not_found",
-                "task_id": task_id,
-            }),
-        ),
-        TaskCancelOutcome::AlreadyTerminal => json_resp(
-            StatusCode::CONFLICT,
-            serde_json::json!({
-                "error": "task_already_terminal",
-                "task_id": task_id,
-            }),
-        ),
+        TaskCancelOutcome::NotFound => {
+            task_err_resp(StatusCode::NOT_FOUND, "task_not_found", &task_id)
+        }
+        TaskCancelOutcome::AlreadyTerminal => {
+            task_err_resp(StatusCode::CONFLICT, "task_already_terminal", &task_id)
+        }
     }
 }
 
@@ -2255,9 +2217,7 @@ async fn handle_task_relaunch(
     let Some(ref relaunch_fn) = state.task_relaunch else {
         return json_resp(
             StatusCode::SERVICE_UNAVAILABLE,
-            serde_json::json!({
-                "error": "task supervisor not wired",
-            }),
+            serde_json::json!({ "error": "task supervisor not wired" }),
         );
     };
     match relaunch_fn(&task_id, body.node_id.as_deref()) {
@@ -2269,26 +2229,16 @@ async fn handle_task_relaunch(
                 "from_node": body.node_id,
             }),
         ),
-        TaskRelaunchOutcome::NotFound => json_resp(
-            StatusCode::NOT_FOUND,
-            serde_json::json!({
-                "error": "task_not_found",
-                "task_id": task_id,
-            }),
-        ),
-        TaskRelaunchOutcome::StillActive => json_resp(
-            StatusCode::CONFLICT,
-            serde_json::json!({
-                "error": "task_still_active",
-                "task_id": task_id,
-            }),
-        ),
-        TaskRelaunchOutcome::MissingExecutor => json_resp(
+        TaskRelaunchOutcome::NotFound => {
+            task_err_resp(StatusCode::NOT_FOUND, "task_not_found", &task_id)
+        }
+        TaskRelaunchOutcome::StillActive => {
+            task_err_resp(StatusCode::CONFLICT, "task_still_active", &task_id)
+        }
+        TaskRelaunchOutcome::MissingExecutor => task_err_resp(
             StatusCode::SERVICE_UNAVAILABLE,
-            serde_json::json!({
-                "error": "task_executor_unavailable",
-                "task_id": task_id,
-            }),
+            "task_executor_unavailable",
+            &task_id,
         ),
     }
 }

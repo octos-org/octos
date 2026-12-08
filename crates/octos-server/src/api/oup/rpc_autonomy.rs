@@ -3,6 +3,8 @@
 use super::*;
 #[path = "approval_rules.rs"]
 pub(super) mod approval_rules;
+#[path = "session_remote.rs"]
+pub(super) mod session_remote;
 #[path = "session_worktree.rs"]
 pub(super) mod session_worktree;
 #[path = "snapshot_toggle.rs"]
@@ -616,6 +618,10 @@ pub(super) async fn handle_raw_appui_rpc_with_identity(
         &request.params,
     ) {
         let _ = send_rpc_error(ws, Some(id), err);
+        return true;
+    }
+    if session_remote::is_method(request.method.as_str()) {
+        session_remote::spawn_dispatch(ws, state, contracts, connection_profile_id, id, request);
         return true;
     }
 
@@ -1472,6 +1478,7 @@ pub(super) fn handle_client_hello_rpc(
     features.browser_view &= ws.browser_authenticated;
     features.browser_handoff &= ws.browser_authenticated && features.browser_view;
     features.browser_effects &= ws.browser_authenticated && features.browser_handoff;
+    features.browser_agent_input &= ws.browser_authenticated && features.browser_handoff;
     ws.update_live_features(*features);
     let transport = if features.stdio_transport {
         "stdio"
@@ -1686,6 +1693,7 @@ pub(super) fn string_session_with_optional_topic(
 /// back to this one function.
 pub(super) fn raw_method_is_dispatched(method: &str, stdio_transport: bool) -> bool {
     if approval_rules::is_method(method)
+        || session_remote::is_method(method)
         || session_worktree::is_method(method)
         || snapshot_toggle::is_method(method)
         || matches!(

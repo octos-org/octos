@@ -359,29 +359,69 @@ async fn resolve(
         let Some(row) = store.get(id).map_err(storage)? else {
             continue;
         };
-        if row.group.is_some() {
+        let mut resolved_profile = profile.clone();
+        let mut team_owner_profile = None;
+        if let Some(group) = &row.group {
             check_owner_generation(state, identity, scope, &profile)?;
             if !super::super::notification_events::group_delivery_current(state, ledger, &row).await
             {
                 return Err(not_found());
             }
+            if let Some(binding) =
+                super::super::notification_events::group_approval_binding(state, ledger, group)
+                    .await
+                && let Some((team, team_ws_id)) =
+                    super::super::notification_events::group_team_workspace(state, &binding)
+            {
+                team.authorize_workspace(
+                    state,
+                    Some(identity),
+                    &team_ws_id,
+                    crate::api::team_auth::TeamAction::Approve,
+                )?;
+                resolved_profile = binding.workspace.profile.clone();
+                team_owner_profile = Some(binding.workspace.profile);
+            }
         }
         let Ok((_, source)) = serde_json::from_str::<(String, wire::Source)>(&row.source) else {
             return Err(not_found());
         };
-        let bound = resource(state, identity, scope, &profile, &source).await?;
-        if row.source != bound.key {
-            return Err(not_found());
-        }
-        let session = match (bound.session, row.event.session_ref.as_ref()) {
-            (Some(session), _) => Some(session),
-            (None, Some(reference)) => {
-                let session_source = wire::Source::Session(reference.clone());
-                resource(state, identity, scope, &profile, &session_source)
-                    .await?
-                    .session
+        let session = if let Some(owner_profile) = team_owner_profile {
+            if row.source != source_key(state, &owner_profile, &source).map_err(storage)? {
+                return Err(not_found());
             }
-            (None, None) => None,
+            let owner_dir =
+                super::super::handlers::resolve_profile_data_dir_by_id(state, &owner_profile)
+                    .map_err(|_| not_found())?;
+            let reference = match (&source, row.event.session_ref.as_ref()) {
+                (wire::Source::Session(reference), _) => Some(reference.as_str()),
+                (_, Some(reference)) => Some(reference.as_str()),
+                _ => None,
+            };
+            reference.and_then(|r| {
+                super::super::workspace_registry::notification_session(
+                    state,
+                    &owner_dir,
+                    &owner_profile,
+                    r,
+                )
+                .map(|(s, cwd)| (s.0, cwd.map(|p| p.to_string_lossy().into_owned())))
+            })
+        } else {
+            let bound = resource(state, identity, scope, &profile, &source).await?;
+            if row.source != bound.key {
+                return Err(not_found());
+            }
+            match (bound.session, row.event.session_ref.as_ref()) {
+                (Some(session), _) => Some(session),
+                (None, Some(reference)) => {
+                    let session_source = wire::Source::Session(reference.clone());
+                    resource(state, identity, scope, &profile, &session_source)
+                        .await?
+                        .session
+                }
+                (None, None) => None,
+            }
         };
         let (session, cwd) = session.map_or((None, None), |(s, cwd)| (Some(s), cwd));
         if let Some(approval) = &row.event.approval_id {
@@ -413,7 +453,7 @@ async fn resolve(
         }
         return Ok((
             wire::Resolution {
-                profile_id: profile,
+                profile_id: resolved_profile,
                 source,
                 session_id: session,
                 cwd,

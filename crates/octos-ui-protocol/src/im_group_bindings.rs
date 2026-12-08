@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 pub const FEATURE: &str = "im.group_bindings.v1";
+pub const TEAM_SEATS_FEATURE: &str = "im.group_bindings.team_seats.v1";
 pub const LIST: &str = "im/group_binding/list";
 pub const PAIR: &str = "im/group_binding/pair";
 pub const SET: &str = "im/group_binding/set";
@@ -29,6 +30,8 @@ pub enum Role {
 pub struct Member {
     pub sender_id: String,
     pub role: Role,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub member_user_id: Option<String>,
 }
 
 #[derive(Deserialize, Serialize)]

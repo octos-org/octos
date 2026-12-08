@@ -312,25 +312,15 @@ impl LlmProvider for ProviderChain {
             .all(|slot| slot.provider.accepts_image_input())
     }
 
-    fn model_id(&self) -> &str {
-        let idx = self.pick_start();
-        self.slots[idx].provider.model_id()
-    }
-
-    fn provider_name(&self) -> &str {
-        let idx = self.pick_start();
-        self.slots[idx].provider.provider_name()
-    }
-
-    fn provider_metadata(&self) -> ProviderMetadata {
-        let idx = self.pick_start();
-        self.slots[idx].provider.provider_metadata()
-    }
+    crate::provider::delegate_llm_methods!(self => self.slots[self.pick_start()].provider;
+        model_id, provider_name, provider_metadata, api_style
+    );
 
     fn provider_metadata_for_index(&self, provider_index: Option<usize>) -> ProviderMetadata {
         let Some(index) = provider_index else {
-            let idx = self.pick_start();
-            return self.slots[idx].provider.provider_metadata_for_index(None);
+            return self.slots[self.pick_start()]
+                .provider
+                .provider_metadata_for_index(None);
         };
         match crate::provider::slot_for_lane_index(&self.lane_counts(), index) {
             Some((slot, inner)) => self.slots[slot]
@@ -342,11 +332,6 @@ impl LlmProvider for ProviderChain {
 
     fn provider_lane_count(&self) -> usize {
         self.lane_counts().iter().sum()
-    }
-
-    fn api_style(&self) -> Option<crate::provider::ApiStyle> {
-        let idx = self.pick_start();
-        self.slots[idx].provider.api_style()
     }
 
     fn supports_semantic_checkpoint_hints(&self) -> bool {

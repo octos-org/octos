@@ -3,6 +3,16 @@
 use std::collections::HashMap;
 
 use hnsw_rs::prelude::*;
+use serde::{Deserialize, Serialize};
+
+/// Serializable BM25 corpus and slot layout for fast [`HybridIndex`] reload.
+#[derive(Serialize, Deserialize)]
+pub(crate) struct Bm25Snapshot {
+    pub(crate) ids: Vec<String>,
+    pub(crate) doc_lengths: Vec<u32>,
+    pub(crate) has_embedding: Vec<bool>,
+    pub(crate) inverted: Vec<(String, Vec<(u32, u32)>)>,
+}
 
 /// Hybrid search index combining BM25 keyword search with HNSW vector similarity.
 pub(crate) struct HybridIndex {
@@ -361,6 +371,122 @@ impl HybridIndex {
     /// Entries that are not tombstoned.
     pub(crate) fn live_docs(&self) -> usize {
         self.ids.len().saturating_sub(self.tombstoned_docs)
+    }
+
+    /// Live document IDs in slot order (skips tombstones).
+    pub(crate) fn live_ids(&self) -> impl Iterator<Item = &str> {
+        self.ids
+            .iter()
+            .filter(|id| !id.is_empty())
+            .map(String::as_str)
+    }
+
+    /// Snapshot the BM25 inverted index and slot layout for persistence.
+    pub(crate) fn snapshot_bm25(&self) -> Option<Bm25Snapshot> {
+        let _ = u32::try_from(self.ids.len()).ok()?;
+        let doc_lengths = self
+            .doc_lengths
+            .iter()
+            .map(|&l| u32::try_from(l).ok())
+            .collect::<Option<Vec<_>>>()?;
+        let inverted = self
+            .inverted
+            .iter()
+            .map(|(term, postings)| {
+                let posts = postings
+                    .iter()
+                    .map(|&(idx, count)| (idx as u32, count))
+                    .collect();
+                (term.clone(), posts)
+            })
+            .collect();
+        Some(Bm25Snapshot {
+            ids: self.ids.clone(),
+            doc_lengths,
+            has_embedding: self.has_embedding.clone(),
+            inverted,
+        })
+    }
+
+    /// Reconstruct a [`HybridIndex`] from a persisted [`Bm25Snapshot`] and
+    /// optional reloaded HNSW graph without re-tokenizing documents.
+    pub(crate) fn from_snapshot(
+        dimension: usize,
+        snapshot: Bm25Snapshot,
+        hnsw: Option<Hnsw<'static, f32, DistCosine>>,
+    ) -> eyre::Result<Self> {
+        let n = snapshot.ids.len();
+        if snapshot.doc_lengths.len() != n || snapshot.has_embedding.len() != n {
+            eyre::bail!("hybrid index snapshot length mismatch");
+        }
+        let mut id_to_slot = HashMap::with_capacity(n);
+        let mut doc_lengths = Vec::with_capacity(n);
+        let mut total_len = 0usize;
+        let mut tombstoned_docs = 0usize;
+        let mut tombstoned_vectors = 0usize;
+        for (slot, ((id, &len), &has_vec)) in snapshot
+            .ids
+            .iter()
+            .zip(&snapshot.doc_lengths)
+            .zip(&snapshot.has_embedding)
+            .enumerate()
+        {
+            let len = len as usize;
+            doc_lengths.push(len);
+            if id.is_empty() {
+                tombstoned_docs += 1;
+                if has_vec {
+                    tombstoned_vectors += 1;
+                }
+            } else {
+                if id_to_slot.insert(id.clone(), slot).is_some() {
+                    eyre::bail!("hybrid index snapshot contains duplicate live id");
+                }
+                total_len = total_len
+                    .checked_add(len)
+                    .ok_or_else(|| eyre::eyre!("hybrid index snapshot total_len overflow"))?;
+            }
+        }
+        let mut inverted = HashMap::with_capacity(snapshot.inverted.len());
+        for (term, postings) in snapshot.inverted {
+            let mut decoded = Vec::with_capacity(postings.len());
+            for (doc_idx, count) in postings {
+                let idx = doc_idx as usize;
+                if idx >= n {
+                    eyre::bail!("hybrid index snapshot posting out of bounds");
+                }
+                decoded.push((idx, count));
+            }
+            inverted.insert(term, decoded);
+        }
+        let mut index = Self {
+            inverted,
+            doc_lengths,
+            total_len,
+            avg_dl: 0.0,
+            ids: snapshot.ids,
+            id_to_slot,
+            hnsw,
+            has_embedding: snapshot.has_embedding,
+            dimension,
+            dimension_mismatches: 0,
+            mismatch_logged: false,
+            tombstoned_vectors,
+            tombstoned_docs,
+        };
+        index.recompute_avg_dl();
+        Ok(index)
+    }
+
+    pub(crate) fn set_hnsw(&mut self, hnsw: Hnsw<'static, f32, DistCosine>) {
+        self.hnsw = Some(hnsw);
+    }
+
+    pub(crate) fn has_live_embeddings(&self) -> bool {
+        self.ids
+            .iter()
+            .zip(&self.has_embedding)
+            .any(|(id, &has)| !id.is_empty() && has)
     }
 
     /// Insertion-ordered `(id, has_vector)` pairs, tombstones as empty ids.

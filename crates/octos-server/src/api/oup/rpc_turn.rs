@@ -2793,7 +2793,7 @@ pub(super) fn host_session_answer_allowed(
     owner: Option<u64>,
     caller: &impl TurnCaller,
 ) -> bool {
-    let Some(controller) = persisted_host_session_controller(state, session_id) else {
+    let Some(controller) = persisted_host_session_controller(state, session_id, None) else {
         return true;
     };
     let me = caller.connection_id().0;
@@ -2835,6 +2835,9 @@ pub(super) const HOST_PEER_SESSION_READ_METHODS: &[&str] = &[
     "session/snapshot",
     "session/messages_page",
     "session/status/read",
+    // Answers a question over the transcript tail: a transcript read.
+    "session/btw",
+    "task/output/read",
 ];
 
 /// UPCR-2026-035 (#2571) + issue #3494: refuse a read or write of a
@@ -2847,6 +2850,7 @@ pub(super) fn refuse_foreign_host_peer_session_call(
     ws: &WsConnection,
     method: &str,
     params: &Value,
+    connection_profile_id: Option<&str>,
 ) -> Option<RpcError> {
     if !HOST_PEER_SESSION_WRITE_METHODS.contains(&method)
         && !HOST_PEER_SESSION_READ_METHODS.contains(&method)
@@ -2860,6 +2864,44 @@ pub(super) fn refuse_foreign_host_peer_session_call(
         .then(|| params.get("monitor_id").and_then(Value::as_str))
         .flatten()
         .and_then(|id| default_agent_orchestrator().monitor_session(id));
+    // Issue #3494: a SessionRef resolves the same way the open handler does.
+    // Issue #3494: a SessionRef call is authorized by the ref RECORD's own
+    // canonical identity — never re-looked-up under a different profile and
+    // reinterpreted as "not a peer" (None is not non-peer).
+    if let Some(reference) = params.get("session_ref").and_then(Value::as_str) {
+        let record = match crate::api::workspace_registry::resolve_session_ref(
+            state,
+            connection_profile_id,
+            reference,
+        ) {
+            Ok(record) => record,
+            Err(_) => {
+                return Some(
+                    RpcError::invalid_params(format!("unknown session_ref '{reference}'"))
+                        .with_data(json!({ "kind": "unknown_session_ref" })),
+                );
+            }
+        };
+        if let Some(explicit) = params.get("profile_id").and_then(Value::as_str)
+            && explicit != record.profile_id
+        {
+            return Some(
+                RpcError::invalid_params(format!(
+                    "profile_id '{explicit}' does not match the session_ref's profile '{}'",
+                    record.profile_id
+                ))
+                .with_data(json!({ "kind": "profile_ref_mismatch" })),
+            );
+        }
+        let session = match monitor_session {
+            Some(session) => session,
+            None => SessionKey(record.session_id.clone()),
+        };
+        let controller =
+            persisted_host_session_controller(state, &session, Some(&record.profile_id))?;
+        return (controller != Some(ws.connection_id().0))
+            .then(|| host_connection_only_error(method));
+    }
     let session = match monitor_session {
         Some(session) => session,
         None => session_key_with_optional_topic(
@@ -2867,7 +2909,16 @@ pub(super) fn refuse_foreign_host_peer_session_call(
             params.get("topic").and_then(Value::as_str),
         ),
     };
-    refuse_foreign_host_turn_control(state, &session, ws, method)
+    // An explicit `profile_id` binds; the routed profile is the fallback —
+    // never a silent _main default.
+    let profile_override = params
+        .get("profile_id")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .or_else(|| connection_profile_id.map(str::to_owned));
+    let controller =
+        persisted_host_session_controller(state, &session, profile_override.as_deref())?;
+    (controller != Some(ws.connection_id().0)).then(|| host_connection_only_error(method))
 }
 
 /// The controller of `session` when it is a registered host peer's session:
@@ -2877,9 +2928,13 @@ pub(super) fn refuse_foreign_host_peer_session_call(
 pub(crate) fn persisted_host_session_controller(
     state: &AppState,
     session: &SessionKey,
+    profile_override: Option<&str>,
 ) -> Option<Option<u64>> {
     crate::peers::host_tools::host_peer_slug_of(session)?;
-    let (_, data_dir) = resolve_profile_data_dir(state, session.profile_id()).ok()?;
+    // An explicit `profile_id` on the call binds the resolution, else the
+    // session's own profile — never silently default elsewhere.
+    let profile = profile_override.or_else(|| session.profile_id());
+    let (_, data_dir) = resolve_profile_data_dir(state, profile).ok()?;
     crate::peers::host_tools::host_peer_session_controller(&data_dir.join("peers"), session)
 }
 
@@ -2893,7 +2948,7 @@ pub(super) fn refuse_foreign_host_turn_control(
     caller: &impl TurnCaller,
     method: &str,
 ) -> Option<RpcError> {
-    let controller = persisted_host_session_controller(state, session)?;
+    let controller = persisted_host_session_controller(state, session, None)?;
     (controller != Some(caller.connection_id().0)).then(|| host_connection_only_error(method))
 }
 

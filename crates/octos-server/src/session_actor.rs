@@ -80,7 +80,7 @@ use crate::stream_reporter::StreamResult;
 /// #2131: adapts the per-session `ContextManager` to the `RecallTool`'s
 /// ledger read-back trait, so an evicted tool output can be re-materialized by
 /// its `tool_call_id` without re-execution.
-struct SessionToolOutputLedger(Arc<StdMutex<ContextManager>>);
+pub(crate) struct SessionToolOutputLedger(pub(crate) Arc<StdMutex<ContextManager>>);
 
 impl octos_agent::tools::ToolOutputLedger for SessionToolOutputLedger {
     fn fetch(&self, tool_call_id: &str) -> Option<String> {
@@ -170,9 +170,6 @@ const MAX_OUTSTANDING_DISPATCH_TERMINALS: usize = MAX_STARTING_ACTORS * ACTOR_IN
 /// Default idle timeout before an actor shuts down (30 minutes).
 pub const DEFAULT_IDLE_TIMEOUT_SECS: u64 = 1800;
 
-/// Maximum concurrent overflow tasks per session.
-const MAX_OVERFLOW_TASKS: u32 = 5;
-
 /// #2003 — how often a running turn re-stamps its in-flight marker, gated on
 /// the turn actually producing tokens. Comfortably under
 /// `IN_FLIGHT_STALE_AFTER_MS` (30 min) so a producing turn is never a single
@@ -183,15 +180,6 @@ const IN_FLIGHT_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(60);
 /// Abort a spawned task when this guard drops, so a helper task cannot outlive
 /// the turn that owns it on ANY exit path (return, error, cancellation).
 struct AbortOnDrop(tokio::task::JoinHandle<()>);
-
-/// One active speculative-overflow task; frees its slot when dropped.
-struct OverflowSlot(Arc<std::sync::atomic::AtomicU32>);
-
-impl Drop for OverflowSlot {
-    fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::Release);
-    }
-}
 
 impl Drop for AbortOnDrop {
     fn drop(&mut self) {
@@ -238,8 +226,6 @@ fn peer_inbox_key(profile_id: &str, slug: &str) -> String {
 
 // ────────────────────────────────────────────────────────────────────────────
 
-const DEFAULT_CONTEXT_COMPACT_RATIO_NUMERATOR: usize = 7;
-const DEFAULT_CONTEXT_COMPACT_RATIO_DENOMINATOR: usize = 10;
 const DEFAULT_CONTEXT_COMPACT_KEEP_ITEMS: usize = 16;
 
 /// Maximum number of CONSECUTIVE auto-recovery turns the session actor will
@@ -574,9 +560,7 @@ impl SessionActorPromptContextBridge {
             .ok()
             .and_then(|raw| raw.parse::<usize>().ok())
             .unwrap_or_else(|| {
-                (request.context_window as usize * DEFAULT_CONTEXT_COMPACT_RATIO_NUMERATOR
-                    / DEFAULT_CONTEXT_COMPACT_RATIO_DENOMINATOR)
-                    .max(1)
+                octos_llm::context::default_compact_threshold_tokens(request.context_window)
             })
     }
 
@@ -901,43 +885,6 @@ fn append_history_persistence_warning(content: String, error: Option<&str>) -> S
         )
     } else {
         content
-    }
-}
-
-/// Poll the session log briefly for the primary turn's assistant reply, then
-/// return the freshest history snapshot.
-///
-/// This exists to fix a stale-history bug on the speculative-overflow path:
-/// when a user sends a follow-up while the primary turn is still running, the
-/// overflow agent used to read a snapshot taken BEFORE the primary turn
-/// started, missing the answer the primary just produced. Polling for a new
-/// assistant message lets the overflow re-use that fresh context.
-///
-/// `pre_primary_assistant_count` is the number of assistant messages observed
-/// before the primary turn began. The loop exits once the live snapshot has
-/// strictly more, or once the deadline elapses (so a slow primary never blocks
-/// the overflow indefinitely — it just runs with whatever context it has).
-async fn wait_for_primary_assistant_reply(
-    session_handle: &Arc<Mutex<SessionHandle>>,
-    max_history: usize,
-    pre_primary_assistant_count: usize,
-    max_wait: Duration,
-    poll_interval: Duration,
-) -> Vec<Message> {
-    let deadline = Instant::now() + max_wait;
-    loop {
-        let snapshot: Vec<Message> = {
-            let handle = session_handle.lock().await;
-            handle.get_history(max_history).to_vec()
-        };
-        let cur_assistant_count = snapshot
-            .iter()
-            .filter(|m| matches!(m.role, MessageRole::Assistant))
-            .count();
-        if cur_assistant_count > pre_primary_assistant_count || Instant::now() >= deadline {
-            return snapshot;
-        }
-        tokio::time::sleep(poll_interval).await;
     }
 }
 
@@ -2153,26 +2100,6 @@ pub(crate) fn git_turn_summary(content: &str) -> String {
     }
 }
 
-fn merge_attachment_prompt_summaries(
-    existing: Option<String>,
-    incoming: Option<String>,
-) -> Option<String> {
-    match (existing, incoming) {
-        (Some(mut existing), Some(incoming)) => {
-            if !incoming.is_empty() {
-                if !existing.is_empty() {
-                    existing.push_str("\n\n");
-                }
-                existing.push_str(&incoming);
-            }
-            Some(existing)
-        }
-        (Some(existing), None) => Some(existing),
-        (None, Some(incoming)) => Some(incoming),
-        (None, None) => None,
-    }
-}
-
 fn topic_requires_serial_delivery(topic: Option<&str>) -> bool {
     topic.is_some_and(|value| value.starts_with("slides"))
         || topic.is_some_and(|value| value == "site" || value.starts_with("site "))
@@ -3136,7 +3063,6 @@ pub struct ActorFactory {
     pub cron_service: Option<Arc<octos_bus::CronService>>,
     pub tool_registry_factory: Arc<SnapshotToolRegistryFactory>,
     pub pipeline_factory: Option<Arc<dyn PipelineToolFactory + Send + Sync>>,
-    pub max_history: Arc<std::sync::atomic::AtomicUsize>,
     pub idle_timeout: Duration,
     pub session_timeout: Duration,
     pub shutdown: Arc<AtomicBool>,
@@ -4402,7 +4328,6 @@ impl ActorFactory {
             usage_ledger: self.usage_ledger.clone(),
             spend: self.spend.clone(),
             session_usage,
-            max_history: self.max_history.clone(),
             idle_timeout: self.idle_timeout,
             session_timeout: self.session_timeout,
             semaphore,
@@ -4414,8 +4339,7 @@ impl ActorFactory {
             lane_routing: self.lane_routing.clone(),
             memory_store: self.memory_store.clone(),
             usage_profile_id,
-            active_overflow_tasks: Arc::new(std::sync::atomic::AtomicU32::new(0)),
-            overflow_cancelled: Arc::new(AtomicBool::new(false)),
+            deferred: VecDeque::new(),
             active_sessions: self.active_sessions.clone(),
             user_workspace: user_workspace.clone(),
             cron_tool: cron_tool_ref,
@@ -4803,7 +4727,6 @@ struct SessionActor {
     session_usage: octos_agent::SharedSessionUsage,
     /// Profile/account id used for usage analytics rollups.
     usage_profile_id: String,
-    max_history: Arc<std::sync::atomic::AtomicUsize>,
 
     idle_timeout: Duration,
     session_timeout: Duration,
@@ -4828,12 +4751,10 @@ struct SessionActor {
     lane_routing: Option<octos_llm::LaneRoutingConfig>,
     /// Memory store for saving long research reports out-of-band.
     memory_store: Option<Arc<MemoryStore>>,
-    /// Active overflow task counter for concurrency limiting.
-    active_overflow_tasks: Arc<std::sync::atomic::AtomicU32>,
-    /// Cancellation flag for in-flight overflow tasks.
-    /// Set when a slash command is handled so overflow responses don't
-    /// interleave with command replies (GitHub issue #21).
-    overflow_cancelled: Arc<AtomicBool>,
+    /// User messages that arrived while a turn was running. The run loop
+    /// takes these before reading the inbox, so they are processed in order
+    /// once the turn ends.
+    deferred: VecDeque<ActorMessage>,
     /// Active session store — used to check if this session is currently active.
     /// When inactive, streaming edits are skipped so replies go through the
     /// proxy → pending buffer path and can be flushed on session switch.
@@ -5210,10 +5131,9 @@ impl SessionActor {
                 return value;
             }
         }
-        let window = self.agent.llm_provider().context_window() as usize;
-        (window * DEFAULT_CONTEXT_COMPACT_RATIO_NUMERATOR
-            / DEFAULT_CONTEXT_COMPACT_RATIO_DENOMINATOR)
-            .max(1)
+        octos_llm::context::default_compact_threshold_tokens(
+            self.agent.llm_provider().context_window(),
+        )
     }
 
     fn context_compact_keep_items(&self) -> usize {
@@ -5380,12 +5300,8 @@ impl SessionActor {
     }
 
     async fn drain_master_continuations(&mut self) -> bool {
-        let runtime_state = if self.active_overflow_tasks.load(Ordering::Acquire) > 0 {
-            MasterContinuationRuntimeState::busy()
-        } else {
-            MasterContinuationRuntimeState::idle()
-        }
-        .with_user_input_pending(!self.inbox.is_empty());
+        let runtime_state = MasterContinuationRuntimeState::idle()
+            .with_user_input_pending(!self.deferred.is_empty() || !self.inbox.is_empty());
         let profile_id = self
             .session_key
             .profile_id()
@@ -5760,7 +5676,7 @@ impl SessionActor {
         // immediately enqueue another goal turn ahead of pending user
         // input.
         let idle_state = crate::autonomy::goal_loop_runtime::RuntimeIdleState::idle()
-            .with_user_input_pending(!self.inbox.is_empty());
+            .with_user_input_pending(!self.deferred.is_empty() || !self.inbox.is_empty());
         let _ =
             orchestrator.maybe_enqueue_goal_after_turn(&self.session_key, profile_id, idle_state);
     }
@@ -6207,7 +6123,7 @@ impl SessionActor {
         continuation_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             tokio::select! {
-                msg = self.inbox.recv() => {
+                msg = Self::next_message(&mut self.deferred, &mut self.inbox) => {
                     match msg {
                         Some(ActorMessage::Inbound {
                             message,
@@ -6248,9 +6164,6 @@ impl SessionActor {
 
                             // Handle slash commands (no LLM round-trip)
                             if self.try_handle_command(&message).await {
-                                // Cancel any in-flight overflow tasks so their
-                                // responses don't preempt the command reply (#21).
-                                self.overflow_cancelled.store(true, Ordering::Release);
                                 // Send completion signal so the web client's SSE stream closes
                                 if self.channel == "api" {
                                     self.send_outbound(String::new(), None, serde_json::json!({"_completion": true})).await;
@@ -6290,14 +6203,12 @@ impl SessionActor {
                             let final_attachment_media =
                                 self.copy_media_to_workspace(final_attachment_media);
 
-                            // Most API sessions use speculative overflow so the web
-                            // client stays responsive during long tool calls. Contract-
-                            // owned slides/site sessions are the exception: allowing
-                            // overflow there can replay artifact-producing turns and
-                            // duplicate final deliveries, so keep those serialized.
+                            // API sessions keep polling the inbox during the turn so
+                            // the web client can abort or run a command mid-turn.
+                            // Contract-owned slides/site sessions stay on the plain
+                            // serialized path.
                             if !topic_requires_serial_delivery(self.session_key.topic())
-                                && (self.queue_mode == QueueMode::Speculative
-                                    || self.channel == "api")
+                                && self.channel == "api"
                             {
                                 self.process_inbound_speculative(
                                     final_message,
@@ -6681,7 +6592,10 @@ impl SessionActor {
     ///
     /// Usage:
     ///   /queue                          — show current mode
-    ///   /queue followup|collect|latest|interrupt
+    ///   /queue followup|latest
+    ///
+    /// Retired mode names are still accepted and map to the nearest kept
+    /// mode (see [`QueueMode::parse`]).
     async fn handle_queue_command(&mut self, args: &[&str]) {
         if args.is_empty() {
             self.send_reply(&format!("Queue mode: {:?}", self.queue_mode))
@@ -6689,22 +6603,10 @@ impl SessionActor {
             return;
         }
 
-        let mode = match args[0] {
-            "followup" => QueueMode::Followup,
-            "collect" => QueueMode::Collect,
-            // "steer" stays accepted as the old spelling of `latest` — but the
-            // canonical name avoids colliding with `turn/steer`, which INJECTS
-            // into the running turn rather than discarding anything.
-            "latest" | "steer" => QueueMode::Latest,
-            "interrupt" => QueueMode::Interrupt,
-            "spec" | "speculative" => QueueMode::Speculative,
-            other => {
-                self.send_reply(&format!(
-                    "Unknown mode: {other}. Use: followup, collect, latest, interrupt, spec"
-                ))
+        let Some(mode) = QueueMode::parse(args[0]) else {
+            self.send_reply(&format!("Unknown mode: {}. Use: followup, latest", args[0]))
                 .await;
-                return;
-            }
+            return;
         };
 
         self.queue_mode = mode;
@@ -6743,7 +6645,7 @@ impl SessionActor {
 
     /// `/reset` — reset session state for test isolation.
     ///
-    /// Resets queue mode to default (collect) and clears conversation
+    /// Resets queue mode to default (followup) and clears conversation
     /// history for the current session. Does NOT touch the adaptive
     /// router — that's a gateway-level shared resource.
     async fn handle_reset_command(&mut self) {
@@ -6830,13 +6732,22 @@ impl SessionActor {
         }
     }
 
-    /// Drain any already-queued messages from the inbox and combine them
-    /// with the current message according to the configured queue mode.
+    /// Next message for the run loop: one queued during the last turn if any,
+    /// else the next inbox message.
+    async fn next_message(
+        deferred: &mut VecDeque<ActorMessage>,
+        inbox: &mut mpsc::Receiver<ActorMessage>,
+    ) -> Option<ActorMessage> {
+        match deferred.pop_front() {
+            Some(message) => Some(message),
+            None => inbox.recv().await,
+        }
+    }
+
+    /// Apply the queue mode to messages already waiting in the inbox.
     ///
-    /// - Followup: return the message as-is (queued messages processed next iteration)
-    /// - Collect: batch all queued messages into one combined prompt
-    /// - Steer: discard current message, use the newest queued message instead
-    /// - Interrupt: same as Steer (cancellation already handled at dispatch level)
+    /// - Followup: return the message as-is (queued messages are processed one by one)
+    /// - Latest: discard the current message, use the newest queued message instead
     async fn drain_queue(
         &mut self,
         message: InboundMessage,
@@ -6844,21 +6755,13 @@ impl SessionActor {
         attachment_media: Vec<String>,
         attachment_prompt: Option<String>,
     ) -> (InboundMessage, Vec<String>, Vec<String>, Option<String>) {
-        let collect = match self.queue_mode {
-            QueueMode::Followup | QueueMode::Speculative => {
-                return (message, image_media, attachment_media, attachment_prompt);
-            }
-            QueueMode::Collect => true,
-            QueueMode::Latest | QueueMode::Interrupt => false,
-        };
-        if !collect {
-            // Coalescing delay: give rapid follow-up messages time to arrive.
-            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        if self.queue_mode == QueueMode::Followup {
+            return (message, image_media, attachment_media, attachment_prompt);
         }
+        // Coalescing delay: give rapid follow-up messages time to arrive.
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
         let (mut message, mut media, mut attachment_media, mut attachment_prompt) =
             (message, image_media, attachment_media, attachment_prompt);
-        let mut combined_content = message.content.clone();
-        let mut count = 0u32;
         // Non-blocking drain of queued inbound messages.
         loop {
             match self.inbox.try_recv() {
@@ -6873,23 +6776,11 @@ impl SessionActor {
                         self.cancelled.store(true, Ordering::Release);
                         break;
                     }
-                    if collect {
-                        count += 1;
-                        combined_content
-                            .push_str(&format!("\n---\nQueued #{count}: {}", queued.content));
-                        media.extend(queued_media);
-                        attachment_media.extend(queued_attachment_media);
-                        attachment_prompt = merge_attachment_prompt_summaries(
-                            attachment_prompt,
-                            queued_attachment_prompt,
-                        );
-                    } else {
-                        debug!(session = %self.session_key, "steer: replacing with newer message");
-                        message = queued;
-                        media = queued_media;
-                        attachment_media = queued_attachment_media;
-                        attachment_prompt = queued_attachment_prompt;
-                    }
+                    debug!(session = %self.session_key, "latest: replacing with newer message");
+                    message = queued;
+                    media = queued_media;
+                    attachment_media = queued_attachment_media;
+                    attachment_prompt = queued_attachment_prompt;
                 }
                 Ok(ActorMessage::BackgroundResult {
                     task_label,
@@ -6917,9 +6808,6 @@ impl SessionActor {
                 Ok(ActorMessage::TaskStatusChanged { .. }) => {}
                 Err(_) => break,
             }
-        }
-        if collect {
-            message.content = combined_content;
         }
         (message, media, attachment_media, attachment_prompt)
     }
@@ -7705,12 +7593,12 @@ impl SessionActor {
     }
 
     /// Feed turn latency to the local observer and (when present) the
-    /// AdaptiveRouter. The gateway owns the queue-mode flip and the "⚡"
+    /// AdaptiveRouter. The gateway owns the "⚡"
     /// notice; the router owns the global AdaptiveMode flip.
     async fn observe_turn_latency(&mut self, llm_latency: Duration) {
         // Feed latency to the gateway-local observer + (when present)
         // the AdaptiveRouter's per-session state machine. The gateway
-        // owns the queue_mode flip + "⚡" chat notification (preserves
+        // owns the "⚡" chat notification (preserves
         // legacy behavior on single-provider profiles where there is no
         // router to flip). The router (when present) owns the global
         // AdaptiveMode flip, decoupled from the gateway-only UX so
@@ -7730,14 +7618,17 @@ impl SessionActor {
                 "sustained latency degradation detected, activating auto-protection"
             );
             self.responsiveness.set_active(true);
-            self.queue_mode = QueueMode::Speculative;
             if self.adaptive_router.is_some() {
-                self.send_outbound("⚡ Detected slow responses. Enabling hedge racing + speculative queue — you won't be blocked.".to_string(), None, serde_json::json!({})).await;
+                self.send_outbound(
+                    "⚡ Detected slow responses. Enabling hedge racing.".to_string(),
+                    None,
+                    serde_json::json!({}),
+                )
+                .await;
             }
         } else if self.responsiveness.should_deactivate() {
             info!(session = %self.session_key, "provider recovered, reverting to normal mode");
             self.responsiveness.set_active(false);
-            self.queue_mode = QueueMode::Followup;
         }
     }
 
@@ -7790,8 +7681,9 @@ impl SessionActor {
         Some(permit)
     }
 
-    /// Speculative processing: runs the LLM call but keeps polling the inbox,
-    /// serving follow-up messages as concurrent overflow turns.
+    /// Runs the turn while still polling the inbox, so abort triggers, slash
+    /// commands and background results are handled mid-turn. A user message
+    /// that arrives mid-turn is queued and processed after this turn.
     async fn process_inbound_speculative(
         &mut self,
         inbound: InboundMessage,
@@ -7801,24 +7693,9 @@ impl SessionActor {
     ) {
         // #2605: every turn follows the host's durable kernel tool list.
         self.apply_host_session_tool_list();
-        // Reset overflow cancellation from any prior command handling (#21).
-        self.overflow_cancelled.store(false, Ordering::Release);
 
         // Capture the platform message ID for reply threading
         let inbound_message_id = inbound.message_id.clone();
-
-        let patience = self
-            .responsiveness
-            .baseline()
-            .map(|b| (b * 2).max(Duration::from_secs(10)))
-            .unwrap_or(Duration::from_secs(30));
-        debug!(
-            session = %self.session_key,
-            patience_ms = patience.as_millis(),
-            baseline_ms = ?self.responsiveness.baseline().map(|b| b.as_millis()),
-            samples = self.responsiveness.sample_count(),
-            "speculative: entering concurrent processing"
-        );
 
         let persisted_user_content =
             Self::persisted_user_content(&inbound, &image_media, &attachment_media);
@@ -7911,39 +7788,30 @@ impl SessionActor {
         let lane_ctx =
             octos_llm::LaneContext::for_topic(self.session_key.topic(), self.lane_routing.as_ref());
 
-        // Snapshot for overflow tasks: conversation context BEFORE the
-        // primary task, EXCLUDING the primary user message.  Overflow needs
-        // identity, preferences, and prior exchanges, but must NOT see the
-        // primary question — otherwise the LLM re-answers it alongside the
-        // overflow question.  Same base as history_for_agent (primary user
-        // message stripped).
-        let overflow_history = history_for_agent.clone();
-
         let mut agent_task = tokio::spawn(async move {
             let start = Instant::now();
             // RFC-3 (#1292): innermost task-local is the lane scope so
             // each agent-loop iteration's chat() call sees both the
             // lane filter and the failover-routing context.
-            let result = octos_llm::with_router_context(
-                octos_llm::RouterContext {
+            let result = crate::runtime::TurnScopes {
+                router: Some(octos_llm::RouterContext {
                     session_id: Some(router_session_id),
                     turn_id: router_turn_id,
-                },
-                octos_llm::with_lane_context(
-                    lane_ctx,
-                    crate::runtime::model_spend::run_with_timeout(
-                        billing,
-                        session_timeout,
-                        agent.process_message_tracked_with_attachments(
-                            &content,
-                            &history_for_agent,
-                            media,
-                            attachments,
-                            std::sync::Arc::clone(&tracker),
-                        ),
-                    ),
+                }),
+                lane: Some(lane_ctx),
+                ..Default::default()
+            }
+            .run(crate::runtime::model_spend::run_with_timeout(
+                billing,
+                session_timeout,
+                agent.process_message_tracked_with_attachments(
+                    &content,
+                    &history_for_agent,
+                    media,
+                    attachments,
+                    std::sync::Arc::clone(&tracker),
                 ),
-            )
+            ))
             .await;
             eprintln!(
                 "[DEBUG] agent_task finished in {}ms, ok={}",
@@ -7988,60 +7856,39 @@ impl SessionActor {
                     match msg {
                         Some(ActorMessage::Inbound {
                             message,
-                            image_media: _,
-                            attachment_media: _,
-                            attachment_prompt: _,
+                            image_media,
+                            attachment_media,
+                            attachment_prompt,
                         }) => {
                             if octos_core::is_abort_trigger(&message.content) {
                                 self.cancelled.store(true, Ordering::Release);
                                 self.send_reply(octos_core::abort_response(&message.content)).await;
                                 continue;
                             }
-                            // Check if this is a slash command — handle inline
-                            // instead of spawning an overflow agent.
+                            // Slash commands run right after the turn, without
+                            // an LLM round-trip.
                             if message.content.trim().starts_with('/') {
                                 overflow_commands.push(message);
                                 continue;
                             }
-                            if !self.admit_turn_incarnation(&message).await {
-                                continue;
-                            }
-                            let elapsed = started.elapsed();
-
-                            if self.queue_mode == QueueMode::Interrupt {
-                                // Interrupt mode: abort the primary agent task
-                                // so the new message can be processed immediately.
-                                info!(
-                                    session = %self.session_key,
-                                    elapsed_ms = elapsed.as_millis(),
-                                    "interrupt: aborting primary task for new message"
-                                );
-                                // Set the flag BEFORE the aborts: abort cannot
-                                // reach code parked inside block_in_place, so
-                                // the flag stops the agent loop at its next
-                                // check; the forwarder abort closes the receiver
-                                // and releases any blocked reliable send.
-                                self.cancelled.store(true, Ordering::Release);
-                                agent_task.abort();
-                                if let Some(ref handle) = stream_forwarder {
-                                    handle.abort();
-                                }
-
-                                // Process the interrupting message as overflow
-                                // (same as speculative, but the primary is now dead)
-                                self.serve_overflow(&message, &overflow_history);
-                                continue;
-                            }
-
-                            info!(
+                            // Queue the message for after this turn. `latest`
+                            // keeps only the newest queued user message.
+                            debug!(
                                 session = %self.session_key,
-                                elapsed_ms = elapsed.as_millis(),
-                                patience_ms = patience.as_millis(),
-                                "speculative: serving overflow message"
+                                elapsed_ms = started.elapsed().as_millis(),
+                                mode = ?self.queue_mode,
+                                "queued user message that arrived mid-turn"
                             );
-                            // Always spawn — the user sent a new message while
-                            // the primary is running, so it needs processing.
-                            self.serve_overflow(&message, &overflow_history);
+                            if self.queue_mode == QueueMode::Latest {
+                                self.deferred
+                                    .retain(|queued| !matches!(queued, ActorMessage::Inbound { .. }));
+                            }
+                            self.deferred.push_back(ActorMessage::Inbound {
+                                message,
+                                image_media,
+                                attachment_media,
+                                attachment_prompt,
+                            });
                         }
                         Some(ActorMessage::BackgroundResult {
                             task_label,
@@ -8110,14 +7957,8 @@ impl SessionActor {
         for cmd_msg in &overflow_commands {
             self.try_handle_command(cmd_msg).await;
         }
-        // If any deferred commands were processed, cancel in-flight overflow
-        // tasks so their responses don't preempt command replies (#21).
         for request_id in expired_approval_requests.drain(..) {
             self.handle_approval_expired(&request_id).await;
-        }
-
-        if !overflow_commands.is_empty() {
-            self.overflow_cancelled.store(true, Ordering::Release);
         }
 
         self.observe_turn_latency(llm_latency).await;
@@ -8368,540 +8209,6 @@ impl SessionActor {
         .await;
     }
 
-    /// Spawn a full agent task for an overflow message (with tools).
-    /// The task runs concurrently with the primary agent call.
-    /// Each overflow gets its own chat bubble (stream reporter + status
-    /// indicator) so the user sees independent progress per message.
-    fn serve_overflow(&self, msg: &InboundMessage, pre_primary_history: &[Message]) {
-        // Check per-session overflow concurrency limit
-        let current = self.active_overflow_tasks.load(Ordering::Acquire);
-        if current >= MAX_OVERFLOW_TASKS {
-            warn!(
-                session = %self.session_key,
-                active = current,
-                limit = MAX_OVERFLOW_TASKS,
-                "overflow concurrency limit reached, returning busy response"
-            );
-            let out_tx = self.out_tx.clone();
-            let channel = self.channel.clone();
-            let chat_id = self.chat_id.clone();
-            let reply_to = msg.message_id.clone();
-            tokio::spawn(async move {
-                let _ = out_tx
-                    .send(text_outbound(
-                        channel,
-                        chat_id,
-                        "I'm currently handling several tasks. Please wait a moment and try again.",
-                        reply_to,
-                        serde_json::json!({}),
-                    ))
-                    .await;
-            });
-            return;
-        }
-        self.active_overflow_tasks.fetch_add(1, Ordering::Release);
-        // Released on every exit path of the spawned task below.
-        let overflow_slot = OverflowSlot(Arc::clone(&self.active_overflow_tasks));
-
-        info!(
-            session = %self.session_key,
-            overflow_content_len = msg.content.len(),
-            history_len = pre_primary_history.len(),
-            active_overflow = current + 1,
-            "speculative: spawning full agent task for overflow with own chat bubble"
-        );
-
-        // Clone everything needed for the spawned task
-        let agent = Arc::clone(&self.agent);
-        let session_handle = Arc::clone(&self.session_handle);
-        let context_manager = Arc::clone(&self.context_manager);
-        let out_tx = self.out_tx.clone();
-        let channel = self.channel.clone();
-        let chat_id = self.chat_id.clone();
-        let session_key = self.session_key.clone();
-        let content = msg.content.clone();
-        let overflow_reply_to = msg.message_id.clone();
-        let session_timeout = self.session_timeout;
-        let status_indicator = self.status_indicator.clone();
-        let sender_user_id = self.sender_user_id.clone();
-        let user_status_config = self.user_status_config.clone();
-        let pre_primary_history_vec = pre_primary_history.to_vec();
-        let pre_primary_assistant_count = pre_primary_history_vec
-            .iter()
-            .filter(|m| matches!(m.role, MessageRole::Assistant))
-            .count();
-        let max_history = self.max_history.load(Ordering::Acquire);
-        let active_sessions = self.active_sessions.clone();
-        let overflow_cancelled = Arc::clone(&self.overflow_cancelled);
-        let user_workspace = self.user_workspace.clone();
-        let data_dir = self.data_dir.clone();
-        let overflow_client_message_id = inbound_client_message_id(msg);
-        let billing = self.spend_for_turn(msg);
-        // codex #1632 P2: overflow runs consume real tokens but never
-        // reached `record_usage_event` (they run detached from the actor),
-        // so both the live session-usage base and the durable ledger
-        // omitted them. Clone the plumbing so the completion arm below can
-        // fold + record with the same numbers a foreground turn would.
-        let overflow_session_usage = self.session_usage.clone();
-        let overflow_usage_ledger = self.usage_ledger.clone();
-        let overflow_usage_profile_id = self.usage_profile_id.clone();
-
-        tokio::spawn(async move {
-            let _overflow_slot = overflow_slot;
-            // Persist the user row first so the query survives any later failure.
-            let (user_seq_for_overflow, user_msg_timestamp) = persist_user_row(
-                &session_handle,
-                &context_manager,
-                &session_key,
-                &data_dir,
-                content.clone(),
-                Vec::new(),
-                overflow_client_message_id.as_deref(),
-                None,
-            )
-            .await;
-
-            // Restore the overflow user-message session_result emission that
-            // was removed by 14ac3f3a — without it the web client has no signal
-            // that user message B has a response slot, so streaming tokens for
-            // B's reply bind to A's bubble (or render nowhere). The
-            // timestamp-primary comparator handles ORDERING client-side; this
-            // session_result handles ROUTING server-side. The two are
-            // complementary, not exclusive. See #616. Channel-side fanout
-            // (api_channel.rs) only honours `_session_result` for the api
-            // channel; non-api adapters (telegram/etc) ignore it harmlessly.
-            if let Some(seq) = user_seq_for_overflow {
-                let metadata = user_session_result_metadata(
-                    &session_key,
-                    seq,
-                    &content,
-                    user_msg_timestamp,
-                    overflow_client_message_id.as_deref(),
-                );
-                let _ = send_outbound_with_timeout(
-                    &session_key,
-                    &out_tx,
-                    text_outbound(
-                        channel.clone(),
-                        chat_id.clone(),
-                        String::new(),
-                        None,
-                        metadata,
-                    ),
-                    "user_message_session_result_overflow",
-                )
-                .await;
-            }
-
-            // Refresh the history snapshot so the overflow LLM sees the
-            // primary turn's assistant reply if it has already landed. The
-            // pre_primary_history_vec snapshot was captured before the primary
-            // agent even started, so it would otherwise miss any answer the
-            // primary just produced (e.g. a weather lookup the user asked
-            // about right before sending the overflow follow-up).
-            //
-            // Bounded wait: 2s is enough for typical primary turns to flush
-            // their final message; long-running primaries fall through with
-            // the original pre_primary_history snapshot to preserve the
-            // pre-fix safety property (overflow never sees the primary user
-            // message in isolation, which would tempt the LLM to re-answer
-            // it alongside the overflow question).
-            let fresh_snapshot = wait_for_primary_assistant_reply(
-                &session_handle,
-                max_history,
-                pre_primary_assistant_count,
-                Duration::from_millis(2_000),
-                Duration::from_millis(100),
-            )
-            .await;
-            let fresh_assistant_count = fresh_snapshot
-                .iter()
-                .filter(|m| matches!(m.role, MessageRole::Assistant))
-                .count();
-            let primary_assistant_landed = fresh_assistant_count > pre_primary_assistant_count;
-            let history: Vec<Message> = if primary_assistant_landed {
-                // Strip our just-saved overflow user message so
-                // process_message_tracked doesn't double-add it. Match by
-                // exact timestamp (we control both sides).
-                fresh_snapshot
-                    .into_iter()
-                    .filter(|m| {
-                        !(matches!(m.role, MessageRole::User) && m.timestamp == user_msg_timestamp)
-                    })
-                    .collect()
-            } else {
-                // Primary still mid-turn — fall back to the safe pre-primary
-                // snapshot (no primary user msg, no primary assistant reply).
-                pre_primary_history_vec
-            };
-            let tracker = Arc::new(TokenTracker::new());
-
-            let (stream_tx, stream_rx) = crate::stream_reporter::stream_event_channel();
-            let overflow_reporter: Arc<dyn octos_agent::ProgressReporter> = Arc::new(
-                crate::stream_reporter::ChannelStreamReporter::new(
-                    stream_tx.with_cancel_flag(Arc::clone(&overflow_cancelled)),
-                )
-                .with_thread_id(overflow_client_message_id.clone()),
-            );
-            // Each overflow turn gets its own bubble and forwarder, stamped
-            // with its own cmid so rapid-fire turns never collapse together.
-            let (status_handle, stream_forwarder) = start_turn_status(
-                status_indicator.as_ref(),
-                &agent,
-                stream_rx,
-                &chat_id,
-                &content,
-                &tracker,
-                None,
-                &user_status_config,
-                &sender_user_id,
-                &overflow_client_message_id,
-                &active_sessions,
-                &session_key,
-                false,
-            );
-
-            // ── Run agent with task-local reporter override ─────────────────
-            //
-            // Wave-4 B3.4 — stamp `RouterContext` so the overflow agent's
-            // failovers are attributed to this session. The forwarder
-            // task filters strictly on `originating_session_id`.
-            let reporter_for_scope = overflow_reporter.clone();
-            let router_ctx_session = session_key.to_string();
-            let router_ctx_turn = overflow_client_message_id.clone();
-            let result = octos_agent::TASK_REPORTER
-                .scope(reporter_for_scope, async {
-                    octos_llm::with_router_context(
-                        octos_llm::RouterContext {
-                            session_id: Some(router_ctx_session),
-                            turn_id: router_ctx_turn,
-                        },
-                        crate::runtime::model_spend::run_with_timeout(
-                            billing,
-                            session_timeout,
-                            agent.process_message_tracked(&content, &history, vec![], &tracker),
-                        ),
-                    )
-                    .await
-                })
-                .await;
-
-            // Drop the reporter so the stream forwarder sees channel close
-            let result = result.map(ConversationOutcome::from_result);
-            let incomplete = result
-                .as_ref()
-                .is_ok_and(ConversationOutcome::is_incomplete);
-            drop(overflow_reporter);
-
-            // Wait for stream forwarder to finish flushing
-            let stream_result = if let Some(handle) = stream_forwarder {
-                handle.await.ok()
-            } else {
-                None
-            };
-
-            // Stop status indicator (deletes the "✦ Thinking..." message)
-            if let Some(handle) = status_handle {
-                handle.stop().await;
-            }
-
-            // Codex #1632 r2 P2: account BEFORE any response-suppression
-            // exit (slash-command cancellation, pending-approval refusal)
-            // — the tokens were consumed regardless of whether the reply
-            // is shown. Same numbers, same attribution rules as
-            // `record_usage_event` on foreground turns.
-            if let Some(conv_response) =
-                result.as_ref().ok().and_then(ConversationOutcome::response)
-            {
-                record_run_usage(
-                    &overflow_session_usage,
-                    overflow_usage_ledger.as_ref(),
-                    &overflow_usage_profile_id,
-                    &session_key,
-                    &channel,
-                    conv_response,
-                    None,
-                    None,
-                    Some("speculative_overflow"),
-                )
-                .await;
-            }
-
-            // If a slash command was handled while this overflow task was
-            // running, suppress the response so it doesn't preempt the
-            // command reply (GitHub issue #21).
-            if overflow_cancelled.load(Ordering::Acquire) {
-                info!(
-                    session = %session_key,
-                    "overflow task cancelled by command, suppressing response"
-                );
-                snapshot_workspace_turn_and_notify(
-                    &session_key,
-                    user_workspace.clone(),
-                    &content,
-                    &out_tx,
-                    &channel,
-                    &chat_id,
-                    overflow_reply_to.clone(),
-                    sender_user_id.as_deref(),
-                )
-                .await;
-                return;
-            }
-
-            match result {
-                Ok(
-                    ConversationOutcome::Complete(conv_response)
-                    | ConversationOutcome::Incomplete {
-                        partial: conv_response,
-                    },
-                ) => {
-                    // Phase 4 (docs/ROBRIX-PHASE4-APPROVAL-FLOW-ADR.md):
-                    // concurrent overflow turns have no pending-approval
-                    // store (they run detached from the actor), so a
-                    // rule-matched tool call cannot suspend here. Tell the
-                    // user to retry serially instead of dropping silently.
-                    if conv_response.pending_approval.is_some() {
-                        let _ = out_tx
-                            .send(text_outbound(
-                                channel.clone(),
-                                chat_id.clone(),
-                                "This request needs a human approval, which is not \
-                                          supported for concurrent turns. Please send it again \
-                                          after the current turn finishes.",
-                                None,
-                                serde_json::json!({}),
-                            ))
-                            .await;
-                        return;
-                    }
-                    let final_content = turn_final_content(
-                        &session_key,
-                        &user_workspace,
-                        &conv_response,
-                        incomplete,
-                    );
-                    // Save ONLY the final assistant reply to session history.
-                    // Intermediate tool_call/tool_result messages are NOT saved
-                    // to avoid tool_call ID collisions when multiple overflow
-                    // tasks run concurrently (e.g. two deep_search_0 IDs).
-                    //
-                    // Capture the committed seq + timestamp so the outbound
-                    // fanout below can carry `_session_result` metadata. The
-                    // ApiChannel routes that metadata through
-                    // `broadcast_session_event` → watchers, which survives
-                    // the primary turn's SSE stream completion. Without this,
-                    // the overflow reply would only route through
-                    // `pending[session_id]` — already removed when the
-                    // primary turn completed — and would be silently dropped
-                    // (FA-11 defect B).
-                    let final_reply_timestamp = chrono::Utc::now();
-                    // PR A: typed assistant-message construction for the
-                    // speculative-overflow path. Issue #740 fix: pre-stamp
-                    // `thread_id` with the overflow user's own cmid.
-                    // Without this, when multiple rapid-fire overflow tasks
-                    // finalise in an out-of-order sequence (e.g. Q2's reply
-                    // lands after Q5's user message has been persisted),
-                    // `add_message_with_seq`'s derivation fallback picks
-                    // the latest user (Q5) instead of THIS overflow's
-                    // originating user (Q2), and the persisted JSONL row
-                    // mis-binds the reply under Q5's bubble on reload.
-                    // Mirrors PR #739's BackgroundResult fix for the
-                    // speculative-overflow code path.
-                    let thread_id = match overflow_client_message_id.as_deref() {
-                        Some(tid) if !tid.is_empty() => tid.to_string(),
-                        // Non-API channels arrive without cmid: derive from history under
-                        // the session lock so the persist succeeds with the fail-closed
-                        // split. See `fallback_thread_id_for_assistant`.
-                        _ => fallback_thread_id_for_assistant(
-                            &session_handle.lock().await.session().messages,
-                        ),
-                    };
-                    let mut final_reply = Message::assistant_with_thread(
-                        final_content.clone(),
-                        octos_core::ThreadId::new(thread_id),
-                    );
-                    final_reply.reasoning_content = conv_response.reasoning_content.clone();
-                    final_reply.timestamp = final_reply_timestamp;
-                    let committed_seq = {
-                        let mut handle = session_handle.lock().await;
-                        match handle.add_message_with_seq(final_reply.clone()).await {
-                            Ok(seq) => {
-                                let committed =
-                                    committed_message_or_fallback(&handle, seq, &final_reply);
-                                record_context_manager_message(
-                                    &context_manager,
-                                    &session_key,
-                                    &data_dir,
-                                    &committed,
-                                    seq,
-                                );
-                                Some(seq)
-                            }
-                            Err(error) => {
-                                warn!(session = %session_key, error = %error, "failed to persist overflow assistant message");
-                                None
-                            }
-                        }
-                    };
-
-                    let reply = display_incomplete(strip_think_tags(&final_content), incomplete);
-                    // Prepend thinking content when show_thinking is enabled
-                    let reply = if user_status_config.show_thinking {
-                        let prefix =
-                            format_thinking_prefix(conv_response.reasoning_content.as_deref());
-                        format!("{prefix}{reply}")
-                    } else {
-                        reply
-                    };
-                    // Check session activity — if inactive, skip streaming edit
-                    // so the reply goes through proxy → pending buffer.
-                    let session_active = {
-                        let my_topic = session_key.topic().unwrap_or("");
-                        let base_key = session_key.base_key();
-                        let active_topic = active_sessions
-                            .read()
-                            .await
-                            .get_active_topic(base_key)
-                            .to_string();
-                        my_topic == active_topic
-                    };
-                    let already_streamed = session_active
-                        && stream_result
-                            .as_ref()
-                            .is_some_and(|sr| sr.message_id.is_some());
-                    // Update the existing overflow bubble, never send the
-                    // partial body again as a second non-API message. API
-                    // watchers still get the one committed session_result
-                    // below, even if the primary already closed its stream.
-                    if incomplete && already_streamed {
-                        if let (Some(si), Some(mid)) = (
-                            status_indicator.as_ref(),
-                            stream_result.as_ref().and_then(|sr| sr.message_id.as_ref()),
-                        ) {
-                            let _ = si.channel().finish_stream(&chat_id, mid, &reply).await;
-                        }
-                    }
-                    // Review finding #6: an app-card tool already delivered the
-                    // reply — don't also emit conv_response.content as a text
-                    // bubble on this overflow turn.
-                    let app_reply_suppressed = !incomplete
-                        && stream_result
-                            .as_ref()
-                            .is_some_and(|sr| sr.suppressed_by_app_reply);
-
-                    // FA-12 defect C: `already_streamed` is an unreliable
-                    // "content already delivered" signal for ApiChannel —
-                    // its `send_with_id` always returns `Some("sse-{chat_id}")`
-                    // so the first stream_forwarder flush marks the overflow
-                    // as "streamed", even if subsequent chunks silently no-op
-                    // because `pending[chat_id]` was removed by the primary
-                    // turn's `_completion`. Decouple the durable metadata
-                    // emission from the user-facing content rendering: when
-                    // we have a committed seq, always emit `_session_result`
-                    // metadata so `ApiChannel::send` routes via
-                    // `broadcast_session_event` → watchers (the durable
-                    // fanout that survives primary-turn completion). When
-                    // the channel already rendered the content inline, emit
-                    // with empty body so non-API channels don't produce a
-                    // duplicate bubble and the web side doesn't double-render.
-                    let have_durable_metadata = committed_seq.is_some();
-                    let should_emit = !reply.trim().is_empty()
-                        && !app_reply_suppressed
-                        && (have_durable_metadata || !already_streamed);
-
-                    if should_emit {
-                        let mut metadata = serde_json::Map::new();
-                        metadata.insert(
-                            "_history_persisted".to_string(),
-                            serde_json::Value::Bool(have_durable_metadata),
-                        );
-                        if let Some(topic) = session_key.topic() {
-                            metadata.insert("topic".to_string(), serde_json::Value::from(topic));
-                        }
-                        if let Some(seq) = committed_seq {
-                            metadata.insert(
-                                "_session_result".to_string(),
-                                serde_json::json!({
-                                    "seq": seq,
-                                    "role": "assistant",
-                                    "content": reply.clone(),
-                                    "timestamp": final_reply_timestamp.to_rfc3339(),
-                                    "media": Vec::<String>::new(),
-                                    "response_to_client_message_id": overflow_reply_to.clone(),
-                                }),
-                            );
-                        }
-                        let mut metadata = serde_json::Value::Object(metadata);
-                        mark_incomplete(&mut metadata, incomplete);
-                        if let Some(result) = metadata.get_mut("_session_result") {
-                            if incomplete {
-                                mark_incomplete_usage(result, &conv_response.token_usage);
-                            }
-                        }
-                        let outbound_content = if already_streamed {
-                            String::new()
-                        } else {
-                            reply
-                        };
-                        // M8.10 PR #2: tag the overflow assistant reply
-                        // with the overflow user's cmid so any wire events
-                        // ApiChannel emits (replace, file, …) carry the
-                        // correct thread_id. The done event for the overflow
-                        // is the primary completion's done — that one is
-                        // tagged with the primary's cmid, so an overflow
-                        // can render before the primary completes.
-                        set_thread_id(&mut metadata, overflow_client_message_id.as_deref());
-                        let _ = out_tx
-                            .send(text_outbound(
-                                channel.clone(),
-                                chat_id.clone(),
-                                outbound_content,
-                                overflow_reply_to.clone(),
-                                metadata,
-                            ))
-                            .await;
-                    }
-                }
-                failed => {
-                    let content = if let Ok(ConversationOutcome::Failed(e)) = failed {
-                        tracing::error!(session = %session_key, error = %e, "overflow agent task failed");
-                        format!("Error: {e}")
-                    } else {
-                        record_timeout("overflow_turn");
-                        "Processing timed out.".to_string()
-                    };
-                    let _ = persist_terminal_reply_and_fanout(
-                        &session_handle,
-                        Some(&context_manager),
-                        &session_key,
-                        &data_dir,
-                        &out_tx,
-                        &channel,
-                        &chat_id,
-                        overflow_reply_to.clone(),
-                        content,
-                        vec![],
-                        overflow_client_message_id.as_deref(),
-                    )
-                    .await;
-                }
-            }
-
-            snapshot_workspace_turn_and_notify(
-                &session_key,
-                user_workspace,
-                &content,
-                &out_tx,
-                &channel,
-                &chat_id,
-                overflow_reply_to.clone(),
-                sender_user_id.as_deref(),
-            )
-            .await;
-        });
-    }
-
     async fn process_inbound(
         &mut self,
         inbound: InboundMessage,
@@ -9029,27 +8336,28 @@ impl SessionActor {
         let _in_flight_heartbeat = AbortOnDrop(in_flight_heartbeat);
 
         let llm_start = Instant::now();
-        let result = octos_llm::with_router_context(
-            octos_llm::RouterContext {
+        let result = crate::runtime::TurnScopes {
+            router: Some(octos_llm::RouterContext {
                 session_id: Some(self.session_key.to_string()),
                 turn_id: client_message_id.clone(),
-            },
-            crate::runtime::model_spend::run_with_timeout(
-                self.spend_for_turn(&inbound),
-                self.session_timeout,
-                self.agent.process_message_tracked_with_attachments(
-                    &inbound.content,
-                    &history,
-                    image_media,
-                    self.build_turn_attachment_context(
-                        attachment_media,
-                        attachment_prompt,
-                        Self::inbound_live_video(&inbound),
-                    ),
-                    std::sync::Arc::clone(&token_tracker),
+            }),
+            ..Default::default()
+        }
+        .run(crate::runtime::model_spend::run_with_timeout(
+            self.spend_for_turn(&inbound),
+            self.session_timeout,
+            self.agent.process_message_tracked_with_attachments(
+                &inbound.content,
+                &history,
+                image_media,
+                self.build_turn_attachment_context(
+                    attachment_media,
+                    attachment_prompt,
+                    Self::inbound_live_video(&inbound),
                 ),
+                std::sync::Arc::clone(&token_tracker),
             ),
-        )
+        ))
         .await;
         let llm_latency = llm_start.elapsed();
         eprintln!(
@@ -9297,35 +8605,6 @@ enum TurnUserRow<'a> {
     Skip,
     /// Persist it with this sanitized content.
     Replace(&'a str),
-}
-
-/// Metadata announcing a durably persisted user row (`_session_result`), so the
-/// web client can route the turn's streaming events to that row's bubble.
-fn user_session_result_metadata(
-    session_key: &SessionKey,
-    seq: usize,
-    content: &str,
-    timestamp: chrono::DateTime<chrono::Utc>,
-    client_message_id: Option<&str>,
-) -> serde_json::Value {
-    let mut session_result = serde_json::json!({
-        "seq": seq,
-        "role": "user",
-        "content": content,
-        "timestamp": timestamp.to_rfc3339(),
-        "media": Vec::<String>::new(),
-    });
-    let mut metadata = serde_json::json!({});
-    if let Some(topic) = session_key.topic() {
-        metadata["topic"] = serde_json::Value::String(topic.to_string());
-    }
-    metadata["_history_persisted"] = serde_json::Value::Bool(true);
-    if let Some(cmid) = client_message_id {
-        session_result["client_message_id"] = serde_json::Value::String(cmid.to_string());
-    }
-    metadata["_session_result"] = session_result;
-    set_thread_id(&mut metadata, client_message_id);
-    metadata
 }
 
 fn set_thread_id(metadata: &mut serde_json::Value, thread_id: Option<&str>) {

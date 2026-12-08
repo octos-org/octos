@@ -59,7 +59,6 @@ mod subprocess_env;
 pub use subprocess_env::{register_secret_env_names, sanitize_default_subprocess_env};
 pub(crate) mod private_git;
 pub use private_git::turn_commit;
-pub mod summarizer;
 pub mod task_inputs;
 pub mod task_supervisor;
 pub mod tools;
@@ -154,7 +153,6 @@ pub use subagent_output::{AppendResult, SubAgentOutputRouter};
 pub use subagent_summary::{
     AgentSummaryGenerator, SubAgentSummaryRegistry, SubAgentSummaryWatcher,
 };
-pub use summarizer::Summarizer;
 pub use task_supervisor::{
     BackgroundTask, RegisterTaskError, RelaunchOpts, SpawnOnlyFailureSignal, TaskCancelError,
     TaskCancelToken, TaskLifecycleState, TaskLivenessLease, TaskRelaunchError, TaskRuntimeState,

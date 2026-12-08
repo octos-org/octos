@@ -183,7 +183,6 @@ pub fn bind_observations(template: &Value, observations: &Value) -> Result<Value
         }
         let mut row = row.clone();
         row["evidence_hash"] = source["evidence_hash"].clone();
-        crate::fidelity::bind(source, &mut row)?;
         bound.push(row);
     }
     result["cycle_sha256"] = template["cycle_sha256"].clone();
@@ -265,7 +264,6 @@ pub fn submit(ctx: &Context, request: &Value) -> Result<Value> {
         .cloned()
         .collect();
     let mut fresh = template(ctx, &cycle_path, &selected)?;
-    crate::fidelity::attach(ctx, &mut fresh, &selected)?;
     if pack["relations"].is_object() {
         attach_relations(ctx, &mut fresh, &pack["relations"])?;
     }
@@ -290,49 +288,7 @@ pub fn submit(ctx: &Context, request: &Value) -> Result<Value> {
         "review pack is stale or its inventory was modified"
     );
     let observation_path = crate::string(request, "observations")?;
-    let mut observations = ctx.json(observation_path)?;
-    if pack["reuse"]["previous_review"].is_object() {
-        let previous_review = ctx.verify(&pack["reuse"]["previous_review"])?;
-        let previous_cycle = ctx.verify(&pack["reuse"]["previous_cycle"])?;
-        let signals = if pack["relations"].is_object() {
-            let rel = ctx.json(ctx.verify(&pack["relations"])?)?;
-            rel["pages"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .flat_map(|p| p["signals"].as_array().into_iter().flatten())
-                .cloned()
-                .collect::<Vec<_>>()
-        } else {
-            Vec::new()
-        };
-        let reuse = crate::review_reuse::collect_scoped(
-            ctx,
-            &cycle_path,
-            previous_cycle
-                .to_str()
-                .context("object_review::submit: missing required value")?,
-            previous_review
-                .to_str()
-                .context("object_review::submit: missing required value")?,
-            &signals,
-            pages.as_ref(),
-        )?;
-        let mut comparable = reuse.clone();
-        // Older packs omitted defect metadata. Recompute it from their verified
-        // predecessor instead of requiring the model to reconstruct receipts.
-        if pack["reuse"].get("findings").is_none() {
-            comparable
-                .as_object_mut()
-                .context("object_review::submit: missing required value")?
-                .remove("findings");
-        }
-        ensure!(
-            comparable == pack["reuse"],
-            "reused evidence changed; generate a fresh pack"
-        );
-        crate::review_reuse::merge(&mut observations, &reuse)?;
-    }
+    let observations = ctx.json(observation_path)?;
     if pack["relations"].is_object() {
         let report = ctx.json(ctx.verify(&pack["relations"])?)?;
         let signals: Vec<_> = report["pages"]
@@ -349,39 +305,6 @@ pub fn submit(ctx: &Context, request: &Value) -> Result<Value> {
         )?;
     }
     let mut bound = bind_observations(&fresh, &observations)?;
-    let mut fidelity = crate::fidelity::assess(
-        &cycle,
-        &spec,
-        &bound,
-        &crate::review_routes::load_plan(ctx)?,
-    )?;
-    crate::fidelity::require_independent(
-        &mut fidelity,
-        crate::review_routes::permitted(ctx)?,
-        &crate::review_routes::load_plan(ctx)?,
-    );
-    crate::fidelity::register_defects(ctx, &cycle_path, &fidelity.summary, &mut bound)?;
-    if let Some(list) = bound["findings"].as_array().cloned() {
-        let mut registered = Vec::new();
-        for mut f in list {
-            if f.get("evidence").is_none()
-                && let Some(local) =
-                    crate::finding_guard::scope(ctx, &f, &json!({}), &cycle, &spec)?
-            {
-                f["evidence"] = local["image"]["path"].clone();
-            }
-            if f["state"] == "open" && !f["registration"].is_object() {
-                let r = crate::finding_guard::register(
-                    ctx,
-                    &json!({"cycle":cycle_path,"findings":[f]}),
-                )?;
-                registered.push(r["findings"][0].clone());
-            } else {
-                registered.push(f);
-            }
-        }
-        bound["findings"] = json!(registered);
-    }
     let native = crate::qa::evaluate(
         ctx,
         cycle_path
@@ -431,7 +354,7 @@ pub fn submit(ctx: &Context, request: &Value) -> Result<Value> {
     let path = ctx.write_json(crate::string(request, "output")?, &bound)?;
     Ok(
         json!({"review":ctx.binding(path)?,"observations":ctx.binding(observation_path)?,
-        "object_coverage":assessment.summary,"reference_fidelity":fidelity.summary,"comparison_coverage":comparisons.summary,"quality_approved":false,
+        "object_coverage":assessment.summary,"comparison_coverage":comparisons.summary,"quality_approved":false,
         "note":"Only metadata was bound. Visual observations are unchanged; missing checks remain unknown. Submit this file through evidence_record for the existing complete QA gates."}),
     )
 }

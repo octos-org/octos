@@ -49,10 +49,13 @@ pub(super) fn wire_control(
     update: &BrowserUpdate,
     cfg: Option<&BrowserViewConfig>,
     conn_id: u64,
+    can_control: bool,
 ) -> Value {
-    let available = cfg.is_some_and(|c| c.enabled && c.handoff_enabled) && browser.is_some();
+    let available =
+        can_control && cfg.is_some_and(|c| c.enabled && c.handoff_enabled) && browser.is_some();
     let is_self = update.control.controller_conn == Some(conn_id);
-    let remember_login_available = browser.is_some_and(SessionBrowser::remember_login_available);
+    let remember_login_available =
+        can_control && browser.is_some_and(SessionBrowser::remember_login_available);
     json!({
         "available": available,
         "mode": update.control.mode,
@@ -140,6 +143,7 @@ pub(super) async fn dispatch(
     target: Target,
     conn_id: u64,
     effects_enabled: bool,
+    agent_input_enabled: bool,
     held: &mut Vec<std::sync::Weak<SessionBrowser>>,
 ) -> Result<Value, RpcError> {
     let browser = target.browser.map_err(|reason| {
@@ -158,8 +162,12 @@ pub(super) async fn dispatch(
             &target.limits,
             Some(&browser),
             cfg,
-            true,
-            effects_enabled,
+            super::WireFlags {
+                handoff: true,
+                can_control: target.team_can_write,
+                effects: effects_enabled,
+                agent_input: agent_input_enabled,
+            },
             conn_id,
         )
     };

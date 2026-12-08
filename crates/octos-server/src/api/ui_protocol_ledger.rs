@@ -64,10 +64,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use octos_core::SessionKey;
 use octos_ui_protocol::ui_protocol::{
-    EnvelopeV2, EnvelopeV2Notification, FileAttachedEvent, PayloadV2, RpcError, RpcNotification,
-    SessionOpened, TaskRuntimeState, TurnCompletedEvent, TurnErrorEvent, TurnId, UiCursor,
-    UiFileMutationNotice, UiNotification, UiProgressEvent, VisualFailedEvent,
-    VisualGeneratingEvent, VisualSucceededEvent, VoiceExitEvent, methods,
+    EnvelopeV2, EnvelopeV2Notification, PayloadV2, RpcError, RpcNotification, SessionOpened,
+    TaskRuntimeState, TurnCompletedEvent, TurnErrorEvent, TurnId, UiCursor, UiFileMutationNotice,
+    UiNotification, UiProgressEvent, methods,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -3966,6 +3965,13 @@ pub(crate) fn redact_ui_notification_secrets(notification: &mut UiNotification) 
             redact_opt_in_place(&mut decided.scope);
         }
         UiNotification::EnvelopeV2(envelope) => match &mut envelope.envelope.payload {
+            PayloadV2::UserMessage { text, .. } | PayloadV2::AssistantPersisted { text, .. } => {
+                if let std::borrow::Cow::Owned(redacted) =
+                    octos_core::secret_redaction::redact_secret_tokens_in_text(text)
+                {
+                    *text = redacted;
+                }
+            }
             PayloadV2::ToolStart {
                 arguments_preview,
                 write_path,

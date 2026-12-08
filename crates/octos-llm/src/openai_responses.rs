@@ -56,15 +56,11 @@ pub struct OpenAIResponsesProvider {
 
 impl OpenAIResponsesProvider {
     pub fn new(api_key: impl Into<String>, model: impl Into<String>) -> Self {
+        let (client, stream_client) = crate::provider::default_http_clients();
         Self {
             output_probe: Default::default(),
-            client: crate::provider::build_http_client(
-                crate::provider::DEFAULT_LLM_TIMEOUT_SECS,
-                crate::provider::DEFAULT_LLM_CONNECT_TIMEOUT_SECS,
-            ),
-            stream_client: crate::provider::build_streaming_http_client(
-                crate::provider::DEFAULT_LLM_CONNECT_TIMEOUT_SECS,
-            ),
+            client,
+            stream_client,
             api_key: SecretString::from(api_key.into()),
             model: model.into(),
             base_url: "https://api.openai.com/v1".to_string(),
@@ -129,8 +125,8 @@ impl OpenAIResponsesProvider {
     }
 
     pub fn with_http_timeout(mut self, timeout_secs: u64, connect_timeout_secs: u64) -> Self {
-        self.client = crate::provider::build_http_client(timeout_secs, connect_timeout_secs);
-        self.stream_client = crate::provider::build_streaming_http_client(connect_timeout_secs);
+        (self.client, self.stream_client) =
+            crate::provider::build_http_clients(timeout_secs, connect_timeout_secs);
         self
     }
 
@@ -741,15 +737,7 @@ fn build_input_items(
                 }
             }
         }
-        MessageRole::Tool => {
-            let raw_id = msg.tool_call_id.as_deref().unwrap_or("unknown");
-            let call_id = normalize_call_id(raw_id);
-            out.push(serde_json::json!({
-                "type": "function_call_output",
-                "call_id": call_id,
-                "output": &msg.content,
-            }));
-        }
+        MessageRole::Tool => unreachable!("handled in build_input_messages"),
     }
 }
 
@@ -888,30 +876,15 @@ fn parse_responses_api(
                 arguments,
             } => {
                 let call_id = if call_id.is_empty() { id } else { call_id };
-                let parsed_args = serde_json::from_str(&arguments).map_err(|error| {
-                    let detail = format!(
-                        "{} malformed tool arguments: {error}",
-                        crate::provider::operational_error_message(
-                            crate::provider::OperationalStage::ParseResponse,
-                            provider_label,
-                            model,
-                            crate::provider::ApiStyle::OpenAiResponses,
-                        )
-                    );
-                    if truncated {
-                        eyre::Report::new(crate::error::StreamError::TruncatedToolCall {
-                            tool_id: call_id.clone(),
-                            tool_name: name.clone(),
-                            error: detail,
-                        })
-                    } else {
-                        eyre::Report::new(crate::error::StreamError::MalformedArgs {
-                            tool_id: call_id.clone(),
-                            tool_name: name.clone(),
-                            error: detail,
-                        })
-                    }
-                })?;
+                let parsed_args = crate::provider::parse_tool_arguments(
+                    &arguments,
+                    truncated,
+                    &call_id,
+                    &name,
+                    provider_label,
+                    model,
+                    crate::provider::ApiStyle::OpenAiResponses,
+                )?;
                 tool_calls.push(octos_core::ToolCall {
                     id: call_id,
                     name,

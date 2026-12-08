@@ -291,15 +291,21 @@ mod rpc_profile_llm;
 #[path = "oup/rpc_session.rs"]
 mod rpc_session;
 #[path = "oup/rpc_skills.rs"]
-mod rpc_skills;
+pub(crate) mod rpc_skills;
 #[path = "oup/rpc_turn.rs"]
 pub(crate) mod rpc_turn;
+#[path = "oup/turn_goal.rs"]
+mod turn_goal;
 #[path = "oup/turn_helpers.rs"]
 mod turn_helpers;
 #[path = "oup/turn_review.rs"]
 mod turn_review;
 #[path = "oup/turn_service.rs"]
 mod turn_service;
+#[path = "oup/turn_tools.rs"]
+mod turn_tools;
+#[path = "oup/turn_voice.rs"]
+mod turn_voice;
 #[path = "oup/wire_delivery.rs"]
 mod wire_delivery;
 

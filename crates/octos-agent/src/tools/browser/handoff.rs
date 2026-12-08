@@ -217,7 +217,9 @@ pub async fn dispatch_cdp_input(
             code,
             modifiers,
         } => {
-            if key.is_empty() || key.len() > 64 {
+            // A raw control character (e.g. "\r") carries keypress text that
+            // submits a form like Enter while dodging the named-key checks.
+            if key.is_empty() || key.len() > 64 || key.chars().any(char::is_control) {
                 return Err(HandoffError::InvalidInput("invalid key".into()));
             }
             let mods = modifiers.unwrap_or(0);

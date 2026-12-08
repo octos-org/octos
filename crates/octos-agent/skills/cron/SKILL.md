@@ -3,7 +3,7 @@ name: cron
 description: Schedule reminders and recurring tasks using the cron tool.
 version: 1.0.0
 author: octos
-always: true
+always: false
 ---
 
 # Cron Scheduling

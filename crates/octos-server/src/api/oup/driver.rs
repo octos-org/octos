@@ -1074,6 +1074,7 @@ pub(super) async fn dispatch_ui_command(
                 state,
                 connection_headers,
                 connection_identity,
+                connection_profile_id,
                 id,
                 params,
             )
@@ -1563,21 +1564,25 @@ pub(super) async fn ui_protocol_connection(
     // await on the socket — that fixes the slow-client wedge.
     let (writer_tx, writer_rx) = mpsc::channel::<WsMessage>(WS_WRITER_CHANNEL_CAPACITY);
     let (frames, frame_rx) = tokio::sync::watch::channel(None);
-    let browser_authenticated = (state.solo_login_enabled
-        && matches!(&connection_identity, Some(AuthIdentity::Admin))
-        || matches!(
-            &connection_identity,
-            Some(AuthIdentity::User {
+    let browser_authenticated = matches!(
+        &connection_identity,
+        Some(AuthIdentity::Admin)
+            | Some(AuthIdentity::User {
                 account_created_at: Some(_),
                 ..
             })
-        ))
-        && browser_credential.is_some()
+    ) && browser_credential.is_some()
         && !connection_is_external
         && session_ingress_scope.is_none();
     features.browser_view &= browser_authenticated;
     features.browser_handoff &= browser_authenticated && features.browser_view;
     features.browser_effects &= browser_authenticated && features.browser_handoff;
+    features.browser_agent_input &= browser_authenticated && features.browser_handoff;
+    // A socket opened with a user session bearer lives only as long as that
+    // session: logout, revocation, expiry or account deletion closes it.
+    let user_session_credential = browser_credential
+        .clone()
+        .filter(|_| matches!(&connection_identity, Some(AuthIdentity::User { .. })));
     let mut browser_connection = browser_view::BrowserConnection::new(
         browser_credential.filter(|_| browser_authenticated),
         routed_profile_id
@@ -1867,6 +1872,15 @@ pub(super) async fn ui_protocol_connection(
                 break;
             }
         }
+        if let Some(credential) = user_session_credential.as_ref()
+            && crate::api::router::resolve_identity_public(&state, &credential.0)
+                .await
+                .as_ref()
+                != connection_identity.as_ref()
+        {
+            let _ = close_ws_with_code(&ws, 1008, "credential_revoked");
+            break;
+        }
 
         let request = match parse_ws_text_frame(text.as_str()) {
             Ok(ParsedFrame::Request(request)) => request,
@@ -1960,9 +1974,13 @@ pub(super) async fn ui_protocol_connection(
         }
         // UPCR-2026-035 (#2571): the turns of a registered host peer's
         // session are driven by its host connection only.
-        if let Some(error) =
-            refuse_foreign_host_peer_session_call(&state, &ws, &request.method, &request.params)
-        {
+        if let Some(error) = refuse_foreign_host_peer_session_call(
+            &state,
+            &ws,
+            &request.method,
+            &request.params,
+            connection_profile_id,
+        ) {
             let _ = send_rpc_error(&ws, Some(id), error);
             continue;
         }
@@ -1974,8 +1992,9 @@ pub(super) async fn ui_protocol_connection(
             let bv = features.browser_view && features.workspace_session_refs_v1;
             let bh = features.browser_handoff && bv;
             let be = features.browser_effects && bh;
+            let ba = features.browser_agent_input && bh;
             browser_connection
-                .request(&ws, &state, &request, bv, bh, be)
+                .request(&ws, &state, &request, bv, bh, be, ba)
                 .await;
             continue;
         }
@@ -2344,9 +2363,13 @@ where
             let connection_profile_id = connection_profile_id_owned.as_deref();
             // UPCR-2026-035 (#2571): the same host-peer confinement as the WS
             // loop, from the persisted tool set (so it holds after a restart).
-            if let Some(error) =
-                refuse_foreign_host_peer_session_call(&state, &ws, &request.method, &request.params)
-            {
+            if let Some(error) = refuse_foreign_host_peer_session_call(
+                &state,
+                &ws,
+                &request.method,
+                &request.params,
+                connection_profile_id,
+            ) {
                 let _ = send_rpc_error(&ws, Some(id), error);
                 continue;
             }

@@ -4,10 +4,8 @@
 //! (SLIM R9, T-1185); kept as its own small module so the over-1500-line
 //! ledger file stays inside the CI file-size budget.
 
-use std::collections::BTreeSet;
 use std::sync::Arc;
 
-use octos_agent::BackgroundResultPayload;
 use octos_core::SessionKey;
 use octos_ui_protocol::ui_protocol::{
     FileAttachedEvent, TurnId, UiNotification, VisualFailedEvent, VisualGeneratingEvent,

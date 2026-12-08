@@ -36,8 +36,10 @@ pub(super) fn wire_effect(
     browser: Option<&SessionBrowser>,
     update: &BrowserUpdate,
     cfg: Option<&BrowserViewConfig>,
+    can_control: bool,
 ) -> Value {
-    let available = cfg.is_some_and(|c| c.enabled && c.handoff_enabled && c.effects_enabled)
+    let available = can_control
+        && cfg.is_some_and(|c| c.enabled && c.handoff_enabled && c.effects_enabled)
         && browser.is_some();
     json!({
         "available": available,
@@ -62,6 +64,7 @@ pub(super) async fn dispatch_check(
     reference: &str,
     target: Target,
     conn_id: u64,
+    agent_input_enabled: bool,
 ) -> Result<Value, RpcError> {
     let browser = target.browser.map_err(|reason| {
         if reason == "not_permitted" {
@@ -87,8 +90,12 @@ pub(super) async fn dispatch_check(
                 &target.limits,
                 Some(&browser),
                 target.config.as_ref(),
-                true,
-                true,
+                super::WireFlags {
+                    handoff: true,
+                    can_control: target.team_can_write,
+                    effects: true,
+                    agent_input: agent_input_enabled,
+                },
                 conn_id,
             );
             Ok(json!({ "cleared": cleared, "state": state }))
@@ -111,6 +118,7 @@ pub(super) async fn dispatch_check(
 /// Turn-scoped bridge connecting approved session-browser downloads to the
 /// existing workspace write policy and `SendFileTool` artifact delivery path.
 pub(crate) struct TurnBrowserEffectBridge {
+    scope_id: String,
     workspace_root: PathBuf,
     can_write: bool,
     send_file: SendFileTool,
@@ -119,6 +127,7 @@ pub(crate) struct TurnBrowserEffectBridge {
 impl TurnBrowserEffectBridge {
     pub(crate) fn new(workspace_root: PathBuf, can_write: bool, send_file: SendFileTool) -> Self {
         Self {
+            scope_id: uuid::Uuid::now_v7().to_string(),
             workspace_root,
             can_write,
             send_file,
@@ -128,6 +137,10 @@ impl TurnBrowserEffectBridge {
 
 #[async_trait::async_trait]
 impl BrowserEffectBridge for TurnBrowserEffectBridge {
+    fn turn_scope_id(&self) -> Option<String> {
+        Some(self.scope_id.clone())
+    }
+
     fn download_destination(&self) -> Option<BrowserDownloadDestination> {
         Some(BrowserDownloadDestination {
             workspace_root: self.workspace_root.clone(),

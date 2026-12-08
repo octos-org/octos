@@ -1,4 +1,4 @@
-//! Context window trimming and fallback truncation.
+//! Prompt preparation: the caller-owned context bridge or the local compactor.
 
 use octos_core::{Message, MessageRole};
 use std::collections::{HashSet, hash_map::DefaultHasher};
@@ -6,8 +6,8 @@ use std::hash::{Hash, Hasher};
 use tracing::{info, warn};
 
 use super::Agent;
-use crate::compaction::CompactionPhase;
-use crate::prompt_context::{PromptContextPhase, PromptContextRequest};
+use crate::compaction::LocalPromptContext;
+use crate::prompt_context::{PromptContextManager, PromptContextPhase, PromptContextRequest};
 
 impl Agent {
     /// Cached reads assert that their bodies are still visible to this model
@@ -42,168 +42,35 @@ impl Agent {
         }
     }
 
-    pub(super) fn trim_to_context_window(&self, messages: &mut Vec<Message>) -> bool {
-        use crate::compaction::{
-            MIN_RECENT_MESSAGES, compact_messages, estimate_messages_tokens, find_recent_boundary,
-        };
-        use octos_llm::context::{estimate_message_tokens, estimate_tokens};
-
-        if self.prompt_context_manager.is_some() {
-            return false;
-        }
-
-        if messages.len() <= 1 + MIN_RECENT_MESSAGES {
-            return false;
-        }
-
-        let window = self.llm.context_window();
-        let budget = (window as f64 * 0.8 / crate::compaction::SAFETY_MARGIN) as u32;
-
-        let total = estimate_messages_tokens(messages);
-        if total <= budget {
-            return false;
-        }
-
-        let system_tokens = estimate_message_tokens(&messages[0]);
-        if system_tokens >= budget {
-            warn!(
-                system_tokens,
-                budget, "system prompt exceeds context window budget, cannot trim"
-            );
-            return false;
-        }
-
-        let split = find_recent_boundary(messages, budget, system_tokens);
-        let recent_tokens = estimate_messages_tokens(&messages[split..]);
-
-        // If recent messages alone exceed budget, fall back to simple truncation
-        if system_tokens + recent_tokens >= budget {
-            return self.fallback_truncate(messages, budget);
-        }
-
-        let old_messages = &messages[1..split];
-        if old_messages.is_empty() {
-            return false;
-        }
-
-        let summary_budget = budget - system_tokens - recent_tokens;
-        let summary_text = compact_messages(old_messages, summary_budget);
-        let summary_tokens = estimate_tokens(&summary_text) + 4;
-
-        let original_count = messages.len();
-        let dropped = split - 1;
-        messages.drain(1..split);
-        messages.insert(1, Message::system(summary_text));
-        self.invalidate_compacted_file_reads();
-
-        info!(
-            original_tokens = total,
-            summary_tokens,
-            messages_compacted = dropped,
-            messages_remaining = messages.len(),
-            original_messages = original_count,
-            "compacted conversation history ({} token budget)",
-            budget
-        );
-        true
+    /// The latest compaction summary (saved as a searchable episode, #1587)
+    /// and the summary calls' usage, handed out once.
+    pub(super) fn take_compaction_output(&self) -> crate::compaction::CompactionOutput {
+        std::mem::take(
+            &mut *self
+                .compaction_output
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+        )
     }
 
-    /// Run preflight compaction before the first LLM call if the wired
-    /// policy declares a threshold and the conversation already exceeds it.
-    ///
-    /// No-op when a caller-owned prompt context manager is attached. In that
-    /// mode ContextManager owns the production prompt compaction path and the
-    /// legacy declarative runner must not mutate the same prompt vector first.
-    /// Also no-op when no [`crate::compaction::CompactionRunner`] is attached,
-    /// preserving legacy extractive behaviour for every existing caller.
-    pub(super) fn maybe_run_preflight_compaction(
-        &self,
-        messages: &mut Vec<Message>,
-    ) -> eyre::Result<Option<String>> {
-        if self.prompt_context_manager.is_some() {
-            return Ok(None);
-        }
-        let Some(runner) = self.compaction_runner.as_ref() else {
-            return Ok(None);
-        };
-        if runner.needs_preflight(messages).is_none() {
-            return Ok(None);
-        }
-        let outcome = runner.run(messages, CompactionPhase::Preflight);
-        if outcome.performed {
-            self.invalidate_compacted_file_reads();
-        }
-        info!(
-            phase = "preflight",
-            performed = outcome.performed,
-            messages_dropped = outcome.messages_dropped,
-            tool_results_replaced = outcome.tool_results_replaced,
-            tokens_before = outcome.tokens_before,
-            tokens_after = outcome.tokens_after,
-            summarizer = outcome.summarizer_kind,
-            "harness M6.3 compaction preflight fired"
-        );
-        self.enforce_preservation(messages, CompactionPhase::Preflight)?;
-        // A large/resumed conversation compacts on ENTRY (iteration 1),
-        // where maybe_run_turn_compaction returns None — surface the
-        // preflight summary too so that conversation is still saved
-        // (codex #1618 P2).
-        Ok(outcome.summary)
-    }
-
-    /// Run the per-turn declarative compaction pass (after M0 message prep).
-    /// Only active when a [`crate::compaction::CompactionRunner`] is wired;
-    /// returns the summary text a pass folded in (when any) so the
-    /// conversational loop can persist it as a searchable episode (#1587).
-    pub(super) fn maybe_run_turn_compaction(
-        &self,
-        messages: &mut Vec<Message>,
-        iteration: u32,
-    ) -> eyre::Result<Option<String>> {
-        if self.prompt_context_manager.is_some() {
-            return Ok(None);
-        }
-        let Some(runner) = self.compaction_runner.as_ref() else {
-            return Ok(None);
-        };
-        // Skip the very first iteration when the preflight path already ran
-        // — preflight emits its own events and enforces preservation.
-        if iteration == 1 {
-            return Ok(None);
-        }
-        let outcome = runner.run(messages, CompactionPhase::TurnEnd);
-        if outcome.performed {
-            self.invalidate_compacted_file_reads();
-            info!(
-                phase = "turn_end",
-                iteration,
-                messages_dropped = outcome.messages_dropped,
-                tool_results_replaced = outcome.tool_results_replaced,
-                tokens_before = outcome.tokens_before,
-                tokens_after = outcome.tokens_after,
-                summarizer = outcome.summarizer_kind,
-                "harness M6.3 compaction per-turn pass"
-            );
-            self.enforce_preservation(messages, CompactionPhase::TurnEnd)?;
-            return Ok(outcome.summary);
-        }
-        Ok(None)
-    }
-
-    /// Ask the caller-owned context bridge to prepare the final model prompt.
-    ///
-    /// AppUI/session runtimes that own a durable context ledger replace the
-    /// prompt with their canonical `ContextManager::for_prompt` generation.
-    /// When this bridge is present, the legacy/tiered compaction paths above
-    /// are disabled so only one component owns prompt compaction.
+    /// The single prompt-preparation point before every model call. Session
+    /// runtimes that own a durable context ledger attach a bridge that
+    /// replaces the prompt with their canonical projection; otherwise the
+    /// agent's own [`LocalPromptContext`] ages and compacts the vector.
     pub(super) fn prepare_prompt_with_context_manager(
         &self,
         messages: &mut Vec<Message>,
         phase: PromptContextPhase,
         iteration: u32,
     ) {
-        let Some(manager) = self.prompt_context_manager.as_ref() else {
-            return;
+        let local = LocalPromptContext {
+            provider: &self.llm,
+            runner: self.compaction_runner.as_deref(),
+            summary_out: &self.compaction_output,
+        };
+        let manager: &dyn PromptContextManager = match self.prompt_context_manager.as_deref() {
+            Some(bridge) => bridge,
+            None => &local,
         };
         let request = PromptContextRequest {
             phase,
@@ -225,7 +92,7 @@ impl Agent {
                         messages_after = report.messages_after,
                         token_estimate = ?report.token_estimate,
                         generation = ?report.generation,
-                        "caller-owned prompt context manager prepared model prompt"
+                        "prompt context manager prepared model prompt"
                     );
                 }
             }
@@ -234,76 +101,22 @@ impl Agent {
                     phase = phase.as_str(),
                     iteration,
                     error = %error,
-                    "caller-owned prompt context manager failed; using existing prompt vector"
+                    "prompt context manager failed; using existing prompt vector"
                 );
             }
         }
+        // A bridge's own summary calls join the local ones for the turn.
+        crate::compaction::add_token_usage(
+            &mut self
+                .compaction_output
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .usage,
+            &manager.take_compaction_usage(),
+        );
         // A bridge may mutate before returning an error. Conversely,
         // prompt_replaced alone can be a no-op or append-only projection.
         self.invalidate_removed_tool_results(visible_tool_results, messages);
-    }
-
-    /// Run the post-compaction validator rail against the declared
-    /// `preserved_artifacts` + `preserved_invariants`.
-    ///
-    /// Missing required preservation entries are fail-closed: the caller
-    /// aborts the turn instead of sending a prompt that already lost a declared
-    /// invariant.
-    fn enforce_preservation(
-        &self,
-        messages: &[Message],
-        phase: CompactionPhase,
-    ) -> eyre::Result<()> {
-        let Some(runner) = self.compaction_runner.as_ref() else {
-            return Ok(());
-        };
-        let Some(workspace) = self.compaction_workspace.as_ref() else {
-            return Ok(());
-        };
-        match runner.check_preserved(messages, workspace) {
-            Ok(ledger) => {
-                if !ledger.all_preserved() {
-                    let missing: Vec<&str> = ledger.missing.iter().map(|art| art.name()).collect();
-                    warn!(
-                        phase = phase.as_str(),
-                        missing_count = missing.len(),
-                        missing = %missing.join(","),
-                        "harness M6.3 compaction validator: declared artifacts/invariants were dropped"
-                    );
-                    metrics::counter!(
-                        "octos_compaction_preservation_violations_total",
-                        "phase" => phase.as_str().to_string(),
-                    )
-                    .increment(missing.len() as u64);
-                    eyre::bail!(
-                        "compaction preservation validator failed during {}: missing declared artifacts/invariants: {}",
-                        phase.as_str(),
-                        missing.join(",")
-                    );
-                }
-                Ok(())
-            }
-            Err(err) => {
-                warn!(error = %err, "harness M6.3 compaction validator failed");
-                Err(err.wrap_err("compaction preservation validator failed"))
-            }
-        }
-    }
-
-    /// Simple truncation fallback when even recent messages exceed budget.
-    pub(super) fn fallback_truncate(&self, messages: &mut Vec<Message>, limit: u32) -> bool {
-        let dropped = crate::compaction::fallback_trim(messages, limit);
-        if dropped > 0 {
-            self.invalidate_compacted_file_reads();
-            warn!(
-                messages_dropped = dropped,
-                messages_kept = messages.len(),
-                "fallback truncation ({} token limit)",
-                limit
-            );
-            return true;
-        }
-        false
     }
 }
 

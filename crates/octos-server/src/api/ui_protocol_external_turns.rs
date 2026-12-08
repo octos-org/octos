@@ -471,16 +471,136 @@ mod group {
     use octos_bus::im_group_message::GroupMessage;
     use octos_store::im_group_bindings as store;
     use octos_store::notification_outbox::GroupApproval;
+    use octos_store::team_audit::TeamAuditInput;
     use octos_ui_protocol::ui_protocol::ImGroupSender;
 
     use crate::api::{notification_events::owner_key, workspace_registry};
+
+    #[derive(Clone, Debug)]
+    pub(in super::super) struct TeamGroupDriver {
+        pub team_workspace_id: String,
+        pub user_id: String,
+        pub account_created_ms: i64,
+        pub membership_id: String,
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum TeamGroupDenial {
+        TeamDisabled,
+        Unmapped,
+        ReadOnlySeat,
+        Revoked,
+    }
+
+    impl TeamGroupDenial {
+        fn reply_message(self) -> &'static str {
+            match self {
+                Self::TeamDisabled => "Team workspaces are not enabled for this workspace.",
+                Self::Unmapped => {
+                    "Your group account is not linked to an active team member for this workspace."
+                }
+                Self::ReadOnlySeat => {
+                    "Read-only reviewer seat cannot drive tasks in this team workspace."
+                }
+                Self::Revoked => "You no longer have access to this team workspace.",
+            }
+        }
+    }
+
+    fn resolve_team_group_driver(
+        state: &AppState,
+        root: &Path,
+        binding: &store::Binding,
+        sender_id: &str,
+    ) -> Result<Option<(AuthIdentity, TeamGroupDriver)>, TeamGroupDenial> {
+        let Some(team) = state.team_workspaces.as_ref() else {
+            if crate::api::team_scope::is_reserved_team_data_dir(state, &root.to_string_lossy()) {
+                return Err(TeamGroupDenial::TeamDisabled);
+            }
+            return Ok(None);
+        };
+        let Some(team_ws_id) = team.store().workspace_for_path(root) else {
+            return Ok(None);
+        };
+        let deny = |actor: &str, member: Option<&str>, reason: &str, err: TeamGroupDenial| {
+            team.audit(TeamAuditInput::denied(
+                actor,
+                member,
+                Some(&team_ws_id),
+                "im.group.drive",
+                Some(&team_ws_id),
+                reason,
+            ));
+            Err(err)
+        };
+        let Some(user_id) = binding.member_users.get(sender_id) else {
+            return deny(
+                sender_id,
+                None,
+                "team_access_revoked",
+                TeamGroupDenial::Unmapped,
+            );
+        };
+        let Some(user) = state
+            .user_store
+            .as_ref()
+            .and_then(|users| users.get(user_id).ok().flatten())
+        else {
+            return deny(
+                user_id,
+                None,
+                "team_access_revoked",
+                TeamGroupDenial::Revoked,
+            );
+        };
+        let created_ms = user.created_at.timestamp_millis();
+        let Ok(Some(grant)) = team
+            .store()
+            .resolve_grant(&user.id, created_ms, &team_ws_id)
+        else {
+            return deny(
+                &user.id,
+                None,
+                "team_access_revoked",
+                TeamGroupDenial::Revoked,
+            );
+        };
+        if !grant.seat.can_write() {
+            return deny(
+                &user.id,
+                Some(&grant.membership_id),
+                "team_seat_read_only",
+                TeamGroupDenial::ReadOnlySeat,
+            );
+        }
+        team.audit(TeamAuditInput::allowed(
+            &user.id,
+            Some(&grant.membership_id),
+            Some(&team_ws_id),
+            "im.group.drive",
+            Some(&team_ws_id),
+        ));
+        let identity = AuthIdentity::User {
+            id: user.id.clone(),
+            role: user.role,
+            account_created_at: Some(user.created_at),
+        };
+        let driver = TeamGroupDriver {
+            team_workspace_id: team_ws_id,
+            user_id: user.id,
+            account_created_ms: created_ms,
+            membership_id: grant.membership_id,
+        };
+        Ok(Some((identity, driver)))
+    }
 
     pub(crate) struct AdmittedGroup {
         approval: GroupApproval,
         workspace: store::Workspace,
         root: PathBuf,
         private_sender: String,
-        pub(in super::super) owner: AuthIdentity,
+        pub(in super::super) driver: AuthIdentity,
+        pub(in super::super) team_driver: Option<TeamGroupDriver>,
     }
 
     impl AdmittedGroup {
@@ -513,18 +633,32 @@ mod group {
                 return false;
             };
             let GroupApproval { group, claim, .. } = &self.approval;
-            matches!(bindings.current(group, claim), Ok(Some(binding)) if binding.workspace == self.workspace)
-                && workspace_root(state, &self.workspace).is_ok_and(|path| path == self.root)
+            let binding_ok = matches!(
+                bindings.current(group, claim),
+                Ok(Some(binding)) if binding.workspace == self.workspace
+            ) && workspace_root(state, &self.workspace)
+                .is_ok_and(|path| path == self.root);
+            if !binding_ok {
+                return false;
+            }
+            if let Some(td) = &self.team_driver {
+                let Some(team) = state.team_workspaces.as_ref() else {
+                    return false;
+                };
+                return team
+                    .store()
+                    .resolve_grant(&td.user_id, td.account_created_ms, &td.team_workspace_id)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|grant| {
+                        grant.membership_id == td.membership_id && grant.seat.can_write()
+                    });
+            }
+            true
         }
     }
 
-    type InlineApproval = Arc<
-        dyn Fn(
-                octos_agent::approval::PendingApprovalDraft,
-            ) -> futures::future::BoxFuture<'static, bool>
-            + Send
-            + Sync,
-    >;
+    type InlineApproval = crate::runtime::InlineToolApproval;
 
     pub(in super::super) fn configure_group_tools(
         requester: &Arc<UiProtocolApprovalRequester>,
@@ -545,15 +679,15 @@ mod group {
             })
         }));
         let owner = group.workspace.profile.clone();
+        let driver = group.team_driver.as_ref().map(|td| td.user_id.clone());
         let sender = group.private_sender.clone();
         let requester = requester.clone();
         Some(Arc::new(move |draft| {
             let requester = requester.clone();
-            let authorized = draft
-                .request
-                .authorized_approvers
-                .iter()
-                .any(|id| id == &owner || id == &sender);
+            let authorized =
+                draft.request.authorized_approvers.iter().any(|id| {
+                    id == &owner || id == &sender || driver.as_deref() == Some(id.as_str())
+                });
             Box::pin(async move {
                 if !authorized {
                     return false;
@@ -638,7 +772,23 @@ mod group {
             })? {
                 store::Decision::Ignore => return Ok(()),
                 store::Decision::Deny => {
-                    return reply("You cannot start work in this group.".into()).await;
+                    let reason = bindings
+                        .binding(&group)
+                        .ok()
+                        .flatten()
+                        .and_then(|binding| {
+                            let root = workspace_root(&self.state, &binding.workspace).ok()?;
+                            resolve_team_group_driver(
+                                &self.state,
+                                &root,
+                                &binding,
+                                &message.sender_id,
+                            )
+                            .err()
+                            .map(TeamGroupDenial::reply_message)
+                        })
+                        .unwrap_or("You cannot start work in this group.");
+                    return reply(reason.into()).await;
                 }
                 store::Decision::Admit(claim) | store::Decision::Replay(claim) => claim,
             };
@@ -649,6 +799,13 @@ mod group {
             let session = session_id(profile, &claim, message.topic_id.as_deref());
             let turn = TurnId(claim.turn_id);
             let root = workspace_root(&self.state, &binding.workspace)?;
+            let team_resolved =
+                match resolve_team_group_driver(&self.state, &root, &binding, &claim.sender_id) {
+                    Ok(resolved) => resolved,
+                    Err(denial) => {
+                        return reply(denial.reply_message().into()).await;
+                    }
+                };
             let cwd = root
                 .to_str()
                 .ok_or_else(|| eyre::eyre!("IM workspace path is not UTF-8"))?;
@@ -661,6 +818,11 @@ mod group {
                 role: user.role,
                 account_created_at: Some(user.created_at),
             });
+            let (driver, team_driver) = match team_resolved {
+                Some((identity, td)) => (identity, Some(td)),
+                None => (owner, None),
+            };
+            let team_driver_watch = team_driver.clone();
             let mut connection = LedgerConnection::new(self.state.server_runtime().clone());
             let group = AdmittedGroup {
                 approval: GroupApproval {
@@ -671,7 +833,8 @@ mod group {
                 workspace: binding.workspace.clone(),
                 root: root.clone(),
                 private_sender: binding.destination.sender_id,
-                owner,
+                driver,
+                team_driver,
             };
             let features = ConnectionUiFeatures {
                 session_workspace_cwd: true,
@@ -706,6 +869,12 @@ mod group {
                 .and_then(|reference| self.ledger.notifications.link("session_ref", reference));
 
             let active = self.state.server_runtime().active_turns.clone();
+            let mut revocations = self
+                .state
+                .team_workspaces
+                .as_ref()
+                .filter(|_| team_driver_watch.is_some())
+                .map(|team| team.subscribe_revocations());
             let guard = self.ledger.group_admission.lock().await;
             if !group.current(&self.state, &self.ledger).await
                 || active
@@ -742,30 +911,91 @@ mod group {
             drop(guard);
             let ledger = self.ledger.clone();
             let state = self.state.clone();
+            let connection_turns = self.connection_turns.clone();
+            let contracts = self.contracts.clone();
+            let active_turns = active.clone();
             tokio::spawn(async move {
-                while !matches!(
-                    events.recv().await,
-                    Err(tokio::sync::broadcast::error::RecvError::Closed)
-                ) {
-                    let text = match ledger_record(&ledger, &session, &turn) {
-                        Ok(TurnRecord::NotStarted | TurnRecord::Running) => continue,
-                        Ok(TurnRecord::Completed) => {
-                            "Group request finished. Open Octos to view its result."
+                loop {
+                    let rev_fut = async {
+                        match revocations.as_mut() {
+                            Some(rx) => rx.recv().await,
+                            None => std::future::pending().await,
                         }
-                        Ok(_) => "Group request did not complete. Open Octos to view its status.",
-                        Err(_) => break,
                     };
-                    if let Some(group) = connection.group()
-                        && group.current(&state, &ledger).await
-                        && let Err(error) = reply(match &link {
-                            Some(link) => format!("{text}\n{link}"),
-                            None => text.into(),
-                        })
-                        .await
-                    {
-                        tracing::warn!(%error, "IM group reply failed");
+                    tokio::select! {
+                        ev = events.recv() => {
+                            if matches!(ev, Err(tokio::sync::broadcast::error::RecvError::Closed)) {
+                                break;
+                            }
+                            let text = match ledger_record(&ledger, &session, &turn) {
+                                Ok(TurnRecord::NotStarted | TurnRecord::Running) => continue,
+                                Ok(TurnRecord::Completed) => {
+                                    "Group request finished. Open Octos to view its result."
+                                }
+                                Ok(_) => "Group request did not complete. Open Octos to view its status.",
+                                Err(_) => break,
+                            };
+                            if let Some(group) = connection.group()
+                                && group.current(&state, &ledger).await
+                                && let Err(error) = reply(match &link {
+                                    Some(link) => format!("{text}\n{link}"),
+                                    None => text.into(),
+                                })
+                                .await
+                            {
+                                tracing::warn!(%error, "IM group reply failed");
+                            }
+                            break;
+                        }
+                        rev = rev_fut => {
+                            let should_check = match rev {
+                                Ok(ev) => team_driver_watch.as_ref().is_some_and(|td| {
+                                    ev.user_id == td.user_id
+                                        && ev
+                                            .workspace_id
+                                            .as_deref()
+                                            .is_none_or(|ws| ws == td.team_workspace_id)
+                                }),
+                                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => true,
+                                Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                                    revocations = None;
+                                    false
+                                }
+                            };
+                            if should_check {
+                                let still_valid = match connection.group() {
+                                    Some(g) => g.current(&state, &ledger).await,
+                                    None => false,
+                                };
+                                if !still_valid {
+                                    let registered = {
+                                        let mut turns = connection_turns.lock().await;
+                                        match turns.get(&session) {
+                                            Some(reg) if reg.turn_id == turn => turns.remove(&session),
+                                            _ => None,
+                                        }
+                                    };
+                                    if let Some(registered) = registered {
+                                        abort_single_turn(
+                                            &session,
+                                            &registered,
+                                            &active_turns,
+                                            &contracts.scopes,
+                                            &ledger,
+                                            &contracts.approvals,
+                                            &contracts.user_questions,
+                                            InterruptOrigin::IngressRevoked,
+                                            "team_access_revoked",
+                                            "Team workspace grant was revoked or downgraded; running group turn cancelled.",
+                                            None,
+                                        )
+                                        .await;
+                                    }
+                                    break;
+                                }
+                            }
+                        }
                     }
-                    break;
                 }
             });
             Ok(())

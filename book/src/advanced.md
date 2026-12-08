@@ -120,77 +120,34 @@ Sequential processing. Each message waits its turn.
 - Simple and predictable.
 - The user is blocked until the current request completes.
 
-### Collect
+### Latest
 
-Batch queued messages into a single combined prompt.
-
-- Agent processes A. User sends B, then C.
-- When A finishes, B and C are merged into one prompt: `B\n---\nQueued #1: C`
-- One LLM call for the batch.
-- Good for users who send thoughts in multiple short messages (common in chat apps).
-
-### Steer
-
-Keep only the newest queued message, discard older ones.
+Keep only the newest queued message, discard older ones. Also accepted as `steer`.
 
 - Agent processes A. User sends B, then C.
 - When A finishes, B is discarded; only C is processed.
 - Good when the user corrects or refines their question mid-flight.
 - Example: "search for X" then "actually search for Y" -- only Y is processed.
 
-### Interrupt
+### Retired modes
 
-Keep only the newest queued message and cancel the running agent.
-
-- Agent processes A. User sends B, then C.
-- A is **cancelled**, B is discarded, C is processed immediately.
-- Fastest response to course-correction.
-- Use when responsiveness matters more than completing the current task.
-
-> **Note:** Currently, Interrupt and Steer share the same drain-and-discard behavior. There is no in-flight agent cancellation — the running agent completes before the newest message is processed. True mid-flight cancellation is planned.
-
-### Speculative
-
-Spawn concurrent overflow agents for each new message while the primary runs.
-
-- Agent processes A. User sends B, then C.
-- B and C each get their own concurrent agent task (overflow).
-- All three run in parallel -- no blocking.
-- Best for slow LLM providers where users do not want to wait.
-- Overflow agents use a snapshot of conversation history from before the primary started.
-
-#### How overflow works
-
-1. Primary agent is spawned for the first message.
-2. While the primary runs, new messages arrive in the inbox.
-3. Each new message triggers `serve_overflow()`, spawning a full agent task with its own streaming bubble.
-4. Overflow agents use the history snapshot from before the primary to avoid re-answering the primary question.
-5. All agents run concurrently and save results to session history.
-
-#### Known limitations
-
-- **Interactive prompts break in overflow**: If the LLM asks a follow-up question and returns EndTurn, the overflow agent exits. The user's reply spawns a new overflow with no context of the question.
-- **Short replies misrouted**: A "yes" or "2" intended as a continuation may be treated as an independent new query.
+`collect`, `interrupt` and `speculative` are retired. The names are still accepted by `/queue` and in stored configuration: `collect` and `speculative` behave as `followup`, `interrupt` behaves as `latest`. A message sent while a turn is running is queued and handled after that turn; it no longer starts a concurrent turn.
 
 ### Auto-Escalation
 
-The session actor can auto-escalate from Followup to Speculative when sustained latency degradation is detected:
+The session actor turns on hedge racing when sustained latency degradation is detected:
 
 - `ResponsivenessObserver` learns a **median** baseline from the first 5 requests (robust to outliers), then tracks LLM response times in a 20-sample rolling window. The baseline **adapts** every 20 samples via 80/20 EMA blend with the current window median, so gradual drift is tracked.
-- If 3 consecutive responses exceed **3× baseline** latency, Speculative queue mode and Hedge racing are auto-activated simultaneously.
-- A user notification is sent: "Detected slow responses. Enabling hedge racing + speculative queue."
-- When the provider recovers (one normal-latency response), both revert to Followup and static routing.
-- Auto-escalation also triggers on API channel (web client), which always uses the speculative processing path.
+- If 3 consecutive responses exceed **3× baseline** latency, Hedge racing is activated.
+- A user notification is sent: "Detected slow responses. Enabling hedge racing."
+- When the provider recovers (one normal-latency response), routing reverts to static.
 
 ### Queue Commands
 
 ```
 /queue                  -- show current mode
 /queue followup         -- sequential processing
-/queue collect          -- batch queued messages
-/queue steer            -- keep newest only
-/queue interrupt        -- cancel current + keep newest
-/queue speculative      -- concurrent overflow agents
+/queue latest           -- keep newest only
 ```
 
 ---

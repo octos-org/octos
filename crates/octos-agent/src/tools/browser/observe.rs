@@ -103,7 +103,7 @@ const isSubmitControl=(n)=>{if(!n||!n.closest)return false;\
 const b=n.closest('button,input[type=\"submit\"],input[type=\"image\"],[formaction]');if(!b)return false;\
 const t=(b.tagName||'').toUpperCase(),ty=(b.getAttribute('type')||'').toLowerCase();\
 if(t==='INPUT'&&(ty==='submit'||ty==='image'))return true;\
-if(t==='BUTTON'&&(ty===''||ty==='submit')&&(b.form||b.closest('form')||b.hasAttribute('formaction')))return true;\
+if(t==='BUTTON'&&b.type==='submit'&&(b.form||b.closest('form')||b.hasAttribute('formaction')))return true;\
 return !!(b.hasAttribute&&b.hasAttribute('formaction'));};\
 const isDownloadControl=(n)=>!!(n&&n.closest&&n.closest('a[download]'));";
 
