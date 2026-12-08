@@ -4228,14 +4228,58 @@ fn fit_summary_to_compaction_budget(
 #[derive(Debug, Serialize)]
 struct StableTranscriptHashItem<'a> {
     id: &'a str,
-    kind: &'a TranscriptItemKind,
+    kind: std::borrow::Cow<'a, TranscriptItemKind>,
 }
 
 impl<'a> From<&'a TranscriptItem> for StableTranscriptHashItem<'a> {
     fn from(item: &'a TranscriptItem) -> Self {
         Self {
             id: item.id.as_str(),
-            kind: &item.kind,
+            kind: stored_kind(&item.kind),
+        }
+    }
+}
+
+/// The form an item kind is stored in: every string passed through the
+/// code-safe secret redactor. Hashes use it too, so the raw in-memory
+/// transcript and its redacted checkpoint and journal hash the same.
+pub(crate) fn stored_kind(kind: &TranscriptItemKind) -> std::borrow::Cow<'_, TranscriptItemKind> {
+    fn redact(value: &mut Value) -> bool {
+        match value {
+            Value::String(text) => {
+                match octos_core::secret_redaction::redact_secret_tokens_in_text(text) {
+                    std::borrow::Cow::Owned(clean) => {
+                        *text = clean;
+                        true
+                    }
+                    std::borrow::Cow::Borrowed(_) => false,
+                }
+            }
+            Value::Array(items) => items
+                .iter_mut()
+                .fold(false, |changed, v| redact(v) | changed),
+            Value::Object(map) => map
+                .values_mut()
+                .fold(false, |changed, v| redact(v) | changed),
+            _ => false,
+        }
+    }
+    let Ok(mut value) = serde_json::to_value(kind) else {
+        return std::borrow::Cow::Borrowed(kind);
+    };
+    if !redact(&mut value) {
+        return std::borrow::Cow::Borrowed(kind);
+    }
+    serde_json::from_value(value)
+        .map(std::borrow::Cow::Owned)
+        .unwrap_or(std::borrow::Cow::Borrowed(kind))
+}
+
+/// Redact items in place before they are written to disk.
+pub(crate) fn redact_items_for_storage(items: &mut [TranscriptItem]) {
+    for item in items {
+        if let std::borrow::Cow::Owned(kind) = stored_kind(&item.kind) {
+            item.kind = kind;
         }
     }
 }
@@ -4841,7 +4885,7 @@ fn source_head_hash_for_items(items: &[TranscriptItem]) -> String {
                 "session_id": source_ref.session_id,
                 "thread_id": source_ref.thread_id,
                 "source_seq": source_ref.source_seq,
-                "kind": item.kind,
+                "kind": stored_kind(&item.kind),
             }))
         })
         .collect::<Vec<_>>();

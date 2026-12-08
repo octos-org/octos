@@ -326,6 +326,7 @@ fn persist_checkpoint_locked(
     );
     let mut snapshot = manager.snapshot();
     snapshot.journal_checkpoint_id = Some(id.clone());
+    redact_items_for_storage(&mut snapshot.items);
     let bytes = serde_json::to_vec_pretty(&snapshot).map_err(|e| e.to_string())?;
     let next_journal = journal_for(&root, &id);
     atomic_write_bytes(&next_journal, &[])?;
@@ -375,13 +376,15 @@ fn persist_incremental_bounded(
     let journal = journal_for(&root, &checkpoint_id);
     persist_tool_output_artifacts(data_dir, manager)?;
     let from = cursor.dirty_from.min(manager.ledger_items.len());
+    let mut items = manager.ledger_items[from..].to_vec();
+    redact_items_for_storage(&mut items);
     let transition = Transition {
         schema: TRANSITION_SCHEMA.into(),
         checkpoint_id,
         offset: cursor.offset,
         previous_items: cursor.items,
         tail_from: from,
-        items: manager.ledger_items[from..].to_vec(),
+        items,
         active_item_ids: manager.items.iter().map(|item| item.id.clone()).collect(),
         state: manager.state(),
         source_history: manager.source_history.clone(),
