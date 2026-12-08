@@ -11,6 +11,7 @@ use octos_ui_protocol::ui_protocol::SessionForkOrigin;
 
 use super::{
     SessionManager, StoredForkOrigin, assemble_session_messages, content_display_text,
+    for_each_jsonl_in, for_each_user_session_jsonl, format_user_session_key,
     is_peer_message_record, read_session_meta,
 };
 
@@ -341,66 +342,22 @@ impl SessionManager {
             out.push(row);
         };
 
-        if let Ok(entries) = std::fs::read_dir(&root) {
-            for entry in entries.flatten() {
-                let path = entry.path();
-                if path.extension().and_then(|e| e.to_str()) != Some("jsonl") {
-                    continue;
-                }
-                let Some(name) = path.file_stem().and_then(|n| n.to_str()) else {
-                    continue;
-                };
-                let decoded = Self::decode_filename(name);
-                if Self::is_internal_session_key(&decoded) {
-                    continue;
-                }
-                push_with_title(&path, decoded, &mut seen, &mut fresh, &mut result);
+        for_each_jsonl_in(&root, |path, name| {
+            let decoded = Self::decode_filename(name);
+            if Self::is_internal_session_key(&decoded) {
+                return;
             }
-        }
+            push_with_title(&path, decoded, &mut seen, &mut fresh, &mut result);
+        });
 
         let users_dir = root.parent().unwrap_or(&root).join("users");
-        if let Ok(user_entries) = std::fs::read_dir(&users_dir) {
-            for user_entry in user_entries.flatten() {
-                let user_path = user_entry.path();
-                if !user_path.is_dir() {
-                    continue;
-                }
-                let base_key_encoded = match user_path.file_name().and_then(|n| n.to_str()) {
-                    Some(n) => n,
-                    None => continue,
-                };
-                let base_key = Self::decode_filename(base_key_encoded);
-                let sessions_subdir = user_path.join("sessions");
-                if let Ok(session_files) = std::fs::read_dir(&sessions_subdir) {
-                    for file_entry in session_files.flatten() {
-                        let file_path = file_entry.path();
-                        if file_path.extension().and_then(|e| e.to_str()) != Some("jsonl") {
-                            continue;
-                        }
-                        let topic_encoded = match file_path.file_stem().and_then(|n| n.to_str()) {
-                            Some(n) => n,
-                            None => continue,
-                        };
-                        let topic = Self::decode_filename(topic_encoded);
-                        if Self::is_internal_session_topic(&topic) {
-                            continue;
-                        }
-                        let session_key = if topic == "default" {
-                            base_key.clone()
-                        } else {
-                            format!("{base_key}#{topic}")
-                        };
-                        push_with_title(
-                            &file_path,
-                            session_key,
-                            &mut seen,
-                            &mut fresh,
-                            &mut result,
-                        );
-                    }
-                }
+        for_each_user_session_jsonl(&users_dir, |file_path, base_key, topic| {
+            if Self::is_internal_session_topic(topic) {
+                return;
             }
-        }
+            let session_key = format_user_session_key(base_key, topic);
+            push_with_title(&file_path, session_key, &mut seen, &mut fresh, &mut result);
+        });
 
         // Merge this walk's rows into the shared cache, dropping only the
         // entries under the dirs THIS walk covers: another listing's root

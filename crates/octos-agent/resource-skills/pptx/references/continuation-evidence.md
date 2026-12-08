@@ -12,12 +12,9 @@ kernel-enforced page scopes unless the actual host supports and consumes them.
 
 - `evidence_init`: task_id, actual owner_agent, explicit stagnant_attempts and
   relative deliverables. Only a new task initializes policy; do not erase history.
-- `evidence_record`: exact cycle and current review paths after a complete check.
-  To extend a passed batch, add `extend_scope_reason` and keep every previous
-  page in the new cycle. It archives prior evidence and preserves findings and
-  attempt numbers. New or unchecked pages remain unknown; shrinking scope or
-  extending an unfinished batch is rejected. A new current cycle may replace
-  stale source bindings without restoring old source bytes.
+- `check`: run once per cycle for every native problem; add `"record":true`
+  once content and layout are settled so later attempts are held to those
+  constraints. `evidence_record` is retired and returns `status:"retired"`.
 - For default `per_page` delivery each page reviewer submits the final checks on its own candidate. The coordinator calls `page_assemble`, then `evidence_assembled(assembly,qa)` and reads `evidence_status`. Page previews and signed verdicts remain bound.
 - For delivery with a separate whole-deck review, freeze `require_final_review: true` at admission. Give the assembly receipt and the final
   `render.json` to the designated independent peer. After inspecting the
@@ -27,9 +24,8 @@ kernel-enforced page scopes unless the actual host supports and consumes them.
   that path for the native action. Give supplemental audits, reviewer
   observations and the human-readable report separate destinations. Use
   `help` with topic `evidence_assembled` for the deployed inputs.
-- `evidence_retarget`: revised delivery paths plus reason, preserving the same
-  task and all failure/stagnation history. Use this for obsolete output paths;
-  reinitialization is not a repair operation.
+- `evidence_retarget` is retired and returns `status:"retired"`; reinitialization
+  is not a repair operation.
 - `evidence_blocked` records an incomplete coordinator attempt when page admission has exhausted all ready work and each unresolved page has a verified independent blocker. Identical evidence retains its attempt number.
 - `evidence_status`: actual owner_agent; confirms whether the persisted runtime
   observer consumed the exact policy and evidence hashes.
@@ -59,7 +55,7 @@ or render bytes invalidate only that page. The record retains supplied reference
 requirements, so removing a design cannot silently bypass the check.
 
 For legacy cycles, run `compare_cycle` into a fresh directory and pass its manifest
-path as `comparisons` on `evidence_record`. This adds evidence without rebuilding
+path as `comparisons` on `review_pack`. This adds evidence without rebuilding
 the deck or rewriting its old receipt. `evidence_status.comparison_coverage` shows
 what remains. See [Rust runtime](rust-runtime.md) for the JSON schema.
 
@@ -94,7 +90,7 @@ findings in an explicit archive with the reason for migration. Do not delete
 history or rename a task just to reset stagnation. A genuinely new diagnostic
 method can be tested, with its result linked back to the unresolved defects.
 
-For new tasks that combine mechanical and independent visual verification, see [review lifecycle](review-lifecycle.md). Freeze the independent reviewer before work; preserve strict legacy policies. Register defects before edits, not only during final evidence_record.
+For new tasks that combine mechanical and independent visual verification, see [review lifecycle](review-lifecycle.md). Freeze the independent reviewer before work; preserve strict legacy policies. Register defects before edits, not only at the final check.
 
 ## Durable incomplete-evidence handoff
 

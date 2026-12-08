@@ -11,10 +11,10 @@
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::process::{ExitStatus, Stdio};
+use std::process::Stdio;
 use std::time::Duration;
 
-use eyre::{Result, bail};
+use eyre::Result;
 use serde::Serialize;
 use tokio::io::AsyncReadExt;
 use tokio::process::{Child, Command};
@@ -81,22 +81,24 @@ impl CliAgentCommandConfig {
     }
 
     fn validate(&self) -> Result<()> {
-        if self.program.as_os_str().is_empty() {
-            bail!("CLI-agent command program must not be empty");
-        }
-        if self.timeout.is_zero() {
-            bail!("CLI-agent command timeout must be greater than zero");
-        }
+        eyre::ensure!(
+            !self.program.as_os_str().is_empty(),
+            "CLI-agent command program must not be empty"
+        );
+        eyre::ensure!(
+            !self.timeout.is_zero(),
+            "CLI-agent command timeout must be greater than zero"
+        );
         for key in self.env.keys() {
-            if key.is_empty() || key.contains('=') || key.contains('\0') {
-                bail!("invalid CLI-agent environment variable name: {key:?}");
-            }
+            eyre::ensure!(
+                !key.is_empty() && !key.contains(['=', '\0']),
+                "invalid CLI-agent environment variable name: {key:?}"
+            );
         }
-        for arg in &self.args {
-            if arg.contains('\0') {
-                bail!("CLI-agent command arguments must not contain NUL bytes");
-            }
-        }
+        eyre::ensure!(
+            self.args.iter().all(|a| !a.contains('\0')),
+            "CLI-agent command arguments must not contain NUL bytes"
+        );
         Ok(())
     }
 }
@@ -203,10 +205,14 @@ impl CliAgentProcess {
             stdout_task: tokio::spawn(read_pipe(stdout)),
             stderr_task: tokio::spawn(read_pipe(stderr)),
             timeout: config.timeout,
-            declared_artifacts: resolve_declared_artifacts(
-                config.cwd.as_ref(),
-                config.declared_artifacts,
-            )?,
+            declared_artifacts: config
+                .declared_artifacts
+                .into_iter()
+                .map(|p| match (p.is_relative(), config.cwd.as_ref()) {
+                    (true, Some(cwd)) => cwd.join(p),
+                    _ => p,
+                })
+                .collect(),
             requested_stop: None,
         })
     }
@@ -230,7 +236,9 @@ impl CliAgentProcess {
         let termination = match (self.requested_stop, status) {
             (Some(RequestedStop::Cancelled), _) => CliAgentTermination::Cancelled,
             (Some(RequestedStop::Closed), _) => CliAgentTermination::Closed,
-            (None, Ok(Ok(status))) => exit_termination(status),
+            (None, Ok(Ok(status))) => CliAgentTermination::Exited {
+                code: status.code(),
+            },
             (None, Ok(Err(error))) => {
                 self.stdout_task.abort();
                 self.stderr_task.abort();
@@ -268,13 +276,10 @@ impl CliAgentProcess {
     }
 
     async fn kill_child(&mut self) -> Result<()> {
-        match self.child.id() {
-            Some(_) => {
-                self.child.kill().await?;
-            }
-            None => {
-                let _ = self.child.start_kill();
-            }
+        if self.child.id().is_some() {
+            self.child.kill().await?;
+        } else {
+            let _ = self.child.start_kill();
         }
         Ok(())
     }
@@ -283,28 +288,6 @@ impl CliAgentProcess {
 /// Spawn and wait for a CLI-agent command in one call.
 pub async fn run_cli_agent_command(config: CliAgentCommandConfig) -> Result<CliAgentRunResult> {
     CliAgentProcess::spawn(config)?.wait().await
-}
-
-fn exit_termination(status: ExitStatus) -> CliAgentTermination {
-    CliAgentTermination::Exited {
-        code: status.code(),
-    }
-}
-
-fn resolve_declared_artifacts(
-    cwd: Option<&PathBuf>,
-    declared_artifacts: Vec<PathBuf>,
-) -> Result<Vec<PathBuf>> {
-    Ok(declared_artifacts
-        .into_iter()
-        .map(|path| {
-            if path.is_relative() {
-                cwd.map(|cwd| cwd.join(&path)).unwrap_or(path)
-            } else {
-                path
-            }
-        })
-        .collect())
 }
 
 #[derive(Debug, Default)]

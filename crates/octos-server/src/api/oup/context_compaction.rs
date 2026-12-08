@@ -868,9 +868,9 @@ pub(super) fn appui_semantic_compact_policy(
     CompactContextPolicy {
         policy_id: "semantic-boundary-v1".to_owned(),
         trigger: trigger.into(),
-        // Reserve room for the summary itself. The newest user turn and any
+        // Reserve room for the summary itself. The newest user request and any
         // open tool interaction remain raw even if they exceed this soft tail
-        // target; ContextManager never splits those semantic blocks.
+        // target; a long turn's oldest closed tool blocks go to the summary.
         keep_recent_tokens: Some(budgets.semantic_target),
         target_tokens_after_compaction: Some(budgets.target_after),
         ..CompactContextPolicy::default()
@@ -925,27 +925,28 @@ pub(super) fn session_compaction_mode_str(
 /// summary errors, times out, or the runtime is unsupported — so it can never
 /// break a turn. Only invoked when the `--llm-compaction` serve flag is on
 /// (`AppState::llm_compaction`); the flag-off path calls the heuristic directly.
-/// Returns a plain `String` for the unchanged `compact_context`.
+/// Returns the summary and the LLM call's usage (zero for the heuristic).
 pub(super) fn appui_compaction_summary(
     llm_provider: &Arc<dyn octos_llm::LlmProvider>,
     frame: &crate::context_manager::PromptFrame,
     budget_tokens: u32,
-) -> String {
-    if let Some(summary) = octos_agent::compaction::llm_compaction_summary_with_budget(
+) -> (String, octos_llm::TokenUsage) {
+    let (summary, usage) = octos_agent::compaction::llm_compaction_summary_with_budget(
         llm_provider,
         &frame.messages,
         budget_tokens,
         std::time::Duration::from_secs(
             octos_agent::compaction::DEFAULT_LLM_COMPACTION_TIMEOUT_SECS,
         ),
-    ) {
-        return summary;
+    );
+    if let Some(summary) = summary {
+        return (summary, usage);
     }
     info!(
         compaction_path = "heuristic_fallback",
         budget_tokens, "LLM compaction unavailable, failed, timed out, or returned empty text"
     );
-    frame.compact_summary(budget_tokens)
+    (frame.compact_summary(budget_tokens), usage)
 }
 
 /// Route identity for the prompt-cache epoch: the `ProviderMetadata`
@@ -1025,7 +1026,7 @@ pub(super) fn appui_compact_context_if_over_threshold(
         return lifecycle_notifications;
     }
     let summary = if llm_compaction_enabled {
-        appui_compaction_summary(llm_provider, &summary_messages, summary_budget)
+        appui_compaction_summary(llm_provider, &summary_messages, summary_budget).0
     } else {
         summary_messages.compact_summary(summary_budget)
     };
@@ -1387,7 +1388,7 @@ pub(super) fn appui_force_compact_context(
         return Ok((lifecycle_notifications, result));
     }
     let summary = if llm_compaction_enabled {
-        appui_compaction_summary(llm_provider, &summary_messages, summary_budget)
+        appui_compaction_summary(llm_provider, &summary_messages, summary_budget).0
     } else {
         summary_messages.compact_summary(summary_budget)
     };
@@ -1686,6 +1687,8 @@ pub(super) struct AppUiPromptContextBridge {
     /// episode handoff after an installed compaction. `None` disables the
     /// handoff (child/spawn bridges, tests without memory).
     pub(super) episode_handoff: Option<crate::conversation_episode::BridgeMemoryContext>,
+    /// In-loop summary-call usage, until the agent counts it in the turn.
+    pub(super) compaction_usage: StdMutex<octos_llm::TokenUsage>,
 }
 
 impl AppUiPromptContextBridge {
@@ -1712,6 +1715,7 @@ impl AppUiPromptContextBridge {
             ephemeral_block: None,
             ephemeral_anchor: StdMutex::new(None),
             episode_handoff: None,
+            compaction_usage: StdMutex::default(),
         }
     }
 
@@ -1853,6 +1857,15 @@ impl AppUiPromptContextBridge {
 }
 
 impl PromptContextManager for AppUiPromptContextBridge {
+    fn take_compaction_usage(&self) -> octos_llm::TokenUsage {
+        std::mem::take(
+            &mut *self
+                .compaction_usage
+                .lock()
+                .unwrap_or_else(|error| error.into_inner()),
+        )
+    }
+
     fn prepare_prompt(
         &self,
         request: PromptContextRequest,
@@ -1980,7 +1993,16 @@ impl PromptContextManager for AppUiPromptContextBridge {
             } else {
                 let summary = match &self.llm_compaction_provider {
                     Some(provider) => {
-                        appui_compaction_summary(provider, &summary_messages, summary_budget)
+                        let (summary, usage) =
+                            appui_compaction_summary(provider, &summary_messages, summary_budget);
+                        octos_agent::compaction::add_token_usage(
+                            &mut self
+                                .compaction_usage
+                                .lock()
+                                .unwrap_or_else(|error| error.into_inner()),
+                            &usage,
+                        );
+                        summary
                     }
                     None => summary_messages.compact_summary(summary_budget),
                 };

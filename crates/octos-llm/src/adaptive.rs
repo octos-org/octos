@@ -124,8 +124,8 @@ impl Default for AutoEscalationConfig {
 
 /// Decision returned from [`AdaptiveRouter::record_turn_latency`].
 ///
-/// Callers that want to drive UI/queue-mode side effects (gateway "⚡"
-/// notification, `QueueMode::Speculative` flip) inspect this value;
+/// Callers that want to drive UI side effects (gateway "⚡"
+/// notification) inspect this value;
 /// callers that just want the router's own mode-flip behavior can ignore it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AutoEscalationDecision {

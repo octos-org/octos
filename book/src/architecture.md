@@ -420,11 +420,9 @@ pub struct PluginLoader;  // stateless, all methods are associated functions
 `create_bus() -> (AgentHandle, BusPublisher)` linked by mpsc channels (capacity 256). AgentHandle receives InboundMessage; BusPublisher dispatches OutboundMessage.
 
 **Queue Modes** (configured via `gateway.queue_mode`):
-- `Followup`: FIFO — process queued messages one at a time
-- `Collect` (default): Merge queued messages by session, concatenating content before processing
-- `Latest`: Keep only the latest queued message, discarding older ones (renamed from `Steer`; the `steer` serde alias keeps old configs parsing)
-- `Interrupt`: Cancel the in-flight turn and start a new one
-- `Speculative`: Run a parallel speculative turn while the in-flight one finishes
+- `Followup` (default): FIFO — process queued messages one at a time
+- `Latest`: Keep only the latest queued message, discarding older ones (the `steer` alias keeps old configs parsing)
+- Retired names still parse: `collect` and `speculative` load as `Followup`, `interrupt` loads as `Latest`
 
 ### Channel Trait
 
@@ -601,7 +599,7 @@ crates/
 - Prompt injection guard (`prompt_guard.rs`): 5 threat categories (SystemOverride, RoleConfusion, ToolCallInjection, SecretExtraction, InstructionInjection), 10 detection patterns. Sanitizes threats by wrapping in `[injection-blocked:...]`.
 
 ### Data Safety
-- Tool output sanitization (`sanitize.rs`): strips base64 data URIs, long hex strings (64+ chars), and **credential redaction** with 7 regex patterns covering OpenAI (`sk-...`), Anthropic (`sk-ant-...`), AWS (`AKIA...`), GitHub (`ghp_/gho_/ghs_/ghr_/github_pat_...`), GitLab (`glpat-...`), Bearer tokens, and generic `password`/`api_key` assignments
+- Tool output sanitization (`sanitize.rs`): strips base64 data URIs, long hex strings (64+ chars), and **credential redaction** through `octos_core::secret_redaction` in code-safe mode (`redact_secret_tokens_in_text`). It replaces with `[REDACTED]`: token shapes (OpenAI/Anthropic `sk-`, AWS `AKIA`/`ASIA` and secret keys, GitHub, GitLab, Slack, JWT), PEM private keys, URL passwords, cookies and `Authorization`/`Bearer` credentials. A `password`/`api_key`-style assignment is redacted when its value is a quoted literal or `NAME=value` env line of 8+ characters, or an unquoted value of 8+ characters that is all digits or mixes letters and digits; code such as `token: String` stays unchanged
 - UTF-8 safe truncation via `truncate_utf8()` across all tool outputs and email bodies
 - Session file collision prevention via percent-encoded filenames with hash suffix on truncation
 - Session files roll into 8 MiB segments and loads stop at `OCTOS_SESSION_LOAD_BUDGET_BYTES` (32 MiB), preventing OOM on oversized histories
@@ -655,7 +653,7 @@ Each profile has its own LLM provider, API keys, channels, data directory, and `
 - **Unit**: type serde round-trips, tool arg parsing, config validation, provider detection, tool policies, compaction, coalescing, BM25 scoring, L2 normalization, SSE parsing
 - **Adaptive routing**: Off/Hedge/Lane modes, circuit breaker, failover, scoring, metrics, provider racing (19 tests)
 - **Responsiveness**: baseline learning, degradation detection, recovery, threshold boundaries (8 tests)
-- **Queue modes**: Followup, Collect, Latest, Interrupt, Speculative overflow, auto-escalation/deescalation (9 tests)
+- **Queue modes**: Followup, Latest, auto-escalation/deescalation of hedge racing
 - **Session persistence**: JSONL storage, LRU eviction, fork, rewrite, timestamp sort, concurrent access (28 tests)
 - **Integration**: CLI commands, file tools, cron jobs, session forking, plugin loading
 - **Security**: sandbox path injection, env sanitization, SSRF blocking, symlink rejection (O_NOFOLLOW), private IP detection, dedup overflow, tool argument size limits, session segment rolling and load budget, circuit breaker threshold edge cases, MCP schema validation

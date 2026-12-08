@@ -34,6 +34,15 @@ runs `scripts/ci-budget-check.py`, which fails when:
   above 10;
 - `kept-tests` lists more than 30 tests.
 
+The same script keeps `crates/octos-kernel` (the agent loop) small and clean. It fails when:
+
+- the kernel depends on an octos crate other than `octos-core` and `octos-llm`;
+- its sources exceed 3,500 non-blank lines;
+- a kernel source line names a product concept (team, pptx, browser, voice,
+  autonomy, OUP, or an IM channel).
+
+Product features reach the loop through its `Tool`, `Hook` and `Extension` traits from the crates above it.
+
 `ci.yml` itself caps the jobs (`check`, `check-features` and `kept-tests` 10 minutes) and the kept tests' own run time at 180 seconds.
 
 A PR that changes `.github/workflows/` or the budget check must be authored by @BH3GEI or carry an APPROVED review

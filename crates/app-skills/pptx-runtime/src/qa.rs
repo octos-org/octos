@@ -750,6 +750,19 @@ pub fn assess(
     )
 }
 
+/// Written by `check` with `record:true`.
+pub const HISTORY: &str = ".octos/pptx-qa-contract.json";
+
+/// The constraints recorded by an earlier attempt. A later attempt may tighten
+/// them but cannot clear a failure by moving or deleting a recorded target.
+pub fn recorded_contract(ctx: &Context) -> Result<Value> {
+    Ok(if ctx.path(HISTORY)?.is_file() {
+        ctx.json(HISTORY)?["qa_contract"].clone()
+    } else {
+        Value::Null
+    })
+}
+
 pub fn check(ctx: &Context, r: &Value) -> Result<Value> {
     // There is no request-level pass override, tolerance override or ignore list.
     for key in [
@@ -766,12 +779,7 @@ pub fn check(ctx: &Context, r: &Value) -> Result<Value> {
             "qa_check does not accept {key} overrides"
         );
     }
-    let old = if ctx.path(".octos/pptx-evidence-history.json")?.is_file() {
-        ctx.json(".octos/pptx-evidence-history.json")?["qa_contract"].clone()
-    } else {
-        Value::Null
-    };
-    let report = evaluate(ctx, string(r, "cycle")?, &old)?;
+    let report = evaluate(ctx, string(r, "cycle")?, &recorded_contract(ctx)?)?;
     if let Some(path) = r["output"].as_str() {
         ctx.write_json(path, &report)?;
         Ok(

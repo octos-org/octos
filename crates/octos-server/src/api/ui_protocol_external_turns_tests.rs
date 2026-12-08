@@ -3,12 +3,9 @@
 use super::super::test_support::*;
 use super::*;
 
-/// A model that answers each prompt with `reply: <prompt>`; on `hold` it
-/// waits for `release` first. It records the prompts it saw and the tools it
-/// was offered.
+/// A model that answers each prompt with `reply: <prompt>` and records prompts.
 pub(crate) struct ScriptedLlm {
     pub(crate) prompts: StdMutex<Vec<String>>,
-    pub(crate) release: tokio::sync::Semaphore,
 }
 
 #[async_trait::async_trait]
@@ -24,10 +21,7 @@ impl octos_llm::LlmProvider for ScriptedLlm {
             .rfind(|m| m.role == MessageRole::User)
             .map_or_else(String::new, |m| m.content.clone());
         self.prompts.lock().unwrap().push(prompt.clone());
-        if prompt.contains("hold") {
-            self.release.acquire().await.unwrap().forget();
-        }
-        Ok(stub_reply(Some(&format!("reply: {prompt}")), Vec::new()))
+        Ok(stub_reply(Some(&format!("reply: {prompt}"))))
     }
     fn model_id(&self) -> &str {
         "external-turns-stub"
@@ -40,7 +34,6 @@ impl octos_llm::LlmProvider for ScriptedLlm {
 pub(crate) fn scripted() -> Arc<ScriptedLlm> {
     Arc::new(ScriptedLlm {
         prompts: StdMutex::default(),
-        release: tokio::sync::Semaphore::new(0),
     })
 }
 

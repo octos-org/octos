@@ -7,7 +7,7 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize};
+use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 use colored::Colorize;
@@ -429,7 +429,6 @@ pub(super) struct ProfileActorFactoryBuilder {
     pub(super) cron_service: Arc<CronService>,
     pub(super) tool_registry_factory: Arc<SnapshotToolRegistryFactory>,
     pub(super) pipeline_factory: Option<Arc<dyn PipelineToolFactory + Send + Sync>>,
-    pub(super) max_history: Arc<AtomicUsize>,
     pub(super) session_timeout_secs: u64,
     pub(super) shutdown: Arc<AtomicBool>,
     pub(super) cwd: PathBuf,
@@ -776,7 +775,6 @@ impl ProfileActorFactoryBuilder {
             cron_service: Some(self.cron_service.clone()),
             tool_registry_factory,
             pipeline_factory,
-            max_history: self.max_history.clone(),
             idle_timeout: Duration::from_secs(crate::session_actor::DEFAULT_IDLE_TIMEOUT_SECS),
             session_timeout: Duration::from_secs(self.session_timeout_secs),
             shutdown: self.shutdown.clone(),

@@ -36,11 +36,10 @@ struct Input {
     /// Research depth: 1=quick (single search), 2=standard (3 rounds), 3=thorough (5 rounds).
     #[serde(default = "default_depth")]
     depth: u8,
-    /// Synthesis LLM provider config injected by the host (S2 plumbing).
+    /// Synthesis LLM provider config injected by the host.
     ///
-    /// When present and complete, `resolve_synthesis_config` prefers this over
-    /// reading API keys from environment variables. This lets the host route
-    /// per-tenant or per-session credentials without requiring plist `EnvironmentVariables`.
+    /// Keeps per-tenant or per-session credentials in the host's typed config
+    /// instead of reading provider API keys from process environment variables.
     #[serde(default)]
     synthesis_config: Option<SynthesisConfig>,
     /// `report` (default): Markdown report in `output`. `items`: the
@@ -85,12 +84,10 @@ struct Input {
     render: Option<String>,
 }
 
-/// Synthesis LLM provider config passed by the host.
+/// Synthesis LLM provider config injected by the host.
 ///
-/// Mirrors the `(endpoint, api_key, model, provider)` quadruple that
-/// [`resolve_synthesis_config`] used to read from environment variables. All
-/// fields are required for the args path to take precedence — partial configs
-/// fall through to the env-var path so the operator can still set defaults.
+/// All four fields must be non-empty; partial or absent configs skip LLM
+/// synthesis and fall back to the raw report output.
 #[derive(Deserialize, Clone, Debug)]
 struct SynthesisConfig {
     /// OpenAI-compatible base URL, e.g. `https://api.deepseek.com/v1`.
@@ -2596,98 +2593,35 @@ enum SectionTag {
     Other,
 }
 
-/// Resolve synthesis provider config: prefer host-injected args over env.
+/// Resolve synthesis provider config from the host-injected struct.
 ///
-/// S2 plumbing: when the host populates `Input::synthesis_config`, we use it
-/// directly so secrets stay in the agent's typed config instead of operator
-/// plists. When it's missing or incomplete (any of the four fields blank), we
-/// fall back to environment variables in the legacy priority order. This
-/// preserves backward compat with operators who still set `DEEPSEEK_API_KEY`
-/// in the launchd plist.
-///
-/// Returns `(endpoint, api_key, model, provider)`.
+/// Returns `None` when `args_config` is absent or any required field is empty.
+/// Operators can still override the model id via `DEEP_SEARCH_SYNTHESIS_MODEL`.
 ///
 /// Tokens MUST NOT be logged. The function only emits a `provider` label on
 /// success so debugging the resolution path doesn't leak credentials.
 fn resolve_synthesis_config(
     args_config: Option<&SynthesisConfig>,
 ) -> Option<(String, String, String, String)> {
-    // Args path: take everything from the host-injected struct when all four
-    // fields are non-empty. Allow operators to still override the model via
-    // env even when the args path is used — keeps the
-    // `DEEP_SEARCH_SYNTHESIS_MODEL` knob meaningful.
-    if let Some(cfg) = args_config {
-        if !cfg.endpoint.is_empty()
-            && !cfg.api_key.is_empty()
-            && !cfg.model.is_empty()
-            && !cfg.provider.is_empty()
-        {
-            let model = std::env::var("DEEP_SEARCH_SYNTHESIS_MODEL")
-                .ok()
-                .filter(|m| !m.is_empty())
-                .unwrap_or_else(|| cfg.model.clone());
-            eprintln!("[synthesis] using host-injected provider: {}", cfg.provider);
-            return Some((
-                cfg.endpoint.clone(),
-                cfg.api_key.clone(),
-                model,
-                cfg.provider.clone(),
-            ));
-        }
+    let cfg = args_config?;
+    if cfg.endpoint.is_empty()
+        || cfg.api_key.is_empty()
+        || cfg.model.is_empty()
+        || cfg.provider.is_empty()
+    {
+        return None;
     }
-
-    // Env path: legacy fallback for operators who haven't migrated to S2.
-    let model_override = std::env::var("DEEP_SEARCH_SYNTHESIS_MODEL").ok();
-
-    let configs: &[(&str, &str, &str, &str)] = &[
-        (
-            "DEEPSEEK_API_KEY",
-            "https://api.deepseek.com/v1",
-            "deepseek-chat",
-            "deepseek",
-        ),
-        (
-            "KIMI_API_KEY",
-            "https://api.moonshot.ai/v1",
-            "kimi-2.5",
-            "moonshot",
-        ),
-        (
-            "DASHSCOPE_API_KEY",
-            "https://dashscope.aliyuncs.com/compatible-mode/v1",
-            "qwen-plus",
-            "dashscope",
-        ),
-        (
-            "OPENAI_API_KEY",
-            "https://api.openai.com/v1",
-            "gpt-4o-mini",
-            "openai",
-        ),
-        (
-            "GEMINI_API_KEY",
-            "https://generativelanguage.googleapis.com/v1beta/openai",
-            "gemini-2.0-flash",
-            "google",
-        ),
-        (
-            "ANTHROPIC_API_KEY",
-            "https://api.anthropic.com/v1",
-            "claude-3-5-haiku-20241022",
-            "anthropic",
-        ),
-    ];
-    for &(env_var, endpoint, default_model, provider) in configs {
-        if let Ok(key) = std::env::var(env_var) {
-            if !key.is_empty() {
-                let model = model_override
-                    .clone()
-                    .unwrap_or_else(|| default_model.to_string());
-                return Some((endpoint.to_string(), key, model, provider.to_string()));
-            }
-        }
-    }
-    None
+    let model = std::env::var("DEEP_SEARCH_SYNTHESIS_MODEL")
+        .ok()
+        .filter(|m| !m.is_empty())
+        .unwrap_or_else(|| cfg.model.clone());
+    eprintln!("[synthesis] using host-injected provider: {}", cfg.provider);
+    Some((
+        cfg.endpoint.clone(),
+        cfg.api_key.clone(),
+        model,
+        cfg.provider.clone(),
+    ))
 }
 
 /// Project a USD cost from token counts. Conservative estimate for the

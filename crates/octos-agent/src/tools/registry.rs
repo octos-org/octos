@@ -1820,6 +1820,76 @@ impl ToolRegistry {
         Self::with_builtins_and_permissions(cwd, sandbox, permissions)
     }
 
+    /// Register the cwd-bound tools (and the dynamic-discovery tools that
+    /// must follow them) for `cwd`. Shared by `with_builtins_and_permissions`
+    /// and the rebind path, which re-registers cwd-bound tools with the new
+    /// workspace.
+    fn register_cwd_bound_tools(
+        &mut self,
+        cwd: &Path,
+        sandbox: Arc<dyn Sandbox>,
+        permissions: EffectivePermissions,
+        register_watch_external: Option<bool>,
+        register_cargo_fetch: bool,
+    ) {
+        self.workspace_root = Some(cwd.to_path_buf());
+        // #1607: store the session sandbox so the Agent-internal project-root
+        // validator path can confine command validators to it (see
+        // `Self::sandbox`). Kept in lockstep with the shell/exec/bash tools
+        // registered just below.
+        self.sandbox = sandbox.clone();
+        self.effective_permissions = Some(Arc::new(permissions));
+        if let Some(spawn_only) = register_watch_external {
+            self.register(
+                WatchExternalJobTool::new(cwd).with_filesystem_scope(permissions.filesystem_scope),
+            );
+            if spawn_only {
+                self.mark_spawn_only(
+                    "watch_external_job",
+                    Some(super::watch_external_job::START_MESSAGE.into()),
+                );
+            }
+        }
+        self.register(
+            ShellTool::new(cwd)
+                .with_shared_sandbox(sandbox.clone())
+                .with_policy(permissions.shell_command_policy())
+                .with_approval_policy(permissions.approval_policy),
+        );
+        self.register_exec_tools(cwd, sandbox, permissions);
+        self.register_file_tools(cwd, permissions);
+        if register_cargo_fetch {
+            self.register(
+                CargoFetchTool::new(cwd)
+                    .with_filesystem_scope(permissions.filesystem_scope)
+                    .with_file_access(permissions.file_access)
+                    .with_registry_credentials(permissions.permission_profile.is_dangerous()),
+            );
+        }
+        // `check` re-binds to the session sandbox stored just above, in
+        // lockstep with the shell/exec/bash registrations.
+        self.register_workspace_tools(cwd);
+        // #972 / M14-B P1: `view_image`, `tool_search`, `tool_suggest`.
+        //
+        // `view_image` inherits the workspace filesystem scope so it can only
+        // read images inside the active project.
+        self.register(ViewImageTool::new(cwd).with_filesystem_scope(permissions.filesystem_scope));
+        // `view_video`: the same scope rules, for the models that take video.
+        self.register(
+            super::coding_tools::ViewVideoTool::new(cwd)
+                .with_filesystem_scope(permissions.filesystem_scope),
+        );
+        // #1148 codex P2: pass the LIVE shared catalog cell instead
+        // of a frozen Vec snapshot. The registry refreshes the cell
+        // on every mutation via `refresh_live_catalog` (called from
+        // `invalidate_cache` / `invalidate_cache_shared`), so the
+        // discovery surface reflects post-builtin registrations
+        // (chat/gateway/profile setup, MCP/plugin/pipeline/memory).
+        let catalog_cell = self.live_catalog_handle();
+        self.register(ToolSearchTool::new(catalog_cell.clone()));
+        self.register(ToolSuggestTool::new(catalog_cell));
+    }
+
     /// Create a registry with built-in tools under explicit runtime permissions.
     pub fn with_builtins_and_permissions(
         cwd: impl AsRef<Path>,
@@ -1828,28 +1898,7 @@ impl ToolRegistry {
     ) -> Self {
         let cwd = cwd.as_ref();
         let mut registry = Self::new();
-        registry.workspace_root = Some(cwd.to_path_buf());
-        let sandbox: Arc<dyn Sandbox> = Arc::from(sandbox);
-        // #1607: store the session sandbox so the Agent-internal project-root
-        // validator path can confine command validators to it (see
-        // `Self::sandbox`). Kept in lockstep with the shell/exec/bash tools
-        // registered just below.
-        registry.sandbox = sandbox.clone();
-        registry.effective_permissions = Some(Arc::new(permissions));
-        registry.register(
-            ShellTool::new(cwd)
-                .with_shared_sandbox(sandbox.clone())
-                .with_policy(permissions.shell_command_policy())
-                .with_approval_policy(permissions.approval_policy),
-        );
-        registry.register_exec_tools(cwd, sandbox, permissions);
-        registry.register(
-            WatchExternalJobTool::new(cwd).with_filesystem_scope(permissions.filesystem_scope),
-        );
-        registry.mark_spawn_only(
-            "watch_external_job",
-            Some(super::watch_external_job::START_MESSAGE.into()),
-        );
+        registry.register_cwd_bound_tools(cwd, Arc::from(sandbox), permissions, Some(true), true);
         registry.register(UpdatePlanTool);
         registry.register(RequestUserInputTool);
         // UPCR-2026-023: structured AskUserQuestion. The synchronous,
@@ -1866,37 +1915,9 @@ impl ToolRegistry {
         registry.register(ResumeAgentTool);
         registry.register(WaitAgentTool);
         registry.register(CloseAgentTool);
-        registry.register_file_tools(cwd, permissions);
         registry.register(WebSearchTool::new());
         registry.register(WebFetchTool::new());
-        registry.register(
-            CargoFetchTool::new(cwd)
-                .with_filesystem_scope(permissions.filesystem_scope)
-                .with_file_access(permissions.file_access)
-                .with_registry_credentials(permissions.permission_profile.is_dangerous()),
-        );
         registry.register(BrowserTool::new());
-        registry.register_workspace_tools(cwd);
-        // #972 / M14-B P1: `view_image`, `tool_search`, `tool_suggest`.
-        //
-        // `view_image` inherits the workspace filesystem scope so it can only
-        // read images inside the active project.
-        registry
-            .register(ViewImageTool::new(cwd).with_filesystem_scope(permissions.filesystem_scope));
-        // `view_video`: the same scope rules, for the models that take video.
-        registry.register(
-            super::coding_tools::ViewVideoTool::new(cwd)
-                .with_filesystem_scope(permissions.filesystem_scope),
-        );
-        // #1148 codex P2: pass the LIVE shared catalog cell instead
-        // of a frozen Vec snapshot. The registry refreshes the cell
-        // on every mutation via `refresh_live_catalog` (called from
-        // `invalidate_cache` / `invalidate_cache_shared`), so the
-        // discovery surface reflects post-builtin registrations
-        // (chat/gateway/profile setup, MCP/plugin/pipeline/memory).
-        let catalog_cell = registry.live_catalog_handle();
-        registry.register(ToolSearchTool::new(catalog_cell.clone()));
-        registry.register(ToolSuggestTool::new(catalog_cell));
         // #1149 / M14-B P2: register the canonical Codex
         // `image_generation` entry. It currently returns a typed
         // `coding_tool_unsupported` envelope because no native or
@@ -2030,59 +2051,27 @@ impl ToolRegistry {
         let mut exclude: Vec<&str> = Self::CWD_BOUND_TOOLS.to_vec();
         exclude.extend_from_slice(&["tool_search", "tool_suggest"]);
         let mut registry = self.snapshot_excluding(&exclude);
-        registry.workspace_root = Some(cwd.to_path_buf());
-        let sandbox: Arc<dyn Sandbox> = Arc::from(sandbox);
-        // #1607: store the sandbox for the rebound cwd (overwriting the
+        let watch_external = self
+            .get("watch_external_job")
+            .map(|_| self.is_spawn_only("watch_external_job"));
+        let cargo_fetch = self.get("cargo_fetch").is_some();
+        // #1607: this stores the sandbox for the rebound cwd (overwriting the
         // parent's, carried by `snapshot_excluding`) so the project-root
         // validator path confines command validators to the same sandbox as
-        // the shell/exec/bash tools re-registered just below.
-        registry.sandbox = sandbox.clone();
-        registry.effective_permissions = Some(Arc::new(permissions));
-        // Re-register cwd-bound tools with the new workspace
-        if self.get("watch_external_job").is_some() {
-            registry.register(
-                WatchExternalJobTool::new(cwd).with_filesystem_scope(permissions.filesystem_scope),
-            );
-            if self.is_spawn_only("watch_external_job") {
-                registry.mark_spawn_only(
-                    "watch_external_job",
-                    Some(super::watch_external_job::START_MESSAGE.into()),
-                );
-            }
-        }
-        registry.register(
-            ShellTool::new(cwd)
-                .with_shared_sandbox(sandbox.clone())
-                .with_policy(permissions.shell_command_policy())
-                .with_approval_policy(permissions.approval_policy),
-        );
-        registry.register_exec_tools(cwd, sandbox, permissions);
-        registry.register_file_tools(cwd, permissions);
-        if self.get("cargo_fetch").is_some() {
-            registry.register(
-                CargoFetchTool::new(cwd)
-                    .with_filesystem_scope(permissions.filesystem_scope)
-                    .with_file_access(permissions.file_access)
-                    .with_registry_credentials(permissions.permission_profile.is_dangerous()),
-            );
-        }
-        // `check` re-binds to the NEW session sandbox stored just above, in
-        // lockstep with the shell/exec/bash re-registrations.
-        registry.register_workspace_tools(cwd);
+        // the shell/exec/bash tools re-registered with it.
+        //
+        // Re-register cwd-bound tools with the new workspace.
         // #972 / M14-B P1: re-register cwd-bound `view_image` and refresh the
         // dynamic-discovery catalog so `tool_search` / `tool_suggest` reflect
         // the rebound workspace's tool surface.
-        registry
-            .register(ViewImageTool::new(cwd).with_filesystem_scope(permissions.filesystem_scope));
-        // `view_video`: the same scope rules, for the models that take video.
-        registry.register(
-            super::coding_tools::ViewVideoTool::new(cwd)
-                .with_filesystem_scope(permissions.filesystem_scope),
-        );
         // #1148 codex P2: live shared catalog cell — see `with_builtins`.
-        let catalog_cell = registry.live_catalog_handle();
-        registry.register(ToolSearchTool::new(catalog_cell.clone()));
-        registry.register(ToolSuggestTool::new(catalog_cell));
+        registry.register_cwd_bound_tools(
+            cwd,
+            Arc::from(sandbox),
+            permissions,
+            watch_external,
+            cargo_fetch,
+        );
         registry.refresh_live_catalog();
         // yolo GAP #2: plugin tools are carried across the snapshot unchanged,
         // so thread the session approval context into them here — the same

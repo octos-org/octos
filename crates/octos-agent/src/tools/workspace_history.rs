@@ -78,20 +78,59 @@ fn resolve_workspace_git_root(base_dir: &Path, project_path: &str) -> Result<Pat
     ))
 }
 
-// ── workspace_log ──────────────────────────────────────────────────
-
-/// Tool: view git commit history for a workspace project.
-pub struct WorkspaceLogTool {
-    base_dir: PathBuf,
-}
-
-impl WorkspaceLogTool {
-    pub fn new(base_dir: impl Into<PathBuf>) -> Self {
-        Self {
-            base_dir: base_dir.into(),
-        }
+fn run_workspace_git(
+    base_dir: &Path,
+    project: &str,
+    args: &[&str],
+    subcmd: &str,
+    empty_fallback: Option<&str>,
+) -> ToolResult {
+    let repo_root = match resolve_workspace_git_root(base_dir, project) {
+        Ok(r) => r,
+        Err(e) => return ToolResult::fail(e.to_string()),
+    };
+    let mut output = match run_git(&repo_root, args) {
+        Ok(o) => o,
+        Err(e) => return ToolResult::fail(format!("git {subcmd} failed: {e}")),
+    };
+    if output.is_empty()
+        && let Some(fallback) = empty_fallback
+    {
+        output = fallback.to_string();
     }
+    octos_core::truncate_utf8(&mut output, MAX_OUTPUT, "\n... (truncated)");
+    ToolResult::ok(output)
 }
+
+macro_rules! workspace_git_tool_struct {
+    ($($(#[$meta:meta])* $name:ident),+ $(,)?) => {
+        $(
+            $(#[$meta])*
+            pub struct $name {
+                base_dir: PathBuf,
+            }
+
+            impl $name {
+                pub fn new(base_dir: impl Into<PathBuf>) -> Self {
+                    Self {
+                        base_dir: base_dir.into(),
+                    }
+                }
+            }
+        )+
+    };
+}
+
+workspace_git_tool_struct!(
+    /// Tool: view git commit history for a workspace project.
+    WorkspaceLogTool,
+    /// Tool: read a file at a specific commit in workspace git history.
+    WorkspaceShowTool,
+    /// Tool: show what changed between two commits for a file.
+    WorkspaceDiffTool,
+);
+
+// ── workspace_log ──────────────────────────────────────────────────
 
 #[derive(Debug, Deserialize)]
 struct WorkspaceLogInput {
@@ -141,46 +180,18 @@ impl Tool for WorkspaceLogTool {
         let input: WorkspaceLogInput =
             serde_json::from_value(args.clone()).wrap_err("invalid workspace_log input")?;
 
-        let repo_root = match resolve_workspace_git_root(&self.base_dir, &input.project) {
-            Ok(r) => r,
-            Err(e) => {
-                return Ok(ToolResult::fail(e.to_string()));
-            }
-        };
-
         let limit_str = input.limit.min(100).to_string();
-        let mut output = match run_git(&repo_root, &["log", "--oneline", "--all", "-n", &limit_str])
-        {
-            Ok(o) => o,
-            Err(e) => {
-                return Ok(ToolResult::fail(format!("git log failed: {e}")));
-            }
-        };
-
-        if output.is_empty() {
-            output = "(no commits yet)".to_string();
-        }
-
-        octos_core::truncate_utf8(&mut output, MAX_OUTPUT, "\n... (truncated)");
-
-        Ok(ToolResult::ok(output))
+        Ok(run_workspace_git(
+            &self.base_dir,
+            &input.project,
+            &["log", "--oneline", "--all", "-n", &limit_str],
+            "log",
+            Some("(no commits yet)"),
+        ))
     }
 }
 
 // ── workspace_show ─────────────────────────────────────────────────
-
-/// Tool: read a file at a specific commit in workspace git history.
-pub struct WorkspaceShowTool {
-    base_dir: PathBuf,
-}
-
-impl WorkspaceShowTool {
-    pub fn new(base_dir: impl Into<PathBuf>) -> Self {
-        Self {
-            base_dir: base_dir.into(),
-        }
-    }
-}
 
 #[derive(Debug, Deserialize)]
 struct WorkspaceShowInput {
@@ -248,41 +259,18 @@ impl Tool for WorkspaceShowTool {
             return Ok(ToolResult::fail("path traversal not allowed"));
         }
 
-        let repo_root = match resolve_workspace_git_root(&self.base_dir, &input.project) {
-            Ok(r) => r,
-            Err(e) => {
-                return Ok(ToolResult::fail(e.to_string()));
-            }
-        };
-
         let ref_spec = format!("{}:{}", input.commit, input.file);
-        let mut output = match run_git(&repo_root, &["show", &ref_spec]) {
-            Ok(o) => o,
-            Err(e) => {
-                return Ok(ToolResult::fail(format!("git show failed: {e}")));
-            }
-        };
-
-        octos_core::truncate_utf8(&mut output, MAX_OUTPUT, "\n... (truncated)");
-
-        Ok(ToolResult::ok(output))
+        Ok(run_workspace_git(
+            &self.base_dir,
+            &input.project,
+            &["show", &ref_spec],
+            "show",
+            None,
+        ))
     }
 }
 
 // ── workspace_diff ─────────────────────────────────────────────────
-
-/// Tool: show what changed between two commits for a file.
-pub struct WorkspaceDiffTool {
-    base_dir: PathBuf,
-}
-
-impl WorkspaceDiffTool {
-    pub fn new(base_dir: impl Into<PathBuf>) -> Self {
-        Self {
-            base_dir: base_dir.into(),
-        }
-    }
-}
 
 #[derive(Debug, Deserialize)]
 struct WorkspaceDiffInput {
@@ -361,32 +349,17 @@ impl Tool for WorkspaceDiffTool {
             }
         }
 
-        let repo_root = match resolve_workspace_git_root(&self.base_dir, &input.project) {
-            Ok(r) => r,
-            Err(e) => {
-                return Ok(ToolResult::fail(e.to_string()));
-            }
-        };
-
         let range = format!("{}..{}", input.from_commit, input.to_commit);
         let mut git_args = vec!["diff", &range, "--"];
         if let Some(ref f) = input.file {
             git_args.push(f);
         }
-
-        let mut output = match run_git(&repo_root, &git_args) {
-            Ok(o) => o,
-            Err(e) => {
-                return Ok(ToolResult::fail(format!("git diff failed: {e}")));
-            }
-        };
-
-        if output.is_empty() {
-            output = "(no changes between these commits)".to_string();
-        }
-
-        octos_core::truncate_utf8(&mut output, MAX_OUTPUT, "\n... (truncated)");
-
-        Ok(ToolResult::ok(output))
+        Ok(run_workspace_git(
+            &self.base_dir,
+            &input.project,
+            &git_args,
+            "diff",
+            Some("(no changes between these commits)"),
+        ))
     }
 }

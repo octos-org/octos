@@ -199,133 +199,106 @@ impl PersonaService {
             conversations.len()
         );
 
-        let user_content = format!("{META_PROMPT}\n\nRecent conversations:\n\n{conversations}");
-
         let messages = vec![
             Message::system("You are a communication style analyzer. Output only bullet points."),
-            Message::user(user_content),
+            Message::user(format!(
+                "{META_PROMPT}\n\nRecent conversations:\n\n{conversations}"
+            )),
         ];
-
-        let config = one_shot_chat_config(1024, 0.7);
-
-        match self.llm.chat(&messages, &[], &config).await {
-            Ok(response) => {
-                let persona = response.content.unwrap_or_default().trim().to_string();
-                if persona.is_empty() {
-                    warn!("LLM returned empty persona");
-                    return None;
-                }
-
-                // Write to persona.md
-                let path = self.data_dir.join("persona.md");
-                if let Err(e) = tokio::fs::write(&path, &persona).await {
-                    warn!("failed to write persona.md: {e}");
-                    return None;
-                }
-
-                info!("persona updated ({} chars)", persona.len());
-                Some(persona)
-            }
+        let response = match self
+            .llm
+            .chat(&messages, &[], &one_shot_chat_config(1024, 0.7))
+            .await
+        {
+            Ok(r) => r,
             Err(e) => {
                 warn!("persona generation LLM call failed: {e}");
-                None
+                return None;
             }
+        };
+        let persona = response.content.unwrap_or_default().trim().to_string();
+        if persona.is_empty() {
+            warn!("LLM returned empty persona");
+            return None;
         }
+        // Write to persona.md
+        if let Err(e) = tokio::fs::write(self.data_dir.join("persona.md"), &persona).await {
+            warn!("failed to write persona.md: {e}");
+            return None;
+        }
+        info!("persona updated ({} chars)", persona.len());
+        Some(persona)
     }
 
     /// Collect recent user/assistant messages by reading session JSONL files directly.
     /// Uses spawn_blocking to avoid blocking the tokio runtime with file I/O.
     async fn collect_recent_conversations(&self) -> String {
         let sessions_dir = self.data_dir.join("sessions");
-
-        let result = tokio::task::spawn_blocking(move || {
-            Self::collect_conversations_blocking(&sessions_dir)
-        })
-        .await;
-
-        match result {
-            Ok(s) => s,
-            Err(e) => {
+        tokio::task::spawn_blocking(move || Self::collect_conversations_blocking(&sessions_dir))
+            .await
+            .unwrap_or_else(|e| {
                 warn!("persona conversation collection failed: {e}");
                 String::new()
-            }
-        }
+            })
     }
 
     /// Blocking implementation of conversation collection.
     fn collect_conversations_blocking(sessions_dir: &Path) -> String {
-        let entries = match std::fs::read_dir(sessions_dir) {
-            Ok(e) => e,
-            Err(_) => return String::new(),
+        let Ok(entries) = std::fs::read_dir(sessions_dir) else {
+            return String::new();
         };
-
         let mut out = String::new();
         let mut total = 0usize;
 
         for entry in entries.flatten() {
             let path = entry.path();
-            if path.extension().and_then(|e| e.to_str()) != Some("jsonl") {
+            // Skip non-JSONL and oversized files
+            if path.extension().and_then(|e| e.to_str()) != Some("jsonl")
+                || path.metadata().map_or(true, |m| m.len() > 10 * 1024 * 1024)
+            {
                 continue;
             }
-
-            // Skip oversized files
-            let meta = match path.metadata() {
-                Ok(m) => m,
-                Err(_) => continue,
-            };
-            if meta.len() > 10 * 1024 * 1024 {
+            let Ok(content) = std::fs::read_to_string(&path) else {
                 continue;
-            }
-
-            let content = match std::fs::read_to_string(&path) {
-                Ok(c) => c,
-                Err(_) => continue,
             };
-
             // Parse last N messages from JSONL (skip header line) using a
             // bounded ring buffer so large transcripts don't allocate a full
             // `Vec<&str>` of every line.
-            let mut tail: std::collections::VecDeque<&str> =
-                std::collections::VecDeque::with_capacity(MAX_MSGS_PER_SESSION);
+            let mut tail = std::collections::VecDeque::with_capacity(MAX_MSGS_PER_SESSION);
             for line in content.lines().skip(1) {
                 if tail.len() == MAX_MSGS_PER_SESSION {
                     tail.pop_front();
                 }
                 tail.push_back(line);
             }
-
             for line in tail {
                 let Ok(val) = serde_json::from_str::<serde_json::Value>(line) else {
                     continue;
                 };
-                let role_label = match val.get("role").and_then(|r| r.as_str()).unwrap_or("") {
-                    "user" => "User",
-                    "assistant" => "Assistant",
+                let role_label = match val.get("role").and_then(|r| r.as_str()) {
+                    Some("user") => "User",
+                    Some("assistant") => "Assistant",
                     _ => continue,
                 };
                 let msg_content = val.get("content").and_then(|c| c.as_str()).unwrap_or("");
                 if msg_content.trim().is_empty() {
                     continue;
                 }
-
                 out.push_str(role_label);
                 out.push_str(": ");
                 if msg_content.len() > 500 {
-                    let end = msg_content.floor_char_boundary(500);
-                    out.push_str(&msg_content[..end]);
+                    out.push_str(&msg_content[..msg_content.floor_char_boundary(500)]);
                     out.push_str("...");
                 } else {
                     out.push_str(msg_content);
                 }
                 out.push_str("\n\n");
-
                 total += 1;
                 if total >= MAX_TOTAL_MSGS {
                     return out;
                 }
             }
         }
-
         out
     }
 
@@ -333,65 +306,59 @@ impl PersonaService {
     /// Writes to `status_words.json` and returns the word list.
     async fn generate_status_words(&self) -> Option<Vec<String>> {
         info!("generating status words...");
-
         let messages = vec![
             Message::system("You generate JSON arrays. Output only valid JSON, no explanation."),
             Message::user(STATUS_WORDS_META_PROMPT),
         ];
-
-        let config = one_shot_chat_config(2048, 0.9);
-
-        match self.llm.chat(&messages, &[], &config).await {
-            Ok(response) => {
-                let raw = response.content.unwrap_or_default();
-                // Extract JSON array from response (may have markdown fences)
-                let json_str = extract_json_array(&raw)?;
-                let words: Vec<String> = match serde_json::from_str(&json_str) {
-                    Ok(w) => w,
-                    Err(e) => {
-                        warn!("failed to parse status words JSON: {e}");
-                        return None;
-                    }
-                };
-
-                if words.is_empty() {
-                    warn!("LLM returned empty status words");
-                    return None;
-                }
-
-                // Write to status_words.json
-                let path = self.data_dir.join("status_words.json");
-                let json = serde_json::to_string_pretty(&words).unwrap_or_default();
-                if let Err(e) = tokio::fs::write(&path, &json).await {
-                    warn!("failed to write status_words.json: {e}");
-                    return None;
-                }
-
-                info!("status words updated ({} words)", words.len());
-                Some(words)
-            }
+        let response = match self
+            .llm
+            .chat(&messages, &[], &one_shot_chat_config(2048, 0.9))
+            .await
+        {
+            Ok(r) => r,
             Err(e) => {
                 warn!("status words LLM call failed: {e}");
-                None
+                return None;
             }
+        };
+        let raw = response.content.unwrap_or_default();
+        // Extract JSON array from response (may have markdown fences)
+        let json_str = extract_json_array(&raw)?;
+        let words: Vec<String> = match serde_json::from_str(json_str) {
+            Ok(w) => w,
+            Err(e) => {
+                warn!("failed to parse status words JSON: {e}");
+                return None;
+            }
+        };
+        if words.is_empty() {
+            warn!("LLM returned empty status words");
+            return None;
         }
+        let json = serde_json::to_string_pretty(&words).unwrap_or_default();
+        // Write to status_words.json
+        if let Err(e) = tokio::fs::write(self.data_dir.join("status_words.json"), &json).await {
+            warn!("failed to write status_words.json: {e}");
+            return None;
+        }
+        info!("status words updated ({} words)", words.len());
+        Some(words)
     }
 
     /// Read an existing persona.md file (for startup injection).
     pub fn read_persona(data_dir: &Path) -> Option<String> {
-        let path = data_dir.join("persona.md");
-        match std::fs::read_to_string(&path) {
-            Ok(content) if !content.trim().is_empty() => Some(content.trim().to_string()),
-            _ => None,
-        }
+        std::fs::read_to_string(data_dir.join("persona.md"))
+            .ok()
+            .map(|c| c.trim().to_string())
+            .filter(|c| !c.is_empty())
     }
 
     /// Read existing status words from `status_words.json`, falling back to defaults.
     pub fn read_status_words(data_dir: &Path) -> Vec<String> {
         std::fs::read_to_string(data_dir.join("status_words.json"))
             .ok()
-            .and_then(|content| serde_json::from_str::<Vec<String>>(&content).ok())
-            .filter(|words| !words.is_empty())
+            .and_then(|c| serde_json::from_str::<Vec<String>>(&c).ok())
+            .filter(|w| !w.is_empty())
             .unwrap_or_else(|| {
                 DEFAULT_STATUS_WORDS
                     .iter()
@@ -402,19 +369,13 @@ impl PersonaService {
 }
 
 /// Extract a JSON array from text that may contain markdown fences or preamble.
-fn extract_json_array(s: &str) -> Option<String> {
+fn extract_json_array(s: &str) -> Option<&str> {
     let trimmed = s.trim();
     // Try direct parse first
     if trimmed.starts_with('[') {
-        return Some(trimmed.to_string());
+        return Some(trimmed);
     }
-    // Look for ```json ... ``` fences
-    if let Some(start) = trimmed.find('[') {
-        if let Some(end) = trimmed.rfind(']') {
-            if end > start {
-                return Some(trimmed[start..=end].to_string());
-            }
-        }
-    }
-    None
+    // Look for ```json ... ``` fences (or any text around the array)
+    let (start, end) = (trimmed.find('[')?, trimmed.rfind(']')?);
+    (end > start).then(|| &trimmed[start..=end])
 }

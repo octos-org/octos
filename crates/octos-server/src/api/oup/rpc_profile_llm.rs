@@ -2,6 +2,141 @@
 
 use super::*;
 
+/// Whether this server can accept authenticated-admin onboarding on a
+/// standalone (`DeploymentMode::Local`) deployment without `--solo`
+/// (e.g. behind an nginx/Docker same-origin reverse proxy, N190).
+pub(super) fn supports_admin_local_onboarding(state: &AppState) -> bool {
+    state.deployment_mode == crate::config::DeploymentMode::Local
+        && state.profile_store.is_some()
+        && state.user_store.is_some()
+        && state.host_managed.is_none()
+        && crate::runtime::host_scope::profile().is_none()
+}
+
+pub(super) fn is_authenticated_admin_identity(
+    state: &AppState,
+    identity: Option<&AuthIdentity>,
+) -> bool {
+    match identity {
+        Some(AuthIdentity::Admin) => true,
+        Some(AuthIdentity::User {
+            id,
+            role: crate::user_store::UserRole::Admin,
+            ..
+        }) => state
+            .user_store
+            .as_ref()
+            .and_then(|store| store.get(id).ok().flatten())
+            .is_none_or(|user| user.role == crate::user_store::UserRole::Admin),
+        _ => false,
+    }
+}
+
+pub(super) fn supports_profile_onboarding_for_connection(
+    state: &AppState,
+    connection_identity: Option<&AuthIdentity>,
+    connection_is_external: bool,
+    session_ingress: bool,
+) -> bool {
+    if supports_local_solo_profile_create(state) {
+        return true;
+    }
+    !connection_is_external
+        && !session_ingress
+        && supports_admin_local_onboarding(state)
+        && is_authenticated_admin_identity(state, connection_identity)
+}
+
+/// Gate `profile/llm/{upsert,test,select,delete,fetch_models}` and compute the
+/// effective profile scope:
+/// - `--stdio` or `--solo`: allowed with existing `connection_profile_id`.
+/// - Authenticated admin (`AuthIdentity::Admin` or live `UserRole::Admin`, not
+///   external/ingress): allowed across profiles (`None`, still subject to
+///   `host_scope`), so an admin user session can onboard a freshly created
+///   profile.
+/// - Unauthenticated or non-admin on a non-solo server: rejected with
+///   `permission_denied` so the solo security boundary is never relaxed.
+pub(super) fn authorize_profile_llm_mutation<'a>(
+    state: &AppState,
+    method: &str,
+    connection_identity: Option<&AuthIdentity>,
+    connection_profile_id: Option<&'a str>,
+    connection_is_external: bool,
+    session_ingress: bool,
+    stdio_transport: bool,
+) -> Result<Option<&'a str>, RpcError> {
+    if stdio_transport || supports_local_solo_profile_create(state) {
+        return Ok(connection_profile_id);
+    }
+    if !connection_is_external
+        && !session_ingress
+        && is_authenticated_admin_identity(state, connection_identity)
+    {
+        return Ok(None);
+    }
+    Err(RpcError::permission_denied(format!(
+        "{method} requires local solo mode or an authenticated admin"
+    ))
+    .with_data(json!({
+        "kind": "profile_llm_admin_required",
+        "recoverable": true,
+    })))
+}
+
+pub(super) fn create_or_get_local_profile_for_connection(
+    state: &AppState,
+    connection_identity: Option<&AuthIdentity>,
+    connection_is_external: bool,
+    session_ingress: bool,
+    params: octos_ui_protocol::ui_protocol::ProfileLocalCreateParams,
+) -> Result<octos_ui_protocol::ui_protocol::ProfileLocalCreateResult, RpcError> {
+    if !supports_profile_onboarding_for_connection(
+        state,
+        connection_identity,
+        connection_is_external,
+        session_ingress,
+    ) {
+        return Err(local_profile_permission_error(
+            "profile_local_unsupported",
+            "profile/local/create requires local solo mode or an authenticated admin",
+            state,
+        ));
+    }
+    let mode = if supports_local_solo_profile_create(state) {
+        "solo"
+    } else {
+        "local"
+    };
+    create_or_get_local_profile_inner(state, params, mode)
+}
+
+pub(super) async fn dispatch_profile_llm_mutation(
+    state: &Arc<AppState>,
+    request: &RpcRequest<Value>,
+    connection_identity: Option<&AuthIdentity>,
+    connection_profile_id: Option<&str>,
+    connection_is_external: bool,
+    session_ingress: bool,
+    stdio_transport: bool,
+) -> Result<Value, RpcError> {
+    let scoped = authorize_profile_llm_mutation(
+        state,
+        request.method.as_str(),
+        connection_identity,
+        connection_profile_id,
+        connection_is_external,
+        session_ingress,
+        stdio_transport,
+    )?;
+    match request.method.as_str() {
+        APPUI_METHOD_PROFILE_LLM_UPSERT => raw_profile_llm_upsert(state, request, scoped).await,
+        APPUI_METHOD_PROFILE_LLM_TEST => raw_profile_llm_test(state, request, scoped).await,
+        APPUI_METHOD_PROFILE_LLM_SELECT => raw_profile_llm_select(state, request, scoped).await,
+        APPUI_METHOD_PROFILE_LLM_DELETE => raw_profile_llm_delete(state, request, scoped).await,
+        _ => raw_profile_llm_fetch_models(state, request, scoped).await,
+    }
+}
+
 /// Resolve the target profile for the profile-LLM raw methods, rejecting
 /// cross-profile targets on authenticated (profile-scoped) connections —
 /// profile A's credential must never rewire, probe, or spend against

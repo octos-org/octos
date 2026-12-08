@@ -185,7 +185,7 @@ pub fn ensure_default_model(data_dir: &Path, download: bool) -> Result<PathBuf> 
         return Ok(status.path);
     }
     let deadline = Instant::now() + DOWNLOAD_TIMEOUT;
-    let mut last_err: Option<eyre::Report> = None;
+    let mut last_err = None;
     for attempt in 1..=DOWNLOAD_ATTEMPTS {
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
@@ -195,20 +195,14 @@ pub fn ensure_default_model(data_dir: &Path, download: bool) -> Result<PathBuf> 
         match download_default_model(&status.path, remaining) {
             Ok(()) => return Ok(status.path),
             Err(err) => {
-                tracing::warn!(
-                    attempt,
-                    attempts = DOWNLOAD_ATTEMPTS,
-                    error = %err,
-                    "default embedding model fetch failed"
-                );
+                tracing::warn!(attempt, attempts = DOWNLOAD_ATTEMPTS, error = %err, "default embedding model fetch failed");
                 last_err = Some(err);
             }
         }
     }
-    match last_err {
-        Some(err) => Err(err),
-        None => bail!("default embedding model fetch budget exhausted before any attempt"),
-    }
+    Err(last_err.unwrap_or_else(|| {
+        eyre::eyre!("default embedding model fetch budget exhausted before any attempt")
+    }))
 }
 
 /// Download + verify on a dedicated thread with its own HTTP client, so this
@@ -386,16 +380,11 @@ fn download_and_verify(
 /// `(start, end, total)`; any field is `None` when the header is absent or
 /// malformed. All three numbers must be present for a 206 to be usable.
 fn parse_content_range(value: Option<&str>) -> (Option<u64>, Option<u64>, Option<u64>) {
-    let Some(value) = value else {
-        return (None, None, None);
-    };
-    let Some(body) = value.trim().strip_prefix("bytes ") else {
-        return (None, None, None);
-    };
-    let Some((range, total)) = body.split_once('/') else {
-        return (None, None, None);
-    };
-    let Some((start, end)) = range.split_once('-') else {
+    let Some(((start, end), total)) = value
+        .and_then(|v| v.trim().strip_prefix("bytes "))
+        .and_then(|b| b.split_once('/'))
+        .and_then(|(r, t)| r.split_once('-').map(|se| (se, t)))
+    else {
         return (None, None, None);
     };
     (start.parse().ok(), end.parse().ok(), total.parse().ok())
