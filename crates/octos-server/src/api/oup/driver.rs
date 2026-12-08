@@ -1578,6 +1578,7 @@ pub(super) async fn ui_protocol_connection(
     features.browser_view &= browser_authenticated;
     features.browser_handoff &= browser_authenticated && features.browser_view;
     features.browser_effects &= browser_authenticated && features.browser_handoff;
+    features.browser_agent_input &= browser_authenticated && features.browser_handoff;
     let mut browser_connection = browser_view::BrowserConnection::new(
         browser_credential.filter(|_| browser_authenticated),
         routed_profile_id
@@ -1974,8 +1975,9 @@ pub(super) async fn ui_protocol_connection(
             let bv = features.browser_view && features.workspace_session_refs_v1;
             let bh = features.browser_handoff && bv;
             let be = features.browser_effects && bh;
+            let ba = features.browser_agent_input && bh;
             browser_connection
-                .request(&ws, &state, &request, bv, bh, be)
+                .request(&ws, &state, &request, bv, bh, be, ba)
                 .await;
             continue;
         }

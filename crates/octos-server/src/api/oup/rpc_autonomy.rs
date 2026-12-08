@@ -1472,6 +1472,7 @@ pub(super) fn handle_client_hello_rpc(
     features.browser_view &= ws.browser_authenticated;
     features.browser_handoff &= ws.browser_authenticated && features.browser_view;
     features.browser_effects &= ws.browser_authenticated && features.browser_handoff;
+    features.browser_agent_input &= ws.browser_authenticated && features.browser_handoff;
     ws.update_live_features(*features);
     let transport = if features.stdio_transport {
         "stdio"
