@@ -6,6 +6,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use eyre::{Result, bail};
@@ -15,7 +16,7 @@ use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command;
 #[cfg(feature = "api")]
 use tokio::sync::mpsc;
-use tokio::sync::{Mutex, RwLock, broadcast, watch};
+use tokio::sync::{Mutex, Notify, RwLock, broadcast, watch};
 
 use crate::profiles::{ChannelCredentials, HOST_ASR_LANGUAGE_ENV, ProfileStore, UserProfile};
 
@@ -24,6 +25,53 @@ const WEBHOOK_BASE_PORT: u16 = 9321;
 
 /// Base port for auto-assigned API channel servers (serve mode).
 const API_BASE_PORT: u16 = 9401;
+
+/// Fallback startup observation window when a child does not emit `[gateway] ready`.
+const STARTUP_WAIT_WINDOW: Duration = Duration::from_secs(2);
+
+/// Upper bound for draining stdout/stderr readers after an early child exit.
+const STARTUP_LOG_DRAIN_TIMEOUT: Duration = Duration::from_millis(300);
+
+/// Upper bound for waiting on child termination in `stop()`.
+const STOP_WAIT_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Readiness marker printed by `octos gateway` once initialization completes.
+const GATEWAY_READY_LINE: &str = "[gateway] ready";
+
+fn spawn_log_reader<R>(
+    stream: R,
+    profile_id: String,
+    is_stderr: bool,
+    tx: broadcast::Sender<String>,
+    hist: Arc<Mutex<Vec<String>>>,
+    ready: Arc<Notify>,
+) -> tokio::task::JoinHandle<()>
+where
+    R: tokio::io::AsyncRead + Unpin + Send + 'static,
+{
+    tokio::spawn(async move {
+        let label = if is_stderr { "stderr" } else { "stdout" };
+        tracing::debug!(profile = %profile_id, "{label} reader started");
+        let mut lines = BufReader::new(stream).lines();
+        while let Ok(Some(line)) = lines.next_line().await {
+            if is_stderr {
+                tracing::warn!(profile = %profile_id, "{line}");
+            } else {
+                tracing::info!(profile = %profile_id, "{line}");
+            }
+            if line.trim() == GATEWAY_READY_LINE {
+                ready.notify_one();
+            }
+            let _ = tx.send(line.clone());
+            let mut buf = hist.lock().await;
+            buf.push(line);
+            if buf.len() > LOG_HISTORY_MAX {
+                buf.remove(0);
+            }
+        }
+        tracing::debug!(profile = %profile_id, "{label} reader ended");
+    })
+}
 
 #[cfg(feature = "api")]
 fn gateway_api_auth_token(profile: &UserProfile, command: &Command) -> Option<String> {
@@ -103,6 +151,7 @@ struct GatewayProcess {
     started_at: DateTime<Utc>,
     log_tx: broadcast::Sender<String>,
     stop_tx: watch::Sender<bool>,
+    exited_rx: watch::Receiver<bool>,
     /// Feishu webhook port this gateway is listening on (if any).
     webhook_port: Option<u16>,
     /// API channel port this gateway is listening on (if any).
@@ -604,6 +653,8 @@ impl ProcessManager {
         // Subscribe before spawning readers so we capture all output for startup check.
         let startup_rx = log_tx.subscribe();
         let (stop_tx, stop_rx) = watch::channel(false);
+        let (exited_tx, exited_rx) = watch::channel(false);
+        let ready = Arc::new(Notify::new());
         let log_history: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
 
         let process = GatewayProcess {
@@ -611,6 +662,7 @@ impl ProcessManager {
             started_at: Utc::now(),
             log_tx: log_tx.clone(),
             stop_tx,
+            exited_rx: exited_rx.clone(),
             webhook_port: feishu_port,
             api_port,
             #[cfg(feature = "api")]
@@ -624,7 +676,7 @@ impl ProcessManager {
         // Release the write lock now that the entry is inserted.
         drop(procs);
 
-        // Spawn task to read stdout and forward to log channel + server console
+        // Spawn tasks to read stdout/stderr and forward to log channel + server console
         let has_stdout = child.stdout.is_some();
         let has_stderr = child.stderr.is_some();
         tracing::info!(
@@ -635,48 +687,26 @@ impl ProcessManager {
             "spawned gateway, attaching log readers"
         );
 
-        if let Some(stdout) = child.stdout.take() {
-            let tx = log_tx.clone();
-            let hist = log_history.clone();
-            let profile_id_label = profile.id.clone();
-            tokio::spawn(async move {
-                tracing::debug!(profile = %profile_id_label, "stdout reader started");
-                let reader = BufReader::new(stdout);
-                let mut lines = reader.lines();
-                while let Ok(Some(line)) = lines.next_line().await {
-                    tracing::info!(profile = %profile_id_label, "{line}");
-                    let _ = tx.send(line.clone());
-                    let mut buf = hist.lock().await;
-                    buf.push(line);
-                    if buf.len() > LOG_HISTORY_MAX {
-                        buf.remove(0);
-                    }
-                }
-                tracing::debug!(profile = %profile_id_label, "stdout reader ended");
-            });
-        }
-
-        // Spawn task to read stderr and forward to log channel + server console
-        if let Some(stderr) = child.stderr.take() {
-            let tx = log_tx.clone();
-            let hist = log_history.clone();
-            let profile_id_label = profile.id.clone();
-            tokio::spawn(async move {
-                tracing::debug!(profile = %profile_id_label, "stderr reader started");
-                let reader = BufReader::new(stderr);
-                let mut lines = reader.lines();
-                while let Ok(Some(line)) = lines.next_line().await {
-                    tracing::warn!(profile = %profile_id_label, "{line}");
-                    let _ = tx.send(line.clone());
-                    let mut buf = hist.lock().await;
-                    buf.push(line);
-                    if buf.len() > LOG_HISTORY_MAX {
-                        buf.remove(0);
-                    }
-                }
-                tracing::debug!(profile = %profile_id_label, "stderr reader ended");
-            });
-        }
+        let stdout_reader = child.stdout.take().map(|stdout| {
+            spawn_log_reader(
+                stdout,
+                profile.id.clone(),
+                false,
+                log_tx.clone(),
+                log_history.clone(),
+                Arc::clone(&ready),
+            )
+        });
+        let stderr_reader = child.stderr.take().map(|stderr| {
+            spawn_log_reader(
+                stderr,
+                profile.id.clone(),
+                true,
+                log_tx.clone(),
+                log_history.clone(),
+                Arc::clone(&ready),
+            )
+        });
 
         // Spawn task to wait for process exit or stop signal.
         let profile_id = profile.id.clone();
@@ -698,6 +728,7 @@ impl ProcessManager {
             tokio::select! {
                 status = child.wait() => {
                     processes.write().await.remove(&profile_id);
+                    let _ = exited_tx.send(true);
                     let exit_code = match &status {
                         Ok(s) => {
                             tracing::info!(profile = %profile_id, exit = %s, "gateway exited");
@@ -719,106 +750,118 @@ impl ProcessManager {
                     let _ = exit_code; // suppress unused warning without admin-bot
 
                     // Auto-restart: if the gateway exited unexpectedly (not via
-                    // stop signal), restart it after a brief delay. The Monitor
-                    // (if configured) handles smarter restart logic with
-                    // max-attempts; this is a basic fallback so gateways never
-                    // stay down when there is no Monitor.
+                    // stop signal), restart it after a brief delay.
                     if let Some(weak) = pm_weak.clone() {
-                        let pid2 = profile_id.clone();
-                        let ps2 = profile_store_for_restart.clone();
-                        let history = log_history.clone();
-                        // Use spawn_local-safe pattern: sleep then restart on current runtime
-                        let rt = tokio::runtime::Handle::current();
-                        std::thread::spawn(move || {
-                            std::thread::sleep(std::time::Duration::from_secs(2));
-                            rt.block_on(async move {
-                                if let Some(pm) = weak.upgrade() {
-                                    if let Ok(Some(profile)) = ps2.get(&pid2) {
-                                        // Don't restart if no provider is configured — it will
-                                        // just crash-loop endlessly.
-                                        if profile.config.primary_provider().is_none()
-                                            && profile.config.primary_model().is_none()
-                                        {
-                                            tracing::warn!(
-                                                profile = %pid2,
-                                                "skipping auto-restart: no LLM provider configured"
-                                            );
-                                            return;
-                                        }
-                                        // T-0654: a gateway refused its bot (taken, or no
-                                        // usable lock), even after the startup check,
-                                        // would only be refused again.
-                                        let refused = history
-                                            .lock()
-                                            .await
-                                            .iter()
-                                            .find(|line| line.contains(crate::bot_owner::REFUSED) || line.contains("feishu channel refused:"))
-                                            .map(|line| line.trim().to_string());
-                                        if let Some(line) = refused {
-                                            pm.record_configuration_error(&pid2, line).await;
-                                            return;
-                                        }
-                                        if pm.has_configuration_error(&pid2).await {
-                                            tracing::warn!(
-                                                profile = %pid2,
-                                                "skipping auto-restart: profile has configuration error"
-                                            );
-                                            return;
-                                        }
-                                        tracing::info!(profile = %pid2, "auto-restarting crashed gateway");
-                                        if let Err(e) = pm.start(&profile).await {
-                                            tracing::error!(profile = %pid2, error = %e, "auto-restart failed");
-                                        }
-                                    }
-                                }
-                            });
-                        });
+                        Self::spawn_auto_restart(
+                            weak,
+                            profile_id.clone(),
+                            profile_store_for_restart.clone(),
+                            log_history.clone(),
+                        );
                     }
                 }
                 _ = stop_rx.changed() => {
                     let _ = child.kill().await;
+                    let _ = exited_tx.send(true);
                     tracing::info!(profile = %profile_id, "gateway stopped");
                 }
             }
         });
 
-        // Wait briefly to catch immediate startup failures (e.g. missing API key,
-        // config errors). If the process exits within this window, report the error
-        // instead of returning Ok.  We check in a loop so we detect exit quickly
-        // while still giving stderr time to flush.
+        // Wait for the child to report `[gateway] ready`, exit early, or survive
+        // the fallback startup window.
         let mut startup_rx = startup_rx;
-        for _ in 0..10 {
-            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-            let procs = self.processes.read().await;
-            if !procs.contains_key(&profile.id) {
-                // Process already exited and was removed by the monitor task.
-                drop(procs); // release read lock
-                // Give reader tasks time to flush remaining pipe data to the
-                // broadcast channel before we drain it.
-                tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-                // Drain log lines captured by our early subscriber.
-                let mut lines = Vec::new();
-                while let Ok(line) = startup_rx.try_recv() {
-                    lines.push(line);
-                }
-                let detail = if lines.is_empty() {
-                    "gateway exited immediately (no output captured)".to_string()
-                } else {
-                    lines.join("\n")
-                };
-                if let Some(message) = classify_startup_configuration_error(&detail) {
-                    self.record_configuration_error(&profile.id, message).await;
-                }
-                tracing::error!(profile = %profile.id, "gateway failed to start:\n{detail}");
-                bail!("gateway failed to start:\n{detail}");
+        let mut exited_rx = exited_rx;
+        let mut failed_early = false;
+        tokio::select! {
+            biased;
+            _ = exited_rx.wait_for(|&exited| exited) => {
+                failed_early = true;
             }
+            _ = ready.notified() => {}
+            _ = tokio::time::sleep(STARTUP_WAIT_WINDOW) => {}
+        }
+        if failed_early {
+            // Drain reader tasks to EOF (bounded) so stderr lines are captured
+            // without a blind sleep.
+            let _ = tokio::time::timeout(STARTUP_LOG_DRAIN_TIMEOUT, async {
+                if let Some(handle) = stdout_reader {
+                    let _ = handle.await;
+                }
+                if let Some(handle) = stderr_reader {
+                    let _ = handle.await;
+                }
+            })
+            .await;
+            let mut lines = Vec::new();
+            while let Ok(line) = startup_rx.try_recv() {
+                lines.push(line);
+            }
+            let detail = if lines.is_empty() {
+                "gateway exited immediately (no output captured)".to_string()
+            } else {
+                lines.join("\n")
+            };
+            if let Some(message) = classify_startup_configuration_error(&detail) {
+                self.record_configuration_error(&profile.id, message).await;
+            }
+            tracing::error!(profile = %profile.id, "gateway failed to start:\n{detail}");
+            bail!("gateway failed to start:\n{detail}");
         }
 
         tracing::debug!(profile = %profile.id, pid = pid, "gateway started");
         Ok(())
     }
 
-    /// Stop the gateway for a profile.
+    fn spawn_auto_restart(
+        weak: std::sync::Weak<ProcessManager>,
+        pid2: String,
+        ps2: Arc<ProfileStore>,
+        history: Arc<Mutex<Vec<String>>>,
+    ) {
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            if let Some(pm) = weak.upgrade() {
+                if let Ok(Some(profile)) = ps2.get(&pid2) {
+                    if profile.config.primary_provider().is_none()
+                        && profile.config.primary_model().is_none()
+                    {
+                        tracing::warn!(
+                            profile = %pid2,
+                            "skipping auto-restart: no LLM provider configured"
+                        );
+                        return;
+                    }
+                    let refused = history
+                        .lock()
+                        .await
+                        .iter()
+                        .find(|line| {
+                            line.contains(crate::bot_owner::REFUSED)
+                                || line.contains("feishu channel refused:")
+                        })
+                        .map(|line| line.trim().to_string());
+                    if let Some(line) = refused {
+                        pm.record_configuration_error(&pid2, line).await;
+                        return;
+                    }
+                    if pm.has_configuration_error(&pid2).await {
+                        tracing::warn!(
+                            profile = %pid2,
+                            "skipping auto-restart: profile has configuration error"
+                        );
+                        return;
+                    }
+                    tracing::info!(profile = %pid2, "auto-restarting crashed gateway");
+                    if let Err(e) = Box::pin(pm.start(&profile)).await {
+                        tracing::error!(profile = %pid2, error = %e, "auto-restart failed");
+                    }
+                }
+            }
+        });
+    }
+
+    /// Stop the gateway for a profile and wait for child termination.
     pub async fn stop(&self, profile_id: &str) -> Result<bool> {
         let process = {
             let mut procs = self.processes.write().await;
@@ -826,8 +869,13 @@ impl ProcessManager {
         };
 
         match process {
-            Some(proc) => {
+            Some(mut proc) => {
                 let _ = proc.stop_tx.send(true);
+                let _ = tokio::time::timeout(
+                    STOP_WAIT_TIMEOUT,
+                    proc.exited_rx.wait_for(|&exited| exited),
+                )
+                .await;
                 Ok(true)
             }
             None => Ok(false),
@@ -840,8 +888,6 @@ impl ProcessManager {
         // should not pay the restart delay just to reach the guard.
         self.ensure_gateway_start_allowed(profile)?;
         let _ = self.stop(&profile.id).await;
-        // Small delay to let the process clean up
-        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
         self.start(profile).await
     }
 
@@ -1002,6 +1048,7 @@ impl ProcessManager {
     ) {
         let (log_tx, _) = broadcast::channel(1);
         let (stop_tx, _) = watch::channel(false);
+        let (_, exited_rx) = watch::channel(true);
         self.processes.write().await.insert(
             profile.id.clone(),
             GatewayProcess {
@@ -1009,6 +1056,7 @@ impl ProcessManager {
                 started_at: Utc::now(),
                 log_tx,
                 stop_tx,
+                exited_rx,
                 webhook_port: None,
                 api_port: Some(port),
                 api_auth_token: gateway_api_auth_token(profile, command),
