@@ -314,6 +314,49 @@ pub(crate) fn unregister_profile(data_dir: &Path) {
     }
 }
 
+/// Remove any server-owned chat-workspace directories belonging to `profile_id`
+/// and unregister its layout tracking. Skips symlinks and returns removed paths
+/// with reclaimed byte counts.
+pub(crate) fn purge_profile_server_chats(data_dir: &Path, profile_id: &str) -> Vec<(PathBuf, u64)> {
+    let roots = server_profile_roots(data_dir, profile_id);
+    unregister_profile(data_dir);
+    let mut removed = Vec::new();
+    for root in roots {
+        let Ok(meta) = std::fs::symlink_metadata(&root) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            continue;
+        }
+        let bytes = dir_tree_bytes(&root);
+        if std::fs::remove_dir_all(&root).is_ok() {
+            removed.push((root, bytes));
+        }
+    }
+    removed
+}
+
+fn dir_tree_bytes(path: &Path) -> u64 {
+    let Ok(entries) = std::fs::read_dir(path) else {
+        return 0;
+    };
+    let mut total = 0u64;
+    for entry in entries.flatten() {
+        let Ok(meta) = std::fs::symlink_metadata(entry.path()) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.is_dir() {
+            total = total.saturating_add(dir_tree_bytes(&entry.path()));
+        } else {
+            total = total.saturating_add(meta.len());
+        }
+    }
+    total
+}
+
 /// Let the shared hidden-folder list repair the server-owned Chat root at
 /// command wrap time. A legacy root is never healed from inside a sandboxed
 /// command: it may have been renamed by an earlier command, so its absence

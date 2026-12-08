@@ -12,6 +12,7 @@ use axum::http::StatusCode;
 use serde::Serialize;
 
 use crate::api::AppState;
+use crate::api::router::AuthIdentity;
 
 /// Outcome of a purge operation. Returned to the caller as JSON or
 /// printed by the CLI script.
@@ -65,12 +66,13 @@ pub async fn purge_by_profile_id(
         bytes_freed: 0,
     };
 
-    // 1. Stop the gateway (no-op if not running, no-op if no process manager)
+    // 1. Stop the gateway and evict live cached session runtimes
     if let Some(pm) = state.process_manager.as_ref() {
         let _ = pm.stop(profile_id).await;
     }
+    state.session_cache.invalidate_profile(profile_id).await;
 
-    // 2. Cascade sub-accounts: stop, remove data dir, delete profile JSON
+    // 2. Cascade sub-accounts: stop, evict cache, remove data dir, delete profile JSON
     let subs = profile_store
         .list_sub_accounts(profile_id)
         .unwrap_or_default();
@@ -87,6 +89,7 @@ pub async fn purge_by_profile_id(
         if let Some(pm) = state.process_manager.as_ref() {
             let _ = pm.stop(&sub.id).await;
         }
+        state.session_cache.invalidate_profile(&sub.id).await;
         let sub_data_dir = profile_store.resolve_data_dir(sub);
         if sub_data_dir.exists() {
             let bytes = dir_size(&sub_data_dir);
@@ -98,14 +101,17 @@ pub async fn purge_by_profile_id(
                     "purge: failed to remove sub-account data dir"
                 );
             } else {
-                crate::runtime::chat_workspace::unregister_profile(&sub_data_dir);
                 report.bytes_freed += bytes;
                 report
                     .files_removed
                     .push(sub_data_dir.display().to_string());
             }
-        } else {
-            crate::runtime::chat_workspace::unregister_profile(&sub_data_dir);
+        }
+        for (chat_dir, bytes) in
+            crate::runtime::chat_workspace::purge_profile_server_chats(&sub_data_dir, &sub.id)
+        {
+            report.bytes_freed += bytes;
+            report.files_removed.push(chat_dir.display().to_string());
         }
         let _ = profile_store.delete(&sub.id);
         report
@@ -113,19 +119,22 @@ pub async fn purge_by_profile_id(
             .push(format!("profiles/{}.json", sub.id));
     }
 
-    // 3. Delete profile data dir + profile JSON
+    // 3. Delete profile data dir + server chat-workspaces + profile JSON
     let data_dir = profile_store.resolve_data_dir(&profile);
     if data_dir.exists() {
         let bytes = dir_size(&data_dir);
         if let Err(e) = std::fs::remove_dir_all(&data_dir) {
             tracing::warn!(profile = %profile_id, dir = %data_dir.display(), error = %e, "purge: failed to remove data dir");
         } else {
-            crate::runtime::chat_workspace::unregister_profile(&data_dir);
             report.bytes_freed += bytes;
             report.files_removed.push(data_dir.display().to_string());
         }
-    } else {
-        crate::runtime::chat_workspace::unregister_profile(&data_dir);
+    }
+    for (chat_dir, bytes) in
+        crate::runtime::chat_workspace::purge_profile_server_chats(&data_dir, profile_id)
+    {
+        report.bytes_freed += bytes;
+        report.files_removed.push(chat_dir.display().to_string());
     }
     let _ = profile_store.delete(profile_id);
     report
@@ -197,19 +206,60 @@ pub async fn purge_by_profile_id(
 /// - `Err(_)` -> 500 (storage error)
 pub async fn purge_profile_handler(
     State(state): State<Arc<AppState>>,
+    identity: Option<axum::Extension<AuthIdentity>>,
     Path(id): Path<String>,
 ) -> Result<Json<PurgeReport>, (StatusCode, String)> {
-    if state.profile_store.is_none() {
+    let Some(profile_store) = state.profile_store.as_ref() else {
         return Err((
             StatusCode::SERVICE_UNAVAILABLE,
             "admin not configured".into(),
         ));
+    };
+    let existing = profile_store
+        .get(&id)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    if existing.is_none() {
+        return Err((StatusCode::NOT_FOUND, format!("profile '{id}' not found")));
     }
 
+    let auth = identity.as_ref().map(|ext| &ext.0);
+    super::admin_audit::record_admin_intent(
+        &state,
+        auth,
+        "member.purge",
+        &id,
+        Some(serde_json::json!({ "profile_id": id })),
+    )
+    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
     match purge_by_profile_id(&state, &id).await {
-        Ok(Some(report)) => Ok(Json(report)),
-        Ok(None) => Err((StatusCode::NOT_FOUND, format!("profile '{id}' not found"))),
-        Err(e) => Err((StatusCode::INTERNAL_SERVER_ERROR, e.to_string())),
+        Ok(Some(report)) => {
+            super::admin_audit::record_admin_outcome(
+                &state,
+                auth,
+                "member.purge",
+                &id,
+                serde_json::json!({
+                    "files_removed": report.files_removed.len(),
+                    "bytes_freed": report.bytes_freed,
+                }),
+            );
+            Ok(Json(report))
+        }
+        Ok(None) => {
+            super::admin_audit::record_admin_abort(&state, auth, "member.purge", &id, "not_found");
+            Err((StatusCode::NOT_FOUND, format!("profile '{id}' not found")))
+        }
+        Err(e) => {
+            super::admin_audit::record_admin_abort(
+                &state,
+                auth,
+                "member.purge",
+                &id,
+                &e.to_string(),
+            );
+            Err((StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
+        }
     }
 }
 
@@ -217,6 +267,7 @@ pub async fn purge_profile_handler(
 /// subdomain, then purge its owner profile. Convenience for the CLI script.
 pub async fn purge_by_node_handler(
     State(state): State<Arc<AppState>>,
+    identity: Option<axum::Extension<AuthIdentity>>,
     Path(node_name): Path<String>,
 ) -> Result<Json<PurgeReport>, (StatusCode, String)> {
     let ts = state.tenants()?;
@@ -226,7 +277,7 @@ pub async fn purge_by_node_handler(
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
         .ok_or((StatusCode::NOT_FOUND, format!("no node '{node_name}'")))?;
 
-    purge_profile_handler(State(state), Path(tenant.owner)).await
+    purge_profile_handler(State(state), identity, Path(tenant.owner)).await
 }
 
 /// Compute the recursive size of a directory in bytes. Returns 0 on any error.
