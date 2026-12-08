@@ -47,6 +47,13 @@ pub(crate) struct Compacted {
 }
 
 impl Compaction {
+    /// Whether `messages` is the request this crate sends for a compaction
+    /// summary, so a [`Model`] can keep that text out of the user's reply.
+    pub fn is_summary_request(messages: &[Message]) -> bool {
+        let first = messages.first();
+        first.is_some_and(|m| m.role == MessageRole::System && m.content == SUMMARY_SYSTEM)
+    }
+
     /// Compact `session` in place when the next request would exceed the budget.
     ///
     /// Nothing is compacted when no cut point exists, for example when the
