@@ -65,11 +65,6 @@ impl AskUserQuestionTool {
     }
 }
 
-/// Parse + validate the LLM-supplied `questions` array against the spec
-/// bounds. Returns a typed input error so the model sees the failure and can
-/// retry with corrected arguments. The server forces `allow_free_text = true`
-/// on every question regardless of what the model sent — the "Other" escape
-/// hatch is always offered (UPCR-2026-023 "Decision").
 fn req_trimmed_str<'a>(
     obj: &'a serde_json::Map<String, Value>,
     key: &str,
@@ -82,6 +77,11 @@ fn req_trimmed_str<'a>(
         .ok_or_else(|| eyre!("ask_user_question: {ctx} requires a non-empty `{key}`"))
 }
 
+/// Parse + validate the LLM-supplied `questions` array against the spec
+/// bounds. Returns a typed input error so the model sees the failure and can
+/// retry with corrected arguments. The server forces `allow_free_text = true`
+/// on every question regardless of what the model sent — the "Other" escape
+/// hatch is always offered (UPCR-2026-023 "Decision").
 fn parse_questions(args: &Value) -> Result<Vec<UserQuestion>> {
     let raw = args
         .get("questions")

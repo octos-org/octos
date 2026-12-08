@@ -154,8 +154,6 @@ impl ShellTool {
         sanitize_command_env(cmd, &EnvAllowlist::empty());
         apply_build_cache_env(cmd, slot);
         apply_harness_event_sink_env(cmd, ctx);
-        // Place background child in its own process group so cancelling or
-        // killing it can terminate its entire descendant tree cleanly.
         // T-0241: put the child in its OWN process group so the terminate
         // path (turn cancel AND the pre-existing timeout kill) can signal
         // the whole tree — `kill -- -<pid>` requires the child to be a
