@@ -44,7 +44,17 @@ pub fn check(ctx: &Context, r: &Value) -> Result<Value> {
             "note":"No cycle was given, so there is nothing to measure. Run check with the cycle.json from the latest cycle to list every native problem at once."}),
         );
     };
-    let report = crate::qa::evaluate(ctx, cycle)?;
+    let report = crate::qa::evaluate(ctx, cycle, &crate::qa::recorded_contract(ctx)?)?;
+    // Record the retained constraints so the next attempt is held to them.
+    if requested == "evidence_record" || r["record"] == true {
+        let mut history = if ctx.path(crate::qa::HISTORY)?.is_file() {
+            ctx.json(crate::qa::HISTORY)?
+        } else {
+            json!({})
+        };
+        history["qa_contract"] = report["contract"].clone();
+        ctx.replace_json(crate::qa::HISTORY, &history)?;
+    }
     let open: Vec<&Value> = report["findings"]
         .as_array()
         .into_iter()

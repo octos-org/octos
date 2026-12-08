@@ -16,6 +16,10 @@ using the original evidence.
 claims cannot clear a measured failure. Unknowns are missing measurement, not
 confirmed defects.
 
+Add `"record":true` once the content and layout are settled. Later checks keep
+those constraints, so moving or deleting a recorded target reports
+`CONSTRAINT_CHANGED` instead of clearing a failure.
+
 ## Look at the pixels once
 
 Put the overview and every suspect region of all pages into one `review_sheet`

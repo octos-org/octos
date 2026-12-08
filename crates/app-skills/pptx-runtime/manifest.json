@@ -91,6 +91,10 @@
             "type": "string",
             "description": "Workspace path to an input PPTX or image file."
           },
+          "record": {
+            "type": "boolean",
+            "description": "check only: record this cycle's measured constraints so later attempts cannot clear a failure by moving or deleting a recorded target."
+          },
           "output": {
             "type": "string",
             "description": "Fresh output file or directory path; actions such as patch/cycle refuse to overwrite existing paths."

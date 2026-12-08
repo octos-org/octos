@@ -116,7 +116,7 @@ pub fn represent_symbol(ctx: &Context, r: &Value) -> Result<Value> {
     symbol.validate(page, &spec.canvas)?;
     // Do not silently alter a previously recorded content/layout contract.
     ensure!(
-        !ctx.path(".octos/pptx-evidence-history.json")?.exists(),
+        !ctx.path(crate::qa::HISTORY)?.exists(),
         "content representation is already frozen; preserve history and report the contract mismatch, do not reset it"
     );
     for group in &mut page.typography_groups {
