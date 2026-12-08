@@ -22,17 +22,18 @@ use octos_llm::{ChatConfig, ChatResponse, StopReason, ToolSpec};
 
 use super::activity::LoopActivityState;
 use super::loop_runner::{
-    GRACE_FINAL_ITERATION_NOTICE, LoopErrorAction, MAX_TOKENS_CONTINUATION_LIMIT,
-    MAX_TOKENS_EMPTY_EXHAUSTED_MESSAGE, MAX_TOKENS_EMPTY_RECOVERY_PROMPT, budget_reminder,
-    terminal_tool_retry_message,
+    GRACE_FINAL_ITERATION_NOTICE, LoopErrorAction, MALFORMED_TOOLCALL_FEEDBACK_LIMIT,
+    MAX_TOKENS_CONTINUATION_LIMIT, MAX_TOKENS_EMPTY_EXHAUSTED_MESSAGE,
+    MAX_TOKENS_EMPTY_RECOVERY_PROMPT, budget_reminder, terminal_tool_retry_message,
 };
 use super::loop_state::LoopRetryState;
 use super::message_repair::sanitize_tool_call_id;
 use super::tool_failures::ToolFailures;
-use super::turn_state::{LoopTurnState, attach_partial_usage};
+use super::turn_state::{LoopRetryReason, LoopTurnState, attach_partial_usage};
 use super::verifier::TurnLedger;
 use super::{
-    Agent, AssistantSegmentProvenance, ConversationResponse, IncompleteResponseError, TokenTracker,
+    Agent, AssistantSegmentProvenance, ConversationResponse, FailedConversationProgress,
+    IncompleteResponseError, TokenTracker,
 };
 use crate::loop_detect::LoopDetector;
 use crate::progress::ProgressEvent;
@@ -56,13 +57,16 @@ impl Agent {
         activity: &LoopActivityState,
     ) -> Result<ConversationResponse> {
         let provider = self.llm_provider();
+        let base = messages.len();
+        let started = Instant::now();
         let steps = Arc::new(ToolSteps {
             agent: self,
             tracker,
             activity,
+            started,
             iteration: AtomicU32::new(0),
             state: tokio::sync::Mutex::new(StepState {
-                turn: LoopTurnState::new_with_budget(Instant::now(), &self.config),
+                turn: LoopTurnState::new_with_budget(started, &self.config),
                 retry: LoopRetryState::new(),
                 detector: LoopDetector::new(12),
                 ledger: self.new_turn_ledger(),
@@ -84,6 +88,8 @@ impl Agent {
                 empty_replies: 0,
                 last_reply: None,
                 notes: Vec::new(),
+                malformed: 0,
+                progress_checks: Vec::new(),
             }),
         });
         let mut kernel = octos_kernel::Agent::new(Arc::new(AgentModel(steps.clone())));
@@ -127,8 +133,13 @@ impl Agent {
         // A stop the adapter asked for ends the kernel run with an error of
         // its own making; the stop says how the turn really ended.
         let mut cut_off = None;
+        let mut model_error = None;
         let stopped_with = match (done.stop, out.error) {
-            (Some(Stop::Fail(error)), _) | (None, Some(error)) => return Err(error),
+            (Some(Stop::Fail(error)), _) => return Err(error),
+            (None, Some(error)) => {
+                model_error = Some(error);
+                None
+            }
             (Some(Stop::Reply(reply)), _) => Some(reply),
             (
                 Some(Stop::CutOff {
@@ -156,6 +167,12 @@ impl Agent {
         // The response lists this turn's rows, starting with the user message.
         let mut rows = vec![user];
         rows.extend(out.messages);
+        for (place, note) in done.progress_checks {
+            // The session held `base` rows before this turn's own.
+            if let Some(row) = place.checked_sub(base).and_then(|i| rows.get_mut(i + 1)) {
+                row.content.push_str(&note);
+            }
+        }
         // One iteration per kernel turn, numbered from 1 like the agent's own
         // loop; every assistant row belongs to the iteration that produced it.
         let mut assistant_segments = AssistantSegmentProvenance::default();
@@ -189,6 +206,22 @@ impl Agent {
             synthesized_from_spawn_only: false,
             pending_approval: done.pending_approval,
         };
+        // A failed model call ends the turn with an error that carries the
+        // rows produced so far, for the host to keep.
+        if let Some(error) = model_error {
+            let message = error.to_string();
+            let partial = ConversationResponse {
+                content: String::new(),
+                files_modified: Vec::new(),
+                files_to_send: Vec::new(),
+                tool_results: Vec::new(),
+                streamed: false,
+                ..response
+            };
+            let total = partial.token_usage.clone();
+            return Err(attach_partial_usage(error, total)
+                .wrap_err(FailedConversationProgress { partial, message }));
+        }
         // A reply cut off at the output limit is an error that carries what
         // was produced, as it is under the agent's own loop.
         let Some((reasoning, provider)) = cut_off else {
@@ -215,6 +248,14 @@ impl Tool for AgentTool {
     async fn execute(&self, call: &ToolCall, _cancel: &CancellationToken) -> ToolOutput {
         ToolOutput::error(format!("Tool {} was not run", call.name))
     }
+}
+
+/// Whether a model call failed on a tool call with unparseable arguments.
+fn is_malformed_call(error: &eyre::Report) -> bool {
+    error.chain().any(|cause| {
+        let cause = cause.downcast_ref::<octos_llm::StreamError>();
+        matches!(cause, Some(octos_llm::StreamError::MalformedArgs { .. }))
+    })
 }
 
 /// Whether a response has neither text nor a tool call.
@@ -253,6 +294,11 @@ struct StepState {
     /// Verifier notes for the model. They go into `prompt` after the rows
     /// they comment on, and never into the session.
     notes: Vec<Message>,
+    /// Tool calls with unparseable arguments reported back to the model.
+    malformed: u32,
+    /// Progress checks added to tool results in `prompt`: the result's place
+    /// in the session and the text, so the stored row gets the same text.
+    progress_checks: Vec<(usize, String)>,
 }
 
 /// Why the turn ends before the model stops asking for tools.
@@ -276,6 +322,7 @@ struct ToolSteps<'a> {
     agent: &'a Agent,
     tracker: Option<&'a TokenTracker>,
     activity: &'a LoopActivityState,
+    started: Instant,
     /// The kernel turn in progress, numbered from 1.
     iteration: AtomicU32,
     state: tokio::sync::Mutex<StepState>,
@@ -323,6 +370,18 @@ impl Model for AgentModel<'_> {
         let tools = if last_call.is_some() { &[] } else { tools };
         let iteration = state.turn.advance_iteration();
         let limit = agent.config.max_iterations;
+        // The periodic progress check goes onto the newest tool result.
+        let before = state.prompt.last().map_or(0, |row| row.content.len());
+        let elapsed = steps.started.elapsed();
+        if super::progress_check::append(&mut state.prompt, None, iteration, elapsed, limit) {
+            let note = state
+                .prompt
+                .last()
+                .map(|row| row.content[before..].to_string());
+            state
+                .progress_checks
+                .push((messages.len() - 1, note.unwrap_or_default()));
+        }
         let near = limit > 0 && iteration.saturating_mul(5) >= limit.saturating_mul(4);
         if near && !state.reminded {
             state.prompt.push(budget_reminder(iteration, limit));
@@ -337,6 +396,9 @@ impl Model for AgentModel<'_> {
                 steps.tracker,
             )
             .await;
+        let fail_fast = octos_llm::current_llm_call_policy() == octos_llm::LlmCallPolicy::FailFast;
+        // Set while the call in flight is the second try after an empty reply.
+        let mut second_try = false;
         let (mut response, cost) = loop {
             let spent = state.turn.total_usage().clone();
             let call = agent.call_llm_with_hooks(
@@ -348,7 +410,9 @@ impl Model for AgentModel<'_> {
                 &mut state.turn,
                 steps.tracker,
             );
-            match call.await {
+            let result = call.await;
+            let was_second_try = std::mem::take(&mut second_try);
+            let error = match result {
                 Ok((mut response, _, cost)) => {
                     Agent::normalize_inline_invokes(&mut response);
                     // A reply cut off with nothing in it: ask again, a
@@ -371,18 +435,66 @@ impl Model for AgentModel<'_> {
                         .prompt
                         .push(Message::user(MAX_TOKENS_EMPTY_RECOVERY_PROMPT));
                     tracing::warn!(iteration, "empty reply at the output limit; asking again");
+                    continue;
                 }
-                Err(error) => {
-                    let action = agent.handle_loop_error_with_dispatch(
-                        &error,
-                        &mut state.retry,
-                        iteration,
-                        &mut state.prompt,
-                    );
-                    if matches!(action, LoopErrorAction::Bail) {
-                        return Err(error);
+                Err(error) => error,
+            };
+            if !was_second_try && error.to_string().contains("empty response after") {
+                // A voice turn fails at once; otherwise one more try, on
+                // which the router may pick another provider.
+                if fail_fast {
+                    if let Some(sink) = &agent.voice_failure_sink {
+                        let _ = sink.send(crate::TurnFailure::EmptyResponse);
                     }
+                    return Err(error);
                 }
+                state.turn.record_retry(LoopRetryReason::ProviderFailover {
+                    reason: "adaptive failover after empty response".to_string(),
+                });
+                tracing::warn!(error = %error, "retrying LLM call for adaptive failover");
+                agent.reporter().report(ProgressEvent::LlmStatus {
+                    message: "Switching provider...".to_string(),
+                    iteration,
+                });
+                second_try = true;
+                continue;
+            }
+            if !was_second_try && is_malformed_call(&error) {
+                // Tell the model where its tool call broke, a bounded number
+                // of times per turn.
+                state.malformed += 1;
+                let (used, limit) = (state.malformed, MALFORMED_TOOLCALL_FEEDBACK_LIMIT);
+                if used > limit {
+                    let marker = crate::MALFORMED_TOOLCALL_EXHAUSTED_MARKER;
+                    let error = eyre::eyre!(
+                        "{marker} feedback_limit={limit} observed_malformed={used}: {error:#}"
+                    );
+                    let total = state.turn.total_usage().clone();
+                    state.stop = Some(Stop::Fail(attach_partial_usage(error, total)));
+                    eyre::bail!("the model kept sending tool calls that cannot be parsed");
+                }
+                state.prompt.push(Message::user(format!(
+                    "Your previous tool call was REJECTED because its \
+                     arguments could not be parsed. Fix the JSON and call \
+                     the tool again. Diagnostic (attempt {used}/{limit}): {error:#}"
+                )));
+                state.turn.record_retry(LoopRetryReason::ProviderFailover {
+                    reason: "malformed tool-call feedback".to_string(),
+                });
+                tracing::warn!(attempt = used, limit, error = %error, "malformed tool call fed back");
+                continue;
+            }
+            if agent.failfast_llm_bail(&error) {
+                return Err(error);
+            }
+            let action = agent.handle_loop_error_with_dispatch(
+                &error,
+                &mut state.retry,
+                iteration,
+                &mut state.prompt,
+            );
+            if matches!(action, LoopErrorAction::Bail) {
+                return Err(error);
             }
         };
         state

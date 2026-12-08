@@ -39,7 +39,7 @@ const MAX_PARALLEL_TOOL_CALLS_PER_BATCH: usize = 8;
 /// #27d (R4) — per-TURN budget for feeding a malformed-tool-call diagnostic
 /// back to the model as a user message (self-correction buffer). Cumulative
 /// across tools (same defect, not per-tool); resets at the next turn.
-const MALFORMED_TOOLCALL_FEEDBACK_LIMIT: u32 = 3;
+pub(super) const MALFORMED_TOOLCALL_FEEDBACK_LIMIT: u32 = 3;
 pub(super) const MAX_TOKENS_CONTINUATION_LIMIT: usize = 2;
 const MAX_TOKENS_CONTINUATION_PROMPT: &str = "Your output was truncated at the token limit. Continue directly from where you stopped. Do not repeat or summarize what you already wrote.";
 /// Nudge issued when a `MaxTokens` response carried NO content and NO tool call
@@ -678,7 +678,7 @@ impl Agent {
     ///
     /// Returns `false` under Normal policy so non-FailFast behaviour — and the
     /// entire `handle_loop_error_with_dispatch` path — is unchanged.
-    fn failfast_llm_bail(&self, report: &eyre::Report) -> bool {
+    pub(super) fn failfast_llm_bail(&self, report: &eyre::Report) -> bool {
         if octos_llm::current_llm_call_policy() != octos_llm::LlmCallPolicy::FailFast {
             return false;
         }
