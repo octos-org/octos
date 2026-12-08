@@ -1,30 +1,33 @@
 //! OpenRouter provider implementation (OpenAI-compatible API).
 
+use crate::config::ChatConfig;
 use crate::discovery::{DiscoveryProtocol, ModelOutputDiscovery, OutputProbe};
+use crate::openai::{
+    FunctionCall, OpenAIContent, OpenAIContentPart, OpenAIImageUrl, OpenAIResponse, OpenAITool,
+    OpenAIToolCall, build_openai_tools, default_function_type, openai_response_to_chat_response,
+    parse_openai_sse_events,
+};
+use crate::provider::{
+    ApiStyle, LlmProvider, OperationalStage, build_http_clients, default_http_clients,
+    endpoint_label_from_base_url, operational_error_message, response_http_error,
+    transport_error_message,
+};
+use crate::types::{ChatResponse, ChatStream, ProviderMetadata, ToolSpec};
+use crate::vision;
 use async_trait::async_trait;
 use eyre::{Result, WrapErr};
 use futures::StreamExt;
 use octos_core::{Message, MessageRole};
-
 use reqwest::Client;
-use serde::{Deserialize, Serialize};
-
 use secrecy::{ExposeSecret, SecretString};
+use serde::Serialize;
 
-use crate::vision;
-
-use crate::config::ChatConfig;
-use crate::openai::parse_openai_sse_events;
-use crate::provider::{LlmProvider, endpoint_label_from_base_url};
-use crate::types::{ChatResponse, ChatStream, ProviderMetadata, StopReason, TokenUsage, ToolSpec};
+const DEFAULT_BASE_URL: &str = "https://openrouter.ai/api/v1";
 
 /// OpenRouter provider (routes to many LLM providers).
 pub struct OpenRouterProvider {
     output_probe: OutputProbe,
     client: Client,
-    /// Separate client for streaming requests, built without a total request
-    /// timeout so a healthy long generation is never cut off mid-stream. See
-    /// [`crate::provider::build_streaming_http_client`].
     stream_client: Client,
     api_key: SecretString,
     model: String,
@@ -32,58 +35,113 @@ pub struct OpenRouterProvider {
 }
 
 impl OpenRouterProvider {
-    /// Create a new OpenRouter provider.
     pub fn new(api_key: impl Into<String>, model: impl Into<String>) -> Self {
+        let (client, stream_client) = default_http_clients();
         Self {
             output_probe: Default::default(),
-            client: crate::provider::build_http_client(
-                crate::provider::DEFAULT_LLM_TIMEOUT_SECS,
-                crate::provider::DEFAULT_LLM_CONNECT_TIMEOUT_SECS,
-            ),
-            stream_client: crate::provider::build_streaming_http_client(
-                crate::provider::DEFAULT_LLM_CONNECT_TIMEOUT_SECS,
-            ),
+            client,
+            stream_client,
             api_key: SecretString::from(api_key.into()),
             model: model.into(),
-            base_url: "https://openrouter.ai/api/v1".to_string(),
+            base_url: DEFAULT_BASE_URL.to_string(),
         }
     }
 
-    /// Create a provider using the OPENROUTER_API_KEY environment variable.
     pub fn from_env() -> Result<Self> {
         let api_key = std::env::var("OPENROUTER_API_KEY")
             .wrap_err("OPENROUTER_API_KEY environment variable not set")?;
         Ok(Self::new(api_key, "anthropic/claude-sonnet-4-20250514"))
     }
 
-    /// Set a custom base URL.
     pub fn with_base_url(mut self, base_url: impl Into<String>) -> Self {
         self.output_probe = Default::default();
         self.base_url = base_url.into();
         self
     }
 
-    /// Replace the HTTP client with one using custom timeouts (in seconds).
-    ///
-    /// `timeout_secs` is the **total** request timeout for non-streaming
-    /// requests. The streaming client is rebuilt only with the connect timeout —
-    /// it never takes a total timeout, so a long streamed generation is not
-    /// capped regardless of this value.
     pub fn with_http_timeout(mut self, timeout_secs: u64, connect_timeout_secs: u64) -> Self {
-        self.client = crate::provider::build_http_client(timeout_secs, connect_timeout_secs);
-        self.stream_client = crate::provider::build_streaming_http_client(connect_timeout_secs);
+        (self.client, self.stream_client) = build_http_clients(timeout_secs, connect_timeout_secs);
         self
     }
 
-    /// Lane-attributed wording for operational failures (see
-    /// [`crate::provider::operational_error_message`]).
-    fn operational_message(&self, stage: crate::provider::OperationalStage) -> String {
-        crate::provider::operational_error_message(
+    fn operational_message(&self, stage: OperationalStage) -> String {
+        operational_error_message(
             stage,
             self.provider_name(),
             &self.model,
-            crate::provider::ApiStyle::OpenRouterChatCompletions,
+            ApiStyle::OpenRouterChatCompletions,
         )
+    }
+
+    async fn send_request(
+        &self,
+        messages: &[Message],
+        tools: &[ToolSpec],
+        config: &ChatConfig,
+        streaming: bool,
+    ) -> Result<reqwest::Response> {
+        let config = &self.output_config(config, messages, tools).await;
+        let scope_root = config.media_scope_root.as_deref();
+        let api_tools = build_openai_tools(tools);
+        let request = ApiRequest {
+            model: &self.model,
+            messages: messages
+                .iter()
+                .map(|m| build_api_message(m, scope_root))
+                .collect(),
+            max_tokens: self.request_output_tokens(config, messages, tools),
+            temperature: config.temperature,
+            tool_choice: config.tool_choice.openai_chat_wire(api_tools.is_some()),
+            tools: api_tools,
+        };
+        let url = format!("{}/chat/completions", self.base_url);
+        let client = if streaming {
+            &self.stream_client
+        } else {
+            &self.client
+        };
+        let req = client
+            .post(url)
+            .header(
+                "Authorization",
+                format!("Bearer {}", self.api_key.expose_secret()),
+            )
+            .header("Content-Type", "application/json")
+            .header("HTTP-Referer", "https://github.com/heyong4725/octos")
+            .header("X-Title", "octos");
+        let req = if streaming {
+            let mut body = serde_json::to_value(&request)
+                .wrap_err_with(|| self.operational_message(OperationalStage::SerializeRequest))?;
+            let obj = body.as_object_mut().ok_or_else(|| {
+                eyre::Report::msg(self.operational_message(OperationalStage::BuildRequestBody))
+            })?;
+            obj.insert("stream".into(), true.into());
+            obj.insert(
+                "stream_options".into(),
+                serde_json::json!({"include_usage": true}),
+            );
+            req.json(&body)
+        } else {
+            req.json(&request)
+        };
+        let response = req.send().await.wrap_err_with(|| {
+            transport_error_message(
+                streaming,
+                self.provider_name(),
+                &self.model,
+                ApiStyle::OpenRouterChatCompletions,
+            )
+        })?;
+        if !response.status().is_success() {
+            return Err(response_http_error(
+                response,
+                self.provider_name(),
+                &self.model,
+                ApiStyle::OpenRouterChatCompletions,
+            )
+            .await);
+        }
+        Ok(response)
     }
 }
 
@@ -106,84 +164,18 @@ impl LlmProvider for OpenRouterProvider {
         tools: &[ToolSpec],
         config: &ChatConfig,
     ) -> Result<ChatResponse> {
-        let config = &self.output_config(config, messages, tools).await;
-        let scope_root = config.media_scope_root.as_deref();
-        let api_messages: Vec<ApiMessage> = messages
-            .iter()
-            .map(|m| build_api_message(m, scope_root))
-            .collect();
-
-        let api_tools: Option<Vec<ApiTool>> = if tools.is_empty() {
-            None
-        } else {
-            Some(
-                tools
-                    .iter()
-                    .map(|t| ApiTool {
-                        r#type: "function",
-                        function: ApiFunction {
-                            name: &t.name,
-                            description: &t.description,
-                            parameters: &t.input_schema,
-                        },
-                    })
-                    .collect(),
-            )
-        };
-
-        let request = ApiRequest {
-            model: &self.model,
-            messages: api_messages,
-            max_tokens: self.request_output_tokens(config, messages, tools),
-            temperature: config.temperature,
-            tool_choice: config.tool_choice.openai_chat_wire(api_tools.is_some()),
-            tools: api_tools,
-        };
-
-        let response = self
-            .client
-            .post(format!("{}/chat/completions", self.base_url))
-            .header(
-                "Authorization",
-                format!("Bearer {}", self.api_key.expose_secret()),
-            )
-            .header("Content-Type", "application/json")
-            .header("HTTP-Referer", "https://github.com/heyong4725/octos")
-            .header("X-Title", "octos")
-            .json(&request)
-            .send()
+        let response = self.send_request(messages, tools, config, false).await?;
+        let api_response: OpenAIResponse = response
+            .json()
             .await
-            .wrap_err_with(|| {
-                crate::provider::transport_error_message(
-                    false,
-                    self.provider_name(),
-                    &self.model,
-                    crate::provider::ApiStyle::OpenRouterChatCompletions,
-                )
-            })?;
-
-        if !response.status().is_success() {
-            let status = response.status();
-            let retry_after = crate::error::LlmError::parse_retry_after_secs(response.headers());
-            let body = response.text().await.unwrap_or_default();
-            let body = crate::provider::truncate_error_body(&body);
-            // Route through LlmError so the harness classifier can pick the
-            // user-facing variant rather than falling through to Internal/Bug.
-            return Err(crate::error::LlmError::from_status_with_label(
-                status.as_u16(),
-                &body,
-                format!("{}/{}", self.provider_name(), self.model),
-            )
-            .with_retry_after(retry_after)
-            .with_api_style(crate::provider::ApiStyle::OpenRouterChatCompletions)
-            .into());
-        }
-
-        let api_response: ApiResponse = response.json().await.wrap_err_with(|| {
-            self.operational_message(crate::provider::OperationalStage::ParseResponse)
-        })?;
-
-        openrouter_response_to_chat_response(api_response, &self.model)
+            .wrap_err_with(|| self.operational_message(OperationalStage::ParseResponse))?;
+        openai_response_to_chat_response(
+            api_response,
+            "openrouter",
+            &self.model,
+            ApiStyle::OpenRouterChatCompletions,
+            false,
+        )
     }
 
     async fn chat_stream(
@@ -192,99 +184,11 @@ impl LlmProvider for OpenRouterProvider {
         tools: &[ToolSpec],
         config: &ChatConfig,
     ) -> Result<ChatStream> {
-        let config = &self.output_config(config, messages, tools).await;
-        let scope_root = config.media_scope_root.as_deref();
-        let api_messages: Vec<ApiMessage> = messages
-            .iter()
-            .map(|m| build_api_message(m, scope_root))
-            .collect();
-
-        let api_tools: Option<Vec<ApiTool>> = if tools.is_empty() {
-            None
-        } else {
-            Some(
-                tools
-                    .iter()
-                    .map(|t| ApiTool {
-                        r#type: "function",
-                        function: ApiFunction {
-                            name: &t.name,
-                            description: &t.description,
-                            parameters: &t.input_schema,
-                        },
-                    })
-                    .collect(),
-            )
-        };
-
-        let request = ApiRequest {
-            model: &self.model,
-            messages: api_messages,
-            max_tokens: self.request_output_tokens(config, messages, tools),
-            temperature: config.temperature,
-            tool_choice: config.tool_choice.openai_chat_wire(api_tools.is_some()),
-            tools: api_tools,
-        };
-
-        let mut body = serde_json::to_value(&request).wrap_err_with(|| {
-            self.operational_message(crate::provider::OperationalStage::SerializeRequest)
-        })?;
-        let obj = body.as_object_mut().ok_or_else(|| {
-            eyre::Report::msg(
-                self.operational_message(crate::provider::OperationalStage::BuildRequestBody),
-            )
-        })?;
-        obj.insert("stream".into(), true.into());
-        obj.insert(
-            "stream_options".into(),
-            serde_json::json!({"include_usage": true}),
-        );
-
-        // Stream client: no total timeout, so a long healthy generation is not
-        // cut off. Stalls are bounded by the client's per-read timeout and the
-        // agent's stream-timeout guards (see build_streaming_http_client).
-        let response = self
-            .stream_client
-            .post(format!("{}/chat/completions", self.base_url))
-            .header(
-                "Authorization",
-                format!("Bearer {}", self.api_key.expose_secret()),
-            )
-            .header("Content-Type", "application/json")
-            .header("HTTP-Referer", "https://github.com/heyong4725/octos")
-            .header("X-Title", "octos")
-            .json(&body)
-            .send()
-            .await
-            .wrap_err_with(|| {
-                crate::provider::transport_error_message(
-                    true,
-                    self.provider_name(),
-                    &self.model,
-                    crate::provider::ApiStyle::OpenRouterChatCompletions,
-                )
-            })?;
-
-        if !response.status().is_success() {
-            let status = response.status();
-            let retry_after = crate::error::LlmError::parse_retry_after_secs(response.headers());
-            let text = response.text().await.unwrap_or_default();
-            let body = crate::provider::truncate_error_body(&text);
-            return Err(crate::error::LlmError::from_status_with_label(
-                status.as_u16(),
-                &body,
-                format!("{}/{}", self.provider_name(), self.model),
-            )
-            .with_retry_after(retry_after)
-            .with_api_style(crate::provider::ApiStyle::OpenRouterChatCompletions)
-            .into());
-        }
-
+        let response = self.send_request(messages, tools, config, true).await?;
         let sse_stream = crate::sse::parse_sse_response(response);
-        let event_stream =
-            sse_stream.flat_map(|event| futures::stream::iter(parse_openai_sse_events(&event)));
-
-        Ok(Box::pin(event_stream))
+        Ok(Box::pin(sse_stream.flat_map(|event| {
+            futures::stream::iter(parse_openai_sse_events(&event))
+        })))
     }
 
     fn probed_model_limits(&self) -> (Option<u32>, Option<u32>) {
@@ -303,16 +207,14 @@ impl LlmProvider for OpenRouterProvider {
         "openrouter"
     }
 
-    fn api_style(&self) -> Option<crate::provider::ApiStyle> {
-        Some(crate::provider::ApiStyle::OpenRouterChatCompletions)
+    fn api_style(&self) -> Option<ApiStyle> {
+        Some(ApiStyle::OpenRouterChatCompletions)
     }
 
     fn provider_metadata(&self) -> ProviderMetadata {
-        let endpoint = if self.base_url != "https://openrouter.ai/api/v1" {
-            endpoint_label_from_base_url(&self.base_url)
-        } else {
-            None
-        };
+        let endpoint = (self.base_url != DEFAULT_BASE_URL)
+            .then(|| endpoint_label_from_base_url(&self.base_url))
+            .flatten();
         ProviderMetadata::new("openrouter", self.model.clone(), endpoint)
     }
 }
@@ -326,9 +228,7 @@ struct ApiRequest<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     temperature: Option<f32>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    tools: Option<Vec<ApiTool<'a>>>,
-    /// `ChatConfig.tool_choice` on the wire (OpenAI chat form); absent for
-    /// the default `auto`.
+    tools: Option<Vec<OpenAITool<'a>>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     tool_choice: Option<serde_json::Value>,
 }
@@ -337,42 +237,19 @@ struct ApiRequest<'a> {
 struct ApiMessage<'a> {
     role: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
-    content: Option<ApiContent>,
+    content: Option<OpenAIContent>,
     #[serde(skip_serializing_if = "Option::is_none")]
     tool_call_id: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    tool_calls: Option<Vec<ApiToolCall>>,
-}
-
-#[derive(Serialize)]
-#[serde(untagged)]
-enum ApiContent {
-    Text(String),
-    Parts(Vec<ApiContentPart>),
-}
-
-#[derive(Serialize)]
-#[serde(tag = "type")]
-enum ApiContentPart {
-    #[serde(rename = "text")]
-    Text { text: String },
-    #[serde(rename = "image_url")]
-    ImageUrl { image_url: ApiImageUrl },
-}
-
-#[derive(Serialize)]
-struct ApiImageUrl {
-    url: String,
+    tool_calls: Option<Vec<OpenAIToolCall>>,
 }
 
 fn build_api_message<'a>(msg: &'a Message, scope_root: Option<&std::path::Path>) -> ApiMessage<'a> {
-    let role = msg.role.as_str();
-    let content = build_api_content(msg, scope_root);
     let tool_calls = msg.tool_calls.as_ref().map(|tcs| {
         tcs.iter()
-            .map(|tc| ApiToolCall {
+            .map(|tc| OpenAIToolCall {
                 id: tc.id.clone(),
-                call_type: default_tool_call_type(),
+                call_type: default_function_type(),
                 function: FunctionCall {
                     name: tc.name.clone(),
                     arguments: tc.arguments.to_string(),
@@ -381,210 +258,35 @@ fn build_api_message<'a>(msg: &'a Message, scope_root: Option<&std::path::Path>)
             .collect()
     });
     ApiMessage {
-        role,
-        content,
+        role: msg.role.as_str(),
+        content: build_api_content(msg, scope_root),
         tool_call_id: msg.tool_call_id.as_deref(),
         tool_calls,
     }
 }
 
-fn build_api_content(msg: &Message, scope_root: Option<&std::path::Path>) -> Option<ApiContent> {
+fn build_api_content(msg: &Message, scope_root: Option<&std::path::Path>) -> Option<OpenAIContent> {
     let images: Vec<_> = msg.media.iter().filter(|p| vision::is_image(p)).collect();
-
     if images.is_empty() {
         if msg.content.is_empty() {
-            return match msg.role {
-                MessageRole::User => Some(ApiContent::Text("[empty message]".to_string())),
-                _ => None,
-            };
+            return (msg.role == MessageRole::User)
+                .then(|| OpenAIContent::Text("[empty message]".to_string()));
         }
-        return Some(ApiContent::Text(msg.content.clone()));
+        return Some(OpenAIContent::Text(msg.content.clone()));
     }
-
-    let mut parts = Vec::new();
-    for path in images {
-        if let Ok((mime, data)) = vision::encode_image(path, scope_root) {
-            parts.push(ApiContentPart::ImageUrl {
-                image_url: ApiImageUrl {
-                    url: format!("data:{mime};base64,{data}"),
-                },
-            });
-        }
-    }
+    let mut parts: Vec<_> = images
+        .into_iter()
+        .filter_map(|path| vision::encode_image(path, scope_root).ok())
+        .map(|(mime, data)| OpenAIContentPart::ImageUrl {
+            image_url: OpenAIImageUrl {
+                url: format!("data:{mime};base64,{data}"),
+            },
+        })
+        .collect();
     if !msg.content.is_empty() {
-        parts.push(ApiContentPart::Text {
+        parts.push(OpenAIContentPart::Text {
             text: msg.content.clone(),
         });
     }
-    Some(ApiContent::Parts(parts))
-}
-
-#[derive(Serialize)]
-struct ApiTool<'a> {
-    r#type: &'a str,
-    function: ApiFunction<'a>,
-}
-
-#[derive(Serialize)]
-struct ApiFunction<'a> {
-    name: &'a str,
-    description: &'a str,
-    parameters: &'a serde_json::Value,
-}
-
-#[derive(Deserialize)]
-struct ApiResponse {
-    choices: Vec<Choice>,
-    usage: Usage,
-}
-
-#[derive(Deserialize)]
-struct Choice {
-    message: ResponseMessage,
-    finish_reason: String,
-}
-
-#[derive(Deserialize)]
-struct ResponseMessage {
-    content: Option<String>,
-    reasoning: Option<String>,
-    reasoning_content: Option<String>,
-    tool_calls: Option<Vec<ApiToolCall>>,
-}
-
-#[derive(Serialize, Deserialize)]
-struct ApiToolCall {
-    id: String,
-    /// `"function"` on every call. Required by the OpenAI chat schema and
-    /// enforced by some upstreams behind OpenRouter: Z.AI rejects a replayed
-    /// assistant `tool_calls` entry without it (`1214 Tool type cannot be
-    /// empty`), which killed every agent turn on `z-ai/*` models at the
-    /// first tool result. Defaulted on deserialize for upstreams that omit it.
-    #[serde(rename = "type", default = "default_tool_call_type")]
-    call_type: String,
-    function: FunctionCall,
-}
-
-fn default_tool_call_type() -> String {
-    "function".to_owned()
-}
-
-#[derive(Serialize, Deserialize)]
-struct FunctionCall {
-    name: String,
-    arguments: String,
-}
-
-#[derive(Deserialize)]
-struct Usage {
-    prompt_tokens: u32,
-    completion_tokens: u32,
-    /// Automatic prompt-cache breakdown. `cached_tokens` counts the portion
-    /// of `prompt_tokens` served from the upstream provider's cache
-    /// (INCLUDED in `prompt_tokens`, unlike Anthropic's disjoint accounting).
-    /// Upstream providers that omit the object parse as `None`.
-    #[serde(default)]
-    prompt_tokens_details: Option<PromptTokensDetails>,
-}
-
-#[derive(Deserialize)]
-struct PromptTokensDetails {
-    #[serde(default)]
-    cached_tokens: u32,
-}
-
-fn openrouter_response_to_chat_response(
-    api_response: ApiResponse,
-    model: &str,
-) -> Result<ChatResponse> {
-    let ApiResponse { choices, usage } = api_response;
-    let choice = choices.into_iter().next().ok_or_else(|| {
-        eyre::Report::msg(crate::provider::operational_error_message(
-            crate::provider::OperationalStage::NoChoices,
-            "openrouter",
-            model,
-            crate::provider::ApiStyle::OpenRouterChatCompletions,
-        ))
-    })?;
-
-    let ResponseMessage {
-        content,
-        reasoning,
-        reasoning_content,
-        tool_calls,
-    } = choice.message;
-
-    let truncated = choice.finish_reason == "length";
-    let tool_calls = tool_calls
-        .unwrap_or_default()
-        .into_iter()
-        .map(|tc| {
-            let call_id = tc.id;
-            let name = tc.function.name;
-            let arguments = serde_json::from_str(&tc.function.arguments).map_err(|error| {
-                let detail = format!(
-                    "{} malformed tool arguments: {error}",
-                    crate::provider::operational_error_message(
-                        crate::provider::OperationalStage::ParseResponse,
-                        "openrouter",
-                        model,
-                        crate::provider::ApiStyle::OpenRouterChatCompletions,
-                    )
-                );
-                if truncated {
-                    eyre::Report::new(crate::error::StreamError::TruncatedToolCall {
-                        tool_id: call_id.clone(),
-                        tool_name: name.clone(),
-                        error: detail,
-                    })
-                } else {
-                    eyre::Report::new(crate::error::StreamError::MalformedArgs {
-                        tool_id: call_id.clone(),
-                        tool_name: name.clone(),
-                        error: detail,
-                    })
-                }
-            })?;
-            Ok(octos_core::ToolCall {
-                id: call_id,
-                name,
-                arguments,
-                metadata: None,
-            })
-        })
-        .collect::<Result<Vec<_>>>()?;
-
-    let stop_reason = match choice.finish_reason.as_str() {
-        "stop" => StopReason::EndTurn,
-        "tool_calls" => StopReason::ToolUse,
-        "length" => StopReason::MaxTokens,
-        "content_filter" => StopReason::ContentFiltered,
-        _ => StopReason::EndTurn,
-    };
-
-    Ok(ChatResponse {
-        content,
-        reasoning_content: reasoning.or(reasoning_content),
-        tool_calls,
-        stop_reason,
-        usage: {
-            // OpenRouter reports cached tokens INSIDE prompt_tokens; the
-            // TokenUsage contract is disjoint (Anthropic-style: total
-            // prompt = input + cache_read), so subtract at the boundary.
-            // Same normalization as the shared SSE parse — a cache hit must
-            // not report different usage depending on the stream flag.
-            let cached = usage
-                .prompt_tokens_details
-                .as_ref()
-                .map(|d| d.cached_tokens)
-                .unwrap_or(0);
-            TokenUsage {
-                input_tokens: usage.prompt_tokens.saturating_sub(cached),
-                output_tokens: usage.completion_tokens,
-                cache_read_tokens: cached,
-                ..Default::default()
-            }
-        },
-        provider_index: None,
-    })
+    Some(OpenAIContent::Parts(parts))
 }
