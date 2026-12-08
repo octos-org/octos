@@ -480,15 +480,13 @@ pub struct Agent {
     /// one-shots, tests) behave exactly as before.
     pub(super) turn_cancel: tokio_util::sync::CancellationToken,
     interactive_failure_budget: bool,
-    /// Harness M6.3 compaction contract. When present, the loop performs
-    /// preflight compaction before the first LLM call, swaps the summarizer
-    /// flavour declared in policy, prunes old tool results to typed
-    /// placeholders, and gates post-compaction artifact preservation. Absent
-    /// = legacy extractive path behaves exactly as before M6.3.
+    /// Workspace-declared compaction settings for the local compactor
+    /// (trigger, summarizer kind, preserved artifacts). Unused when a
+    /// caller-owned prompt context manager is attached.
     pub(super) compaction_runner: Option<Arc<crate::compaction::CompactionRunner>>,
-    /// Workspace policy associated with the compaction runner (used by the
-    /// post-compaction validator rail to resolve preserved artifacts).
-    pub(super) compaction_workspace: Option<crate::workspace_policy::WorkspacePolicy>,
+    /// Summary of the latest local compaction, until the loop saves it as an
+    /// episode.
+    pub(super) compaction_summary: std::sync::Mutex<Option<String>>,
     /// Cross-turn persistent retry bucket state (Review A F-015). When
     /// present, the loop uses this shared state instead of constructing a
     /// fresh `LoopRetryState` per `process_message` / `run_task`. Callers
@@ -726,7 +724,7 @@ impl Agent {
             shutdown: Arc::new(AtomicBool::new(false)),
             turn_cancel: tokio_util::sync::CancellationToken::new(),
             compaction_runner: None,
-            compaction_workspace: None,
+            compaction_summary: std::sync::Mutex::new(None),
             interactive_failure_budget: false,
             persistent_retry_state: None,
             agent_definitions: Arc::new(crate::agents::AgentDefinitions::new()),
@@ -1248,8 +1246,8 @@ impl Agent {
         self.snapshot_manager.clone()
     }
 
-    /// Wire the declarative compaction runner (harness M6.3). Optional — when
-    /// absent, the loop falls back to the legacy extractive trim path.
+    /// Wire workspace-declared compaction settings. Optional — when absent,
+    /// the local compactor uses the default threshold and LLM summaries.
     pub fn with_compaction_runner(
         mut self,
         runner: Arc<crate::compaction::CompactionRunner>,
@@ -1258,13 +1256,12 @@ impl Agent {
         self
     }
 
-    /// Attach the workspace policy that backs the compaction runner. Used by
-    /// the post-compaction validator rail to resolve declared artifact names.
+    /// Kept for callers; artifact names are resolved by
+    /// [`crate::compaction::CompactionRunner::with_workspace_policy`].
     pub fn with_compaction_workspace(
-        mut self,
-        workspace: crate::workspace_policy::WorkspacePolicy,
+        self,
+        _workspace: crate::workspace_policy::WorkspacePolicy,
     ) -> Self {
-        self.compaction_workspace = Some(workspace);
         self
     }
 
