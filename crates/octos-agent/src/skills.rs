@@ -62,9 +62,6 @@ pub struct SkillsLoader {
     /// filtering: every discovered skill is listed / loadable exactly as
     /// before this feature existed (backwards-compatible).
     filter: Option<SkillFilter>,
-    /// When true, `get_always_skills` only returns compiled-in system skills
-    /// (preventing unsigned workspace skills from self-promoting to `always: true`).
-    builtin_always_only: bool,
 }
 
 impl SkillsLoader {
@@ -88,7 +85,6 @@ impl SkillsLoader {
         Self {
             skills_dirs,
             filter: None,
-            builtin_always_only: false,
         }
     }
 
@@ -97,12 +93,6 @@ impl SkillsLoader {
     /// `get_always_skills`) and cannot be loaded by name.
     pub fn with_skill_filter(mut self, filter: Option<SkillFilter>) -> Self {
         self.filter = filter;
-        self
-    }
-
-    /// Restrict `always: true` auto-injection strictly to built-in system skills.
-    pub fn with_builtin_always_only(mut self, enabled: bool) -> Self {
-        self.builtin_always_only = enabled;
         self
     }
 
@@ -235,7 +225,7 @@ impl SkillsLoader {
         let skills = self.list_skills().await?;
         Ok(skills
             .into_iter()
-            .filter(|s| s.always && s.available && (!self.builtin_always_only || s.builtin))
+            .filter(|s| s.always && s.available)
             .map(|s| s.name)
             .collect())
     }

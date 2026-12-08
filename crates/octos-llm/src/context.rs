@@ -166,6 +166,19 @@ pub fn context_window_tokens(model_id: &str) -> u32 {
     128_000
 }
 
+/// Absolute ceiling on the default auto-compaction threshold. A purely
+/// proportional threshold on a 1M-window model (~700k tokens) is never reached
+/// by real tasks, so every call resends the whole uncompacted history.
+pub const DEFAULT_COMPACT_THRESHOLD_CAP_TOKENS: usize = 128_000;
+
+/// Default auto-compaction threshold for a provider window:
+/// `min(70% of window, DEFAULT_COMPACT_THRESHOLD_CAP_TOKENS)`.
+pub fn default_compact_threshold_tokens(context_window: u32) -> usize {
+    (context_window as usize * 7 / 10)
+        .min(DEFAULT_COMPACT_THRESHOLD_CAP_TOKENS)
+        .max(1)
+}
+
 /// Maximum output tokens for a model. Checks runtime catalog first.
 pub fn max_output_tokens(model_id: &str) -> u32 {
     if let Some((_, max_out)) = catalog_lookup(model_id) {

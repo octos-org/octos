@@ -585,11 +585,6 @@ pub struct CredentialPoolEntry {
     /// each id with an API key env var from `env_vars` via `api_key_env`.
     #[serde(default)]
     pub credential_ids: Vec<String>,
-    /// Per-credential env var names (legacy bulk form). When both this and
-    /// `credential_ids` are present, `credential_ids` takes priority and
-    /// env vars are looked up by id.
-    #[serde(default)]
-    pub credential_env_vars: Vec<String>,
     /// Default cooldown applied to 429 responses without an explicit
     /// `reset_at` hint. Milliseconds.
     #[serde(default)]
@@ -605,7 +600,6 @@ impl Default for CredentialPoolEntry {
         Self {
             strategy: default_rotation_strategy(),
             credential_ids: Vec::new(),
-            credential_env_vars: Vec::new(),
             default_cooldown_ms: None,
             state_path: None,
         }
@@ -1564,7 +1558,8 @@ impl ProfileStore {
             self,
             &profile.id,
         )?;
-        if let Some(existing) = self.get(&profile.id)? {
+        let existing = self.get(&profile.id)?;
+        if let Some(existing) = &existing {
             for (key, new_val) in profile.config.env_vars.iter_mut() {
                 let is_masked = is_display_secret_value(new_val) || new_val.is_empty();
                 // Never overwrite the real stored value with a display artifact,
@@ -1607,6 +1602,7 @@ impl ProfileStore {
                 restore_masked_optional_secret(&mut new_smart_home.token, &old_smart_home.token);
             }
         }
+        ensure_own_keychain_markers(profile, existing.as_ref())?;
         self.save_with_lock(profile, &consent)
     }
 
@@ -2339,6 +2335,27 @@ fn mask_email_secrets(email: &mut EmailSettings) {
 
 /// Display string for keychain-backed values in API responses.
 const KEYCHAIN_DISPLAY: &str = "\u{1f511} (keychain)";
+
+/// A client-written `keychain:` marker may only name this profile's own scoped
+/// account; a bare host-wide marker (written by `octos auth`) may only be kept
+/// as already stored. Any other marker (another profile's `VAR::id`, an
+/// explicit account) would make the server resolve a credential this profile
+/// does not own.
+pub(crate) fn ensure_own_keychain_markers(
+    profile: &UserProfile,
+    existing: Option<&UserProfile>,
+) -> Result<()> {
+    use crate::auth::keychain::{KEYCHAIN_MARKER, is_marker, marker_for, scoped_account};
+    for (key, value) in &profile.config.env_vars {
+        let kept_bare = value == KEYCHAIN_MARKER
+            && existing.and_then(|e| e.config.env_vars.get(key)) == Some(value);
+        if is_marker(value) && !kept_bare && *value != marker_for(&scoped_account(key, &profile.id))
+        {
+            bail!("{key}: keychain reference must point at this profile's own credential");
+        }
+    }
+    Ok(())
+}
 
 pub(crate) fn is_display_secret_value(value: &str) -> bool {
     value.contains("***") || value.contains(KEYCHAIN_DISPLAY)

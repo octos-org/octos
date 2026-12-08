@@ -2,8 +2,7 @@
 //!
 //! Human-driven OUP, chat and ACP turns share the agent's unlimited default.
 //! Autonomous channel actors and continuations retain a finite backstop.
-//! Explicit operator limits (including zero) always win. Convergence
-//! checkpoints are independent: reaching one reflects and continues.
+//! Explicit operator limits (including zero) always win.
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum TurnIntent {

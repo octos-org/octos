@@ -3966,7 +3966,7 @@ fn dedupe_history_rows(history: &[Message]) -> impl Iterator<Item = &Message> + 
     })
 }
 
-async fn read_profile_session_messages(
+pub(crate) async fn read_profile_session_messages(
     profile_data_dir: &std::path::Path,
     session_id: &str,
     topic: Option<&str>,

@@ -76,20 +76,6 @@ impl Agent {
         iteration: u32,
         input_tokens_estimate: u32,
     ) -> Result<(ChatResponse, bool)> {
-        self.consume_stream_with_input_estimate_mode(stream, iteration, input_tokens_estimate, true)
-            .await
-    }
-
-    /// Variant used by internal convergence checkpoints. The response is
-    /// assembled normally, but private reflection text is not projected into
-    /// the user's streaming transcript.
-    pub(super) async fn consume_stream_with_input_estimate_mode(
-        &self,
-        stream: ChatStream,
-        iteration: u32,
-        input_tokens_estimate: u32,
-        emit_progress: bool,
-    ) -> Result<(ChatResponse, bool)> {
         // Thresholds flow from `AgentConfig` (env-overridable: see
         // `OCTOS_LLM_FIRST_TOKEN_GRACE_SECS` / `OCTOS_LLM_STREAM_IDLE_SECS` /
         // `OCTOS_LLM_CALL_MAX_SECS`). The first-token grace caps the
@@ -114,14 +100,8 @@ impl Agent {
                     overall_max_secs: self.effective_llm_call_max_secs(),
                 }
             };
-        self.consume_stream_inner(
-            stream,
-            iteration,
-            input_tokens_estimate,
-            thresholds,
-            emit_progress,
-        )
-        .await
+        self.consume_stream_inner(stream, iteration, input_tokens_estimate, thresholds)
+            .await
     }
 
     /// Overall wall-clock cap for a normal (non-voice) turn.
@@ -152,15 +132,12 @@ impl Agent {
         // <idle>s forever all terminate. Production thresholds come from
         // `AgentConfig` (env-overridable); test fixtures inject tiny values.
         thresholds: StreamTimeouts,
-        emit_progress: bool,
     ) -> Result<(ChatResponse, bool)> {
         // Clear any pending status line (e.g., "Thinking...")
-        if emit_progress {
-            self.reporter().report(ProgressEvent::Response {
-                content: String::new(),
-                iteration,
-            });
-        }
+        self.reporter().report(ProgressEvent::Response {
+            content: String::new(),
+            iteration,
+        });
 
         let mut text = String::new();
         let mut reasoning = String::new();
@@ -343,7 +320,7 @@ impl Agent {
                     }
                     got_nonempty_output_delta |= !delta.is_empty();
                     reasoning.push_str(&delta);
-                    if emit_progress && !delta.is_empty() {
+                    if !delta.is_empty() {
                         self.reporter().report(ProgressEvent::ReasoningChunk {
                             text: delta.clone(),
                             iteration,
@@ -359,20 +336,16 @@ impl Agent {
                     let (content_part, reasoning_part) = think_splitter.feed(&delta);
                     if !reasoning_part.is_empty() {
                         reasoning.push_str(&reasoning_part);
-                        if emit_progress {
-                            self.reporter().report(ProgressEvent::ReasoningChunk {
-                                text: reasoning_part,
-                                iteration,
-                            });
-                        }
+                        self.reporter().report(ProgressEvent::ReasoningChunk {
+                            text: reasoning_part,
+                            iteration,
+                        });
                     }
                     if !content_part.is_empty() {
-                        if emit_progress {
-                            self.reporter().report(ProgressEvent::StreamChunk {
-                                text: content_part.clone(),
-                                iteration,
-                            });
-                        }
+                        self.reporter().report(ProgressEvent::StreamChunk {
+                            text: content_part.clone(),
+                            iteration,
+                        });
                         text.push_str(&content_part);
                     }
                 }
@@ -401,7 +374,7 @@ impl Agent {
                     // Actual tool-argument bytes are progress even when there
                     // is no assistant text/reasoning. Empty deltas are not a
                     // heartbeat; TTFT/idle/overall/cancellation guards remain.
-                    if emit_progress && !arguments_delta.is_empty() {
+                    if !arguments_delta.is_empty() {
                         self.reporter().report(ProgressEvent::LlmStatus {
                             message: "Receiving tool call arguments".into(),
                             iteration,
@@ -455,7 +428,7 @@ impl Agent {
         }
 
         let streamed = !text.is_empty() || !reasoning.is_empty();
-        if streamed && emit_progress {
+        if streamed {
             self.reporter()
                 .report(ProgressEvent::StreamDone { iteration });
         }

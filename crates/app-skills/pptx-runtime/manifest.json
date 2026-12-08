@@ -484,7 +484,7 @@
           },
           "previous_review": {
             "type": "string",
-            "description": "assembly_review_submit: previous verdict SHA-256 when revising an existing verdict. review_pack: prior bound review with previous_cycle. Rust reuses only identical local pixels and unchanged neighboring declarations."
+            "description": "assembly_review_submit: previous verdict SHA-256 when revising an existing verdict."
           },
           "verification_mode": {
             "type": "string",
@@ -501,14 +501,7 @@
           },
           "arbiter_agent": {
             "type": "string",
-            "description": "evidence_init with independent_visual: optional frozen session identity, distinct from the policy owner and Reviewer, allowed to adjudicate a registered fidelity false positive using current bound evidence. In a shared page fleet the coordinator is the policy owner and cannot also be arbiter. Cannot be added after work starts."
-          },
-          "findings": {
-            "type": "array",
-            "items": {
-              "type": "object"
-            },
-            "description": "finding_register: stable id, page, object_id or box, check, state open, note. Captures current pixels immediately before repairs."
+            "description": "evidence_init with independent_visual: optional frozen session identity, distinct from the policy owner and Reviewer, allowed to adjudicate measurement reviews using current bound evidence. In a shared page fleet the coordinator is the policy owner and cannot also be arbiter. Cannot be added after work starts."
           },
           "topic": {
             "type": "string",
@@ -526,7 +519,6 @@
               "evidence_record",
               "review",
               "review_preview",
-              "finding_register",
               "review_pack",
               "review_submit",
               "patch",

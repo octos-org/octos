@@ -13,10 +13,7 @@
 //!   2. The state survives context compaction via `serde` round-trip.
 //!   3. A single "budget-grace-call" may fire past `max_iterations` iff the
 //!      loop produced at least one productive tool call since the last grace.
-//!   4. The existing shell-spiral recovery (formerly the free-standing
-//!      `recover_shell_retry` helper) routes through the same machine via
-//!      [`LoopRetryState::observe_shell_spiral`], so behavior matches byte-for-byte.
-//!   5. Every observation emits a typed `HarnessEventPayload::Retry` event and
+//!   4. Every observation emits a typed `HarnessEventPayload::Retry` event and
 //!      increments `octos_loop_retry_total{variant, decision}`.
 //!
 //! Invariants enforced in unit tests (see `tests/loop_retry_state.rs`):
@@ -25,7 +22,6 @@
 //!   - `should_fire_grace_call_at_budget_exhaustion_with_productive_history`
 //!   - `should_not_fire_grace_call_without_productive_history`
 //!   - `should_serde_round_trip_loop_retry_state`
-//!   - `should_preserve_shell_spiral_recovery_behavior`
 
 use std::fmt;
 
@@ -76,7 +72,6 @@ const DEFAULT_INTERNAL_LIMIT: u32 = 1;
 /// Hook-deny (policy) errors escalate immediately — retrying a policy
 /// decision can never succeed (#2249).
 const DEFAULT_POLICY_LIMIT: u32 = 1;
-const DEFAULT_SHELL_SPIRAL_LIMIT: u32 = 1;
 
 /// `#[serde(default = "...")]` helper for `LoopRetryLimits::policy`. Lets
 /// legacy retry-state JSON (pre-policy field) deserialize cleanly with the
@@ -111,7 +106,6 @@ pub struct LoopRetryLimits {
     /// legacy retry-state sidecar JSON (pre-policy) deserializable.
     #[serde(default = "default_policy_limit")]
     pub policy: u32,
-    pub shell_spiral: u32,
 }
 
 impl Default for LoopRetryLimits {
@@ -133,7 +127,6 @@ impl Default for LoopRetryLimits {
             delegate_depth_exceeded: DEFAULT_DELEGATE_DEPTH_LIMIT,
             internal: DEFAULT_INTERNAL_LIMIT,
             policy: DEFAULT_POLICY_LIMIT,
-            shell_spiral: DEFAULT_SHELL_SPIRAL_LIMIT,
         }
     }
 }
@@ -189,11 +182,6 @@ impl fmt::Display for LoopDecision {
     }
 }
 
-/// Stable snake_case identifier for the shell-spiral bucket. The spiral is
-/// not a `HarnessError` variant but flows through the same state machine
-/// so operators see one coherent retry surface.
-pub(crate) const SHELL_SPIRAL_VARIANT: &str = "shell_spiral";
-
 /// Per-variant counters. Each counter is bumped exactly once per observation
 /// and the corresponding limit from [`LoopRetryLimits`] is checked immediately
 /// so the caller never silently exceeds a bucket.
@@ -228,7 +216,6 @@ pub struct LoopRetryCounters {
     /// missing field deserializes to `0`.
     #[serde(default)]
     pub policy: u32,
-    pub shell_spiral: u32,
 }
 
 impl LoopRetryCounters {
@@ -241,7 +228,7 @@ impl LoopRetryCounters {
     /// change ever decrements a bucket, `saturating_sub` clamps the negative
     /// delta to zero and the decrement is silently dropped from the merge.
     /// Bucket mutations must therefore only ever increment — all built-in
-    /// mutations go through `observe*` / `observe_shell_spiral`, which do.
+    /// mutations go through `observe*`, which do.
     fn saturating_add_turn_delta(&mut self, base: &Self, turn: &Self) {
         self.rate_limited = self
             .rate_limited
@@ -293,15 +280,11 @@ impl LoopRetryCounters {
         self.policy = self
             .policy
             .saturating_add(turn.policy.saturating_sub(base.policy));
-        self.shell_spiral = self
-            .shell_spiral
-            .saturating_add(turn.shell_spiral.saturating_sub(base.shell_spiral));
     }
 }
 
 /// Loop-level retry state machine. Owns one bounded counter per
-/// [`HarnessError`] variant plus the shell-spiral synthetic bucket, and
-/// tracks grace-call eligibility.
+/// [`HarnessError`] variant and tracks grace-call eligibility.
 ///
 /// The state is entirely `serde`-serializable so that the compaction path
 /// can round-trip it through the session ledger; see
@@ -364,24 +347,6 @@ impl LoopRetryState {
             decide_for_variant(error)
         };
         Self::record_metric(error.variant_name(), decision);
-        decision
-    }
-
-    /// Observe a shell-spiral event (existing `recover_shell_retry` behavior).
-    /// The state machine owns the counter so operators see one coherent retry
-    /// ledger; the actual spiral detection lives in `loop_runner.rs`.
-    ///
-    /// Returns [`LoopDecision::Escalate`] on the first spiral hit and
-    /// [`LoopDecision::Exhausted`] if the spiral limit is exceeded — either
-    /// way the caller must stop retrying shell and surface the latest output.
-    pub(crate) fn observe_shell_spiral(&mut self) -> LoopDecision {
-        self.counters.shell_spiral = self.counters.shell_spiral.saturating_add(1);
-        let decision = if self.counters.shell_spiral > self.limits.shell_spiral {
-            LoopDecision::Exhausted
-        } else {
-            LoopDecision::Escalate
-        };
-        Self::record_metric(SHELL_SPIRAL_VARIANT, decision);
         decision
     }
 

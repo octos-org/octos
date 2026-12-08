@@ -135,6 +135,18 @@ pub fn sanitize_download_filename(raw: &str) -> String {
 }
 
 const TARGET_RESOLVER_JS: &str = r#"
+const deepQuery = (sel, root = document) => {
+  const hit = root && root.querySelector ? root.querySelector(sel) : null;
+  if (hit) return hit;
+  if (!root || !root.querySelectorAll) return null;
+  for (const n of root.querySelectorAll('*')) {
+    if (n.shadowRoot) {
+      const inner = deepQuery(sel, n.shadowRoot);
+      if (inner) return inner;
+    }
+  }
+  return null;
+};
 const isSubmitEl = (node) => {
   if (!node || !node.closest) return false;
   const b = node.closest('button,input[type="submit"],input[type="image"],[formaction]');
@@ -142,7 +154,8 @@ const isSubmitEl = (node) => {
   const t = (b.tagName || '').toUpperCase();
   const ty = (b.getAttribute('type') || '').toLowerCase();
   if (t === 'INPUT' && (ty === 'submit' || ty === 'image')) return true;
-  if (t === 'BUTTON' && (ty === '' || ty === 'submit') && (b.form || b.closest('form') || b.hasAttribute('formaction'))) return true;
+  // `b.type` is the browser's resolved state: a missing or unknown type attribute is a submit button.
+  if (t === 'BUTTON' && b.type === 'submit' && (b.form || b.closest('form') || b.hasAttribute('formaction'))) return true;
   return !!(b.hasAttribute && b.hasAttribute('formaction'));
 };
 const isDownloadEl = (node) => !!(node && node.closest && node.closest('a[download]'));
@@ -189,16 +202,27 @@ pub async fn classify_click_target(page: &Page, selector: &str) -> Result<ClickE
     let sel = serde_json::to_string(selector)?;
     let script = format!(
         "(()=>{{{TARGET_RESOLVER_JS}\
-        const e=document.querySelector({sel});if(!e)return'missing';\
-        if(isDownloadEl(e))return'download';\
-        if(isJsLinkEl(e))return'javascript_link';\
-        if(isSubmitEl(e))return'submit';\
-        if(e.closest('label')){{\
-          const r=resolveLabelTargets(e);\
-          if(r.targets.some(isSubmitEl))return'submit';\
-          if(r.targets.some(isDownloadEl))return'download';\
-          if(r.targets.some(isJsLinkEl))return'javascript_link';\
-          if(r.unresolved)return'unresolved_label';\
+        const e=deepQuery({sel});if(!e)return'missing';\
+        e.scrollIntoView({{block:'center',inline:'center'}});\
+        const b=e.getBoundingClientRect();let x=b.left+b.width/2,y=b.top+b.height/2;\
+        let h=document.elementFromPoint(x,y);\
+        for(;;){{let i=null;\
+          if(h&&h.shadowRoot)i=h.shadowRoot.elementFromPoint(x,y);\
+          else{{let d=null;try{{d=h&&h.contentDocument;}}catch(_){{}}\
+            if(d){{const r=h.getBoundingClientRect();x-=r.left+h.clientLeft;y-=r.top+h.clientTop;i=d.elementFromPoint(x,y);}}}}\
+          if(!i||i===h)break;h=i;}}\
+        for(const n of [e,h]){{\
+          if(!n)continue;\
+          if(isDownloadEl(n))return'download';\
+          if(isJsLinkEl(n))return'javascript_link';\
+          if(isSubmitEl(n))return'submit';\
+          if(n.closest('label')){{\
+            const r=resolveLabelTargets(n);\
+            if(r.targets.some(isSubmitEl))return'submit';\
+            if(r.targets.some(isDownloadEl))return'download';\
+            if(r.targets.some(isJsLinkEl))return'javascript_link';\
+            if(r.unresolved)return'unresolved_label';\
+          }}\
         }}\
         return'normal';}})()"
     );
@@ -248,7 +272,7 @@ pub async fn inspect_submit_target(
     let sel = serde_json::to_string(selector)?;
     let script = format!(
         "(()=>{{{TARGET_RESOLVER_JS}\
-        const raw=document.querySelector({sel});\
+        const raw=deepQuery({sel});\
         if(!raw)return{{found:false,ok:false,method:'',action:'',fields:0,label:''}};\
         let e=raw;\
         const rt=(raw.tagName||'').toUpperCase();\
@@ -342,7 +366,7 @@ pub async fn inspect_download_target(
         let sel = serde_json::to_string(sel_raw)?;
         let script = format!(
             "(()=>{{{TARGET_RESOLVER_JS}\
-            const e=document.querySelector({sel});\
+            const e=deepQuery({sel});\
             if(!e)return{{found:false,is_submit:false,is_link:false,href:'',dl:'',label:''}};\
             const lbl=e.closest('label')?resolveLabelTargets(e):{{targets:[],unresolved:false}};\
             const is_submit=isSubmitEl(e)||lbl.targets.some(isSubmitEl)||lbl.unresolved;\
@@ -427,7 +451,7 @@ pub async fn execute_submit(page: &Page, selector: &str) -> Result<()> {
     let sel = serde_json::to_string(selector)?;
     let tag = page
         .evaluate(format!(
-            "(()=>{{const e=document.querySelector({sel});return e?(e.tagName||'').toUpperCase():'';}})()"
+            "(()=>{{{TARGET_RESOLVER_JS}const e=deepQuery({sel});return e?(e.tagName||'').toUpperCase():'';}})()"
         ))
         .await?
         .into_value::<String>()
@@ -437,18 +461,49 @@ pub async fn execute_submit(page: &Page, selector: &str) -> Result<()> {
     }
     if tag == "FORM" {
         page.evaluate(format!(
-            "(()=>{{const f=document.querySelector({sel});if(!f)throw new Error('missing form');\
+            "(()=>{{{TARGET_RESOLVER_JS}const f=deepQuery({sel});if(!f)throw new Error('missing form');\
             if(typeof f.requestSubmit==='function')f.requestSubmit();else f.submit();}})()"
         ))
         .await?;
         return Ok(());
     }
-    let el = page
-        .find_element(selector)
+    if let Ok(el) = page.find_element(selector).await {
+        el.click()
+            .await
+            .map_err(|e| eyre::eyre!("submit click failed: {e}"))?;
+        return Ok(());
+    }
+    page.evaluate(format!(
+        "(()=>{{{TARGET_RESOLVER_JS}const e=deepQuery({sel});if(!e)throw new Error('missing submit target');e.click();}})()"
+    ))
+    .await
+    .map_err(|e| eyre::eyre!("submit click failed: {e}"))?;
+    Ok(())
+}
+
+/// Click an approved download link/control, falling back to `deepQuery` so
+/// targets inside open Shadow DOM roots execute cleanly after approval.
+pub async fn execute_download_click(page: &Page, selector: &str) -> Result<()> {
+    if let Ok(el) = page.find_element(selector).await {
+        el.click()
+            .await
+            .map_err(|e| eyre::eyre!("download click failed: {e}"))?;
+        return Ok(());
+    }
+    let sel = serde_json::to_string(selector)?;
+    let clicked = page
+        .evaluate(format!(
+            "(()=>{{{TARGET_RESOLVER_JS}\
+            const raw=deepQuery({sel});if(!raw)return false;\
+            const a=raw.closest?raw.closest('a[href]'):null;\
+            (a||raw).click();return true;}})()"
+        ))
         .await
-        .map_err(|_| eyre::eyre!("submit target no longer exists on the page"))?;
-    el.click()
-        .await
-        .map_err(|e| eyre::eyre!("submit click failed: {e}"))?;
+        .map_err(|e| eyre::eyre!("download click failed: {e}"))?
+        .into_value::<bool>()
+        .unwrap_or(false);
+    if !clicked {
+        bail!("download element missing: {selector}");
+    }
     Ok(())
 }

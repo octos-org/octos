@@ -380,7 +380,7 @@ Octos supports 18 LLM provider families out of the box. Cloud providers require 
 4. Create a new API key
 5. Copy the key
 6. Set it: `export ZAI_API_KEY="your-key"`
-7. Note: the `zai` (`api.z.ai/api/paas/v4`) and `zai-coding` (`api.z.ai/api/coding/paas/v4`) lanes speak OpenAI Chat Completions, the only Z.AI protocol that reports prompt-cache hits. A saved `base_url` of `https://api.z.ai/api/anthropic` is migrated to the lane's OpenAI-compatible root with a warning; set `api_type: "anthropic"` to keep the (uncached) Anthropic Messages protocol
+7. Note: the `zai` (`api.z.ai/api/paas/v4`) and `zai-coding` (`api.z.ai/api/coding/paas/v4`) lanes speak OpenAI Chat Completions, the only Z.AI protocol that reports prompt-cache hits. A saved `base_url` is used verbatim, so remove an old `https://api.z.ai/api/anthropic` value; set `api_type: "anthropic"` to keep the (uncached) Anthropic Messages protocol
 
 **Nvidia NIM:**
 1. Go to [Nvidia NIM](https://build.nvidia.com/)
@@ -2065,10 +2065,6 @@ Bot: [uses translate tool with text="Hello world", target_lang="JA"]
 | Variable | Description |
 |----------|-------------|
 | **Long-running turns** | |
-| `OCTOS_CONVERGENCE_LLM_CALLS` | Tools-disabled reflection interval by LLM calls (default `20`) |
-| `OCTOS_CONVERGENCE_ACTIVE_TOKENS` | Reflection interval by uncached input + output tokens (default `100000`) |
-| `OCTOS_CONVERGENCE_SECS` | Reflection interval by elapsed seconds (default `300`) |
-| `OCTOS_FILE_CHURN_THRESHOLD` | Successful edits to one file before an early reflection; the second threshold also requests model/provider escalation (default `5`) |
 | **LLM Providers** | |
 | `ANTHROPIC_API_KEY` | Anthropic (Claude) API key |
 | `OPENAI_API_KEY` | OpenAI API key |
