@@ -162,17 +162,23 @@ pub trait Hook: Send + Sync {
         output
     }
 
-    /// Run a whole batch of tool calls in place of one [`Tool::execute`] per
-    /// call, for an executor that schedules a batch itself. `calls` are the
-    /// calls the loop would execute: valid arguments, registered tools. Return
-    /// one output per call, in order; `before_tool_call` and `after_tool_call`
-    /// are then not asked for these calls. `None` leaves the batch to the loop.
+    /// Whether this hook runs tool batches itself, in place of one
+    /// [`Tool::execute`] per call. The first hook that says so gets every batch.
+    fn runs_tool_batches(&self) -> bool {
+        false
+    }
+
+    /// Run a whole batch, for an executor that schedules a batch itself.
+    /// `calls` are the calls the loop would execute: valid arguments,
+    /// registered tools. Return one output per call, in order; a missing
+    /// output becomes an error result. `before_tool_call` and
+    /// `after_tool_call` are not asked for these calls.
     async fn run_tool_batch(
         &self,
         _calls: &[ToolCall],
         _cancel: &CancellationToken,
-    ) -> Option<Vec<ToolOutput>> {
-        None
+    ) -> Vec<ToolOutput> {
+        Vec::new()
     }
 
     async fn after_turn(&self, _turn: &Turn<'_>) -> TurnDecision {
