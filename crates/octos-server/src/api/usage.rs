@@ -13,7 +13,7 @@ use super::AppState;
 use super::auth_handlers;
 use super::router::AuthIdentity;
 use crate::profiles::ProfileStore;
-use crate::usage_ledger::{PersistentUsageLedger, QosAnalytics, UsageAnalytics, UsageQuery};
+use crate::usage_ledger::{PersistentUsageLedger, QosAccumulator, UsageAnalytics, UsageQuery};
 
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct UsageApiQuery {
@@ -120,27 +120,21 @@ pub(crate) async fn aggregate_profiles_usage(
         .list()
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     let mut aggregate = UsageAnalytics::default();
-    let mut qos_events = Vec::new();
+    let mut qos = QosAccumulator::default();
     for profile in profiles {
         let data_dir = store.resolve_data_dir(&profile);
         let ledger = PersistentUsageLedger::open(&data_dir)
             .await
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
         let ledger_query = query.clone().into_ledger_query(Some(profile.id.clone()));
-        aggregate.merge(
-            ledger
-                .analytics(ledger_query.clone())
-                .await
-                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
-        );
-        qos_events.extend(
-            ledger
-                .qos_events(ledger_query)
-                .await
-                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
-        );
+        let (profile_usage, profile_qos) = ledger
+            .analytics_parts(ledger_query)
+            .await
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        aggregate.merge(profile_usage);
+        qos.merge(profile_qos);
     }
-    aggregate.qos = QosAnalytics::from_events(&qos_events);
+    aggregate.qos = qos.finish();
     Ok(aggregate)
 }
 
