@@ -6,51 +6,42 @@ use serde_json::json;
 use std::path::Path;
 
 pub(super) fn render(result: CallToolResult, workspace: &Path) -> ToolResult {
-    let mut converted = ToolResult {
-        success: !result.is_error.unwrap_or(false),
-        ..Default::default()
+    let mut state = RenderState {
+        workspace,
+        remaining: octos_llm::vision::MAX_MEDIA_BYTES as usize,
+        converted: ToolResult {
+            success: !result.is_error.unwrap_or(false),
+            ..Default::default()
+        },
+        parts: Vec::new(),
+        files: Vec::new(),
     };
-    let mut parts = Vec::new();
-    let mut files = Vec::new();
-    let mut remaining = octos_llm::vision::MAX_MEDIA_BYTES as usize;
     for item in &result.content {
         match item {
-            ContentBlock::Text(text) => parts.push(text.text.clone()),
-            ContentBlock::Image(image) => attach_binary(
-                &image.data,
-                &image.mime_type,
-                "MCP image",
-                workspace,
-                &mut remaining,
-                &mut converted,
-                &mut parts,
-                &mut files,
-            ),
+            ContentBlock::Text(text) => state.parts.push(text.text.clone()),
+            ContentBlock::Image(image) => {
+                state.attach_binary(&image.data, &image.mime_type, "MCP image")
+            }
             ContentBlock::Resource(resource) => match &resource.resource {
                 ResourceContents::TextResourceContents { uri, text, .. } => {
-                    parts.push(format!("[Resource: {uri}]\n{text}"))
+                    state.parts.push(format!("[Resource: {uri}]\n{text}"))
                 }
                 ResourceContents::BlobResourceContents {
                     uri,
                     mime_type,
                     blob,
                     ..
-                } => attach_binary(
+                } => state.attach_binary(
                     blob,
                     mime_type.as_deref().unwrap_or("application/octet-stream"),
                     uri,
-                    workspace,
-                    &mut remaining,
-                    &mut converted,
-                    &mut parts,
-                    &mut files,
                 ),
-                other => parts.push(format!(
+                other => state.parts.push(format!(
                     "[Unsupported MCP resource contents: {}]",
                     serde_json::to_string(other).unwrap_or_default()
                 )),
             },
-            ContentBlock::ResourceLink(link) => parts.push(format!(
+            ContentBlock::ResourceLink(link) => state.parts.push(format!(
                 "[Resource link: {}] {}{}",
                 link.name,
                 link.uri,
@@ -59,84 +50,79 @@ pub(super) fn render(result: CallToolResult, workspace: &Path) -> ToolResult {
                     .map(|d| format!("\n{d}"))
                     .unwrap_or_default()
             )),
-            ContentBlock::Audio(audio) => attach_binary(
-                &audio.data,
-                &audio.mime_type,
-                "MCP audio",
-                workspace,
-                &mut remaining,
-                &mut converted,
-                &mut parts,
-                &mut files,
-            ),
-            other => parts.push(format!(
+            ContentBlock::Audio(audio) => {
+                state.attach_binary(&audio.data, &audio.mime_type, "MCP audio")
+            }
+            other => state.parts.push(format!(
                 "[Unsupported MCP content block: {}]",
                 serde_json::to_string(other).unwrap_or_default()
             )),
         }
     }
     if let Some(value) = &result.structured_content {
-        parts.push(format!("[Structured result]\n{value}"));
+        state.parts.push(format!("[Structured result]\n{value}"));
     }
-    converted.output = parts.join("\n");
-    converted.structured_metadata =
-        Some(json!({"structuredContent":result.structured_content,"resource_files":files}));
-    converted
+    state.converted.output = state.parts.join("\n");
+    state.converted.structured_metadata =
+        Some(json!({"structuredContent":result.structured_content,"resource_files":state.files}));
+    state.converted
 }
 
-#[allow(clippy::too_many_arguments)]
-fn attach_binary(
-    encoded: &str,
-    mime: &str,
-    label: &str,
-    workspace: &Path,
-    remaining: &mut usize,
-    result: &mut ToolResult,
-    parts: &mut Vec<String>,
-    files: &mut Vec<serde_json::Value>,
-) {
-    let decoded = (|| -> eyre::Result<Vec<u8>> {
-        eyre::ensure!(
-            encoded.len() <= remaining.saturating_add(2) / 3 * 4,
-            "binary attachment exceeds remaining size budget"
-        );
-        let bytes = base64::engine::general_purpose::STANDARD.decode(encoded)?;
-        eyre::ensure!(
-            bytes.len() <= *remaining,
-            "binary attachment exceeds remaining size budget"
-        );
-        *remaining -= bytes.len();
-        Ok(bytes)
-    })();
-    let outcome = decoded.and_then(|bytes| {
-        if mime.starts_with("image/") {
+struct RenderState<'a> {
+    workspace: &'a Path,
+    remaining: usize,
+    converted: ToolResult,
+    parts: Vec<String>,
+    files: Vec<serde_json::Value>,
+}
+
+impl RenderState<'_> {
+    fn attach_binary(&mut self, encoded: &str, mime: &str, label: &str) {
+        let outcome = (|| -> eyre::Result<()> {
             eyre::ensure!(
-                result.model_media.len() < 16,
-                "too many images in one tool result"
+                encoded.len() <= self.remaining.saturating_add(2) / 3 * 4,
+                "binary attachment exceeds remaining size budget"
             );
-            let path = octos_llm::vision::snapshot_image_bytes(&bytes)?;
-            result.model_media.push(path);
-            parts.push(format!("[Image attached: {label} ({mime})]"));
-        } else {
-            let capture = crate::tools::command_output::CommandOutput::new(workspace)?;
-            capture.append(&bytes);
-            capture.finish();
-            let saved = capture.view(false);
+            let bytes = base64::engine::general_purpose::STANDARD.decode(encoded)?;
             eyre::ensure!(
-                saved.error.is_none(),
-                "failed to save binary resource: {:?}",
-                saved.error
+                bytes.len() <= self.remaining,
+                "binary attachment exceeds remaining size budget"
             );
-            files.push(json!({"uri":label,"mime_type":mime,"path":saved.path,"bytes":bytes.len()}));
-            parts.push(format!(
-                "[Binary resource: {label} ({mime}), {} bytes; saved to {}]",
-                bytes.len(),
-                saved.path.display()
-            ));
+            self.remaining -= bytes.len();
+            if mime.starts_with("image/") {
+                eyre::ensure!(
+                    self.converted.model_media.len() < 16,
+                    "too many images in one tool result"
+                );
+                self.converted
+                    .model_media
+                    .push(octos_llm::vision::snapshot_image_bytes(&bytes)?);
+                self.parts
+                    .push(format!("[Image attached: {label} ({mime})]"));
+            } else {
+                let capture = crate::tools::command_output::CommandOutput::new(self.workspace)?;
+                capture.append(&bytes);
+                capture.finish();
+                let saved = capture.view(false);
+                eyre::ensure!(
+                    saved.error.is_none(),
+                    "failed to save binary resource: {:?}",
+                    saved.error
+                );
+                self.files.push(
+                    json!({"uri":label,"mime_type":mime,"path":saved.path,"bytes":bytes.len()}),
+                );
+                self.parts.push(format!(
+                    "[Binary resource: {label} ({mime}), {} bytes; saved to {}]",
+                    bytes.len(),
+                    saved.path.display()
+                ));
+            }
+            Ok(())
+        })();
+        if let Err(error) = outcome {
+            self.parts
+                .push(format!("[Attachment {label} not shown: {error}]"));
         }
-        Ok(())
-    });
-    if let Err(error) = outcome {
-        parts.push(format!("[Attachment {label} not shown: {error}]"));
     }
 }

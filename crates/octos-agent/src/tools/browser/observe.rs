@@ -22,6 +22,7 @@ const MAX_LABEL_CHARS: usize = 48;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ObservedElement {
+    #[serde(default)]
     pub ref_id: String,
     pub tag: String,
     pub role: String,
@@ -72,21 +73,7 @@ struct RawObserveDom {
     scroll_y: f64,
     scroll_width: f64,
     scroll_height: f64,
-    elements: Vec<RawObservedElement>,
-}
-
-#[derive(Deserialize)]
-struct RawObservedElement {
-    tag: String,
-    role: String,
-    input_type: Option<String>,
-    sensitive: bool,
-    effect: String,
-    label: String,
-    x: f64,
-    y: f64,
-    width: f64,
-    height: f64,
+    elements: Vec<ObservedElement>,
 }
 
 /// Shared JS helpers for sensitive-field and side-effect detection across
@@ -265,22 +252,10 @@ pub(super) async fn run_managed_observe(browser: &Arc<SessionBrowser>) -> Result
     let raw = collect_elements(&page, &css_vp).await?;
     let mut list = Vec::with_capacity(raw.elements.len());
     let mut map = HashMap::with_capacity(raw.elements.len());
-    for (idx, item) in raw.elements.into_iter().enumerate() {
-        let ref_id = format!("e{}", idx + 1);
-        let el = ObservedElement {
-            ref_id: ref_id.clone(),
-            tag: item.tag,
-            role: item.role,
-            input_type: item.input_type,
-            sensitive: item.sensitive,
-            effect: item.effect,
-            label: sanitize_short_label(&item.label),
-            x: item.x,
-            y: item.y,
-            width: item.width,
-            height: item.height,
-        };
-        map.insert(ref_id, el.clone());
+    for (idx, mut el) in raw.elements.into_iter().enumerate() {
+        el.ref_id = format!("e{}", idx + 1);
+        el.label = sanitize_short_label(&el.label);
+        map.insert(el.ref_id.clone(), el.clone());
         list.push(el);
     }
     let origin = doc.origin();

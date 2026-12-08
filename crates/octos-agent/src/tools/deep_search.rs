@@ -329,19 +329,19 @@ impl Tool for DeepSearchTool {
                         item.published.as_deref().unwrap_or(""),
                         page.content
                     );
-                    persist_page_content(
-                        &filepath,
-                        &page_content,
-                        url,
-                        &mut saved_count,
-                        &mut saved_files,
-                    )
-                    .await?;
+                    write_research_artifact(&filepath, &page_content, "page content").await?;
+                    saved_count += 1;
+                    saved_files.push(format!("  - {} ({url})", filepath.display()));
 
                     // Return truncated preview inline to keep context small
-                    output.push_str(&format!("## Source [{}]: {}\n", i + 1, url));
+                    let preview = octos_research::text::truncate_chars(
+                        &page.content,
+                        INLINE_CHARS_PER_PAGE,
+                        "\n... (truncated, use read_file for full content)",
+                    );
                     output.push_str(&format!(
-                        "_{} — {}{}{}_\n",
+                        "## Source [{}]: {url}\n_{} — {}{}{}_\n_Full content: {}_\n\n{preview}\n\n---\n\n",
+                        i + 1,
                         one_line(&item.title),
                         one_line(&item.source),
                         item.published
@@ -352,15 +352,8 @@ impl Tool for DeepSearchTool {
                             .as_deref()
                             .map(|l| format!(" · {l}"))
                             .unwrap_or_default(),
+                        filepath.display(),
                     ));
-                    output.push_str(&format!("_Full content: {}_\n\n", filepath.display()));
-                    let preview = octos_research::text::truncate_chars(
-                        &page.content,
-                        INLINE_CHARS_PER_PAGE,
-                        "\n... (truncated, use read_file for full content)",
-                    );
-                    output.push_str(&preview);
-                    output.push_str("\n\n---\n\n");
                     items.push(item);
                 }
                 Ok(_) => {}
@@ -383,9 +376,9 @@ impl Tool for DeepSearchTool {
                     write_research_artifact(&filepath, &err_content, "fetch error artifact")
                         .await?;
                     failed_files.push(format!("  - {} ({url}): {display}", filepath.display()));
-                    output.push_str(&format!("## Source [{}]: {url} — FETCH FAILED\n", i + 1));
                     output.push_str(&format!(
-                        "_Error: {display}. Saved error artifact: {}_\n\n---\n\n",
+                        "## Source [{}]: {url} — FETCH FAILED\n_Error: {display}. Saved error artifact: {}_\n\n---\n\n",
+                        i + 1,
                         filepath.display()
                     ));
                     // Same skipped-row shape as the app skill: structured
@@ -423,21 +416,7 @@ impl Tool for DeepSearchTool {
 async fn write_research_artifact(path: &Path, contents: &str, artifact: &str) -> Result<()> {
     tokio::fs::write(path, contents)
         .await
-        .wrap_err_with(|| format!("failed to write {artifact}: {}", path.display()))?;
-    Ok(())
-}
-
-async fn persist_page_content(
-    filepath: &Path,
-    page_content: &str,
-    url: &str,
-    saved_count: &mut u32,
-    saved_files: &mut Vec<String>,
-) -> Result<()> {
-    write_research_artifact(filepath, page_content, "page content").await?;
-    *saved_count += 1;
-    saved_files.push(format!("  - {} ({})", filepath.display(), url));
-    Ok(())
+        .wrap_err_with(|| format!("failed to write {artifact}: {}", path.display()))
 }
 
 fn invalid_input(msg: &str) -> ToolResult {
@@ -793,13 +772,12 @@ fn extract_urls(output: &str) -> Vec<String> {
             urls.push(trimmed.to_string());
         }
         // "[N] url" format from Perplexity citations
-        if let Some(rest) = trimmed.strip_prefix('[') {
-            if let Some(after_bracket) = rest.find("] ") {
-                let url = &rest[after_bracket + 2..];
-                if url.starts_with("http") {
-                    urls.push(url.to_string());
-                }
-            }
+        if let Some(rest) = trimmed.strip_prefix('[')
+            && let Some(after_bracket) = rest.find("] ")
+            && let url = &rest[after_bracket + 2..]
+            && url.starts_with("http")
+        {
+            urls.push(url.to_string());
         }
     }
     urls

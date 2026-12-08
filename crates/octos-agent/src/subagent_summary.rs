@@ -192,31 +192,19 @@ impl AgentSummaryGenerator {
         if self.registry.is_active(&task_id) {
             return false;
         }
-        let session_id = session_id.into();
-
-        let provider = Arc::clone(&self.provider);
-        let tick = self.tick;
-        let window = self.summary_window;
-        let llm_timeout = self.llm_timeout;
-        let activity = Arc::clone(&self.activity);
-        let supervisor = self.supervisor.clone();
-        let watcher_task_id = task_id.clone();
-        let watcher_session_id = session_id.clone();
-        let min_runtime = self.min_runtime;
-
+        let ctx = WatcherCtx {
+            provider: Arc::clone(&self.provider),
+            tick: self.tick,
+            min_runtime: self.min_runtime,
+            window: self.summary_window,
+            llm_timeout: self.llm_timeout,
+            activity: Arc::clone(&self.activity),
+            supervisor: self.supervisor.clone(),
+            session_id: session_id.into(),
+            task_id: task_id.clone(),
+        };
         let handle = tokio::spawn(async move {
-            run_watcher_loop(
-                provider,
-                tick,
-                min_runtime,
-                window,
-                llm_timeout,
-                activity,
-                supervisor,
-                watcher_session_id,
-                watcher_task_id,
-            )
-            .await;
+            ctx.run_loop().await;
         });
 
         self.registry
@@ -230,8 +218,7 @@ impl AgentSummaryGenerator {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn run_watcher_loop(
+struct WatcherCtx {
     provider: Arc<dyn LlmProvider>,
     tick: Duration,
     min_runtime: Duration,
@@ -241,53 +228,117 @@ async fn run_watcher_loop(
     supervisor: TaskSupervisor,
     session_id: String,
     task_id: String,
-) {
-    // Item 4 of OCTOS_M8_FIX_FIRST_CHECKLIST_2026-04-24:
-    // honour `min_runtime` before producing the first summary. Short
-    // tasks that complete inside the warm-up window never trigger a
-    // cheap-lane LLM call. We poll terminal status during the wait so
-    // the watcher exits promptly when a fast task finishes. Use
-    // `tokio::time::Instant` so `tokio::time::pause()` test fixtures
-    // see the warm-up advance with virtual time.
-    let warmup_start = tokio::time::Instant::now();
-    while warmup_start.elapsed() < min_runtime {
-        if is_terminal(&supervisor, &task_id) {
-            return;
+}
+
+impl WatcherCtx {
+    async fn run_loop(&self) {
+        // Item 4 of OCTOS_M8_FIX_FIRST_CHECKLIST_2026-04-24:
+        // honour `min_runtime` before producing the first summary. Short
+        // tasks that complete inside the warm-up window never trigger a
+        // cheap-lane LLM call. We poll terminal status during the wait so
+        // the watcher exits promptly when a fast task finishes. Use
+        // `tokio::time::Instant` so `tokio::time::pause()` test fixtures
+        // see the warm-up advance with virtual time.
+        let warmup_start = tokio::time::Instant::now();
+        while warmup_start.elapsed() < self.min_runtime {
+            if is_terminal(&self.supervisor, &self.task_id) {
+                return;
+            }
+            // Cap each warm-up nap at the regular tick so terminal detection
+            // stays tight even if the operator configured a long min_runtime.
+            let remaining = self.min_runtime.saturating_sub(warmup_start.elapsed());
+            let nap = remaining.min(self.tick);
+            if nap.is_zero() {
+                break;
+            }
+            tokio::time::sleep(nap).await;
         }
-        // Cap each warm-up nap at the regular tick so terminal detection
-        // stays tight even if the operator configured a long min_runtime.
-        let remaining = min_runtime.saturating_sub(warmup_start.elapsed());
-        let nap = remaining.min(tick);
-        if nap.is_zero() {
-            break;
+
+        let mut tick_seq: u32 = 0;
+        // #2194 review: per-watcher dedupe state — see [`LastTickSummary`].
+        let mut last_emitted: Option<LastTickSummary> = None;
+        loop {
+            tick_seq = tick_seq.saturating_add(1);
+            let _ = self.summarize_tick(tick_seq, &mut last_emitted).await;
+
+            if is_terminal(&self.supervisor, &self.task_id) {
+                break;
+            }
+            tokio::time::sleep(self.tick).await;
+            if is_terminal(&self.supervisor, &self.task_id) {
+                break;
+            }
         }
-        tokio::time::sleep(nap).await;
     }
 
-    let mut tick_seq: u32 = 0;
-    // #2194 review: per-watcher dedupe state — see [`LastTickSummary`].
-    let mut last_emitted: Option<LastTickSummary> = None;
-    loop {
-        tick_seq = tick_seq.saturating_add(1);
-        let _ = summarize_tick(
-            Arc::clone(&provider),
-            llm_timeout,
-            Arc::clone(&activity),
-            &supervisor,
-            &session_id,
-            &task_id,
-            tick_seq,
-            window,
-            &mut last_emitted,
-        )
-        .await;
+    async fn summarize_tick(
+        &self,
+        tick_seq: u32,
+        last: &mut Option<LastTickSummary>,
+    ) -> Option<String> {
+        let lines = self.activity.snapshot(&self.task_id, self.window);
+        // Render the prompt FIRST: it is both the dedupe key and the exact bytes
+        // the provider would receive, so post-truncation-identical snapshots
+        // dedupe correctly.
+        let prompt = build_prompt(&lines);
 
-        if is_terminal(&supervisor, &task_id) {
-            break;
+        // Unchanged rendered prompt => identical answer. Re-emit the previous
+        // summary with its ORIGINAL production timestamp (tick_seq still advances
+        // to show the watcher is live) and skip the LLM round trip entirely. A
+        // changed prompt, an LLM failure, or an empty summary all fall through to
+        // a real call — failures never latch.
+        if let Some(prev) = last.as_ref()
+            && prev.prompt == prompt
+        {
+            let summary = prev.summary.clone();
+            self.emit_progress(&summary, tick_seq, prev.produced_at);
+            return Some(summary);
         }
-        tokio::time::sleep(tick).await;
-        if is_terminal(&supervisor, &task_id) {
-            break;
+
+        let summary =
+            match fetch_summary(Arc::clone(&self.provider), prompt.clone(), self.llm_timeout).await
+            {
+                Ok(s) => s,
+                Err(error) => {
+                    tracing::warn!(
+                        task_id = %self.task_id,
+                        tick = tick_seq,
+                        error = %error,
+                        "subagent summary LLM call failed; continuing without summary update"
+                    );
+                    return None;
+                }
+            };
+
+        let trimmed = clean_summary(&summary);
+        if trimmed.is_empty() {
+            return None;
+        }
+
+        let produced_at = Utc::now();
+        *last = Some(LastTickSummary {
+            prompt,
+            summary: trimmed.clone(),
+            produced_at,
+        });
+        self.emit_progress(&trimmed, tick_seq, produced_at);
+        Some(trimmed)
+    }
+
+    fn emit_progress(&self, summary: &str, tick_seq: u32, produced_at: chrono::DateTime<Utc>) {
+        let event = HarnessEvent::subagent_progress(
+            self.session_id.clone(),
+            self.task_id.clone(),
+            summary.to_string(),
+            tick_seq,
+            produced_at,
+        );
+        if let Err(error) = self.supervisor.apply_harness_event(&self.task_id, &event) {
+            tracing::debug!(
+                task_id = %self.task_id,
+                error = %error,
+                "subagent summary event could not be applied to supervisor"
+            );
         }
     }
 }
@@ -321,103 +372,6 @@ struct LastTickSummary {
     /// it). Reused on deduped ticks so the event's `at` never lies about
     /// production time; tick_seq alone conveys that the watcher is live.
     produced_at: chrono::DateTime<chrono::Utc>,
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn summarize_tick(
-    provider: Arc<dyn LlmProvider>,
-    llm_timeout: Duration,
-    activity: Arc<ActivitySource>,
-    supervisor: &TaskSupervisor,
-    session_id: &str,
-    task_id: &str,
-    tick_seq: u32,
-    window: usize,
-    last: &mut Option<LastTickSummary>,
-) -> Option<String> {
-    let lines = activity.snapshot(task_id, window);
-    // Render the prompt FIRST: it is both the dedupe key and the exact bytes
-    // the provider would receive, so post-truncation-identical snapshots
-    // dedupe correctly.
-    let prompt = build_prompt(&lines);
-
-    // Unchanged rendered prompt => identical answer. Re-emit the previous
-    // summary with its ORIGINAL production timestamp (tick_seq still advances
-    // to show the watcher is live) and skip the LLM round trip entirely. A
-    // changed prompt, an LLM failure, or an empty summary all fall through to
-    // a real call — failures never latch.
-    if let Some(prev) = last.as_ref()
-        && prev.prompt == prompt
-    {
-        let summary = prev.summary.clone();
-        emit_progress(
-            supervisor,
-            session_id,
-            task_id,
-            &summary,
-            tick_seq,
-            prev.produced_at,
-        );
-        return Some(summary);
-    }
-
-    let summary = match fetch_summary(Arc::clone(&provider), prompt.clone(), llm_timeout).await {
-        Ok(s) => s,
-        Err(error) => {
-            tracing::warn!(
-                task_id = %task_id,
-                tick = tick_seq,
-                error = %error,
-                "subagent summary LLM call failed; continuing without summary update"
-            );
-            return None;
-        }
-    };
-
-    let trimmed = clean_summary(&summary);
-    if trimmed.is_empty() {
-        return None;
-    }
-
-    let produced_at = Utc::now();
-    *last = Some(LastTickSummary {
-        prompt,
-        summary: trimmed.clone(),
-        produced_at,
-    });
-    emit_progress(
-        supervisor,
-        session_id,
-        task_id,
-        &trimmed,
-        tick_seq,
-        produced_at,
-    );
-    Some(trimmed)
-}
-
-fn emit_progress(
-    supervisor: &TaskSupervisor,
-    session_id: &str,
-    task_id: &str,
-    summary: &str,
-    tick_seq: u32,
-    produced_at: chrono::DateTime<chrono::Utc>,
-) {
-    let event = HarnessEvent::subagent_progress(
-        session_id.to_string(),
-        task_id.to_string(),
-        summary.to_string(),
-        tick_seq,
-        produced_at,
-    );
-    if let Err(error) = supervisor.apply_harness_event(task_id, &event) {
-        tracing::debug!(
-            task_id = %task_id,
-            error = %error,
-            "subagent summary event could not be applied to supervisor"
-        );
-    }
 }
 
 fn build_prompt(lines: &[String]) -> String {

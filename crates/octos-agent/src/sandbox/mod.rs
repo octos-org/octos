@@ -32,6 +32,13 @@ use tokio::process::Command;
 /// every existing `octos_agent::sandbox::BLOCKED_ENV_VARS` reference is unchanged.
 pub use octos_runtime_support::env_hygiene::BLOCKED_ENV_VARS;
 
+fn sandbox_error_command(reason: &str) -> Command {
+    let mut cmd = Command::new("sh");
+    cmd.arg("-c")
+        .arg(format!("echo 'sandbox error: {reason}' >&2; exit 1"));
+    cmd
+}
+
 /// Sandbox configuration.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SandboxConfig {
