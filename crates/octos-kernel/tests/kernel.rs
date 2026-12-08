@@ -420,14 +420,16 @@ struct Batch(Mutex<Vec<String>>);
 
 #[async_trait]
 impl Hook for Batch {
-    async fn run_tool_batch(
-        &self,
-        calls: &[ToolCall],
-        _: &CancellationToken,
-    ) -> Option<Vec<ToolOutput>> {
+    fn runs_tool_batches(&self) -> bool {
+        true
+    }
+
+    async fn run_tool_batch(&self, calls: &[ToolCall], _: &CancellationToken) -> Vec<ToolOutput> {
         let mut seen = self.0.lock().unwrap();
         seen.extend(calls.iter().map(|call| call.name.clone()));
-        Some(calls.iter().map(|_| ToolOutput::ok("batched")).collect())
+        // One output short: the loop answers the last call with an error.
+        let answered = calls.len() - 1;
+        vec![ToolOutput::ok("batched"); answered]
     }
 }
 
@@ -440,6 +442,7 @@ async fn a_hook_runs_the_batch_but_not_the_calls_the_loop_refuses() {
                 ("echo", r#"{"text":"one"}"#),
                 ("missing", "{}"),
                 ("echo", "{"),
+                ("echo", r#"{"text":"two"}"#),
             ],
         ),
         text("done"),
@@ -458,9 +461,10 @@ async fn a_hook_runs_the_batch_but_not_the_calls_the_loop_refuses() {
         .await;
 
     assert_eq!(out.end, RunEnd::Done);
-    assert_eq!(*batch.0.lock().unwrap(), ["echo"]);
+    assert_eq!(*batch.0.lock().unwrap(), ["echo", "echo"]);
     assert_eq!(runs.load(Ordering::SeqCst), 0);
     assert_eq!(session[2].content, "batched");
     assert!(session[3].content.contains("not found"));
     assert!(session[4].content.contains("not valid JSON"));
+    assert!(session[5].content.contains("returned no result"));
 }

@@ -382,8 +382,8 @@ impl<'a> Agent<'a> {
         }
     }
 
-    /// Offer the calls the loop would execute to the hooks as one batch. The
-    /// calls it would refuse still get their error result from `run_tool`.
+    /// Hand the calls the loop would execute to the hook that runs batches.
+    /// The calls it would refuse still get their error result from `run_tool`.
     async fn run_batch(
         &self,
         specs: &[ToolSpec],
@@ -391,6 +391,7 @@ impl<'a> Agent<'a> {
         bad_arguments: &HashMap<String, String>,
         cancel: &CancellationToken,
     ) -> Option<Vec<ToolOutput>> {
+        let hook = self.hooks.iter().find(|hook| hook.runs_tool_batches())?;
         let runnable = |call: &ToolCall| {
             !bad_arguments.contains_key(&call.id) && self.tool(specs, &call.name).is_some()
         };
@@ -399,27 +400,26 @@ impl<'a> Agent<'a> {
             .filter(|call| runnable(call))
             .cloned()
             .collect();
-        if batch.is_empty() || cancel.is_cancelled() {
+        if cancel.is_cancelled() {
             return None;
         }
-        let mut ran = None;
-        for hook in &self.hooks {
-            ran = hook.run_tool_batch(&batch, cancel).await;
-            if ran.is_some() {
-                break;
-            }
+        for call in &batch {
+            self.emit(Event::ToolStart(call.clone()));
         }
-        let mut ran = ran
-            .filter(|outputs| outputs.len() == batch.len())?
-            .into_iter();
+        let mut ran = match batch.is_empty() {
+            true => Vec::new(),
+            false => hook.run_tool_batch(&batch, cancel).await,
+        }
+        .into_iter();
         let mut outputs = Vec::with_capacity(calls.len());
         for call in calls {
             if !runnable(call) {
                 outputs.push(self.run_tool(specs, call, bad_arguments, cancel).await);
                 continue;
             }
-            let output = ran.next().unwrap_or_default();
-            self.emit(Event::ToolStart(call.clone()));
+            let output = ran.next().unwrap_or_else(|| {
+                ToolOutput::error(format!("Tool {} returned no result", call.name))
+            });
             self.emit(Event::ToolEnd {
                 call_id: call.id.clone(),
                 output: output.clone(),

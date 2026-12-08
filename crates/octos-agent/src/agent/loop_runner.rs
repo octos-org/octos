@@ -83,7 +83,7 @@ impl Drop for TaskPromptHistory {
 
 /// Keep projection provenance beside the immutable output log, not in prompt
 /// messages: compaction, voice rewrites and skipped user rows cannot shift it.
-struct TurnOutputLog {
+pub(super) struct TurnOutputLog {
     messages: Vec<Message>,
     provenance: AssistantSegmentProvenance,
 }
@@ -2614,7 +2614,7 @@ impl Agent {
     /// keys on the original ID too), so a real `success=false` slipped past
     /// and synth-ack still fired alongside the red error chip.
     #[allow(clippy::too_many_arguments)]
-    async fn handle_tool_use(
+    pub(super) async fn handle_tool_use(
         &self,
         response: &ChatResponse,
         messages: &mut Vec<Message>,
