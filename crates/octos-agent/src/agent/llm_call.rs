@@ -158,15 +158,48 @@ impl Agent {
         // the happy path never clones the config.
         let mut bumped_config: Option<ChatConfig> = None;
 
-        // All unsuccessful exits settle the rejected responses exactly once.
-        // Keep success settlement with the caller: successful responses below
-        // already carry the merged retry usage and attributed spend.
+        let price_response = |resp: &ChatResponse| {
+            self.response_usage_cost(
+                resp.usage.input_tokens,
+                resp.usage.output_tokens,
+                resp.usage.cache_read_tokens,
+                resp.usage.cache_write_tokens,
+                resp.provider_index,
+            )
+        };
+        let finalize_response =
+            |mut resp: ChatResponse, retry_usage: &TokenUsage, retry_spend: Option<f64>| {
+                let final_cost = price_response(&resp);
+                let attributed_cost = match (retry_spend, final_cost) {
+                    (None, None) => None,
+                    (a, b) => Some(a.unwrap_or(0.0) + b.unwrap_or(0.0)),
+                };
+                add_usage!(resp.usage, retry_usage);
+                self.observe_semantic_checkpoint_report(&resp, &provider_config);
+                self.observe_effective_provider_route(&resp);
+                (resp, attributed_cost)
+            };
+        let record_rejected =
+            |resp: &ChatResponse, retry_usage: &mut TokenUsage, retry_spend: &mut Option<f64>| {
+                if let Some(cost) = price_response(resp) {
+                    *retry_spend = Some(retry_spend.unwrap_or(0.0) + cost);
+                }
+                add_usage!(*retry_usage, resp.usage);
+            };
+        let emit_retry_progress = |attempt: u32, detail: &str| {
+            if emit_progress {
+                self.reporter()
+                    .report(ProgressEvent::StreamRetry { iteration });
+                self.reporter().report(ProgressEvent::LlmStatus {
+                    message: format!("Retrying ({}/{})... {detail}", attempt + 1, retry_max + 1),
+                    iteration,
+                });
+            }
+        };
+
         let result = async {
         for attempt in 0..=retry_max {
             let call_start = Instant::now();
-            // Try the full LLM call (stream creation + consumption)
-            // Estimate input tokens from message bytes (rough: ~4 chars per token
-            // for English, ~1.5 for CJK). Use bytes/3 as a conservative estimate.
             let input_bytes: usize = messages.iter().map(|m| m.content.len()).sum();
             let input_estimate = (input_bytes / 3) as u32;
 
@@ -190,11 +223,6 @@ impl Agent {
                     .await
                 }
             };
-            // Voice fail-fast: bound the WHOLE {build + consume} future with the
-            // voice overall deadline. The per-chunk `StreamTimeouts` only start
-            // inside `consume_stream`, so a provider that hangs while returning
-            // response headers would otherwise inherit the long production
-            // request timeout. Normal turns keep that long backstop unchanged.
             let call_result = if fail_fast {
                 match tokio::time::timeout(self.config.voice_overall_deadline, build_and_consume)
                     .await
@@ -213,38 +241,13 @@ impl Agent {
             match call_result {
                 Ok((response, streamed)) => {
                     if self.steer_input_pending() || !Self::is_retriable_response(&response) {
-                        // Genuine success -- merge retry usage into response.
-                        // Price the FINAL attempt at its own slot BEFORE the
-                        // merge, then add the pre-priced retry spend.
-                        let final_cost = self.response_usage_cost(
-                            response.usage.input_tokens,
-                            response.usage.output_tokens,
-                            response.usage.cache_read_tokens,
-                            response.usage.cache_write_tokens,
-                            response.provider_index,
-                        );
-                        let attributed_cost = match (retry_spend, final_cost) {
-                            (None, None) => None,
-                            (a, b) => Some(a.unwrap_or(0.0) + b.unwrap_or(0.0)),
-                        };
-                        let mut response = response;
-                        add_usage!(response.usage, retry_usage);
-                        self.observe_semantic_checkpoint_report(&response, &provider_config);
-                        self.observe_effective_provider_route(&response);
+                        let (response, attributed_cost) =
+                            finalize_response(response, &retry_usage, retry_spend);
 
                         if let Some(ref hooks) = self.hooks {
                             let latency_ms = call_start.elapsed().as_millis() as u64;
                             let cum_in = total_usage.input_tokens + response.usage.input_tokens;
                             let cum_out = total_usage.output_tokens + response.usage.output_tokens;
-                            // #2194 review: the payload carries the ATTRIBUTED
-                            // spend — each attempt priced at the slot that
-                            // produced it — never a reprice of the merged
-                            // usage at `self.llm.model_id()`, which misprices
-                            // cross-provider retries. `turn` has not recorded
-                            // THIS response yet, so its spend is exactly the
-                            // turn's prior responses; without a figure for
-                            // this call the turn's prior attributed spend is
-                            // still the honest cumulative.
                             let response_cost = attributed_cost;
                             let session_cost = match attributed_cost {
                                 Some(cost) => Some(turn.spend_usd() + cost),
@@ -270,21 +273,9 @@ impl Agent {
                         return Ok((response, streamed, attributed_cost));
                     }
 
-                    // Every rejected response consumed usage, including the
-                    // last streaming attempt and FailFast's single attempt.
-                    if let Some(cost) = self.response_usage_cost(
-                        response.usage.input_tokens,
-                        response.usage.output_tokens,
-                        response.usage.cache_read_tokens,
-                        response.usage.cache_write_tokens,
-                        response.provider_index,
-                    ) {
-                        retry_spend = Some(retry_spend.unwrap_or(0.0) + cost);
-                    }
-                    add_usage!(retry_usage, response.usage);
+                    record_rejected(&response, &mut retry_usage, &mut retry_spend);
 
                     if attempt == retry_max {
-                        // All streaming retries exhausted.
                         let reason = if response.stop_reason == StopReason::ContentFiltered {
                             "content filtered by safety/moderation"
                         } else {
@@ -296,7 +287,6 @@ impl Agent {
                         self.llm.report_late_failure();
 
                         if fail_fast {
-                            // FailFast: skip the non-streaming fallback, return error directly.
                             return Err(eyre::eyre!(
                                 "LLM returned empty response after {} retries: {}",
                                 retry_max + 1,
@@ -304,88 +294,36 @@ impl Agent {
                             ));
                         }
 
-                        // Try one final non-streaming call — this goes through
-                        // FallbackProvider.chat() which tries all fallback providers,
-                        // not just the primary.
                         warn!(
                             attempts = Self::LLM_RETRY_MAX + 1,
                             reason, "streaming retries exhausted, trying non-streaming fallback"
                         );
-
-                        // Non-streaming call triggers FallbackProvider's full fallback chain.
-                        // A truncation gets one direct retry with more output room;
-                        // every other error keeps its typed identity for loop_runner.
-                        let mut fallback_config = bumped_config
+                        let fallback_config = bumped_config
                             .clone()
                             .unwrap_or_else(|| provider_config.clone());
-                        let mut fallback_truncation_retried = false;
-                        loop {
-                        match self.llm.chat(messages, tools_spec, &fallback_config).await {
-                            Ok(fallback_resp) if !Self::is_retriable_response(&fallback_resp) => {
-                                info!("non-streaming fallback succeeded");
-                                let final_cost = self.response_usage_cost(
-                                    fallback_resp.usage.input_tokens,
-                                    fallback_resp.usage.output_tokens,
-                                    fallback_resp.usage.cache_read_tokens,
-                                    fallback_resp.usage.cache_write_tokens,
-                                    fallback_resp.provider_index,
-                                );
-                                let attributed_cost = match (retry_spend, final_cost) {
-                                    (None, None) => None,
-                                    (a, b) => Some(a.unwrap_or(0.0) + b.unwrap_or(0.0)),
-                                };
-                                let mut fallback_resp = fallback_resp;
-                                add_usage!(fallback_resp.usage, retry_usage);
-                                self.observe_semantic_checkpoint_report(
-                                    &fallback_resp,
-                                    &provider_config,
-                                );
-                                self.observe_effective_provider_route(&fallback_resp);
-                                return Ok((fallback_resp, false, attributed_cost));
-                            }
-                            Ok(fallback_resp) => {
-                                if let Some(cost) = self.response_usage_cost(
-                                    fallback_resp.usage.input_tokens,
-                                    fallback_resp.usage.output_tokens,
-                                    fallback_resp.usage.cache_read_tokens,
-                                    fallback_resp.usage.cache_write_tokens,
-                                    fallback_resp.provider_index,
-                                ) {
-                                    retry_spend = Some(retry_spend.unwrap_or(0.0) + cost);
-                                }
-                                add_usage!(retry_usage, fallback_resp.usage);
-                                warn!("non-streaming fallback also returned empty response");
-                            }
-                            Err(e) => {
-                                if !fallback_truncation_retried
-                                    && Self::is_truncated_tool_call_error(&e)
-                                {
-                                    let model_max = self.llm.max_output_tokens();
-                                    if let Some(current) = fallback_config.max_tokens.filter(|v| model_max > *v) {
-                                        fallback_config.max_tokens = Some(model_max);
-                                        fallback_truncation_retried = true;
-                                        warn!(
-                                            from = current,
-                                            to = model_max,
-                                            iteration,
-                                            "non-streaming truncated tool call — raising output budget for retry (#1712)"
-                                        );
-                                        continue;
-                                    }
-                                }
-                                return Err(e);
-                            }
+                        if let Some(resp) = self
+                            .run_non_streaming_fallback(
+                                messages,
+                                tools_spec,
+                                fallback_config,
+                                iteration,
+                                &mut retry_usage,
+                                &mut retry_spend,
+                            )
+                            .await?
+                        {
+                            info!("non-streaming fallback succeeded");
+                            let (resp, attributed_cost) =
+                                finalize_response(resp, &retry_usage, retry_spend);
+                            return Ok((resp, false, attributed_cost));
                         }
-
                         return Err(eyre::eyre!(
                             "LLM returned empty response after {} retries: {}",
                             Self::LLM_RETRY_MAX + 1,
                             reason
                         ));
-                        }
                     }
 
-                    // Retry after accounting for this rejected response above.
                     let delay = Duration::from_secs(1 << attempt);
                     let reason = if response.stop_reason == StopReason::ContentFiltered {
                         "content filtered by safety/moderation"
@@ -405,31 +343,13 @@ impl Agent {
                         reason,
                         "abnormal LLM response, retrying"
                     );
-                    // Clear stream forwarder buffer before retry so partial
-                    // text from this attempt isn't concatenated with the next.
-                    if emit_progress {
-                        self.reporter()
-                            .report(ProgressEvent::StreamRetry { iteration });
-                        self.reporter().report(ProgressEvent::LlmStatus {
-                            message: format!(
-                                "Retrying ({}/{})... {}",
-                                attempt + 1,
-                                retry_max + 1,
-                                reason,
-                            ),
-                            iteration,
-                        });
-                    }
+                    emit_retry_progress(attempt, reason);
                     tokio::time::sleep(delay).await;
                 }
                 Err(e) if octos_llm::LlmError::rate_limit_retries_exhausted(&e) => return Err(e),
                 Err(e) => {
                     if attempt < retry_max && Self::is_retryable_stream_error(&e) {
                         let delay = Duration::from_secs(1 << attempt);
-                        // #1712: a truncated tool call means the model needed
-                        // more output room than the per-turn cap allowed. Retry
-                        // with the model's full output budget so the next
-                        // attempt can complete the call. Only bump upward.
                         if Self::is_truncated_tool_call_error(&e) {
                             let model_max = self.llm.max_output_tokens();
                             if let Some(current) = provider_config.max_tokens.filter(|v| model_max > *v) {
@@ -456,116 +376,50 @@ impl Agent {
                             iteration,
                             "retryable stream error, retrying"
                         );
-                        // Clear stream forwarder buffer before retry so partial
-                        // text from this attempt isn't concatenated with the next.
-                        if emit_progress {
-                            self.reporter()
-                                .report(ProgressEvent::StreamRetry { iteration });
-                            self.reporter().report(ProgressEvent::LlmStatus {
-                                message: format!(
-                                    "Retrying ({}/{})... stream error",
-                                    attempt + 1,
-                                    retry_max + 1,
-                                ),
-                                iteration,
-                            });
-                        }
+                        emit_retry_progress(attempt, "stream error");
                         last_error = Some(e);
                         tokio::time::sleep(delay).await;
                     } else if attempt == retry_max {
-                        // Stream retries exhausted.
                         turn.record_retry(LoopRetryReason::ProviderFailover {
                             reason: "stream retries exhausted".to_string(),
                         });
                         self.llm.report_late_failure();
 
                         if fail_fast {
-                            // FailFast: skip the non-streaming fallback, return error directly.
                             return Err(e);
                         }
 
-                        // Try non-streaming with full fallback chain
                         warn!(
                             error = %e,
                             "stream retries exhausted, trying non-streaming fallback"
                         );
-                        let mut fallback_config = bumped_config
+                        let fallback_config = bumped_config
                             .clone()
                             .unwrap_or_else(|| provider_config.clone());
-                        let mut fallback_truncation_retried = false;
-                        loop {
-                        match self.llm.chat(messages, tools_spec, &fallback_config).await {
-                            Ok(resp) if !Self::is_retriable_response(&resp) => {
-                                info!("non-streaming fallback succeeded after stream failures");
-                                // Codex #1632 r2 P2: merge the accumulated
-                                // retry usage here like the empty-response
-                                // fallback does — earlier EMPTY attempts (not
-                                // just stream errors) can be behind us on
-                                // this path, and `retry_spend` already prices
-                                // them; returning fallback-only tokens next
-                                // to a spend that includes both would skew
-                                // the persisted token/cost pairing.
-                                let final_cost = self.response_usage_cost(
-                                    resp.usage.input_tokens,
-                                    resp.usage.output_tokens,
-                                    resp.usage.cache_read_tokens,
-                                    resp.usage.cache_write_tokens,
-                                    resp.provider_index,
-                                );
-                                let attributed_cost = match (retry_spend, final_cost) {
-                                    (None, None) => None,
-                                    (a, b) => Some(a.unwrap_or(0.0) + b.unwrap_or(0.0)),
-                                };
-                                let mut resp = resp;
-                                add_usage!(resp.usage, retry_usage);
-                                self.observe_semantic_checkpoint_report(&resp, &provider_config);
-                                self.observe_effective_provider_route(&resp);
-                                return Ok((resp, false, attributed_cost));
-                            }
-                            Ok(resp) => {
-                                if let Some(cost) = self.response_usage_cost(
-                                    resp.usage.input_tokens,
-                                    resp.usage.output_tokens,
-                                    resp.usage.cache_read_tokens,
-                                    resp.usage.cache_write_tokens,
-                                    resp.provider_index,
-                                ) {
-                                    retry_spend = Some(retry_spend.unwrap_or(0.0) + cost);
-                                }
-                                add_usage!(retry_usage, resp.usage);
-                                warn!("non-streaming fallback also returned empty");
-                            }
-                            Err(fb_err) => {
-                                if !fallback_truncation_retried
-                                    && Self::is_truncated_tool_call_error(&fb_err)
-                                {
-                                    let model_max = self.llm.max_output_tokens();
-                                    if let Some(current) = fallback_config.max_tokens.filter(|v| model_max > *v) {
-                                        fallback_config.max_tokens = Some(model_max);
-                                        fallback_truncation_retried = true;
-                                        warn!(
-                                            from = current,
-                                            to = model_max,
-                                            iteration,
-                                            "non-streaming truncated tool call — raising output budget for retry (#1712)"
-                                        );
-                                        continue;
-                                    }
-                                }
-                                return Err(fb_err);
-                            }
+                        if let Some(resp) = self
+                            .run_non_streaming_fallback(
+                                messages,
+                                tools_spec,
+                                fallback_config,
+                                iteration,
+                                &mut retry_usage,
+                                &mut retry_spend,
+                            )
+                            .await?
+                        {
+                            info!("non-streaming fallback succeeded after stream failures");
+                            let (resp, attributed_cost) =
+                                finalize_response(resp, &retry_usage, retry_spend);
+                            return Ok((resp, false, attributed_cost));
                         }
                         return Err(e);
-                        }
                     } else {
-                        // Non-retryable error -- propagate immediately
                         return Err(e);
                     }
                 }
             }
         }
 
-        // All retries exhausted with errors
         Err(last_error.unwrap_or_else(|| eyre::eyre!("LLM call failed after retries")))
         }
         .await;
@@ -573,6 +427,57 @@ impl Agent {
             turn.record_usage(&retry_usage, None, retry_spend);
         }
         result
+    }
+
+    /// Run non-streaming `llm.chat` fallback with a single truncation budget bump.
+    /// Returns `Ok(Some(resp))` on non-retriable response, `Ok(None)` if still empty/filtered.
+    async fn run_non_streaming_fallback(
+        &self,
+        messages: &[Message],
+        tools_spec: &[ToolSpec],
+        mut fallback_config: ChatConfig,
+        iteration: u32,
+        retry_usage: &mut TokenUsage,
+        retry_spend: &mut Option<f64>,
+    ) -> Result<Option<ChatResponse>> {
+        let mut truncation_retried = false;
+        loop {
+            match self.llm.chat(messages, tools_spec, &fallback_config).await {
+                Ok(resp) if !Self::is_retriable_response(&resp) => return Ok(Some(resp)),
+                Ok(resp) => {
+                    if let Some(cost) = self.response_usage_cost(
+                        resp.usage.input_tokens,
+                        resp.usage.output_tokens,
+                        resp.usage.cache_read_tokens,
+                        resp.usage.cache_write_tokens,
+                        resp.provider_index,
+                    ) {
+                        *retry_spend = Some(retry_spend.unwrap_or(0.0) + cost);
+                    }
+                    add_usage!(*retry_usage, resp.usage);
+                    warn!("non-streaming fallback also returned empty response");
+                    return Ok(None);
+                }
+                Err(err) => {
+                    if !truncation_retried && Self::is_truncated_tool_call_error(&err) {
+                        let model_max = self.llm.max_output_tokens();
+                        if let Some(current) = fallback_config.max_tokens.filter(|v| model_max > *v)
+                        {
+                            fallback_config.max_tokens = Some(model_max);
+                            truncation_retried = true;
+                            warn!(
+                                from = current,
+                                to = model_max,
+                                iteration,
+                                "non-streaming truncated tool call — raising output budget for retry (#1712)"
+                            );
+                            continue;
+                        }
+                    }
+                    return Err(err);
+                }
+            }
+        }
     }
 
     fn observe_semantic_checkpoint_report(&self, response: &ChatResponse, config: &ChatConfig) {
