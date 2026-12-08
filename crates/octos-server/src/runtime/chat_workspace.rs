@@ -250,102 +250,6 @@ fn validate_server_root(
     Ok(())
 }
 
-/// Move the pre-release #3326 root into the release root. Both locations on
-/// the same startup mean we cannot prove a merge is safe; refuse instead of
-/// silently choosing one.
-fn migrate_server_root(
-    data_dir: &Path,
-    profile_data_dirs: &[PathBuf],
-    root: &Path,
-) -> std::io::Result<()> {
-    let old_raw = data_dir.join(CHATS_DIR);
-    let new_raw = data_dir.join(CHAT_WORKSPACES_DIR);
-    let old_meta = match std::fs::symlink_metadata(&old_raw) {
-        Ok(meta) => Some(meta),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-        Err(error) => return Err(error),
-    };
-    if old_meta
-        .as_ref()
-        .is_some_and(|meta| meta.file_type().is_symlink())
-    {
-        return Err(std::io::Error::other(format!(
-            "old server chats root {} is a symlink; refusing to move its target",
-            old_raw.display()
-        )));
-    }
-    if let Ok(meta) = std::fs::symlink_metadata(&new_raw)
-        && meta.file_type().is_symlink()
-    {
-        return Err(std::io::Error::other(format!(
-            "server chats root {} is a symlink; refusing to write through it",
-            new_raw.display()
-        )));
-    }
-    let old = canonical_dir(&old_raw);
-    if old == root {
-        return Ok(());
-    }
-    if profile_data_dirs
-        .iter()
-        .any(|profile| canonical_dir(&chats_root(profile)) == old)
-    {
-        // The old path is this profile's legacy root, not the pre-release
-        // server root. It may hold pre-upgrade chats and must stay put.
-        return Ok(());
-    }
-    if profile_data_dirs
-        .iter()
-        .any(|profile| canonical_dir(profile).starts_with(&old))
-    {
-        return Err(std::io::Error::other(format!(
-            "old server chats root {} contains a configured profile data directory; refusing to move the profile",
-            old_raw.display()
-        )));
-    }
-    let Some(old_meta) = old_meta else {
-        return Ok(());
-    };
-    if !old_meta.is_dir() {
-        return Err(std::io::Error::other(format!(
-            "old server chats root {} is not a directory",
-            old_raw.display()
-        )));
-    }
-    let old_empty = std::fs::read_dir(&old)?.next().is_none();
-    match std::fs::symlink_metadata(&new_raw) {
-        Ok(meta) if meta.is_dir() => {
-            if std::fs::read_dir(&new_raw)?.next().is_some() && !old_empty {
-                return Err(std::io::Error::other(format!(
-                    "cannot move old server chats root {} to {}: both directories contain data",
-                    old_raw.display(),
-                    new_raw.display()
-                )));
-            }
-            if old_empty {
-                std::fs::remove_dir(&old_raw)?;
-                return Ok(());
-            }
-            std::fs::remove_dir(&new_raw)?;
-        }
-        Ok(_) => {
-            return Err(std::io::Error::other(format!(
-                "server chats root {} is not a directory",
-                new_raw.display()
-            )));
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error),
-    }
-    std::fs::rename(&old_raw, &new_raw).map_err(|error| {
-        std::io::Error::other(format!(
-            "cannot move old server chats root {} to {}: {error}",
-            old_raw.display(),
-            new_raw.display()
-        ))
-    })
-}
-
 /// Create and reserve the one server-level root. Its stable address is known
 /// before any sandbox is built, so even a profile created later is already
 /// hidden from every command started by this process.
@@ -354,9 +258,17 @@ pub fn configure_server_root(
     profile_data_dirs: &[PathBuf],
     workspace_roots: &[PathBuf],
 ) -> std::io::Result<PathBuf> {
-    let root = registered_path(&canonical_dir(&data_dir.join(CHAT_WORKSPACES_DIR)));
+    let raw_root = data_dir.join(CHAT_WORKSPACES_DIR);
+    if let Ok(meta) = std::fs::symlink_metadata(&raw_root)
+        && meta.file_type().is_symlink()
+    {
+        return Err(std::io::Error::other(format!(
+            "server chats root {} is a symlink; refusing to write through it",
+            raw_root.display()
+        )));
+    }
+    let root = registered_path(&canonical_dir(&raw_root));
     validate_server_root(&root, profile_data_dirs, workspace_roots)?;
-    migrate_server_root(data_dir, profile_data_dirs, &root)?;
     private_dir(&root, true)?;
     let identity = root_identity(&root)?;
     let is_empty = root.read_dir()?.next().is_none();
