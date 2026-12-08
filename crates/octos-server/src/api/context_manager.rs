@@ -3218,6 +3218,10 @@ impl ContextManager {
         let trigger = policy.trigger.clone();
         let (mut retained, retained_item_ids, dropped_item_ids) =
             self.compaction_replacement_items(&policy);
+        let summary = match self.split_user_index(&dropped_item_ids.iter().cloned().collect()) {
+            Some(_) => format!("{INTRA_TURN_SUMMARY_NOTE}\n\n{summary}"),
+            None => summary,
+        };
         let candidate = compaction_candidate_for(&policy, &dropped_item_ids);
         let summary_item_id = TranscriptItemId::new(format!("ctxitem_{:06}", self.next_item_seq));
         let recorded_at_ms = Utc::now().timestamp_millis();
@@ -3444,6 +3448,19 @@ impl ContextManager {
         })
     }
 
+    /// Index of the newest user request when `dropped` holds rows after it:
+    /// a cut inside the newest turn.
+    fn split_user_index(&self, dropped: &HashSet<TranscriptItemId>) -> Option<usize> {
+        self.items
+            .iter()
+            .rposition(|item| matches!(item.kind, TranscriptItemKind::UserInput { .. }))
+            .filter(|user| {
+                self.items[user + 1..]
+                    .iter()
+                    .any(|item| dropped.contains(&item.id))
+            })
+    }
+
     pub(crate) fn compaction_input(
         &self,
         policy: &CompactContextPolicy,
@@ -3455,17 +3472,8 @@ impl ContextManager {
             .with_tool_output_policy(self.tool_output_policy.clone());
         // Stale superseded snapshots are not history (no summary of only them).
         let superseded = superseded_snapshot_ids(&self.items);
-        // After a cut inside the newest turn the summary must still see the
-        // request that work served; the request itself stays raw.
-        let split_user = self
-            .items
-            .iter()
-            .rposition(|item| matches!(item.kind, TranscriptItemKind::UserInput { .. }))
-            .filter(|user| {
-                self.items[user + 1..]
-                    .iter()
-                    .any(|item| dropped_item_ids.contains(&item.id))
-            });
+        // A mid-turn cut's summary still sees the request (which stays raw).
+        let split_user = self.split_user_index(&dropped_item_ids);
         probe.items = self
             .items
             .iter()
@@ -4928,6 +4936,10 @@ fn rebuild_semantic_tool_groups(items: &mut [TranscriptItem]) {
         }
     }
 }
+
+/// Opens a summary that also covers work done for the request after it.
+const INTRA_TURN_SUMMARY_NOTE: &str = "This summary also covers the work already done for the \
+     request that follows it; continue that work from the messages after the request.";
 
 /// The raw tail a compaction keeps, as `(split_user, tail_start)`: blocks from
 /// `tail_start` on stay raw, plus block `split_user` when the newest turn is
