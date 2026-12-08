@@ -567,189 +567,147 @@ impl PluginTool {
     /// paths flow through unchanged and the plugin's own
     /// `read_to_string` reports `os error 2`, which the LLM can act
     /// on.
+    fn rewrite_file_args_with(
+        &self,
+        args: &serde_json::Value,
+        resolve_input: impl Fn(&str) -> Result<String, eyre::Report>,
+        resolve_output: impl Fn(&str) -> Result<String, eyre::Report>,
+        resolve_style: impl Fn(&str) -> Result<Option<String>, eyre::Report>,
+    ) -> Result<serde_json::Value, eyre::Report> {
+        let Some(obj) = args.as_object() else {
+            return Ok(args.clone());
+        };
+        let mut rewritten = serde_json::Map::with_capacity(obj.len());
+        for (key, value) in obj {
+            let replacement = match (key.as_str(), value) {
+                (
+                    "audio_path" | "file_path" | "input" | "script_path" | "video_path"
+                    | "text_path",
+                    serde_json::Value::String(path),
+                ) => Some(serde_json::Value::String(resolve_input(path)?)),
+                ("out" | "slide_dir", serde_json::Value::String(path)) => {
+                    Some(serde_json::Value::String(resolve_output(path)?))
+                }
+                ("style", serde_json::Value::String(style)) => {
+                    let normalized = self
+                        .tool_def
+                        .name
+                        .starts_with("mofa_")
+                        .then(|| normalize_mofa_style_name(style))
+                        .flatten();
+                    match normalized {
+                        Some(norm) => Some(serde_json::Value::String(norm)),
+                        None => resolve_style(style)?.map(serde_json::Value::String),
+                    }
+                }
+                ("slides", serde_json::Value::Array(slides)) => {
+                    let mut out_slides = Vec::with_capacity(slides.len());
+                    for slide in slides {
+                        let Some(slide_obj) = slide.as_object() else {
+                            out_slides.push(slide.clone());
+                            continue;
+                        };
+                        let mut slide_map = slide_obj.clone();
+                        if let Some(src) = slide_obj.get("source_image").and_then(|v| v.as_str()) {
+                            // Codex round-2 BLOCKER 1 (scoped path): canonical-classify
+                            // per-slide source images for the same
+                            // symlink-escape closure as the top-level
+                            // input-path keys (via `resolve_input`).
+                            slide_map.insert(
+                                "source_image".into(),
+                                serde_json::Value::String(resolve_input(src)?),
+                            );
+                        }
+                        out_slides.push(serde_json::Value::Object(slide_map));
+                    }
+                    Some(serde_json::Value::Array(out_slides))
+                }
+                _ => None,
+            };
+            rewritten.insert(key.clone(), replacement.unwrap_or_else(|| value.clone()));
+        }
+        Ok(serde_json::Value::Object(rewritten))
+    }
+
     fn rewrite_args_with_scope(
         &self,
         args: &serde_json::Value,
         scope: &SessionScope,
         join_base: &std::path::Path,
     ) -> Result<serde_json::Value, eyre::Report> {
-        let Some(obj) = args.as_object() else {
-            return Ok(args.clone());
+        let resolve_input = |path: &str| -> Result<String, eyre::Report> {
+            let absolute = absolutise_against_base(path, join_base);
+            // Codex round-2 BLOCKER 1: canonical-classify to
+            // close the ancestor-symlink escape — a `skill_dir`
+            // (or any zone root) containing
+            // `link -> /outside` previously let the lexical
+            // check accept `<skill_dir>/link/secret` as
+            // `InSkillDir`.
+            let (classification, normalised) = classify_canonical_for_plugin_arg(scope, &absolute);
+            let resolved = accept_for_intent(&classification, &normalised, path, PathIntent::Read)?;
+            // Codex round-1 P2 + round-2 P2 (scope review):
+            // basename rescue ONLY fires for `InWorkspace`.
+            // Shared zones and granted dirs (when missing)
+            // must report cleanly through the plugin's own
+            // `read_to_string` so the LLM sees "file not
+            // found" instead of being silently redirected to
+            // a same-basename workspace file.
+            Ok(
+                if matches!(classification, PathClassification::InWorkspace) {
+                    rescue_workspace_input_existence(scope, join_base, path, &resolved)
+                } else {
+                    resolved
+                },
+            )
         };
-
-        let mut rewritten = serde_json::Map::with_capacity(obj.len());
-        for (key, value) in obj {
-            if matches!(
-                key.as_str(),
-                "audio_path" | "file_path" | "input" | "script_path" | "video_path" | "text_path"
-            ) {
-                if let Some(path) = value.as_str() {
-                    let absolute = absolutise_against_base(path, join_base);
-                    // Codex round-2 BLOCKER 1: canonical-classify to
-                    // close the ancestor-symlink escape — a `skill_dir`
-                    // (or any zone root) containing
-                    // `link -> /outside` previously let the lexical
-                    // check accept `<skill_dir>/link/secret` as
-                    // `InSkillDir`.
-                    let (classification, normalised) =
-                        classify_canonical_for_plugin_arg(scope, &absolute);
-                    let resolved =
-                        accept_for_intent(&classification, &normalised, path, PathIntent::Read)?;
-                    // Codex round-1 P2 + round-2 P2 (scope review):
-                    // basename rescue ONLY fires for `InWorkspace`.
-                    // Shared zones and granted dirs (when missing)
-                    // must report cleanly through the plugin's own
-                    // `read_to_string` so the LLM sees "file not
-                    // found" instead of being silently redirected to
-                    // a same-basename workspace file.
-                    let final_path = if matches!(classification, PathClassification::InWorkspace) {
-                        rescue_workspace_input_existence(scope, join_base, path, &resolved)
-                    } else {
-                        resolved
-                    };
-                    rewritten.insert(key.clone(), serde_json::Value::String(final_path));
-                    continue;
+        let resolve_output = |path: &str| -> Result<String, eyre::Report> {
+            let absolute = absolutise_against_base(path, join_base);
+            let (classification, normalised) = classify_canonical_for_plugin_arg(scope, &absolute);
+            accept_for_intent(&classification, &normalised, path, PathIntent::Write)
+        };
+        // Same routing as `resolve_slides_style_in_work_dir`:
+        // if the style value looks like a path (absolute or
+        // contains a separator), classify it as an input
+        // path. Otherwise probe `<workspace>/styles/<style>.toml`
+        // and only rewrite when it exists; otherwise leave
+        // unchanged so the plugin can fall back to its own
+        // style registry (matching the legacy `Ok(None)`
+        // branch in `resolve_slides_style_in_work_dir`).
+        let resolve_style = |style: &str| -> Result<Option<String>, eyre::Report> {
+            let trimmed = style.trim();
+            if trimmed.is_empty() {
+                return Ok(None);
+            }
+            let candidate = std::path::Path::new(trimmed);
+            if candidate.is_absolute() || trimmed.contains('/') || trimmed.contains('\\') {
+                // Codex round-2 BLOCKER 1: canonical-classify
+                // the style path so a symlink anywhere on the
+                // chain (including inside a skill_dir) is
+                // resolved before the prefix comparison.
+                // `resolve_input` also applies the same
+                // `InWorkspace`-only basename rescue bound as the
+                // top-level input-path keys (codex round-2 P2).
+                return resolve_input(trimmed).map(Some);
+            }
+            let filename = if trimmed.ends_with(".toml") {
+                trimmed.to_string()
+            } else {
+                format!("{trimmed}.toml")
+            };
+            // Probe `<join_base>/styles/<filename>` first so the
+            // registry-rebound work_dir wins (mirrors the legacy
+            // `resolve_slides_style_in_work_dir` behaviour),
+            // then `<scope.workspace>/styles/<filename>` as a
+            // secondary lookup for scope-only sessions.
+            for probe_root in [join_base, scope.workspace()] {
+                let probe = probe_root.join("styles").join(&filename);
+                if probe.exists() {
+                    return Ok(Some(probe.to_string_lossy().into_owned()));
                 }
             }
-            if matches!(key.as_str(), "out" | "slide_dir") {
-                if let Some(path) = value.as_str() {
-                    let absolute = absolutise_against_base(path, join_base);
-                    let (classification, normalised) =
-                        classify_canonical_for_plugin_arg(scope, &absolute);
-                    let resolved =
-                        accept_for_intent(&classification, &normalised, path, PathIntent::Write)?;
-                    rewritten.insert(key.clone(), serde_json::Value::String(resolved));
-                    continue;
-                }
-            }
-            if key == "style" {
-                if let Some(style) = value.as_str() {
-                    if self.tool_def.name.starts_with("mofa_") {
-                        if let Some(normalized) = normalize_mofa_style_name(style) {
-                            rewritten.insert(key.clone(), serde_json::Value::String(normalized));
-                            continue;
-                        }
-                    }
-                    // Same routing as `resolve_slides_style_in_work_dir`:
-                    // if the style value looks like a path (absolute or
-                    // contains a separator), classify it as an input
-                    // path. Otherwise probe `<workspace>/styles/<style>.toml`
-                    // and only rewrite when it exists; otherwise leave
-                    // unchanged so the plugin can fall back to its own
-                    // style registry (matching the legacy `Ok(None)`
-                    // branch in `resolve_slides_style_in_work_dir`).
-                    let trimmed = style.trim();
-                    if trimmed.is_empty() {
-                        rewritten.insert(key.clone(), value.clone());
-                        continue;
-                    }
-                    let candidate = std::path::Path::new(trimmed);
-                    let looks_like_path =
-                        candidate.is_absolute() || trimmed.contains('/') || trimmed.contains('\\');
-                    if looks_like_path {
-                        let absolute = absolutise_against_base(trimmed, join_base);
-                        // Codex round-2 BLOCKER 1: canonical-classify
-                        // the style path so a symlink anywhere on the
-                        // chain (including inside a skill_dir) is
-                        // resolved before the prefix comparison.
-                        let (classification, normalised) =
-                            classify_canonical_for_plugin_arg(scope, &absolute);
-                        let resolved = accept_for_intent(
-                            &classification,
-                            &normalised,
-                            trimmed,
-                            PathIntent::Read,
-                        )?;
-                        // Same `InWorkspace`-only basename rescue
-                        // bound as the top-level input-path keys
-                        // (codex round-2 P2).
-                        let final_path =
-                            if matches!(classification, PathClassification::InWorkspace) {
-                                rescue_workspace_input_existence(
-                                    scope, join_base, trimmed, &resolved,
-                                )
-                            } else {
-                                resolved
-                            };
-                        rewritten.insert(key.clone(), serde_json::Value::String(final_path));
-                        continue;
-                    }
-                    let filename = if trimmed.ends_with(".toml") {
-                        trimmed.to_string()
-                    } else {
-                        format!("{trimmed}.toml")
-                    };
-                    // Probe `<join_base>/styles/<filename>` first so the
-                    // registry-rebound work_dir wins (mirrors the legacy
-                    // `resolve_slides_style_in_work_dir` behaviour),
-                    // then `<scope.workspace>/styles/<filename>` as a
-                    // secondary lookup for scope-only sessions.
-                    for probe_root in [join_base, scope.workspace()] {
-                        let probe = probe_root.join("styles").join(&filename);
-                        if probe.exists() {
-                            rewritten.insert(
-                                key.clone(),
-                                serde_json::Value::String(probe.to_string_lossy().into_owned()),
-                            );
-                            break;
-                        }
-                    }
-                    if rewritten.contains_key(key) {
-                        continue;
-                    }
-                }
-            }
-            if key == "slides" {
-                if let Some(slides) = value.as_array() {
-                    let mut rewritten_slides = Vec::with_capacity(slides.len());
-                    for slide in slides {
-                        let Some(slide_obj) = slide.as_object() else {
-                            rewritten_slides.push(slide.clone());
-                            continue;
-                        };
-                        let mut rewritten_slide = slide_obj.clone();
-                        if let Some(source_image) = slide_obj
-                            .get("source_image")
-                            .and_then(|value| value.as_str())
-                        {
-                            let absolute = absolutise_against_base(source_image, join_base);
-                            // Codex round-2 BLOCKER 1: canonical-classify
-                            // per-slide source images for the same
-                            // symlink-escape closure as the top-level
-                            // input-path keys.
-                            let (classification, normalised) =
-                                classify_canonical_for_plugin_arg(scope, &absolute);
-                            let resolved = accept_for_intent(
-                                &classification,
-                                &normalised,
-                                source_image,
-                                PathIntent::Read,
-                            )?;
-                            let final_path =
-                                if matches!(classification, PathClassification::InWorkspace) {
-                                    rescue_workspace_input_existence(
-                                        scope,
-                                        join_base,
-                                        source_image,
-                                        &resolved,
-                                    )
-                                } else {
-                                    resolved
-                                };
-                            rewritten_slide.insert(
-                                "source_image".into(),
-                                serde_json::Value::String(final_path),
-                            );
-                        }
-                        rewritten_slides.push(serde_json::Value::Object(rewritten_slide));
-                    }
-                    rewritten.insert(key.clone(), serde_json::Value::Array(rewritten_slides));
-                    continue;
-                }
-            }
-            rewritten.insert(key.clone(), value.clone());
-        }
-        Ok(serde_json::Value::Object(rewritten))
+            Ok(None)
+        };
+        self.rewrite_file_args_with(args, resolve_input, resolve_output, resolve_style)
     }
 
     fn rewrite_workspace_file_args(
@@ -759,102 +717,37 @@ impl PluginTool {
         let Some(work_dir) = self.work_dir.as_ref() else {
             return Ok(args.clone());
         };
-        let Some(obj) = args.as_object() else {
-            return Ok(args.clone());
-        };
-
-        let mut rewritten = serde_json::Map::with_capacity(obj.len());
-        for (key, value) in obj {
-            if matches!(
-                key.as_str(),
-                "audio_path" | "file_path" | "input" | "script_path" | "video_path" | "text_path"
-            ) {
-                if let Some(path) = value.as_str() {
-                    // Codex round-3 BLOCKER fix (PR #1186 review): propagate
-                    // the resolver Err up to the call site (execute()) so
-                    // a path with `..` components surfaces as a tool error
-                    // envelope rather than being passed to the spawned
-                    // plugin (which would resolve it relative to
-                    // `work_dir` and escape the chroot).
-                    rewritten.insert(
-                        key.clone(),
-                        serde_json::Value::String(resolve_plugin_input_path(path, work_dir)?),
-                    );
-                    continue;
-                }
-            }
-            if matches!(key.as_str(), "out" | "slide_dir") {
-                if let Some(path) = value.as_str() {
-                    // Codex round-4 BLOCKER fix (PR #1186 review):
-                    // propagate the absolutize Err for output-path keys
-                    // so a `{"out":"../sneaky"}` or
-                    // `{"slide_dir":"../escape"}` surfaces as a tool
-                    // error envelope rather than being passed to the
-                    // spawned plugin (which writes its output relative
-                    // to `cmd.current_dir(work_dir)` and would escape
-                    // the chroot). Matches the round-3 contract on
-                    // input-path keys (resolve_plugin_input_path).
-                    rewritten.insert(
-                        key.clone(),
-                        serde_json::Value::String(absolutize_path_in_work_dir(path, work_dir)?),
-                    );
-                    continue;
-                }
-            }
-            if key == "style" {
-                if let Some(style) = value.as_str() {
-                    if self.tool_def.name.starts_with("mofa_") {
-                        if let Some(normalized) = normalize_mofa_style_name(style) {
-                            rewritten.insert(key.clone(), serde_json::Value::String(normalized));
-                            continue;
-                        }
-                    }
-                    // Codex round-4 BLOCKER fix (PR #1186 review):
-                    // propagate the Err from
-                    // `resolve_slides_style_in_work_dir` so a raw `..`
-                    // in a style path fails closed at the rewrite step
-                    // instead of being silently dropped (the previous
-                    // `Option`-returning signature swallowed the
-                    // unsafe-path case and fell through to the catch-
-                    // all `.clone()` branch below, which would have
-                    // passed the raw escape attempt straight to the
-                    // plugin).
-                    if let Some(resolved) = resolve_slides_style_in_work_dir(style, work_dir)? {
-                        rewritten.insert(key.clone(), serde_json::Value::String(resolved));
-                        continue;
-                    }
-                }
-            }
-            if key == "slides" {
-                if let Some(slides) = value.as_array() {
-                    let mut rewritten_slides = Vec::with_capacity(slides.len());
-                    for slide in slides {
-                        let Some(slide_obj) = slide.as_object() else {
-                            rewritten_slides.push(slide.clone());
-                            continue;
-                        };
-                        let mut rewritten_slide = slide_obj.clone();
-                        if let Some(source_image) = slide_obj
-                            .get("source_image")
-                            .and_then(|value| value.as_str())
-                        {
-                            rewritten_slide.insert(
-                                "source_image".into(),
-                                serde_json::Value::String(resolve_plugin_input_path(
-                                    source_image,
-                                    work_dir,
-                                )?),
-                            );
-                        }
-                        rewritten_slides.push(serde_json::Value::Object(rewritten_slide));
-                    }
-                    rewritten.insert(key.clone(), serde_json::Value::Array(rewritten_slides));
-                    continue;
-                }
-            }
-            rewritten.insert(key.clone(), value.clone());
-        }
-        Ok(serde_json::Value::Object(rewritten))
+        self.rewrite_file_args_with(
+            args,
+            // Codex round-3 BLOCKER fix (PR #1186 review): propagate
+            // the resolver Err up to the call site (execute()) so
+            // a path with `..` components surfaces as a tool error
+            // envelope rather than being passed to the spawned
+            // plugin (which would resolve it relative to
+            // `work_dir` and escape the chroot).
+            |path| resolve_plugin_input_path(path, work_dir),
+            // Codex round-4 BLOCKER fix (PR #1186 review):
+            // propagate the absolutize Err for output-path keys
+            // so a `{"out":"../sneaky"}` or
+            // `{"slide_dir":"../escape"}` surfaces as a tool
+            // error envelope rather than being passed to the
+            // spawned plugin (which writes its output relative
+            // to `cmd.current_dir(work_dir)` and would escape
+            // the chroot). Matches the round-3 contract on
+            // input-path keys (resolve_plugin_input_path).
+            |path| absolutize_path_in_work_dir(path, work_dir),
+            // Codex round-4 BLOCKER fix (PR #1186 review):
+            // propagate the Err from
+            // `resolve_slides_style_in_work_dir` so a raw `..`
+            // in a style path fails closed at the rewrite step
+            // instead of being silently dropped (the previous
+            // `Option`-returning signature swallowed the
+            // unsafe-path case and fell through to the catch-
+            // all `.clone()` branch below, which would have
+            // passed the raw escape attempt straight to the
+            // plugin).
+            |style| resolve_slides_style_in_work_dir(style, work_dir),
+        )
     }
 
     pub(crate) fn prepare_effective_args(
@@ -863,39 +756,20 @@ impl PluginTool {
         ctx: Option<&ToolContext>,
     ) -> Result<serde_json::Value, eyre::Report> {
         let mut effective_args = args.clone();
-        if let Some(obj) = effective_args.as_object_mut() {
-            let has_audio_path = obj
-                .get("audio_path")
-                .and_then(|value| value.as_str())
-                .map(|value| !value.is_empty())
-                .unwrap_or(false);
-            if !has_audio_path
-                && input_schema_has_property(&self.tool_def.input_schema, "audio_path")
-            {
-                if let Some(ctx) = ctx {
-                    if ctx.audio_attachment_paths.len() == 1 {
-                        obj.insert(
-                            "audio_path".into(),
-                            serde_json::Value::String(ctx.audio_attachment_paths[0].clone()),
-                        );
-                    }
-                }
-            }
-
-            let has_file_path = obj
-                .get("file_path")
-                .and_then(|value| value.as_str())
-                .map(|value| !value.is_empty())
-                .unwrap_or(false);
-            if !has_file_path && input_schema_has_property(&self.tool_def.input_schema, "file_path")
-            {
-                if let Some(ctx) = ctx {
-                    if ctx.file_attachment_paths.len() == 1 {
-                        obj.insert(
-                            "file_path".into(),
-                            serde_json::Value::String(ctx.file_attachment_paths[0].clone()),
-                        );
-                    }
+        if let (Some(obj), Some(ctx)) = (effective_args.as_object_mut(), ctx) {
+            for (key, paths) in [
+                ("audio_path", &ctx.audio_attachment_paths),
+                ("file_path", &ctx.file_attachment_paths),
+            ] {
+                let has_val = obj
+                    .get(key)
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|v| !v.is_empty());
+                if !has_val
+                    && paths.len() == 1
+                    && input_schema_has_property(&self.tool_def.input_schema, key)
+                {
+                    obj.insert(key.into(), serde_json::Value::String(paths[0].clone()));
                 }
             }
         }
@@ -2276,26 +2150,17 @@ impl Tool for PluginTool {
             let tool_id = TOOL_CTX
                 .try_with(|ctx| ctx.tool_id.clone())
                 .unwrap_or_default();
-            let title = format!(
-                "Approve {} ({})",
-                self.tool_def.name,
-                self.tool_def
-                    .risk
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|risk| !risk.is_empty())
-                    .unwrap_or("high")
-            );
+            let risk_label = self
+                .tool_def
+                .risk
+                .as_deref()
+                .map(str::trim)
+                .filter(|risk| !risk.is_empty())
+                .unwrap_or("high");
+            let title = format!("Approve {} ({risk_label})", self.tool_def.name);
             let body = format!(
-                "Plugin '{}' tool '{}' is declared {} risk in its manifest.",
-                self.plugin_name,
-                self.tool_def.name,
-                self.tool_def
-                    .risk
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|risk| !risk.is_empty())
-                    .unwrap_or("high")
+                "Plugin '{}' tool '{}' is declared {risk_label} risk in its manifest.",
+                self.plugin_name, self.tool_def.name
             );
             let decision = requester
                 .request_approval(ToolApprovalRequest {
@@ -2411,20 +2276,18 @@ impl Tool for PluginTool {
         // succeeds, suppress the long-lived service-account JSON and provide
         // only the token plus project. If it fails, keep the old JSON path as
         // a backwards-compatible fallback.
+        let env_permitted = |name: &str| {
+            if strict_env_gate {
+                should_forward_env_name_strict(name, &env_allowlist)
+            } else {
+                should_forward_env_name(name, &env_allowlist)
+            }
+        };
+
         let prepared_vertex_token = if let (Some(source), Some(project_id)) =
             (&self.vertex_token_source, &self.vertex_project_id)
         {
-            let token_permitted = if strict_env_gate {
-                should_forward_env_name_strict("VERTEX_ACCESS_TOKEN", &env_allowlist)
-            } else {
-                should_forward_env_name("VERTEX_ACCESS_TOKEN", &env_allowlist)
-            };
-            let project_permitted = if strict_env_gate {
-                should_forward_env_name_strict("GOOGLE_CLOUD_PROJECT", &env_allowlist)
-            } else {
-                should_forward_env_name("GOOGLE_CLOUD_PROJECT", &env_allowlist)
-            };
-            if token_permitted && project_permitted {
+            if env_permitted("VERTEX_ACCESS_TOKEN") && env_permitted("GOOGLE_CLOUD_PROJECT") {
                 match source.token().await {
                     Ok(token) => Some((token, project_id.clone())),
                     Err(error) => {
@@ -2449,19 +2312,14 @@ impl Tool for PluginTool {
             if key == "VERTEX_SA_JSON" && prepared_vertex_token.is_some() {
                 continue;
             }
-            let permitted = if strict_env_gate {
-                should_forward_env_name_strict(key, &env_allowlist)
-            } else {
-                should_forward_env_name(key, &env_allowlist)
-            };
-            if permitted {
+            if env_permitted(key) {
                 cmd.env(key, val);
             } else {
                 tracing::debug!(
                     plugin = %self.plugin_name,
                     tool = %self.tool_def.name,
                     env = %key,
-                "skipping non-allowlisted environment variable for plugin tool"
+                    "skipping non-allowlisted environment variable for plugin tool"
                 );
             }
         }
@@ -2742,6 +2600,17 @@ impl Tool for PluginTool {
             )
         };
 
+        let protocol_err = |message: String| -> eyre::Report {
+            self.emit_plugin_error(
+                ctx.as_ref(),
+                &HarnessError::PluginProtocol {
+                    plugin_name: self.plugin_name.clone(),
+                    message: message.clone(),
+                },
+            );
+            eyre::eyre!(message)
+        };
+
         let (exit_status, (stdout_bytes, stdout_overflow), stderr_text) =
             match tokio::time::timeout(self.timeout, async {
                 let (stdout_bytes, stderr_text) = all_done.await;
@@ -2752,16 +2621,10 @@ impl Tool for PluginTool {
             {
                 Ok((Ok(status), stdout_bytes, stderr_text)) => (status, stdout_bytes, stderr_text),
                 Ok((Err(e), _, _)) => {
-                    let message = format!(
+                    return Err(protocol_err(format!(
                         "plugin '{}' tool '{}' execution failed: {e}",
                         self.plugin_name, self.tool_def.name
-                    );
-                    let classified = HarnessError::PluginProtocol {
-                        plugin_name: self.plugin_name.clone(),
-                        message: message.clone(),
-                    };
-                    self.emit_plugin_error(ctx.as_ref(), &classified);
-                    return Err(eyre::eyre!(message));
+                    )));
                 }
                 Err(_) => {
                     // Timeout — kill the child's whole process group. The plugin
@@ -2789,18 +2652,12 @@ impl Tool for PluginTool {
         // failure — the retained prefix is not a parseable result, and a
         // plugin flooding stdout must not be trusted to continue.
         if stdout_overflow {
-            let message = format!(
+            return Err(protocol_err(format!(
                 "plugin '{}' tool '{}' exceeded the {}-byte stdout capture cap",
                 self.plugin_name,
                 self.tool_def.name,
                 crate::bounded_capture::PLUGIN_STDOUT_CAP_BYTES,
-            );
-            let classified = HarnessError::PluginProtocol {
-                plugin_name: self.plugin_name.clone(),
-                message: message.clone(),
-            };
-            self.emit_plugin_error(ctx.as_ref(), &classified);
-            return Err(eyre::eyre!(message));
+            )));
         }
 
         let stdout = String::from_utf8_lossy(&stdout_bytes);
