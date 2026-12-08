@@ -4360,46 +4360,22 @@ fn entry_prompt_tokens(entry: &PromptMessageEntry) -> usize {
     estimate_messages_tokens(std::slice::from_ref(&entry.message))
 }
 
-/// Age the outgoing projection once it exceeds
-/// [`CONTEXT_AGING_SOFT_BUDGET_TOKENS`] (or the hard `budget`, if smaller):
-/// a long tool loop is entirely pinned tail that compaction cannot summarize.
-/// Every unprotected row before the aging frontier loses replayed private
-/// reasoning, has tool outputs head/tail-shortened, and has long string values
-/// inside tool-call arguments head/tail-shortened (JSON stays valid; keys and
-/// short values are kept). The frontier keeps at least
-/// [`CONTEXT_PRESSURE_RAW_RECENT_ROUNDS`] rounds raw and moves in whole
-/// [`CONTEXT_AGING_BATCH_ROUNDS`] steps. If the frame is still over `budget`
-/// because a recent tool output alone exceeds the window, a final pass
-/// shortens oversized unprotected recent tool outputs so dispatch still fits.
-/// Each cut is deterministic and annotated, so repeated projections of the
-/// same rows stay byte-identical and the model knows what was elided.
-/// Pairing, roles and ordering are unchanged.
-fn relieve_pinned_tail_context_pressure(
+/// Newest assistant rounds left raw when the frame would overflow the hard
+/// provider window even after batched aging.
+const CONTEXT_PRESSURE_HARD_RAW_RECENT_ROUNDS: usize = 3;
+
+/// Age every unprotected row in `entries[..end]`: drop replayed private
+/// reasoning, head/tail-shorten tool outputs, and head/tail-shorten long
+/// string values inside tool-call arguments (JSON stays valid; keys and short
+/// values are kept). Each cut is deterministic and idempotent, so repeated
+/// projections of the same rows stay byte-identical. Keeps `total` current.
+fn age_entries_before(
     entries: &mut [PromptMessageEntry],
-    budget: usize,
+    end: usize,
+    total: &mut usize,
     truncated_item_ids: &mut Vec<TranscriptItemId>,
 ) {
-    let mut total = entries.iter().map(entry_prompt_tokens).sum::<usize>();
-    if total <= budget.min(CONTEXT_AGING_SOFT_BUDGET_TOKENS) {
-        return;
-    }
-    let assistant_rounds = entries
-        .iter()
-        .enumerate()
-        .filter(|(_, entry)| entry.message.role == MessageRole::Assistant)
-        .map(|(index, _)| index)
-        .collect::<Vec<_>>();
-    let aged_rounds = assistant_rounds
-        .len()
-        .saturating_sub(CONTEXT_PRESSURE_RAW_RECENT_ROUNDS)
-        / CONTEXT_AGING_BATCH_ROUNDS
-        * CONTEXT_AGING_BATCH_ROUNDS;
-    let raw_from = if aged_rounds == 0 {
-        0
-    } else {
-        assistant_rounds[aged_rounds]
-    };
-    for entry in entries[..raw_from].iter_mut() {
+    for entry in entries[..end].iter_mut() {
         if entry.protected {
             continue;
         }
@@ -4424,12 +4400,59 @@ fn relieve_pinned_tail_context_pressure(
             changed |= shorten_long_argument_strings(&mut call.arguments);
         }
         if changed {
-            total = total.saturating_sub(before.saturating_sub(entry_prompt_tokens(entry)));
+            *total = total.saturating_sub(before.saturating_sub(entry_prompt_tokens(entry)));
             for item_id in &entry.source_item_ids {
                 push_unique_item_id(truncated_item_ids, item_id.clone());
             }
         }
     }
+}
+
+/// Fit the outgoing projection; a long tool loop is pinned tail that
+/// compaction cannot summarize. Above [`CONTEXT_AGING_SOFT_BUDGET_TOKENS`]
+/// (or the hard `budget`, if smaller), rows before the batched aging frontier
+/// are aged: the frontier keeps at least [`CONTEXT_PRESSURE_RAW_RECENT_ROUNDS`]
+/// rounds raw and moves in whole [`CONTEXT_AGING_BATCH_ROUNDS`] steps. If the
+/// frame is still over `budget`, every row before the newest
+/// [`CONTEXT_PRESSURE_HARD_RAW_RECENT_ROUNDS`] rounds is aged; if a recent
+/// tool output alone still exceeds the window, a final pass shortens
+/// oversized unprotected tool outputs from that boundary on so dispatch
+/// fits. Each cut is annotated; pairing, roles and ordering are unchanged.
+fn relieve_pinned_tail_context_pressure(
+    entries: &mut [PromptMessageEntry],
+    budget: usize,
+    truncated_item_ids: &mut Vec<TranscriptItemId>,
+) {
+    let mut total = entries.iter().map(entry_prompt_tokens).sum::<usize>();
+    if total <= budget.min(CONTEXT_AGING_SOFT_BUDGET_TOKENS) {
+        return;
+    }
+    let assistant_rounds = entries
+        .iter()
+        .enumerate()
+        .filter(|(_, entry)| entry.message.role == MessageRole::Assistant)
+        .map(|(index, _)| index)
+        .collect::<Vec<_>>();
+    let aged_rounds = assistant_rounds
+        .len()
+        .saturating_sub(CONTEXT_PRESSURE_RAW_RECENT_ROUNDS)
+        / CONTEXT_AGING_BATCH_ROUNDS
+        * CONTEXT_AGING_BATCH_ROUNDS;
+    let batch_from = if aged_rounds == 0 {
+        0
+    } else {
+        assistant_rounds[aged_rounds]
+    };
+    age_entries_before(entries, batch_from, &mut total, truncated_item_ids);
+    if total <= budget {
+        return;
+    }
+    let raw_from = assistant_rounds
+        .len()
+        .checked_sub(CONTEXT_PRESSURE_HARD_RAW_RECENT_ROUNDS)
+        .and_then(|keep| assistant_rounds.get(keep).copied())
+        .unwrap_or(0);
+    age_entries_before(entries, raw_from, &mut total, truncated_item_ids);
     if total <= budget {
         return;
     }
