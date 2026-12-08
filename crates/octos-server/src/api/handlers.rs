@@ -15,7 +15,7 @@ use octos_bus::file_handle::{
     encode_profile_file_handle, encode_tmp_upload_handle, resolve_legacy_file_request,
     resolve_scoped_file_handle, resolve_workspace_file_handle,
 };
-// `Message` is used by non-test lib code (`dedupe_history_rows` below),
+// `Message` is used by non-test lib code (`read_profile_session_messages`),
 // so this import must not be test-gated.
 use octos_core::Message;
 use octos_core::{MAIN_PROFILE_ID, SessionKey};
@@ -1631,13 +1631,18 @@ async fn session_messages_response(
             }
             if let Some(key) = chosen {
                 let session = sess.get_or_create(key).await;
-                let history = session.get_history(fetch_count);
-                let tool_names = octos_core::transcript_projection::resolve_tool_names_positionally(
-                    history.iter(),
-                );
+                // Resolve identities over the FULL history: the owning
+                // assistant tool_call may sit before the page window, and a
+                // window-blind resolution would leave its tool rows raw.
+                let full = session.get_history(usize::MAX);
+                let names_all =
+                    octos_core::transcript_projection::resolve_tool_names_positionally(full);
+                let start = full.len().saturating_sub(fetch_count);
+                let history = &full[start..];
+                let tool_names = &names_all[start..];
                 let messages: Vec<MessageInfo> = history
                     .iter()
-                    .zip(&tool_names)
+                    .zip(tool_names)
                     .skip(offset)
                     .take(limit)
                     .map(|(m, name)| MessageInfo {
@@ -3946,26 +3951,6 @@ async fn serve_file_impl(
 /// [`standalone_api_session_key_candidates_with_topic`] is for the
 /// process-wide `state.sessions`, where bare keys could theoretically
 /// match a JSONL written by a different tenant.
-/// Refs #2102: collapse exact double-persisted rows (NEW-16 re-entry class)
-/// before they are mapped for a page payload. Adjacent byte-identical rows
-/// (same role, thread_id, content, timestamp) are by construction double
-/// appends — `Message` rows carry no explicit seq field, so tuple identity
-/// within a contiguous run is the durable row identity available here.
-/// Lazy over refs: only the mapped page rows are cloned downstream.
-fn dedupe_history_rows(history: &[Message]) -> impl Iterator<Item = &Message> + Clone {
-    let mut prev: Option<&Message> = None;
-    history.iter().filter(move |m| {
-        let dup = prev.is_some_and(|p| {
-            p.role == m.role
-                && p.thread_id == m.thread_id
-                && p.content == m.content
-                && p.timestamp == m.timestamp
-        });
-        prev = Some(m);
-        !dup
-    })
-}
-
 pub(crate) async fn read_profile_session_messages(
     profile_data_dir: &std::path::Path,
     session_id: &str,
@@ -3990,17 +3975,28 @@ pub(crate) async fn read_profile_session_messages(
         if session.get_history(1).is_empty() {
             continue;
         }
-        // Refs #2102: dedupe before the `MessageInfo` mapping (contract on
-        // `dedupe_history_rows`).
-        let deduped: Vec<&Message> =
-            dedupe_history_rows(session.get_history(fetch_count)).collect();
-        let tool_names = octos_core::transcript_projection::resolve_tool_names_positionally(
-            deduped.iter().copied(),
-        );
+        // Refs #2102: collapse exact double-persisted adjacent rows (same
+        // role, thread_id, content, timestamp) before mapping. Identities
+        // resolve over the FULL history (the owning assistant tool_call may
+        // sit before the page window); only then is the window paged.
+        let full = session.get_history(usize::MAX);
+        let names_all = octos_core::transcript_projection::resolve_tool_names_positionally(full);
+        let mut deduped: Vec<(&Message, Option<&str>)> = Vec::with_capacity(full.len());
+        for (m, name) in full.iter().zip(names_all.iter().copied()) {
+            let dup = deduped.last().is_some_and(|(p, _)| {
+                p.role == m.role
+                    && p.thread_id == m.thread_id
+                    && p.content == m.content
+                    && p.timestamp == m.timestamp
+            });
+            if !dup {
+                deduped.push((m, name));
+            }
+        }
+        let start = deduped.len().saturating_sub(fetch_count);
         let messages: Vec<MessageInfo> = deduped
             .iter()
-            .zip(&tool_names)
-            .skip(offset)
+            .skip(start + offset)
             .take(limit)
             .map(|(m, name)| MessageInfo {
                 role: m.role.to_string(),
