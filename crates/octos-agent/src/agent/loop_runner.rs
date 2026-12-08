@@ -927,9 +927,12 @@ impl Agent {
 
                 // Build the system prompt via the shared helper in
                 // execution.rs so conversation + task loops compose the same
-                // prompt. This is where realtime sensor summary gets appended
-                // once per turn (bounded by `sensor_budget_tokens`).
-                let mut messages = vec![Message::system(super::execution::compose_system_prompt(self))];
+                // prompt. Providers with per-turn volatile content (e.g.
+                // refreshed memory) keep stable instructions in System and
+                // project volatile data as tail messages so the prompt-cache
+                // prefix stays intact across turns (#2389).
+                let (system_prompt, volatile_tail) = self.compose_turn_system_prompt(history);
+                let mut messages = vec![Message::system(system_prompt)];
 
                 // #1587: session-start conversational episodic recall.
                 // Recall on an EMPTY-history turn — normally the first turn
@@ -1005,6 +1008,7 @@ impl Agent {
                     participant: None,
                 };
                 messages.push(current_user.clone());
+                messages.extend(volatile_tail);
 
                 // NEW-16 (codex design): append-only per-turn output log.
                 //
