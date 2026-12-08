@@ -426,10 +426,9 @@ fn search_workspace_files(workspace_id: &str, root: &Path, needle: &str, hits: &
                 hits.push(json!({ "workspace_id": workspace_id, "path": rel_str }));
                 continue;
             }
-            if entry.metadata().is_err_and(|_| true)
-                || entry
-                    .metadata()
-                    .is_ok_and(|m| m.len() > MAX_SEARCH_FILE_BYTES)
+            if !entry
+                .metadata()
+                .is_ok_and(|m| m.len() <= MAX_SEARCH_FILE_BYTES)
             {
                 continue;
             }

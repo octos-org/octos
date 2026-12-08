@@ -531,6 +531,9 @@ impl WorkspaceTeams {
         self.with_member_team(profile_data, workspace, caller, |team, _| team.clone())
     }
 
+    /// Lightweight projection snapshot for `peer/team/list` and `emit_updates`:
+    /// resolves `location` and locks once instead of per member, and skips
+    /// cloning `Member.result` payloads.
     pub fn projection_snapshot(
         &self,
         profile_data: &Path,
@@ -587,6 +590,10 @@ impl WorkspaceTeams {
         Ok(snapshot)
     }
 
+    /// Linearizes coordinator admission with user-driven leader transfers.
+    /// Acquires the workspace's `io_lock` before `state` so an in-flight
+    /// `set_leader` persist cannot admit a stale epoch once the new epoch is
+    /// durable on disk. The closure must not re-enter WorkspaceTeams.
     pub fn with_leader<T>(
         &self,
         profile_data: &Path,

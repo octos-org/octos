@@ -98,9 +98,15 @@ impl AdminAuditStore {
         let db_path = data_dir.join("admin_audit.redb");
         let db = Database::create(&db_path)
             .wrap_err_with(|| format!("failed to open admin audit store: {}", db_path.display()))?;
-        let write_txn = db.begin_write()?;
-        write_txn.open_table(ADMIN_AUDIT_TABLE)?;
-        write_txn.commit()?;
+        let write_txn = db
+            .begin_write()
+            .wrap_err("failed to initialize admin audit store")?;
+        write_txn
+            .open_table(ADMIN_AUDIT_TABLE)
+            .wrap_err("failed to initialize admin audit table")?;
+        write_txn
+            .commit()
+            .wrap_err("failed to commit admin audit table initialization")?;
         Ok(Self { db: Arc::new(db) })
     }
 
@@ -119,20 +125,32 @@ impl AdminAuditStore {
         let key = format!("{:020}:{}", timestamp.timestamp_micros(), entry.id);
         let value = serde_json::to_string(&entry).wrap_err("failed to serialize audit entry")?;
 
-        let write_txn = self.db.begin_write()?;
+        let write_txn = self
+            .db
+            .begin_write()
+            .wrap_err("failed to begin admin audit write")?;
         write_txn
-            .open_table(ADMIN_AUDIT_TABLE)?
-            .insert(key.as_str(), value.as_str())?;
-        write_txn.commit()?;
+            .open_table(ADMIN_AUDIT_TABLE)
+            .wrap_err("failed to open admin audit table")?
+            .insert(key.as_str(), value.as_str())
+            .wrap_err("failed to insert admin audit entry")?;
+        write_txn
+            .commit()
+            .wrap_err("failed to commit admin audit entry")?;
         Ok(entry)
     }
 
     pub fn list(&self, query: AdminAuditQuery) -> Result<AdminAuditPage> {
-        let read_txn = self.db.begin_read()?;
-        let table = read_txn.open_table(ADMIN_AUDIT_TABLE)?;
+        let read_txn = self
+            .db
+            .begin_read()
+            .wrap_err("failed to begin admin audit read")?;
+        let table = read_txn
+            .open_table(ADMIN_AUDIT_TABLE)
+            .wrap_err("failed to open admin audit table")?;
         let mut entries = Vec::new();
-        for row in table.iter()? {
-            let (_key, value) = row?;
+        for row in table.iter().wrap_err("failed to scan admin audit table")? {
+            let (_key, value) = row.wrap_err("failed to read admin audit row")?;
             match serde_json::from_str::<AdminAuditEntry>(value.value()) {
                 Ok(entry) if query.matches(&entry) => entries.push(entry),
                 Ok(_) => {}
