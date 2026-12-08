@@ -2810,19 +2810,32 @@ pub(super) const HOST_PEER_SESSION_WRITE_METHODS: &[&str] = &[
     "session/delete",
 ];
 
-/// UPCR-2026-035 (#2571): refuse a call that starts, steers, stops or
-/// rewrites the turns of a registered host peer's session (`peer-<slug>` or
-/// `peerctx-<slug>.<id>` with a tool set on disk) from any connection but the
-/// peer's host connection. Such a write would put text in front of a turn
-/// that has the app's act tools. Decided from the persisted tool set, so it
-/// holds from the first call after a restart.
+/// Calls that READ a session's transcript. Issue #3494: the write gate
+/// above is not enough — on a plain (non-host-managed) serve an external
+/// client on the same profile could open/hydrate/page a registered host
+/// peer's transcript. Same host-connection-only rule as the writes.
+pub(super) const HOST_PEER_SESSION_READ_METHODS: &[&str] = &[
+    "session/open",
+    "session/hydrate",
+    "session/snapshot",
+    "session/messages_page",
+    "session/status/read",
+];
+
+/// UPCR-2026-035 (#2571) + issue #3494: refuse a read or write of a
+/// registered host peer's session (`peer-<slug>` or `peerctx-<slug>.<id>`
+/// with a tool set on disk) from any connection but the peer's host
+/// connection. Decided from the persisted tool set, so it holds from the
+/// first call after a restart.
 pub(super) fn refuse_foreign_host_peer_session_call(
     state: &AppState,
     ws: &WsConnection,
     method: &str,
     params: &Value,
 ) -> Option<RpcError> {
-    if !HOST_PEER_SESSION_WRITE_METHODS.contains(&method) {
+    if !HOST_PEER_SESSION_WRITE_METHODS.contains(&method)
+        && !HOST_PEER_SESSION_READ_METHODS.contains(&method)
+    {
         return None;
     }
     // A monitor control names the monitor: its target is the monitor's own
