@@ -536,10 +536,6 @@ pub(crate) fn slot_for_lane_index(lane_counts: &[usize], index: usize) -> Option
     None
 }
 
-/// Prefix `stream` with the flat lane index of the serving slot and
-/// translate any `ProviderIndex` event a nested composite emits later into
-/// the same flat space (`offset + inner`), so the consumer's "last index
-/// wins" rule resolves the leaf lane through any composition depth.
 pub(crate) fn build_http_clients(
     timeout_secs: u64,
     connect_timeout_secs: u64,
@@ -608,6 +604,7 @@ pub(crate) fn parse_sse_json_or_error(
     event: &crate::sse::SseEvent,
     label: &str,
 ) -> std::result::Result<serde_json::Value, StreamEvent> {
+    // Detect error events from the SSE layer (network failures, etc.)
     if event.event.as_deref() == Some("error") {
         let msg = serde_json::from_str::<serde_json::Value>(&event.data)
             .ok()
@@ -622,6 +619,7 @@ pub(crate) fn parse_sse_json_or_error(
     }
     let data: serde_json::Value = serde_json::from_str(&event.data)
         .map_err(|e| StreamEvent::Error(format!("invalid {label} SSE JSON: {e}")))?;
+    // Provider-level error in JSON payload (e.g. DashScope {"error":{"message":"..."}})
     if let Some(err) = data.get("error") {
         let msg = err["message"]
             .as_str()
@@ -696,6 +694,10 @@ macro_rules! delegate_llm_methods {
 
 pub(crate) use {delegate_llm_method, delegate_llm_methods};
 
+/// Prefix `stream` with the flat lane index of the serving slot and
+/// translate any `ProviderIndex` event a nested composite emits later into
+/// the same flat space (`offset + inner`), so the consumer's "last index
+/// wins" rule resolves the leaf lane through any composition depth.
 pub(crate) fn stream_with_lane_offset(
     offset: usize,
     stream: crate::types::ChatStream,
