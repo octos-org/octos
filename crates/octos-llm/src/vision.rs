@@ -1,6 +1,9 @@
 //! Vision support: base64 image encoding for LLM providers.
 
-use std::path::Path;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::SystemTime;
 
 use base64::Engine;
 use eyre::{Result, WrapErr};
@@ -9,6 +12,13 @@ use sha2::{Digest, Sha256};
 /// The most a media file may weigh to be encoded inline: base64 grows it by
 /// a third and every provider caps a request well under this.
 pub const MAX_MEDIA_BYTES: u64 = 20 * 1024 * 1024;
+
+/// Bounded in-memory LRU cache for encoded media (`(mime, base64)`), keyed on
+/// fd-verified path and file metadata. Keeps repeated multi-turn requests from
+/// re-reading and re-encoding unchanged media while bounding memory usage.
+const MAX_MEDIA_CACHE_ENTRIES: usize = 64;
+const MAX_MEDIA_CACHE_BYTES: usize = 64 * 1024 * 1024;
+const MAX_CACHED_ENTRY_BYTES: usize = MAX_MEDIA_CACHE_BYTES / 2;
 
 /// Read a media file for encoding without following a symlink and without
 /// reading past [`MAX_MEDIA_BYTES`]. A tool validates a file when it runs;
@@ -42,7 +52,21 @@ pub fn read_workspace_bytes_no_follow(root: &Path, relative: &Path) -> Result<Ve
             .all(|c| matches!(c, std::path::Component::Normal(_))),
         "expected a workspace-relative file"
     );
-    read_workspace_media(&root.join(relative), root, || {})
+    let full_path = root.join(relative);
+    let file = open_workspace_media(&full_path, root, || {})?;
+    read_open_media(file, &full_path)
+}
+
+fn open_media_no_follow_inner<F: FnOnce()>(
+    path: &Path,
+    scope_root: Option<&Path>,
+    before_open: F,
+) -> Result<std::fs::File> {
+    if let Some(root) = scope_root.filter(|root| path.starts_with(root)) {
+        open_workspace_media(path, root, before_open)
+    } else {
+        open_leaf_media(path, before_open)
+    }
 }
 
 fn read_media_no_follow_inner<F: FnOnce()>(
@@ -50,11 +74,8 @@ fn read_media_no_follow_inner<F: FnOnce()>(
     scope_root: Option<&Path>,
     before_open: F,
 ) -> Result<Vec<u8>> {
-    if let Some(root) = scope_root.filter(|root| path.starts_with(root)) {
-        read_workspace_media(path, root, before_open)
-    } else {
-        read_leaf_media(path, before_open)
-    }
+    let file = open_media_no_follow_inner(path, scope_root, before_open)?;
+    read_open_media(file, path)
 }
 
 /// Build directory-open options without requesting directory read/list access.
@@ -188,7 +209,11 @@ fn open_workspace_root(root: &Path) -> std::io::Result<std::fs::File> {
 /// Open a workspace file relative to a trusted directory descriptor. Every
 /// parent component is opened with no-follow semantics before advancing, so a
 /// path replacement cannot redirect the subsequent open to another ancestor.
-fn read_workspace_media<F: FnOnce()>(path: &Path, root: &Path, before_open: F) -> Result<Vec<u8>> {
+fn open_workspace_media<F: FnOnce()>(
+    path: &Path,
+    root: &Path,
+    before_open: F,
+) -> Result<std::fs::File> {
     use cap_primitives::fs::{FollowSymlinks, OpenOptions, open, stat};
     use std::path::Component;
 
@@ -290,7 +315,7 @@ fn read_workspace_media<F: FnOnce()>(path: &Path, root: &Path, before_open: F) -
             path.display()
         );
     }
-    read_open_media(file, path)
+    Ok(file)
 }
 
 /// Out-of-root media previously kept a leaf-only guard: a path-based
@@ -308,7 +333,7 @@ fn read_workspace_media<F: FnOnce()>(path: &Path, root: &Path, before_open: F) -
 /// opened fds, not a prior path walk. Its upload/snapshot lifecycle stays
 /// intentionally separate from the workspace fix.
 #[cfg(unix)]
-fn read_leaf_media<F: FnOnce()>(path: &Path, before_open: F) -> Result<Vec<u8>> {
+fn open_leaf_media<F: FnOnce()>(path: &Path, before_open: F) -> Result<std::fs::File> {
     // Static symlink chains (system tempdirs) resolve in one or two hops;
     // the bound matches the kernel's ELOOP ceiling so a hostile loop fails
     // closed instead of spinning.
@@ -317,7 +342,7 @@ fn read_leaf_media<F: FnOnce()>(path: &Path, before_open: F) -> Result<Vec<u8>> 
     let mut before_open = Some(before_open);
     for _ in 0..MAX_MEDIA_SYMLINK_RESTARTS {
         match open_leaf_with_pinned_parents(&current, before_open.take())? {
-            PinnedLeaf::Opened(file) => return read_open_media(file, path),
+            PinnedLeaf::Opened(file) => return Ok(file),
             PinnedLeaf::Redirect(resolved) => current = resolved,
         }
     }
@@ -328,7 +353,7 @@ fn read_leaf_media<F: FnOnce()>(path: &Path, before_open: F) -> Result<Vec<u8>> 
 }
 
 #[cfg(not(unix))]
-fn read_leaf_media<F: FnOnce()>(path: &Path, before_open: F) -> Result<Vec<u8>> {
+fn open_leaf_media<F: FnOnce()>(path: &Path, before_open: F) -> Result<std::fs::File> {
     let meta = std::fs::symlink_metadata(path)
         .wrap_err_with(|| format!("failed to read media: {}", path.display()))?;
     if meta.file_type().is_symlink() {
@@ -346,7 +371,7 @@ fn read_leaf_media<F: FnOnce()>(path: &Path, before_open: F) -> Result<Vec<u8>> 
     before_open();
     let file = std::fs::File::open(path)
         .wrap_err_with(|| format!("failed to read media: {}", path.display()))?;
-    read_open_media(file, path)
+    Ok(file)
 }
 
 #[cfg(unix)]
@@ -509,8 +534,7 @@ fn open_leaf_with_pinned_parents<F: FnOnce()>(
     Ok(PinnedLeaf::Opened(file))
 }
 
-fn read_open_media(file: std::fs::File, path: &Path) -> Result<Vec<u8>> {
-    use std::io::Read;
+fn validated_open_media_metadata(file: &std::fs::File, path: &Path) -> Result<std::fs::Metadata> {
     let meta = file
         .metadata()
         .wrap_err_with(|| format!("read metadata for opened media: {}", path.display()))?;
@@ -523,6 +547,15 @@ fn read_open_media(file: std::fs::File, path: &Path) -> Result<Vec<u8>> {
             path.display()
         );
     }
+    Ok(meta)
+}
+
+fn read_open_media_with_meta(
+    file: std::fs::File,
+    meta: &std::fs::Metadata,
+    path: &Path,
+) -> Result<Vec<u8>> {
+    use std::io::Read;
     let mut bytes = Vec::with_capacity(meta.len() as usize);
     file.take(MAX_MEDIA_BYTES + 1)
         .read_to_end(&mut bytes)
@@ -534,6 +567,190 @@ fn read_open_media(file: std::fs::File, path: &Path) -> Result<Vec<u8>> {
         );
     }
     Ok(bytes)
+}
+
+fn read_open_media(file: std::fs::File, path: &Path) -> Result<Vec<u8>> {
+    let meta = validated_open_media_metadata(&file, path)?;
+    read_open_media_with_meta(file, &meta, path)
+}
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+enum MediaKind {
+    Image,
+    Video,
+}
+
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+struct MediaCacheKey {
+    kind: MediaKind,
+    path: PathBuf,
+    scope_root: Option<PathBuf>,
+    len: u64,
+    modified: SystemTime,
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ctime: (i64, i64),
+    #[cfg(not(unix))]
+    created: Option<SystemTime>,
+}
+
+impl MediaCacheKey {
+    fn from_metadata(
+        kind: MediaKind,
+        path: &Path,
+        scope_root: Option<&Path>,
+        meta: &std::fs::Metadata,
+    ) -> Option<Self> {
+        let modified = meta.modified().ok()?;
+        let effective_scope_root = scope_root
+            .filter(|root| path.starts_with(root))
+            .map(Path::to_path_buf);
+        #[cfg(unix)]
+        let (dev, ctime) = {
+            use std::os::unix::fs::MetadataExt;
+            (meta.dev(), (meta.ctime(), meta.ctime_nsec()))
+        };
+        #[cfg(not(unix))]
+        let created = meta.created().ok();
+        Some(Self {
+            kind,
+            path: path.to_path_buf(),
+            scope_root: effective_scope_root,
+            len: meta.len(),
+            modified,
+            #[cfg(unix)]
+            dev,
+            #[cfg(unix)]
+            ctime,
+            #[cfg(not(unix))]
+            created,
+        })
+    }
+}
+
+struct MediaCacheEntry {
+    value: Arc<(String, String)>,
+    encoded_bytes: usize,
+    last_used: u64,
+}
+
+#[derive(Default)]
+struct MediaEncodeCache {
+    entries: HashMap<MediaCacheKey, MediaCacheEntry>,
+    total_bytes: usize,
+    clock: u64,
+}
+
+impl MediaEncodeCache {
+    fn get(&mut self, key: &MediaCacheKey) -> Option<Arc<(String, String)>> {
+        let entry = self.entries.get_mut(key)?;
+        self.clock = self.clock.wrapping_add(1);
+        entry.last_used = self.clock;
+        Some(Arc::clone(&entry.value))
+    }
+
+    fn insert(&mut self, key: MediaCacheKey, value: Arc<(String, String)>) {
+        let encoded_bytes = value.0.len() + value.1.len();
+        if encoded_bytes > MAX_CACHED_ENTRY_BYTES {
+            return;
+        }
+        // Evict superseded versions of the same (kind, path, scope_root) so
+        // rewritten files do not pin stale buffers until LRU pressure kicks in.
+        let stale_keys: Vec<MediaCacheKey> = self
+            .entries
+            .keys()
+            .filter(|existing| {
+                existing.kind == key.kind
+                    && existing.path == key.path
+                    && existing.scope_root == key.scope_root
+            })
+            .cloned()
+            .collect();
+        for stale in stale_keys {
+            if let Some(removed) = self.entries.remove(&stale) {
+                self.total_bytes = self.total_bytes.saturating_sub(removed.encoded_bytes);
+            }
+        }
+
+        while self.entries.len() >= MAX_MEDIA_CACHE_ENTRIES
+            || self.total_bytes.saturating_add(encoded_bytes) > MAX_MEDIA_CACHE_BYTES
+        {
+            let Some(oldest_key) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, entry)| entry.last_used)
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            if let Some(removed) = self.entries.remove(&oldest_key) {
+                self.total_bytes = self.total_bytes.saturating_sub(removed.encoded_bytes);
+            }
+        }
+
+        self.clock = self.clock.wrapping_add(1);
+        let last_used = self.clock;
+        self.total_bytes = self.total_bytes.saturating_add(encoded_bytes);
+        self.entries.insert(
+            key,
+            MediaCacheEntry {
+                value,
+                encoded_bytes,
+                last_used,
+            },
+        );
+    }
+}
+
+static MEDIA_ENCODE_CACHE: OnceLock<Mutex<MediaEncodeCache>> = OnceLock::new();
+
+fn media_encode_cache() -> &'static Mutex<MediaEncodeCache> {
+    MEDIA_ENCODE_CACHE.get_or_init(|| Mutex::new(MediaEncodeCache::default()))
+}
+
+fn encode_media_cached<F>(
+    path: &str,
+    scope_root: Option<&Path>,
+    kind: MediaKind,
+    encode_bytes: F,
+) -> Result<(String, String)>
+where
+    F: FnOnce(&[u8]) -> Result<(String, String)>,
+{
+    let path_ref = Path::new(path);
+    // Always re-open fd-relative with no-follow semantics so deleted files,
+    // swapped symlinks, or workspace-escape races fail closed on every call.
+    let file = open_media_no_follow_inner(path_ref, scope_root, || {})?;
+    let meta = validated_open_media_metadata(&file, path_ref)?;
+    let key = MediaCacheKey::from_metadata(kind, path_ref, scope_root, &meta);
+    if let Some(ref key) = key {
+        let hit = {
+            let mut cache = media_encode_cache()
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            cache.get(key)
+        };
+        if let Some(hit) = hit {
+            return Ok((*hit).clone());
+        }
+    }
+
+    let bytes = read_open_media_with_meta(file, &meta, path_ref)?;
+    let encoded = encode_bytes(&bytes)?;
+    if bytes.len() as u64 == meta.len()
+        && let Some(key) = key
+    {
+        let encoded_bytes = encoded.0.len() + encoded.1.len();
+        if encoded_bytes <= MAX_CACHED_ENTRY_BYTES {
+            let cached = Arc::new(encoded.clone());
+            let mut cache = media_encode_cache()
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            cache.insert(key, cached);
+        }
+    }
+    Ok(encoded)
 }
 
 /// Walk every ancestor of `resolved` (including `resolved` itself) and
@@ -611,21 +828,22 @@ fn is_sniffed_video_container(bytes: &[u8]) -> bool {
 
 /// Encode an image file as base64 and return (mime_type, base64_data).
 pub fn encode_image(path: &str, scope_root: Option<&Path>) -> Result<(String, String)> {
-    let bytes = read_media_no_follow(path, scope_root)?;
-    verify_snapshot(path, &bytes)?;
-    // The tool sniffed a recognised image header when it ran; the file may
-    // have been swapped since. Re-sniff so arbitrary payload cannot leave
-    // the machine labelled image/png.
-    if !is_sniffed_image(&bytes) {
-        eyre::bail!(
-            "media file does not match a recognised image header (PNG / JPEG / GIF / WEBP): {path}"
-        );
-    }
+    encode_media_cached(path, scope_root, MediaKind::Image, |bytes| {
+        verify_snapshot(path, bytes)?;
+        // The tool sniffed a recognised image header when it ran; the file may
+        // have been swapped since. Re-sniff so arbitrary payload cannot leave
+        // the machine labelled image/png.
+        if !is_sniffed_image(bytes) {
+            eyre::bail!(
+                "media file does not match a recognised image header (PNG / JPEG / GIF / WEBP): {path}"
+            );
+        }
 
-    let mime = image_mime(&bytes).expect("sniffed image has a MIME type");
+        let mime = image_mime(bytes).expect("sniffed image has a MIME type");
 
-    let encoded = base64::engine::general_purpose::STANDARD.encode(&bytes);
-    Ok((mime.to_string(), encoded))
+        let encoded = base64::engine::general_purpose::STANDARD.encode(bytes);
+        Ok((mime.to_string(), encoded))
+    })
 }
 
 /// MIME derived from bytes, never an untrusted filename or server label.
@@ -849,23 +1067,24 @@ pub fn is_video(path: &str) -> bool {
 
 /// Encode a video file as base64 and return (mime_type, base64_data).
 pub(crate) fn encode_video(path: &str, scope_root: Option<&Path>) -> Result<(String, String)> {
-    let bytes = read_media_no_follow(path, scope_root)?;
-    if !is_sniffed_video_container(&bytes) {
-        eyre::bail!(
-            "media file does not match a recognised video container (MP4 / MOV / MKV / WebM): {path}"
-        );
-    }
-    let ext = Path::new(path)
-        .extension()
-        .and_then(|e| e.to_str())
-        .unwrap_or("mp4")
-        .to_lowercase();
-    let mime = match ext.as_str() {
-        "mov" => "video/quicktime",
-        "mkv" => "video/x-matroska",
-        "webm" => "video/webm",
-        _ => "video/mp4",
-    };
-    let encoded = base64::engine::general_purpose::STANDARD.encode(&bytes);
-    Ok((mime.to_string(), encoded))
+    encode_media_cached(path, scope_root, MediaKind::Video, |bytes| {
+        if !is_sniffed_video_container(bytes) {
+            eyre::bail!(
+                "media file does not match a recognised video container (MP4 / MOV / MKV / WebM): {path}"
+            );
+        }
+        let ext = Path::new(path)
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("mp4")
+            .to_lowercase();
+        let mime = match ext.as_str() {
+            "mov" => "video/quicktime",
+            "mkv" => "video/x-matroska",
+            "webm" => "video/webm",
+            _ => "video/mp4",
+        };
+        let encoded = base64::engine::general_purpose::STANDARD.encode(bytes);
+        Ok((mime.to_string(), encoded))
+    })
 }
