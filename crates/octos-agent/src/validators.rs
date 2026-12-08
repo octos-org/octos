@@ -1165,6 +1165,10 @@ impl ValidatorRunner {
         let mut attempt: u32 = 0;
         let mut summary = ProbeFailureSummary::new();
         loop {
+            // Top-of-loop deadline guard: surface a Fail with the last
+            // response summary as soon as the wall-clock deadline is hit,
+            // even if `probe_http` would otherwise consume another timeout
+            // budget. Critical for short deadlines (< per-probe floor).
             let remaining_ms = deadline
                 .saturating_duration_since(std::time::Instant::now())
                 .as_millis() as u64;
@@ -1192,10 +1196,6 @@ impl ValidatorRunner {
                 }
                 Err(failure) => summary.fold(attempt, failure),
             }
-            // Top-of-loop deadline guard: surface a Fail with the last
-            // response summary as soon as the wall-clock deadline is hit,
-            // even if `probe_http` would otherwise consume another timeout
-            // budget. Critical for short deadlines (< per-probe floor).
             let now = std::time::Instant::now();
             if now >= deadline {
                 return Eval::fail(format!(
