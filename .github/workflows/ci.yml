@@ -57,6 +57,8 @@ jobs:
         run: cargo fmt --all -- --check
       - name: Compile workspace
         run: cargo check --workspace --all-targets --locked
+      - name: Check the kernel alone, without octos-llm
+        run: cargo check -p octos-kernel --all-targets --locked
 
   check-features:
     runs-on: ${{ vars.OCTOS_CI_SELF_HOSTED == 'true' && (github.event_name == 'merge_group' || (github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)) && fromJSON('["self-hosted","linux","x64","octos-ci"]') || 'ubuntu-latest' }}
