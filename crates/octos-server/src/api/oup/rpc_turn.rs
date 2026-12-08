@@ -2835,6 +2835,9 @@ pub(super) const HOST_PEER_SESSION_READ_METHODS: &[&str] = &[
     "session/snapshot",
     "session/messages_page",
     "session/status/read",
+    // Answers a question over the transcript tail: a transcript read.
+    "session/btw",
+    "task/output/read",
 ];
 
 /// UPCR-2026-035 (#2571) + issue #3494: refuse a read or write of a
