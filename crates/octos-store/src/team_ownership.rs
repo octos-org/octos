@@ -226,10 +226,13 @@ impl TeamStore {
             let (prev_next_rev, new_next_rev) = (from_rev + 1, to_rev + 1);
             tx.execute("UPDATE team_members SET is_owner = 0, revision = ?1 WHERE id = ?2", params![prev_next_rev, &from_id]).map_err(map_sql)?;
             tx.execute(
-                "INSERT OR IGNORE INTO team_grants (membership_id, workspace_id, seat, revision, updated_ms)
-                 SELECT ?1, id, 'editor', 1, ?2 FROM team_workspaces WHERE tenant_id = ?3",
+                "INSERT INTO team_grants (membership_id, workspace_id, seat, revision, updated_ms)
+                 SELECT ?1, id, 'editor', 1, ?2 FROM team_workspaces WHERE tenant_id = ?3
+                 ON CONFLICT(membership_id, workspace_id) DO UPDATE
+                 SET seat = 'editor', revision = team_grants.revision + 1, updated_ms = excluded.updated_ms",
                 params![&from_id, now, tenant],
-            ).map_err(map_sql)?;
+            )
+            .map_err(map_sql)?;
             tx.execute("UPDATE team_members SET is_owner = 1, revision = ?1 WHERE id = ?2", params![new_next_rev, &to_id]).map_err(map_sql)?;
             tx.execute("DELETE FROM team_grants WHERE membership_id = ?1", params![&to_id]).map_err(map_sql)?;
             tx.execute("UPDATE team_invitations SET state = 'revoked', revoked_ms = ?1 WHERE issuer_member_id = ?2 AND state = 'open'", params![now, &from_id]).map_err(map_sql)?;

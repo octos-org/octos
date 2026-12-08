@@ -24,7 +24,7 @@ When `team.workspaces.v1` is advertised on a verified named-account connection, 
 - `team/owner/transfer/get` returns `{ transfer: OwnershipTransfer | null }`. Details are visible only to `from_member_id` (role `"sender"`) and `to_member_id` (role `"recipient"`); all other callers receive `{ transfer: null }`.
 - `team/owner/transfer/accept` (`{ transfer_id }`) executes inside a single SQLite `IMMEDIATE` transaction:
   1. Verifies transfer is `pending`, unexpired, `from_member_id` is still active owner, and caller's active `(tenant_id, user_id, account_created_ms)` matches `to_member_id`.
-  2. Demotes `from_member_id` (`is_owner = 0`, increments `revision`) and inserts `editor` grants on existing team workspaces for `from_member_id` so no workspace loses access unexpectedly.
+  2. Demotes `from_member_id` (`is_owner = 0`, increments `revision`) and upserts `editor` grants on existing team workspaces for `from_member_id` (upgrading any prior seat and bumping grant revision) so Core grants and the `ownership_transferred` (`new_seat: "editor"`) broadcast stay consistent.
   3. Promotes `to_member_id` (`is_owner = 1`, increments `revision`) and clears redundant per-workspace grants.
   4. Revokes open invitations issued by `from_member_id`, marks the transfer `accepted`, and appends the audit record in the same transaction.
   5. Broadcasts `team/grant/revoked` (`reason: "ownership_transferred"`) for `from_member_id` and evicts stale file tokens.
