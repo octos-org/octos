@@ -2863,8 +2863,8 @@ pub(crate) fn build_peer_handoff_callback(
     // model), never a failure.
     available_lanes: Vec<String>,
     emit_staged: Arc<dyn Fn(PeerStagedEvent) + Send + Sync>,
-) -> octos_agent::PeerHandoffCallback {
-    Arc::new(move |request: octos_agent::PeerHandoffRequest| {
+) -> octos_ext_peers::PeerHandoffCallback {
+    Arc::new(move |request: octos_ext_peers::PeerHandoffRequest| {
         // Peers are named: the slug is derived from the (required, validated)
         // name and must be unique — `stage_peer` rejects a duplicate rather
         // than auto-suffixing. `seed` is unused on the named path.
@@ -2983,7 +2983,7 @@ pub(crate) fn build_peer_handoff_callback(
             profile_id: profile_id.clone(),
             server_autonomous: None,
         });
-        Ok(octos_agent::PeerHandoffStaged {
+        Ok(octos_ext_peers::PeerHandoffStaged {
             slug: staged.slug,
             topic: staged.topic,
             brief_path: staged.brief_path.to_string_lossy().into_owned(),
@@ -3259,7 +3259,7 @@ pub fn peer_trusted_session(profile_id: &str, slug: &str) -> Option<SessionKey> 
 /// order; a mismatched count/label surfaces the store's typed error rather than
 /// resolving incorrectly.
 pub(crate) fn peer_respond_build_answers(
-    req_answers: &[octos_agent::PeerRespondAnswer],
+    req_answers: &[octos_ext_peers::PeerRespondAnswer],
     questions: &[octos_ui_protocol::ui_protocol::UserQuestion],
 ) -> Vec<octos_ui_protocol::ui_protocol::UserQuestionAnswer> {
     req_answers
@@ -3308,7 +3308,7 @@ pub(crate) fn peer_respond_resolve(
     profile_id: &str,
     contracts: &UiProtocolContractStores,
     on_approval_decided: &PeerApprovalDecidedSink<'_>,
-    req: octos_agent::PeerRespondRequest,
+    req: octos_ext_peers::PeerRespondRequest,
 ) -> Result<(), String> {
     // Resolve NAME/slug → real slug (names are the primary address).
     let slug = resolve_peer_name_to_slug(peers_root, &req.slug).ok_or_else(|| {
@@ -4159,7 +4159,7 @@ pub(crate) fn build_peer_list_callback(
     available_lanes: Vec<String>,
     contracts: Arc<UiProtocolContractStores>,
     profile_id: String,
-) -> octos_agent::PeerListCallback {
+) -> octos_ext_peers::PeerListCallback {
     Arc::new(move || {
         // task-evo-peer-turn-status — serve KNOWS its profile; pass it so the
         // lifetime projection validates registry_key against the real one.

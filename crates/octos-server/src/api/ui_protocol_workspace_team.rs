@@ -112,12 +112,12 @@ pub(super) async fn rpc(
             );
             receipts.push(match outcome {
                 Ok(
-                    octos_agent::PeerSendInputDelivery::Queued
-                    | octos_agent::PeerSendInputDelivery::QueuedUnchecked,
+                    octos_ext_peers::PeerSendInputDelivery::Queued
+                    | octos_ext_peers::PeerSendInputDelivery::QueuedUnchecked,
                 ) => {
                     json!({"agent_id": target.agent_id, "status": "queued"})
                 }
-                Ok(octos_agent::PeerSendInputDelivery::AlreadyQueued) => {
+                Ok(octos_ext_peers::PeerSendInputDelivery::AlreadyQueued) => {
                     json!({"agent_id": target.agent_id, "status": "already_queued"})
                 }
                 Err(error) => {
@@ -199,7 +199,7 @@ pub(super) fn deliver(
     target: &str,
     occurrence: &str,
     message: &str,
-) -> Result<octos_agent::PeerSendInputDelivery, String> {
+) -> Result<octos_ext_peers::PeerSendInputDelivery, String> {
     let snapshot = state
         .ui_protocol
         .workspace_teams
@@ -225,7 +225,7 @@ pub(super) fn deliver_snapshot(
     message: &str,
     snapshot: &team::Team,
     assignment: bool,
-) -> Result<octos_agent::PeerSendInputDelivery, String> {
+) -> Result<octos_ext_peers::PeerSendInputDelivery, String> {
     let from = snapshot
         .member(&sender.0)
         .ok_or("sender is not a team member")?;

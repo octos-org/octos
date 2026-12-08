@@ -992,7 +992,7 @@ pub(super) async fn wire_turn_tools(
                 .collect(),
             emit_staged,
         );
-        tool_registry.register(octos_agent::PeerHandoffTool::new(stage));
+        tool_registry.register(octos_ext_peers::PeerHandoffTool::new(stage));
     }
 
     // #1801 v3 fan-in — `peer_gather`: the read half of the peer loop
@@ -1013,35 +1013,36 @@ pub(super) async fn wire_turn_tools(
             None,
             session_runtime.profile.profile_id.clone(),
         );
-        let wrap = |gather: octos_agent::PeerGatherCallback| -> octos_agent::PeerGatherCallback {
-            let team_state = state.clone();
-            let team_runtime = session_runtime.profile.clone();
-            let team_workspace = session_runtime.workspace_root.clone();
-            let team_session = session_id.clone();
-            Arc::new(move |ids: Option<Vec<String>>| {
-                let team = team_state
-                    .ui_protocol
-                    .workspace_teams
-                    .get(&team_runtime.data_dir, &team_workspace, &team_session)
-                    .ok();
-                let team_text = team
-                    .as_ref()
-                    .map(|t| t.gather(ids.as_deref()))
-                    .unwrap_or_default();
-                let staged_ids = ids.map(|ids| {
-                    ids.into_iter()
-                        .filter(|id| !id.starts_with("workspace-"))
-                        .collect::<Vec<_>>()
-                });
-                let staged_text = if staged_ids.as_ref().is_some_and(Vec::is_empty) {
-                    String::new()
-                } else {
-                    gather(staged_ids)?
-                };
-                Ok(format!("{staged_text}{team_text}"))
-            })
-        };
-        tool_registry.register(octos_agent::PeerGatherTool::with_wait_probe(
+        let wrap =
+            |gather: octos_ext_peers::PeerGatherCallback| -> octos_ext_peers::PeerGatherCallback {
+                let team_state = state.clone();
+                let team_runtime = session_runtime.profile.clone();
+                let team_workspace = session_runtime.workspace_root.clone();
+                let team_session = session_id.clone();
+                Arc::new(move |ids: Option<Vec<String>>| {
+                    let team = team_state
+                        .ui_protocol
+                        .workspace_teams
+                        .get(&team_runtime.data_dir, &team_workspace, &team_session)
+                        .ok();
+                    let team_text = team
+                        .as_ref()
+                        .map(|t| t.gather(ids.as_deref()))
+                        .unwrap_or_default();
+                    let staged_ids = ids.map(|ids| {
+                        ids.into_iter()
+                            .filter(|id| !id.starts_with("workspace-"))
+                            .collect::<Vec<_>>()
+                    });
+                    let staged_text = if staged_ids.as_ref().is_some_and(Vec::is_empty) {
+                        String::new()
+                    } else {
+                        gather(staged_ids)?
+                    };
+                    Ok(format!("{staged_text}{team_text}"))
+                })
+            };
+        tool_registry.register(octos_ext_peers::PeerGatherTool::with_wait_probe(
             wrap(gather),
             wrap(probe),
         ));
@@ -1062,7 +1063,7 @@ pub(super) async fn wire_turn_tools(
         let publish_caller = caller.clone();
         let turn = turn.0.to_string();
         let publish_turn = turn.clone();
-        let mut tool = octos_agent::PeerPublishTool::new(Arc::new(move |message| {
+        let mut tool = octos_ext_peers::PeerPublishTool::new(Arc::new(move |message| {
             publish_peer_checkpoint(
                 &publish_root,
                 &publish_profile,
@@ -1156,7 +1157,7 @@ pub(super) async fn wire_turn_tools(
                 .unwrap_or_default();
             Ok(format!("{team}\n{}", list()?))
         });
-        tool_registry.register(octos_agent::PeerListTool::new(list));
+        tool_registry.register(octos_ext_peers::PeerListTool::new(list));
     }
 
     if let Ok(team) = state.ui_protocol.workspace_teams.get(
@@ -1174,7 +1175,7 @@ pub(super) async fn wire_turn_tools(
             let caller = session_id.clone();
             let assignment_turn = turn_id.clone();
             let epoch = team.leadership_epoch;
-            let assign = Arc::new(move |req: octos_agent::PeerSendInputRequest| {
+            let assign = Arc::new(move |req: octos_ext_peers::PeerSendInputRequest| {
                 team_state.ui_protocol.workspace_teams.with_leader(
                     &team_runtime.data_dir,
                     &team_workspace,
@@ -1198,7 +1199,7 @@ pub(super) async fn wire_turn_tools(
                     },
                 )
             });
-            tool_registry.register(octos_agent::PeerSendInputTool::new(assign).as_assignment());
+            tool_registry.register(octos_ext_peers::PeerSendInputTool::new(assign).as_assignment());
         }
     }
 
@@ -1232,8 +1233,8 @@ pub(super) async fn wire_turn_tools(
         let team_state = state.clone();
         let team_runtime = session_runtime.profile.clone();
         let team_workspace = session_runtime.workspace_root.clone();
-        let send_input: octos_agent::PeerSendInputCallback =
-            Arc::new(move |req: octos_agent::PeerSendInputRequest| {
+        let send_input: octos_ext_peers::PeerSendInputCallback =
+            Arc::new(move |req: octos_ext_peers::PeerSendInputRequest| {
                 if req.slug.starts_with("workspace-") {
                     return workspace_team_rpc::deliver(
                         &team_state,
@@ -1272,7 +1273,7 @@ pub(super) async fn wire_turn_tools(
         let dispatch_workspace = session_runtime.workspace_root.clone();
         let dispatch_master = session_id.clone();
         tool_registry.register(
-            octos_agent::PeerSendInputTool::new(send_input)
+            octos_ext_peers::PeerSendInputTool::new(send_input)
                 .with_answer(answer)
                 .with_page_batch(move |digest| {
                     pptx_dispatch::deliver(
@@ -1329,7 +1330,7 @@ pub(super) async fn wire_turn_tools(
             emit_closed,
             emit_cancelled,
         );
-        tool_registry.register(octos_agent::PeerCloseTool::new(close));
+        tool_registry.register(octos_ext_peers::PeerCloseTool::new(close));
 
         // octos#2026 (T-0411) — native peer REOPEN / FORK. Same depth-1
         // gate as peer_close (this whole block is peer-handoff-gated, so
@@ -1337,7 +1338,7 @@ pub(super) async fn wire_turn_tools(
         // originator-only authorization and the host-app lifetime fence.
         let reopen_peers_root = session_runtime.profile.data_dir.join("peers");
         let reopen_origin_session = session_id.to_string();
-        tool_registry.register(octos_agent::PeerReopenTool::new(Arc::new(
+        tool_registry.register(octos_ext_peers::PeerReopenTool::new(Arc::new(
             move |ident: String| {
                 crate::peers::reopen_closed_peer(&reopen_peers_root, &ident, &reopen_origin_session)
             },
@@ -1345,7 +1346,7 @@ pub(super) async fn wire_turn_tools(
         let fork_peers_root = session_runtime.profile.data_dir.join("peers");
         let fork_origin_session = session_id.to_string();
         let fork_profile = session_runtime.profile.profile_id.clone();
-        tool_registry.register(octos_agent::PeerForkTool::new(Arc::new(
+        tool_registry.register(octos_ext_peers::PeerForkTool::new(Arc::new(
             move |ident: String, name: Option<String>| {
                 crate::peers::fork_staged_peer(
                     &fork_peers_root,
@@ -1381,8 +1382,8 @@ pub(super) async fn wire_turn_tools(
             Some(sessions) => Some(sessions.lock().await.data_dir()),
             None => None,
         };
-        let respond: octos_agent::PeerRespondCallback =
-            Arc::new(move |req: octos_agent::PeerRespondRequest| {
+        let respond: octos_ext_peers::PeerRespondCallback =
+            Arc::new(move |req: octos_ext_peers::PeerRespondRequest| {
                 // #P1-5 — emit `approval/decided` + audit for a master
                 // approval via the SAME helpers the RPC handler uses,
                 // attributing the master session.
@@ -1406,7 +1407,7 @@ pub(super) async fn wire_turn_tools(
                     req,
                 )
             });
-        tool_registry.register(octos_agent::PeerRespondTool::new(respond));
+        tool_registry.register(octos_ext_peers::PeerRespondTool::new(respond));
     }
 
     // Wire the PARENT `send_file` for the legacy non-contract
