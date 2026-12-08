@@ -3,7 +3,7 @@
 //! Spawns `octos gateway` as child processes, monitors their output, and
 //! provides start/stop/status/log-streaming capabilities.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -29,8 +29,12 @@ const API_BASE_PORT: u16 = 9401;
 /// Fallback startup observation window when a child does not emit `[gateway] ready`.
 const STARTUP_WAIT_WINDOW: Duration = Duration::from_secs(2);
 
+/// Bounded post-ready stability window to catch processes that crash right after
+/// emitting `[gateway] ready` (or exited while readiness was buffered in the reader).
+const READY_STABILITY_WINDOW: Duration = Duration::from_millis(250);
+
 /// Upper bound for draining stdout/stderr readers after an early child exit.
-const STARTUP_LOG_DRAIN_TIMEOUT: Duration = Duration::from_millis(300);
+const STARTUP_LOG_DRAIN_TIMEOUT: Duration = Duration::from_millis(500);
 
 /// Upper bound for waiting on child termination in `stop()`.
 const STOP_WAIT_TIMEOUT: Duration = Duration::from_secs(2);
@@ -43,8 +47,9 @@ fn spawn_log_reader<R>(
     profile_id: String,
     is_stderr: bool,
     tx: broadcast::Sender<String>,
-    hist: Arc<Mutex<Vec<String>>>,
+    hist: Arc<Mutex<VecDeque<String>>>,
     ready: Arc<Notify>,
+    startup_config_error: Arc<std::sync::Mutex<Option<String>>>,
 ) -> tokio::task::JoinHandle<()>
 where
     R: tokio::io::AsyncRead + Unpin + Send + 'static,
@@ -59,14 +64,19 @@ where
             } else {
                 tracing::info!(profile = %profile_id, "{line}");
             }
+            if let Some(err) = classify_startup_configuration_error(&line) {
+                if let Ok(mut slot) = startup_config_error.lock() {
+                    *slot = Some(err);
+                }
+            }
             if line.trim() == GATEWAY_READY_LINE {
                 ready.notify_one();
             }
             let _ = tx.send(line.clone());
             let mut buf = hist.lock().await;
-            buf.push(line);
+            buf.push_back(line);
             if buf.len() > LOG_HISTORY_MAX {
-                buf.remove(0);
+                buf.pop_front();
             }
         }
         tracing::debug!(profile = %profile_id, "{label} reader ended");
@@ -163,7 +173,7 @@ struct GatewayProcess {
     #[cfg(feature = "api")]
     data_dir: PathBuf,
     /// Ring buffer of recent log lines so new subscribers can see history.
-    log_history: Arc<Mutex<Vec<String>>>,
+    log_history: Arc<Mutex<VecDeque<String>>>,
 }
 
 #[derive(Debug, Clone)]
@@ -650,12 +660,12 @@ impl ProcessManager {
 
         let pid = child.id().unwrap_or(0);
         let (log_tx, _) = broadcast::channel::<String>(1024);
-        // Subscribe before spawning readers so we capture all output for startup check.
-        let startup_rx = log_tx.subscribe();
         let (stop_tx, stop_rx) = watch::channel(false);
         let (exited_tx, exited_rx) = watch::channel(false);
         let ready = Arc::new(Notify::new());
-        let log_history: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let log_history: Arc<Mutex<VecDeque<String>>> = Arc::new(Mutex::new(VecDeque::new()));
+        let startup_config_error: Arc<std::sync::Mutex<Option<String>>> =
+            Arc::new(std::sync::Mutex::new(None));
 
         let process = GatewayProcess {
             pid,
@@ -695,6 +705,7 @@ impl ProcessManager {
                 log_tx.clone(),
                 log_history.clone(),
                 Arc::clone(&ready),
+                Arc::clone(&startup_config_error),
             )
         });
         let stderr_reader = child.stderr.take().map(|stderr| {
@@ -705,6 +716,7 @@ impl ProcessManager {
                 log_tx.clone(),
                 log_history.clone(),
                 Arc::clone(&ready),
+                Arc::clone(&startup_config_error),
             )
         });
 
@@ -723,11 +735,17 @@ impl ProcessManager {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
+        let log_history_for_monitor = Arc::clone(&log_history);
         tokio::spawn(async move {
             let mut stop_rx = stop_rx;
             tokio::select! {
                 status = child.wait() => {
-                    processes.write().await.remove(&profile_id);
+                    {
+                        let mut procs = processes.write().await;
+                        if procs.get(&profile_id).is_some_and(|p| p.pid == pid) {
+                            procs.remove(&profile_id);
+                        }
+                    }
                     let _ = exited_tx.send(true);
                     let exit_code = match &status {
                         Ok(s) => {
@@ -756,7 +774,7 @@ impl ProcessManager {
                             weak,
                             profile_id.clone(),
                             profile_store_for_restart.clone(),
-                            log_history.clone(),
+                            log_history_for_monitor.clone(),
                         );
                     }
                 }
@@ -770,20 +788,36 @@ impl ProcessManager {
 
         // Wait for the child to report `[gateway] ready`, exit early, or survive
         // the fallback startup window.
-        let mut startup_rx = startup_rx;
         let mut exited_rx = exited_rx;
         let mut failed_early = false;
-        tokio::select! {
+        let saw_ready = tokio::select! {
             biased;
             _ = exited_rx.wait_for(|&exited| exited) => {
                 failed_early = true;
+                false
             }
-            _ = ready.notified() => {}
-            _ = tokio::time::sleep(STARTUP_WAIT_WINDOW) => {}
+            _ = ready.notified() => true,
+            _ = tokio::time::sleep(STARTUP_WAIT_WINDOW) => false,
+        };
+        if !failed_early && saw_ready {
+            // Observe a short bounded stability window after `[gateway] ready`
+            // so a child that dies immediately after reporting readiness (or
+            // exited while the readiness line was still buffered) fails start()
+            // with full stderr attribution.
+            tokio::select! {
+                biased;
+                _ = exited_rx.wait_for(|&exited| exited) => {
+                    failed_early = true;
+                }
+                _ = tokio::time::sleep(READY_STABILITY_WINDOW) => {}
+            }
+        }
+        if !failed_early && *exited_rx.borrow() {
+            failed_early = true;
         }
         if failed_early {
-            // Drain reader tasks to EOF (bounded) so stderr lines are captured
-            // without a blind sleep.
+            // Drain reader tasks to EOF (bounded) so the tail of stdout/stderr
+            // is captured into `log_history` without broadcast Lagged drops.
             let _ = tokio::time::timeout(STARTUP_LOG_DRAIN_TIMEOUT, async {
                 if let Some(handle) = stdout_reader {
                     let _ = handle.await;
@@ -793,16 +827,17 @@ impl ProcessManager {
                 }
             })
             .await;
-            let mut lines = Vec::new();
-            while let Ok(line) = startup_rx.try_recv() {
-                lines.push(line);
-            }
-            let detail = if lines.is_empty() {
-                "gateway exited immediately (no output captured)".to_string()
-            } else {
-                lines.join("\n")
+            let detail = {
+                let buf = log_history.lock().await;
+                if buf.is_empty() {
+                    "gateway exited immediately (no output captured)".to_string()
+                } else {
+                    buf.iter().cloned().collect::<Vec<_>>().join("\n")
+                }
             };
-            if let Some(message) = classify_startup_configuration_error(&detail) {
+            let config_error = classify_startup_configuration_error(&detail)
+                .or_else(|| startup_config_error.lock().ok().and_then(|s| s.clone()));
+            if let Some(message) = config_error {
                 self.record_configuration_error(&profile.id, message).await;
             }
             tracing::error!(profile = %profile.id, "gateway failed to start:\n{detail}");
@@ -817,7 +852,7 @@ impl ProcessManager {
         weak: std::sync::Weak<ProcessManager>,
         pid2: String,
         ps2: Arc<ProfileStore>,
-        history: Arc<Mutex<Vec<String>>>,
+        history: Arc<Mutex<VecDeque<String>>>,
     ) {
         tokio::spawn(async move {
             tokio::time::sleep(Duration::from_secs(2)).await;
@@ -832,16 +867,24 @@ impl ProcessManager {
                         );
                         return;
                     }
-                    let refused = history
-                        .lock()
-                        .await
-                        .iter()
-                        .find(|line| {
-                            line.contains(crate::bot_owner::REFUSED)
-                                || line.contains("feishu channel refused:")
-                        })
-                        .map(|line| line.trim().to_string());
-                    if let Some(line) = refused {
+                    let (refused, config_error) = {
+                        let buf = history.lock().await;
+                        let refused = buf
+                            .iter()
+                            .find(|line| {
+                                line.contains(crate::bot_owner::REFUSED)
+                                    || line.contains("feishu channel refused:")
+                            })
+                            .map(|line| line.trim().to_string());
+                        let cfg_err = if refused.is_none() {
+                            let tail = buf.iter().cloned().collect::<Vec<_>>().join("\n");
+                            classify_startup_configuration_error(&tail)
+                        } else {
+                            None
+                        };
+                        (refused, cfg_err)
+                    };
+                    if let Some(line) = refused.or(config_error) {
                         pm.record_configuration_error(&pid2, line).await;
                         return;
                     }
@@ -950,7 +993,7 @@ impl ProcessManager {
     pub async fn log_history(&self, profile_id: &str) -> Vec<String> {
         let procs = self.processes.read().await;
         match procs.get(profile_id) {
-            Some(p) => p.log_history.lock().await.clone(),
+            Some(p) => p.log_history.lock().await.iter().cloned().collect(),
             None => Vec::new(),
         }
     }
@@ -1061,7 +1104,7 @@ impl ProcessManager {
                 api_port: Some(port),
                 api_auth_token: gateway_api_auth_token(profile, command),
                 data_dir: self.profile_store.resolve_data_dir(profile),
-                log_history: Arc::new(Mutex::new(Vec::new())),
+                log_history: Arc::new(Mutex::new(VecDeque::new())),
             },
         );
     }
