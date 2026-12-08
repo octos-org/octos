@@ -4366,7 +4366,8 @@ fn relieve_pinned_tail_context_pressure(
     let mut total = entries.iter().map(entry_prompt_tokens).sum::<usize>();
     // Last-resort guard: an oversized tool output can exceed the provider
     // window on its own. Shorten it in the outgoing projection only.
-    let keep_bytes = octos_agent::compaction::AGING_KEEP_BYTES.min(budget.saturating_mul(2).max(256));
+    let keep_bytes =
+        octos_agent::compaction::AGING_KEEP_BYTES.min(budget.saturating_mul(2).max(256));
     for entry in entries.iter_mut() {
         if total <= budget {
             break;

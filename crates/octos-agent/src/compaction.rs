@@ -468,7 +468,6 @@ pub(crate) fn fallback_trim(messages: &mut Vec<Message>, budget: u32) -> usize {
     }
 }
 
-
 /// Byte cap on the preserved-plan block (bytes, matching
 /// `octos_core::truncate_utf8` semantics): the plan is a checklist, not a
 /// transcript — anything longer is a model mis-using update_plan.
@@ -620,7 +619,6 @@ fn prepend_plan_block(summary: String, plan: Option<String>, max_plan_bytes: usi
     format!("{PLAN_BLOCK_BEGIN}\n{plan}\n{PLAN_BLOCK_END}\n\n{summary}")
 }
 
-
 /// System prompt for the six-section compaction summary.
 const LLM_COMPACTION_SYSTEM_PROMPT: &str = "You are compacting the OLD prefix of a long conversation into a \
 handoff summary another model will continue from. The retained recent messages are appended after your \
@@ -652,7 +650,9 @@ fn render_transcript(messages: &[Message]) -> String {
     let mut out = String::new();
     for msg in messages {
         if let Some(prior) = installed_summary_body(&msg.content) {
-            out.push_str(&format!("<previous-summary>\n{prior}\n</previous-summary>\n"));
+            out.push_str(&format!(
+                "<previous-summary>\n{prior}\n</previous-summary>\n"
+            ));
         }
     }
     out.push_str("<conversation>\n");
@@ -723,7 +723,10 @@ fn files_section(messages: &[Message]) -> String {
             else {
                 continue;
             };
-            if ["write", "edit", "patch"].iter().any(|verb| name.contains(verb)) {
+            if ["write", "edit", "patch"]
+                .iter()
+                .any(|verb| name.contains(verb))
+            {
                 modified.insert(path.to_owned());
             } else {
                 read.insert(path.to_owned());
@@ -805,7 +808,11 @@ pub fn llm_compaction_summary_with_budget(
     );
     let summary = format!("{content}{}", files_section(messages));
     Some(cap_summary_to_budget(
-        &prepend_plan_block(summary, latest_plan_snapshot(messages), PLAN_SNAPSHOT_MAX_BYTES),
+        &prepend_plan_block(
+            summary,
+            latest_plan_snapshot(messages),
+            PLAN_SNAPSHOT_MAX_BYTES,
+        ),
         budget_tokens,
     ))
 }
@@ -841,7 +848,6 @@ fn cap_summary_to_budget(summary: &str, budget_tokens: u32) -> String {
     capped.push_str(suffix);
     capped
 }
-
 
 /// Cut `text` to its head and tail when it is over twice [`AGING_KEEP_BYTES`].
 pub fn shorten_for_context_pressure(text: &str) -> Option<String> {
@@ -881,12 +887,12 @@ fn shorten_long_argument_strings(value: &mut serde_json::Value) -> bool {
                 None => false,
             }
         }
-        serde_json::Value::Array(values) => values
-            .iter_mut()
-            .fold(false, |changed, v| shorten_long_argument_strings(v) | changed),
-        serde_json::Value::Object(map) => map
-            .values_mut()
-            .fold(false, |changed, v| shorten_long_argument_strings(v) | changed),
+        serde_json::Value::Array(values) => values.iter_mut().fold(false, |changed, v| {
+            shorten_long_argument_strings(v) | changed
+        }),
+        serde_json::Value::Object(map) => map.values_mut().fold(false, |changed, v| {
+            shorten_long_argument_strings(v) | changed
+        }),
         _ => false,
     }
 }
@@ -1114,8 +1120,8 @@ impl PromptContextManager for LocalPromptContext<'_> {
     ) -> Result<PromptContextReport, String> {
         let messages_before = messages.len();
         let threshold = self.threshold(request.context_window);
-        let aged = !age_tool_rows(messages, AGING_SOFT_BUDGET_TOKENS.min(threshold), |_| false)
-            .is_empty();
+        let aged =
+            !age_tool_rows(messages, AGING_SOFT_BUDGET_TOKENS.min(threshold), |_| false).is_empty();
         let mut compacted = false;
         if messages.len() > 1 + MIN_RECENT_MESSAGES
             && (request.phase == PromptContextPhase::Retry
