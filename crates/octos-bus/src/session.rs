@@ -427,6 +427,34 @@ enum SessionControlRecord {
     Rollback { num_turns: u32, at: DateTime<Utc> },
 }
 
+/// Serialize a message row for the session JSONL with secrets redacted.
+/// The in-memory message (what the model sees this run) keeps the raw text;
+/// only the stored transcript is scrubbed.
+fn message_row_json(message: &Message) -> serde_json::Result<String> {
+    use octos_core::secret_redaction::redact_secret_tokens_in_text as redact;
+    fn redact_strings(value: &mut serde_json::Value) {
+        match value {
+            serde_json::Value::String(text) => {
+                if let std::borrow::Cow::Owned(clean) = redact(text) {
+                    *text = clean;
+                }
+            }
+            serde_json::Value::Array(items) => items.iter_mut().for_each(redact_strings),
+            serde_json::Value::Object(map) => map.values_mut().for_each(redact_strings),
+            _ => {}
+        }
+    }
+    let mut row = message.clone();
+    row.content = redact(&row.content).into_owned();
+    if let Some(reasoning) = row.reasoning_content.as_mut() {
+        *reasoning = redact(reasoning).into_owned();
+    }
+    for call in row.tool_calls.iter_mut().flatten() {
+        redact_strings(&mut call.arguments);
+    }
+    serde_json::to_string(&row)
+}
+
 /// Serialize a rollback control record to its single-line JSONL form.
 fn rollback_marker_line(num_turns: u32) -> Result<String> {
     let record = SessionControlRecord::Rollback {
@@ -1207,7 +1235,7 @@ fn rewrite_active_from_window(active: &Path, session: &Session, meta: SessionMet
     let mut content = serde_json::to_string(&meta)?;
     content.push('\n');
     for msg in &session.messages {
-        content.push_str(&serde_json::to_string(msg)?);
+        content.push_str(&message_row_json(msg)?);
         content.push('\n');
     }
     let tmp_path = rewrite_tmp_path(active);
@@ -3102,7 +3130,7 @@ impl SessionManager {
             }
         };
         let key_str = key.0.clone();
-        let msg_json = serde_json::to_string(message)?;
+        let msg_json = message_row_json(message)?;
 
         let root = self.data_dir();
         let epoch = self
@@ -4723,7 +4751,7 @@ impl SessionHandle {
         let path = self.session_path();
         let template = SessionMeta::from_session(&self.session);
         let key_str = self.session.key.0.clone();
-        let msg_json = serde_json::to_string(message)?;
+        let msg_json = message_row_json(message)?;
 
         let root = self.observer_root.clone();
         let epoch = self.epoch.clone();
