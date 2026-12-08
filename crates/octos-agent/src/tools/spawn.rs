@@ -2295,6 +2295,314 @@ fn resolve_deliverable_terminal_files(output_dir: &Path) -> Vec<PathBuf> {
         .unwrap_or_default()
 }
 
+struct ChildRegistrySpec<'a> {
+    working_dir: &'a Path,
+    sandbox_config: &'a SandboxConfig,
+    child_permissions: crate::policy::EffectivePermissions,
+    plugin_dirs: &'a [PathBuf],
+    plugin_extra_env: &'a [(String, String)],
+    plugin_require_signed: bool,
+    child_tool_factories: &'a [ChildToolFactory],
+    parent_supervisor: Option<&'a Arc<TaskSupervisor>>,
+    child_spawn: SpawnTool,
+    child_session_key: Option<String>,
+    effective_allowed_tools: &'a [String],
+    allow_list_is_caller_explicit: bool,
+    allowed_tools: Vec<String>,
+    manifest_disallowed_tools: Vec<String>,
+    provider_policy: Option<ToolPolicy>,
+}
+
+/// Result of [`build_child_registry`]. The two checks are returned as
+/// values, never raised, so each caller applies its own contract without a
+/// panic path: the sync subagent hard-fails on either, the background path
+/// warns on `http_discovery` and carries `availability` forward.
+struct ChildRegistryBuild {
+    tools: ToolRegistry,
+    /// SPEC-VENDOR-NODE-V1 HTTP tool discovery outcome (`Ok` when there are
+    /// no plugin dirs).
+    http_discovery: Result<()>,
+    /// Availability preflight for the effective allow-list.
+    availability: Result<()>,
+}
+
+async fn build_child_registry(mut spec: ChildRegistrySpec<'_>) -> ChildRegistryBuild {
+    // #1607 (codex-review follow-up): build the child registry with the
+    // SESSION sandbox, not the hardcoded `NoSandbox` that
+    // `with_builtins` stores. The child's `child_tools_handle` feeds
+    // `run_declared_validators` / `run_project_root_validators` below,
+    // and `build_validator_runner` confines `ValidatorSpec::Command`
+    // validators to `tools.sandbox()`. A `NoSandbox` registry there
+    // would let an untrusted `workspace_policy.toml` command validator
+    // execute directly on the host from a sandboxed session. On hosts
+    // without a real backend `create_sandbox` yields `NoSandbox` and
+    // the validator runs the argv directly (unchanged).
+    let mut tools = ToolRegistry::with_builtins_and_permissions(
+        spec.working_dir,
+        create_sandbox(spec.sandbox_config),
+        spec.child_permissions,
+    );
+    let mut http_discovery = Ok(());
+    // Load plugin tools so subagents can use fm_tts, etc.
+    // Section B (codex review P1.1): honour the parent's
+    // require_signed policy so unsigned plugins are rejected here
+    // when strict mode is on.
+    if !spec.plugin_dirs.is_empty() {
+        let _ = crate::plugins::PluginLoader::load_into_with_options(
+            &mut tools,
+            spec.plugin_dirs,
+            spec.plugin_extra_env,
+            crate::plugins::PluginLoadOptions {
+                work_dir: Some(spec.working_dir),
+                synthesis_config: None,
+                require_signed: spec.plugin_require_signed,
+            },
+        );
+        http_discovery =
+            crate::plugins::register_http_skills_on_startup(&mut tools, spec.plugin_dirs).await;
+    }
+    for factory in spec.child_tool_factories {
+        tools.register_arc(factory());
+    }
+    // #2055 review round 2 — the child registry above was built from
+    // scratch with the worker permissions, so its private
+    // supervisor has NO observers: nested subagent registrations
+    // were invisible to the goal-ledger recorder. Inherit the
+    // REGISTRATION observer pair (`on_register` + named
+    // `on_change_listeners`) from this delegate's own supervisor —
+    // the session/turn one the runtime wired — while the task map
+    // stays subtree-private (the isolation rationale below is about
+    // task-tracking rows, not observers). Wake callbacks are
+    // deliberately not inherited.
+    // #2055 review round 3 — the DETACHED (background-mode, the
+    // default) branch builds its child registry from scratch exactly
+    // like the sync branch, so it goes through this same inheritance:
+    // without it, a nested spawn under the DEFAULT mode registered its
+    // grandchild invisibly to the goal ledger.
+    if let Some(parent_supervisor) = spec.parent_supervisor {
+        tools
+            .supervisor()
+            .inherit_child_observers(parent_supervisor);
+    }
+    // Bind the child's OWN native `spawn` delegate. Registering a
+    // tool named "spawn" triggers the `ToolRegistry` swap that binds
+    // `spawn_agent` + `delegate` behind it, so a subagent can nest a
+    // further spawn instead of hitting the delegate-less builtin
+    // ("No native Octos spawn tool is bound…"). `MAX_SPAWN_DEPTH`
+    // (via the child worker's incremented `ctx.spawn_depth`) bounds
+    // the recursion, and the subagent policy still denies DIRECT
+    // `spawn` (deny is exact-match, so `spawn_agent` stays allowed).
+    //
+    // The spawn tool and the registry it lives in MUST share one
+    // supervisor (the top level wires `with_task_supervisor(
+    // tool_registry.supervisor())`). Bind the clone to THIS child
+    // registry's OWN supervisor — the one `ctx.task_supervisor`
+    // exposes — so `SpawnAgentTool`'s exact returned-handle lookup finds
+    // the task the delegate registers; otherwise `spawn_agent` returns
+    // no `agent_id` and `delegate` fails with "did not register a task".
+    //
+    // This keeps each spawned subtree's nested tasks in its OWN
+    // (private, per-child) supervisor rather than the shared session
+    // one — a deliberate isolation choice. Sharing the session
+    // supervisor would give the child's task-control aliases
+    // (wait/close/resume) session-wide reach and leak a child's own `run_pipeline`
+    // node tasks into the persisted session ledger. The trade-off:
+    // grandchildren are not surfaced in the session task/list and the
+    // fan-out cap is per-subtree, not global. The grandchild's RESULT
+    // still flows back via the inherited result sender / inline
+    // output; only its task-tracking row stays subtree-local.
+    spec.child_spawn.task_supervisor = Some(tools.supervisor());
+    spec.child_spawn.session_key = spec.child_session_key;
+    tools.register(spec.child_spawn);
+    // In subagent context, spawn_only tools should be regular tools —
+    // the subagent IS the background, so no need to auto-background again.
+    tools.clear_spawn_only();
+    // RFC-1 fixup (codex P1): also clear internal-hidden markers.
+    // In a subagent registry, the mofa_make dispatcher's targets
+    // (mofa_slides, mofa_cards, …) should be directly callable —
+    // the subagent's whole purpose may be to drive that target
+    // tool; routing through a dispatcher adds latency without
+    // value once we are already in a spawned context.
+    tools.clear_internal_hidden();
+    // Preflight against the EFFECTIVE (post-deny) allow-list: a tool
+    // the manifest forbids must not gate the spawn on availability,
+    // since the policy below denies it regardless (codex P2).
+    let availability = ensure_subagent_tools_available(
+        &tools,
+        spec.effective_allowed_tools,
+        spec.allow_list_is_caller_explicit,
+    )
+    .map_err(|error| eyre::eyre!(error));
+    let policy = build_subagent_tool_policy(spec.allowed_tools, spec.manifest_disallowed_tools);
+    tools.apply_permissions_to_plugin_tools(spec.child_permissions);
+    tools.apply_policy(&policy);
+    if let Some(pp) = spec.provider_policy {
+        tools.set_provider_policy(pp);
+    }
+    ChildRegistryBuild {
+        tools,
+        http_discovery,
+        availability,
+    }
+}
+
+struct ChildWorkerSpec<'a> {
+    session_scope: Option<&'a Arc<SessionScope>>,
+    config: AgentConfig,
+    file_state_cache: Option<&'a Arc<FileStateCache>>,
+    output_router: Option<&'a Arc<SubAgentOutputRouter>>,
+    summary_gen: Option<&'a Arc<AgentSummaryGenerator>>,
+    embedder: Option<&'a Arc<dyn octos_llm::EmbeddingProvider>>,
+    workspace_policy: Option<&'a crate::workspace_policy::WorkspacePolicy>,
+    compaction_llm: Arc<dyn LlmProvider>,
+    worker_prompt: Option<String>,
+    additional_instructions: Option<&'a str>,
+}
+
+fn configure_child_worker(mut worker: Agent, spec: ChildWorkerSpec<'_>) -> Agent {
+    // Phase 2-D of the SessionScope migration: propagate the
+    // parent's scope into the child Agent so the child's tools
+    // (shell, read_file, write_file, edit_file, plugin tool,
+    // pipeline workers) all see the same filesystem contract.
+    // Worktree-isolated children inherit the same root/mode policy
+    // with their workspace rebound to the worker worktree.
+    if let Some(scope) = spec.session_scope {
+        worker = worker.with_session_scope(scope.clone());
+    }
+    worker = worker.with_config(spec.config);
+    // Read knowledge belongs to the worker's transcript. A fork can
+    // omit parent tool results, and an independent/worktree worker
+    // may never have seen any of them. Preserve cache capacity, not
+    // read claims; output routing and summaries still share handles.
+    // (Background workers match: each context starts with empty read
+    // knowledge, even when the workspace is shared.)
+    if let Some(cache) = spec.file_state_cache {
+        worker = worker.with_file_state_cache(Arc::new(cache.empty_for_new_context()));
+    }
+    if let Some(router) = spec.output_router {
+        worker = worker.with_subagent_output_router(router.clone());
+    }
+    if let Some(summary_gen) = spec.summary_gen {
+        worker = worker.with_subagent_summary_generator(summary_gen.clone());
+    }
+    // Embed-on-save + recall parity (codex P1): workers save episodes by
+    // default, so without the parent's embedder those episodes are
+    // stored vectorless and worker recall skips entirely — in both the
+    // sync and the DEFAULT background mode.
+    if let Some(embedder) = spec.embedder {
+        worker = worker.with_embedder(embedder.clone());
+    }
+    // Review A F-004: propagate the parent's declarative compaction
+    // policy onto the child Agent so the child honours the same token
+    // budget and preserved-artifact contract the parent committed to.
+    // A detached child would otherwise silently run without preflight
+    // compaction even when the parent's workspace_policy.toml declares one.
+    if let Some(policy) = spec.workspace_policy
+        && let Some(compaction_policy) = policy.compaction.clone()
+    {
+        let runner = match compaction_policy.summarizer {
+            crate::workspace_policy::CompactionSummarizerKind::LlmIterative => {
+                crate::compaction::CompactionRunner::with_provider(
+                    compaction_policy,
+                    spec.compaction_llm,
+                )
+            }
+            crate::workspace_policy::CompactionSummarizerKind::Extractive => {
+                crate::compaction::CompactionRunner::new(compaction_policy)
+            }
+        }
+        .with_workspace_policy(policy);
+        worker = worker
+            .with_compaction_runner(Arc::new(runner))
+            .with_compaction_workspace(policy.clone());
+    }
+    // Base prompt: configured worker prompt, or compiled-in default.
+    // Additional instructions are appended, never replacing the base.
+    let base_prompt = spec
+        .worker_prompt
+        .unwrap_or_else(|| crate::DEFAULT_WORKER_PROMPT.to_string());
+    let full_prompt = match spec.additional_instructions {
+        Some(extra) if !extra.is_empty() => format!("{base_prompt}\n\n{extra}"),
+        _ => base_prompt,
+    };
+    worker.with_system_prompt(full_prompt)
+}
+
+async fn run_child_completion_validators(
+    child_tools: &ToolRegistry,
+    working_dir: &Path,
+    workspace_policy: Option<&crate::workspace_policy::WorkspacePolicy>,
+    files_to_send: &[PathBuf],
+    sandbox: Arc<dyn crate::sandbox::Sandbox>,
+) -> Option<(bool, String)> {
+    if let Some(policy) = workspace_policy
+        && !policy.validation.validators.is_empty()
+        && let Err(reason) = crate::workspace_contract::run_declared_validators(
+            child_tools,
+            working_dir,
+            &policy.validation.validators,
+            "spawn",
+            crate::validators::ValidatorPhase::Completion,
+            None,
+            sandbox.clone(),
+        )
+        .await
+    {
+        return Some((false, reason));
+    }
+    // octos #997 (round-2 fix): in addition to the session-scope
+    // validator run above, ALSO run each project-scope policy
+    // at its OWN project root. The session run writes its
+    // outcome to `<session>/.octos/validator_outcomes.jsonl`,
+    // but `inspect_workspace_contract` reads from
+    // `<session>/<kind>/<slug>/.octos/validator_outcomes.jsonl`
+    // — so without this run a real valid deck whose project
+    // policy declares a hard-required validator (octos #997:
+    // `slides.mofa_slides.pptx_magic_bytes`) would surface as
+    // `ready = false` because the persisted outcome is missing.
+    let report = crate::workspace_contract::run_project_root_validators(
+        child_tools,
+        working_dir,
+        None,
+        files_to_send,
+        sandbox,
+    )
+    .await;
+    report.first_failure_reason().map(|reason| (true, reason))
+}
+
+fn append_instruction_block(existing: Option<String>, note: &str) -> Option<String> {
+    Some(match existing {
+        Some(existing) if !existing.trim().is_empty() => format!("{existing}\n\n{note}"),
+        _ => note.to_string(),
+    })
+}
+
+fn build_worker_subtask(instruction: String, working_dir: PathBuf) -> Task {
+    Task::new(
+        TaskKind::Code {
+            instruction,
+            files: vec![],
+        },
+        TaskContext {
+            working_dir,
+            ..Default::default()
+        },
+    )
+}
+
+fn format_terminal_content(result: &Result<TaskResult>, contract_failure: Option<&str>) -> String {
+    match (result, contract_failure) {
+        (Ok(_), Some(error)) => format!("Status: FAILED\nError: {error}"),
+        (Ok(r), None) => format!(
+            "Status: {}\n\n{}",
+            if r.success { "SUCCESS" } else { "FAILED" },
+            r.output
+        ),
+        (Err(error), _) => format!("Status: FAILED\nError: {error}"),
+    }
+}
+
 fn resolve_background_terminal_files(
     files_to_send: &[PathBuf],
     files_modified: &[PathBuf],
@@ -2631,10 +2939,8 @@ impl Tool for SpawnTool {
                 role = input.role.as_deref().unwrap_or("<none>"),
                 "spawn role/task capability mismatch; injecting deliver-as-text note"
             );
-            input.additional_instructions = Some(match input.additional_instructions.take() {
-                Some(existing) if !existing.trim().is_empty() => format!("{existing}\n\n{note}"),
-                _ => note,
-            });
+            input.additional_instructions =
+                append_instruction_block(input.additional_instructions.take(), &note);
         }
         let is_sync = input.mode == "sync";
         let is_agent_mcp = input.backend == "agent_mcp";
@@ -2765,12 +3071,10 @@ impl Tool for SpawnTool {
         // tool-record-only path, which is blind to shell writes.
         let deliverable_glob = deliverable_artifact_glob(input.deliverable.as_deref());
         if deliverable_glob.is_some() {
-            input.additional_instructions = Some(match input.additional_instructions.take() {
-                Some(existing) if !existing.trim().is_empty() => {
-                    format!("{existing}\n\n{DELIVERABLE_WORKER_DIRECTIVE}")
-                }
-                _ => DELIVERABLE_WORKER_DIRECTIVE.to_string(),
-            });
+            input.additional_instructions = append_instruction_block(
+                input.additional_instructions.take(),
+                DELIVERABLE_WORKER_DIRECTIVE,
+            );
         }
         let child_working_dir = if let Some(continuation) = &self.continuation {
             continuation.working_dir.clone()
@@ -2837,121 +3141,35 @@ impl Tool for SpawnTool {
             };
 
         if is_sync {
-            // Sync mode: run subagent inline and return the result directly
-            //
-            // #1607 (codex-review follow-up): build the child registry with the
-            // SESSION sandbox, not the hardcoded `NoSandbox` that
-            // `with_builtins` stores. The child's `child_tools_handle` feeds
-            // `run_declared_validators` / `run_project_root_validators` below,
-            // and `build_validator_runner` confines `ValidatorSpec::Command`
-            // validators to `tools.sandbox()`. A `NoSandbox` registry there
-            // would let an untrusted `workspace_policy.toml` command validator
-            // execute directly on the host from a sandboxed session. On hosts
-            // without a real backend `create_sandbox` yields `NoSandbox` and
-            // the validator runs the argv directly (unchanged).
-            let mut tools = ToolRegistry::with_builtins_and_permissions(
-                &child_working_dir,
-                create_sandbox(&child_sandbox_config),
-                child_permissions,
-            );
-            // Load plugin tools so subagents can use fm_tts, etc.
-            // Section B (codex review P1.1): honour the parent's
-            // require_signed policy so unsigned plugins are rejected here
-            // when strict mode is on.
-            if !self.plugin_dirs.is_empty() {
-                let _ = crate::plugins::PluginLoader::load_into_with_options(
-                    &mut tools,
-                    &self.plugin_dirs,
-                    &self.plugin_extra_env,
-                    crate::plugins::PluginLoadOptions {
-                        work_dir: Some(&child_working_dir),
-                        synthesis_config: None,
-                        require_signed: self.plugin_require_signed,
-                    },
-                );
-                // SPEC-VENDOR-NODE-V1 HTTP tool discovery — hard-fail per
-                // @ymote's Finding 2 contract. Subagents need the bridge tools
-                // the parent has; if discovery fails the spawn must error out
-                // rather than silently spawn a tool-blind subagent.
-                crate::plugins::register_http_skills_on_startup(&mut tools, &self.plugin_dirs)
-                    .await
-                    .map_err(|e| eyre::eyre!("subagent HTTP tool discovery failed: {e}"))?;
-            }
-            for factory in &self.child_tool_factories {
-                tools.register_arc(factory());
-            }
-            // Bind the child's OWN native `spawn` delegate. Registering a
-            // tool named "spawn" triggers the `ToolRegistry` swap that binds
-            // `spawn_agent` + `delegate` behind it, so a subagent can nest a
-            // further spawn instead of hitting the delegate-less builtin
-            // ("No native Octos spawn tool is bound…"). `MAX_SPAWN_DEPTH`
-            // (via the child worker's incremented `ctx.spawn_depth`) bounds
-            // the recursion, and the subagent policy still denies DIRECT
-            // `spawn` (deny is exact-match, so `spawn_agent` stays allowed).
-            //
-            // The spawn tool and the registry it lives in MUST share one
-            // supervisor (the top level wires `with_task_supervisor(
-            // tool_registry.supervisor())`). Bind the clone to THIS child
-            // registry's OWN supervisor — the one `ctx.task_supervisor`
-            // exposes — so `SpawnAgentTool`'s exact returned-handle lookup finds
-            // the task the delegate registers; otherwise `spawn_agent` returns
-            // no `agent_id` and `delegate` fails with "did not register a task".
-            //
-            // This keeps each spawned subtree's nested tasks in its OWN
-            // (private, per-child) supervisor rather than the shared session
-            // one — a deliberate isolation choice. Sharing the session
-            // supervisor would give the child's task-control aliases
-            // (wait/close/resume) session-wide reach and leak a child's own `run_pipeline`
-            // node tasks into the persisted session ledger. The trade-off:
-            // grandchildren are not surfaced in the session task/list and the
-            // fan-out cap is per-subtree, not global. The grandchild's RESULT
-            // still flows back via the inherited result sender / inline
-            // output; only its task-tracking row stays subtree-local.
-            // #2055 review round 2 — the child registry above was built from
-            // scratch with the worker permissions, so its private
-            // supervisor has NO observers: nested subagent registrations
-            // were invisible to the goal-ledger recorder. Inherit the
-            // REGISTRATION observer pair (`on_register` + named
-            // `on_change_listeners`) from this delegate's own supervisor —
-            // the session/turn one the runtime wired — while the task map
-            // stays subtree-private (the isolation rationale above is about
-            // task-tracking rows, not observers). Wake callbacks are
-            // deliberately not inherited.
-            if let Some(parent_supervisor) = self.task_supervisor.as_ref() {
-                tools
-                    .supervisor()
-                    .inherit_child_observers(parent_supervisor);
-            }
-            let mut child_spawn = self.child_spawn_clone(child_working_dir.clone(), &worker_id);
             let sync_child_owner = format!("sync-child:{}", octos_core::TaskId::new());
-            child_spawn.session_key = Some(sync_child_owner.clone());
-            child_spawn.task_supervisor = Some(tools.supervisor());
-            tools.register(child_spawn);
-            // In subagent context, spawn_only tools should be regular tools —
-            // the subagent IS the background, so no need to auto-background again.
-            tools.clear_spawn_only();
-            // RFC-1 fixup (codex P1): also clear internal-hidden markers.
-            // In a subagent registry, the mofa_make dispatcher's targets
-            // (mofa_slides, mofa_cards, …) should be directly callable —
-            // the subagent's whole purpose may be to drive that target
-            // tool; routing through a dispatcher adds latency without
-            // value once we are already in a spawned context.
-            tools.clear_internal_hidden();
-            // Preflight against the EFFECTIVE (post-deny) allow-list: a tool
-            // the manifest forbids must not gate the spawn on availability,
-            // since the policy below denies it regardless (codex P2).
-            ensure_subagent_tools_available(
-                &tools,
-                &effective_allowed_tools,
+            let ChildRegistryBuild {
+                tools,
+                http_discovery,
+                availability,
+            } = build_child_registry(ChildRegistrySpec {
+                working_dir: &child_working_dir,
+                sandbox_config: &child_sandbox_config,
+                child_permissions,
+                plugin_dirs: &self.plugin_dirs,
+                plugin_extra_env: &self.plugin_extra_env,
+                plugin_require_signed: self.plugin_require_signed,
+                child_tool_factories: &self.child_tool_factories,
+                parent_supervisor: self.task_supervisor.as_ref(),
+                child_spawn: self.child_spawn_clone(child_working_dir.clone(), &worker_id),
+                child_session_key: Some(sync_child_owner.clone()),
+                effective_allowed_tools: &effective_allowed_tools,
                 allow_list_is_caller_explicit,
-            )
-            .map_err(|error| eyre::eyre!(error))?;
-            let policy = build_subagent_tool_policy(allowed_tools, manifest_disallowed_tools);
-            tools.apply_permissions_to_plugin_tools(child_permissions);
-            tools.apply_policy(&policy);
-            if let Some(ref pp) = self.provider_policy {
-                tools.set_provider_policy(pp.clone());
-            }
+                allowed_tools,
+                manifest_disallowed_tools,
+                provider_policy: self.provider_policy.clone(),
+            })
+            .await;
+            // SPEC-VENDOR-NODE-V1 HTTP tool discovery — hard-fail per
+            // @ymote's Finding 2 contract. Subagents need the bridge tools
+            // the parent has; if discovery fails the spawn must error out
+            // rather than silently spawn a tool-blind subagent.
+            http_discovery.map_err(|e| eyre::eyre!("subagent HTTP tool discovery failed: {e}"))?;
+            availability?;
             let mut worker = Agent::new(worker_id, sub_llm.clone(), tools, self.memory.clone())
                 // Guard C (issue #607): stamp the child agent's spawn
                 // nesting depth as `parent_depth + 1` so the child's
@@ -2973,97 +3191,37 @@ impl Tool for SpawnTool {
             if let Some(guard) = output_claim_guard.as_ref() {
                 worker = worker.with_execution_lifetime_guard(guard.clone());
             }
-            // Phase 2-D of the SessionScope migration: propagate the
-            // parent's scope into the child Agent so the child's tools
-            // (shell, read_file, write_file, edit_file, plugin tool,
-            // pipeline workers) all see the same filesystem contract.
-            // Worktree-isolated children inherit the same root/mode policy
-            // with their workspace rebound to the worker worktree.
-            if let Some(scope) = child_session_scope.as_ref() {
-                worker = worker.with_session_scope(scope.clone());
-            }
             // Keep an Arc handle to the child's tool registry so we can run
             // declared validators against it after `run_task` returns.
             let child_tools_handle = worker.tool_registry().clone();
-            worker = worker.with_config(effective_worker_config);
-            if let Some(factory) = self.child_prompt_context_manager_factory.as_ref() {
-                if let Some(manager) = factory(ChildPromptContextRequest {
+            if let Some(factory) = self.child_prompt_context_manager_factory.as_ref()
+                && let Some(manager) = factory(ChildPromptContextRequest {
                     parent_session_key: self.session_key.clone(),
                     child_session_key: None,
                     task_id: None,
                     worker_id: worker.id.to_string(),
                     task_label: label.clone(),
-                }) {
-                    worker = worker.with_prompt_context_manager(manager);
-                }
+                })
+            {
+                worker = worker.with_prompt_context_manager(manager);
             }
-
-            // Read knowledge belongs to the worker's transcript. A fork can
-            // omit parent tool results, and an independent/worktree worker
-            // may never have seen any of them. Preserve cache capacity, not
-            // read claims; output routing and summaries still share handles.
-            if let Some(ref cache) = self.parent_file_state_cache {
-                worker = worker.with_file_state_cache(Arc::new(cache.empty_for_new_context()));
-            }
-            if let Some(ref router) = self.parent_subagent_output_router {
-                worker = worker.with_subagent_output_router(router.clone());
-            }
-            if let Some(ref summary_gen) = self.parent_subagent_summary_generator {
-                worker = worker.with_subagent_summary_generator(summary_gen.clone());
-            }
-            // Embed-on-save + recall parity: workers save episodes by
-            // default, so without the parent's embedder those episodes
-            // are stored vectorless and worker recall skips entirely.
-            if let Some(ref embedder) = self.embedder {
-                worker = worker.with_embedder(embedder.clone());
-            }
-
-            // Review A F-004: propagate the parent's declarative compaction
-            // policy onto the child Agent so the child honours the same token
-            // budget and preserved-artifact contract the parent committed to.
-            if let Some(ref policy) = parent_workspace_policy {
-                if let Some(compaction_policy) = policy.compaction.clone() {
-                    let runner = match compaction_policy.summarizer {
-                        crate::workspace_policy::CompactionSummarizerKind::LlmIterative => {
-                            crate::compaction::CompactionRunner::with_provider(
-                                compaction_policy,
-                                sub_llm.clone(),
-                            )
-                        }
-                        crate::workspace_policy::CompactionSummarizerKind::Extractive => {
-                            crate::compaction::CompactionRunner::new(compaction_policy)
-                        }
-                    }
-                    .with_workspace_policy(policy);
-                    worker = worker
-                        .with_compaction_runner(Arc::new(runner))
-                        .with_compaction_workspace(policy.clone());
-                }
-            }
-
-            // Base prompt: configured worker prompt, or compiled-in default.
-            // Additional instructions are appended, never replacing the base.
-            let base_prompt = self
-                .worker_prompt
-                .clone()
-                .unwrap_or_else(|| crate::DEFAULT_WORKER_PROMPT.to_string());
-            let full_prompt = match &input.additional_instructions {
-                Some(extra) if !extra.is_empty() => format!("{base_prompt}\n\n{extra}"),
-                _ => base_prompt,
-            };
-            worker = worker.with_system_prompt(full_prompt);
-
-            let subtask = Task::new(
-                TaskKind::Code {
-                    instruction: task_desc.clone(),
-                    files: vec![],
-                },
-                TaskContext {
-                    working_dir: child_working_dir.clone(),
-                    ..Default::default()
+            worker = configure_child_worker(
+                worker,
+                ChildWorkerSpec {
+                    session_scope: child_session_scope.as_ref(),
+                    config: effective_worker_config,
+                    file_state_cache: self.parent_file_state_cache.as_ref(),
+                    output_router: self.parent_subagent_output_router.as_ref(),
+                    summary_gen: self.parent_subagent_summary_generator.as_ref(),
+                    embedder: self.embedder.as_ref(),
+                    workspace_policy: parent_workspace_policy.as_ref(),
+                    compaction_llm: sub_llm.clone(),
+                    worker_prompt: self.worker_prompt.clone(),
+                    additional_instructions: input.additional_instructions.as_deref(),
                 },
             );
 
+            let subtask = build_worker_subtask(task_desc.clone(), child_working_dir.clone());
             // PR #1250 finding 1: every refusal point is behind us — the
             // worker starts now. Disarm the prune guard; from here the
             // worktree's lifecycle is owned by its status marker
@@ -3072,7 +3230,6 @@ impl Tool for SpawnTool {
                 .take()
                 .map(WorkerWorktreeGuard::disarm);
 
-            // M8 Runtime Parity W2.B2: wrap `run_task` with single-shot
             // M8.9 recovery so the synchronous spawn path mirrors the
             // session-actor recovery contract.
             let result = run_task_with_m8_9_recovery(&worker, &subtask, &task_desc).await;
@@ -3085,59 +3242,27 @@ impl Tool for SpawnTool {
                     // `contract_failure_summary` (which only reads the ledger).
                     let mut output = r.output;
                     let mut success = r.success;
-                    if success {
-                        if let Some(ref policy) = parent_workspace_policy {
-                            if !policy.validation.validators.is_empty() {
-                                match crate::workspace_contract::run_declared_validators(
-                                    child_tools_handle.as_ref(),
-                                    &child_working_dir,
-                                    &policy.validation.validators,
-                                    "spawn",
-                                    crate::validators::ValidatorPhase::Completion,
-                                    None,
-                                    std::sync::Arc::from(create_sandbox(&parent_sandbox)),
-                                )
-                                .await
-                                {
-                                    Ok(_) => {}
-                                    Err(reason) => {
-                                        success = false;
-                                        output = format!(
-                                            "Subagent failed: contract validator rejected child artifact: {reason}"
-                                        );
-                                    }
-                                }
-                            }
-                        }
-                    }
-
-                    // octos #997 (round-2 fix): in addition to the session-scope
-                    // validator run above, ALSO run each project-scope policy
-                    // at its OWN project root. The session run writes its
-                    // outcome to `<session>/.octos/validator_outcomes.jsonl`,
-                    // but `inspect_workspace_contract` reads from
-                    // `<session>/<kind>/<slug>/.octos/validator_outcomes.jsonl`
-                    // — so without this run a real valid deck whose project
-                    // policy declares a hard-required validator (octos #997:
-                    // `slides.mofa_slides.pptx_magic_bytes`) would surface as
-                    // `ready = false`.
-                    if success {
-                        let report = crate::workspace_contract::run_project_root_validators(
+                    if success
+                        && let Some((is_project, reason)) = run_child_completion_validators(
                             child_tools_handle.as_ref(),
                             &child_working_dir,
-                            None,
+                            parent_workspace_policy.as_ref(),
                             &r.files_to_send,
                             std::sync::Arc::from(create_sandbox(&parent_sandbox)),
                         )
-                        .await;
-                        if let Some(reason) = report.first_failure_reason() {
-                            success = false;
-                            output = format!(
+                        .await
+                    {
+                        success = false;
+                        output = if is_project {
+                            format!(
                                 "Subagent failed: project-scope validator rejected child artifact: {reason}"
-                            );
-                        }
+                            )
+                        } else {
+                            format!(
+                                "Subagent failed: contract validator rejected child artifact: {reason}"
+                            )
+                        };
                     }
-
                     ToolResult {
                         output,
                         success,
@@ -3588,102 +3713,42 @@ impl Tool for SpawnTool {
                 };
                 let harness_event_sink_path = harness_event_sink.as_ref().map(|sink| sink.uri());
 
-                // #1607 (codex-review follow-up): build the detached child
-                // registry with the SESSION sandbox rather than the hardcoded
-                // `NoSandbox` `with_builtins` stores. Its `child_tools_handle`
-                // feeds `run_declared_validators` / `run_project_root_validators`
-                // below, and `build_validator_runner` confines command
-                // validators to `tools.sandbox()`. On hosts without a real
-                // backend `create_sandbox` yields `NoSandbox` (unchanged).
-                let mut tools = ToolRegistry::with_builtins_and_permissions(
-                    &working_dir,
-                    create_sandbox(&child_sandbox),
+                let ChildRegistryBuild {
+                    tools,
+                    http_discovery,
+                    availability: availability_check,
+                } = build_child_registry(ChildRegistrySpec {
+                    working_dir: &working_dir,
+                    sandbox_config: &child_sandbox,
                     child_permissions,
-                );
-                // Load plugin tools so subagents can use fm_tts, etc.
-                // Section B (codex review P1.1): inherit the parent's
-                // require_signed gate.
-                if !plugin_dirs.is_empty() {
-                    let _ = crate::plugins::PluginLoader::load_into_with_options(
-                        &mut tools,
-                        &plugin_dirs,
-                        &plugin_extra_env,
-                        crate::plugins::PluginLoadOptions {
-                            work_dir: Some(&working_dir),
-                            synthesis_config: None,
-                            require_signed: plugin_require_signed,
-                        },
-                    );
-                    // SPEC-VENDOR-NODE-V1 HTTP tool discovery — this is the
-                    // ASYNC spawn-background path (`tokio::spawn(async move
-                    // { ... })`); the enclosing block returns `()` so there is
-                    // no Err-propagation channel. The contract therefore
-                    // diverges from the sync subagent and boot paths: a
-                    // failed catalog fetch in a background subagent is logged
-                    // and the subagent runs with whatever static tools loaded.
-                    // Documented divergence from @ymote's Finding 2 contract;
-                    // the sync subagent path (line ~2470) still hard-fails.
-                    if let Err(e) =
-                        crate::plugins::register_http_skills_on_startup(&mut tools, &plugin_dirs)
-                            .await
-                    {
-                        warn!(
-                            error = %e,
-                            "subagent (background) HTTP tool discovery failed; continuing with static tools only"
-                        );
-                    }
-                }
-                for factory in &child_tool_factories {
-                    tools.register_arc(factory());
-                }
-                // #2055 review round 3 — this DETACHED (background-mode,
-                // the default) branch builds its child registry from scratch
-                // exactly like the sync branch, so its private supervisor
-                // starts with no observers. Inherit the REGISTRATION
-                // observer pair from the parent supervisor here too —
-                // without this, a nested spawn under the DEFAULT mode
-                // registered its grandchild invisibly to the goal ledger
-                // while the (non-default) sync branch was covered. Task maps
-                // stay subtree-private; wake callbacks are not inherited.
-                if let Some(parent_supervisor) = task_supervisor.as_ref() {
-                    tools
-                        .supervisor()
-                        .inherit_child_observers(parent_supervisor);
-                }
-                // Bind the detached child's OWN native `spawn` delegate (see
-                // the foreground `child_spawn_template` build). Mirrors the
-                // sync path: bind the template to THIS child registry's own
-                // (private, per-child) supervisor — the one that backs the
-                // child's `ctx.task_supervisor` — so the nested spawn_agent's
-                // exact returned-handle lookup resolves against the same map the
-                // delegate registers into (see the sync-path rationale for the
-                // isolation trade-off).
-                let mut child_spawn_template = child_spawn_template;
-                child_spawn_template.task_supervisor = Some(tools.supervisor());
-                child_spawn_template.session_key = child_owner_session_key.clone();
-                tools.register(child_spawn_template);
-                // In subagent context, spawn_only tools should be regular tools —
-                // the subagent IS the background, so no need to auto-background again.
-                tools.clear_spawn_only();
-                // RFC-1 fixup (codex P1): mirror the sync spawn path — clear
-                // internal-hidden markers so subagent registries can call
-                // dispatcher targets directly without going through
-                // `mofa_make`.
-                tools.clear_internal_hidden();
-                // Preflight against the EFFECTIVE (post-deny) allow-list —
-                // mirror the sync path so a manifest-forbidden tool that is
-                // absent from this registry does not fail the spawn (codex P2).
-                let availability_check = ensure_subagent_tools_available(
-                    &tools,
-                    &effective_allowed_tools,
+                    plugin_dirs: &plugin_dirs,
+                    plugin_extra_env: &plugin_extra_env,
+                    plugin_require_signed,
+                    child_tool_factories: &child_tool_factories,
+                    parent_supervisor: task_supervisor.as_ref(),
+                    child_spawn: child_spawn_template,
+                    child_session_key: child_owner_session_key.clone(),
+                    effective_allowed_tools: &effective_allowed_tools,
                     allow_list_is_caller_explicit,
-                )
-                .map_err(|error| eyre::eyre!(error));
-                let policy = build_subagent_tool_policy(allowed_tools, manifest_disallowed_tools);
-                tools.apply_permissions_to_plugin_tools(child_permissions);
-                tools.apply_policy(&policy);
-                if let Some(pp) = provider_policy {
-                    tools.set_provider_policy(pp);
+                    allowed_tools,
+                    manifest_disallowed_tools,
+                    provider_policy,
+                })
+                .await;
+                // SPEC-VENDOR-NODE-V1 HTTP tool discovery — this is the
+                // ASYNC spawn-background path (`tokio::spawn(async move
+                // { ... })`); the enclosing block returns `()` so there is
+                // no Err-propagation channel. The contract therefore
+                // diverges from the sync subagent and boot paths: a
+                // failed catalog fetch in a background subagent is logged
+                // and the subagent runs with whatever static tools loaded.
+                // Documented divergence from @ymote's Finding 2 contract;
+                // the sync subagent path still hard-fails.
+                if let Err(e) = http_discovery {
+                    warn!(
+                        error = %e,
+                        "subagent (background) HTTP tool discovery failed; continuing with static tools only"
+                    );
                 }
                 // Review A F-004: clone the child LLM provider before the
                 // Agent takes ownership so it can also back an LLM-iterative
@@ -3709,45 +3774,21 @@ impl Tool for SpawnTool {
                     // Guard C (issue #607): inherit the parent's spawn
                     // nesting depth + 1 so the detached child sees the
                     // higher value when its own spawn calls run.
-                    .with_spawn_depth(child_spawn_depth);
+                    .with_spawn_depth(child_spawn_depth)
+                    .with_execution_lifetime_guard(execution_lifetime.clone())
+                    .with_steer_buffer(steer_buffer)
+                    .with_task_history(child_history);
                 if let Some(owner) = child_owner_session_key {
                     worker = worker.with_parent_session_key(owner);
                 }
-                worker = worker.with_execution_lifetime_guard(execution_lifetime.clone());
                 if let Some(reporter) = child_transcript_reporter {
                     worker = worker.with_reporter(reporter);
-                }
-                // Phase 2-D: inherit the parent's SessionScope so the
-                // detached child sees the same filesystem contract as
-                // the sync spawn path (see `child_session_scope`
-                // snapshot at dispatch time).
-                if let Some(scope) = child_session_scope.as_ref() {
-                    worker = worker.with_session_scope(scope.clone());
                 }
                 // Keep an Arc to the child's tool registry for the
                 // post-`run_task` validator invocation below.
                 let child_tools_handle = worker.tool_registry().clone();
                 let mut effective_config = effective_worker_config;
                 effective_config.suppress_auto_send_files = true;
-                worker = worker.with_config(effective_config);
-                // Match inline workers: each background context starts with
-                // empty read knowledge, even when the workspace is shared.
-                if let Some(ref cache) = parent_file_state_cache {
-                    worker = worker.with_file_state_cache(Arc::new(cache.empty_for_new_context()));
-                }
-                if let Some(ref router) = parent_subagent_output_router {
-                    worker = worker.with_subagent_output_router(router.clone());
-                }
-                if let Some(ref summary_gen) = parent_subagent_summary_generator {
-                    worker = worker.with_subagent_summary_generator(summary_gen.clone());
-                }
-                // Embed-on-save + recall parity (codex P1): the DEFAULT
-                // background mode builds its own worker inside this
-                // detached closure — mirror the sync-path propagation or
-                // background subagents keep storing vectorless episodes.
-                if let Some(ref embedder) = worker_embedder {
-                    worker = worker.with_embedder(embedder.clone());
-                }
                 if let Some(ref sink_path) = harness_event_sink_path {
                     worker = worker.with_harness_event_sink(sink_path.clone());
                 }
@@ -3772,53 +3813,23 @@ impl Tool for SpawnTool {
                 if let Some(manager) = prebuilt_child_prompt_context_manager {
                     worker = worker.with_prompt_context_manager(manager);
                 }
-                worker = worker
-                    .with_steer_buffer(steer_buffer)
-                    .with_task_history(child_history);
-
-                // Review A F-004: propagate the parent's declarative
-                // compaction policy onto the background child. The detached
-                // child would otherwise silently run without preflight
-                // compaction even when the parent's workspace_policy.toml
-                // declares one, undermining the contract the parent honours.
-                if let Some(ref policy) = child_workspace_policy {
-                    if let Some(compaction_policy) = policy.compaction.clone() {
-                        let runner = match compaction_policy.summarizer {
-                            crate::workspace_policy::CompactionSummarizerKind::LlmIterative => {
-                                crate::compaction::CompactionRunner::with_provider(
-                                    compaction_policy,
-                                    child_llm_for_compaction,
-                                )
-                            }
-                            crate::workspace_policy::CompactionSummarizerKind::Extractive => {
-                                crate::compaction::CompactionRunner::new(compaction_policy)
-                            }
-                        }
-                        .with_workspace_policy(policy);
-                        worker = worker
-                            .with_compaction_runner(Arc::new(runner))
-                            .with_compaction_workspace(policy.clone());
-                    }
-                }
-
-                let base_prompt = default_worker_prompt
-                    .unwrap_or_else(|| crate::DEFAULT_WORKER_PROMPT.to_string());
-                let full_prompt = match additional_instructions {
-                    Some(extra) if !extra.is_empty() => format!("{base_prompt}\n\n{extra}"),
-                    _ => base_prompt,
-                };
-                worker = worker.with_system_prompt(full_prompt);
-
-                let subtask = Task::new(
-                    TaskKind::Code {
-                        instruction: task_desc.clone(),
-                        files: vec![],
-                    },
-                    TaskContext {
-                        working_dir: working_dir.clone(),
-                        ..Default::default()
+                worker = configure_child_worker(
+                    worker,
+                    ChildWorkerSpec {
+                        session_scope: child_session_scope.as_ref(),
+                        config: effective_config,
+                        file_state_cache: parent_file_state_cache.as_ref(),
+                        output_router: parent_subagent_output_router.as_ref(),
+                        summary_gen: parent_subagent_summary_generator.as_ref(),
+                        embedder: worker_embedder.as_ref(),
+                        workspace_policy: child_workspace_policy.as_ref(),
+                        compaction_llm: child_llm_for_compaction,
+                        worker_prompt: default_worker_prompt,
+                        additional_instructions: additional_instructions.as_deref(),
                     },
                 );
+
+                let subtask = build_worker_subtask(task_desc.clone(), working_dir.clone());
 
                 // M8 Runtime Parity W2.B2: wrap `run_task` with single-shot
                 // M8.9 recovery for the detached background path too.
@@ -3855,56 +3866,22 @@ impl Tool for SpawnTool {
                 // validators here guarantees the required rail is exercised
                 // before any downstream gate consults the ledger.
                 let mut contract_failure: Option<String> = None;
-                if let (Ok(task_result), Some(policy)) =
-                    (result.as_ref(), child_workspace_policy.as_ref())
-                {
-                    if task_result.success && !policy.validation.validators.is_empty() {
-                        if let Err(reason) = crate::workspace_contract::run_declared_validators(
-                            child_tools_handle.as_ref(),
-                            &working_dir,
-                            &policy.validation.validators,
-                            "spawn",
-                            crate::validators::ValidatorPhase::Completion,
-                            None,
-                            child_tools_handle.sandbox(),
-                        )
-                        .await
-                        {
-                            contract_failure = Some(reason);
-                        }
-                    }
-                }
-
-                // octos #997 (round-2 fix): also run each project-scope
-                // policy AT its OWN project root. The session-scope run above
-                // writes to `<session>/.octos/validator_outcomes.jsonl`, but
-                // `inspect_workspace_contract` reads from
-                // `<session>/<kind>/<slug>/.octos/validator_outcomes.jsonl`.
-                // Without this run a real valid deck whose project policy
-                // declares a hard-required validator (octos #997:
-                // `slides.mofa_slides.pptx_magic_bytes`) would surface as
-                // `ready = false` because the persisted outcome is missing
-                // from the path `inspect_workspace_contract` reads.
-                if contract_failure.is_none()
-                    && matches!(&result, Ok(task_result) if task_result.success)
-                {
-                    let bg_files_to_send: &[PathBuf] = match &result {
-                        Ok(task_result) => &task_result.files_to_send,
-                        Err(_) => &[],
-                    };
-                    let report = crate::workspace_contract::run_project_root_validators(
+                if let Ok(task_result) = &result
+                    && task_result.success
+                    && let Some((is_project, reason)) = run_child_completion_validators(
                         child_tools_handle.as_ref(),
                         &working_dir,
-                        None,
-                        bg_files_to_send,
+                        child_workspace_policy.as_ref(),
+                        &task_result.files_to_send,
                         child_tools_handle.sandbox(),
                     )
-                    .await;
-                    if let Some(reason) = report.first_failure_reason() {
-                        contract_failure = Some(format!(
-                            "project-scope validator rejected child artifact: {reason}"
-                        ));
-                    }
+                    .await
+                {
+                    contract_failure = Some(if is_project {
+                        format!("project-scope validator rejected child artifact: {reason}")
+                    } else {
+                        reason
+                    });
                 }
 
                 let mut terminal_files = match (&result, contract_failure.as_ref()) {
@@ -4053,101 +4030,57 @@ impl Tool for SpawnTool {
                     });
                 }
 
-                if let (Some(supervisor), Some(task_id)) =
-                    (task_supervisor.as_ref(), tracked_task_id.as_ref())
-                {
-                    let content = match (&result, contract_failure.as_ref()) {
-                        (Ok(_), Some(error)) => format!("Status: FAILED\nError: {error}"),
-                        (Ok(r), None) => format!(
-                            "Status: {}\n\n{}",
-                            if r.success { "SUCCESS" } else { "FAILED" },
-                            r.output
-                        ),
-                        (Err(error), _) => format!("Status: FAILED\nError: {error}"),
-                    };
-                    supervisor.record_final_output(task_id, &content);
-                    match (&result, contract_failure.as_ref()) {
-                        (Ok(task_result), None) if task_result.success => {
-                            supervisor.mark_completed(task_id, tracked_output_files.clone());
-                        }
-                        (Ok(_), Some(error)) => {
-                            supervisor.mark_failed(task_id, error.clone());
-                        }
-                        (Ok(task_result), None) => {
-                            supervisor.mark_failed(task_id, task_result.output.clone());
-                        }
-                        (Err(error), _) => {
-                            supervisor.mark_failed(task_id, error.to_string());
-                        }
-                    }
-                }
-
+                let content = format_terminal_content(&result, contract_failure.as_deref());
                 let terminal_result_text = match (&result, contract_failure.as_ref()) {
                     (Ok(_), Some(error)) => error.clone(),
                     (Ok(task_result), None) => task_result.output.clone(),
                     (Err(error), _) => error.to_string(),
                 };
+                let succeeded =
+                    matches!((&result, contract_failure.as_ref()), (Ok(r), None) if r.success);
+
+                if let (Some(supervisor), Some(task_id)) =
+                    (task_supervisor.as_ref(), tracked_task_id.as_ref())
+                {
+                    // Durably record the child's FULL result on the task record
+                    // before any delivery preview/truncation downstream. This is
+                    // what `read_task_output` falls back to for spawn children
+                    // (whose transcript never flows through the output router) —
+                    // without it, the parent's only copies were a truncated
+                    // announce and an empty router read, and models concluded
+                    // the child's result "was lost" (mini4 re-review forensic).
+                    supervisor.record_final_output(task_id, &content);
+                    if succeeded {
+                        supervisor.mark_completed(task_id, tracked_output_files.clone());
+                    } else {
+                        supervisor.mark_failed(task_id, terminal_result_text.clone());
+                    }
+                }
 
                 if let (Some(task_id), Some(parent_session_key), Some(child_session_key)) = (
                     tracked_task_id.as_ref(),
                     parent_session_key.as_ref(),
                     tracked_child_session_key.as_ref(),
                 ) {
-                    let payload = match (&result, contract_failure.as_ref()) {
-                        (Ok(task_result), None) if task_result.success => {
-                            ChildSessionLifecyclePayload {
-                                kind: terminal_kind,
-                                task_id: task_id.clone(),
-                                task_label: task_label.clone(),
-                                instruction: task_desc.clone(),
-                                parent_session_key: parent_session_key.clone(),
-                                child_session_key: child_session_key.clone(),
-                                workflow_kind: None,
-                                current_phase: Some("deliver_result".to_string()),
-                                output_files: tracked_output_files.clone(),
-                                failure_action: child_session_failure_action(terminal_kind),
-                                error: None,
-                            }
+                    let (current_phase, error) = match (&result, contract_failure.as_ref()) {
+                        (Ok(r), None) if r.success => (Some("deliver_result".to_string()), None),
+                        (Ok(_), Some(err)) => {
+                            (Some("deliver_result".to_string()), Some(err.clone()))
                         }
-                        (Ok(_), Some(error)) => ChildSessionLifecyclePayload {
-                            kind: terminal_kind,
-                            task_id: task_id.clone(),
-                            task_label: task_label.clone(),
-                            instruction: task_desc.clone(),
-                            parent_session_key: parent_session_key.clone(),
-                            child_session_key: child_session_key.clone(),
-                            workflow_kind: None,
-                            current_phase: Some("deliver_result".to_string()),
-                            output_files: tracked_output_files.clone(),
-                            failure_action: child_session_failure_action(terminal_kind),
-                            error: Some(error.clone()),
-                        },
-                        (Ok(task_result), None) => ChildSessionLifecyclePayload {
-                            kind: terminal_kind,
-                            task_id: task_id.clone(),
-                            task_label: task_label.clone(),
-                            instruction: task_desc.clone(),
-                            parent_session_key: parent_session_key.clone(),
-                            child_session_key: child_session_key.clone(),
-                            workflow_kind: None,
-                            current_phase: None,
-                            output_files: tracked_output_files.clone(),
-                            failure_action: child_session_failure_action(terminal_kind),
-                            error: Some(task_result.output.clone()),
-                        },
-                        (Err(error), _) => ChildSessionLifecyclePayload {
-                            kind: terminal_kind,
-                            task_id: task_id.clone(),
-                            task_label: task_label.clone(),
-                            instruction: task_desc.clone(),
-                            parent_session_key: parent_session_key.clone(),
-                            child_session_key: child_session_key.clone(),
-                            workflow_kind: None,
-                            current_phase: None,
-                            output_files: tracked_output_files.clone(),
-                            failure_action: child_session_failure_action(terminal_kind),
-                            error: Some(error.to_string()),
-                        },
+                        _ => (None, Some(terminal_result_text.clone())),
+                    };
+                    let payload = ChildSessionLifecyclePayload {
+                        kind: terminal_kind,
+                        task_id: task_id.clone(),
+                        task_label: task_label.clone(),
+                        instruction: task_desc.clone(),
+                        parent_session_key: parent_session_key.clone(),
+                        child_session_key: child_session_key.clone(),
+                        workflow_kind: None,
+                        current_phase,
+                        output_files: tracked_output_files.clone(),
+                        failure_action: child_session_failure_action(terminal_kind),
+                        error,
                     };
                     let joined =
                         dispatch_child_session_lifecycle(child_session_sender.as_ref(), payload)
@@ -4157,41 +4090,32 @@ impl Tool for SpawnTool {
                         child_session_dispatch_outcome_label(joined),
                     );
                     if let Some(supervisor) = task_supervisor.as_ref() {
-                        if let Some(task_id) = tracked_task_id.as_ref() {
-                            let terminal_state = match terminal_kind {
-                                ChildSessionLifecycleKind::Completed => {
-                                    crate::task_supervisor::ChildSessionTerminalState::Completed
+                        let terminal_state = match terminal_kind {
+                            ChildSessionLifecycleKind::Completed => {
+                                crate::task_supervisor::ChildSessionTerminalState::Completed
+                            }
+                            ChildSessionLifecycleKind::RetryableFailed => {
+                                crate::task_supervisor::ChildSessionTerminalState::RetryableFailure
+                            }
+                            ChildSessionLifecycleKind::TerminalFailed => {
+                                crate::task_supervisor::ChildSessionTerminalState::TerminalFailure
+                            }
+                            ChildSessionLifecycleKind::Spawned => unreachable!(
+                                "child session terminal handling should never see Spawned"
+                            ),
+                        };
+                        supervisor.mark_child_session_outcome(
+                            task_id,
+                            terminal_state,
+                            joined.map(|joined| {
+                                if joined {
+                                    crate::task_supervisor::ChildSessionJoinState::Joined
+                                } else {
+                                    crate::task_supervisor::ChildSessionJoinState::Orphaned
                                 }
-                                ChildSessionLifecycleKind::RetryableFailed => {
-                                    crate::task_supervisor::ChildSessionTerminalState::RetryableFailure
-                                }
-                                ChildSessionLifecycleKind::TerminalFailed => {
-                                    crate::task_supervisor::ChildSessionTerminalState::TerminalFailure
-                                }
-                                ChildSessionLifecycleKind::Spawned => unreachable!(
-                                    "child session terminal handling should never see Spawned"
-                                ),
-                            };
-                            supervisor.mark_child_session_outcome(
-                                task_id,
-                                terminal_state,
-                                joined.map(|joined| {
-                                    if joined {
-                                        crate::task_supervisor::ChildSessionJoinState::Joined
-                                    } else {
-                                        crate::task_supervisor::ChildSessionJoinState::Orphaned
-                                    }
-                                }),
-                            );
-                        }
+                            }),
+                        );
                     }
-                }
-
-                if let (Some(task_id), Some(parent_session_key), Some(child_session_key)) = (
-                    tracked_task_id.as_ref(),
-                    parent_session_key.as_ref(),
-                    tracked_child_session_key.as_ref(),
-                ) {
                     match terminal_kind {
                         ChildSessionLifecycleKind::Completed => {
                             emit_lifecycle_hook(
@@ -4241,33 +4165,11 @@ impl Tool for SpawnTool {
                 // used, so the BackgroundResultPayload carries an explicit
                 // outcome the session actor can read instead of inferring
                 // success from the rendered content string.
-                let terminal_status = match (&result, contract_failure.as_ref()) {
-                    (Ok(task_result), None) if task_result.success => {
-                        crate::task_supervisor::TaskStatus::Completed
-                    }
-                    _ => crate::task_supervisor::TaskStatus::Failed,
+                let terminal_status = if succeeded {
+                    crate::task_supervisor::TaskStatus::Completed
+                } else {
+                    crate::task_supervisor::TaskStatus::Failed
                 };
-                let content = match (&result, contract_failure.as_ref()) {
-                    (Ok(_), Some(error)) => format!("Status: FAILED\nError: {error}"),
-                    (Ok(r), None) => format!(
-                        "Status: {}\n\n{}",
-                        if r.success { "SUCCESS" } else { "FAILED" },
-                        r.output
-                    ),
-                    (Err(e), _) => format!("Status: FAILED\nError: {e}"),
-                };
-                // Durably record the child's FULL result on the task record
-                // before any delivery preview/truncation downstream. This is
-                // what `read_task_output` falls back to for spawn children
-                // (whose transcript never flows through the output router) —
-                // without it, the parent's only copies were a truncated
-                // announce and an empty router read, and models concluded
-                // the child's result "was lost" (mini4 re-review forensic).
-                if let (Some(supervisor), Some(task_id)) =
-                    (task_supervisor.as_ref(), tracked_task_id.as_ref())
-                {
-                    supervisor.record_final_output(task_id, &content);
-                }
                 let (result_kind, result_media) = match (&result, contract_failure.as_ref()) {
                     (Ok(_), Some(_)) => {
                         record_terminal_result_reason(

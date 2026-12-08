@@ -1322,21 +1322,14 @@ impl WebSearchTool {
     async fn ddg_search(&self, query: &str, count: u8) -> Result<ToolResult> {
         let results = match self.ddg_results(query, count).await {
             Ok(r) => r,
-            Err(e) => {
-                return Ok(ToolResult::fail(e));
-            }
+            Err(e) => return Ok(ToolResult::fail(e)),
         };
-
-        if results.is_empty() {
-            return Ok(ToolResult::ok(format!("No results found for: {query}")));
-        }
-
-        let mut output = format!("Results for: {query}\n\n");
-        for (i, (title, url, snippet)) in results.iter().enumerate() {
-            output.push_str(&format!("{}. {title}\n   {url}\n   {snippet}\n\n", i + 1));
-        }
-
-        Ok(ToolResult::ok(output))
+        Ok(results_output(
+            query,
+            results
+                .iter()
+                .map(|(title, url, snippet)| format!("{title}\n   {url}\n   {snippet}\n\n")),
+        ))
     }
 
     /// Bing in headless Chrome as search hits (for merging with the free
@@ -1408,22 +1401,18 @@ impl WebSearchTool {
     ) -> Result<ToolResult> {
         let results = match self.bing_results(query, count, bound, executable).await {
             Ok(r) => r,
-            Err(output) => {
-                return Ok(ToolResult::fail(output));
-            }
+            Err(output) => return Ok(ToolResult::fail(output)),
         };
-        if results.is_empty() {
-            return Ok(ToolResult::ok(format!("No results found for: {query}")));
-        }
-        let mut output = format!("Results for: {query}\n\n");
-        for (i, (title, url, snippet)) in results.iter().enumerate() {
-            output.push_str(&format!("{}. {title}\n   {url}\n", i + 1));
-            if !snippet.is_empty() {
-                output.push_str(&format!("   {snippet}\n"));
-            }
-            output.push('\n');
-        }
-        Ok(ToolResult::ok(output))
+        Ok(results_output(
+            query,
+            results.iter().map(|(title, url, snippet)| {
+                if snippet.is_empty() {
+                    format!("{title}\n   {url}\n\n")
+                } else {
+                    format!("{title}\n   {url}\n   {snippet}\n\n")
+                }
+            }),
+        ))
     }
 
     /// Bing's results page rendered in headless Chrome, as
@@ -1755,31 +1744,29 @@ fn results_output(query: &str, entries: impl Iterator<Item = String>) -> ToolRes
 /// Formats Keenable hits like the other keyed providers. `description` is
 /// often empty, so the `snippet` excerpt is shown, falling back to it.
 fn format_keenable_results(query: &str, response: KeenableResponse) -> ToolResult {
-    let results: Vec<&KeenableResult> = response
-        .results
-        .iter()
-        .filter(|r| r.url.starts_with("http"))
-        .collect();
-    if results.is_empty() {
-        return ToolResult::ok(format!("No results found for: {query}"));
-    }
-    let mut output = format!("Results for: {query}\n\n");
-    for (i, r) in results.iter().enumerate() {
-        output.push_str(&format!("{}. {}\n   {}\n", i + 1, r.title.trim(), r.url));
-        let text = if r.snippet.trim().is_empty() {
-            r.description.trim()
-        } else {
-            r.snippet.trim()
-        };
-        if !text.is_empty() {
-            // Snippets are multi-line Markdown. Collapse the whitespace first so a line of
-            // page text that starts with a URL is never read as a result URL (deep-search
-            // takes any line starting with `http` as one), then truncate.
-            let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
-            let truncated = octos_core::truncated_utf8(&flat, 300, "...");
-            output.push_str(&format!("   {truncated}\n"));
-        }
-        output.push('\n');
-    }
-    ToolResult::ok(output)
+    results_output(
+        query,
+        response
+            .results
+            .iter()
+            .filter(|r| r.url.starts_with("http"))
+            .map(|r| {
+                let mut entry = format!("{}\n   {}\n", r.title.trim(), r.url);
+                let text = if r.snippet.trim().is_empty() {
+                    r.description.trim()
+                } else {
+                    r.snippet.trim()
+                };
+                if !text.is_empty() {
+                    // Snippets are multi-line Markdown. Collapse the whitespace first so a line of
+                    // page text that starts with a URL is never read as a result URL (deep-search
+                    // takes any line starting with `http` as one), then truncate.
+                    let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
+                    let truncated = octos_core::truncated_utf8(&flat, 300, "...");
+                    entry.push_str(&format!("   {truncated}\n"));
+                }
+                entry.push('\n');
+                entry
+            }),
+    )
 }

@@ -41,6 +41,77 @@ const EXITED_EXEC_SESSION_RETENTION: Duration = Duration::from_secs(60);
 const MAX_EXEC_SESSIONS: usize = 128;
 const MAX_PENDING_STDIN_LINE_BYTES: usize = 8 * 1024;
 
+fn ambient_ctx() -> ToolContext {
+    TOOL_CTX
+        .try_with(Clone::clone)
+        .unwrap_or_else(|_| ToolContext::zero())
+}
+
+fn fail_with_meta(output: impl Into<String>, meta: Value) -> ToolResult {
+    ToolResult {
+        output: output.into(),
+        success: false,
+        structured_metadata: Some(meta),
+        ..Default::default()
+    }
+}
+
+fn ok_with_meta(output: impl Into<String>, meta: Value) -> ToolResult {
+    ToolResult {
+        output: output.into(),
+        success: true,
+        structured_metadata: Some(meta),
+        ..Default::default()
+    }
+}
+
+fn trimmed_str<'a>(val: &'a Value, key: &str) -> Option<&'a str> {
+    val.get(key)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+}
+
+fn check_bash_file_writes_deny(
+    mode: BashFileWrites,
+    command: &str,
+    verbose: bool,
+) -> Option<ToolResult> {
+    if mode == BashFileWrites::Deny
+        && !super::shell::command_allows_write_explicitly(command)
+        && super::shell::command_looks_like_file_write(command)
+    {
+        let msg = if verbose {
+            format!(
+                "Command refused by tool_policy.bash_file_writes=deny (it looks like a \
+                 file-writing shell command). Use the edit_file / diff_edit tools for \
+                 code changes instead. If this refusal is a false positive, append the \
+                 comment `# octos:allow-write` to the command line to run it \
+                 explicitly. Command: {command}"
+            )
+        } else {
+            "Command refused by tool_policy.bash_file_writes=deny".to_string()
+        };
+        return Some(ToolResult::fail(msg));
+    }
+    None
+}
+
+async fn finish_exec_session(
+    stdin_watch: Arc<Mutex<Option<SessionInput>>>,
+    status: Arc<Mutex<Option<i32>>>,
+    exited_at_watch: Arc<Mutex<Option<Instant>>>,
+    exit_notify_watch: Arc<tokio::sync::Notify>,
+    evict_id: String,
+    code: i32,
+) {
+    stdin_watch.lock().await.take();
+    *status.lock().await = Some(code);
+    *exited_at_watch.lock().await = Some(Instant::now());
+    exit_notify_watch.notify_waiters();
+    schedule_exited_session_eviction(evict_id);
+}
+
 pub(crate) fn exec_timeout_secs(requested: Option<u64>) -> u64 {
     requested
         .unwrap_or(DEFAULT_EXEC_TIMEOUT_SECS)
@@ -288,53 +359,43 @@ async fn request_command_approval(
     policy: &Arc<dyn CommandPolicy>,
     approval_policy: ApprovalPolicy,
 ) -> Option<ToolResult> {
+    let deny = |output: String, kind: &str, extra: Option<(&str, &str)>| {
+        let mut meta = json!({
+            "kind": kind,
+            "tool_name": tool_name,
+            "command": command,
+            "cwd": cwd,
+        });
+        if let Some((k, v)) = extra {
+            meta[k] = json!(v);
+        }
+        Some(fail_with_meta(output, meta))
+    };
     match policy.check(command, cwd) {
         Decision::Allow => None,
-        Decision::Deny => Some(ToolResult {
-            output: format!(
+        Decision::Deny => deny(
+            format!(
                 "Command denied by security policy: {command}\n\nThis command was blocked because it matches a dangerous pattern."
             ),
-            success: false,
-            structured_metadata: Some(json!({
-                "kind": "command_policy_denied",
-                "tool_name": tool_name,
-                "command": command,
-                "cwd": cwd,
-                "policy": "safe_policy",
-            })),
-            ..Default::default()
-        }),
+            "command_policy_denied",
+            Some(("policy", "safe_policy")),
+        ),
         Decision::Ask => {
             if !approval_policy.allows_prompt() {
-                return Some(ToolResult {
-                    output: format!(
-                        "Command requires approval but approval_policy is never: {command}"
-                    ),
-                    success: false,
-                    structured_metadata: Some(json!({
-                        "kind": "approval_required",
-                        "tool_name": tool_name,
-                        "command": command,
-                        "cwd": cwd,
-                        "approval_policy": "never",
-                    })),
-                    ..Default::default()
-                });
+                return deny(
+                    format!("Command requires approval but approval_policy is never: {command}"),
+                    "approval_required",
+                    Some(("approval_policy", "never")),
+                );
             }
             let Some(requester) = TOOL_APPROVAL_CTX.try_with(Clone::clone).ok() else {
-                return Some(ToolResult {
-                    output: format!(
+                return deny(
+                    format!(
                         "Command requires approval and was denied: {command}\n\nNo interactive approval channel is available."
                     ),
-                    success: false,
-                    structured_metadata: Some(json!({
-                        "kind": "approval_unavailable",
-                        "tool_name": tool_name,
-                        "command": command,
-                        "cwd": cwd,
-                    })),
-                    ..Default::default()
-                });
+                    "approval_unavailable",
+                    None,
+                );
             };
             let tool_id = TOOL_CTX
                 .try_with(|ctx| ctx.tool_id.clone())
@@ -351,21 +412,15 @@ async fn request_command_approval(
                     host_tool: None,
                 })
                 .await;
-            if matches!(decision, ToolApprovalDecision::Deny) {
-                Some(ToolResult {
-                    output: format!("Command denied by user approval: {command}"),
-                    success: false,
-                    structured_metadata: Some(json!({
-                        "kind": "approval_denied",
-                        "tool_name": tool_name,
-                        "command": command,
-                        "cwd": cwd,
-                    })),
-                    ..Default::default()
+            matches!(decision, ToolApprovalDecision::Deny)
+                .then(|| {
+                    deny(
+                        format!("Command denied by user approval: {command}"),
+                        "approval_denied",
+                        None,
+                    )
                 })
-            } else {
-                None
-            }
+                .flatten()
         }
     }
 }
@@ -440,6 +495,22 @@ impl ExecCommandTool {
         self.approval_policy = approval_policy;
         self
     }
+    async fn authorize_command(
+        &self,
+        tool_name: &str,
+        command: &str,
+        workdir: Option<&str>,
+    ) -> std::result::Result<PathBuf, ToolResult> {
+        let cwd = resolve_optional_workdir(&self.base_dir, workdir, self.filesystem_scope)
+            .map_err(ToolResult::fail)?;
+        if let Some(result) =
+            request_command_approval(tool_name, command, &cwd, &self.policy, self.approval_policy)
+                .await
+        {
+            return Err(result);
+        }
+        Ok(cwd)
+    }
 }
 
 #[async_trait]
@@ -480,43 +551,22 @@ impl Tool for ExecCommandTool {
     }
 
     async fn execute(&self, args: &Value) -> Result<ToolResult> {
-        let ctx = TOOL_CTX
-            .try_with(Clone::clone)
-            .unwrap_or_else(|_| ToolContext::zero());
-        self.execute_with_context(&ctx, args).await
+        self.execute_with_context(&ambient_ctx(), args).await
     }
 
     async fn execute_with_context(&self, ctx: &ToolContext, args: &Value) -> Result<ToolResult> {
         let input: ExecCommandInput =
             serde_json::from_value(args.clone()).wrap_err("invalid exec_command input")?;
         let Some(command) = input.cmd.clone().or_else(|| input.command.clone()) else {
-            return Ok(ToolResult {
-                output: "exec_command requires cmd".to_string(),
-                success: false,
-                ..Default::default()
-            });
+            return Ok(ToolResult::fail("exec_command requires cmd"));
         };
-        let cwd = match resolve_optional_workdir(
-            &self.base_dir,
-            input.workdir.as_deref(),
-            self.filesystem_scope,
-        ) {
-            Ok(cwd) => cwd,
-            Err(output) => {
-                return Ok(ToolResult::fail(output));
-            }
-        };
-        if let Some(result) = request_command_approval(
-            self.name(),
-            &command,
-            &cwd,
-            &self.policy,
-            self.approval_policy,
-        )
-        .await
+        let cwd = match self
+            .authorize_command(self.name(), &command, input.workdir.as_deref())
+            .await
         {
-            return Ok(result);
-        }
+            Ok(cwd) => cwd,
+            Err(result) => return Ok(result),
+        };
 
         if input.tty.unwrap_or(false) || input.yield_time_ms.is_some() {
             super::turn_write::unsupported(ctx);
@@ -559,30 +609,14 @@ impl ExecCommandTool {
         // and escape hatch as ShellTool (single shared implementation in
         // `super::shell`), loaded at construction. A refusal happens BEFORE
         // any spawn or snapshot.
-        if self.bash_file_writes == BashFileWrites::Deny
-            && !super::shell::command_allows_write_explicitly(&command)
-            && super::shell::command_looks_like_file_write(&command)
-        {
-            return Ok(ToolResult {
-                output: "Command refused by tool_policy.bash_file_writes=deny (it looks like a \
-                         file-writing shell command). Use the edit_file / diff_edit tools for \
-                         code changes instead. If this refusal is a false positive, append the \
-                         comment `# octos:allow-write` to the command line to run it \
-                         explicitly. Command: "
-                    .to_owned()
-                    + &command,
-                success: false,
-                ..Default::default()
-            });
+        if let Some(refusal) = check_bash_file_writes_deny(self.bash_file_writes, &command, true) {
+            return Ok(refusal);
         }
         // #28c-r1 — receipt snapshot root: a leading literal `cd X &&`
         // prefix (the coding-session idiom) makes X the root; otherwise the
         // session workdir. Prevents the false `files_changed: 0` on writes
         // outside the workspace root (outer-loop live verdict).
         let (snapshot_root, receipt_scope) = receipt_scope_root(&cwd, &command);
-        // #28c — BEFORE snapshot for the file-change receipt, reusing the
-        // SAME shared 28a module as ShellTool. `None` on non-git/fail-open
-        // omits the receipt.
         // Fail closed on an unhonorable sandbox config BEFORE spawning
         // anything: the typed refusal (model-facing Display — operator
         // remediation stays in the logs) IS the tool result. The wrap-level
@@ -590,13 +624,12 @@ impl ExecCommandTool {
         // its stderr, and the model deserves the full refusal text, not a
         // truncated stderr line.
         if let Some(refusal) = self.sandbox.refusal() {
-            return Ok(ToolResult {
-                output: refusal.to_string(),
-                success: false,
-                ..Default::default()
-            });
+            return Ok(ToolResult::fail(refusal.to_string()));
         }
 
+        // #28c — BEFORE snapshot for the file-change receipt, reusing the
+        // SAME shared 28a module as ShellTool. `None` on non-git/fail-open
+        // omits the receipt.
         let dirty_before =
             super::turn_write::snapshot_command_paths(ctx, self.sandbox.as_ref(), &snapshot_root)
                 .await;
@@ -618,11 +651,9 @@ impl ExecCommandTool {
         let child = match cmd.spawn() {
             Ok(child) => child,
             Err(error) => {
-                return Ok(ToolResult {
-                    output: format!("Failed to execute command: {error}"),
-                    success: false,
-                    ..Default::default()
-                });
+                return Ok(ToolResult::fail(format!(
+                    "Failed to execute command: {error}"
+                )));
             }
         };
         // Capture the pid BEFORE `wait_with_capture` consumes the child — the
@@ -700,12 +731,10 @@ impl ExecCommandTool {
                     "Failed to execute command: {error}\n{}",
                     view.render(MAX_CAPTURE_BYTES - 2048)
                 );
-                Ok(ToolResult {
-                    output: view.apply_token_budget(text, max_output_tokens),
-                    success: false,
-                    structured_metadata: Some(view.metadata()),
-                    ..Default::default()
-                })
+                Ok(fail_with_meta(
+                    view.apply_token_budget(text, max_output_tokens),
+                    view.metadata(),
+                ))
             }
             Err(_) => {
                 // Dropping the wait future does NOT kill a tokio child, so
@@ -719,12 +748,10 @@ impl ExecCommandTool {
                     view.render(MAX_CAPTURE_BYTES - 2048),
                     view.path.display()
                 );
-                Ok(ToolResult {
-                    output: view.apply_token_budget(text, max_output_tokens),
-                    structured_metadata: Some(view.metadata()),
-                    success: false,
-                    ..Default::default()
-                })
+                Ok(fail_with_meta(
+                    view.apply_token_budget(text, max_output_tokens),
+                    view.metadata(),
+                ))
             }
         }
     }
@@ -737,21 +764,10 @@ impl ExecCommandTool {
         input: ExecCommandInput,
     ) -> Result<ToolResult> {
         if let Some(refusal) = self.sandbox.refusal() {
-            return Ok(ToolResult {
-                output: refusal.to_string(),
-                success: false,
-                ..Default::default()
-            });
+            return Ok(ToolResult::fail(refusal.to_string()));
         }
-        if self.bash_file_writes == BashFileWrites::Deny
-            && !super::shell::command_allows_write_explicitly(&command)
-            && super::shell::command_looks_like_file_write(&command)
-        {
-            return Ok(ToolResult {
-                output: "Command refused by tool_policy.bash_file_writes=deny".into(),
-                success: false,
-                ..Default::default()
-            });
+        if let Some(refusal) = check_bash_file_writes_deny(self.bash_file_writes, &command, false) {
+            return Ok(refusal);
         }
         prune_exec_sessions_at(Instant::now()).await;
         let session_id = next_exec_session_id();
@@ -784,11 +800,15 @@ impl ExecCommandTool {
                     },
                     None => terminal.done.await.unwrap_or(-1),
                 };
-                stdin_watch.lock().await.take();
-                *status.lock().await = Some(code);
-                *exited_at_watch.lock().await = Some(Instant::now());
-                exit_notify_watch.notify_waiters();
-                schedule_exited_session_eviction(evict_id);
+                finish_exec_session(
+                    stdin_watch,
+                    status,
+                    exited_at_watch,
+                    exit_notify_watch,
+                    evict_id,
+                    code,
+                )
+                .await;
             });
             (Some(SessionInput::Terminal(terminal.writer)), pid)
         } else {
@@ -836,11 +856,15 @@ impl ExecCommandTool {
                 };
                 captured.finish();
                 guard.disarm();
-                stdin_watch.lock().await.take();
-                *status.lock().await = Some(code);
-                *exited_at_watch.lock().await = Some(Instant::now());
-                exit_notify_watch.notify_waiters();
-                schedule_exited_session_eviction(evict_id);
+                finish_exec_session(
+                    stdin_watch,
+                    status,
+                    exited_at_watch,
+                    exit_notify_watch,
+                    evict_id,
+                    code,
+                )
+                .await;
             });
             (stdin, pid)
         };
@@ -1010,10 +1034,7 @@ impl Tool for WriteStdinTool {
     }
 
     async fn execute(&self, args: &Value) -> Result<ToolResult> {
-        let ctx = TOOL_CTX
-            .try_with(Clone::clone)
-            .unwrap_or_else(|_| ToolContext::zero());
-        self.execute_with_context(&ctx, args).await
+        self.execute_with_context(&ambient_ctx(), args).await
     }
 
     async fn execute_with_context(&self, ctx: &ToolContext, args: &Value) -> Result<ToolResult> {
@@ -1029,95 +1050,86 @@ impl Tool for WriteStdinTool {
             .filter(|s| s.owner == caller_owner && now < s.expires_at)
             .cloned()
         else {
-            return Ok(ToolResult {
-                output: format!("unknown exec session: {}", input.session_id),
-                success: false,
-                ..Default::default()
-            });
+            return Ok(ToolResult::fail(format!(
+                "unknown exec session: {}",
+                input.session_id
+            )));
         };
-        if let Some(chars) = input.chars.as_deref() {
-            if !chars.is_empty() {
-                if !self.interactive_stdin_enabled {
-                    return Ok(ToolResult {
-                        output: "Interactive write_stdin input is disabled by policy".to_string(),
-                        success: false,
-                        ..Default::default()
-                    });
+        if let Some(chars) = input.chars.as_deref()
+            && !chars.is_empty()
+        {
+            if !self.interactive_stdin_enabled {
+                return Ok(ToolResult::fail(
+                    "Interactive write_stdin input is disabled by policy",
+                ));
+            }
+            let combined = {
+                let pending = session.pending_stdin_line.lock().await;
+                let mut buf = String::with_capacity(pending.len() + chars.len());
+                buf.push_str(&pending);
+                buf.push_str(chars);
+                buf
+            };
+            for segment in combined.split(['\n', '\r']) {
+                let trimmed = segment.trim();
+                if trimmed.is_empty() {
+                    continue;
                 }
-                let combined = {
-                    let pending = session.pending_stdin_line.lock().await;
-                    let mut buf = String::with_capacity(pending.len() + chars.len());
-                    buf.push_str(&pending);
-                    buf.push_str(chars);
-                    buf
-                };
-                for segment in combined.split(['\n', '\r']) {
-                    let trimmed = segment.trim();
-                    if trimmed.is_empty() {
-                        continue;
-                    }
-                    if self.bash_file_writes == BashFileWrites::Deny
-                        && !super::shell::command_allows_write_explicitly(trimmed)
-                        && super::shell::command_looks_like_file_write(trimmed)
-                    {
-                        return Ok(ToolResult {
-                            output: "Command refused by tool_policy.bash_file_writes=deny".into(),
-                            success: false,
-                            ..Default::default()
-                        });
-                    }
-                    if let Some(refusal) = request_command_approval(
-                        self.name(),
-                        trimmed,
-                        &session.cwd,
-                        &self.policy,
-                        self.approval_policy,
-                    )
-                    .await
-                    {
-                        return Ok(refusal);
-                    }
+                if let Some(refusal) =
+                    check_bash_file_writes_deny(self.bash_file_writes, trimmed, false)
+                {
+                    return Ok(refusal);
                 }
-                let mut stdin = session.stdin.lock().await;
-                match stdin.as_mut() {
-                    Some(SessionInput::Pipe(pipe)) => {
-                        pipe.write_all(chars.as_bytes()).await?;
-                        pipe.flush().await?;
-                    }
-                    Some(SessionInput::Terminal(writer)) => {
-                        let writer = writer.clone();
-                        let bytes = chars.as_bytes().to_vec();
-                        tokio::task::spawn_blocking(move || -> std::io::Result<()> {
-                            use std::io::Write;
-                            let mut writer = writer.lock().unwrap_or_else(|e| e.into_inner());
-                            writer.write_all(&bytes)?;
-                            writer.flush()
-                        })
-                        .await??;
-                    }
-                    None => {
-                        return Ok(ToolResult {
-                            output: format!("exec session {} has no open stdin", input.session_id),
-                            success: false,
-                            ..Default::default()
-                        });
-                    }
+                if let Some(refusal) = request_command_approval(
+                    self.name(),
+                    trimmed,
+                    &session.cwd,
+                    &self.policy,
+                    self.approval_policy,
+                )
+                .await
+                {
+                    return Ok(refusal);
                 }
-                let trailing = combined
-                    .rsplit_once(['\n', '\r'])
-                    .map(|(_, tail)| tail)
-                    .unwrap_or(&combined);
-                let mut pending = session.pending_stdin_line.lock().await;
-                pending.clear();
-                if trailing.len() <= MAX_PENDING_STDIN_LINE_BYTES {
-                    pending.push_str(trailing);
-                } else {
-                    let mut start = trailing.len() - MAX_PENDING_STDIN_LINE_BYTES;
-                    while !trailing.is_char_boundary(start) {
-                        start += 1;
-                    }
-                    pending.push_str(&trailing[start..]);
+            }
+            let mut stdin = session.stdin.lock().await;
+            match stdin.as_mut() {
+                Some(SessionInput::Pipe(pipe)) => {
+                    pipe.write_all(chars.as_bytes()).await?;
+                    pipe.flush().await?;
                 }
+                Some(SessionInput::Terminal(writer)) => {
+                    let writer = writer.clone();
+                    let bytes = chars.as_bytes().to_vec();
+                    tokio::task::spawn_blocking(move || -> std::io::Result<()> {
+                        use std::io::Write;
+                        let mut writer = writer.lock().unwrap_or_else(|e| e.into_inner());
+                        writer.write_all(&bytes)?;
+                        writer.flush()
+                    })
+                    .await??;
+                }
+                None => {
+                    return Ok(ToolResult::fail(format!(
+                        "exec session {} has no open stdin",
+                        input.session_id
+                    )));
+                }
+            }
+            let trailing = combined
+                .rsplit_once(['\n', '\r'])
+                .map(|(_, tail)| tail)
+                .unwrap_or(&combined);
+            let mut pending = session.pending_stdin_line.lock().await;
+            pending.clear();
+            if trailing.len() <= MAX_PENDING_STDIN_LINE_BYTES {
+                pending.push_str(trailing);
+            } else {
+                let mut start = trailing.len() - MAX_PENDING_STDIN_LINE_BYTES;
+                while !trailing.is_char_boundary(start) {
+                    start += 1;
+                }
+                pending.push_str(&trailing[start..]);
             }
         }
         wait_for_yield_or_exit(&session, input.yield_time_ms.unwrap_or(250).min(30_000)).await;
@@ -1372,14 +1384,8 @@ fn normalize_spawn_agent_args_with_role(
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|value| !value.is_empty())
+        .or_else(|| trimmed_str(args, "message"))
         .map(ToOwned::to_owned)
-        .or_else(|| {
-            args.get("message")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|value| !value.is_empty())
-                .map(ToOwned::to_owned)
-        })
         .unwrap_or_else(|| args.to_string());
     let item_text = codex_items_text(args);
     if !item_text.is_empty() {
@@ -1390,18 +1396,14 @@ fn normalize_spawn_agent_args_with_role(
     out.entry("mode".to_string())
         .or_insert_with(|| Value::String("background".to_string()));
 
-    if !out.contains_key("label") {
-        if let Some(agent_type) = args
-            .get("agent_type")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-        {
-            out.insert(
-                "label".to_string(),
-                Value::String(format!("codex-{agent_type}")),
-            );
-        }
+    let agent_type = trimmed_str(args, "agent_type");
+    if !out.contains_key("label")
+        && let Some(agent_type) = agent_type
+    {
+        out.insert(
+            "label".to_string(),
+            Value::String(format!("codex-{agent_type}")),
+        );
     }
     // PR #1177 codex round-3 P2 fix: a client that serialises an
     // unset `role` as `null` or `""` would otherwise leak that blank
@@ -1421,22 +1423,6 @@ fn normalize_spawn_agent_args_with_role(
     if blank_role {
         out.remove("role");
     }
-    // Codex round-3 P2 fix: when an explicit `role` is absent AND a
-    // recognised `agent_type` alias is set, write the canonical role
-    // name so the spawn delegate's `apply_role_template` resolves the
-    // same template the boundary already stamped on the BackgroundTask.
-    if !out.contains_key("role") {
-        if let Some(role_template) = args
-            .get("agent_type")
-            .and_then(Value::as_str)
-            .and_then(crate::role_template::RoleTemplate::for_codex_agent_type)
-        {
-            out.insert(
-                "role".to_string(),
-                Value::String(role_template.name.to_string()),
-            );
-        }
-    }
     // Codex round-3 P2 fix: when the boundary already resolved a
     // template (either from an explicit `role` arg or from the
     // `agent_type` alias path), authoritatively write the canonical
@@ -1444,13 +1430,17 @@ fn normalize_spawn_agent_args_with_role(
     // with the BackgroundTask.role stamp even when the caller passed
     // e.g. `role: " Reviewer "` (whitespace / wrong case) or relied
     // on the `agent_type` alias.
-    if let Some(template) = role {
+    // Codex round-3 P2 fix: when an explicit `role` is absent AND a
+    // recognised `agent_type` alias is set, write the canonical role
+    // name so the spawn delegate's `apply_role_template` resolves the
+    // same template the boundary already stamped on the BackgroundTask.
+    if let Some(template) = role.or_else(|| {
+        (!out.contains_key("role"))
+            .then_some(agent_type)
+            .flatten()
+            .and_then(crate::role_template::RoleTemplate::for_codex_agent_type)
+    }) {
         out.insert("role".to_string(), Value::String(template.name.to_string()));
-    }
-    if !out.contains_key("model") {
-        if let Some(model) = args.get("model").and_then(Value::as_str) {
-            out.insert("model".to_string(), Value::String(model.to_string()));
-        }
     }
 
     let mut extra = out
@@ -1503,52 +1493,42 @@ fn normalize_spawn_agent_args_with_role(
             .get("allowed_tools")
             .and_then(Value::as_array)
             .is_some_and(|arr| !arr.is_empty());
-        if !inline_allowed_present && !manifest_id_present {
-            // Drop any caller-supplied empty array so the role's
-            // budget is the one that ships.
-            out.remove("allowed_tools");
-            // Issue #971 codex P1 fix: filter expanded `group:*`
-            // entries to those the child's `with_builtins` registry
-            // actually has. The prior wiring forwarded raw expansions
-            // including `recall_memory` / `synthesize_research` /
-            // `save_memory` / `spawn` — none of which `with_builtins`
-            // registers — so every default role-based spawn failed
-            // `SpawnTool::ensure_subagent_tools_available` before the
-            // child could run. `spawn_compatible_allow` returns
-            // the intersection of the role's expansion with the
-            // builtin set.
-            out.insert(
-                "allowed_tools".to_string(),
-                Value::Array(
-                    template
-                        .spawn_compatible_allow()
-                        .into_iter()
-                        .map(Value::String)
-                        .collect(),
-                ),
-            );
-        } else if manifest_id_present && !inline_allowed_present {
+        if !inline_allowed_present {
             // Codex iter-5 P1: ensure we don't pass a stale empty
             // array through when a manifest is set. Removing the key
             // entirely lets `apply_agent_definition` install the
             // manifest's `tools` allow-list unmolested.
+            // Drop any caller-supplied empty array so the role's
+            // budget is the one that ships.
             out.remove("allowed_tools");
+            if !manifest_id_present {
+                // Issue #971 codex P1 fix: filter expanded `group:*`
+                // entries to those the child's `with_builtins` registry
+                // actually has. The prior wiring forwarded raw expansions
+                // including `recall_memory` / `synthesize_research` /
+                // `save_memory` / `spawn` — none of which `with_builtins`
+                // registers — so every default role-based spawn failed
+                // `SpawnTool::ensure_subagent_tools_available` before the
+                // child could run. `spawn_compatible_allow` returns
+                // the intersection of the role's expansion with the
+                // builtin set.
+                out.insert(
+                    "allowed_tools".to_string(),
+                    Value::Array(
+                        template
+                            .spawn_compatible_allow()
+                            .into_iter()
+                            .map(Value::String)
+                            .collect(),
+                    ),
+                );
+            }
         }
     }
-    if let Some(agent_type) = args
-        .get("agent_type")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-    {
+    if let Some(agent_type) = agent_type {
         extra = append_instruction(extra, format!("Requested Codex agent_type: {agent_type}."));
     }
-    if let Some(effort) = args
-        .get("reasoning_effort")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-    {
+    if let Some(effort) = trimmed_str(args, "reasoning_effort") {
         extra = append_instruction(extra, format!("Requested reasoning_effort: {effort}."));
     }
     if args
@@ -1660,7 +1640,6 @@ impl Tool for SpawnAgentTool {
                 "reasoning_effort": {"type": "string"},
                 "task": {"type": "string"},
                 "label": {"type": "string"},
-                "role": {"type": "string"},
                 "mode": {"type": "string", "enum": ["background", "sync"]},
                 "allowed_tools": {"type": "array", "items": {"type": "string"}},
                 "skill_paths": {
@@ -1728,43 +1707,32 @@ impl SpawnAgentTool {
         // additional normalization, `role: "Test Worker"` would
         // lowercase to `"test worker"` and still miss the exact-name
         // lookup.
-        let role_template = match args
-            .get("role")
-            .and_then(Value::as_str)
-            .map(str::trim)
+        let role_template = match trimmed_str(args, "role")
             .map(|s| s.to_ascii_lowercase().replace(['-', ' '], "_"))
         {
-            Some(name) if !name.is_empty() => {
-                match crate::role_template::RoleTemplate::for_name(&name) {
-                    Some(template) => Some(template),
-                    None => {
-                        let registered: Vec<&str> = crate::role_template::RoleTemplate::all()
-                            .iter()
-                            .map(|tpl| tpl.name)
-                            .collect();
-                        return Ok(ToolResult {
-                            output: format!(
-                                "spawn_agent: unknown role {:?}; registered roles: {}",
-                                name,
-                                registered.join(", ")
-                            ),
-                            success: false,
-                            structured_metadata: Some(json!({
-                                "codex_tool": "spawn_agent",
-                                "error": "unknown_role",
-                                "role": name,
-                                "registered_roles": registered,
-                            })),
-                            ..Default::default()
-                        });
-                    }
+            Some(name) => match crate::role_template::RoleTemplate::for_name(&name) {
+                Some(template) => Some(template),
+                None => {
+                    let registered: Vec<&str> = crate::role_template::RoleTemplate::all()
+                        .iter()
+                        .map(|tpl| tpl.name)
+                        .collect();
+                    return Ok(fail_with_meta(
+                        format!(
+                            "spawn_agent: unknown role {:?}; registered roles: {}",
+                            name,
+                            registered.join(", ")
+                        ),
+                        json!({
+                            "codex_tool": "spawn_agent",
+                            "error": "unknown_role",
+                            "role": name,
+                            "registered_roles": registered,
+                        }),
+                    ));
                 }
-            }
-            _ => args
-                .get("agent_type")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|value| !value.is_empty())
+            },
+            None => trimmed_str(args, "agent_type")
                 .and_then(crate::role_template::RoleTemplate::for_codex_agent_type),
         };
 
@@ -2270,10 +2238,7 @@ impl Tool for WaitAgentTool {
         }})
     }
     async fn execute(&self, args: &Value) -> Result<ToolResult> {
-        let ctx = TOOL_CTX
-            .try_with(Clone::clone)
-            .unwrap_or_else(|_| ToolContext::zero());
-        self.execute_with_context(&ctx, args).await
+        self.execute_with_context(&ambient_ctx(), args).await
     }
     async fn execute_with_context(&self, ctx: &ToolContext, args: &Value) -> Result<ToolResult> {
         wait_agent_body(self, args, ctx).await
@@ -2368,10 +2333,7 @@ impl Tool for BashTool {
     }
 
     async fn execute(&self, args: &Value) -> Result<ToolResult> {
-        let ctx = TOOL_CTX
-            .try_with(Clone::clone)
-            .unwrap_or_else(|_| ToolContext::zero());
-        self.execute_with_context(&ctx, args).await
+        self.execute_with_context(&ambient_ctx(), args).await
     }
 
     async fn execute_with_context(&self, ctx: &ToolContext, args: &Value) -> Result<ToolResult> {
@@ -2380,28 +2342,14 @@ impl Tool for BashTool {
         let Some(command) = input.cmd.or(input.command) else {
             return Ok(ToolResult::fail("bash requires `cmd`"));
         };
-        let cwd = match resolve_optional_workdir(
-            &self.0.base_dir,
-            input.workdir.as_deref(),
-            self.0.filesystem_scope,
-        ) {
-            Ok(cwd) => cwd,
-            Err(output) => {
-                return Ok(ToolResult::fail(output));
-            }
-        };
-
-        if let Some(result) = request_command_approval(
-            self.name(),
-            &command,
-            &cwd,
-            &self.0.policy,
-            self.0.approval_policy,
-        )
-        .await
+        let cwd = match self
+            .0
+            .authorize_command(self.name(), &command, input.workdir.as_deref())
+            .await
         {
-            return Ok(result);
-        }
+            Ok(cwd) => cwd,
+            Err(result) => return Ok(result),
+        };
 
         self.0
             .run_to_completion(
@@ -2589,113 +2537,87 @@ impl Tool for DelegateAliasTool {
     }
 
     async fn execute(&self, args: &Value) -> Result<ToolResult> {
-        let ctx = TOOL_CTX
-            .try_with(Clone::clone)
-            .unwrap_or_else(|_| ToolContext::zero());
-        self.execute_with_context(&ctx, args).await
+        self.execute_with_context(&ambient_ctx(), args).await
     }
 
     async fn execute_with_context(&self, ctx: &ToolContext, args: &Value) -> Result<ToolResult> {
+        let delegate_err = |msg: String, kind: &str, reason: &str, role: Option<&str>| {
+            let mut meta = json!({
+                "codex_tool": "delegate",
+                "error_kind": kind,
+                "reason": reason,
+            });
+            if let Some(r) = role {
+                meta["role"] = json!(r);
+            }
+            Ok(fail_with_meta(msg, meta))
+        };
         let input: DelegateInput =
             serde_json::from_value(args.clone()).wrap_err("invalid delegate input")?;
         let Some(role) = input
             .role
             .as_deref()
             .map(str::trim)
-            .filter(|value| !value.is_empty())
+            .filter(|v| !v.is_empty())
         else {
-            return Ok(ToolResult {
-                output: "delegate requires `role`".to_string(),
-                success: false,
-                structured_metadata: Some(json!({
-                    "codex_tool": "delegate",
-                    "error_kind": "coding_tool_denied",
-                    "reason": "missing_role",
-                })),
-                ..Default::default()
-            });
+            return delegate_err(
+                "delegate requires `role`".to_string(),
+                "coding_tool_denied",
+                "missing_role",
+                None,
+            );
         };
         let Some(task) = input
             .task
             .as_deref()
             .map(str::trim)
-            .filter(|value| !value.is_empty())
+            .filter(|v| !v.is_empty())
         else {
-            return Ok(ToolResult {
-                output: "delegate requires `task`".to_string(),
-                success: false,
-                structured_metadata: Some(json!({
-                    "codex_tool": "delegate",
-                    "error_kind": "coding_tool_denied",
-                    "reason": "missing_task",
-                })),
-                ..Default::default()
-            });
+            return delegate_err(
+                "delegate requires `task`".to_string(),
+                "coding_tool_denied",
+                "missing_task",
+                None,
+            );
         };
         // Resolve role through the typed registry. Unknown role names
         // are rejected at the boundary so drift (`"review"` vs
         // `"reviewer"`) doesn't silently smuggle an undeclared prompt
         // prefix through.
-        let template = match crate::role_template::RoleTemplate::for_name(role) {
-            Some(template) => template,
-            None => {
-                let canonical: Vec<&str> = crate::role_template::RoleTemplate::all()
-                    .iter()
-                    .map(|tpl| tpl.name)
-                    .collect();
-                return Ok(ToolResult {
-                    output: format!(
-                        "delegate: unknown role {role:?}; canonical roles: {canonical:?}"
-                    ),
-                    success: false,
-                    structured_metadata: Some(json!({
-                        "codex_tool": "delegate",
-                        "error_kind": "coding_tool_denied",
-                        "reason": "unknown_role",
-                        "role": role,
-                        "canonical_roles": canonical,
-                    })),
-                    ..Default::default()
-                });
-            }
+        let Some(template) = crate::role_template::RoleTemplate::for_name(role) else {
+            let canonical: Vec<&str> = crate::role_template::RoleTemplate::all()
+                .iter()
+                .map(|tpl| tpl.name)
+                .collect();
+            return Ok(fail_with_meta(
+                format!("delegate: unknown role {role:?}; canonical roles: {canonical:?}"),
+                json!({
+                    "codex_tool": "delegate",
+                    "error_kind": "coding_tool_denied",
+                    "reason": "unknown_role",
+                    "role": role,
+                    "canonical_roles": canonical,
+                }),
+            ));
         };
-
         let Some(spawn_agent) = self.spawn_agent.as_ref() else {
-            return Ok(ToolResult {
-                output: "delegate requires the session runtime to register a spawn_agent delegate"
+            return delegate_err(
+                "delegate requires the session runtime to register a spawn_agent delegate"
                     .to_string(),
-                success: false,
-                structured_metadata: Some(json!({
-                    "codex_tool": "delegate",
-                    "error_kind": "coding_tool_missing",
-                    "reason": "spawn_agent_unbound",
-                })),
-                ..Default::default()
-            });
+                "coding_tool_missing",
+                "spawn_agent_unbound",
+                None,
+            );
         };
-
         let Some(supervisor) = ctx.task_supervisor.as_ref().cloned() else {
-            return Ok(ToolResult {
-                output: "delegate requires a task supervisor in ToolContext".to_string(),
-                success: false,
-                structured_metadata: Some(json!({
-                    "codex_tool": "delegate",
-                    "error_kind": "coding_tool_missing",
-                    "reason": "supervisor_unbound",
-                })),
-                ..Default::default()
-            });
+            return delegate_err(
+                "delegate requires a task supervisor in ToolContext".to_string(),
+                "coding_tool_missing",
+                "supervisor_unbound",
+                None,
+            );
         };
 
-        // Issue #971 codex round-5 P2 fix: the prior `delegate`
-        // implementation manually prepended `template.prompt_prefix`
-        // to the task here AND forwarded `role` to `spawn_agent`,
-        // which then prepended the same prefix again through
-        // `spawn.rs::apply_role_template` — the child received the
-        // role's guardrails twice. Forwarding `role` is enough; the
-        // native delegate path is the authoritative single source of
-        // truth for the prefix prepend.
-        let task_prompt = task.to_string();
         // Issue #971 codex round-4 P2 (follow-up to PR #1177): the
         // `delegate` wrapper used to ship raw `template.allowed_tools`
         // (a slice containing `group:*` identifiers) inside `spawn_args`.
@@ -2708,8 +2630,17 @@ impl Tool for DelegateAliasTool {
         // Pre-expand here so the override path receives the same
         // spawn-compatible, exact-name list the explicit-role path
         // gets.
+        //
+        // Issue #971 codex round-5 P2 fix: the prior `delegate`
+        // implementation manually prepended `template.prompt_prefix`
+        // to the task here AND forwarded `role` to `spawn_agent`,
+        // which then prepended the same prefix again through
+        // `spawn.rs::apply_role_template` — the child received the
+        // role's guardrails twice. Forwarding `role` is enough; the
+        // native delegate path is the authoritative single source of
+        // truth for the prefix prepend.
         let spawn_args = json!({
-            "task": task_prompt,
+            "task": task,
             "label": format!("delegate-{}", template.name),
             "mode": "background",
             "role": template.name,
@@ -2719,33 +2650,22 @@ impl Tool for DelegateAliasTool {
 
         let spawn_result = spawn_agent.execute_with_context(ctx, &spawn_args).await?;
         if !spawn_result.success {
-            return Ok(ToolResult {
-                output: format!("delegate: spawn_agent failed: {}", spawn_result.output),
-                success: false,
-                structured_metadata: Some(json!({
-                    "codex_tool": "delegate",
-                    "error_kind": "coding_tool_missing",
-                    "reason": "spawn_agent_failed",
-                    "role": template.name,
-                })),
-                ..Default::default()
-            });
-        };
+            return delegate_err(
+                format!("delegate: spawn_agent failed: {}", spawn_result.output),
+                "coding_tool_missing",
+                "spawn_agent_failed",
+                Some(template.name),
+            );
+        }
         let Some(task_record) =
             spawned_task_id(&spawn_result).and_then(|id| supervisor.get_task(id))
         else {
-            return Ok(ToolResult {
-                output: "delegate: spawn_agent did not register a new task with the supervisor"
-                    .to_string(),
-                success: false,
-                structured_metadata: Some(json!({
-                    "codex_tool": "delegate",
-                    "error_kind": "coding_tool_missing",
-                    "reason": "spawn_agent_no_task",
-                    "role": template.name,
-                })),
-                ..Default::default()
-            });
+            return delegate_err(
+                "delegate: spawn_agent did not register a new task with the supervisor".to_string(),
+                "coding_tool_missing",
+                "spawn_agent_no_task",
+                Some(template.name),
+            );
         };
         let agent_id = task_record.id;
 
@@ -2929,6 +2849,76 @@ fn detect_image_format(bytes: &[u8]) -> Option<(&'static str, &'static str)> {
     None
 }
 
+fn resolve_media_path<'a>(
+    base_dir: &'a Path,
+    filesystem_scope: FilesystemScope,
+    args: &Value,
+    tool_name: &str,
+) -> Result<std::result::Result<(String, PathBuf, Option<&'a Path>), ToolResult>> {
+    let input: ViewImageInput = serde_json::from_value(args.clone())
+        .wrap_err_with(|| format!("invalid {tool_name} input"))?;
+    let Some(path) = input
+        .path
+        .as_deref()
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+    else {
+        return Ok(Err(ToolResult::fail(format!(
+            "{tool_name} requires `path`"
+        ))));
+    };
+    let Ok(resolved) = super::resolve_path_with_scope(base_dir, path, filesystem_scope) else {
+        return Ok(Err(fail_with_meta(
+            format!("{tool_name}: path outside allowed filesystem scope: {path}"),
+            json!({"codex_tool": tool_name, "error_kind": "coding_tool_denied", "path": path}),
+        )));
+    };
+    // #1151: pass the workspace root so the reader can walk
+    // ancestors and reject any parent symlink — `O_NOFOLLOW`
+    // only catches a symlink AT the final path component, so a
+    // symlinked PARENT directory (`workspace/link -> /outside`)
+    // would otherwise let `view_image` read outside the workspace.
+    //
+    // #1153 codex P2: host-scope (DangerFullAccess) callers
+    // legitimately read paths outside the workspace. The
+    // ancestor walk's workspace stop would never be reached for
+    // e.g. `/tmp/foo.png` on macOS — the walk would refuse `/tmp`
+    // (which is a symlink on macOS). Pass None to skip the walk
+    // for host scope; the Unix `O_NOFOLLOW` leaf guard still
+    // protects the final-component symlink case.
+    let ancestor_stop = matches!(filesystem_scope, FilesystemScope::Workspace).then_some(base_dir);
+    Ok(Ok((path.to_string(), resolved, ancestor_stop)))
+}
+
+fn finish_media_inspect(
+    tool_name: &str,
+    path: &str,
+    format: &str,
+    mime: &str,
+    byte_length: u64,
+    shown_ok: bool,
+    payload: Value,
+    model_media: Vec<PathBuf>,
+) -> ToolResult {
+    // The payload's model-visible keys are written by the caller, in the
+    // caller's order: serde_json has `preserve_order` on, so key order is
+    // part of what the model sees. This only assembles the ToolResult.
+    ToolResult {
+        output: payload.to_string(),
+        success: true,
+        structured_metadata: Some(json!({
+            "codex_tool": tool_name,
+            "path": path,
+            "format": format,
+            "mime_type": mime,
+            "byte_length": byte_length,
+            "shown_to_model": shown_ok,
+        })),
+        model_media,
+        ..Default::default()
+    }
+}
+
 #[async_trait]
 impl Tool for ViewImageTool {
     fn name(&self) -> &str {
@@ -2957,72 +2947,16 @@ impl Tool for ViewImageTool {
     }
 
     async fn execute(&self, args: &Value) -> Result<ToolResult> {
-        let ctx = TOOL_CTX
-            .try_with(Clone::clone)
-            .unwrap_or_else(|_| ToolContext::zero());
-        self.execute_with_context(&ctx, args).await
+        self.execute_with_context(&ambient_ctx(), args).await
     }
 
     async fn execute_with_context(&self, _ctx: &ToolContext, args: &Value) -> Result<ToolResult> {
-        let input: ViewImageInput =
-            serde_json::from_value(args.clone()).wrap_err("invalid view_image input")?;
-        let Some(path) = input
-            .path
-            .as_deref()
-            .map(str::trim)
-            .filter(|p| !p.is_empty())
-        else {
-            return Ok(ToolResult {
-                output: "view_image requires `path`".to_string(),
-                success: false,
-                ..Default::default()
-            });
-        };
-        let resolved =
-            match super::resolve_path_with_scope(&self.base_dir, path, self.filesystem_scope) {
-                Ok(resolved) => resolved,
-                Err(_) => {
-                    return Ok(ToolResult {
-                        output: format!(
-                            "view_image: path outside allowed filesystem scope: {path}"
-                        ),
-                        success: false,
-                        structured_metadata: Some(json!({
-                            "codex_tool": "view_image",
-                            "error_kind": "coding_tool_denied",
-                            "path": path,
-                        })),
-                        ..Default::default()
-                    });
-                }
-            };
-        // #1148 codex P2: open with O_NOFOLLOW (Unix) and read only a
-        // bounded header prefix. `resolve_path_with_scope` returns a
-        // LEXICAL path; the previous `tokio::fs::read` followed
-        // symlinks AND read the entire file, which (a) bypasses
-        // workspace symlink protection and (b) allocates a huge
-        // buffer just to sniff magic bytes. SVG detection needs the
-        // longest prefix (256 bytes); 512 gives headroom. `metadata`
-        // surfaces the true byte length without reading.
-        //
-        // #1151: pass the workspace root so the helper can walk
-        // ancestors and reject any parent symlink — `O_NOFOLLOW`
-        // only catches a symlink AT the final path component, so a
-        // symlinked PARENT directory (`workspace/link -> /outside`)
-        // would otherwise let `view_image` read outside the workspace.
-        //
-        // #1153 codex P2: host-scope (DangerFullAccess) callers
-        // legitimately read paths outside the workspace. The
-        // ancestor walk's workspace stop would never be reached for
-        // e.g. `/tmp/foo.png` on macOS — the walk would refuse `/tmp`
-        // (which is a symlink on macOS). Pass None to skip the walk
-        // for host scope; the Unix `O_NOFOLLOW` leaf guard below still
-        // protects the final-component symlink case.
-        let ancestor_stop: Option<&std::path::Path> = match self.filesystem_scope {
-            FilesystemScope::Workspace => Some(self.base_dir.as_path()),
-            FilesystemScope::Host => None,
-        };
-        inspect_image_file(&resolved, path, ancestor_stop, self.name())
+        match resolve_media_path(&self.base_dir, self.filesystem_scope, args, self.name())? {
+            Ok((path, resolved, ancestor_stop)) => {
+                inspect_image_file(&resolved, &path, ancestor_stop, self.name())
+            }
+            Err(err) => Ok(err),
+        }
     }
 }
 
@@ -3035,38 +2969,30 @@ pub(crate) fn inspect_image_file(
     ancestor_stop: Option<&std::path::Path>,
     tool_name: &str,
 ) -> Result<ToolResult> {
+    // #1148 codex P2: open with O_NOFOLLOW (Unix) and read only a
+    // bounded header prefix. `resolve_path_with_scope` returns a
+    // LEXICAL path; the previous `tokio::fs::read` followed
+    // symlinks AND read the entire file, which (a) bypasses
+    // workspace symlink protection and (b) allocates a huge
+    // buffer just to sniff magic bytes. SVG detection needs the
+    // longest prefix (256 bytes); 512 gives headroom. `metadata`
+    // surfaces the true byte length without reading.
     let (bytes, byte_length) = match read_image_header_no_follow(resolved, ancestor_stop) {
         Ok(pair) => pair,
         Err(error) => {
-            return Ok(ToolResult {
-                output: format!("{tool_name}: failed to read {path}: {error}"),
-                success: false,
-                structured_metadata: Some(json!({
-                    "codex_tool": tool_name,
-                    "error_kind": "coding_tool_missing",
-                    "path": path,
-                })),
-                ..Default::default()
-            });
+            return Ok(fail_with_meta(
+                format!("{tool_name}: failed to read {path}: {error}"),
+                json!({"codex_tool": tool_name, "error_kind": "coding_tool_missing", "path": path}),
+            ));
         }
     };
-    let (format, mime) = match detect_image_format(&bytes) {
-        Some(pair) => pair,
-        None => {
-            return Ok(ToolResult {
-                output: format!(
-                    "{tool_name}: {path} does not match a recognised image header (PNG / JPEG / GIF / WEBP / BMP / SVG)"
-                ),
-                success: false,
-                structured_metadata: Some(json!({
-                    "codex_tool": tool_name,
-                    "error_kind": "coding_tool_denied",
-                    "reason": "unrecognised_image_format",
-                    "path": path,
-                })),
-                ..Default::default()
-            });
-        }
+    let Some((format, mime)) = detect_image_format(&bytes) else {
+        return Ok(fail_with_meta(
+            format!(
+                "{tool_name}: {path} does not match a recognised image header (PNG / JPEG / GIF / WEBP / BMP / SVG)"
+            ),
+            json!({"codex_tool": tool_name, "error_kind": "coding_tool_denied", "reason": "unrecognised_image_format", "path": path}),
+        ));
     };
     // Shown to the model when the provider can take it: a raster format
     // every vision API accepts, under the smallest common size ceiling,
@@ -3089,40 +3015,32 @@ pub(crate) fn inspect_image_file(
     } else {
         Ok(())
     };
-    let mut payload = json!({
-        "path": path,
-        "format": format,
-        "mime_type": mime,
-        "byte_length": byte_length,
-    });
-    let model_media = match &shown {
+    let mut payload =
+        json!({"path": path, "format": format, "mime_type": mime, "byte_length": byte_length});
+    let (model_media, shown_ok) = match shown {
         Ok(()) => {
             let snapshot =
                 octos_llm::vision::snapshot_image(&resolved.to_string_lossy(), ancestor_stop)?;
             payload["shown_to_model"] = json!(true);
             payload["image_id"] = json!(snapshot.file_name().map(|n| n.to_string_lossy()));
-            vec![snapshot]
+            (vec![snapshot], true)
         }
         Err(reason) => {
             payload["shown_to_model"] = json!(false);
             payload["not_shown_because"] = json!(reason);
-            Vec::new()
+            (Vec::new(), false)
         }
     };
-    Ok(ToolResult {
-        output: payload.to_string(),
-        success: true,
-        structured_metadata: Some(json!({
-            "codex_tool": tool_name,
-            "path": path,
-            "format": format,
-            "mime_type": mime,
-            "byte_length": byte_length,
-            "shown_to_model": shown.is_ok(),
-        })),
+    Ok(finish_media_inspect(
+        tool_name,
+        path,
+        format,
+        mime,
+        byte_length,
+        shown_ok,
+        payload,
         model_media,
-        ..Default::default()
-    })
+    ))
 }
 
 /// `view_video`: the video counterpart of [`ViewImageTool`].
@@ -3205,78 +3123,31 @@ impl Tool for ViewVideoTool {
     }
 
     async fn execute(&self, args: &Value) -> Result<ToolResult> {
-        let ctx = TOOL_CTX
-            .try_with(Clone::clone)
-            .unwrap_or_else(|_| ToolContext::zero());
-        self.execute_with_context(&ctx, args).await
+        self.execute_with_context(&ambient_ctx(), args).await
     }
 
     async fn execute_with_context(&self, _ctx: &ToolContext, args: &Value) -> Result<ToolResult> {
-        let input: ViewImageInput =
-            serde_json::from_value(args.clone()).wrap_err("invalid view_video input")?;
-        let Some(path) = input
-            .path
-            .as_deref()
-            .map(str::trim)
-            .filter(|p| !p.is_empty())
-        else {
-            return Ok(ToolResult {
-                output: "view_video requires `path`".to_string(),
-                success: false,
-                ..Default::default()
-            });
-        };
-        let resolved =
-            match super::resolve_path_with_scope(&self.base_dir, path, self.filesystem_scope) {
-                Ok(resolved) => resolved,
-                Err(_) => {
-                    return Ok(ToolResult {
-                        output: format!(
-                            "view_video: path outside allowed filesystem scope: {path}"
-                        ),
-                        success: false,
-                        structured_metadata: Some(json!({
-                            "codex_tool": "view_video",
-                            "error_kind": "coding_tool_denied",
-                            "path": path,
-                        })),
-                        ..Default::default()
-                    });
-                }
+        let (path, resolved, ancestor_stop) =
+            match resolve_media_path(&self.base_dir, self.filesystem_scope, args, self.name())? {
+                Ok(v) => v,
+                Err(err) => return Ok(err),
             };
-        let ancestor_stop: Option<&std::path::Path> = match self.filesystem_scope {
-            FilesystemScope::Workspace => Some(self.base_dir.as_path()),
-            FilesystemScope::Host => None,
-        };
         let (bytes, byte_length) = match read_image_header_no_follow(&resolved, ancestor_stop) {
             Ok(pair) => pair,
             Err(error) => {
-                return Ok(ToolResult {
-                    output: format!("view_video: failed to read {path}: {error}"),
-                    success: false,
-                    structured_metadata: Some(json!({
-                        "codex_tool": "view_video",
-                        "error_kind": "coding_tool_missing",
-                        "path": path,
-                    })),
-                    ..Default::default()
-                });
+                return Ok(fail_with_meta(
+                    format!("view_video: failed to read {path}: {error}"),
+                    json!({"codex_tool": "view_video", "error_kind": "coding_tool_missing", "path": path}),
+                ));
             }
         };
         let Some((format, mime)) = detect_video_format(&bytes) else {
-            return Ok(ToolResult {
-                output: format!(
+            return Ok(fail_with_meta(
+                format!(
                     "view_video: {path} does not match a recognised video container (MP4 / MOV / MKV / WebM)"
                 ),
-                success: false,
-                structured_metadata: Some(json!({
-                    "codex_tool": "view_video",
-                    "error_kind": "coding_tool_denied",
-                    "reason": "unrecognised_video_format",
-                    "path": path,
-                })),
-                ..Default::default()
-            });
+                json!({"codex_tool": "view_video", "error_kind": "coding_tool_denied", "reason": "unrecognised_video_format", "path": path}),
+            ));
         };
         let shown = if byte_length > MAX_MODEL_VIDEO_BYTES {
             Err(format!(
@@ -3287,40 +3158,32 @@ impl Tool for ViewVideoTool {
         } else {
             Ok(())
         };
-        let mut payload = json!({
-            "path": path,
-            "format": format,
-            "mime_type": mime,
-            "byte_length": byte_length,
-        });
-        let model_media = match &shown {
+        let mut payload =
+            json!({"path": path, "format": format, "mime_type": mime, "byte_length": byte_length});
+        let (model_media, shown_ok) = match shown {
             Ok(()) => {
                 payload["shown_to_model"] = json!(true);
                 payload["note"] = json!(
                     "Shown when the model takes video; a model that does not is told it could not watch the file."
                 );
-                vec![resolved.clone()]
+                (vec![resolved], true)
             }
             Err(reason) => {
                 payload["shown_to_model"] = json!(false);
                 payload["not_shown_because"] = json!(reason);
-                Vec::new()
+                (Vec::new(), false)
             }
         };
-        Ok(ToolResult {
-            output: payload.to_string(),
-            success: true,
-            structured_metadata: Some(json!({
-                "codex_tool": "view_video",
-                "path": path,
-                "format": format,
-                "mime_type": mime,
-                "byte_length": byte_length,
-                "shown_to_model": shown.is_ok(),
-            })),
+        Ok(finish_media_inspect(
+            "view_video",
+            &path,
+            format,
+            mime,
+            byte_length,
+            shown_ok,
+            payload,
             model_media,
-            ..Default::default()
-        })
+        ))
     }
 }
 
@@ -3540,37 +3403,16 @@ impl Tool for ToolSearchTool {
         // #1148 codex P2: snapshot the live catalog under the
         // shared Mutex at execute time so we see post-mutation
         // visible tools.
-        let catalog_snapshot: Vec<ToolCatalogEntry> = self
-            .catalog
-            .lock()
-            .map(|guard| guard.clone())
-            .unwrap_or_default();
-        let matches = search_catalog(&catalog_snapshot, &query, limit);
-        let results: Vec<Value> = matches
-            .iter()
-            .map(|entry| {
-                json!({
-                    "name": entry.name,
-                    "description": entry.description,
-                    "tags": entry.tags,
-                })
-            })
+        let catalog_snapshot = self.catalog.lock().map(|g| g.clone()).unwrap_or_default();
+        let results: Vec<Value> = suggest_catalog(&catalog_snapshot, &query, limit)
+            .into_iter()
+            .map(|(entry, _)| json!({"name": entry.name, "description": entry.description, "tags": entry.tags}))
             .collect();
-        Ok(ToolResult {
-            output: json!({
-                "query": query,
-                "matches": results,
-                "total": catalog_snapshot.len(),
-            })
-            .to_string(),
-            success: true,
-            structured_metadata: Some(json!({
-                "codex_tool": "tool_search",
-                "query": query,
-                "matches": results,
-            })),
-            ..Default::default()
-        })
+        Ok(ok_with_meta(
+            json!({"query": query, "matches": results, "total": catalog_snapshot.len()})
+                .to_string(),
+            json!({"codex_tool": "tool_search", "query": query, "matches": results}),
+        ))
     }
 }
 
@@ -3639,39 +3481,18 @@ impl Tool for ToolSuggestTool {
             .unwrap_or(DEFAULT_DYNAMIC_DISCOVERY_LIMIT)
             .clamp(1, MAX_DYNAMIC_DISCOVERY_LIMIT);
         // #1148 codex P2: snapshot the live catalog under the
-        // shared Mutex at execute time.
-        let catalog_snapshot: Vec<ToolCatalogEntry> = self
-            .catalog
-            .lock()
-            .map(|guard| guard.clone())
-            .unwrap_or_default();
-        let suggestions = suggest_catalog(&catalog_snapshot, &task, limit);
-        let results: Vec<Value> = suggestions
-            .iter()
-            .map(|(entry, score)| {
-                json!({
-                    "name": entry.name,
-                    "description": entry.description,
-                    "tags": entry.tags,
-                    "score": score,
-                })
-            })
+        // shared Mutex at execute time so we see post-mutation
+        // visible tools.
+        let catalog_snapshot = self.catalog.lock().map(|g| g.clone()).unwrap_or_default();
+        let results: Vec<Value> = suggest_catalog(&catalog_snapshot, &task, limit)
+            .into_iter()
+            .map(|(entry, score)| json!({"name": entry.name, "description": entry.description, "tags": entry.tags, "score": score}))
             .collect();
-        Ok(ToolResult {
-            output: json!({
-                "task": task,
-                "suggestions": results,
-                "total": catalog_snapshot.len(),
-            })
-            .to_string(),
-            success: true,
-            structured_metadata: Some(json!({
-                "codex_tool": "tool_suggest",
-                "task": task,
-                "suggestions": results,
-            })),
-            ..Default::default()
-        })
+        Ok(ok_with_meta(
+            json!({"task": task, "suggestions": results, "total": catalog_snapshot.len()})
+                .to_string(),
+            json!({"codex_tool": "tool_suggest", "task": task, "suggestions": results}),
+        ))
     }
 }
 
@@ -3708,13 +3529,11 @@ struct ImageGenerationInput {
 /// accepted and validated so a future backend-bound implementation can
 /// upgrade in place without breaking the model-visible schema. See #1149
 /// for the follow-up wiring (OpenAI image API or bundled skill).
-pub struct ImageGenerationTool {
-    backend_bound: bool,
-}
+pub struct ImageGenerationTool;
 
 impl Default for ImageGenerationTool {
     fn default() -> Self {
-        Self::new()
+        Self
     }
 }
 
@@ -3722,19 +3541,16 @@ impl ImageGenerationTool {
     /// Construct the stub variant. Always returns `coding_tool_unsupported`
     /// because no native or skill backend is bound. The constructor is kept
     /// `pub` so the `with_builtins` path and tests both reach it through one
-    /// entrypoint; a future #1149 follow-up will add `with_backend(...)` here
-    /// and flip `backend_bound`.
+    /// entrypoint; a future #1149 follow-up will add `with_backend(...)` here.
     pub fn new() -> Self {
-        Self {
-            backend_bound: false,
-        }
+        Self
     }
 }
 
 #[async_trait]
 impl Tool for ImageGenerationTool {
     fn is_available(&self) -> bool {
-        self.backend_bound
+        false
     }
 
     fn name(&self) -> &str {
@@ -3775,63 +3591,36 @@ impl Tool for ImageGenerationTool {
     async fn execute(&self, args: &Value) -> Result<ToolResult> {
         let input: ImageGenerationInput =
             serde_json::from_value(args.clone()).wrap_err("invalid image_generation input")?;
-        let prompt = input
+        let Some(prompt) = input
             .prompt
             .as_deref()
             .map(str::trim)
-            .filter(|p| !p.is_empty());
-        if prompt.is_none() {
-            return Ok(ToolResult {
-                output: "image_generation requires a non-empty `prompt`".to_string(),
-                success: false,
-                structured_metadata: Some(json!({
+            .filter(|p| !p.is_empty())
+        else {
+            return Ok(fail_with_meta(
+                "image_generation requires a non-empty `prompt`",
+                json!({
                     "codex_tool": "image_generation",
                     "error_kind": "coding_tool_denied",
                     "reason": "missing_prompt",
-                })),
-                ..Default::default()
-            });
-        }
-        // `backend_bound` is reserved for the #1149 follow-up. Until a real
-        // backend is wired, every call returns the typed unsupported
-        // envelope; we keep the field on the struct so the future upgrade
-        // is a behaviour change, not an API break.
-        if self.backend_bound {
-            // Unreachable until #1149 follow-up; the stub constructor
-            // always sets `backend_bound = false`.
-            return Ok(ToolResult {
-                output: "image_generation: backend bound but no implementation available"
-                    .to_string(),
-                success: false,
-                structured_metadata: Some(json!({
-                    "codex_tool": "image_generation",
-                    "error_kind": "coding_tool_missing",
-                })),
-                ..Default::default()
-            });
-        }
-        let prompt = prompt.unwrap_or("");
-        Ok(ToolResult {
-            output: json!({
+                }),
+            ));
+        };
+        Ok(fail_with_meta(
+            json!({
                 "error": "image_generation has no native or skill backend bound on this profile",
                 "follow_up": "https://github.com/octos-org/octos/issues/1149",
                 "prompt": prompt,
             })
             .to_string(),
-            success: false,
-            structured_metadata: Some(json!({
+            json!({
                 "codex_tool": "image_generation",
                 "error_kind": "coding_tool_unsupported",
                 "reason": "no_backend_bound",
                 "follow_up_issue": "https://github.com/octos-org/octos/issues/1149",
-                "accepted_input": {
-                    "prompt": prompt,
-                    "size": input.size,
-                    "n": input.n,
-                },
-            })),
-            ..Default::default()
-        })
+                "accepted_input": {"prompt": prompt, "size": input.size, "n": input.n},
+            }),
+        ))
     }
 }
 
@@ -3842,32 +3631,8 @@ fn tokenize_query(query: &str) -> Vec<String> {
     query
         .split(|c: char| !c.is_alphanumeric())
         .filter(|token| token.len() >= 2)
-        .map(|token| token.to_lowercase())
+        .map(str::to_lowercase)
         .collect()
-}
-
-fn search_catalog<'a>(
-    catalog: &'a [ToolCatalogEntry],
-    query: &str,
-    limit: usize,
-) -> Vec<&'a ToolCatalogEntry> {
-    if query.is_empty() {
-        return catalog.iter().take(limit).collect();
-    }
-    let tokens = tokenize_query(query);
-    let mut scored: Vec<(&ToolCatalogEntry, i32)> = catalog
-        .iter()
-        .filter_map(|entry| {
-            let score = catalog_score(entry, query, &tokens);
-            if score > 0 {
-                Some((entry, score))
-            } else {
-                None
-            }
-        })
-        .collect();
-    scored.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.name.cmp(&b.0.name)));
-    scored.into_iter().take(limit).map(|(e, _)| e).collect()
 }
 
 fn suggest_catalog<'a>(
