@@ -141,10 +141,7 @@ For timezone-sensitive reminders, set the `timezone` field (IANA, e.g. `America/
 
 When the user sends messages while you are still processing, they are queued. The queue mode determines how queued messages are handled:
 - **followup**: Each queued message is processed in order after the current run completes (default).
-- **collect**: All queued messages are batched into one combined prompt.
-- **steer**: Only the latest queued message is kept; older ones are dropped.
-- **interrupt**: The current run is cancelled and the new message is processed immediately.
-- **speculative**: If the current LLM call is slow and you send a new message, the slow call continues in the background and your new message is processed immediately. You'll get both results.
+- **latest**: Only the latest queued message is kept; older ones are dropped.
 
 ## Slash Commands
 
@@ -160,7 +157,7 @@ The following slash commands are handled directly (no LLM round-trip):
 - `/router set off|lane|hedge` — switch the router mode
 - `/router metrics` — verbose lane scores + breaker states (operator view, code-block formatted)
 - `/queue` — show current queue mode
-- `/queue followup|collect|steer|interrupt` — change queue mode
+- `/queue followup|latest` — change queue mode
 
 When the user asks about provider status, latency, or failover, suggest `/adaptive` or `/router`. When they ask about message handling during processing, suggest `/queue`. The bus channel also surfaces a one-line failover notice whenever the adaptive router crosses lanes mid-conversation.
 

@@ -420,11 +420,9 @@ pub struct PluginLoader;  // stateless, all methods are associated functions
 `create_bus() -> (AgentHandle, BusPublisher)` linked by mpsc channels (capacity 256). AgentHandle receives InboundMessage; BusPublisher dispatches OutboundMessage.
 
 **Queue Modes** (configured via `gateway.queue_mode`):
-- `Followup`: FIFO — process queued messages one at a time
-- `Collect` (default): Merge queued messages by session, concatenating content before processing
-- `Latest`: Keep only the latest queued message, discarding older ones (renamed from `Steer`; the `steer` serde alias keeps old configs parsing)
-- `Interrupt`: Cancel the in-flight turn and start a new one
-- `Speculative`: Run a parallel speculative turn while the in-flight one finishes
+- `Followup` (default): FIFO — process queued messages one at a time
+- `Latest`: Keep only the latest queued message, discarding older ones (the `steer` alias keeps old configs parsing)
+- Retired names still parse: `collect` and `speculative` load as `Followup`, `interrupt` loads as `Latest`
 
 ### Channel Trait
 
@@ -655,7 +653,7 @@ Each profile has its own LLM provider, API keys, channels, data directory, and `
 - **Unit**: type serde round-trips, tool arg parsing, config validation, provider detection, tool policies, compaction, coalescing, BM25 scoring, L2 normalization, SSE parsing
 - **Adaptive routing**: Off/Hedge/Lane modes, circuit breaker, failover, scoring, metrics, provider racing (19 tests)
 - **Responsiveness**: baseline learning, degradation detection, recovery, threshold boundaries (8 tests)
-- **Queue modes**: Followup, Collect, Latest, Interrupt, Speculative overflow, auto-escalation/deescalation (9 tests)
+- **Queue modes**: Followup, Latest, auto-escalation/deescalation of hedge racing
 - **Session persistence**: JSONL storage, LRU eviction, fork, rewrite, timestamp sort, concurrent access (28 tests)
 - **Integration**: CLI commands, file tools, cron jobs, session forking, plugin loading
 - **Security**: sandbox path injection, env sanitization, SSRF blocking, symlink rejection (O_NOFOLLOW), private IP detection, dedup overflow, tool argument size limits, session segment rolling and load budget, circuit breaker threshold edge cases, MCP schema validation
