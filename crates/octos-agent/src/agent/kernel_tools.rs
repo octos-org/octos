@@ -21,7 +21,7 @@ use crate::tools::ConcurrencyClass;
 
 /// Set to `1` to run conversation turns on the `octos-kernel` loop instead of
 /// this agent's own loop. Off by default.
-pub const KERNEL_LOOP_ENV: &str = "OCTOS_KERNEL_LOOP";
+const KERNEL_LOOP_ENV: &str = "OCTOS_KERNEL_LOOP";
 
 pub(super) fn enabled() -> bool {
     std::env::var_os(KERNEL_LOOP_ENV).is_some_and(|value| value == "1")
