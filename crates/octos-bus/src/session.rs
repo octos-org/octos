@@ -15,9 +15,6 @@ use tracing::{debug, warn};
 #[cfg(unix)]
 #[path = "session_delivery.rs"]
 pub mod delivery;
-#[path = "session_legacy_recovery.rs"]
-mod legacy_recovery;
-pub use legacy_recovery::{LegacyFrozenSessionError, OCTOS_SESSION_FROZEN_STATE_TOTAL};
 #[path = "session_lifecycle.rs"]
 mod lifecycle;
 #[path = "session_listing.rs"]
@@ -700,7 +697,6 @@ fn load_session_window(active: &Path, key: &SessionKey, budget: u64) -> Option<S
     let sealed_total = active_file.meta.sealed_segments;
     let on_disk = sealed_segment_count(&dir);
     if on_disk > sealed_total {
-        legacy_recovery::record_frozen_load(active);
         warn!(
             key = %key,
             owned = sealed_total,
@@ -1076,30 +1072,11 @@ fn append_row_rolling(
     next_seq: usize,
     meta_for: impl FnOnce(u32, usize) -> SessionMeta,
     row: &str,
-) -> Result<legacy_recovery::AppendOutcome> {
+) -> Result<bool> {
     use std::io::Write;
     let dir = segments_dir(active);
     let mut rolled = false;
     let mut base_seq = next_seq;
-    let mut recovered = None;
-    let active_non_empty = std::fs::symlink_metadata(active)
-        .is_ok_and(|meta| !meta.file_type().is_file() || meta.len() > 0);
-    if active_non_empty
-        && std::fs::symlink_metadata(&dir).is_ok()
-        && !active_meta_records_sealed_segments(active)
-    {
-        let session_key = SessionKey(key.to_owned());
-        if let Some((sealed_segments, recovered_base_seq)) =
-            legacy_recovery::recover_for_append(active, &session_key)?
-        {
-            let pre_append_seq = visible_len_from_active(active, &session_key)?;
-            recovered = Some(legacy_recovery::RecoveredLegacy {
-                sealed_segments,
-                base_seq: recovered_base_seq,
-                pre_append_seq,
-            });
-        }
-    }
     let mut file = std::fs::OpenOptions::new()
         .read(true)
         .create(true)
@@ -1140,10 +1117,7 @@ fn append_row_rolling(
             // Count before the rename while the persist lock still excludes
             // other writers. A stale handle must never stamp its own offset
             // over the durable global sequence, including rollback markers.
-            base_seq = match recovered {
-                Some(info) => info.pre_append_seq,
-                None => visible_len_from_active(active, &SessionKey(key.to_owned()))?,
-            };
+            base_seq = visible_len_from_active(active, &SessionKey(key.to_owned()))?;
             drop(file);
             std::fs::create_dir_all(&dir)?;
             if sealed_path.exists() {
@@ -1191,7 +1165,16 @@ fn append_row_rolling(
         }
     }
     writeln!(file, "{row}")?;
-    Ok(legacy_recovery::AppendOutcome { rolled, recovered })
+    Ok(rolled)
+}
+
+/// The rows just sealed are all in memory, so the new segment counts as
+/// loaded: a later rewrite folds it back.
+fn note_rolled(session: &mut Session, rolled: bool) {
+    if rolled {
+        session.sealed_segments += 1;
+        session.loaded_sealed += 1;
+    }
 }
 
 /// Rewrite the active file from a session's loaded window: meta plus every
@@ -1203,16 +1186,21 @@ fn append_row_rolling(
 /// rewrite. Returns the sealed count the rewritten file records.
 fn rewrite_active_from_window(active: &Path, session: &Session, meta: SessionMeta) -> Result<u32> {
     use std::io::Write;
-    let mut remaining_sealed = session
+    let remaining_sealed = session
         .sealed_segments
         .saturating_sub(session.loaded_sealed);
-    let mut base_seq = session.base_seq;
-    let recovered_legacy = legacy_recovery::reconcile_for_rewrite(
-        active,
-        session,
-        &mut remaining_sealed,
-        &mut base_seq,
-    )?;
+    let base_seq = session.base_seq;
+    // A handle that never saw a sealed segment must not overwrite a session
+    // that has rolled since it loaded: its window misses the sealed rows.
+    if session.sealed_segments == 0
+        && let Some(latest) = read_session_meta(active)
+        && latest.sealed_segments > 0
+    {
+        eyre::bail!(
+            "refusing to overwrite rolled session {} with a stale window",
+            session.key
+        );
+    }
     let mut meta = SessionMeta {
         sealed_segments: remaining_sealed,
         base_seq,
@@ -1250,15 +1238,6 @@ fn rewrite_active_from_window(active: &Path, session: &Session, meta: SessionMet
     if write_result.is_err() {
         let _ = std::fs::remove_file(&tmp_path);
         return write_result.map(|_| remaining_sealed);
-    }
-    if recovered_legacy {
-        warn!(
-            key = %session.key,
-            sealed_segments = remaining_sealed,
-            base_seq,
-            "recovered legacy frozen session metadata during rewrite"
-        );
-        legacy_recovery::record_frozen_state("rewrite", "recovered");
     }
     if session.loaded_sealed > 0 {
         // The rewritten meta already owns only `remaining_sealed` segments,
@@ -2653,7 +2632,7 @@ impl SessionManager {
         }
 
         let next_seq = self.get_or_create(key).await.next_seq();
-        let outcome = match self
+        let rolled = match self
             .append_to_disk(key, &message, next_seq, delivery_workspace)
             .await
         {
@@ -2665,7 +2644,7 @@ impl SessionManager {
         };
         let observer_root = self.data_dir();
         let session = self.get_or_create(key).await;
-        outcome.apply_to_session(session);
+        note_rolled(session, rolled);
         session.messages.push(message);
         session.updated_at = Utc::now();
         record_session_persist("committed");
@@ -3140,7 +3119,7 @@ impl SessionManager {
         message: &Message,
         next_seq: usize,
         _delivery_workspace: Option<DeliveryWorkspaceHandle>,
-    ) -> Result<legacy_recovery::AppendOutcome> {
+    ) -> Result<bool> {
         let path = self.session_write_path(key);
 
         // Prepare metadata outside spawn_blocking (needs cache access)
@@ -3183,7 +3162,7 @@ impl SessionManager {
                     &root,
                     workspace,
                     &message,
-                    outcome.committed_seq(next_seq),
+                    next_seq,
                 )
             {
                 warn!(%error, "file delivery committed without an editable source receipt");
@@ -3897,12 +3876,6 @@ fn persist_lock_for(key: &SessionKey) -> PersistLock {
 /// Mirror the latest watermark into the Weak lock index while the caller
 /// still owns the strong lock. A later handle can rebuild the mutex with this
 /// state instead of losing the fast path whenever the previous writer exits.
-fn committed_watermark_for(key: &SessionKey) -> Option<CommittedWatermark> {
-    let map = PERSIST_LOCK_MAP.get()?;
-    let guard = map.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    guard.get(&key.0).and_then(|entry| entry.watermark.clone())
-}
-
 fn persist_watermark_checkpoint(key: &SessionKey, watermark: Option<CommittedWatermark>) {
     let Some(map) = PERSIST_LOCK_MAP.get() else {
         return;
@@ -4575,15 +4548,15 @@ impl SessionHandle {
                 return Err(error);
             }
         };
-        let (outcome, file_stamp) = match self.append_to_disk(&message, next_seq).await {
+        let (rolled, file_stamp) = match self.append_to_disk(&message, next_seq).await {
             Ok(outcome) => outcome,
             Err(error) => {
                 record_session_persist("failed");
                 return Err(error);
             }
         };
-        let committed_seq = outcome.committed_seq(next_seq);
-        outcome.apply_to_session(&mut self.session);
+        let committed_seq = next_seq;
+        note_rolled(&mut self.session, rolled);
         self.session.messages.push(message.clone());
         self.session.updated_at = Utc::now();
         record_session_persist("committed");
@@ -4776,7 +4749,7 @@ impl SessionHandle {
         &self,
         message: &Message,
         next_seq: usize,
-    ) -> Result<(legacy_recovery::AppendOutcome, Option<ActiveFileStamp>)> {
+    ) -> Result<(bool, Option<ActiveFileStamp>)> {
         let path = self.session_path();
         let template = SessionMeta::from_session(&self.session);
         let key_str = self.session.key.0.clone();
