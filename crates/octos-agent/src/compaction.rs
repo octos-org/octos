@@ -784,11 +784,14 @@ pub fn llm_compaction_summary_with_budget(
             provider.chat(&request, &[], &config),
         ))
     });
-    let content = match response {
-        Ok(Ok(response)) => response
-            .content
-            .map(|content| content.trim().to_owned())
-            .filter(|content| !content.is_empty())?,
+    let (content, usage) = match response {
+        Ok(Ok(response)) => (
+            response
+                .content
+                .map(|content| content.trim().to_owned())
+                .filter(|content| !content.is_empty())?,
+            response.usage,
+        ),
         Ok(Err(error)) => {
             warn!(%error, "llm compaction summary failed; falling back to heuristic");
             return None;
@@ -804,6 +807,10 @@ pub fn llm_compaction_summary_with_budget(
     info!(
         compaction_path = "llm",
         summary_budget_tokens = budget_tokens,
+        input_tokens = usage.input_tokens,
+        output_tokens = usage.output_tokens,
+        cache_read_tokens = usage.cache_read_tokens,
+        cache_write_tokens = usage.cache_write_tokens,
         "context compaction summary generated"
     );
     let summary = format!("{content}{}", files_section(messages));
