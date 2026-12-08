@@ -47,7 +47,10 @@ impl LlmProvider for Script {
             reasoning_content: None,
             tool_calls: Vec::new(),
             stop_reason: StopReason::EndTurn,
-            usage: TokenUsage::default(),
+            usage: TokenUsage {
+                input_tokens: 7,
+                ..TokenUsage::default()
+            },
             provider_index: None,
         })
     }
@@ -379,6 +382,19 @@ async fn counts_usage_once_and_keeps_it_when_the_run_fails() {
     assert_eq!(out.messages.len(), 3);
 }
 
+/// Sums the input tokens reported to `after_turn`.
+#[derive(Default)]
+struct Spend(AtomicUsize);
+
+#[async_trait]
+impl Hook for Spend {
+    async fn after_turn(&self, turn: &Turn<'_>) -> TurnDecision {
+        self.0
+            .fetch_add(turn.usage.input_tokens as usize, Ordering::SeqCst);
+        TurnDecision::Natural
+    }
+}
+
 #[tokio::test]
 async fn the_summary_request_fits_the_budget_for_cjk_text() {
     let script = Script::new(vec![text("done")]);
@@ -388,6 +404,8 @@ async fn the_summary_request_fits_the_budget_for_cjk_text() {
         reserve_tokens: 1_000,
         keep_recent_tokens: 500,
     };
+    let spend = Arc::new(Spend::default());
+    agent.hooks.push(spend.clone());
     let filler = "压缩前的中文会话内容。".repeat(300);
     let mut session = vec![Message::system("sys")];
     for round in 0..12 {
@@ -410,4 +428,7 @@ async fn the_summary_request_fits_the_budget_for_cjk_text() {
         "summary request is {request_tokens} tokens"
     );
     assert!(session[1].content.contains("SUMMARY"));
+    // The summary call (7 input tokens) is billed to the turn it ran in.
+    assert_eq!(spend.0.load(Ordering::SeqCst), 7);
+    assert_eq!(out.usage.input_tokens, 7);
 }
