@@ -7,6 +7,7 @@
 //! consolidation trigger when PR-4 lands — and auto-releases on process
 //! exit or crash because the lock rides the open file descriptor.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -43,17 +44,33 @@ pub(crate) struct FileSnap {
     pub len: u64,
 }
 
+fn mtime_ms(modified: SystemTime) -> u64 {
+    modified
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
 impl FileSnap {
     fn of(path: &Path, modified: SystemTime, len: u64) -> Self {
         Self {
             path: path.to_path_buf(),
-            mtime_ms: modified
-                .duration_since(SystemTime::UNIX_EPOCH)
-                .map(|d| d.as_millis() as u64)
-                .unwrap_or(0),
+            mtime_ms: mtime_ms(modified),
             len,
         }
     }
+
+    fn matches(&self, file: &octos_bus::AnalysisFile) -> bool {
+        self.len == file.len && self.mtime_ms == mtime_ms(file.modified) && self.path == file.path
+    }
+}
+
+fn files_match_watermark(files: &[octos_bus::AnalysisFile], recorded: &[FileSnap]) -> bool {
+    files.len() == recorded.len()
+        && recorded
+            .iter()
+            .zip(files.iter())
+            .all(|(snap, file)| snap.matches(file))
 }
 
 /// Durable sweep state under `memory/refresh_state.json`, written ONLY by
@@ -458,8 +475,21 @@ pub(crate) async fn run_extraction_pass(
     // captures only into its own memory namespace: the profile-level sweep
     // must never read its transcript into the profile's memory.
     let peers_root = data_dir.join("peers");
-    let app_bound = |key: &octos_core::SessionKey| {
-        app_bound_filter.is_some_and(|filter| filter(&peers_root, key))
+    // Memoize per pass so no session is probed on disk more than once, and
+    // defer calls past pure in-memory filters (extracted_counts, failures,
+    // idle/age bounds, and watermark equality) so unchanged/ineligible
+    // sessions do zero peer-binding disk probes.
+    let mut app_bound_cache: HashMap<String, bool> = HashMap::new();
+    let mut app_bound = |key: &octos_core::SessionKey| -> bool {
+        let Some(filter) = app_bound_filter else {
+            return false;
+        };
+        if let Some(&cached) = app_bound_cache.get(&key.0) {
+            return cached;
+        }
+        let bound = filter(&peers_root, key);
+        app_bound_cache.insert(key.0.clone(), bound);
+        bound
     };
 
     let sessions = manager.list_for_analysis();
@@ -473,19 +503,17 @@ pub(crate) async fn run_extraction_pass(
     for session in &sessions {
         if session.internal
             || session.files.is_empty()
-            || app_bound(&session.key)
             || state.extracted_counts.contains_key(&session.key.0)
         {
             continue;
         }
-        let snaps: Vec<FileSnap> = session
-            .files
-            .iter()
-            .map(|f| FileSnap::of(&f.path, f.modified, f.len))
-            .collect();
-        if state.watermarks.get(&session.key.0) != Some(&snaps) {
+        let Some(recorded) = state.watermarks.get(&session.key.0) else {
+            continue;
+        };
+        if !files_match_watermark(&session.files, recorded) || app_bound(&session.key) {
             continue;
         }
+        let snaps = recorded.clone();
         if let Some(transcript) = manager.export_transcript(&session.key).await {
             // Pre-read snapshot rule: a turn appended DURING this read
             // would be stamped consumed without extraction.
@@ -514,7 +542,6 @@ pub(crate) async fn run_extraction_pass(
     for session in sessions {
         if session.internal
             || session.files.is_empty()
-            || app_bound(&session.key)
             || state
                 .failures
                 .get(&session.key.0)
@@ -532,14 +559,21 @@ pub(crate) async fn run_extraction_pass(
         if idle < knobs.min_idle || idle > knobs.max_session_age {
             continue;
         }
+        if state
+            .watermarks
+            .get(&session.key.0)
+            .is_some_and(|recorded| files_match_watermark(&session.files, recorded))
+        {
+            continue;
+        }
+        if app_bound(&session.key) {
+            continue;
+        }
         let snaps: Vec<FileSnap> = session
             .files
             .iter()
             .map(|f| FileSnap::of(&f.path, f.modified, f.len))
             .collect();
-        if state.watermarks.get(&session.key.0) == Some(&snaps) {
-            continue;
-        }
         candidates.push((session, snaps, newest));
     }
     report.candidates = candidates.len();
