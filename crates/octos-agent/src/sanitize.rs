@@ -25,85 +25,10 @@ static DATA_URI_RE: LazyLock<Regex> =
 /// Long hex strings (64+ contiguous hex chars, e.g. SHA-256, SHA-512, raw keys).
 static HEX_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[0-9a-fA-F]{64,}").unwrap());
 
-// ---------------------------------------------------------------------------
-// Credential patterns
-// ---------------------------------------------------------------------------
-
-/// OpenAI API keys: `sk-` followed by 20+ alphanumeric/dash chars.
-static OPENAI_KEY_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"sk-[A-Za-z0-9_-]{20,}").unwrap());
-
-/// Anthropic API keys: `sk-ant-` prefix.
-static ANTHROPIC_KEY_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"sk-ant-[A-Za-z0-9_-]{20,}").unwrap());
-
-/// AWS access key IDs: `AKIA` followed by 16 uppercase alphanumeric chars.
-static AWS_KEY_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"AKIA[0-9A-Z]{16}").unwrap());
-
-/// GitHub tokens: `ghp_`, `gho_`, `ghs_`, `ghr_`, `github_pat_` prefixes.
-static GITHUB_TOKEN_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?:ghp_|gho_|ghs_|ghr_|github_pat_)[A-Za-z0-9_]{20,}").unwrap());
-
-/// GitLab personal access tokens: `glpat-` prefix.
-static GITLAB_TOKEN_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"glpat-[A-Za-z0-9_-]{20,}").unwrap());
-
-/// Bearer tokens in HTTP headers.
-static BEARER_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"Bearer\s+[A-Za-z0-9_.+/=-]{20,}").unwrap());
-
-/// Generic secret assignments: `password|secret|token|api_key = "..."` or `= '...'`.
-static SECRET_ASSIGN_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
-        r#"(?i)(?:password|secret|api_key|apikey|access_token|auth_token|private_key)\s*[=:]\s*["']?[A-Za-z0-9_.+/=-]{8,}["']?"#,
-    )
-    .unwrap()
-});
-
-/// Bare hex values under key-like names (`ADMIN_TOKEN=<64hex>`, `"api_key": "<64hex>"`).
-/// Scoped by name so file-content tools still see checksums verbatim.
-static KEY_NAMED_HEX_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
-        r#"(?i)[a-z0-9_-]*(?:token|secret|password|api_?key|private_?key|encryption_?key|signing_?key)[a-z0-9_-]*["']?\s*[=:]\s*["']?[0-9a-f]{64,}["']?"#,
-    )
-    .unwrap()
-});
-
-/// Redact a credential match, preserving the first 4 visible characters for context.
-fn redact_credential(m: &regex::Match<'_>) -> String {
-    let text = m.as_str();
-    let prefix: String = text.chars().take(4).collect();
-    format!("{prefix}...[credential-redacted]")
-}
-
-/// Scrub known credential patterns from text.
+/// Credentials are scrubbed by the shared core redactor, the one the UI
+/// ledger also uses, so the model context and every store apply one rule set.
 fn scrub_credentials(input: &str) -> Cow<'_, str> {
-    // Order matters: more specific patterns first to avoid partial matches.
-    let result = ANTHROPIC_KEY_RE.replace_all(input, |caps: &regex::Captures<'_>| {
-        redact_credential(&caps.get(0).unwrap())
-    });
-    let result = OPENAI_KEY_RE.replace_all(&result, |caps: &regex::Captures<'_>| {
-        redact_credential(&caps.get(0).unwrap())
-    });
-    let result = AWS_KEY_RE.replace_all(&result, |caps: &regex::Captures<'_>| {
-        redact_credential(&caps.get(0).unwrap())
-    });
-    let result = GITHUB_TOKEN_RE.replace_all(&result, |caps: &regex::Captures<'_>| {
-        redact_credential(&caps.get(0).unwrap())
-    });
-    let result = GITLAB_TOKEN_RE.replace_all(&result, |caps: &regex::Captures<'_>| {
-        redact_credential(&caps.get(0).unwrap())
-    });
-    let result = BEARER_RE.replace_all(&result, |caps: &regex::Captures<'_>| {
-        redact_credential(&caps.get(0).unwrap())
-    });
-    let result = KEY_NAMED_HEX_RE.replace_all(&result, |caps: &regex::Captures<'_>| {
-        redact_credential(&caps.get(0).unwrap())
-    });
-    let result = SECRET_ASSIGN_RE.replace_all(&result, |caps: &regex::Captures<'_>| {
-        redact_credential(&caps.get(0).unwrap())
-    });
-    Cow::Owned(result.into_owned())
+    octos_core::secret_redaction::redact_secrets_in_text(input)
 }
 
 /// Sanitize tool output by stripping base64 data URIs, long hex strings,
