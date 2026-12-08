@@ -5,11 +5,13 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use octos_core::resource_rules::{Decision, Operation, Selector};
+use octos_ui_protocol::notifications::EventKind;
 use octos_ui_protocol::ui_protocol::{
     ApprovalDecision, ApprovalId, ApprovalRequestedEvent, TurnId, UiProtocolCapabilities, WorkMode,
 };
 
 use super::super::*;
+use crate::api::notification_events::SessionNotificationEvent;
 use crate::runtime::remote_forge::{
     CreatePrRequest, PrStatusRequest, create_pull_request, get_pull_request_status,
 };
@@ -243,6 +245,21 @@ async fn require_write_approval(
             "Approval prompt unavailable",
         ));
     }
+    notify_remote_event(
+        st,
+        op,
+        target.data_dir,
+        target.parent_root,
+        SessionNotificationEvent {
+            kind: EventKind::ApprovalRequested,
+            occurrence_id: approval_id.0.to_string(),
+            approval_id: Some(approval_id.0.to_string()),
+            turn_id: Some(turn_id.0),
+            expires_at: Some(
+                Utc::now() + chrono::TimeDelta::seconds(APPROVAL_TIMEOUT.as_secs() as i64),
+            ),
+        },
+    );
     let decision = tokio::time::timeout(APPROVAL_TIMEOUT, rx)
         .await
         .ok()
@@ -254,6 +271,25 @@ async fn require_write_approval(
         ApprovalDecision::Deny | ApprovalDecision::Unknown(_) => {
             Err(err(-32003, "approval_denied", "Remote operation denied"))
         }
+    }
+}
+
+fn notify_remote_event(
+    st: &AppState,
+    op: &OpenedStore,
+    data_dir: &Path,
+    parent_root: &Path,
+    event: SessionNotificationEvent,
+) {
+    if let Err(error) = op.ledger.notifications.record_session_event(
+        st,
+        &op.profile,
+        data_dir,
+        &op.wire_id,
+        Some(parent_root),
+        event,
+    ) {
+        tracing::warn!(%error, session = %op.wire_id.0, "failed to record remote PR notification");
     }
 }
 
@@ -414,6 +450,19 @@ pub(in super::super) async fn dispatch(
                     .await
                     .map_err(|e| RpcError::internal_error(format!("push task failed: {e}")))?
                     .map_err(|m| err(-32004, "push_failed", m))?;
+            notify_remote_event(
+                st,
+                &op,
+                &rt.data_dir,
+                &parent_root,
+                SessionNotificationEvent {
+                    kind: EventKind::RemotePushed,
+                    occurrence_id: format!("push:{}:{}:{}", res.remote, res.branch, res.head_sha),
+                    approval_id: None,
+                    turn_id: None,
+                    expires_at: None,
+                },
+            );
             Ok(json!({
                 "status": "ok",
                 "remote": res.remote,
@@ -477,12 +526,14 @@ pub(in super::super) async fn dispatch(
                 },
             )
             .await?;
+            let owner = parsed.owner;
+            let repo = parsed.repo;
             let pr = create_pull_request(
                 &CreatePrRequest {
                     forge,
                     api_base_url: api_base,
-                    owner: parsed.owner,
-                    repo: parsed.repo,
+                    owner: owner.clone(),
+                    repo: repo.clone(),
                     head,
                     base,
                     title,
@@ -494,6 +545,19 @@ pub(in super::super) async fn dispatch(
             )
             .await
             .map_err(|m| err(-32004, "pr_create_failed", m))?;
+            notify_remote_event(
+                st,
+                &op,
+                &rt.data_dir,
+                &parent_root,
+                SessionNotificationEvent {
+                    kind: EventKind::PullRequestCreated,
+                    occurrence_id: format!("pr:{}:{owner}/{repo}#{}", pr.forge.as_str(), pr.number),
+                    approval_id: None,
+                    turn_id: None,
+                    expires_at: None,
+                },
+            );
             Ok(json!({ "status": "ok", "pr": pr, "approval": approval }))
         }
         "session/remote/pr/status" => {
@@ -504,12 +568,14 @@ pub(in super::super) async fn dispatch(
                     None => current_branch(&repo_root).ok(),
                 },
             };
+            let owner = parsed.owner;
+            let repo = parsed.repo;
             let res = get_pull_request_status(
                 &PrStatusRequest {
                     forge,
                     api_base_url: api_base,
-                    owner: parsed.owner,
-                    repo: parsed.repo,
+                    owner: owner.clone(),
+                    repo: repo.clone(),
                     pr_number: p.pr_number,
                     head_branch,
                 },
@@ -518,6 +584,38 @@ pub(in super::super) async fn dispatch(
             )
             .await
             .map_err(|m| err(-32004, "pr_status_failed", m))?;
+            if let Some(pr) = &res.pr {
+                let kind = match res.checks.state.as_str() {
+                    "passing" => Some(EventKind::PullRequestChecksPassed),
+                    "failing" => Some(EventKind::PullRequestChecksFailed),
+                    _ => None,
+                };
+                if let Some(kind) = kind {
+                    let rev = if pr.head_sha.is_empty() {
+                        pr.head.as_str()
+                    } else {
+                        pr.head_sha.as_str()
+                    };
+                    notify_remote_event(
+                        st,
+                        &op,
+                        &rt.data_dir,
+                        &parent_root,
+                        SessionNotificationEvent {
+                            kind,
+                            occurrence_id: format!(
+                                "ci:{}:{owner}/{repo}#{}:{rev}:{}",
+                                pr.forge.as_str(),
+                                pr.number,
+                                res.checks.state
+                            ),
+                            approval_id: None,
+                            turn_id: None,
+                            expires_at: None,
+                        },
+                    );
+                }
+            }
             Ok(json!({ "status": "ok", "pr": res.pr, "checks": res.checks }))
         }
         other => Err(RpcError::method_not_found(other)),
