@@ -531,6 +531,10 @@ impl Agent {
         };
         self.prepare_prompt_with_context_manager(messages, phase, iteration);
         let output = self.take_compaction_output();
+        let u = &output.usage;
+        // Most iterations compact nothing; a zero record must not mark the turn priced.
+        let spent =
+            u.input_tokens + u.output_tokens + u.cache_read_tokens + u.cache_write_tokens > 0;
         let usage = octos_core::TokenUsage {
             input_tokens: output.usage.input_tokens,
             output_tokens: output.usage.output_tokens,
@@ -538,17 +542,19 @@ impl Agent {
             cache_read_tokens: output.usage.cache_read_tokens,
             cache_write_tokens: output.usage.cache_write_tokens,
         };
-        turn.record_usage(
-            &usage,
-            tracker,
-            self.response_usage_cost(
-                usage.input_tokens,
-                usage.output_tokens,
-                usage.cache_read_tokens,
-                usage.cache_write_tokens,
-                None,
-            ),
-        );
+        if spent {
+            turn.record_usage(
+                &usage,
+                tracker,
+                self.response_usage_cost(
+                    usage.input_tokens,
+                    usage.output_tokens,
+                    usage.cache_read_tokens,
+                    usage.cache_write_tokens,
+                    None,
+                ),
+            );
+        }
         if let Some(summary) = output.summary {
             self.save_conversation_episode(summary).await;
         }
