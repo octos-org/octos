@@ -426,10 +426,10 @@ fn replace_secret(account: &str, secret: &str) -> Result<Option<String>> {
     Ok(previous)
 }
 
-/// #2234/45c — injectable profile-save seam (issue Tests requested:
-/// "Profile-save failure rolls back the newly stored secret"). Production
-/// passes the direct store save; tests inject a failing closure to pin the
-/// rollback without touching the real profile store.
+/// Store `name` in the keychain and point every referencing profile (or the
+/// one `profile_id` names) at it. A profile-save failure rolls back that
+/// account's newly stored secret (#2234/45c), except a shared key that an
+/// earlier successful save already references, which is kept.
 fn set_key(name: &str, value: Option<String>, profile_id: Option<&str>) -> Result<()> {
     let store = open_profile_store()?;
     // Get the secret value: from argument or interactive prompt

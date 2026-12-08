@@ -491,6 +491,9 @@ impl CacheCommand {
                 "slot": slot.path,
                 "target": slot.target_dir,
                 "release": release_cmd,
+                // The pid recorded in `holder.json` — whose liveness keeps the
+                // slot held (#6 truth model). Mirrored here so scripts can
+                // assert the holder they expect.
                 "pid": pid,
             });
             println!("{}", serde_json::to_string_pretty(&payload)?);

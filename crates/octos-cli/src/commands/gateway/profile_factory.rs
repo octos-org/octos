@@ -84,7 +84,7 @@ pub(crate) fn build_llm_stack(
     } else {
         let mut providers: Vec<Arc<dyn LlmProvider>> =
             vec![Arc::new(RetryProvider::new(base_provider))];
-        let mut costs: Vec<f64> = vec![0.0];
+        let mut costs: Vec<f64> = vec![0.0]; // primary cost unknown
         for fallback in &config.fallback_models {
             let provider =
                 crate::qos_catalog::create_fallback_provider(config, &provider_name, fallback)

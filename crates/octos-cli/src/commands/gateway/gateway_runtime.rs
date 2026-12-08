@@ -838,7 +838,6 @@ impl GatewayRuntime {
                 );
                 tools.inject_tool_config(tool_config.clone());
                 if !profile_search_keys.is_empty() {
-                    // Memory bank tools
                     tools.register(
                         octos_agent::WebSearchTool::new()
                             .with_config(tool_config.clone())
