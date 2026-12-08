@@ -16,6 +16,7 @@ struct Params {
 
 pub(super) async fn list(
     state: &Arc<AppState>,
+    identity: Option<&AuthIdentity>,
     request: &RpcRequest<Value>,
     connection_profile_id: Option<&str>,
 ) -> Result<Value, RpcError> {
@@ -84,7 +85,8 @@ pub(super) async fn list(
         for root in &roots {
             let canonical = match dunce::canonicalize(root) {
                 Ok(p)
-                    if validate_session_workspace_allowed(state, Some(&profile.id), &p).is_ok() =>
+                    if validate_session_workspace_allowed(state, Some(&profile.id), &p).is_ok()
+                        && super::team_scope::can_read_team_path(state, identity, &p) =>
                 {
                     p
                 }

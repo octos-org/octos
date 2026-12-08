@@ -29,9 +29,6 @@ pub fn authorize_ui_command(
     profile_hint: Option<&str>,
     command: &UiCommand,
 ) -> Result<(), RpcError> {
-    if state.team_workspaces.is_none() {
-        return Ok(());
-    }
     let check_key = |sid: &SessionKey, action: TeamAction| {
         authorize_session_workspace(state, identity, profile_hint, sid, action).map(|_| ())
     };
@@ -80,6 +77,50 @@ pub fn authorize_ui_command(
         }
         _ => Ok(()),
     }
+}
+
+/// Centralized team-workspace guard for raw AppUI JSON-RPC methods that bypass
+/// `UiCommand` dispatch (e.g. `turn/steer`, `session/compact`, `edit/save`,
+/// `instructions/*`, `snapshot/*`, `goal/*`, `loop/*`, `monitor/*`).
+pub fn authorize_raw_rpc(
+    state: &AppState,
+    identity: Option<&AuthIdentity>,
+    profile_hint: Option<&str>,
+    method: &str,
+    params: &serde_json::Value,
+) -> Result<(), RpcError> {
+    if method.starts_with("team/") {
+        return Ok(());
+    }
+    let read_only = matches!(
+        method,
+        "session/status/read"
+            | "session/history/list"
+            | "session/history/search"
+            | "edit/open"
+            | "instructions/read"
+            | "workspace/diff"
+            | "snapshot/list"
+            | "snapshot/get"
+            | "goal/status"
+            | "goal/list"
+            | "loop/list"
+            | "monitor/list"
+    );
+    let action = if read_only {
+        TeamAction::Read
+    } else {
+        TeamAction::Write
+    };
+    if let Some(sid) = params.get("session_id").and_then(|v| v.as_str()) {
+        authorize_session_workspace(state, identity, profile_hint, &session_key(sid), action)?;
+    }
+    for key in ["path", "cwd", "workspace", "workspace_root"] {
+        if let Some(raw) = params.get(key).and_then(|v| v.as_str()) {
+            authorize_path(state, identity, Path::new(raw), action)?;
+        }
+    }
+    Ok(())
 }
 
 /// Authorize a queued continuation or scheduled job execution for `(profile_id, session_id)`

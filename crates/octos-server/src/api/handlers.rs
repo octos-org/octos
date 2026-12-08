@@ -1534,6 +1534,9 @@ async fn session_messages_response(
     {
         return response;
     }
+    if let Some(resp) = super::team_scope::deny_personal_session_http(&state, identity_ref, &id) {
+        return resp;
+    }
 
     // M11-F per-profile SessionManager lookup. The WS turn handler
     // (`run_standalone_turn`) writes session history through
@@ -1725,6 +1728,9 @@ async fn session_status_response(
     topic: Option<String>,
 ) -> Response {
     let identity_ref = identity.as_ref();
+    if let Some(resp) = super::team_scope::deny_personal_session_http(&state, identity_ref, &id) {
+        return resp;
+    }
     // Proxy to gateway (session actors live there).
     // #995 follow-up — authorize routed profile against identity
     // before walking the gateway. Pre-fix the gateway routing read the
@@ -1755,6 +1761,9 @@ async fn session_tasks_response(
     topic: Option<String>,
 ) -> Response {
     let identity_ref = identity.as_ref();
+    if let Some(resp) = super::team_scope::deny_personal_session_http(&state, identity_ref, &id) {
+        return resp;
+    }
     // Proxy to gateway (task supervisor lives there).
     // #995 follow-up — authorize routed profile against identity.
     let api_port = match resolve_api_port_authorized(&state, &headers, identity_ref).await {
@@ -2060,6 +2069,9 @@ async fn session_files_response(
     if let Err(response) = authorized_routed_profile_id_from_headers(&state, &headers, identity_ref)
     {
         return response;
+    }
+    if let Some(resp) = super::team_scope::deny_personal_session_http(&state, identity_ref, &id) {
+        return resp;
     }
 
     let data_dir = match resolve_file_access_data_dir(&state, &headers, identity_ref).await {
@@ -2595,6 +2607,9 @@ async fn session_workspace_contract_response(
     if let Err(response) = authorized_routed_profile_id_from_headers(&state, &headers, identity_ref)
     {
         return response;
+    }
+    if let Some(resp) = super::team_scope::deny_personal_session_http(&state, identity_ref, &id) {
+        return resp;
     }
 
     let data_dir = match resolve_file_access_data_dir(&state, &headers, identity_ref).await {

@@ -137,18 +137,53 @@ pub fn is_reserved_team_data_dir(state: &AppState, candidate: &str) -> bool {
     is_team_storage_path(&base, &resolved)
 }
 
-pub fn allow_http_file(
+pub fn is_team_session(
     state: &AppState,
     identity: Option<&AuthIdentity>,
-    path: &Path,
-    write: bool,
+    profile_id: Option<&str>,
+    session_id: &SessionKey,
 ) -> bool {
-    let action = if write {
-        TeamAction::Write
-    } else {
-        TeamAction::Download
+    let Some(root) = resolve_session_root(state, identity, profile_id, session_id) else {
+        return false;
     };
-    authorize_path(state, identity, path, action).is_ok()
+    state
+        .team_workspaces
+        .as_ref()
+        .is_some_and(|t| t.store().workspace_for_path(&root).is_some())
+        || data_dir_hint(state).is_some_and(|dir| is_team_storage_path(&dir, &root))
+}
+
+pub fn deny_personal_session_http(
+    state: &AppState,
+    identity: Option<&AuthIdentity>,
+    session_id: &str,
+) -> Option<Response> {
+    if is_team_session(state, identity, None, &SessionKey(session_id.to_owned())) {
+        return Some(
+            (
+                StatusCode::FORBIDDEN,
+                axum::Json(json!({"error":"shared team sessions require team workspace routes"})),
+            )
+                .into_response(),
+        );
+    }
+    None
+}
+
+pub fn allow_http_file(
+    state: &AppState,
+    _identity: Option<&AuthIdentity>,
+    path: &Path,
+    _write: bool,
+) -> bool {
+    // Personal HTTP file routes must never serve or mutate shared team storage;
+    // team workspace files go exclusively through `/api/team/*` and `team/workspace/file/*`.
+    let in_team = state
+        .team_workspaces
+        .as_ref()
+        .is_some_and(|t| t.store().workspace_for_path(path).is_some())
+        || data_dir_hint(state).is_some_and(|dir| is_team_storage_path(&dir, path));
+    !in_team
 }
 
 pub fn authorize_path(
