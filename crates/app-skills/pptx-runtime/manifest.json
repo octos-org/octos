@@ -8,7 +8,7 @@
   "tools": [
     {
       "name": "pptx_tool",
-      "description": "Build/edit editable PPTX, render slides, inspect layout, enforce native QA gates, propose text fit, and build compact JPEG review_sheet contact/comparison sheets returned directly in model_media. No Python, Node, ImageMagick or LibreOffice. `cycle` automatically attaches a compact [design|render] review-overview.jpg; use `review_sheet` (with .jpg output and normalized 0..1 boxes) to inspect multiple slides or suspect regions in one call. Standalone top-level `crop` is disabled; bundle mechanical steps with `operations`. Success does not approve design. `check` lists every native problem of a cycle in one bounded response; the older page_* / evidence_* / assembly_review_submit / source_copy_review / review_merge action names are aliases of `check`.",
+      "description": "Build/edit editable PPTX, render slides, inspect layout, enforce native QA gates, propose text fit, and build compact JPEG review_sheet contact/comparison sheets returned directly in model_media. No Python, Node, ImageMagick or LibreOffice. `cycle` automatically attaches a compact [design|render] review-overview.jpg; use `review_sheet` (with .jpg output and normalized 0..1 boxes) to inspect multiple slides or suspect regions in one call. Standalone top-level `crop` is disabled; bundle mechanical steps with `operations`. Success does not approve design. `check` lists every native problem of a cycle in one bounded response; the older page_* / evidence_* / review_* / assembly_review_submit / source_copy_review / compare action names are aliases of `check`.",
       "concurrency_class": "exclusive",
       "input_schema": {
         "type": "object",
@@ -99,18 +99,6 @@
             "type": "string",
             "description": "Page ID string within the deck spec (e.g. 'p01', 'p17')."
           },
-          "check_renderer": {
-            "type": "boolean",
-            "description": "doctor: exercise picture scaling and check the rendered pixels."
-          },
-          "probe_fixture_output": {
-            "type": "string",
-            "description": "doctor: write the synthetic probe PPTX to a new workspace path."
-          },
-          "probe_render_receipt": {
-            "type": "string",
-            "description": "doctor: check an existing same-engine render of the probe at width 320."
-          },
           "output_page": {
             "type": "string",
             "description": "patch: emit only this page's source JSON at output. Every edit and artwork update must target this page. All source JSON is bound and structurally validated; only the selected page's assets are checked. Assemble the page into a root spec and run a full build to check every page's assets."
@@ -122,35 +110,7 @@
           },
           "cycle": {
             "type": "string",
-            "description": "Path to existing cycle.json (required by raster_overlap, review_pack, review_view)."
-          },
-          "pack": {
-            "type": "string",
-            "description": "review_submit: immutable review_pack report.json that supplied the review_id."
-          },
-          "observations": {
-            "type": "string",
-            "description": "review_submit: review_id and object_reviews JSON path. For assembly_review_submit: independent per-page final observations JSON path; help topic assembly_review_submit gives the schema."
-          },
-          "previous_cycle": {
-            "type": "string",
-            "description": "For review_pack: the bound cycle before the revision. Creates matched before/current crops and finding changes."
-          },
-          "pages": {
-            "type": "array",
-            "items": {
-              "type": "string"
-            },
-            "description": "review_pack: select source page IDs. Omit on a multi-page cycle to get a lightweight plan of per-page requests; final review must cover every page."
-          },
-          "page_numbers": {
-            "type": "array",
-            "items": {
-              "type": "integer",
-              "minimum": 1
-            },
-            "minItems": 1,
-            "description": "For review_pack: 1-based display page numbers in this exact cycle. Use instead of pages when the user names slide numbers. Returns the authoritative page_number/page_id/render map."
+            "description": "Path to existing cycle.json (required by check, qa_check and raster_overlap)."
           },
           "ink_align": {
             "type": "string",
@@ -336,63 +296,9 @@
             "minimum": 1,
             "description": "fit: line limit applied even without frame overflow. Explicit newlines are preserved."
           },
-          "before": {
-            "type": "string"
-          },
           "inspection": {
             "type": "string",
             "description": "Optional compare_cycle: current inspect report created from this bound cycle, with canvas coordinate provenance."
-          },
-          "labels": {
-            "type": "array",
-            "description": "Optional standalone whole-page compare label hints: id, text, box in render pixels, font_px, rotation. cycle derives these and isolated ink automatically.",
-            "items": {
-              "type": "object"
-            }
-          },
-          "after": {
-            "type": "string"
-          },
-          "background": {
-            "type": "string",
-            "description": "Optional compare mode: blank artwork corresponding to the actual render. Produces contextual design/blank/render crops and background-subtracted signals."
-          },
-          "tolerance": {
-            "type": "integer",
-            "minimum": 0,
-            "maximum": 8,
-            "description": "Pixel neighborhood tolerance for background-subtracted compare; not a quality threshold."
-          },
-          "regions": {
-            "type": "array",
-            "minItems": 1,
-            "maxItems": 64,
-            "description": "For compare: measure multiple named rectangles in the original before and after images in one call, with a common origin and scale. Returns RGB means and absolute errors. Can save a JSON receipt.",
-            "items": {
-              "type": "object",
-              "required": [
-                "id",
-                "box"
-              ],
-              "properties": {
-                "id": {
-                  "type": "string"
-                },
-                "box": {
-                  "type": "array",
-                  "minItems": 4,
-                  "maxItems": 4,
-                  "items": {
-                    "type": "integer",
-                    "minimum": 0
-                  },
-                  "description": "x, y, width, height in source pixels"
-                }
-              }
-            }
-          },
-          "threshold": {
-            "type": "integer"
           },
           "box": {
             "type": "array",
@@ -422,25 +328,14 @@
               "type": "string"
             }
           },
-          "comparisons": {
-            "type": "string",
-            "description": "For review_pack: whole-page comparison manifest from compare_cycle for a legacy cycle."
-          },
           "reuse_comparisons": {
             "type": "string",
             "description": "For cycle/compare_cycle: previous comparison manifest; reuse only unchanged reference/blank/render bytes."
-          },
-          "previous_review": {
-            "type": "string",
-            "description": "assembly_review_submit: previous verdict SHA-256 when revising an existing verdict."
           },
           "topic": {
             "type": "string",
             "enum": [
               "review",
-              "review_preview",
-              "review_pack",
-              "review_submit",
               "patch",
               "batch"
             ],
@@ -460,19 +355,6 @@
               "type": "string"
             },
             "description": "For action=operations: workspace image paths to attach directly to this tool response so no separate read_file call is needed."
-          },
-          "index": {
-            "type": "string",
-            "description": "review_view: view-index.json from review_pack."
-          },
-          "groups": {
-            "type": "array",
-            "minItems": 1,
-            "items": {
-              "type": "integer",
-              "minimum": 0
-            },
-            "description": "review_view: selected zero-based reading-group indexes; returns actual pixels plus measurements."
           },
           "receipt": {
             "type": "string",
@@ -509,10 +391,6 @@
             ],
             "description": "crop: verified prior receipt binding; reuse only matching input bytes, algorithm and viewport. No visual verdict is reused."
           },
-          "all_pages": {
-            "type": "boolean",
-            "description": "review_pack: explicitly opt into one combined pack. By default an unscoped multi-page cycle returns a lightweight page request plan without generating crops."
-          },
           "items": {
             "type": "array",
             "items": {},
@@ -532,17 +410,11 @@
           },
           "attach": {
             "type": "boolean",
-            "description": "For review_sheet (default true) and compare (default false): attach output image directly in model_media."
+            "description": "For review_sheet (default true): attach output image directly in model_media."
           },
           "attach_preview": {
             "type": "boolean",
             "description": "For cycle (default true): attach auto-generated compact review-overview.jpg directly in model_media."
-          },
-          "max_width": {
-            "type": "integer",
-            "minimum": 160,
-            "maximum": 4096,
-            "description": "For compare: optional maximum width in pixels for the 3-panel comparison output."
           }
         }
       },

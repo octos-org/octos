@@ -667,62 +667,6 @@ pub(crate) fn measure_ink(
         json!({"status":if count==0{"no_visible_ink"}else{"measured"},"bounds":bounds,"pixels":count,"pixels_per_point":px_per_pt,"outside_frame_pixels":outside_frame,"outside_owner_pixels":owner.map(|_|outside),"forbidden_hits":forbidden_hits.iter().enumerate().map(|(i,n)|json!({"region_index":i,"pixels":n})).collect::<Vec<_>>(),"artwork_contact":artwork.map(|a|contact.finish(a)).unwrap_or_else(||json!({"status":"unknown","reason":"actual derived-blank raster not provided"})),"clipped_by_measurement_window":count>0&&(minx==0||miny==0||maxx+1==img.width||maxy+1==img.height),"method":"isolated native glyph render with optional independently sampled actual blank artwork edges; composite visibility is checked separately"}),
     )
 }
-pub fn compare(ctx: &Context, r: &Value) -> Result<Value> {
-    if r.get("regions").is_some() {
-        return crate::region_comparison::compare(ctx, r);
-    }
-    if r.get("background").is_some() {
-        return crate::visual_diff::compare(ctx, r);
-    }
-    let a_path = ctx.path(string(r, "before")?)?;
-    let b_path = ctx.path(string(r, "after")?)?;
-    let a = load_image(ctx, &a_path)?.to_rgb8();
-    let b_raw = load_image(ctx, &b_path)?.to_rgb8();
-    let b = crate::visual_diff::normalize(b_raw, a.dimensions())?;
-    let threshold = r["threshold"].as_u64().unwrap_or(8);
-    ensure!(threshold <= 255, "threshold must be 0..255");
-    let mut diff = image::RgbImage::new(a.width(), a.height());
-    let mut changed = 0u64;
-    let mut total = 0u64;
-    for ((pa, pb), out) in a.pixels().zip(b.pixels()).zip(diff.pixels_mut()) {
-        let delta = [
-            pa[0].abs_diff(pb[0]),
-            pa[1].abs_diff(pb[1]),
-            pa[2].abs_diff(pb[2]),
-        ];
-        total += delta.iter().map(|x| u64::from(*x)).sum::<u64>();
-        if delta.iter().any(|x| u64::from(*x) > threshold) {
-            changed += 1;
-            *out = image::Rgb([220, 35, 70]);
-        } else {
-            *out = image::Rgb([245, 245, 245]);
-        }
-    }
-    let mut panel = image::RgbImage::new(a.width() * 3, a.height());
-    image::imageops::replace(&mut panel, &a, 0, 0);
-    image::imageops::replace(&mut panel, &b, i64::from(a.width()), 0);
-    image::imageops::replace(&mut panel, &diff, i64::from(a.width()) * 2, 0);
-    if let Some(max_w) = r["max_width"].as_u64() {
-        let max_w = u32::try_from(max_w).unwrap_or(u32::MAX);
-        if max_w >= 160 && panel.width() > max_w {
-            panel = scale_to_width(&panel, max_w);
-        }
-    }
-    let output = save_image(
-        ctx,
-        string(r, "output")?,
-        image::DynamicImage::ImageRgb8(panel),
-    )?;
-    let panel_binding = ctx.binding(&output)?;
-    let media = if r["attach"].as_bool() == Some(true) {
-        vec![panel_binding["path"].clone()]
-    } else {
-        vec![]
-    };
-    Ok(
-        json!({"before":ctx.binding(a_path)?,"after":ctx.binding(b_path)?,"panel":panel_binding,"changed_pixels":changed,"mean_channel_error":total as f64/(a.width()as f64*a.height()as f64*3.),"model_media":media,"quality_approved":false,"note":"Pixel change does not establish improvement. Panel: before, after, difference."}),
-    )
-}
 /// A source can have a PNG filename and a JPEG payload. Inspect the header
 /// without allocating a decoded page when only pixel dimensions are needed.
 pub(crate) fn image_dimensions(path: &Path) -> Result<(u32, u32)> {
@@ -746,47 +690,6 @@ pub(crate) fn decode_image(data: &[u8]) -> Result<image::DynamicImage> {
     Ok(image::load_from_memory(data)?)
 }
 
-/// Produce a whole-page view for the host's 5 MiB image reader. The binding
-/// identifies the exact bytes decoded, including when the input changes later.
-pub fn review_preview(ctx: &Context, r: &Value) -> Result<Value> {
-    let source = ctx.path(string(r, "input")?)?;
-    let output = ctx.path(string(r, "output")?)?;
-    ensure!(
-        source != output && output.extension().is_some_and(|ext| ext == "png"),
-        "choose a separate PNG destination for the review view"
-    );
-    let data = ctx.read(&source)?;
-    let image = decode_image(&data)?;
-    let source_size = [image.width(), image.height()];
-    let view = if image.width().max(image.height()) > 1024 {
-        image.thumbnail(1024, 1024)
-    } else {
-        image
-    };
-    let dimensions = [view.width(), view.height()];
-    let mut encoded = Cursor::new(Vec::new());
-    image::DynamicImage::ImageRgba8(view.to_rgba8())
-        .write_to(&mut encoded, image::ImageFormat::Png)?;
-    let bytes = encoded.into_inner();
-    ensure!(
-        bytes.len() <= 5 * 1024 * 1024,
-        "review view exceeds host image limit"
-    );
-    match ctx.write_new(&output, &bytes) {
-        Ok(_) => (),
-        Err(_) if output.is_file() => ensure!(
-            ctx.read(&output)? == bytes,
-            "review view destination contains other bytes"
-        ),
-        Err(error) => return Err(error),
-    }
-    let preview = ctx.binding(&output)?;
-    Ok(
-        json!({"input":{"path":source.strip_prefix(&ctx.root)?.to_str().context("non-UTF8 source")?,
-        "sha256":crate::fs::digest(&data)}, "source_size":source_size, "preview":preview,
-        "dimensions":dimensions, "model_media":[preview["path"]], "quality_approved":false}),
-    )
-}
 pub fn save_image(
     ctx: &Context,
     path: impl AsRef<Path>,

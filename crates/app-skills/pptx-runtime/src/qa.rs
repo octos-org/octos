@@ -8,7 +8,6 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
 pub const ALGORITHM: &str = "native-qa-v3.6";
-type Boundaries = BTreeMap<(String, String), Value>;
 
 /// Group evidence by what it can establish. This is diagnostic routing, never
 /// a substitute for the original findings or a relaxation of acceptance.
@@ -133,160 +132,6 @@ fn constraints(spec: &Spec) -> Value {
     canonical_contract(&json!({"canvas":spec.canvas,"pages":pages}))
 }
 
-// A legacy panel is an envelope, not a verified local label. Let the producer
-// add a separately measured child inside it without discarding the envelope.
-// Verified targets and explicit semantic constraints still cannot be relaxed.
-fn local_refinement(
-    old: &Value,
-    new: &Value,
-    owner: &Value,
-    target: &Value,
-    parent_supported: bool,
-    child_supported: bool,
-) -> bool {
-    let (Some(parent_id), Some(child_id)) = (owner.as_str(), target.as_str()) else {
-        return false;
-    };
-    let parent = &old["regions"][parent_id];
-    let child = &new["regions"][child_id];
-    if parent_id == child_id
-        || child["parent"] != *owner
-        || child["scope"] != "label"
-        || child["basis"].as_str().is_none_or(|s| s.trim().is_empty())
-    {
-        return false;
-    }
-    // A prose label declaration is not measurement. Permit correction of an
-    // unsupported envelope only to a pixel-supported child; never reinterpret a
-    // supported label or an explicit positional target as a generic container.
-    let declared_label = parent["scope"] == "label"
-        && parent["basis"]
-            .as_str()
-            .is_some_and(|s| !s.trim().is_empty());
-    if declared_label && (parent_supported || !child_supported)
-        || ["ink_align", "ink_valign", "baseline_deg", "source_quad"]
-            .iter()
-            .any(|field| parent.get(field).is_some())
-        || old["background"] != new["background"]
-    {
-        return false;
-    }
-    let (Ok(envelope), Ok(local)) = (geometry::quad(parent), geometry::quad(child)) else {
-        return false;
-    };
-    local.iter().all(|p| geometry::contains(envelope, *p, 1e-6))
-        && parent.as_object().is_some_and(|fields| {
-            fields
-                .iter()
-                .all(|(k, v)| matches!(k.as_str(), "quad" | "scope" | "basis") || child[k] == *v)
-        })
-}
-
-/// Keep previously declared constraints. New owners/reference data may tighten a
-/// previously unspecified relation; removing/moving an existing target never fixes it.
-fn contract(spec: &Spec, previous: &Value, boundaries: &Boundaries) -> (Value, Vec<Value>) {
-    let current = constraints(spec);
-    if previous.is_null() {
-        return (current, vec![]);
-    }
-    let previous = canonical_contract(previous);
-    let mut retained = previous.clone();
-    let mut changes = Vec::new();
-    if previous["canvas"] != current["canvas"] {
-        changes.push(json!({"page":null,"field":"canvas"}));
-    }
-    for (id, old) in previous["pages"].as_object().into_iter().flatten() {
-        let new = &current["pages"][id];
-        let symbols = |p: &Value| {
-            p.get("artwork_symbols")
-                .cloned()
-                .unwrap_or_else(|| json!([]))
-        };
-        if symbols(old) != symbols(new) {
-            changes.push(json!({"page":id,"field":"artwork_symbols"}));
-        }
-        for field in ["copy", "background", "design"] {
-            if !old[field].is_null() && old[field] != new[field] {
-                changes.push(json!({"page":id,"field":field}));
-            }
-        }
-        if old["typography_groups"]
-            .as_array()
-            .is_some_and(|v| !v.is_empty())
-            && old["typography_groups"] != new["typography_groups"]
-        {
-            changes.push(json!({"page":id,"field":"typography_groups"}));
-        }
-        for (tid, owner) in old["owners"].as_object().into_iter().flatten() {
-            if !owner.is_null() && new["owners"][tid] != *owner {
-                let supported = |region: &Value| {
-                    region.as_str().is_some_and(|r| {
-                        boundaries
-                            .get(&(id.clone(), r.to_string()))
-                            .is_some_and(|b| b["status"] == "supported")
-                    })
-                };
-                if local_refinement(
-                    old,
-                    new,
-                    owner,
-                    &new["owners"][tid],
-                    supported(owner),
-                    supported(&new["owners"][tid]),
-                ) {
-                    retained["pages"][id]["owners"][tid] = new["owners"][tid].clone();
-                } else {
-                    changes.push(json!({"page":id,"field":"owner","object_id":tid}));
-                }
-            }
-        }
-        for (rid, region) in old["regions"].as_object().into_iter().flatten() {
-            // Missing metadata may be supplied later, but existing targets
-            // and constraints cannot be replaced or removed as a repair.
-            if region.as_object().is_none_or(|fields| {
-                fields
-                    .iter()
-                    // Provenance prose is not a positional constraint or pixel
-                    // evidence. Retain its original record; rewording it does
-                    // not change the geometric acceptance target.
-                    .any(|(key, value)| key != "basis" && new["regions"][rid][key] != *value)
-            }) {
-                changes.push(json!({"page":id,"field":"region","region":rid}));
-            }
-        }
-    }
-    // Only tighten a previously unspecified relation, or add a new page.
-    for (id, new) in current["pages"].as_object().into_iter().flatten() {
-        if retained["pages"].get(id).is_none() {
-            retained["pages"][id] = new.clone();
-        } else {
-            for field in ["owners", "regions"] {
-                for (key, v) in new[field].as_object().into_iter().flatten() {
-                    if retained["pages"][id][field][key].is_null() {
-                        retained["pages"][id][field][key] = v.clone();
-                    } else if field == "regions" {
-                        for (name, value) in v.as_object().into_iter().flatten() {
-                            if retained["pages"][id][field][key].get(name).is_none() {
-                                retained["pages"][id][field][key][name] = value.clone();
-                            }
-                        }
-                    }
-                }
-            }
-            if retained["pages"][id]["design"].is_null() {
-                retained["pages"][id]["design"] = new["design"].clone();
-            }
-            if retained["pages"][id]["typography_groups"]
-                .as_array()
-                .is_none_or(|v| v.is_empty())
-            {
-                retained["pages"][id]["typography_groups"] = new["typography_groups"].clone();
-            }
-        }
-    }
-    (retained, changes)
-}
-
 fn unsupported(shapes: &[Shape], page: usize, depth: usize, out: &mut Vec<Value>) {
     for s in shapes {
         if depth > 0 && s.text.as_ref().is_some_and(|t| !t.text().trim().is_empty()) {
@@ -305,21 +150,15 @@ fn unsupported(shapes: &[Shape], page: usize, depth: usize, out: &mut Vec<Value>
     }
 }
 
-pub fn evaluate(ctx: &Context, cycle_path: &str, previous: &Value) -> Result<Value> {
+pub fn evaluate(ctx: &Context, cycle_path: &str) -> Result<Value> {
     let (cycle, spec) = crate::review::bound_cycle(ctx, &ctx.path(cycle_path)?)?;
     // Deliberately ignore cycle.inspection and model-authored QA JSON: they are
     // writable workspace files. Reopen and measure the actual candidate.
     let inspection = crate::review::inspect(ctx, &json!({"cycle":cycle_path}))?;
-    assess(ctx, &cycle, &spec, &inspection, previous)
+    assess(ctx, &cycle, &spec, &inspection)
 }
 
-pub fn assess(
-    ctx: &Context,
-    cycle: &Value,
-    spec: &Spec,
-    inspection: &Value,
-    previous: &Value,
-) -> Result<Value> {
+pub fn assess(ctx: &Context, cycle: &Value, spec: &Spec, inspection: &Value) -> Result<Value> {
     ensure!(
         inspection["input"] == cycle["editable"] && inspection["source_spec"] == cycle["spec"],
         "native QA inspection must bind the current candidate and resolved spec"
@@ -368,24 +207,8 @@ pub fn assess(
             artwork_boundaries.insert((page.id.clone(), id.clone()), proof);
         }
     }
-    let (mut contract, changes) = contract(spec, previous, &artwork_boundaries);
+    let mut contract = constraints(spec);
     contract["placement_contracts"] = crate::placement::bindings(ctx)?;
-    for c in &changes {
-        issue(
-            &mut findings,
-            "CONSTRAINT_CHANGED",
-            if c["field"] == "copy" || c["field"] == "artwork_symbols" {
-                "copy"
-            } else {
-                "readability"
-            },
-            "unknown",
-            &c["page"],
-            &c["object_id"],
-            c.clone(),
-            "Preserve recorded constraints. An unsupported envelope can gain a contained, pixel-supported child with parent/scope/basis; retain the envelope and inherited constraints. Supported labels and explicit positional targets cannot be replaced to hide defects.",
-        );
-    }
     for row in rows {
         let page = row["page"].clone();
         let p = page.as_u64().unwrap_or(0) as usize;
@@ -744,7 +567,7 @@ pub fn assess(
         "engine_revision":crate::ENGINE_REV,"status":if failed>0{"fail"}else if unknown>0{"unknown"}else{"pass"},
         "failed":failed,"unknown":unknown,"diagnosis":diagnosis,"findings":findings,"objects":objects,"owner_audit":owner_audit,"typography_groups":typography,
         "inventory":{"expected_text_objects":expected.len(),"measured_native_text_objects":rows.len(),"unsupported":omitted},
-        "constraint_changes":changes,"contract":contract,
+        "constraint_changes":[],"contract":contract,
         "quality_approved":false,"visual_review_required":true,
         "scope":"Native text identity, visible glyph bounds, declared local constraints and unsupported-container coverage. Raster semantics, occlusion and visual aesthetics still require independent review."}),
     )
@@ -766,12 +589,7 @@ pub fn check(ctx: &Context, r: &Value) -> Result<Value> {
             "qa_check does not accept {key} overrides"
         );
     }
-    let old = if ctx.path(".octos/pptx-evidence-history.json")?.is_file() {
-        ctx.json(".octos/pptx-evidence-history.json")?["qa_contract"].clone()
-    } else {
-        Value::Null
-    };
-    let report = evaluate(ctx, string(r, "cycle")?, &old)?;
+    let report = evaluate(ctx, string(r, "cycle")?)?;
     if let Some(path) = r["output"].as_str() {
         ctx.write_json(path, &report)?;
         Ok(

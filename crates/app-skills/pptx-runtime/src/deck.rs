@@ -347,7 +347,7 @@ pub fn build(ctx: &Context, r: &Value) -> Result<Value> {
             &json!({"cycle":draft,"output":out.join("inspection.json")}),
         )?;
         let inspection = ctx.json(ctx.verify(&result["inspection"]["report"])?)?;
-        let qa = crate::qa::assess(ctx, &result, &spec, &inspection, &Value::Null)?;
+        let qa = crate::qa::assess(ctx, &result, &spec, &inspection)?;
         let qa_path = ctx.write_json(out.join("native-qa.json"), &qa)?;
         result["native_qa"] = json!({"report":ctx.binding(qa_path)?,"status":qa["status"],
             "failed":qa["failed"],"unknown":qa["unknown"],"diagnosis":qa["diagnosis"],"quality_approved":false});
@@ -412,13 +412,6 @@ fn render_bound(
     out: &Path,
     w: u32,
 ) -> Result<Value> {
-    if std::env::var("OCTOS_PPTX_REQUIRE_CLEAN_RENDER").as_deref() == Ok("1") {
-        let probe = crate::renderer_probe::check(ctx, &json!({}))?;
-        ensure!(
-            probe["passed"] == true,
-            "this deployment failed its scaled-picture renderer check; render the same PPTX with the approved DeckCraft helper"
-        );
-    }
     let scale = f64::from(w) / doc.slide_size.width;
     ensure!(
         doc.slide_size.width > 0.

@@ -61,42 +61,12 @@ owner boundary is not automatically a misplaced label; a raster-contact question
 is not automatically an intentional overlay. Diagnosis changes neither acceptance
 nor the existing exit policy. See `references/qa-gates.md`.
 
-For readable whole-page coverage, call `review_pack` with `cycle` and a fresh
-`output` directory. Supply `previous_cycle` after a revision. It writes separate,
-unresized current/blank/design quadrant images independent of detector findings,
-matched before/current contextual crops for changed objects, and the persistent,
-new and no-longer-detected mechanical findings. The report never labels a blank
-as a design reference. Read the images using the host's image-capable tool and
-give the pack to the existing independent peer; generating it is not inspection.
-`pages` / `page_numbers` selects a page batch. Unscoped multi-page requests return a lightweight plan without crops. Final review must cover all pages. See [review lifecycle](references/review-lifecycle.md).
-Changed acceptance targets or measurement criteria cannot count as repaired defects.
-
-`review_pack` also produces a detector-independent inventory of **every** text
-object, matched native-pixel crops, small `view_batches`, and an unreviewed
-`object-review-template.json`. Follow [object visual review](references/object-visual-review.md).
-Review requires current object-level observations for ownership,
-containment, alignment, direction and typography; missing/stale observations stay
-unknown. Whole-page claims cannot substitute for this evidence. Use the selected
-model's own vision; no additional vision service is introduced.
-
-See [review lifecycle](references/review-lifecycle.md) for the review pack/submit
-flow and peer collaboration.
-
-The index also includes `relation_signals`: local surface directions/offsets and
-canonical-text OCR reference candidates. Treat them as measured questions, not
-automatic defects. `intentional` requires a measured `support_id` from that
-signal's `intentional_options`; a prose explanation alone cannot close it.
-No supported explanation means unknown or defect, never an invented pass.
-Raster OCR/ink overlap is collected automatically. Native glyph contact with
-blank-image contrast edges is measured without OCR and also checked afresh by
-the final native QA gate. Read the returned contact points and local crops;
-contact is a candidate interference, not proof that the artwork is an arrow or
-that an overlap is unintended. Keep unresolved overlays unknown, not silently
-passed or automatically erased.
-Submit authored object and relation observations through
-`review_submit` with `pack`, `observations` and a fresh `output`; Rust binds hashes
-and checks disposition consistency. OCR-assisted anchors currently require macOS
-Vision; surface measurements work without OCR. Missing evidence is not approval.
+For visual review, put the overview and suspect regions of every page in one
+`review_sheet` call and judge the actual pixels with the selected model. Native
+measurements are questions, not verdicts; changed acceptance targets cannot
+count as repaired defects. `review_pack`, `review_submit`, `review_view`,
+`review_preview` and `compare` are aliases of `check`. See
+[review lifecycle](references/review-lifecycle.md).
 
 When text fits but its visible glyphs are misplaced, use `fit` with
 `ink_align: "top" | "middle" | "bottom"` and optional
@@ -214,9 +184,7 @@ Before a repair cycle, read [review lifecycle](references/review-lifecycle.md).
 Use `operations` with ordered `steps` (ordinary action requests) and optional workspace
 `images` to return crops/OCR/patch/cycle results and actual pixels in one tool
 response. It stops at the first failure and reports completed steps; no rollback.
-Use `review_view` with `cycle`, `index` (view-index.json) and zero-based `groups`
-to return bound reference/current images with measurement candidates. These
-operations never approve visual quality.
+These operations never approve visual quality.
 
 For repeated numeric font/position trials, use `fit` or `layout_region` on the
 whole same-role group. `layout_region` returns the reference context and each

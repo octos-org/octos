@@ -21,6 +21,11 @@ pub const ALIASES: &[&str] = &[
     "page_repair_decide",
     "source_copy_review",
     "review_merge",
+    "review_pack",
+    "review_submit",
+    "review_view",
+    "review_preview",
+    "compare",
     "evidence_init",
     "evidence_retarget",
     "evidence_record",
@@ -39,7 +44,7 @@ pub fn check(ctx: &Context, r: &Value) -> Result<Value> {
             "note":"No cycle was given, so there is nothing to measure. Run check with the cycle.json from the latest cycle to list every native problem at once."}),
         );
     };
-    let report = crate::qa::evaluate(ctx, cycle, &Value::Null)?;
+    let report = crate::qa::evaluate(ctx, cycle)?;
     let open: Vec<&Value> = report["findings"]
         .as_array()
         .into_iter()
