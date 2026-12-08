@@ -2967,7 +2967,7 @@ pub enum ProfileChange {
 /// Restart-required: llm, review, search, deep_crawl, apps, robot, channels,
 ///   env_vars, email, hooks, sandbox, routing, credential_pool, plugins,
 ///   tool_policy.
-/// Hot-reloadable: system_prompt, max_history, max_iterations,
+/// Hot-reloadable: system_prompt, max_iterations,
 ///   max_concurrent_sessions, browser_timeout_secs.
 pub fn diff_profiles(old: &UserProfile, new: &UserProfile) -> ProfileChange {
     let mut restart_fields = Vec::new();

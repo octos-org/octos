@@ -3063,7 +3063,6 @@ pub struct ActorFactory {
     pub cron_service: Option<Arc<octos_bus::CronService>>,
     pub tool_registry_factory: Arc<SnapshotToolRegistryFactory>,
     pub pipeline_factory: Option<Arc<dyn PipelineToolFactory + Send + Sync>>,
-    pub max_history: Arc<std::sync::atomic::AtomicUsize>,
     pub idle_timeout: Duration,
     pub session_timeout: Duration,
     pub shutdown: Arc<AtomicBool>,
@@ -5677,7 +5676,7 @@ impl SessionActor {
         // immediately enqueue another goal turn ahead of pending user
         // input.
         let idle_state = crate::autonomy::goal_loop_runtime::RuntimeIdleState::idle()
-            .with_user_input_pending(!self.inbox.is_empty());
+            .with_user_input_pending(!self.deferred.is_empty() || !self.inbox.is_empty());
         let _ =
             orchestrator.maybe_enqueue_goal_after_turn(&self.session_key, profile_id, idle_state);
     }

@@ -1812,6 +1812,8 @@ pub enum QueueMode {
     #[serde(alias = "collect", alias = "speculative", alias = "spec")]
     Followup,
     /// Keep only the latest message, discard older queued messages.
+    // `steer` is the old spelling of `latest`; the canonical name avoids
+    // colliding with `turn/steer`, which injects into the running turn.
     #[serde(alias = "steer", alias = "interrupt")]
     Latest,
 }
@@ -1835,7 +1837,7 @@ pub struct GatewayConfig {
     #[serde(default)]
     pub channels: Vec<ChannelEntry>,
 
-    /// Maximum conversation history messages to include.
+    /// Accepted for compatibility with stored configuration; no longer read.
     #[serde(default = "default_usize::<50>")]
     pub max_history: usize,
 
