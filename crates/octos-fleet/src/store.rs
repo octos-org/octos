@@ -217,9 +217,14 @@ fn write_row<T: serde::Serialize>(table: &mut SqliteTable<'_>, key: &str, value:
 }
 
 fn read_fleet_checked(fleets: &SqliteTable<'_>, fleet_id: &str) -> Result<Option<FleetRecord>> {
+    // Own-id check (P1-4): the decoded fleet must be the one we addressed
+    // before we mutate its budget. A newer-schema row decodes to `None`:
+    // leave it for the newer binary.
     Ok(read_row::<FleetRecord>(fleets, fleet_id)?.filter(|f| f.fleet_id == fleet_id))
 }
 
+// #1973 fix-round — terminal-fleet fence. Missing/newer-schema/mismatched
+// fleet rows count as not-live; a real decode error still propagates.
 fn is_fleet_live(fleets: &SqliteTable<'_>, fleet_id: &str) -> Result<bool> {
     Ok(read_fleet_checked(fleets, fleet_id)?.is_some_and(|f| fleet_is_live(&f)))
 }
@@ -229,6 +234,8 @@ fn read_child_checked(
     fleet_id: &str,
     child_id: &str,
 ) -> Result<Option<FleetChildRecord>> {
+    // Defense in depth: the decoded row must own the ids we
+    // addressed it by (P1-4).
     Ok(
         read_row::<FleetChildRecord>(children, &child_key(fleet_id, child_id))?
             .filter(|c| c.fleet_id == fleet_id && c.child_id == child_id),
@@ -287,6 +294,8 @@ fn interrupt_attempt_and_release_budget(
     lease_guard: Option<(u64, u64)>,
 ) -> Result<bool> {
     let akey = attempt_key(child_id, attempt_id);
+    // Defense in depth / own-id check (P1-4): only interrupt an attempt
+    // whose stored ids match the key it was addressed by.
     let Some(mut attempt) = read_row::<Attempt>(attempts, akey.as_str())?.filter(|a| {
         a.fleet_id == fleet.fleet_id
             && a.child_id == child_id
@@ -304,6 +313,8 @@ fn interrupt_attempt_and_release_budget(
     attempt.status = AttemptStatus::Interrupted;
     attempt.ended_at_ms = Some(now_ms);
     write_row(attempts, akey.as_str(), &attempt)?;
+    // Release the stranded reservation (P1-1). An
+    // underflow is an accounting invariant break.
     fleet.budget.tokens_reserved = fleet
         .budget
         .tokens_reserved
@@ -321,6 +332,8 @@ fn collect_fleet_children(
     children: &SqliteTable<'_>,
     fleet_id: &str,
 ) -> Result<Vec<FleetChildRecord>> {
+    // Collect this fleet's children (owned, identity-checked) so
+    // the iterator's borrow is released before we mutate.
     let mut out = Vec::new();
     for item in children.iter()? {
         let (k, v) = item?;
@@ -418,6 +431,8 @@ impl FleetKernelStore {
         self.with_db(name, move |db| {
             let wtx = db.begin_write()?;
             let (out, commit) = op(&wtx)?;
+            // Only a real state change commits; a no-op/`Superseded` outcome
+            // returns `commit = false` and drops `wtx` unwritten.
             if commit {
                 wtx.commit()?;
             }
@@ -549,11 +564,17 @@ impl FleetKernelStore {
             let fleets = wtx.open_table(FLEETS)?;
             let mut children = wtx.open_table(FLEET_CHILDREN)?;
 
+            // #1973 fix-round — terminal-fleet fence: a cancelled fleet has
+            // no launchable set — no promotions, empty result. Missing/
+            // newer-schema/mismatched fleet rows count as not-live; a real
+            // decode error still propagates.
             if !is_fleet_live(&fleets, &fleet_id)? {
                 return Ok((Vec::new(), false));
             }
 
             let recs = collect_fleet_children(&children, &fleet_id)?;
+            // Succeeded set from this single consistent read (promotion
+            // to `Ready` never adds to it, so one pass suffices).
             let succeeded: HashSet<String> = recs
                 .iter()
                 .filter(|c| c.status == ChildStatus::Succeeded)
@@ -669,9 +690,12 @@ impl FleetKernelStore {
         let fleet_id = fleet_id.to_string();
         self.with_write_txn("cancel_fleet", move |wtx| {
             let mut fleets = wtx.open_table(FLEETS)?;
+            // Missing or newer-schema row (decodes to `None`): leave it for
+            // the newer binary.
             let Some(mut fleet) = read_row::<FleetRecord>(&fleets, fleet_id.as_str())? else {
                 return Ok((false, false));
             };
+            // Identity check (defense in depth, mirrors get_fleet).
             if fleet.fleet_id != fleet_id {
                 bail!("cancel_fleet: fleet identity mismatch");
             }
@@ -719,6 +743,9 @@ impl FleetKernelStore {
                 return Ok((LaunchOutcome::RejectedNotReady, false));
             };
 
+            // A child already in flight (Launching/Running with a live
+            // attempt) is a double-launch; anything not Ready is
+            // not-ready.
             if child.status != ChildStatus::Ready {
                 let outcome =
                     if matches!(child.status, ChildStatus::Launching | ChildStatus::Running)
@@ -737,13 +764,23 @@ impl FleetKernelStore {
             let Some(mut fleet) = read_fleet_checked(&fleets, &fleet_id)? else {
                 return Ok((LaunchOutcome::RejectedNotReady, false));
             };
+            // #1973 fix-round — terminal-fleet fence, checked in the SAME
+            // txn as every other predicate: a fleet `goal_clear` cancelled
+            // must not accept new launches from a racing keeper/pool.
             if !fleet_is_live(&fleet) {
                 return Ok((LaunchOutcome::RejectedFleetTerminal, false));
             }
+            // Budget predicate — checked *before* any write, so a
+            // reject cannot leave a `Launching` child with no worker.
             if !fleet.budget.admits(projected_tokens) {
                 return Ok((LaunchOutcome::RejectedBudgetExceeded, false));
             }
 
+            // ---- all predicates pass: mutate every table in this txn ----
+            // All checked (P2-5): `admits` guaranteed the reserve fits,
+            // but compute defensively; the lease expiry and attempt
+            // counter must not silently saturate either. Computed before
+            // any write so an overflow aborts cleanly.
             let new_reserved = fleet
                 .budget
                 .tokens_reserved
@@ -833,12 +870,16 @@ impl FleetKernelStore {
             let mut children = wtx.open_table(FLEET_CHILDREN)?;
             let fleets = wtx.open_table(FLEETS)?;
 
+            // Read the attempt (owned). A missing row / newer-schema row /
+            // identity mismatch is a superseded-or-foreign attempt, never an
+            // infra error — mirror `complete_child` (only `?` yields `Err`).
             let akey = attempt_key(&child_id, &attempt_id);
             let Some(mut attempt) = read_row::<Attempt>(&attempts, akey.as_str())?
                 .filter(|a| a.child_id == child_id && a.attempt_id == attempt_id)
             else {
                 return Ok((MarkRunningOutcome::Superseded, false));
             };
+            // Read the child derived from the attempt's fleet (P1-4).
             let ckey = child_key(&attempt.fleet_id, &child_id);
             let Some(mut child) = read_child_checked(&children, &attempt.fleet_id, &child_id)?
             else {
@@ -847,6 +888,10 @@ impl FleetKernelStore {
             let Some(fleet) = read_fleet_checked(&fleets, &attempt.fleet_id)? else {
                 return Ok((MarkRunningOutcome::Superseded, false));
             };
+            // Validate EVERYTHING before writing either row (P2-6). Each is
+            // a CAS-predicate fence — a miss is a lost race (`Superseded`).
+            // #1973 fix-round — terminal-fleet fence (see `launch_child`):
+            // a child of a cancelled fleet must not advance to Running.
             if !fleet_is_live(&fleet)
                 || child.current_attempt_id.as_deref() != Some(attempt_id.as_str())
                 || child.status != ChildStatus::Launching
@@ -856,6 +901,7 @@ impl FleetKernelStore {
                 return Ok((MarkRunningOutcome::Superseded, false));
             }
 
+            // All checks passed — write both rows.
             attempt.status = AttemptStatus::Running;
             write_row(&mut attempts, akey.as_str(), &attempt)?;
             child.status = ChildStatus::Running;
@@ -964,10 +1010,25 @@ impl FleetKernelStore {
                 check_drained: false,
             },
             move |child, attempt| {
+                // Blocked is NON-terminal: no verdict, but the yielded attempt's
+                // real token spend IS committed so the fresh attempt's budget is
+                // honest. Clear `current_attempt_id` so Blocked→Ready launches
+                // clean.
                 child.status = ChildStatus::Blocked;
+                // PR B (codex round-3, defect 3) — RE-STAMP the row to the current
+                // schema. `Blocked` is a v3-only enum variant, so a row carrying it
+                // MUST say v3: a legacy v2 child (written before the upgrade, still
+                // stamped `schema_version: 2`) that escalates would otherwise persist
+                // `{schema_version: 2, status: "Blocked"}` — and a rolled-back v2
+                // binary, seeing `2 <= 2`, attempts a full decode and ERRORS on the
+                // unknown `Blocked` variant instead of dropping the row as newer.
+                // Stamping v3 makes `decode_row` on the old binary drop it (`3 > 2`).
+                // This is THE write that introduces `Blocked`, so it is the one that
+                // must guarantee the invariant "any persisted `Blocked` row is v3".
                 child.schema_version = SCHEMA_VERSION;
                 child.pending_escalation = Some(request);
                 child.current_attempt_id = None;
+                // The attempt yielded — Interrupted, not Done (no result).
                 attempt.status = AttemptStatus::Interrupted;
             },
         )
@@ -1009,6 +1070,8 @@ impl FleetKernelStore {
                 return Ok((CompleteOutcome::Superseded, false));
             };
 
+            // ---- passes: settle terminal state + budget + outbox ----
+            // (escalation: settle REAL tokens + Blocked, non-terminal)
             let (new_committed, new_reserved) = settle_budget(
                 &fleet.budget,
                 actual_tokens,
@@ -1041,6 +1104,11 @@ impl FleetKernelStore {
             fleet.updated_at_ms = now_ms;
             write_row(&mut fleets, fleet_id.as_str(), &fleet)?;
 
+            // T-22: detect whether completing this child leaves zero
+            // non-terminal children in the fleet so we can stamp the
+            // companion `ChildDone` payload (letting `fleet_wake` schedule
+            // a single terminal keeper turn instead of two) and emit
+            // durable `FleetDrained` atomically in the same transaction.
             let emit_fleet_drained = check_drained && {
                 let all_children = collect_fleet_children(&children, &fleet_id)?;
                 !all_children.is_empty() && all_children.iter().all(|rec| rec.status.is_terminal())
@@ -1052,6 +1120,9 @@ impl FleetKernelStore {
                 Some(&child_id),
                 Some(&attempt_id),
             );
+            // Escalation appends the SAME wake the completion path fires —
+            // the keeper reads the pending escalation off the fleet view on
+            // its next turn.
             if emit_fleet_drained {
                 child_done.payload = serde_json::json!({ "fleet_drained": true });
             }
@@ -1118,12 +1189,14 @@ impl FleetKernelStore {
             let mut attempts = wtx.open_table(ATTEMPTS)?;
             let mut plans = wtx.open_table(PLANS)?;
 
+            // --- plan + fleet, revision-fenced, identity-checked -----
             if let Err(early) =
                 read_plan_for_mutation(&plans, &fleet_id, expected_revision, "replan")?
             {
                 return Ok((early, false));
             }
 
+            // Read the fleet for the generation fence.
             let Some(fj) = fleets
                 .get(fleet_id.as_str())?
                 .map(|g| g.value().to_string())
@@ -1136,6 +1209,11 @@ impl FleetKernelStore {
             if fleet.fleet_id != fleet_id {
                 bail!("replan: fleet identity mismatch for {fleet_id}");
             }
+            // #1973 fix-round — terminal-fleet fence: a replan interrupts
+            // attempts, releases budget, and RESURRECTS children — none of
+            // which may happen on a fleet `goal_clear` cancelled. Zero
+            // mutation. (`PlanEdit::RetargetDeps` routes through here, so
+            // it is fenced too.)
             if !fleet_is_live(&fleet) {
                 return Ok((PlanMutateOutcome::RejectedFleetTerminal, false));
             }
@@ -1150,6 +1228,10 @@ impl FleetKernelStore {
             let new_ids: HashSet<String> =
                 new_plan.tasks.iter().map(|t| t.task_id.clone()).collect();
 
+            // --- snapshot this fleet's children, keyed by the *stored*
+            // key so we never blind-write over an undecodable
+            // (higher-schema / identity-mismatched) row we cannot
+            // understand. --------------------------------------------
             let fleet_prefix = format!("{fleet_id}\0");
             let mut existing: Vec<FleetChildRecord> = Vec::new();
             let mut undecodable_ids: HashSet<String> = HashSet::new();
@@ -1162,6 +1244,9 @@ impl FleetKernelStore {
                     Some(rec) if rec.fleet_id == fleet_id && rec.child_id == cid => {
                         existing.push(rec)
                     }
+                    // Higher-schema or identity-mismatched: opaque —
+                    // record the id so the new-task loop never recreates
+                    // (overwrites) it.
                     _ => {
                         undecodable_ids.insert(cid.to_string());
                     }
@@ -1169,12 +1254,25 @@ impl FleetKernelStore {
             }
             let existing_ids: HashSet<String> =
                 existing.iter().map(|c| c.child_id.clone()).collect();
+            // Post-replan Succeeded set = children that Succeeded AND
+            // survive (removed ones become Cancelled). Drives consistent,
+            // order-independent readiness recomputation.
             let succeeded_ids: HashSet<String> = existing
                 .iter()
                 .filter(|c| c.status == ChildStatus::Succeeded && new_ids.contains(&c.child_id))
                 .map(|c| c.child_id.clone())
                 .collect();
 
+            // --- terminal-dep-change guard (round-2 P1), IN-TXN --------
+            // A surviving task whose new deps differ from its durable
+            // child deps is a `RetargetDeps`-style change. If that child
+            // is terminal (`Succeeded`/`Failed`) its spec is frozen —
+            // reject with ZERO mutation. Checking this INSIDE the same
+            // txn as the revision-CAS closes the race where the caller's
+            // out-of-txn pre-check saw the task non-terminal and it then
+            // completed before this write. (`Cancelled` is excluded: a
+            // removed→re-added task is intentionally resurrected with a
+            // fresh spec, so its deps may legitimately change.)
             for task in &new_plan.tasks {
                 if let Some(child) = existing.iter().find(|c| c.child_id == task.task_id) {
                     if child.deps != task.deps
@@ -1190,8 +1288,12 @@ impl FleetKernelStore {
                 }
             }
 
+            // --- interrupt-and-restart every existing child ----------
             for mut child in existing {
                 let ckey = child_key(&fleet_id, &child.child_id);
+                // 1. Interrupt any LIVE attempt (survivor OR removed)
+                //    and release its reservation — so no attempt is left
+                //    current+reserved yet superseded (P1-2).
                 if let Some(aid) = child.current_attempt_id.as_deref() {
                     if interrupt_attempt_and_release_budget(
                         &mut attempts,
@@ -1206,6 +1308,7 @@ impl FleetKernelStore {
                     }
                 }
 
+                // 2. Bucket: survivor vs removed.
                 child.generation = new_gen;
                 child.updated_at_ms = now_ms;
                 if new_ids.contains(&child.child_id) {
@@ -1215,9 +1318,26 @@ impl FleetKernelStore {
                         .find(|t| t.task_id == child.child_id)
                         .map(|t| t.deps.clone())
                         .unwrap_or_default();
+                    // Preserve completed work — a Succeeded survivor keeps
+                    // its outcome and the pointer to its Done attempt.
                     if child.status != ChildStatus::Succeeded {
+                        // Recompute a fresh runnable state from the NEW
+                        // deps: fixes a survivor kept Ready with newly
+                        // unmet deps, resurrects a re-added Cancelled
+                        // child, and retries a Failed one. The stale
+                        // pointer MUST be cleared for EVERY non-Succeeded
+                        // survivor (not only live-interrupted ones) — a
+                        // Failed child's Done attempt-id would otherwise
+                        // survive and make launch_child reject the retry
+                        // as a double-launch (P1).
                         child.current_attempt_id = None;
                         child.outcome = None;
+                        // PR B — a replan that resets a `Blocked` survivor must
+                        // CLEAR its `pending_escalation`: the child is being
+                        // freshly re-readied against the new plan, so a stale
+                        // request (whose advisory grant may name capabilities
+                        // the operator never approved) must not linger onto the
+                        // fresh attempt or a later grant/deny decision.
                         child.pending_escalation = None;
                         child.status = child_status_for_deps(&child.deps, &succeeded_ids);
                     }
@@ -1232,6 +1352,8 @@ impl FleetKernelStore {
                 write_row(&mut children, ckey.as_str(), &child)?;
             }
 
+            // --- add children for brand-new task ids (never over an
+            //     existing or undecodable row) --------------------------
             for task in &new_plan.tasks {
                 if existing_ids.contains(&task.task_id) || undecodable_ids.contains(&task.task_id) {
                     continue;
@@ -1259,13 +1381,6 @@ impl FleetKernelStore {
         .await
     }
 
-    /// Spec-only plan edit: revision-fenced update of one task's `title` +
-    /// `detail`, in one write-txn, that **does not** bump `fleet.generation`
-    /// or touch any child (P2-c). Title/detail have no execution impact, so
-    /// unlike [`FleetKernelStore::replan`] this must **not** interrupt live
-    /// attempts or reset children. CAS on `expected_revision` (bumps the
-    /// plan's `revision` only); a stale revision yields
-    /// [`PlanMutateOutcome::RevisionMismatch`]. Errors if the task is not in
     async fn mutate_plan_task(
         &self,
         op: &'static str,
@@ -1283,6 +1398,11 @@ impl FleetKernelStore {
             let fleets = wtx.open_table(FLEETS)?;
             let mut plans = wtx.open_table(PLANS)?;
             let mut children = wtx.open_table(FLEET_CHILDREN)?;
+            // #1973 fix-round — terminal-fleet fence. Beyond the six ops
+            // the review listed, this keeps the invariant total: NO plan
+            // mutator (even a title-only edit) touches a terminal fleet.
+            // (For `set_task_grant`: a grant must not resurrect a cancelled
+            // fleet's Blocked child to Ready.)
             if !is_fleet_live(&fleets, &fleet_id)? {
                 return Ok((PlanMutateOutcome::RejectedFleetTerminal, false));
             }
@@ -1307,6 +1427,14 @@ impl FleetKernelStore {
         .await
     }
 
+    /// Spec-only plan edit: revision-fenced update of one task's `title` +
+    /// `detail`, in one write-txn, that **does not** bump `fleet.generation`
+    /// or touch any child (P2-c). Title/detail have no execution impact, so
+    /// unlike [`FleetKernelStore::replan`] this must **not** interrupt live
+    /// attempts or reset children. CAS on `expected_revision` (bumps the
+    /// plan's `revision` only); a stale revision yields
+    /// [`PlanMutateOutcome::RevisionMismatch`]. Errors if the task is not in
+    /// the plan.
     pub(crate) async fn retitle_task(
         &self,
         fleet_id: &str,
@@ -1333,7 +1461,26 @@ impl FleetKernelStore {
     }
 
     /// PR B — apply an operator grant WIDEN to one task and resume its blocked
-    /// child, in one revision-fenced write-txn.
+    /// child, in one revision-fenced write-txn. This is the `goal_grant` store
+    /// op: the keeper approved a worker's mid-task escalation, so the task's
+    /// [`PlanTask::grant`] is replaced with the keeper-chosen grant and the
+    /// yielded child is transitioned `Blocked → Ready` (its
+    /// `pending_escalation` cleared) — a fresh attempt then rebuilds its
+    /// registry + sandbox from the NEW, wider grant.
+    ///
+    /// It is DELIBERATELY targeted, NOT a [`FleetKernelStore::replan`]: it bumps
+    /// only the plan `revision` (never `fleet.generation`) and touches only THIS
+    /// task's row — no blast radius across other children, no re-ready of every
+    /// non-`Succeeded` child. A generation bump is unnecessary because the
+    /// yielded attempt is ALREADY settled (`record_escalation` interrupted it
+    /// and cleared `current_attempt_id` before this edit): there is no live
+    /// attempt to fence off.
+    ///
+    /// CAS on `expected_revision` (stale → [`PlanMutateOutcome::RevisionMismatch`],
+    /// nothing changes). Errors if the task is absent from the plan. The child
+    /// transition is applied only when the child is `Blocked` (the escalation
+    /// case); a non-`Blocked` child keeps its status (the grant still updates),
+    /// so a grant edit is inert on execution state outside the escalation flow.
     pub async fn set_task_grant(
         &self,
         fleet_id: &str,
@@ -1350,11 +1497,24 @@ impl FleetKernelStore {
             expected_revision,
             task_id,
             move |task, children| {
+                // PR B (codex round-2) — CAS on the child being `Blocked` INSIDE
+                // the txn, BEFORE mutating the plan. The grant+resume applies ONLY
+                // to a child still awaiting the operator: if a concurrent
+                // `deny_escalation` moved it `Blocked → Failed` (and bumped the
+                // revision), or a prior grant already resumed it, this child is no
+                // longer `Blocked` and the (possibly stale/denied) grant is
+                // REFUSED with ZERO mutation. Grant and deny are mutually
+                // exclusive.
                 let Some(mut child) = read_child_checked(children, &fid, &tid)?
                     .filter(|c| c.status == ChildStatus::Blocked)
                 else {
                     return Ok(Some(PlanMutateOutcome::RejectedNotBlocked { task_id: tid }));
                 };
+                // Blocked confirmed — apply the grant to the plan, bump the
+                // revision (in `mutate_plan_task`), and resume the child
+                // (Blocked → Ready, request cleared). A Ready child MUST have no
+                // live attempt or launch_child rejects the relaunch as a
+                // double-launch.
                 task.grant = grant;
                 child.status = ChildStatus::Ready;
                 child.pending_escalation = None;
@@ -1397,6 +1557,8 @@ impl FleetKernelStore {
         let child_id = child_id.to_string();
         let reason = reason.to_string();
         self.with_write_txn("deny_escalation", move |wtx| {
+            // A no-op deny changed nothing, so the fleet's completability is
+            // untouched (`false`).
             let superseded = DenyEscalationOutcome {
                 settled: CompleteOutcome::Superseded,
                 fleet_un_completable: false,
@@ -1406,10 +1568,15 @@ impl FleetKernelStore {
             let mut plans = wtx.open_table(PLANS)?;
             let mut outbox = wtx.open_table(OUTBOX)?;
 
+            // #1973 fix-round — terminal-fleet fence: a deny on a fleet
+            // `goal_clear` cancelled must not flip its Blocked child to
+            // Failed, bump the plan, or append a ChildDone wake. Same
+            // no-op shape as a not-Blocked deny.
             if !is_fleet_live(&fleets, &fleet_id)? {
                 return Ok((superseded, false));
             }
 
+            // Only a Blocked child can be denied (identity-checked, P1-4).
             let ckey = child_key(&fleet_id, &child_id);
             let Some(mut child) = read_child_checked(&children, &fleet_id, &child_id)?
                 .filter(|c| c.status == ChildStatus::Blocked)
@@ -1425,6 +1592,17 @@ impl FleetKernelStore {
             child.updated_at_ms = now_ms;
             write_row(&mut children, ckey.as_str(), &child)?;
 
+            // PR B (codex round-2) — BUMP the plan revision so a concurrent
+            // `set_task_grant` that read this child `Blocked` at revision N
+            // fails its revision CAS: the grant and the deny cannot both
+            // commit, so a denied capability can never be applied. (The
+            // grant's in-txn `Blocked` CAS is the belt; this bump is the
+            // suspenders — whichever commits first, the other is refused.)
+            // A missing plan row is a corruption we do not silently create.
+            //
+            // PR B (codex round-4, defect 2) — the SAME plan drives the
+            // completability computation below (its task list is the ground
+            // truth for "can this fleet still reach all-Succeeded?").
             let mut fleet_un_completable = false;
             if let Some(mut plan) = read_row::<DurablePlan>(&plans, fleet_id.as_str())?
                 .filter(|p| p.fleet_id == fleet_id)
@@ -1435,6 +1613,16 @@ impl FleetKernelStore {
                 plan.schema_version = SCHEMA_VERSION;
                 write_row(&mut plans, fleet_id.as_str(), &plan)?;
 
+                // Completability, computed on the durable POST-deny
+                // child states — mirrors the goal snapshot's rule
+                // (`!all-Succeeded && any-Failed`). The just-denied
+                // child is `Failed` (already written), so this is
+                // always `true` here; computing it over the real plan
+                // (rather than assuming) keeps it faithful if the plan
+                // shape changes. The denied child is read from the
+                // local `child` (avoids a redundant re-decode); the
+                // rest are read back (owned String first, so no access
+                // guard borrows `children` across iterations).
                 let mut all_succeeded = true;
                 let mut any_failed = false;
                 for task in &plan.tasks {
@@ -1458,6 +1646,10 @@ impl FleetKernelStore {
                 fleet_un_completable = !all_succeeded && any_failed;
             }
 
+            // PR B (codex round-2) — EMIT the same ChildDone wake the
+            // completion/escalation paths do, so the keeper is woken to
+            // re-evaluate a denied task (its goal reaches a terminal state
+            // instead of staying perpetually active on the now-Failed child).
             append_outbox(
                 &mut outbox,
                 outbox_event(FleetEventKind::ChildDone, &fleet_id, Some(&child_id), None),
@@ -1491,10 +1683,14 @@ impl FleetKernelStore {
             let mut children = wtx.open_table(FLEET_CHILDREN)?;
             let mut attempts = wtx.open_table(ATTEMPTS)?;
 
+            // Collect owned candidate rows first so the iterator's
+            // borrow is released before we mutate the same table.
             let mut candidates = Vec::new();
             for item in children.iter()? {
                 let (k, v) = item?;
                 if let Some(rec) = decode_row::<FleetChildRecord>(v.value())? {
+                    // Defense in depth (P1-4): the decoded record
+                    // must own the key it is stored under.
                     if child_key(&rec.fleet_id, &rec.child_id) == k.value() {
                         candidates.push(rec);
                     }
@@ -1508,9 +1704,18 @@ impl FleetKernelStore {
                 let Some(aid) = child.current_attempt_id.clone() else {
                     continue;
                 };
+                // Load the owning fleet: needed to tell terminal fleets
+                // (P2-7) and to release the reservation (P1-1).
                 let Some(mut fleet) = read_fleet_checked(&fleets, &child.fleet_id)? else {
                     continue;
                 };
+                // A LIVE fleet's attempt is only reclaimed when its lease is
+                // stale (foreign epoch or expired). A TERMINAL fleet's live
+                // attempt is settled UNCONDITIONALLY (#1973 fix-round):
+                // before, `Cancelled` fleets were skipped wholesale (P2-7),
+                // permanently pinning the attempt + its reservation — and
+                // the completion path can no longer settle it either, since
+                // `complete_child` is now fenced on terminal fleets.
                 let fleet_live = fleet_is_live(&fleet);
                 if !interrupt_attempt_and_release_budget(
                     &mut attempts,
@@ -1526,6 +1731,10 @@ impl FleetKernelStore {
                 fleet.updated_at_ms = now_ms;
                 write_row(&mut fleets, child.fleet_id.as_str(), &fleet)?;
 
+                // P2-7 still holds: a terminal fleet's child is NEVER
+                // resurrected to `Ready` — it is retired terminal
+                // (`Cancelled`) alongside its settled attempt. Only a live
+                // fleet's child returns to `Ready` for this boot to relaunch.
                 child.status = if fleet_live {
                     ChildStatus::Ready
                 } else {
@@ -1565,15 +1774,33 @@ impl FleetKernelStore {
             "load_snapshot",
             move |db| -> Result<Option<FleetSnapshot>> {
                 let rtx = db.begin_read()?;
+
+                // Fleet — the anchor. Absent → no snapshot.
                 let fleets = rtx.open_table(FLEETS)?;
                 let Some(fleet) = read_fleet_checked(&fleets, &fleet_id)? else {
                     return Ok(None);
                 };
+                // Plan (optional) — same read txn.
                 let plans = rtx.open_table(PLANS)?;
                 let plan = read_row::<DurablePlan>(&plans, fleet_id.as_str())?
                     .filter(|p| p.fleet_id == fleet_id);
-                let table = rtx.open_table(FLEET_CHILDREN)?;
-                let mut children = collect_fleet_children(&table, &fleet_id)?;
+                // Children — same read txn. Filters on `rec.fleet_id` only
+                // (no stored-key identity check), exactly as before the
+                // dedup: the snapshot is a read view and must not silently
+                // drop an identity-mismatched row the way the write paths'
+                // `collect_fleet_children` does.
+                let mut children = Vec::new();
+                {
+                    let table = rtx.open_table(FLEET_CHILDREN)?;
+                    for item in table.iter()? {
+                        let (_, v) = item?;
+                        if let Some(rec) = decode_row::<FleetChildRecord>(v.value())? {
+                            if rec.fleet_id == fleet_id {
+                                children.push(rec);
+                            }
+                        }
+                    }
+                }
                 children.sort_by(|a, b| a.child_id.cmp(&b.child_id));
 
                 Ok(Some(FleetSnapshot {

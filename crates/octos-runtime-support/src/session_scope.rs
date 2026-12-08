@@ -657,12 +657,19 @@ impl SessionScope {
         }
         let users_subtree = profile_data_dir.join(MULTI_TENANT_USERS_DIR_NAME);
         for zone in &shared_zones {
+            // Must be a strict subdir of root.
             if zone == &profile_data_dir || !zone.starts_with(&profile_data_dir) {
                 return Err(SessionScopeError::SharedZoneNotStrictSubdir {
                     root: profile_data_dir.clone(),
                     zone: zone.clone(),
                 });
             }
+            // Per codex round-2 P2: must NOT overlap with the per-
+            // session users subtree. If `<root>/users` (or a child)
+            // were a shared zone, cross-session workspace files
+            // would be classified as `InSharedZone`, defeating
+            // session isolation. Refuse `<root>/users` and any
+            // descendant.
             if zone == &users_subtree || zone.starts_with(&users_subtree) {
                 return Err(SessionScopeError::SharedZoneOverlapsUsersSubtree {
                     users_subtree: users_subtree.clone(),
@@ -708,7 +715,9 @@ impl SessionScope {
     }
 
     /// Convenience constructor that derives shared zones from
-    /// [`DEFAULT_MULTI_TENANT_SHARED_ZONE_NAMES`].
+    /// [`DEFAULT_MULTI_TENANT_SHARED_ZONE_NAMES`]. Use this for the
+    /// stock dspfac / mofa layout; use [`Self::multi_tenant`] when
+    /// the tenant needs a different set.
     pub fn multi_tenant_with_default_zones(
         profile_data_dir: PathBuf,
         tenant_id: String,
@@ -721,8 +730,40 @@ impl SessionScope {
         Self::multi_tenant(profile_data_dir, tenant_id, session_id, shared_zones)
     }
 
-    /// Construct a multi-tenant scope bound to an explicit `workspace` directory
-    /// rather than `<root>/users/<session_id>/workspace`.
+    /// Construct a multi-tenant scope bound to an EXPLICIT `workspace`
+    /// directory rather than the canonical
+    /// `<root>/users/<session_id>/workspace` layout that
+    /// [`Self::multi_tenant`] derives.
+    ///
+    /// Use this when the session's real on-disk workspace does not match
+    /// the canonical derivation:
+    ///
+    /// - **coding-agent `workspace_hint` sessions** rooted at a
+    ///   caller-supplied repo. The repo lives OUTSIDE the profile data
+    ///   dir, so pass `profile_data_dir == workspace` (root the scope at
+    ///   the repo itself) and `shared_zones == []` — there is no valid
+    ///   `<root>/research` zone to grant.
+    /// - **channel-prefixed session ids** (`api:web-1234`, …) whose `:`
+    ///   the on-disk path percent-encodes. Pass the profile data dir as
+    ///   `profile_data_dir` and the encoded
+    ///   `<data>/users/<encoded>/workspace` as `workspace` (it IS under
+    ///   the data dir), with the usual shared zones.
+    ///
+    /// `session_id` is recorded for diagnostics only — classification
+    /// keys off `workspace` + `shared_zones`, never `session_id` — but it
+    /// must still satisfy [`is_safe_session_id`] (callers sanitize the
+    /// `:` first). The tenant binding applies regardless, so the agent
+    /// resolver's upload-ownership gate fires for `up/` handles in these
+    /// sessions (#1377): an unscoped session would decode a global `up/`
+    /// handle with no tenant check, but a tenant-bound scope routes
+    /// through the gated resolver.
+    ///
+    /// Validates that `profile_data_dir` and `workspace` are absolute,
+    /// that `workspace` does not escape `profile_data_dir` (equal is
+    /// allowed — the coding-agent root-at-repo case), that the tenant id
+    /// is non-empty, that `session_id` is safe, and that every shared
+    /// zone is a strict subdir of root that does not overlap the
+    /// per-session `users/` subtree (codex round-2 P2 isolation guard).
     pub fn multi_tenant_at_workspace(
         profile_data_dir: PathBuf,
         workspace: PathBuf,
@@ -733,9 +774,24 @@ impl SessionScope {
         if !profile_data_dir.is_absolute() {
             return Err(SessionScopeError::RootNotAbsolute(profile_data_dir));
         }
+        // An absolute workspace is required for the same reason as an
+        // absolute root: so the scope cannot be reinterpreted against
+        // a different CWD. Reuse `RootNotAbsolute` — there is no
+        // separate workspace-absoluteness variant and the message is
+        // accurate (workspace is the scope's effective root here).
         if !workspace.is_absolute() {
             return Err(SessionScopeError::RootNotAbsolute(workspace));
         }
+        // Reject `..` components BEFORE the lexical containment check
+        // below. `Path::starts_with` is purely lexical, so a workspace
+        // like `<root>/../escapes` lexically "starts with" <root> yet
+        // canonicalizes OUTSIDE it — and the scoped resolver canonicalizes
+        // `scope.workspace()`, which would then classify the escaped
+        // directory as `InWorkspace`, defeating the WorkspaceEscapesRoot
+        // guarantee (codex round-11 P2). Canonical/derived workspaces
+        // never contain `..`, so rejecting is a safe degrade (the bootstrap
+        // caller falls back to an unscoped session). Check `root` too —
+        // a `..` in the root would make the containment compare meaningless.
         if has_parent_dir(&workspace)
             || has_parent_dir(&profile_data_dir)
             || !workspace.starts_with(&profile_data_dir)
@@ -754,13 +810,6 @@ impl SessionScope {
         )
     }
 
-    /// Construct a solo scope from the user's CWD. Workspace == root
-    /// (one CWD per process); no shared zones (cross-session
-    /// continuity is the user's project files in their CWD, not a
-    /// separate zone).
-    ///
-    /// Validates that `cwd` is absolute and that each entry in
-    /// `granted_dirs` is absolute.
     fn check_all_absolute(
         dirs: &[PathBuf],
         err: fn(usize, PathBuf) -> SessionScopeError,
@@ -773,6 +822,13 @@ impl SessionScope {
         Ok(())
     }
 
+    /// Construct a solo scope from the user's CWD. Workspace == root
+    /// (one CWD per process); no shared zones (cross-session
+    /// continuity is the user's project files in their CWD, not a
+    /// separate zone).
+    ///
+    /// Validates that `cwd` is absolute and that each entry in
+    /// `granted_dirs` is absolute.
     pub fn solo(cwd: PathBuf, granted_dirs: Vec<PathBuf>) -> Result<Self, SessionScopeError> {
         if !cwd.is_absolute() {
             return Err(SessionScopeError::RootNotAbsolute(cwd));
@@ -957,21 +1013,6 @@ impl SessionScope {
         self.hidden = hidden;
         self
     }
-    /// Classify `path` against this scope using pure-lexical rules.
-    /// The single validator that every component must use; bespoke
-    /// equivalents in the codebase should migrate to this and be
-    /// deleted.
-    ///
-    /// `lexical` = collapses `.` components, refuses `..`, does NOT
-    /// resolve symlinks or canonicalise. Callers needing symlink-safe
-    /// checks must additionally use `symlink_metadata().is_file()`
-    /// per the #1189 round-2 codex finding (or a future
-    /// `classify_resolved_path` variant when it lands).
-    ///
-    /// Renamed from `classify_path` per codex round-1: the explicit
-    /// `_lexical_` prefix prevents callers from over-trusting this
-    /// as the filesystem boundary. Sandboxes still apply for defence
-    /// in depth.
     fn classify_with<F>(&self, candidate: &Path, check_pin: bool, map_root: F) -> PathClassification
     where
         F: Fn(&Path) -> Cow<'_, Path>,
@@ -988,9 +1029,15 @@ impl SessionScope {
                 .pinned_workspace
                 .as_ref()
                 .is_none_or(|pinned| pinned.as_path() == ws.as_ref());
+        // Workspace is most specific — check first.
         if pin_holds && candidate.starts_with(ws.as_ref()) {
             return PathClassification::InWorkspace;
         }
+        // Per-mode high-trust zones come next. For solo this is
+        // `granted_dirs` (user-approved); for multi-tenant we
+        // intentionally defer `shared_zones` until AFTER
+        // `skill_read_zones` per the PR-A classification order
+        // (workspace > granted_dirs > skill_read_zones > shared_zones).
         if let ScopeMode::Solo { granted_dirs } = &self.mode {
             for granted in granted_dirs {
                 if candidate.starts_with(map_root(granted).as_ref()) {
@@ -1000,6 +1047,15 @@ impl SessionScope {
                 }
             }
         }
+        // Read-only plugin skill directories. Consulted AFTER
+        // workspace and granted_dirs so the higher-priority zones
+        // still classify a path inside both (degenerate case where a
+        // skill_dir is nested inside the workspace) as `InWorkspace`,
+        // not `InSkillDir`. Consulted BEFORE shared_zones because
+        // skill dirs are plugin-installed read material, not the
+        // declared cross-session "research/skills" zones; treating
+        // them the same would let plugin paths inherit
+        // `InSharedZone` semantics by accident.
         for skill_dir in &self.skill_read_zones {
             if candidate.starts_with(map_root(skill_dir).as_ref()) {
                 return PathClassification::InSkillDir {
@@ -1024,7 +1080,27 @@ impl SessionScope {
         PathClassification::OutOfScope
     }
 
+    /// Classify `path` against this scope using pure-lexical rules.
+    /// The single validator that every component must use; bespoke
+    /// equivalents in the codebase should migrate to this and be
+    /// deleted.
+    ///
+    /// `lexical` = collapses `.` components, refuses `..`, does NOT
+    /// resolve symlinks or canonicalise. Callers needing symlink-safe
+    /// checks must additionally use `symlink_metadata().is_file()`
+    /// per the #1189 round-2 codex finding (or a future
+    /// `classify_resolved_path` variant when it lands).
+    ///
+    /// Renamed from `classify_path` per codex round-1: the explicit
+    /// `_lexical_` prefix prevents callers from over-trusting this
+    /// as the filesystem boundary. Sandboxes still apply for defence
+    /// in depth.
     pub fn classify_lexical_path(&self, path: &Path) -> PathClassification {
+        // Lexical normalisation: collapse `.` components and refuse
+        // any `..` we encounter. Real `..` handling belongs in the
+        // caller's input validator (see #1186); by the time a path
+        // reaches `classify_lexical_path`, callers are expected to
+        // have already refused traversal sequences.
         let Some(normalised) = lexical_normalise(path) else {
             return PathClassification::OutOfScope;
         };
@@ -1040,6 +1116,31 @@ impl SessionScope {
             .any(|folder| canon.starts_with(canonical_root_lossy(folder)))
     }
 
+    /// Classify `path` against this scope after canonicalising both
+    /// sides. Closes the ancestor-symlink hole in
+    /// [`Self::classify_lexical_path`]: a symlink anywhere on the
+    /// `path` chain (or inside one of the scope roots) is resolved
+    /// before the prefix comparison, so a skill_dir containing
+    /// `link -> /outside` cannot smuggle `<skill_dir>/link/secret` as
+    /// `InSkillDir`.
+    ///
+    /// Input MUST be lexically normalised (no `..` components). Callers
+    /// that don't have a pre-normalised path should call
+    /// [`Self::classify_lexical_path`] first (which rejects `..`) and
+    /// only fall through to this method when they need the canonical
+    /// containment guarantee.
+    ///
+    /// Same return shape as [`Self::classify_lexical_path`]. The reported
+    /// `skill_dir` / `zone` / `granted_dir` is the un-canonicalised form
+    /// (matches what callers configured) so log messages and tests stay
+    /// readable; the comparison itself uses canonicalised roots.
+    ///
+    /// Filesystem access: canonicalises `path` and every zone root via
+    /// [`canonicalize_lossy`] (walks ancestors when the leaf is missing,
+    /// e.g. for writes that target new files). When a path or root
+    /// can't be canonicalised at all, the lossy fallback is the input
+    /// itself, which keeps `OutOfScope` as the default-deny answer for
+    /// fully-virtual paths.
     pub fn classify_canonical_path(&self, path: &Path) -> PathClassification {
         let canon = canonicalize_lossy(path);
         self.classify_with(&canon, true, |p| Cow::Owned(canonical_root_lossy(p)))

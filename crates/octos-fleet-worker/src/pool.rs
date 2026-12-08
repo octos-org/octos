@@ -179,6 +179,7 @@ impl FleetWorkerPool {
         val
     }
 
+    /// Get-or-create the per-(fleet, task) preflight lock, pruning dead entries.
     async fn preflight_lock(&self, fleet_id: &str, task_id: &str) -> Arc<Mutex<()>> {
         Self::get_or_insert_weak(
             &self.preflight_locks,
@@ -188,6 +189,10 @@ impl FleetWorkerPool {
         .await
     }
 
+    /// Roll back a checkout prepared by THIS dispatch when the launch did NOT
+    /// reach a durable attempt (a store error, or a NotReady/BudgetExceeded
+    /// rejection after a successful prep), so no orphaned checkout is left. Keeps
+    /// the branch (resumable / the deliverable).
     async fn rollback_prepared_checkout(cleanup: Option<WorktreeCleanup>) {
         if let Some(wt) = cleanup {
             crate::worker::remove_checkout_async(wt.repo_root, wt.work_root, wt.checkout).await;
@@ -209,6 +214,8 @@ impl FleetWorkerPool {
         self.cfg.projected_tokens
     }
 
+    /// Get-or-create a fleet's permit semaphore in `map` (clamped ≥1, P2-1),
+    /// pruning completed fleets whose last active attempt dropped its permit.
     async fn per_fleet_sem(
         map: &Mutex<HashMap<String, Weak<Semaphore>>>,
         fleet_id: &str,

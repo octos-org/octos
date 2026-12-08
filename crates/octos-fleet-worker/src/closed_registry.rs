@@ -215,6 +215,11 @@ pub(crate) fn build_fleet_worker_registry(
                 }
                 r.register(tool);
             }
+            // The network content tools — buildable ONLY under a network grant
+            // (`validate()` rejects them under `None`). `web_fetch` ENFORCES the
+            // per-host allowlist (`Hosts` → the list; `Full` → unrestricted, the
+            // private-IP block still applies). These tools are the ONLY network
+            // paths under `Hosts` (the shell has no raw egress there).
             "web_fetch" => {
                 let mut tool = WebFetchTool::new();
                 if let Some(hosts) = grant.network.web_allowlist() {

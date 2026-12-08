@@ -221,6 +221,9 @@ pub fn resolve_tool_path(
             FileHandleScope::TempUpload(rel) => {
                 (upload_root.as_path(), rel, ToolPathScope::UploadTmpdir)
             }
+            // A pf/... handle supplied without a profile root to anchor it
+            // against surfaces as a decode-shaped failure so callers can
+            // fall back to their own legacy paths if any.
             FileHandleScope::ProfileRelative(rel) => (
                 profile_root.ok_or(ToolPathError::DecodeFailed)?,
                 rel,
@@ -326,10 +329,35 @@ fn normalize_lexical(path: &Path) -> PathBuf {
     out
 }
 
+/// Canonicalize as much of `path` as currently exists on disk; fall back
+/// to lexical normalisation for the non-existent tail. macOS firmlinks
+/// (`/var/folders/...` vs `/private/var/folders/...`) collapse through
+/// `canonicalize`; the syntactic fallback is only used when nothing on
+/// the path exists.
+///
+/// CRITICAL: `..` components are collapsed BEFORE the
+/// walk-parents-until-existing loop. Without this pre-normalisation an
+/// input like `/workspace/missing/../../secret.txt` would walk back to
+/// `/workspace` (the closest existing ancestor) and re-attach the
+/// original suffix verbatim, producing `/workspace/missing/../../secret.txt`
+/// which then satisfies `starts_with("/workspace")` even though the
+/// path actually escapes to `/secret.txt`. Lexically collapsing `..`
+/// up front makes the containment check honest (codex review round 4
+/// P2, 2026-05-13).
 fn canonicalize_lossy(path: &Path) -> PathBuf {
     // Lexically collapse `..` and `.` BEFORE walking parents so an input like
     // `/workspace/missing/../../secret.txt` never re-attaches `..` onto an
     // existing ancestor.
+    //
+    // Step 1: lexical normalisation — collapses `..` and `.` without
+    // touching the filesystem. After this step the path has no `..`
+    // components so `starts_with(allowed_root)` is an honest
+    // containment check.
+    // Step 2 (`session_scope::canonicalize_lossy`): walk parents to find
+    // the longest existing prefix and re-attach the remainder. The
+    // remainder cannot contain `..` (it was already collapsed in step 1)
+    // so the result is a real would-be on-disk location, not a traversal
+    // expression.
     crate::session_scope::canonicalize_lossy(&normalize_lexical(path))
 }
 

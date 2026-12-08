@@ -386,6 +386,7 @@ impl Fleet {
 
         // Retitle / SetGrant: targeted, spec-only edits that never bump generation.
         match &edit {
+            // Retitle: spec-only, must not interrupt children / bump generation.
             PlanEdit::Retitle {
                 task_id,
                 title,
@@ -404,6 +405,9 @@ impl Fleet {
                     )
                     .await;
             }
+            // PR B — SetGrant: targeted grant-widen + Blocked→Ready resume. Like
+            // Retitle it must NOT interrupt other children or bump generation, so it
+            // routes to the dedicated `set_task_grant` store op, never `replan`.
             PlanEdit::SetGrant { task_id, grant } => {
                 require_task_exists(&plan.tasks, task_id)?;
                 return self
@@ -623,10 +627,6 @@ impl std::fmt::Display for PlanGraphError {
 
 impl std::error::Error for PlanGraphError {}
 
-/// Apply `edit` to `tasks` in place, returning a decision-log note. Only
-/// structural checks that need the edit's own shape live here (dup add,
-/// unknown target, empty split, `SplitTask` id reuse); the whole-graph
-/// invariants are then re-checked by [`validate_graph`].
 fn require_task_exists(
     tasks: &[PlanTask],
     task_id: &str,
@@ -648,6 +648,10 @@ fn find_task_mut<'a>(
         .ok_or_else(|| PlanGraphError::UnknownTask(task_id.to_string()))
 }
 
+/// Apply `edit` to `tasks` in place, returning a decision-log note. Only
+/// structural checks that need the edit's own shape live here (dup add,
+/// unknown target, empty split, `SplitTask` id reuse); the whole-graph
+/// invariants are then re-checked by [`validate_graph`].
 fn apply_edit_to_tasks(
     tasks: &mut Vec<PlanTask>,
     edit: PlanEdit,
@@ -682,6 +686,9 @@ fn apply_edit_to_tasks(
             find_task_mut(tasks, &task_id)?.deps = deps;
             Ok(())
         }
+        // PR B: SetGrant is spec-only (like Retitle) and is early-returned by
+        // `apply_edit` to `set_task_grant`, so it never reaches this structural
+        // path. The arm exists for exhaustiveness and does the pure spec change.
         PlanEdit::SetGrant { task_id, grant } => {
             find_task_mut(tasks, &task_id)?.grant = grant;
             Ok(())

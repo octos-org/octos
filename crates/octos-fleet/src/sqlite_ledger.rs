@@ -420,6 +420,15 @@ impl GoalLedger {
             &goal.time_used_seconds,
         ]
     }
+    fn exec_goals_insert(&self, goal: &Goal, tail: &str) -> Result<bool> {
+        let conn = self.conn.lock().unwrap();
+        let changed = conn.execute(
+            &format!("{}{tail}", Self::GOALS_INSERT_HEAD),
+            Self::goals_insert_params(goal).as_slice(),
+        )?;
+        Ok(changed > 0)
+    }
+
     /// Upsert a goal snapshot whose token/time values are a STABLE counter
     /// base, excluding every delta owned by [`Self::charge_goal_counters`].
     /// Unlike [`Self::upsert_goal`], this writer MAX-merges both cost columns
@@ -431,15 +440,6 @@ impl GoalLedger {
     /// can be in flight together. With base `B`, stored value `L`, and delta
     /// `D`, snapshot and charge then commute by arithmetic:
     /// `charge(snapshot(L)) = MAX(L, B) + D = snapshot(charge(L))`.
-    fn exec_goals_insert(&self, goal: &Goal, tail: &str) -> Result<bool> {
-        let conn = self.conn.lock().unwrap();
-        let changed = conn.execute(
-            &format!("{}{tail}", Self::GOALS_INSERT_HEAD),
-            Self::goals_insert_params(goal).as_slice(),
-        )?;
-        Ok(changed > 0)
-    }
-
     pub fn upsert_goal_counter_base(&self, goal: &Goal) -> Result<bool> {
         const TAIL: &str = "
              ON CONFLICT(goal_id) DO UPDATE SET
@@ -963,7 +963,9 @@ impl GoalLedger {
     }
 
     pub fn append_finding(&self, finding: &Finding) -> Result<i64> {
-        self.insert_in_goal_tx(finding.task_id.as_deref(), &finding.goal_id, |tx| {
+        // `insert_finding_validated` validates the task FK itself (Step 1.5),
+        // so skip the duplicate pre-check here.
+        self.insert_in_goal_tx(None, &finding.goal_id, |tx| {
             Self::insert_finding_validated(tx, finding, &finding.goal_id)
         })
     }
@@ -1083,6 +1085,11 @@ impl GoalLedger {
         })
     }
 
+    /// #1964 — all decisions recorded for `goal_id`, ordered by
+    /// `decided_at_ms` (ties by insertion rowid). The read half of
+    /// [`Self::append_decision`]: fleet-driven goal terminals now append an
+    /// audit decision (#1865 eager convergence / deny), and their tests assert
+    /// exactly-one-per-transition through this.
     pub fn list_decisions(&self, goal_id: &str) -> Result<Vec<Decision>> {
         self.query_all(
             "SELECT decision_id, goal_id, task_id, question, options_considered, choice, \

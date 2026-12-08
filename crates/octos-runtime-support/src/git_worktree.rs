@@ -453,7 +453,16 @@ pub fn inspect_recorded_checkout(
     work_root: &Path,
     checkout: &Path,
 ) -> Result<RecordedCheckout> {
-    let (canonical_root, git_dir) = resolve_controller_repo(repo_root)?;
+    // Only the cheap repo check runs before the `Gone` checks: a missing or
+    // empty checkout must report `Ok(Gone)` without canonicalizing the root or
+    // running `git rev-parse --git-common-dir`, so a git failure there cannot
+    // turn `Gone` into an `Err`.
+    if !is_git_repo(repo_root) {
+        return Err(eyre!(
+            "controller workspace {} is not a git repository",
+            repo_root.display()
+        ));
+    }
     if checkout.symlink_metadata().is_err() {
         return Ok(RecordedCheckout::Gone);
     }
@@ -468,6 +477,10 @@ pub fn inspect_recorded_checkout(
     if empty {
         return Ok(RecordedCheckout::Gone);
     }
+
+    let canonical_root = std::fs::canonicalize(repo_root)
+        .wrap_err_with(|| format!("failed to canonicalize repo root {}", repo_root.display()))?;
+    let git_dir = git_common_dir(&canonical_root)?;
     let Ok(canonical_checkout) = std::fs::canonicalize(checkout) else {
         return unrecoverable("its path cannot be resolved");
     };
