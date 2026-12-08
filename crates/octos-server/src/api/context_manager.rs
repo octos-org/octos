@@ -4337,39 +4337,50 @@ fn truncate_tool_outputs_for_context_pressure(
     }
 }
 
-/// The newest assistant rounds (and the rows after them) that context
-/// pressure relief prefers not to touch: the model is usually still acting on
-/// them. Only if the recent tail alone still exceeds `budget` after every older
-/// row has been shortened does pass 3 shorten oversized recent tool outputs.
-const CONTEXT_PRESSURE_RAW_RECENT_ROUNDS: usize = 3;
+/// Soft size for the outgoing projection. Above it, rows older than the
+/// raw recent window are aged (reasoning dropped, tool outputs and long
+/// tool-call argument strings head/tail-shortened) so a long tool loop stops
+/// resending its whole history at full size on every call. The hard provider
+/// window (`budget`) is still what the last-resort recent-row pass enforces.
+const CONTEXT_AGING_SOFT_BUDGET_TOKENS: usize = 64_000;
+/// The newest assistant rounds (and the rows after them) that aging never
+/// touches: the model is usually still acting on them. Only if the recent
+/// tail alone still exceeds the hard `budget` does the last-resort pass
+/// shorten oversized recent tool outputs.
+const CONTEXT_PRESSURE_RAW_RECENT_ROUNDS: usize = 12;
+/// The aging frontier advances in steps of this many assistant rounds, so the
+/// aged prefix stays byte-identical (prompt-cache hit) for this many requests
+/// instead of invalidating the cache from a creeping frontier on every call.
+const CONTEXT_AGING_BATCH_ROUNDS: usize = 20;
 /// Tool outputs and argument strings longer than twice this are shortened to
 /// it (70% head, 30% tail).
-const CONTEXT_PRESSURE_KEEP_BYTES: usize = 2_400;
+const CONTEXT_PRESSURE_KEEP_BYTES: usize = 800;
 
 fn entry_prompt_tokens(entry: &PromptMessageEntry) -> usize {
     estimate_messages_tokens(std::slice::from_ref(&entry.message))
 }
 
-/// Fit the outgoing projection into `budget` tokens when compaction could
-/// not: a single request driving a long tool loop is entirely pinned tail.
-/// Older rows (before the newest [`CONTEXT_PRESSURE_RAW_RECENT_ROUNDS`]
-/// assistant rounds) are degraded in three escalating passes, each applied to
-/// every older row, stopping after the first pass that fits: (1) drop
-/// replayed private reasoning, (2) head/tail-shorten tool outputs, (3)
-/// head/tail-shorten long string values inside tool-call arguments (JSON stays
-/// valid; keys and short values are kept). If the frame is still over `budget`
-/// because a recent tool output alone exceeds the window, a final pass shortens
-/// oversized unprotected recent tool outputs so dispatch still fits. Each cut
-/// is deterministic and annotated, so repeated projections of the same rows
-/// stay byte-identical (prompt-cache friendly) and the model knows what was
-/// elided. Pairing, roles and ordering are unchanged.
+/// Age the outgoing projection once it exceeds
+/// [`CONTEXT_AGING_SOFT_BUDGET_TOKENS`] (or the hard `budget`, if smaller):
+/// a long tool loop is entirely pinned tail that compaction cannot summarize.
+/// Every unprotected row before the aging frontier loses replayed private
+/// reasoning, has tool outputs head/tail-shortened, and has long string values
+/// inside tool-call arguments head/tail-shortened (JSON stays valid; keys and
+/// short values are kept). The frontier keeps at least
+/// [`CONTEXT_PRESSURE_RAW_RECENT_ROUNDS`] rounds raw and moves in whole
+/// [`CONTEXT_AGING_BATCH_ROUNDS`] steps. If the frame is still over `budget`
+/// because a recent tool output alone exceeds the window, a final pass
+/// shortens oversized unprotected recent tool outputs so dispatch still fits.
+/// Each cut is deterministic and annotated, so repeated projections of the
+/// same rows stay byte-identical and the model knows what was elided.
+/// Pairing, roles and ordering are unchanged.
 fn relieve_pinned_tail_context_pressure(
     entries: &mut [PromptMessageEntry],
     budget: usize,
     truncated_item_ids: &mut Vec<TranscriptItemId>,
 ) {
     let mut total = entries.iter().map(entry_prompt_tokens).sum::<usize>();
-    if total <= budget {
+    if total <= budget.min(CONTEXT_AGING_SOFT_BUDGET_TOKENS) {
         return;
     }
     let assistant_rounds = entries
@@ -4378,59 +4389,44 @@ fn relieve_pinned_tail_context_pressure(
         .filter(|(_, entry)| entry.message.role == MessageRole::Assistant)
         .map(|(index, _)| index)
         .collect::<Vec<_>>();
-    let raw_from = assistant_rounds
+    let aged_rounds = assistant_rounds
         .len()
-        .checked_sub(CONTEXT_PRESSURE_RAW_RECENT_ROUNDS)
-        .and_then(|keep| assistant_rounds.get(keep).copied())
-        .unwrap_or(0);
-    for pass in 0..3 {
-        if total <= budget {
-            return;
+        .saturating_sub(CONTEXT_PRESSURE_RAW_RECENT_ROUNDS)
+        / CONTEXT_AGING_BATCH_ROUNDS
+        * CONTEXT_AGING_BATCH_ROUNDS;
+    let raw_from = if aged_rounds == 0 {
+        0
+    } else {
+        assistant_rounds[aged_rounds]
+    };
+    for entry in entries[..raw_from].iter_mut() {
+        if entry.protected {
+            continue;
         }
-        // A pass, once needed, covers EVERY older row rather than stopping
-        // at the first fit: a cut frontier that crept forward one row per
-        // request would invalidate the provider's prompt cache from that row
-        // on every time. Whole passes change only the row that just aged out
-        // of the raw window, near the end of the prompt.
-        for entry in entries[..raw_from].iter_mut() {
-            if entry.protected {
-                continue;
-            }
-            let before = entry_prompt_tokens(entry);
-            let changed = match pass {
-                0 => entry
-                    .message
-                    .reasoning_content
-                    .take_if(|reasoning| !reasoning.is_empty())
-                    .is_some(),
-                1 if entry.message.role == MessageRole::Tool => {
-                    match shorten_for_context_pressure(&entry.message.content) {
-                        Some(short) => {
-                            entry.message.content = format!(
-                                "{short}\n[context pressure: this earlier tool output was cut to \
-                                 its head and tail; `recall` with tool_call_id \"{}\" returns \
-                                 the recorded output, or repeat the call.]",
-                                entry.message.tool_call_id.as_deref().unwrap_or_default()
-                            );
-                            true
-                        }
-                        None => false,
-                    }
-                }
-                2 => {
-                    let mut changed = false;
-                    for call in entry.message.tool_calls.iter_mut().flatten() {
-                        changed |= shorten_long_argument_strings(&mut call.arguments);
-                    }
-                    changed
-                }
-                _ => false,
-            };
-            if changed {
-                total = total.saturating_sub(before.saturating_sub(entry_prompt_tokens(entry)));
-                for item_id in &entry.source_item_ids {
-                    push_unique_item_id(truncated_item_ids, item_id.clone());
-                }
+        let before = entry_prompt_tokens(entry);
+        let mut changed = entry
+            .message
+            .reasoning_content
+            .take_if(|reasoning| !reasoning.is_empty())
+            .is_some();
+        if entry.message.role == MessageRole::Tool
+            && let Some(short) = shorten_for_context_pressure(&entry.message.content)
+        {
+            entry.message.content = format!(
+                "{short}\n[context pressure: this earlier tool output was cut to its head and \
+                 tail; `recall` with tool_call_id \"{}\" returns the recorded output, or \
+                 repeat the call.]",
+                entry.message.tool_call_id.as_deref().unwrap_or_default()
+            );
+            changed = true;
+        }
+        for call in entry.message.tool_calls.iter_mut().flatten() {
+            changed |= shorten_long_argument_strings(&mut call.arguments);
+        }
+        if changed {
+            total = total.saturating_sub(before.saturating_sub(entry_prompt_tokens(entry)));
+            for item_id in &entry.source_item_ids {
+                push_unique_item_id(truncated_item_ids, item_id.clone());
             }
         }
     }
