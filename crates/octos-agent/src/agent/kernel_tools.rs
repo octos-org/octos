@@ -83,6 +83,7 @@ impl Agent {
                 reminded: false,
                 empty_replies: 0,
                 last_reply: None,
+                notes: Vec::new(),
             }),
         });
         let mut kernel = octos_kernel::Agent::new(Arc::new(AgentModel(steps.clone())));
@@ -249,6 +250,9 @@ struct StepState {
     /// Usage, provider and cost of the latest model reply, for the cost
     /// update sent once when the turn ends.
     last_reply: Option<(octos_llm::TokenUsage, Option<usize>, Option<f64>)>,
+    /// Verifier notes for the model. They go into `prompt` after the rows
+    /// they comment on, and never into the session.
+    notes: Vec<Message>,
 }
 
 /// Why the turn ends before the model stops asking for tools.
@@ -299,6 +303,7 @@ impl Model for AgentModel<'_> {
             .prompt
             .extend_from_slice(&messages[state.seen.min(messages.len())..]);
         state.seen = messages.len();
+        state.prompt.append(&mut state.notes);
         // Out of budget: the turn ends with the budget's message, or, once
         // per turn, with one last call that may not use tools.
         let mut last_call = None;
@@ -528,6 +533,18 @@ impl Hook for ToolSteps<'_> {
         let suspended = pending.is_some();
         if suspended {
             state.pending_approval = pending;
+        } else if state.stop.is_none() {
+            let at = state.turn.iteration();
+            let check = self.agent.maybe_run_verifier_after_tool_batch(
+                &mut state.notes,
+                state.ledger.as_mut(),
+                at,
+                &mut state.turn,
+                self.tracker,
+            );
+            if let Err(error) = check.await {
+                state.stop = Some(Stop::Fail(error));
+            }
         }
         let output = |call: &ToolCall| {
             let id = sanitize_tool_call_id(&call.id);
@@ -553,14 +570,58 @@ impl Hook for ToolSteps<'_> {
         calls.iter().map(output).collect()
     }
 
-    async fn after_turn(&self, _turn: &Turn<'_>) -> TurnDecision {
-        let state = self.state.lock().await;
+    async fn after_turn(&self, turn: &Turn<'_>) -> TurnDecision {
+        let mut state = self.state.lock().await;
+        let state = &mut *state;
         // A batch can hold calls the kernel answered itself, whose results do
         // not ask to stop; the turn still ends when the step said so.
         if state.stop.is_some() || state.pending_approval.is_some() {
             return TurnDecision::End;
         }
-        TurnDecision::Natural
+        let asked_for_tools = turn
+            .assistant
+            .tool_calls
+            .as_ref()
+            .is_some_and(|c| !c.is_empty());
+        // New user input comes first: the kernel takes it and runs on.
+        if asked_for_tools || self.agent.steer_input_pending() {
+            return TurnDecision::Natural;
+        }
+        // The model gave its answer; the verifier may send it back to work.
+        let at = state.turn.iteration();
+        let verdict = self.agent.verifier_allows_termination(
+            &mut state.notes,
+            state.ledger.as_mut(),
+            &turn.assistant.content,
+            at,
+            &mut state.turn,
+            self.tracker,
+        );
+        match verdict.await {
+            Ok(true) => TurnDecision::Natural,
+            Ok(false) => TurnDecision::Continue,
+            Err(error) => {
+                state.stop = Some(Stop::Fail(error));
+                TurnDecision::End
+            }
+        }
+    }
+
+    /// User input that arrived while the turn was running.
+    async fn steering(&self) -> Vec<Message> {
+        let Some(buffer) = self.agent.steer_buffer.as_ref() else {
+            return Vec::new();
+        };
+        let drained = buffer.drain();
+        if drained.is_empty() {
+            return Vec::new();
+        }
+        tracing::info!(count = drained.len(), "taking mid-turn user input");
+        let messages = drained.iter().cloned().map(Message::user).collect();
+        if let Some(callback) = self.agent.steer_drained_callback.as_ref() {
+            callback(drained).await;
+        }
+        messages
     }
 
     /// Streamed text is reported by the model step and tool progress by the
