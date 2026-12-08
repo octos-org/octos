@@ -279,7 +279,7 @@ pub(crate) struct ContextSourceRecord {
 /// authority. These values are deliberately not rendered into the System
 /// message: a peer/monitor payload is data, while an active-goal snapshot is
 /// user-owned state whose counters can change every turn.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum ContextEventKind {
     GoalSnapshot,
@@ -1071,12 +1071,27 @@ fn context_event_semantic_content(event_kind: ContextEventKind, content: &str) -
     }
 }
 
-/// The newest row replaces earlier same-label rows (memory snapshot, peer-team
-/// index). `peer-results-ready`/`peer-input-rejected` are incremental notices
-/// (reading advances a per-peer cursor), so none of their rows is superseded.
-fn is_full_snapshot_event(event_kind: ContextEventKind, label: &str) -> bool {
-    event_kind == ContextEventKind::MemoryUpdate
-        || (event_kind == ContextEventKind::PeerResultsReady && label == "workspace-peer-team")
+/// Full-snapshot rows (memory snapshot, peer-team index) superseded by a newer
+/// same kind+label row. Never `peer-results-ready`/`peer-input-rejected`: they
+/// are incremental notices (a read advances a per-peer cursor; no re-send).
+fn superseded_snapshot_ids(items: &[TranscriptItem]) -> HashSet<TranscriptItemId> {
+    let mut newest_seen = HashSet::new();
+    items
+        .iter()
+        .rev()
+        .filter(|item| match &item.kind {
+            TranscriptItemKind::ContextEvent {
+                event_kind, label, ..
+            } => {
+                (*event_kind == ContextEventKind::MemoryUpdate
+                    || (*event_kind == ContextEventKind::PeerResultsReady
+                        && label == "workspace-peer-team"))
+                    && !newest_seen.insert((*event_kind, label.as_str()))
+            }
+            _ => false,
+        })
+        .map(|item| item.id.clone())
+        .collect()
 }
 
 /// Keep the latest revision of semantically unchanged goal state in the
@@ -3411,10 +3426,13 @@ impl ContextManager {
         let dropped_item_ids = dropped_item_ids.into_iter().collect::<HashSet<_>>();
         let mut probe = ContextManager::new(self.session_id.clone(), self.thread_id.clone())
             .with_tool_output_policy(self.tool_output_policy.clone());
+        // Superseded snapshots are stale, not history (they would contradict the
+        // newest one); dropping only them yields an empty frame and no summary.
+        let superseded = superseded_snapshot_ids(&self.items);
         probe.items = self
             .items
             .iter()
-            .filter(|item| dropped_item_ids.contains(&item.id))
+            .filter(|item| dropped_item_ids.contains(&item.id) && !superseded.contains(&item.id))
             .cloned()
             .collect();
         for item in &mut probe.items {
@@ -4126,28 +4144,10 @@ impl ContextManager {
             .iter()
             .cloned()
             .collect::<HashSet<_>>();
-        // Superseded full snapshots leave here, where the prefix is rebuilt
-        // anyway, never on insert (that would invalidate the cached prefix).
-        let mut newest_snapshot_seen = HashSet::new();
-        let superseded_snapshots = self
-            .items
-            .iter()
-            .rev()
-            .filter(|item| retained_ids.contains(&item.id))
-            .filter_map(|item| match &item.kind {
-                TranscriptItemKind::ContextEvent {
-                    event_kind, label, ..
-                } if is_full_snapshot_event(*event_kind, label)
-                    && !newest_snapshot_seen.insert(label.as_str()) =>
-                {
-                    Some(item.id.clone())
-                }
-                _ => None,
-            })
-            .collect::<Vec<_>>();
-        for id in &superseded_snapshots {
-            retained_ids.remove(id);
-        }
+        // Superseded snapshots leave here, where the prefix is rebuilt anyway,
+        // never on insert (that would invalidate the cached prefix).
+        let superseded = superseded_snapshot_ids(&self.items);
+        retained_ids.retain(|id| !superseded.contains(id));
         let retained = self
             .items
             .iter()
