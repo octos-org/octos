@@ -294,6 +294,8 @@ mod rpc_session;
 pub(crate) mod rpc_skills;
 #[path = "oup/rpc_turn.rs"]
 pub(crate) mod rpc_turn;
+#[path = "oup/turn_goal.rs"]
+mod turn_goal;
 #[path = "oup/turn_helpers.rs"]
 mod turn_helpers;
 #[path = "oup/turn_review.rs"]
