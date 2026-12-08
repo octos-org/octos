@@ -268,8 +268,8 @@ struct Receipt {
     origin: WorkspaceDelivery,
 }
 
-fn receipt_path(dir: &Path, reference: &str) -> PathBuf {
-    dir.join(format!("{:x}.json", Sha256::digest(reference.as_bytes())))
+fn receipt_rows_dir(dir: &Path, reference: &str) -> PathBuf {
+    dir.join(format!("{:x}.rows", Sha256::digest(reference.as_bytes())))
 }
 
 // A rollback can reuse a sequence slot for a later turn.
@@ -283,7 +283,7 @@ fn row_receipt_path(rows: &Path, seq: usize, timestamp: DateTime<Utc>) -> PathBu
 
 impl Receipt {
     fn store(&self, dir: &Path) -> Result<()> {
-        let rows = receipt_path(dir, &self.reference).with_extension("rows");
+        let rows = receipt_rows_dir(dir, &self.reference);
         crate::media::ensure_private_dir(&rows)?;
         write_synced_json(&row_receipt_path(&rows, self.seq, self.timestamp), self)?;
         lifecycle::sync_dir(dir)
@@ -392,14 +392,8 @@ impl SessionManager {
         if !guard.is_live_delivery(generation) {
             return Ok(None);
         }
-        let legacy_path = receipt_path(&guard.delivery_dir(), reference);
-        let rows = legacy_path.with_extension("rows");
-        let legacy: Option<Receipt> = match tokio::fs::read(&legacy_path).await {
-            Ok(bytes) => Some(serde_json::from_slice(&bytes)?),
-            Err(err) if err.kind() == io::ErrorKind::NotFound => None,
-            Err(err) => return Err(err.into()),
-        };
-        if legacy.is_none() && !tokio::fs::try_exists(&rows).await? {
+        let rows = receipt_rows_dir(&guard.delivery_dir(), reference);
+        if !tokio::fs::try_exists(&rows).await? {
             return Ok(None);
         }
         let Some(mut session) = self.load(key).await else {
@@ -419,12 +413,7 @@ impl SessionManager {
                 let receipt: Receipt =
                     match tokio::fs::read(row_receipt_path(&rows, seq, row.timestamp)).await {
                         Ok(bytes) => serde_json::from_slice(&bytes)?,
-                        Err(err) if err.kind() == io::ErrorKind::NotFound => {
-                            let Some(receipt) = legacy.as_ref().filter(|r| r.seq == seq) else {
-                                continue;
-                            };
-                            receipt.clone()
-                        }
+                        Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
                         Err(err) => return Err(err.into()),
                     };
                 if receipt.seq == seq
