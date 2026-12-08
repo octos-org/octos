@@ -3,11 +3,13 @@
 use std::collections::BTreeMap;
 
 use chrono::{DateTime, Utc};
-use rusqlite::{OptionalExtension, Transaction, params};
+use rusqlite::{Transaction, params};
 use serde::{Deserialize, Serialize};
 
 use crate::team_audit::{TeamAuditInput, insert_audit_tx};
-use crate::team_auth::{TeamAuthError, TeamStore, map_sql, now_ms, ts_to_utc};
+use crate::team_auth::{
+    TeamAuthError, TeamStore, now_ms, ts_to_utc, tx_exec, tx_query_all, tx_query_opt,
+};
 use crate::team_auth_ops::TeamActor;
 use crate::team_spend::{
     OVERRIDE_SELECT, TeamSpendOverride, TeamUsageInput, insert_usage_tx, load_balance,
@@ -106,6 +108,16 @@ pub struct TeamUsageSummary {
     pub unattributed: Option<TeamUsageTotals>,
 }
 
+fn require_active_caller(
+    tx: &Transaction<'_>,
+    tenant: &str,
+    caller: TeamActor<'_>,
+) -> Result<(String, bool), TeamAuthError> {
+    TeamStore::active_member(tx, tenant, caller.user_id, caller.created_ms)?
+        .map(|(id, is_owner, _)| (id, is_owner))
+        .ok_or(TeamAuthError::NotOwner)
+}
+
 fn member_policy_view(
     tx: &Transaction<'_>,
     tenant: &str,
@@ -115,14 +127,6 @@ fn member_policy_view(
     today: &str,
 ) -> Result<TeamSpendPolicy, TeamAuthError> {
     let p = load_policy(tx, tenant, &format!("member:{mid}"))?;
-    let updated_ms: Option<i64> = tx
-        .query_row(
-            "SELECT updated_ms FROM team_spend_policies WHERE tenant_id = ?1 AND target_key = ?2",
-            params![tenant, format!("member:{mid}")],
-            |r| r.get(0),
-        )
-        .optional()
-        .map_err(map_sql)?;
     let (c, r, u) = load_balance(tx, &scope_key("member_day", tenant, &mid, Some(today)))?;
     Ok(TeamSpendPolicy {
         target: TeamSpendTarget::Member { membership_id: mid },
@@ -130,7 +134,7 @@ fn member_policy_view(
         daily_microusd: p.daily,
         per_session_microusd: p.per_session,
         lifetime_microusd: None,
-        updated_at: updated_ms.map(ts_to_utc),
+        updated_at: p.updated_ms.map(ts_to_utc),
         member_user_id: Some(uid),
         member_email: email,
         daily_balance: Some(TeamSpendBalance {
@@ -161,11 +165,7 @@ impl TeamStore {
         let tenant = self.tenant_id();
         let today = Utc::now().date_naive().to_string();
         self.tx(|tx| {
-            let Some((caller_id, is_owner, _)) =
-                Self::active_member(tx, tenant, caller.user_id, caller.created_ms)?
-            else {
-                return Err(TeamAuthError::NotOwner);
-            };
+            let (caller_id, is_owner) = require_active_caller(tx, tenant, caller)?;
             if !is_owner {
                 if target.is_some_and(|t| {
                     *t != TeamSpendTarget::Member {
@@ -174,14 +174,12 @@ impl TeamStore {
                 }) {
                     return Err(TeamAuthError::NotOwner);
                 }
-                let email = tx
-                    .query_row(
-                        "SELECT email FROM team_members WHERE id = ?1",
-                        params![&caller_id],
-                        |r| r.get(0),
-                    )
-                    .optional()
-                    .map_err(map_sql)?;
+                let email = tx_query_opt(
+                    tx,
+                    "SELECT email FROM team_members WHERE id = ?1",
+                    params![&caller_id],
+                    |r| r.get(0),
+                )?;
                 return Ok(TeamSpendLimitsView {
                     utc_date: today.clone(),
                     is_owner: false,
@@ -216,51 +214,46 @@ impl TeamStore {
                     unknown_count: tu,
                 }),
             });
-            let mut stmt = tx
-                .prepare("SELECT id, user_id, email FROM team_members WHERE tenant_id = ?1 AND status = 'active' ORDER BY is_owner DESC, created_ms ASC")
-                .map_err(map_sql)?;
-            let mrows: Vec<(String, String, String)> = stmt
-                .query_map(params![tenant], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
-                .map_err(map_sql)?
-                .collect::<std::result::Result<_, _>>()
-                .map_err(map_sql)?;
-            drop(stmt);
+            let mrows = tx_query_all(
+                tx,
+                "SELECT id, user_id, email FROM team_members WHERE tenant_id = ?1 AND status = 'active' ORDER BY is_owner DESC, created_ms ASC",
+                params![tenant],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)),
+            )?;
             let mut members = Vec::with_capacity(mrows.len());
             for (mid, uid, email) in mrows {
                 members.push(member_policy_view(tx, tenant, mid, uid, Some(email), &today)?);
             }
-            let mut jstmt = tx
-                .prepare("SELECT target_key, lifetime_microusd, revision, updated_ms FROM team_spend_policies WHERE tenant_id = ?1 AND target_key LIKE 'job:%' ORDER BY target_key ASC")
-                .map_err(map_sql)?;
-            let jobs = jstmt
-                .query_map(params![tenant], |r| {
+            let jobs = tx_query_all(
+                tx,
+                "SELECT target_key, lifetime_microusd, revision, updated_ms FROM team_spend_policies WHERE tenant_id = ?1 AND target_key LIKE 'job:%' ORDER BY target_key ASC",
+                params![tenant],
+                |r| {
                     Ok((
                         r.get::<_, String>(0)?,
                         r.get::<_, Option<i64>>(1)?,
                         r.get::<_, i64>(2)?,
                         r.get::<_, i64>(3)?,
                     ))
+                },
+            )?
+            .into_iter()
+            .filter_map(|(k, l, rev, upd)| {
+                Some(TeamSpendPolicy {
+                    target: TeamSpendTarget::Job {
+                        job_id: k.strip_prefix("job:")?.to_owned(),
+                    },
+                    revision: rev,
+                    daily_microusd: None,
+                    per_session_microusd: None,
+                    lifetime_microusd: l.and_then(|v| u64::try_from(v).ok()),
+                    updated_at: Some(ts_to_utc(upd)),
+                    member_user_id: None,
+                    member_email: None,
+                    daily_balance: None,
                 })
-                .map_err(map_sql)?
-                .collect::<std::result::Result<Vec<_>, _>>()
-                .map_err(map_sql)?
-                .into_iter()
-                .filter_map(|(k, l, rev, upd)| {
-                    Some(TeamSpendPolicy {
-                        target: TeamSpendTarget::Job {
-                            job_id: k.strip_prefix("job:")?.to_owned(),
-                        },
-                        revision: rev,
-                        daily_microusd: None,
-                        per_session_microusd: None,
-                        lifetime_microusd: l.and_then(|v| u64::try_from(v).ok()),
-                        updated_at: Some(ts_to_utc(upd)),
-                        member_user_id: None,
-                        member_email: None,
-                        daily_balance: None,
-                    })
-                })
-                .collect();
+            })
+            .collect();
             Ok(TeamSpendLimitsView {
                 utc_date: today,
                 is_owner: true,
@@ -289,15 +282,13 @@ impl TeamStore {
             let owner_id = Self::require_owner(tx, tenant, owner.user_id, owner.created_ms)?;
             let (mut member_user_id, mut member_email) = (None, None);
             if let TeamSpendTarget::Member { membership_id } = target {
-                let (uid, email): (String, String) = tx
-                    .query_row(
-                        "SELECT user_id, email FROM team_members WHERE id = ?1 AND tenant_id = ?2 AND status = 'active'",
-                        params![membership_id, tenant],
-                        |r| Ok((r.get(0)?, r.get(1)?)),
-                    )
-                    .optional()
-                    .map_err(map_sql)?
-                    .ok_or_else(|| TeamAuthError::NotFound("active member not found".into()))?;
+                let (uid, email): (String, String) = tx_query_opt(
+                    tx,
+                    "SELECT user_id, email FROM team_members WHERE id = ?1 AND tenant_id = ?2 AND status = 'active'",
+                    params![membership_id, tenant],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )?
+                .ok_or_else(|| TeamAuthError::NotFound("active member not found".into()))?;
                 member_user_id = Some(uid);
                 member_email = Some(email);
             }
@@ -314,13 +305,13 @@ impl TeamStore {
                 TeamSpendTarget::Job { .. } => (None, None, lifetime),
             };
             let next_rev = current.revision + 1;
-            tx.execute(
+            tx_exec(
+                tx,
                 "INSERT INTO team_spend_policies (tenant_id, target_key, daily_microusd, per_session_microusd, lifetime_microusd, revision, updated_ms)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
                  ON CONFLICT(tenant_id, target_key) DO UPDATE SET daily_microusd = excluded.daily_microusd, per_session_microusd = excluded.per_session_microusd, lifetime_microusd = excluded.lifetime_microusd, revision = excluded.revision, updated_ms = excluded.updated_ms",
                 params![tenant, &target_key, d, s, l, next_rev, now],
-            )
-            .map_err(map_sql)?;
+            )?;
             insert_audit_tx(
                 tx,
                 tenant,
@@ -354,23 +345,15 @@ impl TeamStore {
     ) -> Result<Vec<TeamSpendOverride>, TeamAuthError> {
         let tenant = self.tenant_id();
         self.tx(|tx| {
-            let Some((caller_id, is_owner, _)) =
-                Self::active_member(tx, tenant, caller.user_id, caller.created_ms)?
-            else {
-                return Err(TeamAuthError::NotOwner);
-            };
-            let mut stmt = tx
-                .prepare(&format!(
+            let (caller_id, is_owner) = require_active_caller(tx, tenant, caller)?;
+            tx_query_all(
+                tx,
+                &format!(
                     "{OVERRIDE_SELECT} WHERE o.tenant_id = ?1 AND (?2 = 1 OR o.charged_member_id = ?3) AND (?4 IS NULL OR o.status = ?4) ORDER BY o.created_ms DESC LIMIT 100"
-                ))
-                .map_err(map_sql)?;
-            stmt.query_map(
+                ),
                 params![tenant, i64::from(is_owner), &caller_id, status],
                 read_override_row,
             )
-            .map_err(map_sql)?
-            .collect::<std::result::Result<Vec<_>, _>>()
-            .map_err(map_sql)
         })
     }
 
@@ -384,59 +367,42 @@ impl TeamStore {
         let (now, tenant) = (now_ms(), self.tenant_id());
         self.tx(|tx| {
             let owner_id = Self::require_owner(tx, tenant, owner.user_id, owner.created_ms)?;
-            let ovr = tx
-                .query_row(
-                    &format!("{OVERRIDE_SELECT} WHERE o.id = ?1 AND o.tenant_id = ?2"),
-                    params![override_id, tenant],
-                    read_override_row,
-                )
-                .optional()
-                .map_err(map_sql)?
-                .ok_or_else(|| TeamAuthError::NotFound("spend override not found".into()))?;
+            let ovr = tx_query_opt(
+                tx,
+                &format!("{OVERRIDE_SELECT} WHERE o.id = ?1 AND o.tenant_id = ?2"),
+                params![override_id, tenant],
+                read_override_row,
+            )?
+            .ok_or_else(|| TeamAuthError::NotFound("spend override not found".into()))?;
             if ovr.status != "pending" {
                 return Err(TeamAuthError::Conflict(format!(
                     "spend override is already {}",
                     ovr.status
                 )));
             }
-            if !approve {
-                tx.execute(
-                    "UPDATE team_spend_overrides SET status = 'denied', decided_by_member_id = ?1, decided_ms = ?2 WHERE id = ?3",
-                    params![&owner_id, now, override_id],
-                )
-                .map_err(map_sql)?;
-                insert_audit_tx(
-                    tx,
-                    tenant,
-                    now,
-                    TeamAuditInput::allowed(
-                        owner.user_id,
-                        Some(&owner_id),
-                        Some(&ovr.workspace_id),
-                        "spend.override.deny",
-                        Some(override_id),
-                    ),
-                )?;
-                return load_override_by_id(tx, override_id);
-            }
-            let Some(est) = ovr.estimated_max_microusd else {
-                return Err(TeamAuthError::InvalidInput(
-                    "team_spend_bound_unenforceable: cannot approve unpriced call without configured model pricing".into(),
-                ));
+            let (status, approved_cap, audit_action) = if !approve {
+                ("denied", None, "spend.override.deny")
+            } else {
+                let Some(est) = ovr.estimated_max_microusd else {
+                    return Err(TeamAuthError::InvalidInput(
+                        "team_spend_bound_unenforceable: cannot approve unpriced call without configured model pricing".into(),
+                    ));
+                };
+                let cap = approved_max_microusd.ok_or_else(|| {
+                    TeamAuthError::InvalidInput("approved_max_microusd is required to approve".into())
+                })?;
+                if cap < est {
+                    return Err(TeamAuthError::InvalidInput(format!(
+                        "approved_max_microusd ({cap}) must cover estimated_max_microusd ({est})"
+                    )));
+                }
+                ("approved", Some(to_i64(cap)?), "spend.override.approve")
             };
-            let cap = approved_max_microusd.ok_or_else(|| {
-                TeamAuthError::InvalidInput("approved_max_microusd is required to approve".into())
-            })?;
-            if cap < est {
-                return Err(TeamAuthError::InvalidInput(format!(
-                    "approved_max_microusd ({cap}) must cover estimated_max_microusd ({est})"
-                )));
-            }
-            tx.execute(
-                "UPDATE team_spend_overrides SET status = 'approved', approved_max_microusd = ?1, decided_by_member_id = ?2, decided_ms = ?3 WHERE id = ?4",
-                params![to_i64(cap)?, &owner_id, now, override_id],
-            )
-            .map_err(map_sql)?;
+            tx_exec(
+                tx,
+                "UPDATE team_spend_overrides SET status = ?1, approved_max_microusd = ?2, decided_by_member_id = ?3, decided_ms = ?4 WHERE id = ?5",
+                params![status, approved_cap, &owner_id, now, override_id],
+            )?;
             insert_audit_tx(
                 tx,
                 tenant,
@@ -445,7 +411,7 @@ impl TeamStore {
                     owner.user_id,
                     Some(&owner_id),
                     Some(&ovr.workspace_id),
-                    "spend.override.approve",
+                    audit_action,
                     Some(override_id),
                 ),
             )?;
@@ -462,41 +428,38 @@ impl TeamStore {
     ) -> Result<TeamUsageSummary, TeamAuthError> {
         let tenant = self.tenant_id();
         self.tx(|tx| {
-            let Some((caller_id, is_owner, _)) =
-                Self::active_member(tx, tenant, caller.user_id, caller.created_ms)?
-            else {
-                return Err(TeamAuthError::NotOwner);
-            };
-            let mut stmt = tx
-                .prepare(
-                    "SELECT u.charged_member_id, COALESCE(u.charged_user_id, m.user_id), m.email,
-                            u.input_tokens, u.output_tokens, u.cost_microusd
-                     FROM team_usage_records u LEFT JOIN team_members m ON m.id = u.charged_member_id
-                     WHERE u.tenant_id = ?1 AND (?2 IS NULL OR u.workspace_id = ?2)
-                       AND (?3 IS NULL OR u.utc_date >= ?3) AND (?4 IS NULL OR u.utc_date <= ?4)
-                       AND (?5 = 1 OR u.charged_member_id = ?6)",
-                )
-                .map_err(map_sql)?;
-            let rows = stmt
-                .query_map(
-                    params![tenant, workspace_id, from_date, to_date, i64::from(is_owner), &caller_id],
-                    |r| {
-                        Ok((
-                            r.get::<_, Option<String>>(0)?,
-                            r.get::<_, Option<String>>(1)?,
-                            r.get::<_, Option<String>>(2)?,
-                            r.get::<_, i64>(3)?,
-                            r.get::<_, i64>(4)?,
-                            r.get::<_, Option<i64>>(5)?,
-                        ))
-                    },
-                )
-                .map_err(map_sql)?;
+            let (caller_id, is_owner) = require_active_caller(tx, tenant, caller)?;
+            let rows = tx_query_all(
+                tx,
+                "SELECT u.charged_member_id, COALESCE(u.charged_user_id, m.user_id), m.email,
+                        u.input_tokens, u.output_tokens, u.cost_microusd
+                 FROM team_usage_records u LEFT JOIN team_members m ON m.id = u.charged_member_id
+                 WHERE u.tenant_id = ?1 AND (?2 IS NULL OR u.workspace_id = ?2)
+                   AND (?3 IS NULL OR u.utc_date >= ?3) AND (?4 IS NULL OR u.utc_date <= ?4)
+                   AND (?5 = 1 OR u.charged_member_id = ?6)",
+                params![
+                    tenant,
+                    workspace_id,
+                    from_date,
+                    to_date,
+                    i64::from(is_owner),
+                    &caller_id
+                ],
+                |r| {
+                    Ok((
+                        r.get::<_, Option<String>>(0)?,
+                        r.get::<_, Option<String>>(1)?,
+                        r.get::<_, Option<String>>(2)?,
+                        r.get::<_, i64>(3)?,
+                        r.get::<_, i64>(4)?,
+                        r.get::<_, Option<i64>>(5)?,
+                    ))
+                },
+            )?;
             let (mut team_total, mut unattributed) =
                 (TeamUsageTotals::default(), TeamUsageTotals::default());
             let mut by_member: BTreeMap<String, TeamMemberUsage> = BTreeMap::new();
-            for row in rows {
-                let (mid, uid, email, inp, out, cost) = row.map_err(map_sql)?;
+            for (mid, uid, email, inp, out, cost) in rows {
                 let (inp_u, out_u, cost_u) = (
                     inp.max(0) as u64,
                     out.max(0) as u64,
@@ -513,17 +476,15 @@ impl TeamStore {
                 };
                 add(&mut team_total);
                 match mid {
-                    Some(member_id) => add(
-                        &mut by_member
-                            .entry(member_id.clone())
-                            .or_insert_with(|| TeamMemberUsage {
-                                membership_id: member_id,
-                                user_id: uid,
-                                email,
-                                totals: TeamUsageTotals::default(),
-                            })
-                            .totals,
-                    ),
+                    Some(member_id) => add(&mut by_member
+                        .entry(member_id.clone())
+                        .or_insert_with(|| TeamMemberUsage {
+                            membership_id: member_id,
+                            user_id: uid,
+                            email,
+                            totals: TeamUsageTotals::default(),
+                        })
+                        .totals),
                     None => add(&mut unattributed),
                 }
             }

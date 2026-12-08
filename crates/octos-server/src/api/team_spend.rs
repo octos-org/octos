@@ -389,6 +389,9 @@ pub fn for_interactive_turn(
     turn: &TurnId,
     prices: HashMap<String, ConfiguredModelPrice>,
 ) -> Option<Arc<dyn OpenAiBilling>> {
+    fn denied_billing(reason: &'static str) -> Arc<dyn OpenAiBilling> {
+        Arc::new(DeniedTeamSpend { reason })
+    }
     let cron_ctx = current_cron_job_context();
     let effective_profile = cron_ctx
         .as_ref()
@@ -396,19 +399,14 @@ pub fn for_interactive_turn(
         .unwrap_or(profile_hint);
     let team_session = is_team_session(state, identity, Some(effective_profile), session);
     let Some(team) = state.team_workspaces.as_ref().map(Arc::clone) else {
-        return team_session.then(|| {
-            Arc::new(DeniedTeamSpend {
-                reason: "Team workspaces are disabled for this session",
-            }) as Arc<dyn OpenAiBilling>
-        });
+        return team_session
+            .then(|| denied_billing("Team workspaces are disabled for this session"));
     };
     let Some((resolved, origin_kind, job_id)) =
         resolve_actor_identity(state, identity, effective_profile)
     else {
         return team_session.then(|| {
-            Arc::new(DeniedTeamSpend {
-                reason: "Team spend billing requires an authenticated member identity",
-            }) as Arc<dyn OpenAiBilling>
+            denied_billing("Team spend billing requires an authenticated member identity")
         });
     };
     let action = if job_id.is_some() {
@@ -426,15 +424,15 @@ pub fn for_interactive_turn(
         Ok(Some(g)) => g,
         Ok(None) => return None,
         Err(_) => {
-            return Some(Arc::new(DeniedTeamSpend {
-                reason: "Team workspace authorization denied for this turn",
-            }));
+            return Some(denied_billing(
+                "Team workspace authorization denied for this turn",
+            ));
         }
     };
     let AuthIdentity::User { id: user_id, .. } = resolved else {
-        return Some(Arc::new(DeniedTeamSpend {
-            reason: "Team spend billing requires a named user identity",
-        }));
+        return Some(denied_billing(
+            "Team spend billing requires a named user identity",
+        ));
     };
     Some(Arc::new(TeamTurnSpend {
         meta: Arc::new(TurnMeta {

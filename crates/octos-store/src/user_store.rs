@@ -82,14 +82,7 @@ impl UserStore {
     /// Get a single user by ID.
     pub fn get(&self, id: &str) -> Result<Option<User>> {
         validate_user_id(id)?;
-        let content = match std::fs::read_to_string(self.user_path(id)) {
-            Ok(content) => content,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(e) => return Err(e).wrap_err_with(|| format!("failed to read user: {id}")),
-        };
-        let user = serde_json::from_str(&content)
-            .wrap_err_with(|| format!("failed to parse user: {id}"))?;
-        Ok(Some(user))
+        crate::private_file::read_json_optional(&self.user_path(id))
     }
 
     /// Find a user by email address.

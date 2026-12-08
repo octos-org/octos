@@ -3,8 +3,10 @@
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
-use eyre::{Result, WrapErr};
+use eyre::{Result, WrapErr, ensure};
+use rusqlite::{Connection, OpenFlags};
 use serde::de::DeserializeOwned;
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -79,6 +81,87 @@ pub(crate) fn remove_if_exists(path: &Path) -> Result<()> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(e) => Err(e).wrap_err_with(|| format!("failed to delete {}", path.display())),
     }
+}
+
+pub(crate) fn ensure_private_dir(dir: &Path, label: &str) -> Result<()> {
+    std::fs::create_dir_all(dir)
+        .wrap_err_with(|| format!("create {label} dir {}", dir.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
+}
+
+pub(crate) fn verify_private_dir(dir: &Path, label: &str) -> Result<()> {
+    let meta = dir.symlink_metadata()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        ensure!(
+            meta.is_dir() && meta.permissions().mode() & 0o077 == 0,
+            "{label} directory must be private"
+        );
+    }
+    #[cfg(not(unix))]
+    ensure!(meta.is_dir(), "{label} directory must exist");
+    Ok(())
+}
+
+pub(crate) fn verify_private_regular_file(
+    path: &Path,
+    require_private_parent: bool,
+    label: &str,
+) -> Result<()> {
+    if require_private_parent && let Some(parent) = path.parent() {
+        verify_private_dir(parent, label)?;
+    }
+    let meta = path.symlink_metadata()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        ensure!(
+            meta.is_file() && meta.permissions().mode() & 0o077 == 0,
+            "{label} must be a private regular file"
+        );
+    }
+    #[cfg(not(unix))]
+    ensure!(meta.is_file(), "{label} must be a regular file");
+    Ok(())
+}
+
+pub(crate) fn prepare_private_sqlite_file(
+    path: &Path,
+    require_private_parent: bool,
+    label: &str,
+) -> Result<()> {
+    if require_private_parent && let Some(parent) = path.parent() {
+        verify_private_dir(parent, label)?;
+    }
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    if let Err(err) = opts.open(path)
+        && err.kind() != std::io::ErrorKind::AlreadyExists
+    {
+        return Err(err).wrap_err_with(|| format!("prepare {label}"));
+    }
+    verify_private_regular_file(path, require_private_parent, label)
+}
+
+pub(crate) fn open_private_sqlite(
+    path: &Path,
+    access: OpenFlags,
+    busy_timeout_secs: u64,
+) -> Result<Connection> {
+    let db = Connection::open_with_flags(path, access | OpenFlags::SQLITE_OPEN_NOFOLLOW)?;
+    db.busy_timeout(Duration::from_secs(busy_timeout_secs))?;
+    Ok(db)
 }
 
 #[cfg(test)]
