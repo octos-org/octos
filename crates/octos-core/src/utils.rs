@@ -110,7 +110,7 @@ pub fn truncate_head_tail_report(s: &str, max_len: usize, head_ratio: f32) -> Tr
 /// Default per-tool output limits (max chars). Tools not listed use the global default.
 ///
 /// High-volume aggregation tools (`search` / `deep_search`) intentionally
-/// exceed the 50K default: their JSON payloads bundle dozens of hits in a
+/// exceed the 24K default: their JSON payloads bundle dozens of hits in a
 /// single call. When their output is middle-elided the
 /// LLM mistakes the elision marker for "incomplete results" and retries with
 /// drifting arguments — see the `web-1779494658716-mxrxe8` diagnostic and PR
@@ -119,23 +119,23 @@ pub fn truncate_head_tail_report(s: &str, max_len: usize, head_ratio: f32) -> Tr
 /// Note on `search` vs `deep_search`: the bundled deep-search skill exposes
 /// its runtime tool as `search` (see `app-skills/deep-search/manifest.json`
 /// — `"tool_name": "search"`). Execution looks limits up by the runtime tool
-/// name, so the 200K budget MUST be keyed on `search` to take effect for the
+/// name, so the larger budget MUST be keyed on `search` to take effect for the
 /// shipping skill. `deep_search` is kept as a defensive alias / contract slot
 /// for future variants and any external consumers that key on the contract
 /// name rather than the runtime name.
 pub fn tool_output_limit(tool_name: &str) -> usize {
     match tool_name {
-        "read_file" => 50_000,
-        "shell" => 30_000,
-        "grep" => 30_000,
-        "web_fetch" => 40_000,
-        "web_search" => 20_000,
+        "read_file" => 24_000,
+        "shell" => 16_000,
+        "grep" => 16_000,
+        "web_fetch" => 24_000,
+        "web_search" => 16_000,
         // `search` is the runtime tool name of the bundled deep-search skill
         // (see `app-skills/deep-search/manifest.json`); `deep_search` is the
         // contract slot kept as a defensive alias for future variants.
-        "search" => 200_000,
-        "deep_search" => 200_000,
-        _ => 50_000, // global default
+        "search" => 48_000,
+        "deep_search" => 48_000,
+        _ => 24_000, // global default
     }
 }
 
