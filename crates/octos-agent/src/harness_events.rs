@@ -744,6 +744,29 @@ pub struct HarnessCredentialRotationEvent {
     pub extra: HashMap<String, Value>,
 }
 
+macro_rules! match_all_payload {
+    ($payload:expr, $data:ident => $body:expr) => {
+        match $payload {
+            HarnessEventPayload::Progress { data: $data } => $body,
+            HarnessEventPayload::Phase { data: $data } => $body,
+            HarnessEventPayload::Artifact { data: $data } => $body,
+            HarnessEventPayload::ValidatorResult { data: $data } => $body,
+            HarnessEventPayload::Retry { data: $data } => $body,
+            HarnessEventPayload::Failure { data: $data } => $body,
+            HarnessEventPayload::McpServerCall { data: $data } => $body,
+            HarnessEventPayload::SubAgentDispatch { data: $data } => $body,
+            HarnessEventPayload::SwarmDispatch { data: $data } => $body,
+            HarnessEventPayload::SwarmReviewDecision { data: $data } => $body,
+            HarnessEventPayload::CostAttribution { data: $data } => $body,
+            HarnessEventPayload::RoutingDecision { data: $data } => $body,
+            HarnessEventPayload::CredentialRotation { data: $data } => $body,
+            HarnessEventPayload::SessionSanitized { data: $data } => $body,
+            HarnessEventPayload::SubagentProgress { data: $data } => $body,
+            HarnessEventPayload::Error { data: $data } => $body,
+        }
+    };
+}
+
 impl HarnessEvent {
     pub fn progress(
         session_id: impl Into<String>,
@@ -905,82 +928,62 @@ impl HarnessEvent {
                 self.schema
             )));
         }
+        validate_common_ids(self.session_id(), self.task_id())?;
+        validate_optional_name("workflow", self.workflow(), MAX_WORKFLOW_BYTES)?;
 
         match &self.payload {
             HarnessEventPayload::Progress { data } => {
-                if data.schema_version > HARNESS_PROGRESS_EVENT_SCHEMA_VERSION {
-                    return Err(HarnessEventError(format!(
-                        "unsupported harness progress schema_version {} (max supported: {})",
-                        data.schema_version, HARNESS_PROGRESS_EVENT_SCHEMA_VERSION
-                    )));
-                }
-                validate_common_ids(&data.session_id, &data.task_id)?;
-                validate_optional_name("workflow", data.workflow.as_deref(), MAX_WORKFLOW_BYTES)?;
+                validate_schema_ver(
+                    "harness progress",
+                    data.schema_version,
+                    HARNESS_PROGRESS_EVENT_SCHEMA_VERSION,
+                )?;
                 validate_phase(&data.phase)?;
                 validate_optional_message(data.message.as_deref())?;
                 validate_progress(data.progress)?;
             }
             HarnessEventPayload::Phase { data } => {
-                validate_common_ids(&data.session_id, &data.task_id)?;
-                validate_optional_name("workflow", data.workflow.as_deref(), MAX_WORKFLOW_BYTES)?;
                 validate_phase(&data.phase)?;
                 validate_optional_message(data.message.as_deref())?;
             }
             HarnessEventPayload::Artifact { data } => {
-                validate_common_ids(&data.session_id, &data.task_id)?;
-                validate_optional_name("workflow", data.workflow.as_deref(), MAX_WORKFLOW_BYTES)?;
                 validate_optional_name("phase", data.phase.as_deref(), MAX_PHASE_BYTES)?;
                 validate_bounded("artifact name", &data.name, MAX_MESSAGE_BYTES)?;
                 validate_optional_message(data.message.as_deref())?;
-                if let Some(path) = data.path.as_deref() {
-                    validate_bounded("artifact path", path, MAX_MESSAGE_BYTES)?;
-                }
+                validate_optional_name("artifact path", data.path.as_deref(), MAX_MESSAGE_BYTES)?;
             }
             HarnessEventPayload::ValidatorResult { data } => {
-                if data.schema_version > VALIDATOR_RESULT_SCHEMA_VERSION {
-                    return Err(HarnessEventError(format!(
-                        "unsupported validator result schema_version {} (max supported: {})",
-                        data.schema_version, VALIDATOR_RESULT_SCHEMA_VERSION
-                    )));
-                }
-                validate_common_ids(&data.session_id, &data.task_id)?;
-                validate_optional_name("workflow", data.workflow.as_deref(), MAX_WORKFLOW_BYTES)?;
+                validate_schema_ver(
+                    "validator result",
+                    data.schema_version,
+                    VALIDATOR_RESULT_SCHEMA_VERSION,
+                )?;
                 validate_optional_name("phase", data.phase.as_deref(), MAX_PHASE_BYTES)?;
                 validate_bounded("validator", &data.validator, MAX_MESSAGE_BYTES)?;
                 validate_optional_message(data.message.as_deref())?;
             }
             HarnessEventPayload::Retry { data } => {
-                validate_common_ids(&data.session_id, &data.task_id)?;
-                validate_optional_name("workflow", data.workflow.as_deref(), MAX_WORKFLOW_BYTES)?;
                 validate_optional_name("phase", data.phase.as_deref(), MAX_PHASE_BYTES)?;
                 validate_optional_message(data.message.as_deref())?;
             }
             HarnessEventPayload::Failure { data } => {
-                validate_common_ids(&data.session_id, &data.task_id)?;
-                validate_optional_name("workflow", data.workflow.as_deref(), MAX_WORKFLOW_BYTES)?;
                 validate_optional_name("phase", data.phase.as_deref(), MAX_PHASE_BYTES)?;
                 validate_bounded("failure message", &data.message, MAX_MESSAGE_BYTES)?;
             }
             HarnessEventPayload::McpServerCall { data } => {
-                validate_common_ids(&data.session_id, &data.task_id)?;
                 validate_bounded("tool", &data.tool, MAX_WORKFLOW_BYTES)?;
                 validate_bounded("caller_id", &data.caller_id, MAX_WORKFLOW_BYTES)?;
                 validate_bounded("transport", &data.transport, MAX_PHASE_BYTES)?;
                 validate_bounded("outcome", &data.outcome, MAX_PHASE_BYTES)?;
                 validate_optional_name("contract", data.contract.as_deref(), MAX_WORKFLOW_BYTES)?;
-                if let Some(error) = data.error.as_deref() {
-                    validate_bounded("error", error, MAX_MESSAGE_BYTES)?;
-                }
+                validate_optional_name("error", data.error.as_deref(), MAX_MESSAGE_BYTES)?;
             }
             HarnessEventPayload::SubAgentDispatch { data } => {
-                if data.schema_version > SUB_AGENT_DISPATCH_SCHEMA_VERSION {
-                    return Err(HarnessEventError(format!(
-                        "unsupported sub-agent dispatch schema_version {} (max supported: {})",
-                        data.schema_version, SUB_AGENT_DISPATCH_SCHEMA_VERSION
-                    )));
-                }
-                validate_common_ids(&data.session_id, &data.task_id)?;
-                validate_optional_name("workflow", data.workflow.as_deref(), MAX_WORKFLOW_BYTES)?;
+                validate_schema_ver(
+                    "sub-agent dispatch",
+                    data.schema_version,
+                    SUB_AGENT_DISPATCH_SCHEMA_VERSION,
+                )?;
                 validate_optional_name("phase", data.phase.as_deref(), MAX_PHASE_BYTES)?;
                 validate_bounded("sub-agent backend", &data.backend, MAX_MESSAGE_BYTES)?;
                 validate_bounded("sub-agent endpoint", &data.endpoint, MAX_MESSAGE_BYTES)?;
@@ -988,14 +991,11 @@ impl HarnessEvent {
                 validate_optional_message(data.message.as_deref())?;
             }
             HarnessEventPayload::SwarmDispatch { data } => {
-                if data.schema_version > SWARM_DISPATCH_SCHEMA_VERSION {
-                    return Err(HarnessEventError(format!(
-                        "unsupported swarm dispatch schema_version {} (max supported: {})",
-                        data.schema_version, SWARM_DISPATCH_SCHEMA_VERSION
-                    )));
-                }
-                validate_common_ids(&data.session_id, &data.task_id)?;
-                validate_optional_name("workflow", data.workflow.as_deref(), MAX_WORKFLOW_BYTES)?;
+                validate_schema_ver(
+                    "swarm dispatch",
+                    data.schema_version,
+                    SWARM_DISPATCH_SCHEMA_VERSION,
+                )?;
                 validate_optional_name("phase", data.phase.as_deref(), MAX_PHASE_BYTES)?;
                 validate_bounded("swarm dispatch_id", &data.dispatch_id, MAX_MESSAGE_BYTES)?;
                 validate_bounded("swarm topology", &data.topology, MAX_MESSAGE_BYTES)?;
@@ -1003,30 +1003,22 @@ impl HarnessEvent {
                 validate_optional_message(data.message.as_deref())?;
             }
             HarnessEventPayload::SwarmReviewDecision { data } => {
-                if data.schema_version > SWARM_REVIEW_DECISION_SCHEMA_VERSION {
-                    return Err(HarnessEventError(format!(
-                        "unsupported swarm review decision schema_version {} (max supported: {})",
-                        data.schema_version, SWARM_REVIEW_DECISION_SCHEMA_VERSION
-                    )));
-                }
-                validate_common_ids(&data.session_id, &data.task_id)?;
-                validate_optional_name("workflow", data.workflow.as_deref(), MAX_WORKFLOW_BYTES)?;
+                validate_schema_ver(
+                    "swarm review decision",
+                    data.schema_version,
+                    SWARM_REVIEW_DECISION_SCHEMA_VERSION,
+                )?;
                 validate_optional_name("phase", data.phase.as_deref(), MAX_PHASE_BYTES)?;
                 validate_bounded("review dispatch_id", &data.dispatch_id, MAX_MESSAGE_BYTES)?;
                 validate_bounded("reviewer", &data.reviewer, MAX_SESSION_ID_BYTES)?;
-                if let Some(notes) = data.notes.as_deref() {
-                    validate_bounded("review notes", notes, MAX_MESSAGE_BYTES)?;
-                }
+                validate_optional_name("review notes", data.notes.as_deref(), MAX_MESSAGE_BYTES)?;
             }
             HarnessEventPayload::CostAttribution { data } => {
-                if data.schema_version > COST_ATTRIBUTION_SCHEMA_VERSION {
-                    return Err(HarnessEventError(format!(
-                        "unsupported cost attribution schema_version {} (max supported: {})",
-                        data.schema_version, COST_ATTRIBUTION_SCHEMA_VERSION
-                    )));
-                }
-                validate_common_ids(&data.session_id, &data.task_id)?;
-                validate_optional_name("workflow", data.workflow.as_deref(), MAX_WORKFLOW_BYTES)?;
+                validate_schema_ver(
+                    "cost attribution",
+                    data.schema_version,
+                    COST_ATTRIBUTION_SCHEMA_VERSION,
+                )?;
                 validate_optional_name("phase", data.phase.as_deref(), MAX_PHASE_BYTES)?;
                 validate_bounded("attribution_id", &data.attribution_id, MAX_MESSAGE_BYTES)?;
                 validate_bounded("contract_id", &data.contract_id, MAX_MESSAGE_BYTES)?;
@@ -1046,8 +1038,6 @@ impl HarnessEvent {
                 }
             }
             HarnessEventPayload::RoutingDecision { data } => {
-                validate_common_ids(&data.session_id, &data.task_id)?;
-                validate_optional_name("workflow", data.workflow.as_deref(), MAX_WORKFLOW_BYTES)?;
                 validate_optional_name("phase", data.phase.as_deref(), MAX_PHASE_BYTES)?;
                 validate_bounded("tier", &data.tier, MAX_PHASE_BYTES)?;
                 validate_optional_name("lane", data.lane.as_deref(), MAX_PHASE_BYTES)?;
@@ -1056,7 +1046,6 @@ impl HarnessEvent {
                 }
             }
             HarnessEventPayload::CredentialRotation { data } => {
-                validate_common_ids(&data.session_id, &data.task_id)?;
                 validate_bounded(
                     "credential_id",
                     &data.credential_id,
@@ -1066,32 +1055,25 @@ impl HarnessEvent {
                 validate_bounded("strategy", &data.strategy, MAX_PHASE_BYTES)?;
             }
             HarnessEventPayload::SessionSanitized { data } => {
-                validate_common_ids(&data.session_id, &data.task_id)?;
-                validate_optional_name("workflow", data.workflow.as_deref(), MAX_WORKFLOW_BYTES)?;
                 for warning in &data.warnings {
                     validate_bounded("warning", warning, MAX_MESSAGE_BYTES)?;
                 }
             }
             HarnessEventPayload::SubagentProgress { data } => {
-                validate_common_ids(&data.session_id, &data.task_id)?;
                 validate_bounded("summary", &data.summary, MAX_MESSAGE_BYTES)?;
             }
             HarnessEventPayload::Error { data } => {
-                if data.schema_version > HARNESS_ERROR_SCHEMA_VERSION {
-                    return Err(HarnessEventError(format!(
-                        "unsupported harness error schema_version {} (max supported: {})",
-                        data.schema_version, HARNESS_ERROR_SCHEMA_VERSION
-                    )));
-                }
-                validate_common_ids(&data.session_id, &data.task_id)?;
-                validate_optional_name("workflow", data.workflow.as_deref(), MAX_WORKFLOW_BYTES)?;
+                validate_schema_ver(
+                    "harness error",
+                    data.schema_version,
+                    HARNESS_ERROR_SCHEMA_VERSION,
+                )?;
                 validate_optional_name("phase", data.phase.as_deref(), MAX_PHASE_BYTES)?;
                 validate_bounded("variant", &data.variant, MAX_PHASE_BYTES)?;
                 validate_bounded("recovery", &data.recovery, MAX_PHASE_BYTES)?;
                 validate_bounded("error message", &data.message, MAX_MESSAGE_BYTES)?;
             }
         }
-
         Ok(())
     }
 
@@ -1100,363 +1082,177 @@ impl HarnessEvent {
         fallback_workflow_kind: Option<&str>,
         fallback_current_phase: Option<&str>,
     ) -> Value {
-        match &self.payload {
+        macro_rules! put {
+            ($m:ident, $($k:expr => $v:expr),* $(,)?) => {{
+                $( $m.insert($k.into(), serde_json::json!($v)); )*
+            }};
+        }
+        let workflow = self.workflow().or(fallback_workflow_kind);
+        let current_phase = self.phase().or(fallback_current_phase);
+        // `preserve_order` is on workspace-wide and this value is stored as the
+        // task's `runtime_detail` string and served to the UI, so the key order
+        // is part of the output: `schema, [schema_version], kind, session_id,
+        // task_id, workflow, workflow_kind, [phase], current_phase, …`.
+        let base = |kind: &str, sv: Option<u32>, include_phase: bool| {
+            let mut m = serde_json::Map::new();
+            put!(m, "schema" => self.schema);
+            if let Some(sv) = sv {
+                m.insert("schema_version".into(), serde_json::json!(sv));
+            }
+            put!(m,
+                "kind" => kind,
+                "session_id" => self.session_id(), "task_id" => self.task_id(),
+                "workflow" => workflow, "workflow_kind" => workflow,
+            );
+            if include_phase {
+                m.insert("phase".into(), serde_json::json!(self.phase()));
+            }
+            put!(m, "current_phase" => current_phase);
+            m
+        };
+        let obj = match &self.payload {
             HarnessEventPayload::Progress { data } => {
-                let workflow = data.workflow.as_deref().or(fallback_workflow_kind);
-                let current_phase = Some(data.phase.as_str()).or(fallback_current_phase);
-                let message = data.message.as_deref();
-                let mut detail = serde_json::json!({
-                    "schema": self.schema,
-                    "schema_version": data.schema_version,
-                    "kind": "progress",
-                    "session_id": data.session_id,
-                    "task_id": data.task_id,
-                    "workflow": workflow,
-                    "workflow_kind": workflow,
-                    "phase": data.phase,
-                    "current_phase": current_phase,
-                    "message": message,
-                    "progress_message": message,
-                    "progress": data.progress,
-                });
+                let mut m = base("progress", Some(data.schema_version), true);
+                put!(m, "message" => data.message, "progress_message" => data.message, "progress" => data.progress);
                 // Gap 4.2 — additively surface the structured `extra` fields
                 // (node/node_index/node_total/eta_secs/preview) so consumers
                 // can render real per-node progress. Canonical typed keys win:
                 // a producer can never clobber `progress`/`kind`/etc. by
                 // stuffing them into `extra`.
-                if !data.extra.is_empty() {
-                    if let Some(obj) = detail.as_object_mut() {
-                        for (k, v) in &data.extra {
-                            obj.entry(k.clone()).or_insert_with(|| v.clone());
-                        }
-                    }
+                for (k, v) in &data.extra {
+                    m.entry(k.clone()).or_insert_with(|| v.clone());
                 }
-                detail
+                m
             }
             HarnessEventPayload::Phase { data } => {
-                let workflow = data.workflow.as_deref().or(fallback_workflow_kind);
-                let current_phase = Some(data.phase.as_str()).or(fallback_current_phase);
-                let message = data.message.as_deref();
-                serde_json::json!({
-                    "schema": self.schema,
-                    "kind": "phase",
-                    "session_id": data.session_id,
-                    "task_id": data.task_id,
-                    "workflow": workflow,
-                    "workflow_kind": workflow,
-                    "phase": data.phase,
-                    "current_phase": current_phase,
-                    "message": message,
-                    "progress_message": message,
-                })
+                let mut m = base("phase", None, true);
+                put!(m, "message" => data.message, "progress_message" => data.message);
+                m
             }
             HarnessEventPayload::Artifact { data } => {
-                let workflow = data.workflow.as_deref().or(fallback_workflow_kind);
-                let current_phase = data.phase.as_deref().or(fallback_current_phase);
-                serde_json::json!({
-                    "schema": self.schema,
-                    "kind": "artifact",
-                    "session_id": data.session_id,
-                    "task_id": data.task_id,
-                    "workflow": workflow,
-                    "workflow_kind": workflow,
-                    "phase": data.phase,
-                    "current_phase": current_phase,
-                    "artifact_name": data.name,
-                    "artifact_path": data.path,
-                    "message": data.message,
-                })
+                let mut m = base("artifact", None, true);
+                put!(m, "artifact_name" => data.name, "artifact_path" => data.path, "message" => data.message);
+                m
             }
             HarnessEventPayload::ValidatorResult { data } => {
-                let workflow = data.workflow.as_deref().or(fallback_workflow_kind);
-                let current_phase = data.phase.as_deref().or(fallback_current_phase);
-                serde_json::json!({
-                    "schema": self.schema,
-                    "schema_version": data.schema_version,
-                    "kind": "validator_result",
-                    "session_id": data.session_id,
-                    "task_id": data.task_id,
-                    "workflow": workflow,
-                    "workflow_kind": workflow,
-                    "phase": data.phase,
-                    "current_phase": current_phase,
-                    "validator": data.validator,
-                    "passed": data.passed,
-                    "message": data.message,
-                })
+                let mut m = base("validator_result", Some(data.schema_version), true);
+                put!(m, "validator" => data.validator, "passed" => data.passed, "message" => data.message);
+                m
             }
             HarnessEventPayload::Retry { data } => {
-                let workflow = data.workflow.as_deref().or(fallback_workflow_kind);
-                let current_phase = data.phase.as_deref().or(fallback_current_phase);
-                serde_json::json!({
-                    "schema": self.schema,
-                    "kind": "retry",
-                    "session_id": data.session_id,
-                    "task_id": data.task_id,
-                    "workflow": workflow,
-                    "workflow_kind": workflow,
-                    "phase": data.phase,
-                    "current_phase": current_phase,
-                    "attempt": data.attempt,
-                    "message": data.message,
-                })
+                let mut m = base("retry", None, true);
+                put!(m, "attempt" => data.attempt, "message" => data.message);
+                m
             }
             HarnessEventPayload::Failure { data } => {
-                let workflow = data.workflow.as_deref().or(fallback_workflow_kind);
-                let current_phase = data.phase.as_deref().or(fallback_current_phase);
-                serde_json::json!({
-                    "schema": self.schema,
-                    "kind": "failure",
-                    "session_id": data.session_id,
-                    "task_id": data.task_id,
-                    "workflow": workflow,
-                    "workflow_kind": workflow,
-                    "phase": data.phase,
-                    "current_phase": current_phase,
-                    "message": data.message,
-                    "retryable": data.retryable,
-                })
+                let mut m = base("failure", None, true);
+                put!(m, "message" => data.message, "retryable" => data.retryable);
+                m
             }
-            HarnessEventPayload::McpServerCall { data } => serde_json::json!({
-                "schema": self.schema,
-                "kind": "mcp_server_call",
-                "session_id": data.session_id,
-                "task_id": data.task_id,
-                "tool": data.tool,
-                "caller_id": data.caller_id,
-                "transport": data.transport,
-                "outcome": data.outcome,
-                "contract": data.contract,
-                "workflow": fallback_workflow_kind,
-                "workflow_kind": fallback_workflow_kind,
-                "current_phase": fallback_current_phase,
-                "error": data.error,
-            }),
+            HarnessEventPayload::McpServerCall { data } => {
+                // Literal: the workflow/phase keys come AFTER the call fields here.
+                return serde_json::json!({
+                    "schema": self.schema, "kind": "mcp_server_call",
+                    "session_id": data.session_id, "task_id": data.task_id,
+                    "tool": data.tool, "caller_id": data.caller_id, "transport": data.transport,
+                    "outcome": data.outcome, "contract": data.contract,
+                    "workflow": fallback_workflow_kind, "workflow_kind": fallback_workflow_kind,
+                    "current_phase": fallback_current_phase, "error": data.error,
+                });
+            }
             HarnessEventPayload::SubAgentDispatch { data } => {
-                let workflow = data.workflow.as_deref().or(fallback_workflow_kind);
-                let current_phase = data.phase.as_deref().or(fallback_current_phase);
-                serde_json::json!({
-                    "schema": self.schema,
-                    "schema_version": data.schema_version,
-                    "kind": "sub_agent_dispatch",
-                    "session_id": data.session_id,
-                    "task_id": data.task_id,
-                    "workflow": workflow,
-                    "workflow_kind": workflow,
-                    "phase": data.phase,
-                    "current_phase": current_phase,
-                    "backend": data.backend,
-                    "endpoint": data.endpoint,
-                    "outcome": data.outcome,
-                    "message": data.message,
-                })
+                let mut m = base("sub_agent_dispatch", Some(data.schema_version), true);
+                put!(m, "backend" => data.backend, "endpoint" => data.endpoint, "outcome" => data.outcome, "message" => data.message);
+                m
             }
             HarnessEventPayload::SwarmDispatch { data } => {
-                let workflow = data.workflow.as_deref().or(fallback_workflow_kind);
-                let current_phase = data.phase.as_deref().or(fallback_current_phase);
-                serde_json::json!({
-                    "schema": self.schema,
-                    "schema_version": data.schema_version,
-                    "kind": "swarm_dispatch",
-                    "session_id": data.session_id,
-                    "task_id": data.task_id,
-                    "workflow": workflow,
-                    "workflow_kind": workflow,
-                    "phase": data.phase,
-                    "current_phase": current_phase,
-                    "dispatch_id": data.dispatch_id,
-                    "topology": data.topology,
-                    "outcome": data.outcome,
-                    "total_subtasks": data.total_subtasks,
-                    "completed_subtasks": data.completed_subtasks,
-                    "retry_round": data.retry_round,
-                    "message": data.message,
-                })
+                let mut m = base("swarm_dispatch", Some(data.schema_version), true);
+                put!(m,
+                    "dispatch_id" => data.dispatch_id, "topology" => data.topology, "outcome" => data.outcome,
+                    "total_subtasks" => data.total_subtasks, "completed_subtasks" => data.completed_subtasks,
+                    "retry_round" => data.retry_round, "message" => data.message,
+                );
+                m
             }
             HarnessEventPayload::SwarmReviewDecision { data } => {
-                let workflow = data.workflow.as_deref().or(fallback_workflow_kind);
-                let current_phase = data.phase.as_deref().or(fallback_current_phase);
-                serde_json::json!({
-                    "schema": self.schema,
-                    "schema_version": data.schema_version,
-                    "kind": "swarm_review_decision",
-                    "session_id": data.session_id,
-                    "task_id": data.task_id,
-                    "workflow": workflow,
-                    "workflow_kind": workflow,
-                    "phase": data.phase,
-                    "current_phase": current_phase,
-                    "dispatch_id": data.dispatch_id,
-                    "accepted": data.accepted,
-                    "reviewer": data.reviewer,
-                    "notes": data.notes,
-                })
+                let mut m = base("swarm_review_decision", Some(data.schema_version), true);
+                put!(m, "dispatch_id" => data.dispatch_id, "accepted" => data.accepted, "reviewer" => data.reviewer, "notes" => data.notes);
+                m
             }
             HarnessEventPayload::CostAttribution { data } => {
-                let workflow = data.workflow.as_deref().or(fallback_workflow_kind);
-                let current_phase = data.phase.as_deref().or(fallback_current_phase);
-                serde_json::json!({
-                    "schema": self.schema,
-                    "schema_version": data.schema_version,
-                    "kind": "cost_attribution",
-                    "session_id": data.session_id,
-                    "task_id": data.task_id,
-                    "workflow": workflow,
-                    "workflow_kind": workflow,
-                    "phase": data.phase,
-                    "current_phase": current_phase,
-                    "attribution_id": data.attribution_id,
-                    "contract_id": data.contract_id,
-                    "model": data.model,
-                    "tokens_in": data.tokens_in,
-                    "tokens_out": data.tokens_out,
-                    "cost_usd": data.cost_usd,
-                    "outcome": data.outcome,
-                })
+                let mut m = base("cost_attribution", Some(data.schema_version), true);
+                put!(m,
+                    "attribution_id" => data.attribution_id, "contract_id" => data.contract_id, "model" => data.model,
+                    "tokens_in" => data.tokens_in, "tokens_out" => data.tokens_out, "cost_usd" => data.cost_usd, "outcome" => data.outcome,
+                );
+                m
             }
             HarnessEventPayload::RoutingDecision { data } => {
-                let workflow = data.workflow.as_deref().or(fallback_workflow_kind);
-                let current_phase = data.phase.as_deref().or(fallback_current_phase);
-                serde_json::json!({
-                    "schema": self.schema,
-                    "kind": "routing.decision",
-                    "session_id": data.session_id,
-                    "task_id": data.task_id,
-                    "workflow": workflow,
-                    "workflow_kind": workflow,
-                    "phase": data.phase,
-                    "current_phase": current_phase,
-                    "tier": data.tier,
-                    "lane": data.lane,
-                    "reasons": data.reasons,
-                    "input_chars": data.input_chars,
-                })
+                let mut m = base("routing.decision", None, true);
+                put!(m, "tier" => data.tier, "lane" => data.lane, "reasons" => data.reasons, "input_chars" => data.input_chars);
+                m
             }
             HarnessEventPayload::CredentialRotation { data } => {
-                serde_json::json!({
-                    "schema": self.schema,
-                    "kind": "credential_rotation",
-                    "session_id": data.session_id,
-                    "task_id": data.task_id,
-                    "credential_id": data.credential_id,
-                    "reason": data.reason,
-                    "strategy": data.strategy,
-                })
+                return serde_json::json!({
+                    "schema": self.schema, "kind": "credential_rotation",
+                    "session_id": data.session_id, "task_id": data.task_id,
+                    "credential_id": data.credential_id, "reason": data.reason, "strategy": data.strategy,
+                });
             }
             HarnessEventPayload::SessionSanitized { data } => {
-                let workflow = data.workflow.as_deref().or(fallback_workflow_kind);
-                serde_json::json!({
-                    "schema": self.schema,
-                    "kind": "session_sanitized",
-                    "session_id": data.session_id,
-                    "task_id": data.task_id,
-                    "workflow": workflow,
-                    "workflow_kind": workflow,
-                    "current_phase": fallback_current_phase,
-                    "input_len": data.input_len,
-                    "output_len": data.output_len,
-                    "unresolved_tool_uses_dropped": data.unresolved_tool_uses_dropped,
-                    "orphan_thinking_dropped": data.orphan_thinking_dropped,
-                    "whitespace_only_dropped": data.whitespace_only_dropped,
-                    "content_replacements_restored": data.content_replacements_restored,
-                    "worktree_missing": data.worktree_missing,
-                    "warnings": data.warnings,
-                })
+                let mut m = base("session_sanitized", None, false);
+                put!(m,
+                    "input_len" => data.input_len, "output_len" => data.output_len,
+                    "unresolved_tool_uses_dropped" => data.unresolved_tool_uses_dropped,
+                    "orphan_thinking_dropped" => data.orphan_thinking_dropped,
+                    "whitespace_only_dropped" => data.whitespace_only_dropped,
+                    "content_replacements_restored" => data.content_replacements_restored,
+                    "worktree_missing" => data.worktree_missing, "warnings" => data.warnings,
+                );
+                m
             }
             HarnessEventPayload::SubagentProgress { data } => {
-                serde_json::json!({
-                    "schema": self.schema,
-                    "kind": "subagent_progress",
-                    "session_id": data.session_id,
-                    "task_id": data.task_id,
-                    "summary": data.summary,
-                    "tick": data.tick_seq,
-                    "at": data.at.to_rfc3339(),
-                    "workflow_kind": fallback_workflow_kind,
-                    "current_phase": fallback_current_phase,
-                })
+                return serde_json::json!({
+                    "schema": self.schema, "kind": "subagent_progress",
+                    "session_id": data.session_id, "task_id": data.task_id,
+                    "summary": data.summary, "tick": data.tick_seq, "at": data.at.to_rfc3339(),
+                    "workflow_kind": fallback_workflow_kind, "current_phase": fallback_current_phase,
+                });
             }
             HarnessEventPayload::Error { data } => {
-                let workflow = data.workflow.as_deref().or(fallback_workflow_kind);
-                let current_phase = data.phase.as_deref().or(fallback_current_phase);
-                serde_json::json!({
-                    "schema": self.schema,
-                    "schema_version": data.schema_version,
-                    "kind": "error",
-                    "session_id": data.session_id,
-                    "task_id": data.task_id,
-                    "workflow": workflow,
-                    "workflow_kind": workflow,
-                    "phase": data.phase,
-                    "current_phase": current_phase,
-                    "variant": data.variant,
-                    "recovery": data.recovery,
-                    "message": data.message,
-                    "details": data.details,
-                })
+                let mut m = base("error", Some(data.schema_version), true);
+                put!(m, "variant" => data.variant, "recovery" => data.recovery, "message" => data.message, "details" => data.details);
+                m
             }
-        }
+        };
+        Value::Object(obj)
     }
 
     pub fn session_id(&self) -> &str {
-        match &self.payload {
-            HarnessEventPayload::Progress { data } => &data.session_id,
-            HarnessEventPayload::Phase { data } => &data.session_id,
-            HarnessEventPayload::Artifact { data } => &data.session_id,
-            HarnessEventPayload::ValidatorResult { data } => &data.session_id,
-            HarnessEventPayload::Retry { data } => &data.session_id,
-            HarnessEventPayload::Failure { data } => &data.session_id,
-            HarnessEventPayload::McpServerCall { data } => &data.session_id,
-            HarnessEventPayload::SubAgentDispatch { data } => &data.session_id,
-            HarnessEventPayload::SwarmDispatch { data } => &data.session_id,
-            HarnessEventPayload::SwarmReviewDecision { data } => &data.session_id,
-            HarnessEventPayload::CostAttribution { data } => &data.session_id,
-            HarnessEventPayload::RoutingDecision { data } => &data.session_id,
-            HarnessEventPayload::CredentialRotation { data } => &data.session_id,
-            HarnessEventPayload::SessionSanitized { data } => &data.session_id,
-            HarnessEventPayload::SubagentProgress { data } => &data.session_id,
-            HarnessEventPayload::Error { data } => &data.session_id,
-        }
+        match_all_payload!(&self.payload, data => &data.session_id)
     }
 
     pub fn task_id(&self) -> &str {
-        match &self.payload {
-            HarnessEventPayload::Progress { data } => &data.task_id,
-            HarnessEventPayload::Phase { data } => &data.task_id,
-            HarnessEventPayload::Artifact { data } => &data.task_id,
-            HarnessEventPayload::ValidatorResult { data } => &data.task_id,
-            HarnessEventPayload::Retry { data } => &data.task_id,
-            HarnessEventPayload::Failure { data } => &data.task_id,
-            HarnessEventPayload::McpServerCall { data } => &data.task_id,
-            HarnessEventPayload::SubAgentDispatch { data } => &data.task_id,
-            HarnessEventPayload::SwarmDispatch { data } => &data.task_id,
-            HarnessEventPayload::SwarmReviewDecision { data } => &data.task_id,
-            HarnessEventPayload::CostAttribution { data } => &data.task_id,
-            HarnessEventPayload::RoutingDecision { data } => &data.task_id,
-            HarnessEventPayload::CredentialRotation { data } => &data.task_id,
-            HarnessEventPayload::SessionSanitized { data } => &data.task_id,
-            HarnessEventPayload::SubagentProgress { data } => &data.task_id,
-            HarnessEventPayload::Error { data } => &data.task_id,
-        }
+        match_all_payload!(&self.payload, data => &data.task_id)
     }
 
     pub fn workflow(&self) -> Option<&str> {
         match &self.payload {
+            HarnessEventPayload::McpServerCall { .. }
+            | HarnessEventPayload::CredentialRotation { .. }
+            | HarnessEventPayload::SubagentProgress { .. } => None,
             HarnessEventPayload::Progress { data } => data.workflow.as_deref(),
             HarnessEventPayload::Phase { data } => data.workflow.as_deref(),
             HarnessEventPayload::Artifact { data } => data.workflow.as_deref(),
             HarnessEventPayload::ValidatorResult { data } => data.workflow.as_deref(),
             HarnessEventPayload::Retry { data } => data.workflow.as_deref(),
             HarnessEventPayload::Failure { data } => data.workflow.as_deref(),
-            HarnessEventPayload::McpServerCall { .. } => None,
             HarnessEventPayload::SubAgentDispatch { data } => data.workflow.as_deref(),
             HarnessEventPayload::SwarmDispatch { data } => data.workflow.as_deref(),
             HarnessEventPayload::SwarmReviewDecision { data } => data.workflow.as_deref(),
             HarnessEventPayload::CostAttribution { data } => data.workflow.as_deref(),
             HarnessEventPayload::RoutingDecision { data } => data.workflow.as_deref(),
-            HarnessEventPayload::CredentialRotation { .. } => None,
             HarnessEventPayload::SessionSanitized { data } => data.workflow.as_deref(),
-            HarnessEventPayload::SubagentProgress { .. } => None,
             HarnessEventPayload::Error { data } => data.workflow.as_deref(),
         }
     }
@@ -1469,18 +1265,27 @@ impl HarnessEvent {
             HarnessEventPayload::ValidatorResult { data } => data.phase.as_deref(),
             HarnessEventPayload::Retry { data } => data.phase.as_deref(),
             HarnessEventPayload::Failure { data } => data.phase.as_deref(),
-            HarnessEventPayload::McpServerCall { .. } => None,
             HarnessEventPayload::SubAgentDispatch { data } => data.phase.as_deref(),
             HarnessEventPayload::SwarmDispatch { data } => data.phase.as_deref(),
             HarnessEventPayload::SwarmReviewDecision { data } => data.phase.as_deref(),
             HarnessEventPayload::CostAttribution { data } => data.phase.as_deref(),
             HarnessEventPayload::RoutingDecision { data } => data.phase.as_deref(),
-            HarnessEventPayload::CredentialRotation { .. } => None,
-            HarnessEventPayload::SessionSanitized { .. } => None,
-            HarnessEventPayload::SubagentProgress { .. } => None,
             HarnessEventPayload::Error { data } => data.phase.as_deref(),
+            HarnessEventPayload::McpServerCall { .. }
+            | HarnessEventPayload::CredentialRotation { .. }
+            | HarnessEventPayload::SessionSanitized { .. }
+            | HarnessEventPayload::SubagentProgress { .. } => None,
         }
     }
+}
+
+fn validate_schema_ver(label: &str, actual: u32, max: u32) -> HarnessResult<()> {
+    if actual > max {
+        return Err(HarnessEventError(format!(
+            "unsupported {label} schema_version {actual} (max supported: {max})"
+        )));
+    }
+    Ok(())
 }
 
 fn validate_common_ids(session_id: &str, task_id: &str) -> HarnessResult<()> {

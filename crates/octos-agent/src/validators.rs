@@ -404,12 +404,46 @@ impl std::fmt::Debug for ValidatorRunner {
     }
 }
 
+struct Eval {
+    status: ValidatorStatus,
+    reason: String,
+    evidence_path: Option<PathBuf>,
+    stderr: Option<String>,
+}
+
+impl Eval {
+    fn new(status: ValidatorStatus, reason: String) -> Self {
+        Self {
+            status,
+            reason,
+            evidence_path: None,
+            stderr: None,
+        }
+    }
+    fn pass(reason: String) -> Self {
+        Self::new(ValidatorStatus::Pass, reason)
+    }
+    fn fail(reason: String) -> Self {
+        Self::new(ValidatorStatus::Fail, reason)
+    }
+    fn error(reason: String) -> Self {
+        Self::new(ValidatorStatus::Error, reason)
+    }
+    fn timeout(reason: String) -> Self {
+        Self::new(ValidatorStatus::Timeout, reason)
+    }
+    fn with_evidence(mut self, evidence_path: Option<PathBuf>, stderr: Option<String>) -> Self {
+        self.evidence_path = evidence_path;
+        self.stderr = stderr;
+        self
+    }
+}
+
 impl ValidatorRunner {
     /// Create a runner bound to `tools` with evidence under
     /// `<workspace_root>/.octos/validator-evidence/`.
     pub fn new(tools: Arc<ToolRegistry>, workspace_root: impl Into<PathBuf>) -> Self {
-        let dispatcher: Arc<dyn ValidatorToolDispatcher> = tools;
-        Self::with_dispatcher(dispatcher, workspace_root)
+        Self::with_dispatcher(tools, workspace_root)
     }
 
     /// Create a runner that dispatches tool validators through `dispatcher`.
@@ -417,10 +451,9 @@ impl ValidatorRunner {
         dispatcher: Arc<dyn ValidatorToolDispatcher>,
         workspace_root: impl Into<PathBuf>,
     ) -> Self {
-        let evidence_root = workspace_root.into().join(EVIDENCE_SUBDIR);
         Self {
             dispatcher,
-            evidence_root,
+            evidence_root: workspace_root.into().join(EVIDENCE_SUBDIR),
             policy: Arc::new(SafePolicy::default()),
             ledger: None,
             sandbox: None,
@@ -473,19 +506,17 @@ impl ValidatorRunner {
             let started_at = Utc::now();
             let started = Instant::now();
             let kind_label = validator_kind_label(&validator.spec);
-            let outcome = match &validator.spec {
+            let eval = match &validator.spec {
                 ValidatorSpec::Command { cmd, args } => {
-                    self.run_command(
-                        invocation, validator, cmd, args, started_at, started, seeded_env,
-                    )
-                    .await
-                }
-                ValidatorSpec::ToolCall { tool, args } => {
-                    self.run_tool_call(invocation, validator, tool, args, started_at, started)
+                    self.run_command(invocation, validator, cmd, args, seeded_env)
                         .await
                 }
-                ValidatorSpec::FileExists { path, min_bytes } => self
-                    .run_file_exists(invocation, validator, path, *min_bytes, started_at, started),
+                ValidatorSpec::ToolCall { tool, args } => {
+                    self.run_tool_call(invocation, validator, tool, args).await
+                }
+                ValidatorSpec::FileExists { path, min_bytes } => {
+                    self.run_file_exists(invocation, path, *min_bytes)
+                }
                 ValidatorSpec::HttpProbe {
                     url_template,
                     expected_status,
@@ -497,16 +528,12 @@ impl ValidatorRunner {
                         url_template,
                         *expected_status,
                         expected_contains.as_deref(),
-                        started_at,
-                        started,
                     )
                     .await
                 }
                 ValidatorSpec::OminixVoiceExists { name_arg } => {
-                    self.run_ominix_voice_exists(
-                        invocation, validator, name_arg, started_at, started,
-                    )
-                    .await
+                    self.run_ominix_voice_exists(invocation, validator, name_arg)
+                        .await
                 }
                 ValidatorSpec::AudioNonSilent {
                     glob,
@@ -515,13 +542,10 @@ impl ValidatorRunner {
                     extension,
                 } => self.run_audio_non_silent(
                     invocation,
-                    validator,
                     glob,
                     *min_ratio,
                     *source,
                     extension.as_deref(),
-                    started_at,
-                    started,
                 ),
                 ValidatorSpec::PerFileNonSilent {
                     glob,
@@ -531,30 +555,18 @@ impl ValidatorRunner {
                     extension,
                 } => self.run_per_file_non_silent(
                     invocation,
-                    validator,
                     glob,
                     *min_ratio,
                     *require_at_least,
                     *source,
                     extension.as_deref(),
-                    started_at,
-                    started,
                 ),
                 ValidatorSpec::MagicBytes {
                     glob,
                     format,
                     source,
                     extension,
-                } => self.run_magic_bytes(
-                    invocation,
-                    validator,
-                    glob,
-                    *format,
-                    *source,
-                    extension.as_deref(),
-                    started_at,
-                    started,
-                ),
+                } => self.run_magic_bytes(invocation, glob, *format, *source, extension.as_deref()),
                 ValidatorSpec::HttpProbeUntil {
                     url_template,
                     expected_status,
@@ -564,97 +576,85 @@ impl ValidatorRunner {
                 } => {
                     self.run_http_probe_until(
                         invocation,
-                        validator,
                         url_template,
                         *expected_status,
                         expected_contains.as_deref(),
                         *poll_interval_ms,
                         *deadline_ms,
-                        started_at,
-                        started,
                     )
                     .await
                 }
                 ValidatorSpec::Sha256Match { glob, sha256 } => {
-                    self.run_sha256_match(invocation, validator, glob, sha256, started_at, started)
+                    self.run_sha256_match(invocation, glob, sha256)
                 }
             };
-
+            let outcome = ValidatorOutcome {
+                schema_version: VALIDATOR_RESULT_SCHEMA_VERSION,
+                validator_id: validator.id.clone(),
+                phase: invocation.phase,
+                kind: kind_label.to_string(),
+                repo_label: invocation.repo_label.clone(),
+                required: validator.tier().is_hard(),
+                required_tier: validator.tier().as_str().to_string(),
+                status: eval.status,
+                reason: eval.reason,
+                duration_ms: started.elapsed().as_millis() as u64,
+                evidence_path: eval.evidence_path,
+                stderr: eval.stderr,
+                started_at,
+            };
             record_counter(&outcome, kind_label);
-            if let Some(ref ledger) = self.ledger {
-                if let Err(err) = ledger.append(&outcome) {
-                    warn!(
-                        validator = %outcome.validator_id,
-                        error = %err,
-                        "failed to persist validator outcome"
-                    );
-                }
+            if let Some(ref ledger) = self.ledger
+                && let Err(err) = ledger.append(&outcome)
+            {
+                warn!(
+                    validator = %outcome.validator_id,
+                    error = %err,
+                    "failed to persist validator outcome"
+                );
             }
             outcomes.push(outcome);
         }
         outcomes
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn run_command(
         &self,
         invocation: &ValidatorInvocation,
         validator: &Validator,
         cmd: &str,
         args: &[String],
-        started_at: DateTime<Utc>,
-        started: Instant,
         seeded_env: &[(&str, &str)],
-    ) -> ValidatorOutcome {
+    ) -> Eval {
         let timeout_ms = validator.timeout_ms.unwrap_or(DEFAULT_COMMAND_TIMEOUT_MS);
-        let timeout_duration = Duration::from_millis(timeout_ms);
-
         // Interpolate `${args.X}` and `${output.X}` references in both the
         // executable path and each argv element. argv elements are passed
         // as separate slots (no shell concatenation), so substitution is
         // safe — and necessary if a policy wants to reference a tool-
         // emitted path (e.g. `${output.patch_path}` for a `git apply`
         // check). A missing key surfaces as an Error outcome.
-        let resolved_cmd = match interpolate_template(
-            cmd,
-            invocation.input_args.as_ref(),
-            invocation.tool_output.as_ref(),
-        ) {
-            Ok(value) => value,
-            Err(reason) => {
-                return error_outcome(invocation, validator, started_at, started, reason);
-            }
+        let resolved_cmd = match interpolate_for(cmd, invocation) {
+            Ok(v) => v,
+            Err(r) => return Eval::error(r),
         };
         let mut resolved_args = Vec::with_capacity(args.len());
         for arg in args {
-            match interpolate_template(
-                arg,
-                invocation.input_args.as_ref(),
-                invocation.tool_output.as_ref(),
-            ) {
-                Ok(value) => resolved_args.push(value),
-                Err(reason) => {
-                    return error_outcome(invocation, validator, started_at, started, reason);
-                }
+            match interpolate_for(arg, invocation) {
+                Ok(v) => resolved_args.push(v),
+                Err(r) => return Eval::error(r),
             }
         }
 
         // Shell-safety layer: SafePolicy denies the known-dangerous patterns.
         let command_string = build_command_string(&resolved_cmd, &resolved_args);
-        let decision = self
-            .policy
-            .check(&command_string, &invocation.workspace_root);
-        match decision {
-            Decision::Allow => {}
-            Decision::Deny | Decision::Ask => {
-                return error_outcome(
-                    invocation,
-                    validator,
-                    started_at,
-                    started,
-                    format!("command validator denied by safety policy: {command_string}"),
-                );
-            }
+        if !matches!(
+            self.policy
+                .check(&command_string, &invocation.workspace_root),
+            Decision::Allow
+        ) {
+            return Eval::error(format!(
+                "command validator denied by safety policy: {command_string}"
+            ));
         }
 
         // A configured, real (non-no-op) sandbox means the validator MUST run
@@ -684,19 +684,11 @@ impl ValidatorRunner {
         // directly (injection-safe). ToolCall / file-check validators never
         // shell out, so they are unaffected either way.
         let real_sandbox = self.sandbox.as_ref().filter(|s| !s.is_noop());
-        let is_windows = cfg!(windows);
-        let cannot_wrap = real_sandbox.is_some_and(|s| is_windows || s.is_docker());
-        if cannot_wrap {
-            return error_outcome(
-                invocation,
-                validator,
-                started_at,
-                started,
-                format!(
-                    "command validator not supported under the active sandbox \
-                     backend (Windows/Docker): {command_string}"
-                ),
-            );
+        if real_sandbox.is_some_and(|s| cfg!(windows) || s.is_docker()) {
+            return Eval::error(format!(
+                "command validator not supported under the active sandbox \
+                 backend (Windows/Docker): {command_string}"
+            ));
         }
         let mut command = match real_sandbox {
             Some(sandbox) => {
@@ -704,20 +696,13 @@ impl ValidatorRunner {
                 // argv element (build_command_string above is unquoted — it's
                 // only for the SafePolicy display/check). Otherwise `sh -c "sh -c
                 // exit 1"`-style validators would word-split and mis-report.
-                let quoted = match shlex::try_join(
+                let Ok(quoted) = shlex::try_join(
                     std::iter::once(resolved_cmd.as_str())
                         .chain(resolved_args.iter().map(String::as_str)),
-                ) {
-                    Ok(q) => q,
-                    Err(_) => {
-                        return error_outcome(
-                            invocation,
-                            validator,
-                            started_at,
-                            started,
-                            format!("command validator contains a NUL byte: {command_string}"),
-                        );
-                    }
+                ) else {
+                    return Eval::error(format!(
+                        "command validator contains a NUL byte: {command_string}"
+                    ));
                 };
                 sandbox.wrap_command(&quoted, &invocation.workspace_root)
             }
@@ -732,12 +717,10 @@ impl ValidatorRunner {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .stdin(Stdio::null());
+        // Put the child in its own process group so we can SIGTERM the
+        // whole tree on timeout.
         #[cfg(unix)]
-        {
-            // Put the child in its own process group so we can SIGTERM the
-            // whole tree on timeout.
-            command.process_group(0);
-        }
+        command.process_group(0);
         // Seeded env first (test hook); sanitization strips blocked ones.
         for (name, value) in seeded_env {
             command.env(*name, *value);
@@ -746,88 +729,43 @@ impl ValidatorRunner {
 
         let child = match command.spawn() {
             Ok(child) => child,
-            Err(err) => {
-                return error_outcome(
-                    invocation,
-                    validator,
-                    started_at,
-                    started,
-                    format!("failed to spawn command validator: {err}"),
-                );
-            }
+            Err(err) => return Eval::error(format!("failed to spawn command validator: {err}")),
         };
-
         let child_pid = child.id();
 
-        match timeout(timeout_duration, child.wait_with_output()).await {
+        match timeout(Duration::from_millis(timeout_ms), child.wait_with_output()).await {
             Ok(Ok(output)) => {
-                let duration_ms = started.elapsed().as_millis() as u64;
-                let stdout = String::from_utf8_lossy(&output.stdout).to_string();
-                let stderr = String::from_utf8_lossy(&output.stderr).to_string();
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                let stderr = String::from_utf8_lossy(&output.stderr);
                 let exit_code = output.status.code();
                 let evidence_path = self
                     .write_evidence(&validator.id, invocation, &stdout, &stderr, exit_code)
                     .await;
-                let status = if output.status.success() {
-                    ValidatorStatus::Pass
-                } else {
-                    ValidatorStatus::Fail
-                };
-                let reason = if output.status.success() {
-                    format!(
-                        "command validator succeeded (exit {})",
-                        exit_code.unwrap_or(0)
+                let (status, reason) = if output.status.success() {
+                    (
+                        ValidatorStatus::Pass,
+                        format!(
+                            "command validator succeeded (exit {})",
+                            exit_code.unwrap_or(0)
+                        ),
                     )
                 } else {
-                    format!(
-                        "command validator failed (exit {})",
-                        exit_code.unwrap_or(-1)
+                    (
+                        ValidatorStatus::Fail,
+                        format!(
+                            "command validator failed (exit {})",
+                            exit_code.unwrap_or(-1)
+                        ),
                     )
                 };
-                let stderr_tail = stderr_tail(&stderr);
-                ValidatorOutcome {
-                    schema_version: VALIDATOR_RESULT_SCHEMA_VERSION,
-                    validator_id: validator.id.clone(),
-                    phase: invocation.phase,
-                    kind: validator_kind_label(&validator.spec).to_string(),
-                    repo_label: invocation.repo_label.clone(),
-                    required: validator.tier().is_hard(),
-                    required_tier: validator.tier().as_str().to_string(),
-                    status,
-                    reason,
-                    duration_ms,
-                    evidence_path,
-                    stderr: stderr_tail,
-                    started_at,
-                }
+                Eval::new(status, reason).with_evidence(evidence_path, stderr_tail(&stderr))
             }
-            Ok(Err(err)) => error_outcome(
-                invocation,
-                validator,
-                started_at,
-                started,
-                format!("command validator wait failed: {err}"),
-            ),
+            Ok(Err(err)) => Eval::error(format!("command validator wait failed: {err}")),
             Err(_) => {
-                let duration_ms = started.elapsed().as_millis() as u64;
                 if let Some(pid) = child_pid {
                     kill_child_process(pid).await;
                 }
-                ValidatorOutcome {
-                    schema_version: VALIDATOR_RESULT_SCHEMA_VERSION,
-                    validator_id: validator.id.clone(),
-                    phase: invocation.phase,
-                    kind: validator_kind_label(&validator.spec).to_string(),
-                    repo_label: invocation.repo_label.clone(),
-                    required: validator.tier().is_hard(),
-                    required_tier: validator.tier().as_str().to_string(),
-                    status: ValidatorStatus::Timeout,
-                    reason: format!("command validator timed out after {timeout_ms}ms"),
-                    duration_ms,
-                    evidence_path: None,
-                    stderr: None,
-                    started_at,
-                }
+                Eval::timeout(format!("command validator timed out after {timeout_ms}ms"))
             }
         }
     }
@@ -838,86 +776,41 @@ impl ValidatorRunner {
         validator: &Validator,
         tool: &str,
         args: &serde_json::Value,
-        started_at: DateTime<Utc>,
-        started: Instant,
-    ) -> ValidatorOutcome {
+    ) -> Eval {
         let timeout_ms = validator.timeout_ms.unwrap_or(DEFAULT_COMMAND_TIMEOUT_MS);
-        let timeout_duration = Duration::from_millis(timeout_ms);
-
         let dispatcher = self.dispatcher.clone();
         let tool_name = tool.to_string();
         let args_value = args.clone();
         let future = async move { dispatcher.dispatch(&tool_name, &args_value).await };
 
-        match timeout(timeout_duration, future).await {
+        match timeout(Duration::from_millis(timeout_ms), future).await {
             Ok(Ok(result)) => {
-                let duration_ms = started.elapsed().as_millis() as u64;
-                let status = if result.success {
-                    ValidatorStatus::Pass
-                } else {
-                    ValidatorStatus::Fail
-                };
-                let reason = if result.success {
-                    format!("tool validator '{tool}' succeeded")
-                } else {
-                    result.output.clone()
-                };
                 let evidence_path = self
                     .write_evidence(&validator.id, invocation, &result.output, "", None)
                     .await;
-                ValidatorOutcome {
-                    schema_version: VALIDATOR_RESULT_SCHEMA_VERSION,
-                    validator_id: validator.id.clone(),
-                    phase: invocation.phase,
-                    kind: validator_kind_label(&validator.spec).to_string(),
-                    repo_label: invocation.repo_label.clone(),
-                    required: validator.tier().is_hard(),
-                    required_tier: validator.tier().as_str().to_string(),
-                    status,
-                    reason,
-                    duration_ms,
-                    evidence_path,
-                    stderr: None,
-                    started_at,
-                }
+                let (status, reason) = if result.success {
+                    (
+                        ValidatorStatus::Pass,
+                        format!("tool validator '{tool}' succeeded"),
+                    )
+                } else {
+                    (ValidatorStatus::Fail, result.output)
+                };
+                Eval::new(status, reason).with_evidence(evidence_path, None)
             }
-            Ok(Err(err)) => error_outcome(
-                invocation,
-                validator,
-                started_at,
-                started,
-                format!("tool validator '{tool}' failed: {err}"),
-            ),
-            Err(_) => {
-                let duration_ms = started.elapsed().as_millis() as u64;
-                ValidatorOutcome {
-                    schema_version: VALIDATOR_RESULT_SCHEMA_VERSION,
-                    validator_id: validator.id.clone(),
-                    phase: invocation.phase,
-                    kind: validator_kind_label(&validator.spec).to_string(),
-                    repo_label: invocation.repo_label.clone(),
-                    required: validator.tier().is_hard(),
-                    required_tier: validator.tier().as_str().to_string(),
-                    status: ValidatorStatus::Timeout,
-                    reason: format!("tool validator '{tool}' timed out after {timeout_ms}ms"),
-                    duration_ms,
-                    evidence_path: None,
-                    stderr: None,
-                    started_at,
-                }
-            }
+            Ok(Err(err)) => Eval::error(format!("tool validator '{tool}' failed: {err}")),
+            Err(_) => Eval::timeout(format!(
+                "tool validator '{tool}' timed out after {timeout_ms}ms"
+            )),
         }
     }
 
     fn run_file_exists(
         &self,
         invocation: &ValidatorInvocation,
-        validator: &Validator,
         path: &str,
         min_bytes: Option<u64>,
-        started_at: DateTime<Utc>,
-        started: Instant,
-    ) -> ValidatorOutcome {
+    ) -> Eval {
         // Mirror the `HttpProbe` template story so policies can declare e.g.
         // `voice_profiles/${args.name}.wav` for `fm_voice_save` and have the
         // path resolved against the spawn task's input args. A missing key is
@@ -929,81 +822,38 @@ impl ValidatorRunner {
         // `${output.X}` resolves against the spawn task's `named_outputs` map
         // (verbatim, not percent-encoded) so a tool that emits a structured
         // path can drive the FileExists check directly.
-        let resolved_path = match interpolate_template(
-            path,
-            invocation.input_args.as_ref(),
-            invocation.tool_output.as_ref(),
-        ) {
+        let resolved_path = match interpolate_for(path, invocation) {
             Ok(resolved) => resolved,
-            Err(reason) => {
-                return error_outcome(invocation, validator, started_at, started, reason);
-            }
+            Err(reason) => return Eval::error(reason),
         };
         let target = if Path::new(&resolved_path).is_absolute() {
             PathBuf::from(&resolved_path)
         } else {
             invocation.workspace_root.join(&resolved_path)
         };
-        let duration_ms = started.elapsed().as_millis() as u64;
-        let (status, reason) = match std::fs::metadata(&target) {
-            Ok(meta) if meta.is_file() => {
-                if let Some(min) = min_bytes {
-                    if meta.len() < min {
-                        (
-                            ValidatorStatus::Fail,
-                            format!(
-                                "{} is {} bytes, min_bytes is {}",
-                                target.display(),
-                                meta.len(),
-                                min
-                            ),
-                        )
-                    } else {
-                        (
-                            ValidatorStatus::Pass,
-                            format!(
-                                "{} exists ({} bytes, min {})",
-                                target.display(),
-                                meta.len(),
-                                min
-                            ),
-                        )
-                    }
-                } else {
-                    (
-                        ValidatorStatus::Pass,
-                        format!("{} exists ({} bytes)", target.display(), meta.len()),
-                    )
-                }
+        match std::fs::metadata(&target) {
+            Ok(meta) if meta.is_file() => match min_bytes {
+                Some(min) if meta.len() < min => Eval::fail(format!(
+                    "{} is {} bytes, min_bytes is {min}",
+                    target.display(),
+                    meta.len()
+                )),
+                Some(min) => Eval::pass(format!(
+                    "{} exists ({} bytes, min {min})",
+                    target.display(),
+                    meta.len()
+                )),
+                None => Eval::pass(format!(
+                    "{} exists ({} bytes)",
+                    target.display(),
+                    meta.len()
+                )),
+            },
+            Ok(_) => Eval::fail(format!("{} is not a regular file", target.display())),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                Eval::fail(format!("{} does not exist", target.display()))
             }
-            Ok(_) => (
-                ValidatorStatus::Fail,
-                format!("{} is not a regular file", target.display()),
-            ),
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => (
-                ValidatorStatus::Fail,
-                format!("{} does not exist", target.display()),
-            ),
-            Err(err) => (
-                ValidatorStatus::Error,
-                format!("stat {} failed: {err}", target.display()),
-            ),
-        };
-
-        ValidatorOutcome {
-            schema_version: VALIDATOR_RESULT_SCHEMA_VERSION,
-            validator_id: validator.id.clone(),
-            phase: invocation.phase,
-            kind: validator_kind_label(&validator.spec).to_string(),
-            repo_label: invocation.repo_label.clone(),
-            required: validator.tier().is_hard(),
-            required_tier: validator.tier().as_str().to_string(),
-            status,
-            reason,
-            duration_ms,
-            evidence_path: None,
-            stderr: None,
-            started_at,
+            Err(err) => Eval::error(format!("stat {} failed: {err}", target.display())),
         }
     }
 
@@ -1014,7 +864,6 @@ impl ValidatorRunner {
     /// GET against the resulting URL and asserts the status code (and
     /// optionally a substring of the body, which is itself interpolated)
     /// matches the spec.
-    #[allow(clippy::too_many_arguments)]
     async fn run_http_probe(
         &self,
         invocation: &ValidatorInvocation,
@@ -1022,75 +871,39 @@ impl ValidatorRunner {
         url_template: &str,
         expected_status: u16,
         expected_contains: Option<&str>,
-        started_at: DateTime<Utc>,
-        started: Instant,
-    ) -> ValidatorOutcome {
+    ) -> Eval {
         let timeout_ms = validator
             .timeout_ms
             .unwrap_or(DEFAULT_HTTP_PROBE_TIMEOUT_MS);
-        let url = match interpolate_template(
-            url_template,
-            invocation.input_args.as_ref(),
-            invocation.tool_output.as_ref(),
-        ) {
+        let url = match interpolate_for(url_template, invocation) {
             Ok(url) => url,
-            Err(reason) => {
-                return error_outcome(invocation, validator, started_at, started, reason);
-            }
+            Err(reason) => return Eval::error(reason),
         };
-
         // Interpolate the body-substring assertion too so policies can
         // reference tool-emitted values (e.g. expected_contains carrying
         // `${output.repo}` to assert the deployment HTML mentions the
         // emitted repo slug).
-        let resolved_contains = match expected_contains {
-            Some(raw) => match interpolate_template(
-                raw,
-                invocation.input_args.as_ref(),
-                invocation.tool_output.as_ref(),
-            ) {
-                Ok(value) => Some(value),
-                Err(reason) => {
-                    return error_outcome(invocation, validator, started_at, started, reason);
-                }
-            },
-            None => None,
+        let resolved_contains = match expected_contains
+            .map(|r| interpolate_for(r, invocation))
+            .transpose()
+        {
+            Ok(v) => v,
+            Err(reason) => return Eval::error(reason),
         };
-        let expected_contains_ref = resolved_contains.as_deref();
-
-        match probe_http(&url, timeout_ms, expected_status, expected_contains_ref).await {
-            Ok(reason) => self.make_outcome(
-                invocation,
-                validator,
-                ValidatorStatus::Pass,
-                reason,
-                started_at,
-                started,
-            ),
-            Err(HttpProbeFailure::Timeout) => self.make_outcome(
-                invocation,
-                validator,
-                ValidatorStatus::Timeout,
-                format!("http probe timed out after {timeout_ms}ms: {url}"),
-                started_at,
-                started,
-            ),
-            Err(HttpProbeFailure::Fail(reason)) => self.make_outcome(
-                invocation,
-                validator,
-                ValidatorStatus::Fail,
-                reason,
-                started_at,
-                started,
-            ),
-            Err(HttpProbeFailure::Error(reason)) => self.make_outcome(
-                invocation,
-                validator,
-                ValidatorStatus::Error,
-                reason,
-                started_at,
-                started,
-            ),
+        match probe_http(
+            &url,
+            timeout_ms,
+            expected_status,
+            resolved_contains.as_deref(),
+        )
+        .await
+        {
+            Ok(reason) => Eval::pass(reason),
+            Err(HttpProbeFailure::Timeout) => {
+                Eval::timeout(format!("http probe timed out after {timeout_ms}ms: {url}"))
+            }
+            Err(HttpProbeFailure::Fail(reason)) => Eval::fail(reason),
+            Err(HttpProbeFailure::Error(reason)) => Eval::error(reason),
         }
     }
 
@@ -1104,99 +917,57 @@ impl ValidatorRunner {
         invocation: &ValidatorInvocation,
         validator: &Validator,
         name_arg: &str,
-        started_at: DateTime<Utc>,
-        started: Instant,
-    ) -> ValidatorOutcome {
+    ) -> Eval {
         let timeout_ms = validator
             .timeout_ms
             .unwrap_or(DEFAULT_HTTP_PROBE_TIMEOUT_MS);
         let base = ominix_api_base_url();
         let url = format!("{}/v1/voices", base.trim_end_matches('/'));
-        let voice_name = match input_arg(invocation.input_args.as_ref(), name_arg) {
-            Some(value) => value,
-            None => {
-                return self.make_outcome(
-                    invocation,
-                    validator,
-                    ValidatorStatus::Error,
-                    format!("ominix_voice_exists: input args missing key '{name_arg}'"),
-                    started_at,
-                    started,
-                );
-            }
+        let Some(voice_name) = input_arg(invocation.input_args.as_ref(), name_arg) else {
+            return Eval::error(format!(
+                "ominix_voice_exists: input args missing key '{name_arg}'"
+            ));
         };
         match fetch_ominix_voices(&url, timeout_ms).await {
+            Ok(voices) if voices.iter().any(|v| v == &voice_name) => Eval::pass(format!(
+                "ominix voice '{voice_name}' is registered (out of {} total)",
+                voices.len()
+            )),
             Ok(voices) => {
-                if voices.iter().any(|v| v == &voice_name) {
-                    self.make_outcome(
-                        invocation,
-                        validator,
-                        ValidatorStatus::Pass,
-                        format!(
-                            "ominix voice '{voice_name}' is registered (out of {} total)",
-                            voices.len()
-                        ),
-                        started_at,
-                        started,
-                    )
+                let preview = if voices.is_empty() {
+                    "<none>".to_string()
                 } else {
-                    let preview = if voices.is_empty() {
-                        "<none>".to_string()
-                    } else {
-                        voices.join(", ")
-                    };
-                    self.make_outcome(
-                        invocation,
-                        validator,
-                        ValidatorStatus::Fail,
-                        format!(
-                            "ominix voice '{voice_name}' is not registered. Available voices: {preview}"
-                        ),
-                        started_at,
-                        started,
-                    )
-                }
+                    voices.join(", ")
+                };
+                Eval::fail(format!(
+                    "ominix voice '{voice_name}' is not registered. Available voices: {preview}"
+                ))
             }
-            Err(HttpProbeFailure::Timeout) => self.make_outcome(
-                invocation,
-                validator,
-                ValidatorStatus::Timeout,
-                format!("ominix /v1/voices timed out after {timeout_ms}ms: {url}"),
-                started_at,
-                started,
-            ),
-            Err(HttpProbeFailure::Fail(reason)) | Err(HttpProbeFailure::Error(reason)) => self
-                .make_outcome(
-                    invocation,
-                    validator,
-                    ValidatorStatus::Error,
-                    reason,
-                    started_at,
-                    started,
-                ),
+            Err(HttpProbeFailure::Timeout) => Eval::timeout(format!(
+                "ominix /v1/voices timed out after {timeout_ms}ms: {url}"
+            )),
+            Err(HttpProbeFailure::Fail(reason) | HttpProbeFailure::Error(reason)) => {
+                Eval::error(reason)
+            }
         }
     }
 
     /// Run an AudioNonSilent validator.
-    #[allow(clippy::too_many_arguments)]
     fn run_audio_non_silent(
         &self,
         invocation: &ValidatorInvocation,
-        validator: &Validator,
         pattern: &str,
         min_ratio: f32,
         source: ValidatorFileSource,
         extension: Option<&str>,
-        started_at: DateTime<Utc>,
-        started: Instant,
-    ) -> ValidatorOutcome {
+    ) -> Eval {
         // Resolve the candidate file list. For `source = "glob"` (legacy
         // default) the validator interpolates the glob and matches it
         // against the workspace root. For `source = "spawn_only_files"`
         // (issue octos #1034) the validator consumes the plugin-reported
         // `files_to_send` list verbatim, optionally narrowed by extension —
         // see [`resolve_validator_files`] for the shared resolution rules.
-        let (matches, pattern_for_diagnostics) = match resolve_validator_files(
+        let (matches, diag) = match resolve_validator_files(
             invocation,
             pattern,
             source,
@@ -1204,30 +975,19 @@ impl ValidatorRunner {
             FileResolutionMode::TemplateBoth,
             "audio_non_silent",
         ) {
-            Ok(resolution) => resolution,
-            Err(FileResolutionError { status, reason }) => {
-                return self
-                    .make_outcome(invocation, validator, status, reason, started_at, started);
-            }
+            Ok(r) => r,
+            Err(FileResolutionError { status, reason }) => return Eval::new(status, reason),
         };
         if matches.is_empty() {
-            return self.make_outcome(
-                invocation,
-                validator,
-                ValidatorStatus::Fail,
-                format!("audio_non_silent: no files matched '{pattern_for_diagnostics}'"),
-                started_at,
-                started,
-            );
+            return Eval::fail(format!("audio_non_silent: no files matched '{diag}'"));
         }
-
-        let mut passed_any = false;
         let mut failures = Vec::new();
         for path in &matches {
             match decode_non_silent_ratio(path) {
                 Ok(ratio) if ratio >= min_ratio => {
-                    passed_any = true;
-                    break;
+                    return Eval::pass(format!(
+                        "audio_non_silent: at least one file met min_ratio={min_ratio:.3}"
+                    ));
                 }
                 Ok(ratio) => failures.push(format!(
                     "{}: non_silent_ratio={ratio:.3} < min_ratio={min_ratio:.3}",
@@ -1236,26 +996,7 @@ impl ValidatorRunner {
                 Err(reason) => failures.push(format!("{}: {reason}", path.display())),
             }
         }
-
-        if passed_any {
-            self.make_outcome(
-                invocation,
-                validator,
-                ValidatorStatus::Pass,
-                format!("audio_non_silent: at least one file met min_ratio={min_ratio:.3}"),
-                started_at,
-                started,
-            )
-        } else {
-            self.make_outcome(
-                invocation,
-                validator,
-                ValidatorStatus::Fail,
-                format!("audio_non_silent failed: {}", failures.join("; ")),
-                started_at,
-                started,
-            )
-        }
+        Eval::fail(format!("audio_non_silent failed: {}", failures.join("; ")))
     }
 
     /// Run a [`ValidatorSpec::PerFileNonSilent`] validator: every matched
@@ -1267,19 +1008,15 @@ impl ValidatorRunner {
     /// [`decode_non_silent_ratio`]. Failure messages include the file's
     /// basename (NOT the full path) so an LLM logger can reason about which
     /// segment failed without leaking workspace layout.
-    #[allow(clippy::too_many_arguments)]
     fn run_per_file_non_silent(
         &self,
         invocation: &ValidatorInvocation,
-        validator: &Validator,
         pattern: &str,
         min_ratio: f32,
         require_at_least: usize,
         source: ValidatorFileSource,
         extension: Option<&str>,
-        started_at: DateTime<Utc>,
-        started: Instant,
-    ) -> ValidatorOutcome {
+    ) -> Eval {
         // Resolve the candidate file list. Glob mode interpolates `${args.X}`
         // ONLY (rejects path-traversal segments and absolute-path arg
         // values). `${output.X}` is intentionally not supported in glob mode
@@ -1287,7 +1024,7 @@ impl ValidatorRunner {
         // whole-file `AudioNonSilent` variant. `spawn_only_files` mode
         // (octos #1034) bypasses interpolation entirely and consumes the
         // plugin-reported file list verbatim.
-        let (matches, _resolved_pattern) = match resolve_validator_files(
+        let (matches, _) = match resolve_validator_files(
             invocation,
             pattern,
             source,
@@ -1295,13 +1032,9 @@ impl ValidatorRunner {
             FileResolutionMode::TemplateArgsOnly,
             "per_file_non_silent",
         ) {
-            Ok(resolution) => resolution,
-            Err(FileResolutionError { status, reason }) => {
-                return self
-                    .make_outcome(invocation, validator, status, reason, started_at, started);
-            }
+            Ok(r) => r,
+            Err(FileResolutionError { status, reason }) => return Eval::new(status, reason),
         };
-
         // Enforce `require_at_least` as a hard floor on matched count
         // FIRST — that lets us distinguish "tool emitted zero artifacts"
         // (a true contract failure when the operator declared a minimum)
@@ -1309,82 +1042,59 @@ impl ValidatorRunner {
         // gate below). The two failure modes warrant different remediation
         // hints in the ledger.
         if matches.len() < require_at_least {
-            return self.make_outcome(
-                invocation,
-                validator,
-                ValidatorStatus::Fail,
-                format!(
-                    "per_file_non_silent: expected >={require_at_least} audio files, found {}",
-                    matches.len()
-                ),
-                started_at,
-                started,
-            );
+            return Eval::fail(format!(
+                "per_file_non_silent: expected >={require_at_least} audio files, found {}",
+                matches.len()
+            ));
         }
-
-        let mut failures = Vec::new();
-        for path in &matches {
-            // Per-file basename for diagnostics. We deliberately avoid
-            // emitting the full absolute path so the failure message stays
-            // stable across hosts and doesn't surface a workspace temp
-            // directory (which leaks across CI runs).
-            let label = path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("<unnamed>")
-                .to_string();
-            match decode_non_silent_ratio(path) {
-                Ok(ratio) if ratio >= min_ratio => {}
-                Ok(ratio) => failures.push(format!(
-                    "{label}: non_silent_ratio={ratio:.3} < min_ratio={min_ratio:.3}"
-                )),
-                Err(reason) => failures.push(format!("{label}: {reason}")),
-            }
-        }
-
+        let failures: Vec<_> = matches
+            .iter()
+            .filter_map(|path| {
+                // Per-file basename for diagnostics. We deliberately avoid
+                // emitting the full absolute path so the failure message stays
+                // stable across hosts and doesn't surface a workspace temp
+                // directory (which leaks across CI runs).
+                let label = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("<unnamed>");
+                match decode_non_silent_ratio(path) {
+                    Ok(ratio) if ratio >= min_ratio => None,
+                    Ok(ratio) => Some(format!(
+                        "{label}: non_silent_ratio={ratio:.3} < min_ratio={min_ratio:.3}"
+                    )),
+                    Err(reason) => Some(format!("{label}: {reason}")),
+                }
+            })
+            .collect();
         if failures.is_empty() {
-            self.make_outcome(
-                invocation,
-                validator,
-                ValidatorStatus::Pass,
-                format!(
-                    "per_file_non_silent: all {} match(es) met min_ratio={min_ratio:.3}",
-                    matches.len()
-                ),
-                started_at,
-                started,
-            )
+            Eval::pass(format!(
+                "per_file_non_silent: all {} match(es) met min_ratio={min_ratio:.3}",
+                matches.len()
+            ))
         } else {
-            self.make_outcome(
-                invocation,
-                validator,
-                ValidatorStatus::Fail,
-                format!("per_file_non_silent failed: {}", failures.join("; ")),
-                started_at,
-                started,
-            )
+            Eval::fail(format!(
+                "per_file_non_silent failed: {}",
+                failures.join("; ")
+            ))
         }
     }
 
     /// Run a MagicBytes validator.
-    #[allow(clippy::too_many_arguments)]
     fn run_magic_bytes(
         &self,
         invocation: &ValidatorInvocation,
-        validator: &Validator,
         pattern: &str,
         kind: MagicByteKind,
         source: ValidatorFileSource,
         extension: Option<&str>,
-        started_at: DateTime<Utc>,
-        started: Instant,
-    ) -> ValidatorOutcome {
+    ) -> Eval {
         // Resolve the candidate file list. Glob mode interpolates
         // `${args.X}` / `${output.X}` so policies can pin the glob to a
         // tool-emitted output path. `spawn_only_files` mode (octos #1034)
         // bypasses interpolation and consumes the plugin-reported file list
         // verbatim.
-        let (matches, pattern_for_diagnostics) = match resolve_validator_files(
+        let (matches, diag) = match resolve_validator_files(
             invocation,
             pattern,
             source,
@@ -1392,62 +1102,32 @@ impl ValidatorRunner {
             FileResolutionMode::TemplateBoth,
             "magic_bytes",
         ) {
-            Ok(resolution) => resolution,
-            Err(FileResolutionError { status, reason }) => {
-                return self
-                    .make_outcome(invocation, validator, status, reason, started_at, started);
-            }
+            Ok(r) => r,
+            Err(FileResolutionError { status, reason }) => return Eval::new(status, reason),
         };
         if matches.is_empty() {
-            return self.make_outcome(
-                invocation,
-                validator,
-                ValidatorStatus::Fail,
-                format!("magic_bytes: no files matched '{pattern_for_diagnostics}'"),
-                started_at,
-                started,
-            );
+            return Eval::fail(format!("magic_bytes: no files matched '{diag}'"));
         }
-
-        let mut failures = Vec::new();
-        for path in &matches {
-            match read_magic_prefix(path) {
-                Ok(prefix) => {
-                    if !kind.matches(&prefix) {
-                        failures.push(format!(
-                            "{}: header does not match {} magic bytes",
-                            path.display(),
-                            kind.as_str()
-                        ));
-                    }
-                }
-                Err(reason) => {
-                    failures.push(format!("{}: read failed: {reason}", path.display()));
-                }
-            }
-        }
-        if failures.is_empty() {
-            self.make_outcome(
-                invocation,
-                validator,
-                ValidatorStatus::Pass,
-                format!(
-                    "magic_bytes: all {} match(es) carry {} signature",
-                    matches.len(),
+        let failures: Vec<_> = matches
+            .iter()
+            .filter_map(|path| match read_magic_prefix(path) {
+                Ok(prefix) if kind.matches(&prefix) => None,
+                Ok(_) => Some(format!(
+                    "{}: header does not match {} magic bytes",
+                    path.display(),
                     kind.as_str()
-                ),
-                started_at,
-                started,
-            )
+                )),
+                Err(reason) => Some(format!("{}: read failed: {reason}", path.display())),
+            })
+            .collect();
+        if failures.is_empty() {
+            Eval::pass(format!(
+                "magic_bytes: all {} match(es) carry {} signature",
+                matches.len(),
+                kind.as_str()
+            ))
         } else {
-            self.make_outcome(
-                invocation,
-                validator,
-                ValidatorStatus::Fail,
-                format!("magic_bytes failed: {}", failures.join("; ")),
-                started_at,
-                started,
-            )
+            Eval::fail(format!("magic_bytes failed: {}", failures.join("; ")))
         }
     }
 
@@ -1459,30 +1139,19 @@ impl ValidatorRunner {
     /// [`HttpProbe`] uses, so SSRF posture and timeout semantics match the
     /// single-shot variant. Per-probe timeout defaults to the smaller of the
     /// poll interval and 5s so a stuck probe never starves the loop.
-    #[allow(clippy::too_many_arguments)]
     async fn run_http_probe_until(
         &self,
         invocation: &ValidatorInvocation,
-        validator: &Validator,
         url_template: &str,
         expected_status: u16,
         expected_contains: Option<&str>,
         poll_interval_ms: u64,
         deadline_ms: u64,
-        started_at: DateTime<Utc>,
-        started: Instant,
-    ) -> ValidatorOutcome {
-        let url = match interpolate_template(
-            url_template,
-            invocation.input_args.as_ref(),
-            invocation.tool_output.as_ref(),
-        ) {
+    ) -> Eval {
+        let url = match interpolate_for(url_template, invocation) {
             Ok(url) => url,
-            Err(reason) => {
-                return error_outcome(invocation, validator, started_at, started, reason);
-            }
+            Err(reason) => return Eval::error(reason),
         };
-
         // Per-probe timeout caps how long a single HTTP attempt can stall
         // before the polling loop reclaims control. Clamp to [1s, 5s] so
         // (a) the probe always has enough budget to complete the TCP
@@ -1493,7 +1162,6 @@ impl ValidatorRunner {
         let per_probe_timeout_floor_ms = poll_interval_ms.clamp(1_000, 5_000);
         let deadline = std::time::Instant::now() + Duration::from_millis(deadline_ms);
         let interval = Duration::from_millis(poll_interval_ms);
-
         let mut attempt: u32 = 0;
         let mut summary = ProbeFailureSummary::new();
         loop {
@@ -1501,63 +1169,41 @@ impl ValidatorRunner {
             // response summary as soon as the wall-clock deadline is hit,
             // even if `probe_http` would otherwise consume another timeout
             // budget. Critical for short deadlines (< per-probe floor).
-            let now = std::time::Instant::now();
-            let remaining_ms = deadline.saturating_duration_since(now).as_millis() as u64;
+            let remaining_ms = deadline
+                .saturating_duration_since(std::time::Instant::now())
+                .as_millis() as u64;
             if remaining_ms == 0 {
-                return self.make_outcome(
-                    invocation,
-                    validator,
-                    ValidatorStatus::Fail,
-                    format!(
-                        "http_probe_until {url} did not match in {deadline_ms}ms; last response: {}",
-                        summary.summary()
-                    ),
-                    started_at,
-                    started,
-                );
+                return Eval::fail(format!(
+                    "http_probe_until {url} did not match in {deadline_ms}ms; last response: {}",
+                    summary.summary()
+                ));
             }
+            attempt += 1;
             // Bound the per-probe timeout by remaining deadline so a hung
             // final probe cannot push the validator past `deadline_ms`.
-            let per_probe_timeout_ms = per_probe_timeout_floor_ms.min(remaining_ms.max(1));
-
-            attempt += 1;
             match probe_http(
                 &url,
-                per_probe_timeout_ms,
+                per_probe_timeout_floor_ms.min(remaining_ms.max(1)),
                 expected_status,
                 expected_contains,
             )
             .await
             {
                 Ok(reason) => {
-                    return self.make_outcome(
-                        invocation,
-                        validator,
-                        ValidatorStatus::Pass,
-                        format!("http_probe_until matched on attempt {attempt}: {reason}"),
-                        started_at,
-                        started,
-                    );
+                    return Eval::pass(format!(
+                        "http_probe_until matched on attempt {attempt}: {reason}"
+                    ));
                 }
                 Err(failure) => summary.fold(attempt, failure),
             }
-
             let now = std::time::Instant::now();
             if now >= deadline {
-                return self.make_outcome(
-                    invocation,
-                    validator,
-                    ValidatorStatus::Fail,
-                    format!(
-                        "http_probe_until {url} did not match in {deadline_ms}ms; last response: {}",
-                        summary.summary()
-                    ),
-                    started_at,
-                    started,
-                );
+                return Eval::fail(format!(
+                    "http_probe_until {url} did not match in {deadline_ms}ms; last response: {}",
+                    summary.summary()
+                ));
             }
-            let remaining = deadline.saturating_duration_since(now);
-            tokio::time::sleep(interval.min(remaining)).await;
+            tokio::time::sleep(interval.min(deadline.saturating_duration_since(now))).await;
         }
     }
 
@@ -1574,32 +1220,17 @@ impl ValidatorRunner {
     fn run_sha256_match(
         &self,
         invocation: &ValidatorInvocation,
-        validator: &Validator,
         glob_template: &str,
         sha256_template: &str,
-        started_at: DateTime<Utc>,
-        started: Instant,
-    ) -> ValidatorOutcome {
-        let expected_hex = match interpolate_template(
-            sha256_template,
-            invocation.input_args.as_ref(),
-            invocation.tool_output.as_ref(),
-        ) {
+    ) -> Eval {
+        let expected_hex = match interpolate_for(sha256_template, invocation) {
             Ok(value) => value.trim().to_ascii_lowercase(),
-            Err(reason) => {
-                return error_outcome(invocation, validator, started_at, started, reason);
-            }
+            Err(reason) => return Eval::error(reason),
         };
         if expected_hex.len() != 64 || !expected_hex.chars().all(|c| c.is_ascii_hexdigit()) {
-            return error_outcome(
-                invocation,
-                validator,
-                started_at,
-                started,
-                format!(
-                    "sha256_match: expected hex-encoded 64-char SHA-256 digest, got '{expected_hex}'"
-                ),
-            );
+            return Eval::error(format!(
+                "sha256_match: expected hex-encoded 64-char SHA-256 digest, got '{expected_hex}'"
+            ));
         }
         // Interpolate the glob so a per-invocation contract (e.g.
         // `${args.skill_dir}/main`) can scope the digest check to the
@@ -1608,94 +1239,33 @@ impl ValidatorRunner {
         // pinning a literal glob like `skills/*/main` are unaffected.
         let pattern = match interpolate_args_path(glob_template, invocation.input_args.as_ref()) {
             Ok(pattern) => pattern,
-            Err(reason) => {
-                return error_outcome(invocation, validator, started_at, started, reason);
-            }
+            Err(reason) => return Eval::error(reason),
         };
         let matches = match glob_files(&invocation.workspace_root, &pattern) {
             Ok(matches) => matches,
-            Err(reason) => {
-                return self.make_outcome(
-                    invocation,
-                    validator,
-                    ValidatorStatus::Error,
-                    reason,
-                    started_at,
-                    started,
-                );
-            }
+            Err(reason) => return Eval::error(reason),
         };
         if matches.is_empty() {
-            return self.make_outcome(
-                invocation,
-                validator,
-                ValidatorStatus::Fail,
-                format!("sha256_match: no files matched '{pattern}'"),
-                started_at,
-                started,
-            );
+            return Eval::fail(format!("sha256_match: no files matched '{pattern}'"));
         }
-        let mut failures = Vec::new();
-        for path in &matches {
-            match compute_sha256_hex(path) {
-                Ok(actual) => {
-                    if actual != expected_hex {
-                        failures.push(format!(
-                            "{}: actual={actual} != expected={expected_hex}",
-                            path.display()
-                        ));
-                    }
-                }
-                Err(reason) => failures.push(format!("{}: {reason}", path.display())),
-            }
-        }
+        let failures: Vec<_> = matches
+            .iter()
+            .filter_map(|path| match compute_sha256_hex(path) {
+                Ok(actual) if actual == expected_hex => None,
+                Ok(actual) => Some(format!(
+                    "{}: actual={actual} != expected={expected_hex}",
+                    path.display()
+                )),
+                Err(reason) => Some(format!("{}: {reason}", path.display())),
+            })
+            .collect();
         if failures.is_empty() {
-            self.make_outcome(
-                invocation,
-                validator,
-                ValidatorStatus::Pass,
-                format!(
-                    "sha256_match: all {} match(es) carry expected digest {expected_hex}",
-                    matches.len()
-                ),
-                started_at,
-                started,
-            )
+            Eval::pass(format!(
+                "sha256_match: all {} match(es) carry expected digest {expected_hex}",
+                matches.len()
+            ))
         } else {
-            self.make_outcome(
-                invocation,
-                validator,
-                ValidatorStatus::Fail,
-                format!("sha256_match failed: {}", failures.join("; ")),
-                started_at,
-                started,
-            )
-        }
-    }
-
-    fn make_outcome(
-        &self,
-        invocation: &ValidatorInvocation,
-        validator: &Validator,
-        status: ValidatorStatus,
-        reason: String,
-        started_at: DateTime<Utc>,
-        started: Instant,
-    ) -> ValidatorOutcome {
-        ValidatorOutcome {
-            schema_version: VALIDATOR_RESULT_SCHEMA_VERSION,
-            validator_id: validator.id.clone(),
-            phase: invocation.phase,
-            kind: validator_kind_label(&validator.spec).to_string(),
-            repo_label: invocation.repo_label.clone(),
-            required: validator.tier().is_hard(),
-            required_tier: validator.tier().as_str().to_string(),
-            status,
-            reason,
-            duration_ms: started.elapsed().as_millis() as u64,
-            evidence_path: None,
-            stderr: None,
-            started_at,
+            Eval::fail(format!("sha256_match failed: {}", failures.join("; ")))
         }
     }
 
@@ -1715,20 +1285,18 @@ impl ValidatorRunner {
             );
             return None;
         }
-
-        let stamp = Utc::now().format("%Y%m%dT%H%M%S%3f").to_string();
+        let stamp = Utc::now().format("%Y%m%dT%H%M%S%3f");
         let slug = slug_for_path(&invocation.repo_label);
-        let filename = format!(
+        let path = self.evidence_root.join(format!(
             "{slug}-{phase}-{id}-{stamp}.txt",
             phase = invocation.phase.as_str(),
             id = sanitize_filename_component(validator_id),
+        ));
+        let mut buffer = format!(
+            "validator_id={validator_id}\nphase={}\nrepo_label={}\n",
+            invocation.phase.as_str(),
+            invocation.repo_label
         );
-        let path = self.evidence_root.join(filename);
-
-        let mut buffer = String::new();
-        buffer.push_str(&format!("validator_id={validator_id}\n"));
-        buffer.push_str(&format!("phase={}\n", invocation.phase.as_str()));
-        buffer.push_str(&format!("repo_label={}\n", invocation.repo_label));
         if let Some(code) = exit_code {
             buffer.push_str(&format!("exit_code={code}\n"));
         }
@@ -1740,32 +1308,28 @@ impl ValidatorRunner {
         match tokio::fs::File::create(&path).await {
             Ok(mut file) => {
                 if let Err(err) = file.write_all(buffer.as_bytes()).await {
-                    warn!(
-                        error = %err,
-                        path = %path.display(),
-                        "failed to write validator evidence"
-                    );
+                    warn!(error = %err, path = %path.display(), "failed to write validator evidence");
                     return None;
                 }
                 if let Err(err) = file.flush().await {
-                    warn!(
-                        error = %err,
-                        path = %path.display(),
-                        "failed to flush validator evidence"
-                    );
+                    warn!(error = %err, path = %path.display(), "failed to flush validator evidence");
                 }
                 Some(path)
             }
             Err(err) => {
-                warn!(
-                    error = %err,
-                    path = %path.display(),
-                    "failed to create validator evidence file"
-                );
+                warn!(error = %err, path = %path.display(), "failed to create validator evidence file");
                 None
             }
         }
     }
+}
+
+fn interpolate_for(template: &str, invocation: &ValidatorInvocation) -> Result<String, String> {
+    interpolate_template(
+        template,
+        invocation.input_args.as_ref(),
+        invocation.tool_output.as_ref(),
+    )
 }
 
 /// Internal failure category for HTTP-probe validators.
@@ -2429,30 +1993,6 @@ fn build_command_string(cmd: &str, args: &[String]) -> String {
         s.push_str(arg);
     }
     s
-}
-
-fn error_outcome(
-    invocation: &ValidatorInvocation,
-    validator: &Validator,
-    started_at: DateTime<Utc>,
-    started: Instant,
-    reason: String,
-) -> ValidatorOutcome {
-    ValidatorOutcome {
-        schema_version: VALIDATOR_RESULT_SCHEMA_VERSION,
-        validator_id: validator.id.clone(),
-        phase: invocation.phase,
-        kind: validator_kind_label(&validator.spec).to_string(),
-        repo_label: invocation.repo_label.clone(),
-        required: validator.tier().is_hard(),
-        required_tier: validator.tier().as_str().to_string(),
-        status: ValidatorStatus::Error,
-        reason,
-        duration_ms: started.elapsed().as_millis() as u64,
-        evidence_path: None,
-        stderr: None,
-        started_at,
-    }
 }
 
 fn validator_kind_label(spec: &ValidatorSpec) -> &'static str {
