@@ -1033,7 +1033,6 @@ pub async fn run_stream_forwarder(
             }
             StreamProgressEvent::RawSse { json } => {
                 // Forward raw SSE JSON directly to the channel.
-                // Only ApiChannel implements this; other channels ignore it.
                 //
                 // PR F (M8.10 thread-binding chain): use the `_bound`
                 // variant so the originating turn's `thread_id`

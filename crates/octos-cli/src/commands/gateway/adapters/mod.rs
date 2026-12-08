@@ -8,15 +8,13 @@ use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
-use octos_bus::{ChannelManager, SessionManager};
-use tokio::sync::{Mutex, Notify};
+use octos_bus::ChannelManager;
+use tokio::sync::Notify;
 
 #[cfg(any(feature = "telegram", feature = "feishu", feature = "wecom-bot"))]
 use crate::bot_owner::BotOwner;
 use crate::config::ChannelEntry;
 
-#[cfg(feature = "api")]
-mod api;
 mod cli;
 #[cfg(feature = "discord")]
 mod discord;
@@ -63,28 +61,13 @@ fn require_env_setting(
     std::env::var(&var).wrap_err_with(|| format!("{var} environment variable not set"))
 }
 
-#[cfg(any(
-    feature = "api",
-    feature = "email",
-    feature = "feishu",
-    feature = "wecom"
-))]
+#[cfg(any(feature = "email", feature = "feishu", feature = "wecom"))]
 fn settings_u64(settings: &serde_json::Value, key: &str, default: u64) -> u64 {
     settings
         .get(key)
         .and_then(|v| v.as_u64())
         .unwrap_or(default)
 }
-
-pub type TaskQueryFn = Arc<dyn Fn(&str) -> serde_json::Value + Send + Sync>;
-pub type SessionDeletedCallback = Arc<dyn Fn(&str) + Send + Sync>;
-/// M7.9 / W2: cancel callback signature shared with the api adapter.
-#[cfg(feature = "api")]
-pub type TaskCancelCb = Arc<dyn Fn(&str) -> octos_bus::TaskCancelOutcome + Send + Sync>;
-/// M7.9 / W2: relaunch callback signature shared with the api adapter.
-#[cfg(feature = "api")]
-pub type TaskRelaunchCb =
-    Arc<dyn Fn(&str, Option<&str>) -> octos_bus::TaskRelaunchOutcome + Send + Sync>;
 
 /// The bots a gateway's channels consume (T-0654): where their locks are,
 /// who this gateway is, and the locks it holds while it runs.
@@ -102,22 +85,6 @@ pub struct ChannelRegistrationCtx<'a> {
     pub shutdown_notify: &'a Arc<Notify>,
     pub media_dir: &'a Path,
     pub data_dir: &'a Path,
-    pub session_mgr: &'a Arc<Mutex<SessionManager>>,
-    #[cfg(feature = "api")]
-    pub metrics_handle: Option<metrics_exporter_prometheus::PrometheusHandle>,
-    #[cfg(not(feature = "api"))]
-    pub metrics_handle: Option<()>,
-    pub task_query: Option<TaskQueryFn>,
-    /// M7.9 / W2: optional cancel callback for the api adapter.
-    #[cfg(feature = "api")]
-    pub task_cancel: Option<TaskCancelCb>,
-    /// M7.9 / W2: optional relaunch callback for the api adapter.
-    #[cfg(feature = "api")]
-    pub task_relaunch: Option<TaskRelaunchCb>,
-    pub gateway_profile_id: Option<&'a str>,
-    pub api_port_override: Option<u16>,
-    /// Callback to stop the session actor when a session is deleted via API.
-    pub on_session_deleted: Option<SessionDeletedCallback>,
     #[cfg(feature = "matrix")]
     pub matrix_channel: &'a mut Option<Arc<octos_bus::MatrixChannel>>,
     #[cfg(any(feature = "telegram", feature = "feishu", feature = "wecom-bot"))]
@@ -161,20 +128,6 @@ pub fn register_all(
             )?,
             #[cfg(feature = "wecom")]
             "wecom" => wecom::register(channel_mgr, entry, ctx.shutdown, ctx.media_dir)?,
-            #[cfg(feature = "api")]
-            "api" => api::register(
-                channel_mgr,
-                entry,
-                ctx.shutdown,
-                ctx.session_mgr,
-                ctx.metrics_handle.clone(),
-                ctx.task_query.clone(),
-                ctx.task_cancel.clone(),
-                ctx.task_relaunch.clone(),
-                ctx.gateway_profile_id,
-                ctx.api_port_override,
-                ctx.on_session_deleted.clone(),
-            )?,
             #[cfg(feature = "wecom-bot")]
             "wecom-bot" => {
                 wecom_bot::register(channel_mgr, entry, ctx.shutdown, &mut ctx.bot_owners)?

@@ -931,8 +931,7 @@ pub(super) async fn run_standalone_turn(
     // complete after the originating turn has ended. After each persist we
     // invalidate the cached `SessionManager` so `session/hydrate` and
     // `/api/sessions/:id/messages` reads pick up the new row instead of
-    // the pre-persist snapshot (matches `ApiChannel::persist_to_session`'s
-    // post-write invalidate at `api_channel.rs:1503`).
+    // the pre-persist snapshot.
     //
     // A background commit carries task context through the task-local observer
     // override, which emits exactly one `background_child_completed` payload

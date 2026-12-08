@@ -21,8 +21,6 @@ pub mod session;
 pub mod session_artifacts;
 pub mod telegram_api;
 
-#[cfg(feature = "api")]
-pub mod api_channel;
 #[cfg(any(feature = "feishu", feature = "wecom-bot"))]
 mod channel_shared;
 #[cfg(feature = "discord")]
@@ -63,8 +61,6 @@ pub use session::{
     set_message_commit_observer, set_scoped_message_commit_observer, validate_topic_name,
 };
 
-#[cfg(feature = "api")]
-pub use api_channel::{ApiChannel, TaskCancelOutcome, TaskRelaunchOutcome};
 #[cfg(feature = "discord")]
 pub use discord_channel::DiscordChannel;
 #[cfg(feature = "email")]

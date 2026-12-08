@@ -27,15 +27,6 @@ impl Default for InboundDispatchGuard {
     }
 }
 
-impl InboundDispatchGuard {
-    #[cfg(feature = "api")]
-    pub(crate) fn new(lease: impl Send + Sync + 'static) -> Self {
-        Self {
-            _lease: Box::new(lease),
-        }
-    }
-}
-
 /// A message channel (CLI, Telegram, Discord, etc.).
 #[async_trait]
 pub trait Channel: Send + Sync {

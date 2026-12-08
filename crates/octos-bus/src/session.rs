@@ -3596,38 +3596,6 @@ impl SessionManager {
         Ok(())
     }
 
-    /// Scan the per-user layout for every JSONL belonging to `base_key` and
-    /// return their reconstructed `SessionKey`s. The default file maps back to
-    /// the base key (no topic suffix); other files map to `{base_key}#{topic}`.
-    ///
-    /// Used by topic-less watcher reconnects so the replay path can union
-    /// every topic-specific JSONL the actor has written under this user even
-    /// when the URL didn't carry an explicit `?topic=...` parameter.
-    pub(crate) fn list_user_session_keys(&self, base_key: &str) -> Vec<SessionKey> {
-        let user_sessions_dir = user_sessions_dir(&self.data_dir(), base_key);
-        let mut keys = Vec::new();
-        let Ok(read_dir) = std::fs::read_dir(&user_sessions_dir) else {
-            return keys;
-        };
-        for entry in read_dir.flatten() {
-            let path = entry.path();
-            if path.extension().and_then(|e| e.to_str()) != Some("jsonl") {
-                continue;
-            }
-            let Some(stem) = path.file_stem().and_then(|n| n.to_str()) else {
-                continue;
-            };
-            let topic = Self::decode_filename(stem);
-            let session_key = if topic == "default" {
-                SessionKey(base_key.to_string())
-            } else {
-                SessionKey(format!("{base_key}#{topic}"))
-            };
-            keys.push(session_key);
-        }
-        keys
-    }
-
     /// Ensure a session file exists in the per-user layout so that
     /// `list_user_sessions` can discover it.  Creates an empty JSONL
     /// (metadata-only) if the file does not already exist.

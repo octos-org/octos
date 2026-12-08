@@ -172,7 +172,7 @@ embed-llama-cuda = ["embed-llama", "octos-embed-llama/cuda", "octos-server/embed
 # handlers and the admin dashboard's Matrix invite UI reference matrix-only
 # types (e.g. `octos_bus::MatrixInviteStore`), so the API cannot compile
 # without it.
-api = ["dep:axum", "dep:tower-http", "dep:tokio-util", "dep:hyper-util", "dep:futures", "dep:tokio-tungstenite", "dep:rustls", "dep:rustls-native-certs", "dep:metrics-exporter-prometheus", "dep:lettre", "dep:rand", "dep:sysinfo", "dep:subtle", "dep:async-imap", "dep:tokio-rustls", "octos-bus/api", "octos-bus/feishu", "octos-bus/wecom-bot", "octos-services/api", "octos-server/api", "matrix"]
+api = ["dep:axum", "dep:tower-http", "dep:tokio-util", "dep:hyper-util", "dep:futures", "dep:tokio-tungstenite", "dep:rustls", "dep:rustls-native-certs", "dep:metrics-exporter-prometheus", "dep:lettre", "dep:rand", "dep:sysinfo", "dep:subtle", "dep:async-imap", "dep:tokio-rustls", "octos-bus/feishu", "octos-bus/wecom-bot", "octos-services/api", "octos-server/api", "matrix"]
 # Deterministic AppUI protocol fixtures and evidence capture for explicit test
 # lanes only. Normal production binaries never enable this feature.
 transport-test-fixtures = ["api", "octos-server/transport-test-fixtures"]
