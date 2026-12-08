@@ -291,22 +291,16 @@ async fn smtp_send(config: &EmailConfig, to: &str, subject: &str, body: &str) ->
         .wrap_err("failed to build email")?;
 
     let creds = Credentials::new(config.username.clone(), config.password.clone());
-
-    let mailer = if config.smtp_port == 465 {
+    let builder = if config.smtp_port == 465 {
         // Implicit TLS (SMTPS)
         AsyncSmtpTransport::<Tokio1Executor>::relay(&config.smtp_host)
             .wrap_err("SMTP relay setup failed")?
-            .credentials(creds)
-            .port(config.smtp_port)
-            .build()
     } else {
         // STARTTLS (port 587 or other)
         AsyncSmtpTransport::<Tokio1Executor>::starttls_relay(&config.smtp_host)
             .wrap_err("SMTP STARTTLS relay setup failed")?
-            .credentials(creds)
-            .port(config.smtp_port)
-            .build()
     };
+    let mailer = builder.credentials(creds).port(config.smtp_port).build();
 
     mailer.send(email).await.wrap_err("failed to send email")?;
 
@@ -323,11 +317,7 @@ fn extract_header(mail: &mailparse::ParsedMail, name: &str) -> Option<String> {
 
 fn non_empty_header(value: String) -> Option<String> {
     let trimmed = value.trim();
-    if trimmed.is_empty() {
-        None
-    } else {
-        Some(trimmed.to_string())
-    }
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
 }
 
 fn email_thread_topic(

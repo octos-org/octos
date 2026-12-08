@@ -446,6 +446,14 @@ pub fn next_every_run_at_ms(base_ms: i64, every_ms: i64) -> Option<i64> {
 }
 
 impl CronJob {
+    fn next_every(&self, base_ms: i64, every_ms: i64) -> Option<i64> {
+        next_every_run_at_ms(base_ms, every_ms).map(|next| {
+            self.window
+                .starts_at_ms
+                .map_or(next, |start| start.max(next))
+        })
+    }
+
     /// Compute a new job's first run, rejecting unschedulable cron expressions
     /// before callers mutate their stores. Existing jobs retain `compute_next_run`.
     pub fn compute_first_run(&mut self, now_ms: i64) -> eyre::Result<()> {
@@ -461,13 +469,7 @@ impl CronJob {
                     self.window.from(now_ms),
                 )?)
             }
-            CronSchedule::Every { every_ms } => {
-                next_every_run_at_ms(now_ms, *every_ms).map(|next| {
-                    self.window
-                        .starts_at_ms
-                        .map_or(next, |start| start.max(next))
-                })
-            }
+            CronSchedule::Every { every_ms } => self.next_every(now_ms, *every_ms),
             CronSchedule::At { at_ms } => Some(*at_ms),
         }
         .filter(|ms| self.window.contains(*ms));
@@ -489,12 +491,7 @@ impl CronJob {
             CronSchedule::At { at_ms } if self.state.last_run_at_ms.is_none() => Some(*at_ms),
             CronSchedule::At { .. } => None,
             CronSchedule::Every { every_ms } => {
-                let base = self.state.last_run_at_ms.unwrap_or(now_ms);
-                next_every_run_at_ms(base, *every_ms).map(|next| {
-                    self.window
-                        .starts_at_ms
-                        .map_or(next, |start| start.max(next))
-                })
+                self.next_every(self.state.last_run_at_ms.unwrap_or(now_ms), *every_ms)
             }
             CronSchedule::Cron { expr } => {
                 let timezone = self
