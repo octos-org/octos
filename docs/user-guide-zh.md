@@ -1870,10 +1870,6 @@ chmod +x .octos/skills/translator/main
 | 变量 | 说明 |
 |------|------|
 | **长时间运行回合** | |
-| `OCTOS_CONVERGENCE_LLM_CALLS` | 按 LLM 调用次数触发无工具反思（默认 `20`） |
-| `OCTOS_CONVERGENCE_ACTIVE_TOKENS` | 按非缓存输入 + 输出 token 触发反思（默认 `100000`） |
-| `OCTOS_CONVERGENCE_SECS` | 按经过秒数触发反思（默认 `300`） |
-| `OCTOS_FILE_CHURN_THRESHOLD` | 同一文件成功修改多少次后提前反思；第二次越阈同时请求模型/provider 升级（默认 `5`） |
 | **LLM 提供商** | |
 | `ANTHROPIC_API_KEY` | Anthropic（Claude）API 密钥 |
 | `OPENAI_API_KEY` | OpenAI API 密钥 |

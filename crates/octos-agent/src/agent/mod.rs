@@ -7,7 +7,6 @@ mod budget;
 /// re-exported at the crate surface for the cli-side peer-result writer.
 pub use budget::result_md_owner_content_is_peer;
 mod compaction;
-mod convergence;
 mod detection;
 mod dispatch;
 mod execution;
@@ -480,12 +479,6 @@ pub struct Agent {
     /// token (never cancelled) is the default, so non-turn agents (CLI
     /// one-shots, tests) behave exactly as before.
     pub(super) turn_cancel: tokio_util::sync::CancellationToken,
-    /// Tracks whether the LOOP DETECTED warning has already fired in the
-    /// current session-burst. Reset at the start of each `process_message`
-    /// invocation; if a second loop fire happens within the same turn (e.g.
-    /// re-engagement before the turn ends), the duplicate warning is replaced
-    /// by a terminal error so the loop cannot keep emitting identical noise.
-    pub(super) loop_detected_recently: Arc<AtomicBool>,
     interactive_failure_budget: bool,
     /// Harness M6.3 compaction contract. When present, the loop performs
     /// preflight compaction before the first LLM call, swaps the summarizer
@@ -550,10 +543,6 @@ pub struct Agent {
     /// OUP-owned semantic prompt-cache epoch. Non-OUP callers leave this
     /// unset and derive an epoch from the stable provider input instead.
     pub(super) prompt_cache_epoch_id: Option<String>,
-    /// Test seam: explicit convergence-checkpoint thresholds
-    /// `(llm_call_interval, active_token_interval, elapsed_interval)`.
-    /// `None` reads the `OCTOS_CONVERGENCE_*` environment defaults.
-    pub(super) convergence_intervals: Option<(u32, u64, std::time::Duration)>,
     /// Guard C (issue #607): nesting depth this agent's tool calls
     /// inherit via `ToolContext.spawn_depth`. The session-actor's
     /// top-level agent leaves this at 0; sub-agents created by the
@@ -736,7 +725,6 @@ impl Agent {
             harness_event_sink: None,
             shutdown: Arc::new(AtomicBool::new(false)),
             turn_cancel: tokio_util::sync::CancellationToken::new(),
-            loop_detected_recently: Arc::new(AtomicBool::new(false)),
             compaction_runner: None,
             compaction_workspace: None,
             interactive_failure_budget: false,
@@ -750,7 +738,6 @@ impl Agent {
             session_usage_base: None,
             parent_session_key: None,
             prompt_cache_epoch_id: None,
-            convergence_intervals: None,
             spawn_depth: 0,
             sandbox_config: None,
             prompt_context_manager: None,
@@ -1532,24 +1519,6 @@ impl Agent {
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .named_content(name)
-    }
-
-    /// Whether the loop-detector warning has fired since the last reset.
-    /// Exposed for tests so they can verify single-fire-per-burst semantics.
-    pub(crate) fn is_loop_detected_recently(&self) -> bool {
-        self.loop_detected_recently.load(Ordering::Acquire)
-    }
-
-    /// Clear the "loop detected recently" flag.
-    /// Called at the start of each `process_message` turn so a new user
-    /// message starts with a clean slate.
-    pub(super) fn reset_loop_detected_recently(&self) {
-        self.loop_detected_recently.store(false, Ordering::Release);
-    }
-
-    /// Mark the loop-detector warning as having just fired.
-    pub(super) fn mark_loop_detected_recently(&self) {
-        self.loop_detected_recently.store(true, Ordering::Release);
     }
 }
 
