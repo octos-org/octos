@@ -4,6 +4,50 @@
 
 use super::*;
 
+/// Map a failed turn's error chain to a structured `turn/error` code so web
+/// and IM clients can distinguish timeouts, bad keys, quota exhaustion, and
+/// network failures from opaque runtime errors.
+fn classify_runtime_error_code(error: &eyre::Report) -> &'static str {
+    use octos_agent::HarnessError;
+    use octos_llm::{LlmError, LlmErrorKind};
+    for cause in error.chain() {
+        if let Some(harness) = cause.downcast_ref::<HarnessError>() {
+            return match harness {
+                HarnessError::Timeout { .. } => "model_timeout",
+                HarnessError::Authentication { .. } => "authentication_failed",
+                HarnessError::Quota { .. } => "quota_exhausted",
+                HarnessError::Network { .. } => "network_error",
+                HarnessError::RateLimited { .. } => "rate_limited",
+                _ => "runtime_error",
+            };
+        }
+    }
+    for cause in error.chain() {
+        if let Some(llm) = cause.downcast_ref::<LlmError>() {
+            return match llm.kind {
+                LlmErrorKind::Timeout => "model_timeout",
+                LlmErrorKind::Authentication => "authentication_failed",
+                LlmErrorKind::Quota => "quota_exhausted",
+                LlmErrorKind::Network => "network_error",
+                LlmErrorKind::RateLimited { .. } => "rate_limited",
+                _ => "runtime_error",
+            };
+        }
+        if matches!(
+            cause.downcast_ref::<octos_llm::StreamError>(),
+            Some(octos_llm::StreamError::IdleTimeout { .. })
+        ) {
+            return "model_timeout";
+        }
+        if let Some(req) = cause.downcast_ref::<reqwest::Error>()
+            && req.is_timeout()
+        {
+            return "model_timeout";
+        }
+    }
+    "runtime_error"
+}
+
 /// What the end-of-run step owns from the turn; moved out of the agent task.
 pub(super) struct AgentRunEnd {
     pub(super) agent_server_runtime: Arc<server_runtime::ServerRuntime>,
@@ -84,7 +128,12 @@ impl AgentRunEnd {
         } else if rate_limit_exhausted {
             "rate_limited"
         } else {
-            "turn_failed"
+            result
+                .as_ref()
+                .err()
+                .map(classify_runtime_error_code)
+                .filter(|code| *code != "runtime_error")
+                .unwrap_or("turn_failed")
         };
         let incomplete_message = result.as_ref().err().and_then(|error| {
             if error
@@ -771,7 +820,11 @@ impl AgentRunEnd {
                 }
                 let error = json!({
                     "type": "error",
-                    "code": if rate_limit_exhausted { terminal_error_code } else { "runtime_error" },
+                    "code": if rate_limit_exhausted {
+                        terminal_error_code
+                    } else {
+                        classify_runtime_error_code(&error)
+                    },
                     "message": wire_message,
                     "tokens_in": err_tokens_in,
                     "tokens_out": err_tokens_out,

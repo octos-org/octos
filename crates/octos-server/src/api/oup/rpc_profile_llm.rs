@@ -652,13 +652,20 @@ pub(super) async fn raw_profile_llm_test(
         // keyless onboarding test entirely (red-team pass).
         None if octos_llm::registry::is_keyless(&family_id) => String::new(),
         None => {
+            let auth_home = crate::config_context::resolve_config_context(None).auth_home;
+            let data_dir = state.profile_store.as_ref().map(|s| s.octos_home_dir());
+            let detail = crate::config_context::append_misplaced_auth_hint(
+                "No API key provided".into(),
+                &auth_home,
+                data_dir,
+            );
             return Ok(profile_llm_test_result(
                 state,
                 &profile_id,
                 profile.as_ref(),
                 false,
                 "Provider connection failed",
-                Some("No API key provided".into()),
+                Some(detail),
             ));
         }
     };
