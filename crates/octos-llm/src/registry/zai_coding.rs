@@ -58,13 +58,7 @@ fn create(p: CreateParams) -> Result<Arc<dyn LlmProvider>> {
                 ENTRY.name
             )
         })?;
-    // A saved route from before the protocol switch still names the
-    // Anthropic-compatible root; map it to the coding-plan OpenAI root (logged)
-    // instead of sending OpenAI-shaped requests to a URL that 404s them.
-    let url = p
-        .base_url
-        .map(|url| super::zai::migrate_legacy_anthropic_root(&url, DEFAULT_BASE_URL, ENTRY.name))
-        .unwrap_or_else(|| DEFAULT_BASE_URL.into());
+    let url = p.base_url.unwrap_or_else(|| DEFAULT_BASE_URL.into());
     // Plain OpenAI chat shape: no `cache_control` (Z.AI's OpenAI root has
     // rejected the field outright — "Extra inputs are not permitted") and no
     // `prompt_cache_key` affinity, which Z.AI does not implement; caching is

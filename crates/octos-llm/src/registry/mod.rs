@@ -244,31 +244,9 @@ pub fn lookup(name: &str) -> Option<&'static ProviderEntry> {
 /// instead of posting `/v1/messages` to the OpenAI root.
 pub fn anthropic_api_type_default_root(entry: &ProviderEntry) -> Option<&'static str> {
     match entry.name {
-        "zai" | "zai-coding" => Some(zai::LEGACY_ANTHROPIC_ROOT),
+        "zai" | "zai-coding" => Some(zai::ANTHROPIC_ROOT),
         _ => entry.default_base_url,
     }
-}
-
-/// The root a saved `base_url` is actually served at on `entry`'s own
-/// registry lane (no explicit `api_type` override), or `None` when the
-/// factory uses it verbatim. The z.ai lanes migrate a saved
-/// Anthropic-compatible root to their OpenAI-compatible one; surfaces that
-/// probe the route outside the factory (model discovery) must follow the
-/// same mapping or they probe an endpoint inference no longer uses.
-pub fn migrated_lane_base_url(entry: &ProviderEntry, base_url: &str) -> Option<String> {
-    let replacement = match entry.name {
-        "zai" => zai::DEFAULT_BASE_URL,
-        "zai-coding" => zai_coding::DEFAULT_BASE_URL,
-        _ => return None,
-    };
-    if !zai::is_legacy_anthropic_root(base_url) {
-        return None;
-    }
-    Some(zai::migrate_legacy_anthropic_root(
-        base_url,
-        replacement,
-        entry.name,
-    ))
 }
 
 /// All registered provider entries.
