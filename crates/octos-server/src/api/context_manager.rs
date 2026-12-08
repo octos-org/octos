@@ -1723,7 +1723,6 @@ impl ContextManager {
     /// failed or infeasible pass could not. Long tool-heavy turns append
     /// pinned rows on every iteration; that changes the projection hash but
     /// not the compactable prefix.
-    #[cfg(feature = "api")]
     pub(crate) fn should_retry_compaction(&self, policy: &CompactContextPolicy) -> bool {
         let candidate = self.compaction_candidate(policy);
         !self
@@ -3424,7 +3423,27 @@ impl ContextManager {
     /// Build the exact, disjoint message set a compactor is allowed to
     /// summarize under `policy`. The retained tail is excluded before prompt
     /// projection, preventing `summary(A+B) + raw(B)` overlap.
-    #[cfg(feature = "api")]
+    /// One automatic extractive pass (the gateway paths): skip a candidate an
+    /// earlier pass found unworkable, record a failed pass when nothing closed
+    /// is safe to summarize, else summarize only the rows the pass drops.
+    pub(crate) fn auto_compact_extractive(
+        &mut self,
+        policy: CompactContextPolicy,
+        prompt_policy: &PromptBuildPolicy,
+        summary_budget: u32,
+    ) -> Option<ContextCompactionRecord> {
+        if !self.should_retry_compaction(&policy) {
+            return None;
+        }
+        let input = self.compaction_input(&policy, prompt_policy);
+        Some(if input.messages.is_empty() {
+            self.record_failed_compaction(policy, "no closed semantic prefix is safe to compact")
+        } else {
+            let summary = input.compact_summary(summary_budget);
+            self.compact_context(summary, policy)
+        })
+    }
+
     pub(crate) fn compaction_input(
         &self,
         policy: &CompactContextPolicy,
@@ -3436,11 +3455,26 @@ impl ContextManager {
             .with_tool_output_policy(self.tool_output_policy.clone());
         // Stale superseded snapshots are not history (no summary of only them).
         let superseded = superseded_snapshot_ids(&self.items);
+        // After a cut inside the newest turn the summary must still see the
+        // request that work served; the request itself stays raw.
+        let split_user = self
+            .items
+            .iter()
+            .rposition(|item| matches!(item.kind, TranscriptItemKind::UserInput { .. }))
+            .filter(|user| {
+                self.items[user + 1..]
+                    .iter()
+                    .any(|item| dropped_item_ids.contains(&item.id))
+            });
         probe.items = self
             .items
             .iter()
-            .filter(|item| dropped_item_ids.contains(&item.id) && !superseded.contains(&item.id))
-            .cloned()
+            .enumerate()
+            .filter(|(index, item)| {
+                (dropped_item_ids.contains(&item.id) && !superseded.contains(&item.id))
+                    || Some(*index) == split_user
+            })
+            .map(|(_, item)| item.clone())
             .collect();
         for item in &mut probe.items {
             let TranscriptItemKind::ToolOutput { envelope } = &mut item.kind else {
@@ -3470,7 +3504,6 @@ impl ContextManager {
         probe.for_prompt(prompt_policy)
     }
 
-    #[cfg(feature = "api")]
     pub(crate) fn record_failed_compaction(
         &mut self,
         policy: CompactContextPolicy,
@@ -4001,15 +4034,8 @@ impl ContextManager {
         )
     }
 
-    fn semantic_compaction_replacement_items(
-        &self,
-        policy: &CompactContextPolicy,
-        keep_recent_tokens: usize,
-    ) -> (
-        Vec<TranscriptItem>,
-        Vec<TranscriptItemId>,
-        Vec<TranscriptItemId>,
-    ) {
+    /// Semantic blocks with reasoning counted when the policy budgets it.
+    fn compaction_blocks(&self, policy: &CompactContextPolicy) -> Vec<SemanticBlock> {
         let mut blocks = self.semantic_blocks();
         if policy.include_reasoning_in_budget {
             let reasoning_tokens: HashMap<_, _> = self
@@ -4025,23 +4051,21 @@ impl ContextManager {
                     .sum::<usize>();
             }
         }
-        let mut retained_block_ids = HashSet::new();
-        let latest_user = blocks
-            .iter()
-            .rposition(|block| block.kind == SemanticBlockKind::UserTurn);
-        let first_open_block = blocks.iter().position(|block| !block.closed);
+        blocks
+    }
 
-        // The newest user request and all work after it remain raw even when
-        // that tail alone exceeds the target. With no user block (e.g. a
-        // synthetic/background context), retain at least the newest block. An
-        // open tool interaction moves the mandatory boundary earlier because
-        // it is never legal summary input.
-        let mandatory_tail_start = match (latest_user, first_open_block) {
-            (Some(user), Some(open)) => user.min(open),
-            (Some(user), None) => user,
-            (None, Some(open)) => open,
-            (None, None) => blocks.len().saturating_sub(1),
-        };
+    fn semantic_compaction_replacement_items(
+        &self,
+        policy: &CompactContextPolicy,
+        keep_recent_tokens: usize,
+    ) -> (
+        Vec<TranscriptItem>,
+        Vec<TranscriptItemId>,
+        Vec<TranscriptItemId>,
+    ) {
+        let blocks = self.compaction_blocks(policy);
+        let mut retained_block_ids = HashSet::new();
+        let (split_user, mandatory_tail_start) = compaction_raw_tail(&blocks, keep_recent_tokens);
         let mut retained_tokens = 0usize;
         if policy.preserve_system_instructions {
             for block in blocks
@@ -4053,7 +4077,11 @@ impl ContextManager {
                 }
             }
         }
-        for block in blocks.iter().skip(mandatory_tail_start) {
+        for block in split_user
+            .map(|user| &blocks[user])
+            .into_iter()
+            .chain(blocks.iter().skip(mandatory_tail_start))
+        {
             if retained_block_ids.insert(block.id.clone()) {
                 retained_tokens = retained_tokens.saturating_add(block.estimated_tokens);
             }
@@ -4063,7 +4091,12 @@ impl ContextManager {
         // does not fit, the cut is fixed there: skipping it to retain an even
         // older block would make the retained history non-contiguous and would
         // not correspond to a surviving prefix boundary.
-        let mut cursor = mandatory_tail_start;
+        // A cut inside the newest turn already summarizes everything older.
+        let mut cursor = if split_user.is_some() {
+            0
+        } else {
+            mandatory_tail_start
+        };
         while cursor > 0 {
             cursor -= 1;
             let block = &blocks[cursor];
@@ -4123,23 +4156,19 @@ impl ContextManager {
         &self,
         policy: &CompactContextPolicy,
     ) -> HashSet<TranscriptItemId> {
-        let blocks = self.semantic_blocks();
-        let latest_user = blocks
-            .iter()
-            .rposition(|block| block.kind == SemanticBlockKind::UserTurn);
-        let first_open_block = blocks.iter().position(|block| !block.closed);
-        let mandatory_tail_start = match (latest_user, first_open_block) {
-            (Some(user), Some(open)) => user.min(open),
-            (Some(user), None) => user,
-            (None, Some(open)) => open,
-            (None, None) => blocks.len().saturating_sub(1),
-        };
-
+        let blocks = self.compaction_blocks(policy);
+        let (split_user, mandatory_tail_start) = compaction_raw_tail(
+            &blocks,
+            policy
+                .keep_recent_tokens
+                .unwrap_or(octos_agent::compaction::KEEP_RECENT_TOKENS),
+        );
         blocks
             .iter()
             .enumerate()
             .filter(|(index, block)| {
                 *index >= mandatory_tail_start
+                    || Some(*index) == split_user
                     || (policy.preserve_system_instructions
                         && block.kind == SemanticBlockKind::StableInstructions)
             })
@@ -4897,6 +4926,50 @@ fn rebuild_semantic_tool_groups(items: &mut [TranscriptItem]) {
             }
             _ => {}
         }
+    }
+}
+
+/// The raw tail a compaction keeps, as `(split_user, tail_start)`: blocks from
+/// `tail_start` on stay raw, plus block `split_user` when the newest turn is
+/// cut inside. The newest user request and the work after it stay raw; an
+/// open tool interaction is never summary input, so it and everything after
+/// it stay raw. When the closed work after the newest request outgrows
+/// `keep_recent_tokens` (one long tool loop), the request stays raw, its
+/// oldest closed blocks go to the summary, and only the newest blocks within
+/// `keep_recent_tokens` stay raw. With no user block (a synthetic/background
+/// context), at least the newest block stays raw.
+fn compaction_raw_tail(
+    blocks: &[SemanticBlock],
+    keep_recent_tokens: usize,
+) -> (Option<usize>, usize) {
+    let latest_user = blocks
+        .iter()
+        .rposition(|block| block.kind == SemanticBlockKind::UserTurn);
+    let first_open = blocks.iter().position(|block| !block.closed);
+    let tail_start = match (latest_user, first_open) {
+        (Some(user), Some(open)) => user.min(open),
+        (Some(user), None) => user,
+        (None, Some(open)) => open,
+        (None, None) => return (None, blocks.len().saturating_sub(1)),
+    };
+    let Some(user) = latest_user.filter(|user| *user == tail_start) else {
+        return (None, tail_start);
+    };
+    let must_keep_from = first_open.unwrap_or(blocks.len()).min(blocks.len() - 1);
+    let mut cut = blocks.len();
+    let mut tokens = 0usize;
+    while cut > user + 1 {
+        let next = tokens.saturating_add(blocks[cut - 1].estimated_tokens);
+        if cut <= must_keep_from && next > keep_recent_tokens {
+            break;
+        }
+        tokens = next;
+        cut -= 1;
+    }
+    if cut > user + 1 {
+        (Some(user), cut)
+    } else {
+        (None, user)
     }
 }
 

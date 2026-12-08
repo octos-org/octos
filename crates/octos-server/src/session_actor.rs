@@ -226,8 +226,6 @@ fn peer_inbox_key(profile_id: &str, slug: &str) -> String {
 
 // ────────────────────────────────────────────────────────────────────────────
 
-const DEFAULT_CONTEXT_COMPACT_KEEP_ITEMS: usize = 16;
-
 /// Maximum number of CONSECUTIVE auto-recovery turns the session actor will
 /// dispatch in response to spawn_only post-spawn failures before bailing
 /// out. The dedup-on-task-id (`recovered_tasks` HashSet) caps repeated
@@ -564,13 +562,6 @@ impl SessionActorPromptContextBridge {
             })
     }
 
-    fn keep_items() -> usize {
-        std::env::var("OCTOS_CONTEXT_COMPACT_KEEP_ITEMS")
-            .ok()
-            .and_then(|raw| raw.parse::<usize>().ok())
-            .unwrap_or(DEFAULT_CONTEXT_COMPACT_KEEP_ITEMS)
-    }
-
     fn prompt_policy(request: &PromptContextRequest) -> PromptBuildPolicy {
         PromptBuildPolicy {
             include_reasoning: PromptBuildPolicy::reasoning_for_model(&request.model_id),
@@ -626,20 +617,17 @@ impl PromptContextManager for SessionActorPromptContextBridge {
         if scratch
             .manager
             .should_auto_compact(threshold, policy.include_reasoning)
-        {
-            let before = scratch.manager.for_prompt(&policy);
-            let summary_budget = threshold.clamp(256, 4096) as u32;
-            let summary = before.compact_summary(summary_budget);
-            let record = scratch.manager.compact_context(
-                summary,
+            && let Some(record) = scratch.manager.auto_compact_extractive(
                 CompactContextPolicy {
                     trigger: format!("agent_loop:{}", request.phase.as_str()),
-                    keep_recent_items: Self::keep_items(),
                     include_reasoning_in_budget: policy.include_reasoning,
                     ..CompactContextPolicy::default()
                 },
-            );
-            compaction_performed = true;
+                &policy,
+                threshold.clamp(256, 4096) as u32,
+            )
+        {
+            compaction_performed = record.output_generation.is_some();
             info!(
                 session = %self.session_key,
                 phase = request.phase.as_str(),
@@ -5136,13 +5124,6 @@ impl SessionActor {
         )
     }
 
-    fn context_compact_keep_items(&self) -> usize {
-        std::env::var("OCTOS_CONTEXT_COMPACT_KEEP_ITEMS")
-            .ok()
-            .and_then(|raw| raw.parse::<usize>().ok())
-            .unwrap_or(DEFAULT_CONTEXT_COMPACT_KEEP_ITEMS)
-    }
-
     fn context_prompt_policy(&self) -> PromptBuildPolicy {
         PromptBuildPolicy {
             include_reasoning: PromptBuildPolicy::reasoning_for_model(self.agent.model_id()),
@@ -5160,25 +5141,22 @@ impl SessionActor {
 
     fn context_history_for_agent(&self, trigger: &str) -> Vec<Message> {
         let threshold = self.context_compact_threshold_tokens();
-        let keep_recent_items = self.context_compact_keep_items();
         let policy = self.context_prompt_policy();
         let mut manager = self
             .context_manager
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        if manager.should_auto_compact(threshold, policy.include_reasoning) {
-            let before = manager.for_prompt(&policy);
-            let summary_budget = threshold.clamp(256, 4096) as u32;
-            let summary = before.compact_summary(summary_budget);
-            let record = manager.compact_context(
-                summary,
+        if manager.should_auto_compact(threshold, policy.include_reasoning)
+            && let Some(record) = manager.auto_compact_extractive(
                 CompactContextPolicy {
                     trigger: trigger.to_owned(),
-                    keep_recent_items,
                     include_reasoning_in_budget: policy.include_reasoning,
                     ..CompactContextPolicy::default()
                 },
-            );
+                &policy,
+                threshold.clamp(256, 4096) as u32,
+            )
+        {
             info!(
                 session = %self.session_key,
                 compaction_id = %record.compaction_id.as_str(),

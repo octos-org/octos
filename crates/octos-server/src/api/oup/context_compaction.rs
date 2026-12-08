@@ -868,9 +868,9 @@ pub(super) fn appui_semantic_compact_policy(
     CompactContextPolicy {
         policy_id: "semantic-boundary-v1".to_owned(),
         trigger: trigger.into(),
-        // Reserve room for the summary itself. The newest user turn and any
+        // Reserve room for the summary itself. The newest user request and any
         // open tool interaction remain raw even if they exceed this soft tail
-        // target; ContextManager never splits those semantic blocks.
+        // target; a long turn's oldest closed tool blocks go to the summary.
         keep_recent_tokens: Some(budgets.semantic_target),
         target_tokens_after_compaction: Some(budgets.target_after),
         ..CompactContextPolicy::default()
