@@ -131,6 +131,10 @@ struct SharedCatalog {
 }
 
 impl SharedCatalog {
+    /// Set (or replace) the registry back-reference after Arc wrapping.
+    /// The Weak ref is upgraded on every `execute` call; if the registry
+    /// has been dropped the call returns a `tool registry unavailable`
+    /// error.
     fn set_registry(&self, weak: Weak<ToolRegistry>) {
         *self.registry.lock().unwrap_or_else(|e| e.into_inner()) = Some(weak);
     }
@@ -143,6 +147,8 @@ impl SharedCatalog {
             .and_then(Weak::upgrade)
     }
 
+    /// Insert (or replace, keyed on `content_type`) a catalog entry, keeping
+    /// insertion order for new content types.
     fn register_or_replace(&self, entry: MakeTypeEntry) {
         let mut catalog = self.catalog.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(existing) = catalog
@@ -174,6 +180,9 @@ macro_rules! impl_mofa_catalog_tool {
         }
 
         impl $name {
+            /// Mint a dispatcher with an empty catalog. Callers must populate
+            /// via [`Self::register_or_replace`] and back-link via
+            /// [`Self::set_registry`] before the tool is exercised.
             pub fn new() -> Self {
                 Self {
                     inner: SharedCatalog::default(),
@@ -184,10 +193,17 @@ macro_rules! impl_mofa_catalog_tool {
                 self.inner.set_registry(weak);
             }
 
+            /// Insert (or replace) a catalog entry. Replacement keys on
+            /// `content_type` so per-profile loading can shadow a global skill
+            /// by re-registering the same content_type with a different
+            /// `target_tool`.
             pub fn register_or_replace(&self, entry: MakeTypeEntry) {
                 self.inner.register_or_replace(entry);
             }
 
+            /// Snapshot the catalog — used by tests and by the describe tool.
+            /// `pub` so per-turn snapshot paths can copy catalog entries when
+            /// minting fresh tool instances (RFC-1 fixup, codex P2).
             pub fn entries(&self) -> Vec<MakeTypeEntry> {
                 self.inner.entries()
             }
@@ -197,6 +213,22 @@ macro_rules! impl_mofa_catalog_tool {
 
 /// Dispatcher tool: forwards `mofa_make({content_type, args})` to the
 /// concrete skill tool registered under `content_type`'s `make_type`.
+///
+/// ## Lifecycle
+///
+/// 1. [`MofaMakeTool::new`] mints a dispatcher with an empty catalog
+///    and no registry back-reference.
+/// 2. The loader calls [`MofaMakeTool::register_or_replace`] for every
+///    discovered `MakeTypeEntry` to populate the catalog.
+/// 3. The loader wraps the dispatcher in an `Arc` and registers it,
+///    then calls [`MofaMakeTool::set_registry`] with a `Weak` ref so
+///    the dispatcher can look up its forwarding target at execute time.
+/// 4. The dispatcher is registered with `mark_spawn_only` so the
+///    execution loop intercepts the call and runs the dispatcher in a
+///    background tokio task. Inside that task, the dispatcher's
+///    `execute` looks up the target tool and calls its `execute`
+///    directly (bypassing the LLM loop, since we're already in the
+///    background).
 pub struct MofaMakeTool {
     inner: SharedCatalog,
 }

@@ -791,6 +791,11 @@ macro_rules! impl_uuid_v7_id {
 pub struct ApprovalId(pub Uuid);
 
 /// Stable identity for a structured user-question request (UPCR-2026-023).
+///
+/// Mirrors [`ApprovalId`]: a `Uuid` newtype minted server-side per
+/// `ask_user_question` tool call. The client cannot forge it — a
+/// `user_question/respond` is accepted only for a pending `question_id`
+/// on the caller's session.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct QuestionId(pub Uuid);
 
@@ -7647,6 +7652,42 @@ macro_rules! impl_ui_notifications {
                 let params = match self {
                     $( Self::$tvar(params) => serde_json::to_value(params), )+
                     $( Self::$pvar(params) => serde_json::to_value(params), )+
+                    // UPCR-2026-014 (M9-γ) + feat(envelope-wire-routing): the wire
+                    // shape per spec § 14.1 is the bare `Envelope` fields FLATTENED
+                    // with the routing keys `session_id` (the bare base key) +
+                    // optional `topic`, i.e. `{ thread_id, seq, client_message_id?,
+                    // payload, session_id, topic? }`. A multi-session client routes
+                    // on `session_id`; a topic-scoped pane routes on `topic`.
+                    //
+                    // The flatten keeps the bare Envelope keys at the TOP level so
+                    // an older/tolerant client (e.g. the octos-web bridge) that
+                    // reads `thread_id`/`seq`/`payload` top-level and ignores
+                    // unknown keys decodes it unchanged. The matching decoder in
+                    // `from_method_and_params` accepts an OLD frame lacking
+                    // `session_id` (defaults to empty / `None`).
+                    //
+                    // Codex #1336 round-2 BLOCKER 4 required that the DURABLE
+                    // LEDGER preserve routing on disk: that invariant is unchanged
+                    // — the disk path uses the derive-based `Serialize` on
+                    // `EnvelopeNotification` (nested `{ session_id, topic,
+                    // envelope }`), which this wire DTO does NOT touch. Only the
+                    // WIRE is un-stripped here.
+                    //
+                    // codex BLOCKER (feat(envelope-wire-routing)): on a TOPIC
+                    // turn, `turn/start` folds the topic into `session_id` as
+                    // `"base#topic"` and that composite key is carried forward
+                    // into the emitted `EnvelopeNotification.session_id`. A client
+                    // only knows the bare base key, so a `"base#topic"` wire key
+                    // misroutes the message and defeats orphan-chip self-heal —
+                    // and it contradicts the spec text above (wire = bare base key
+                    // + separate topic). Normalize the wire `session_id` to the
+                    // base key here (wire boundary ONLY; the disk derive keeps
+                    // `"base#topic"`), and keep the topic — recovering it from the
+                    // suffix when the explicit `topic` field is empty so it is
+                    // never lost.
+                    // The canonical projection envelope flattens its routing keys and
+                    // bare envelope fields at the top level; `turn_id` is always
+                    // present, which the decoder uses to recognize the shape.
                     Self::EnvelopeV2(params) => serde_json::to_value(&EnvelopeWireV2 {
                         session_id: SessionKey(params.session_id.base_key().to_owned()),
                         topic: params
@@ -7673,6 +7714,16 @@ macro_rules! impl_ui_notifications {
                 match method {
                     $( $tmethod => Ok(Self::$tvar(decode_params(method, params)?)), )+
                     $( $pmethod => Ok(Self::$pvar(decode_params(method, params)?)), )+
+                    // UPCR-2026-014 (M9-γ) + feat(envelope-wire-routing): decode
+                    // the FLATTENED wire frame — bare Envelope keys plus the
+                    // routing keys `session_id` + `topic`. Backward-compatible:
+                    // an OLD bare-envelope frame that omits `session_id` /
+                    // `topic` decodes with `session_id` defaulting to the empty
+                    // `SessionKey` and `topic` to `None` (the `#[serde(default)]`
+                    // on `EnvelopeWire`), so a legacy producer never errors here.
+                    // A multi-session consumer routes on the recovered
+                    // `session_id`; for a legacy empty key it falls back to its
+                    // ambient connection context.
                     methods::PROJECTION_ENVELOPE => {
                         let wire: EnvelopeWireV2 = decode_params(method, params)?;
                         Ok(Self::EnvelopeV2(EnvelopeV2Notification {
@@ -7742,9 +7793,16 @@ impl_ui_notifications! {
         ContextNormalizationReported => methods::CONTEXT_NORMALIZATION_REPORTED;
         ContextStateReported => methods::CONTEXT_STATE_REPORTED;
         SessionOrchestration => methods::SESSION_ORCHESTRATION;
+        // #1801 v3: `topic` on the payload is the staged PEER's topic
+        // (`peer-<slug>`), NOT this notification's routing topic — the
+        // `stamp_topic_from_session` catch-all above leaves it alone,
+        // and routing keys off `session_id` (the originating session).
+        // This is why PeerStaged stays in `plain:`, not `topic:`.
         PeerStaged => methods::PEER_STAGED;
         PeerUpdated => methods::PEER_UPDATED;
         PeerClosed => methods::PEER_CLOSED;
+        // #2019: routing keys off `session_id` like every other
+        // session-scoped notification; the origin fields are payload.
         BackgroundActivity => methods::BACKGROUND_ACTIVITY;
     ],
 }
