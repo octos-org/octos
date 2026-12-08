@@ -8,13 +8,17 @@ use octos_core::OutboundMessage;
 use serde::Deserialize;
 use tokio::sync::mpsc;
 
+use super::message::ChannelContext;
 use super::{Tool, ToolResult};
+
+fn canon_or_self(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
 
 /// Tool that sends a file to the current chat channel as a document attachment.
 pub struct SendFileTool {
     out_tx: mpsc::Sender<OutboundMessage>,
-    default_channel: std::sync::Mutex<String>,
-    default_chat_id: std::sync::Mutex<String>,
+    ctx: ChannelContext,
     default_topic: std::sync::Mutex<Option<String>>,
     /// Base directory for path resolution and validation. Relative paths are
     /// resolved against this directory. File paths must resolve under this
@@ -59,19 +63,7 @@ fn is_stale_slides_backup(path: &Path) -> bool {
 
 impl SendFileTool {
     pub fn new(out_tx: mpsc::Sender<OutboundMessage>) -> Self {
-        Self {
-            out_tx,
-            default_channel: std::sync::Mutex::new(String::new()),
-            default_chat_id: std::sync::Mutex::new(String::new()),
-            default_topic: std::sync::Mutex::new(None),
-            base_dir: None,
-            extra_allowed_dirs: Vec::new(),
-            base_dir_only: None,
-            hidden: Default::default(),
-            require_turn_scope: false,
-            #[cfg(unix)]
-            stamp_workspace_deliveries: false,
-        }
+        Self::with_context(out_tx, String::new(), String::new())
     }
 
     /// Create a new SendFileTool with context pre-set (for per-session instances).
@@ -82,8 +74,7 @@ impl SendFileTool {
     ) -> Self {
         Self {
             out_tx,
-            default_channel: std::sync::Mutex::new(channel.into()),
-            default_chat_id: std::sync::Mutex::new(chat_id.into()),
+            ctx: ChannelContext::with_context(channel, chat_id),
             default_topic: std::sync::Mutex::new(None),
             base_dir: None,
             extra_allowed_dirs: Vec::new(),
@@ -145,14 +136,7 @@ impl SendFileTool {
     /// Update the default channel/chat_id context (called per inbound message).
     /// WARNING: This mutates shared state. See MessageTool::set_context() for details.
     pub fn set_context(&self, channel: &str, chat_id: &str) {
-        *self
-            .default_channel
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = channel.to_string();
-        *self
-            .default_chat_id
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = chat_id.to_string();
+        self.ctx.set(channel, chat_id);
     }
 }
 
@@ -344,8 +328,7 @@ impl SendFileTool {
         // agent-owned managed uploads root (private per #2835); pipeline
         // outputs ride extra_allowed_dirs.
         if let Some(ref base_dir) = self.base_dir {
-            let canonical_base =
-                std::fs::canonicalize(base_dir).unwrap_or_else(|_| base_dir.clone());
+            let canonical_base = canon_or_self(base_dir);
             if self
                 .base_dir_only
                 .as_ref()
@@ -356,19 +339,19 @@ impl SendFileTool {
                 ));
             }
             let upload_root =
-                std::fs::canonicalize(octos_runtime_support::file_handle::temp_upload_root())
-                    .unwrap_or_else(|_| octos_runtime_support::file_handle::temp_upload_root());
+                canon_or_self(&octos_runtime_support::file_handle::temp_upload_root());
             let extra_canonical: Vec<PathBuf> = self
                 .extra_allowed_dirs
                 .iter()
-                .map(|d| std::fs::canonicalize(d).unwrap_or_else(|_| d.clone()))
+                .map(|d| canon_or_self(d))
                 .collect();
             match std::fs::canonicalize(&path) {
                 Ok(canonical_path) => {
-                    let hidden = self.hidden.folders().iter().any(|d| {
-                        canonical_path
-                            .starts_with(std::fs::canonicalize(d).unwrap_or_else(|_| d.clone()))
-                    });
+                    let hidden = self
+                        .hidden
+                        .folders()
+                        .iter()
+                        .any(|d| canonical_path.starts_with(canon_or_self(d)));
                     let multi_tenant = ctx
                         .session_scope
                         .as_ref()
@@ -446,31 +429,24 @@ impl SendFileTool {
             )));
         }
 
-        let explicit_channel = input.channel.clone();
-        let explicit_topic = input.topic.clone();
-        let channel = input.channel.unwrap_or_else(|| {
-            self.default_channel
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .clone()
-        });
-        let explicit_chat_id = input.chat_id;
-        let chat_id = explicit_chat_id.clone().unwrap_or_else(|| {
-            self.default_chat_id
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .clone()
-        });
+        let (bound_channel, bound_chat_id) = self.ctx.snapshot();
+        let bound_topic = self
+            .default_topic
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let (explicit_channel, explicit_chat_id, explicit_topic) =
+            (input.channel, input.chat_id, input.topic);
+        let channel = explicit_channel
+            .clone()
+            .unwrap_or_else(|| bound_channel.clone());
+        let chat_id = explicit_chat_id
+            .clone()
+            .unwrap_or_else(|| bound_chat_id.clone());
 
         if channel.is_empty() || chat_id.is_empty() {
             return Ok(ToolResult::fail("Error: No target channel/chat specified."));
         }
-
-        let bound_chat_id = self
-            .default_chat_id
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
         if let Some(ref requested_chat) = explicit_chat_id
             && !bound_chat_id.is_empty()
             && *requested_chat != bound_chat_id
@@ -484,18 +460,7 @@ impl SendFileTool {
         // away from the current turn. When a turn context is bound, an explicit
         // `channel` / `topic` that disagrees with it fails explicitly instead
         // of reporting "File sent" while delivering elsewhere (or nowhere).
-        let bound_channel = self
-            .default_channel
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
-        let bound_topic = self
-            .default_topic
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
-        let context_bound = !bound_channel.is_empty() || !chat_id.is_empty();
-        if context_bound {
+        if !bound_channel.is_empty() || !chat_id.is_empty() {
             if let Some(ref requested) = explicit_channel
                 && !bound_channel.is_empty()
                 && *requested != bound_channel
@@ -556,13 +521,7 @@ impl SendFileTool {
                 serde_json::Value::String(tc_id.clone()),
             );
         }
-        let topic = input.topic.or_else(|| {
-            self.default_topic
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .clone()
-        });
-        if let Some(topic) = topic {
+        if let Some(topic) = explicit_topic.or(bound_topic) {
             metadata.insert("topic".to_string(), serde_json::Value::String(topic));
         }
         // M10 Phase 5a: read the task-local scope (NOT the args) to

@@ -26,8 +26,56 @@ pub(super) struct EffectSnapshot {
     pub(super) action_id: String,
 }
 
-pub(super) fn fail(msg: &str) -> ToolResult {
-    ToolResult::fail(msg.to_owned())
+pub(super) struct EffectCtx<'a> {
+    pub(super) browser: &'a SessionBrowser,
+    pub(super) action: &'a str,
+    pub(super) origin: &'a str,
+    pub(super) dest_origin: &'a str,
+}
+
+impl<'a> EffectCtx<'a> {
+    pub(super) fn audit(&self, bytes: Option<u64>, outcome: &str) {
+        audit_effect(self.action, self.origin, self.dest_origin, bytes, outcome);
+    }
+
+    pub(super) fn finish(
+        &self,
+        outcome: BrowserEffectOutcome,
+        detail: impl Into<String>,
+        audit: &str,
+    ) {
+        finish_effect(self.browser, outcome, detail);
+        self.audit(None, audit);
+    }
+
+    pub(super) fn fail(
+        &self,
+        outcome: BrowserEffectOutcome,
+        detail: impl Into<String>,
+        audit: &str,
+        msg: impl Into<String>,
+    ) -> ToolResult {
+        self.finish(outcome, detail, audit);
+        fail(msg)
+    }
+}
+
+pub(super) fn fail(msg: impl Into<String>) -> ToolResult {
+    ToolResult::fail(msg)
+}
+
+pub(super) fn mark_pending_effect(
+    browser: &SessionBrowser,
+    action_id: &str,
+    kind: &str,
+    summary: &str,
+) {
+    browser.update_effect(|e| {
+        e.pending_action_id = Some(action_id.to_owned());
+        e.pending_kind = Some(kind.to_owned());
+        e.outcome = BrowserEffectOutcome::Pending;
+        e.outcome_detail = Some(summary.to_owned());
+    });
 }
 
 pub(super) fn finish_effect(
@@ -270,12 +318,7 @@ pub(super) async fn run_managed_submit(
             Ok(t) => t,
             Err(e) => return Ok(fail(&format!("Submit refused: {e}"))),
         };
-        browser.update_effect(|e| {
-            e.pending_action_id = Some(snap.action_id.clone());
-            e.pending_kind = Some("submit".to_owned());
-            e.outcome = BrowserEffectOutcome::Pending;
-            e.outcome_detail = Some(target.summary.clone());
-        });
+        mark_pending_effect(browser, &snap.action_id, "submit", &target.summary);
         (snap, target)
     };
     let details = ApprovalBrowserActionDetails {
@@ -314,16 +357,22 @@ pub(super) async fn run_managed_submit(
         return Ok(res);
     }
     let _action = browser.action.lock().await;
-    if let Err(reason) = verify_pre_dispatch(browser, &snap, &target.origin).await {
-        finish_effect(browser, BrowserEffectOutcome::Cancelled, reason);
-        audit_effect(
-            "submit",
-            &target.origin,
-            &target.destination_origin,
-            None,
+    let ctx = EffectCtx {
+        browser,
+        action: "submit",
+        origin: &target.origin,
+        dest_origin: &target.destination_origin,
+    };
+    let refuse = |reason: &str| {
+        ctx.fail(
+            BrowserEffectOutcome::Cancelled,
             reason,
-        );
-        return Ok(fail(&format!("Form submission refused ({reason})")));
+            reason,
+            format!("Form submission refused ({reason})"),
+        )
+    };
+    if let Err(reason) = verify_pre_dispatch(browser, &snap, &target.origin).await {
+        return Ok(refuse(reason));
     }
     let rechecked = match inspect_submit_target(&snap.page, selector, &browser.config).await {
         Ok(t)
@@ -333,80 +382,37 @@ pub(super) async fn run_managed_submit(
         {
             t
         }
-        _ => {
-            finish_effect(browser, BrowserEffectOutcome::Cancelled, "page_changed");
-            audit_effect(
-                "submit",
-                &target.origin,
-                &target.destination_origin,
-                None,
-                "page_changed",
-            );
-            return Ok(fail("Form submission refused (page_changed)"));
-        }
+        _ => return Ok(refuse("page_changed")),
+    };
+    let unknown_outcome = |detail: String| {
+        browser.set_unknown_outcome(rechecked.origin.clone(), rechecked.summary.clone(), detail);
+        ctx.audit(None, "unknown");
+        fail(
+            "Form submission outcome is unknown. Ask the owner to check the page state before retrying.",
+        )
     };
     if let Err(err) = execute_submit(&snap.page, selector).await {
-        browser.set_unknown_outcome(
-            rechecked.origin.clone(),
-            rechecked.summary.clone(),
-            format!("Submission outcome unknown: {err}"),
-        );
-        audit_effect(
-            "submit",
-            &rechecked.origin,
-            &rechecked.destination_origin,
-            None,
-            "unknown",
-        );
-        return Ok(fail(
-            "Form submission outcome is unknown. Ask the owner to check the page state before retrying.",
-        ));
+        return Ok(unknown_outcome(format!(
+            "Submission outcome unknown: {err}"
+        )));
     }
     tokio::time::sleep(Duration::from_millis(120)).await;
     match view::document(&snap.page).await {
         Ok(doc) if doc.address != "about:blank" && !browser.config.allows(&doc.address) => {
             let _ = snap.page.goto("about:blank").await;
-            finish_effect(
-                browser,
+            Ok(ctx.fail(
                 BrowserEffectOutcome::Failed,
                 "Navigation left allowed origins",
-            );
-            audit_effect(
-                "submit",
-                &rechecked.origin,
-                &rechecked.destination_origin,
-                None,
                 "origin_blocked",
-            );
-            Ok(fail("Navigation left the configured browser origins"))
-        }
-        Ok(_) => {
-            finish_effect(browser, BrowserEffectOutcome::Completed, &rechecked.summary);
-            audit_effect(
-                "submit",
-                &rechecked.origin,
-                &rechecked.destination_origin,
-                None,
-                "ok",
-            );
-            Ok(ToolResult::ok(format!("Submitted: {}", rechecked.summary)))
-        }
-        Err(_) => {
-            browser.set_unknown_outcome(
-                rechecked.origin.clone(),
-                rechecked.summary.clone(),
-                "Page disconnected after submit; verify page state before retrying".to_owned(),
-            );
-            audit_effect(
-                "submit",
-                &rechecked.origin,
-                &rechecked.destination_origin,
-                None,
-                "unknown",
-            );
-            Ok(fail(
-                "Form submission outcome is unknown. Ask the owner to check the page state before retrying.",
+                "Navigation left the configured browser origins",
             ))
         }
+        Ok(_) => {
+            ctx.finish(BrowserEffectOutcome::Completed, &rechecked.summary, "ok");
+            Ok(ToolResult::ok(format!("Submitted: {}", rechecked.summary)))
+        }
+        Err(_) => Ok(unknown_outcome(
+            "Page disconnected after submit; verify page state before retrying".to_owned(),
+        )),
     }
 }

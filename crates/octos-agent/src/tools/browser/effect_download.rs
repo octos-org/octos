@@ -13,8 +13,8 @@ use super::downloads::{
     StagedDownloadOutcome, StagedDownloadWatch, monitor_staged_download, persist_staged_download,
 };
 use super::effect_submit::{
-    audit_effect, await_approval, capture_snapshot, check_preconditions, fail, finish_effect,
-    handle_not_approved, verify_pre_dispatch,
+    EffectCtx, await_approval, capture_snapshot, check_preconditions, fail, finish_effect,
+    handle_not_approved, mark_pending_effect, verify_pre_dispatch,
 };
 use super::effects::{
     BrowserEffectOutcome, ClickEffectKind, classify_click_target, execute_download_click,
@@ -66,12 +66,7 @@ pub(super) async fn run_managed_download(
             Ok(t) => t,
             Err(e) => return Ok(fail(&format!("Download refused: {e}"))),
         };
-        browser.update_effect(|e| {
-            e.pending_action_id = Some(snap.action_id.clone());
-            e.pending_kind = Some("download".to_owned());
-            e.outcome = BrowserEffectOutcome::Pending;
-            e.outcome_detail = Some(target.summary.clone());
-        });
+        mark_pending_effect(browser, &snap.action_id, "download", &target.summary);
         (snap, target)
     };
     let max_bytes = browser.config.limits.max_download_bytes;
@@ -111,16 +106,22 @@ pub(super) async fn run_managed_download(
         return Ok(res);
     }
     let _action = browser.action.lock().await;
-    if let Err(reason) = verify_pre_dispatch(browser, &snap, &target.origin).await {
-        finish_effect(browser, BrowserEffectOutcome::Cancelled, reason);
-        audit_effect(
-            "download",
-            &target.origin,
-            &target.destination_origin,
-            None,
+    let ctx = EffectCtx {
+        browser,
+        action: "download",
+        origin: &target.origin,
+        dest_origin: &target.destination_origin,
+    };
+    let refuse = |reason: &str| {
+        ctx.fail(
+            BrowserEffectOutcome::Cancelled,
             reason,
-        );
-        return Ok(fail(&format!("File download refused ({reason})")));
+            reason,
+            format!("File download refused ({reason})"),
+        )
+    };
+    if let Err(reason) = verify_pre_dispatch(browser, &snap, &target.origin).await {
+        return Ok(refuse(reason));
     }
     let rechecked = match inspect_download_target(&snap.page, selector, url, &browser.config).await
     {
@@ -132,42 +133,18 @@ pub(super) async fn run_managed_download(
         {
             t
         }
-        _ => {
-            finish_effect(browser, BrowserEffectOutcome::Cancelled, "target_changed");
-            audit_effect(
-                "download",
-                &target.origin,
-                &target.destination_origin,
-                None,
-                "target_changed",
-            );
-            return Ok(fail("File download refused (target_changed)"));
-        }
+        _ => return Ok(refuse("target_changed")),
     };
-    if let Some(sel) = selector {
-        match classify_click_target(&snap.page, sel).await {
-            Ok(ClickEffectKind::Submit) | Err(_) => {
-                finish_effect(browser, BrowserEffectOutcome::Cancelled, "target_changed");
-                audit_effect(
-                    "download",
-                    &target.origin,
-                    &target.destination_origin,
-                    None,
-                    "target_changed",
-                );
-                return Ok(fail("File download refused (target_changed)"));
-            }
-            Ok(ClickEffectKind::Download | ClickEffectKind::Normal) => {}
-        }
+    if let Some(sel) = selector
+        && matches!(
+            classify_click_target(&snap.page, sel).await,
+            Ok(ClickEffectKind::Submit) | Err(_)
+        )
+    {
+        return Ok(refuse("target_changed"));
     }
     let Some(dest_now) = bridge.download_destination().filter(|d| d.can_write) else {
-        audit_effect(
-            "download",
-            &target.origin,
-            &target.destination_origin,
-            None,
-            "read_only",
-        );
+        ctx.audit(None, "read_only");
         return Ok(fail("Downloads are refused in a read-only workspace"));
     };
     if browser
@@ -236,15 +213,12 @@ pub(super) async fn run_managed_download(
     if let Err(err) = trigger_res {
         dl_watcher.abort();
         browser.finish_cdp_download(None).await;
-        finish_effect(browser, BrowserEffectOutcome::Failed, err.to_string());
-        audit_effect(
-            "download",
-            &target.origin,
-            &target.destination_origin,
-            None,
+        return Ok(ctx.fail(
+            BrowserEffectOutcome::Failed,
+            err.to_string(),
             "failed",
-        );
-        return Ok(fail(&format!("Download failed to start: {err}")));
+            format!("Download failed to start: {err}"),
+        ));
     }
     let dl_result = monitor_staged_download(
         StagedDownloadWatch {
@@ -284,15 +258,12 @@ pub(super) async fn run_managed_download(
             ) {
                 Ok(v) => v,
                 Err(err) => {
-                    finish_effect(browser, BrowserEffectOutcome::Failed, err.to_string());
-                    audit_effect(
-                        "download",
-                        &target.origin,
-                        &target.destination_origin,
-                        None,
+                    return Ok(ctx.fail(
+                        BrowserEffectOutcome::Failed,
+                        err.to_string(),
                         "failed",
-                    );
-                    return Ok(fail(&format!("Download save refused: {err}")));
+                        format!("Download save refused: {err}"),
+                    ));
                 }
             };
             drop(staging);
@@ -306,14 +277,8 @@ pub(super) async fn run_managed_download(
                     BrowserEffectOutcome::Failed,
                     format!("Artifact delivery failed: {err}"),
                 );
-                audit_effect(
-                    "download",
-                    &target.origin,
-                    &target.destination_origin,
-                    Some(bytes),
-                    "delivery_failed",
-                );
-                return Ok(fail(&format!(
+                ctx.audit(Some(bytes), "delivery_failed");
+                return Ok(fail(format!(
                     "Downloaded {final_name} but artifact delivery failed: {err}"
                 )));
             }
@@ -325,80 +290,48 @@ pub(super) async fn run_managed_download(
                 e.outcome = BrowserEffectOutcome::Completed;
                 e.outcome_detail = Some(format!("Saved downloads/{final_name}"));
             });
-            audit_effect(
-                "download",
-                &target.origin,
-                &target.destination_origin,
-                Some(bytes),
-                "ok",
-            );
+            ctx.audit(Some(bytes), "ok");
             Ok(ToolResult::ok(format!(
                 "Downloaded {final_name} ({bytes} bytes) to downloads/{final_name} and delivered as session artifact"
             )))
         }
-        StagedDownloadOutcome::Oversized { guid, limit } => {
+        other => {
+            let (guid, outcome, detail, audit_tag, msg) = match other {
+                StagedDownloadOutcome::Oversized { guid, limit } => (
+                    guid,
+                    BrowserEffectOutcome::Failed,
+                    format!("Exceeded max size ({limit} bytes)"),
+                    "oversized".to_owned(),
+                    format!(
+                        "Download cancelled: file exceeded maximum allowed size ({limit} bytes)"
+                    ),
+                ),
+                StagedDownloadOutcome::DisallowedOrigin { guid } => (
+                    guid,
+                    BrowserEffectOutcome::Failed,
+                    "Download redirected outside allowed origins".to_owned(),
+                    "origin_blocked".to_owned(),
+                    "Download cancelled: redirected outside configured browser origins".to_owned(),
+                ),
+                StagedDownloadOutcome::Interrupted { guid, reason } => (
+                    guid,
+                    BrowserEffectOutcome::Failed,
+                    reason.clone(),
+                    "interrupted".to_owned(),
+                    format!("Download interrupted: {reason}"),
+                ),
+                StagedDownloadOutcome::Cancelled { guid, reason } => (
+                    guid,
+                    BrowserEffectOutcome::Cancelled,
+                    reason.clone(),
+                    reason.clone(),
+                    format!("Download cancelled ({reason})"),
+                ),
+                StagedDownloadOutcome::Completed { .. } => unreachable!(),
+            };
             browser.finish_cdp_download(guid.as_deref()).await;
             drop(staging);
-            finish_effect(
-                browser,
-                BrowserEffectOutcome::Failed,
-                format!("Exceeded max size ({limit} bytes)"),
-            );
-            audit_effect(
-                "download",
-                &target.origin,
-                &target.destination_origin,
-                None,
-                "oversized",
-            );
-            Ok(fail(&format!(
-                "Download cancelled: file exceeded maximum allowed size ({limit} bytes)"
-            )))
-        }
-        StagedDownloadOutcome::DisallowedOrigin { guid } => {
-            browser.finish_cdp_download(guid.as_deref()).await;
-            drop(staging);
-            finish_effect(
-                browser,
-                BrowserEffectOutcome::Failed,
-                "Download redirected outside allowed origins",
-            );
-            audit_effect(
-                "download",
-                &target.origin,
-                &target.destination_origin,
-                None,
-                "origin_blocked",
-            );
-            Ok(fail(
-                "Download cancelled: redirected outside configured browser origins",
-            ))
-        }
-        StagedDownloadOutcome::Interrupted { guid, reason } => {
-            browser.finish_cdp_download(guid.as_deref()).await;
-            drop(staging);
-            finish_effect(browser, BrowserEffectOutcome::Failed, &reason);
-            audit_effect(
-                "download",
-                &target.origin,
-                &target.destination_origin,
-                None,
-                "interrupted",
-            );
-            Ok(fail(&format!("Download interrupted: {reason}")))
-        }
-        StagedDownloadOutcome::Cancelled { guid, reason } => {
-            browser.finish_cdp_download(guid.as_deref()).await;
-            drop(staging);
-            finish_effect(browser, BrowserEffectOutcome::Cancelled, &reason);
-            audit_effect(
-                "download",
-                &target.origin,
-                &target.destination_origin,
-                None,
-                &reason,
-            );
-            Ok(fail(&format!("Download cancelled ({reason})")))
+            Ok(ctx.fail(outcome, detail, &audit_tag, msg))
         }
     }
 }

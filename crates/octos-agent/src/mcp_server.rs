@@ -139,6 +139,16 @@ impl BoundedMcpRequestDecoder {
             Err(_) => Some(McpInbound::InvalidRequest("Invalid request")),
         }
     }
+    fn decode_framed_line(raw: &[u8]) -> Option<McpInbound> {
+        let line = raw.strip_suffix(b"\r").unwrap_or(raw);
+        if line.is_empty() {
+            return None;
+        }
+        if line.len() > MAX_MCP_REQUEST_BYTES {
+            return Some(McpInbound::InvalidRequest("request exceeds 1 MiB limit"));
+        }
+        Some(Self::decode_line(line).unwrap_or(McpInbound::Skip))
+    }
 }
 
 impl tokio_util::codec::Decoder for BoundedMcpRequestDecoder {
@@ -172,17 +182,9 @@ impl tokio_util::codec::Decoder for BoundedMcpRequestDecoder {
                     let newline_index = offset + self.next_index;
                     self.next_index = 0;
                     let line = buf.split_to(newline_index + 1);
-                    let line = &line[..line.len() - 1];
-                    let line = line.strip_suffix(b"\r").unwrap_or(line);
-                    if line.is_empty() {
-                        continue;
+                    if let Some(item) = Self::decode_framed_line(&line[..line.len() - 1]) {
+                        return Ok(Some(item));
                     }
-                    if line.len() > MAX_MCP_REQUEST_BYTES {
-                        return Ok(Some(McpInbound::InvalidRequest(
-                            "request exceeds 1 MiB limit",
-                        )));
-                    }
-                    return Ok(Some(Self::decode_line(line).unwrap_or(McpInbound::Skip)));
                 }
                 (false, None) if buf.len() > MAX_MCP_REQUEST_BYTES => {
                     self.is_discarding = true;
@@ -211,16 +213,7 @@ impl tokio_util::codec::Decoder for BoundedMcpRequestDecoder {
             return Ok(None);
         }
         let line = buf.split_to(buf.len());
-        let line = line.strip_suffix(b"\r").unwrap_or(&line);
-        if line.is_empty() {
-            return Ok(None);
-        }
-        if line.len() > MAX_MCP_REQUEST_BYTES {
-            return Ok(Some(McpInbound::InvalidRequest(
-                "request exceeds 1 MiB limit",
-            )));
-        }
-        Ok(Some(Self::decode_line(line).unwrap_or(McpInbound::Skip)))
+        Ok(Self::decode_framed_line(&line))
     }
 }
 
@@ -249,6 +242,21 @@ struct BoundedMcpTransport<R, W> {
     write: Arc<Mutex<Option<rmcp::transport::async_rw::TransportWriter<RoleServer, W>>>>,
 }
 
+async fn write_mcp_frame<W: tokio::io::AsyncWrite + Unpin>(
+    write: &Mutex<Option<rmcp::transport::async_rw::TransportWriter<RoleServer, W>>>,
+    item: rmcp::service::TxJsonRpcMessage<RoleServer>,
+) -> std::io::Result<()> {
+    use futures::SinkExt as _;
+    let mut write = write.lock().await;
+    let Some(write) = write.as_mut() else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::NotConnected,
+            "transport is closed",
+        ));
+    };
+    write.send(item).await.map_err(std::io::Error::from)
+}
+
 impl<R, W> BoundedMcpTransport<R, W>
 where
     R: tokio::io::AsyncRead + Send + Unpin + 'static,
@@ -265,21 +273,14 @@ where
     }
 
     async fn reject(&mut self, reason: &'static str) -> std::io::Result<()> {
-        use futures::SinkExt as _;
-        let mut write = self.write.lock().await;
-        let Some(write) = write.as_mut() else {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::NotConnected,
-                "transport is closed",
-            ));
-        };
-        write
-            .send(rmcp::service::TxJsonRpcMessage::<RoleServer>::error(
+        write_mcp_frame(
+            &self.write,
+            rmcp::service::TxJsonRpcMessage::<RoleServer>::error(
                 ErrorData::invalid_request(reason, None),
                 None,
-            ))
-            .await
-            .map_err(std::io::Error::from)
+            ),
+        )
+        .await
     }
 }
 
@@ -295,17 +296,7 @@ where
         item: rmcp::service::TxJsonRpcMessage<RoleServer>,
     ) -> impl Future<Output = std::io::Result<()>> + Send + 'static {
         let write = self.write.clone();
-        async move {
-            use futures::SinkExt as _;
-            let mut write = write.lock().await;
-            let Some(write) = write.as_mut() else {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::NotConnected,
-                    "transport is closed",
-                ));
-            };
-            write.send(item).await.map_err(std::io::Error::from)
-        }
+        async move { write_mcp_frame(&write, item).await }
     }
 
     async fn receive(&mut self) -> Option<rmcp::service::RxJsonRpcMessage<RoleServer>> {
@@ -684,18 +675,20 @@ fn run_octos_session_schema() -> Value {
     })
 }
 
-/// Convert the shared dispatch result (`{content:[{text}], isError}`) into a
-/// typed rmcp [`CallToolResult`], preserving the tool-level error flag so the
-/// caller's MCP client renders failures with their recovery hints.
-fn value_to_call_tool_result(value: Value) -> CallToolResult {
-    let text = value
+fn first_content_text(value: &Value) -> Option<&str> {
+    value
         .get("content")
         .and_then(Value::as_array)
         .and_then(|arr| arr.first())
         .and_then(|entry| entry.get("text"))
         .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_string();
+}
+
+/// Convert the shared dispatch result (`{content:[{text}], isError}`) into a
+/// typed rmcp [`CallToolResult`], preserving the tool-level error flag so the
+/// caller's MCP client renders failures with their recovery hints.
+fn value_to_call_tool_result(value: Value) -> CallToolResult {
+    let text = first_content_text(&value).unwrap_or("").to_string();
     let is_error = value
         .get("isError")
         .and_then(Value::as_bool)
@@ -884,28 +877,14 @@ fn lifecycle_label(state: TaskLifecycleState) -> &'static str {
 }
 
 fn extract_outcome_from_result(result: &Value) -> (String, Option<String>, Option<String>) {
-    let text = result
-        .get("content")
-        .and_then(Value::as_array)
-        .and_then(|arr| arr.first())
-        .and_then(|entry| entry.get("text"))
-        .and_then(Value::as_str)
-        .unwrap_or("{}");
-    let parsed: Value = serde_json::from_str(text).unwrap_or(Value::Null);
-    let outcome = parsed
-        .get("final_state")
-        .and_then(Value::as_str)
-        .unwrap_or("unknown")
-        .to_string();
-    let contract = parsed
-        .get("contract")
-        .and_then(Value::as_str)
-        .map(|s| s.to_string());
-    let error = parsed
-        .get("error")
-        .and_then(Value::as_str)
-        .map(|s| s.to_string());
-    (outcome, contract, error)
+    let parsed: Value =
+        serde_json::from_str(first_content_text(result).unwrap_or("{}")).unwrap_or(Value::Null);
+    let str_field = |k: &str| parsed.get(k).and_then(Value::as_str).map(str::to_string);
+    (
+        str_field("final_state").unwrap_or_else(|| "unknown".into()),
+        str_field("contract"),
+        str_field("error"),
+    )
 }
 
 fn caller_id_for_transport(transport: &str) -> String {

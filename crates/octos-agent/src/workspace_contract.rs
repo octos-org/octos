@@ -92,6 +92,18 @@ pub(crate) async fn enforce_spawn_task_contract_with_args_and_output_and_context
     };
 
     let notify_user = extract_notify_user(&task_policy);
+    let fail_with = |error: String, resolved: Option<&ResolvedArtifacts>| {
+        run_failure_actions(
+            workspace_root,
+            supervisor,
+            &task_policy.on_failure,
+            resolved,
+        );
+        SpawnTaskContractResult::Failed {
+            error,
+            notify_user: notify_user.clone(),
+        }
+    };
 
     set_runtime_state(
         supervisor,
@@ -106,10 +118,7 @@ pub(crate) async fn enforce_spawn_task_contract_with_args_and_output_and_context
         task_started_at,
     ) {
         Ok(resolved) => resolved,
-        Err(error) => {
-            run_failure_actions(workspace_root, supervisor, &task_policy.on_failure, None);
-            return SpawnTaskContractResult::Failed { error, notify_user };
-        }
+        Err(error) => return fail_with(error, None),
     };
 
     set_runtime_state(
@@ -120,13 +129,7 @@ pub(crate) async fn enforce_spawn_task_contract_with_args_and_output_and_context
     if let Err(error) =
         run_verify_actions(workspace_root, &task_policy.on_verify, &resolved_artifacts)
     {
-        run_failure_actions(
-            workspace_root,
-            supervisor,
-            &task_policy.on_failure,
-            Some(&resolved_artifacts),
-        );
-        return SpawnTaskContractResult::Failed { error, notify_user };
+        return fail_with(error, Some(&resolved_artifacts));
     }
 
     // Run declarative validators (harness M4.3). Required failures block
@@ -142,7 +145,7 @@ pub(crate) async fn enforce_spawn_task_contract_with_args_and_output_and_context
     for (index, entry) in task_policy.on_completion.iter().enumerate() {
         combined_validators.push(entry.clone().into_validator(tool_name, index));
     }
-    match run_declared_validators_with_output(
+    if let Err(error) = run_declared_validators_with_output(
         tools,
         workspace_root,
         &combined_validators,
@@ -159,16 +162,7 @@ pub(crate) async fn enforce_spawn_task_contract_with_args_and_output_and_context
     )
     .await
     {
-        Ok(_) => {}
-        Err(error) => {
-            run_failure_actions(
-                workspace_root,
-                supervisor,
-                &task_policy.on_failure,
-                Some(&resolved_artifacts),
-            );
-            return SpawnTaskContractResult::Failed { error, notify_user };
-        }
+        return fail_with(error, Some(&resolved_artifacts));
     }
 
     set_runtime_state(
@@ -196,15 +190,7 @@ pub(crate) async fn enforce_spawn_task_contract_with_args_and_output_and_context
     .await
     {
         Ok(output_files) => SpawnTaskContractResult::Satisfied { output_files },
-        Err(error) => {
-            run_failure_actions(
-                workspace_root,
-                supervisor,
-                &task_policy.on_failure,
-                Some(&resolved_artifacts),
-            );
-            SpawnTaskContractResult::Failed { error, notify_user }
-        }
+        Err(error) => fail_with(error, Some(&resolved_artifacts)),
     }
 }
 
@@ -309,6 +295,12 @@ fn bind_explicit_files_to_artifacts(
     Ok(context.with_named_target("$artifact", files))
 }
 
+fn file_modified(path: &Path) -> SystemTime {
+    std::fs::metadata(path)
+        .and_then(|meta| meta.modified())
+        .unwrap_or(UNIX_EPOCH)
+}
+
 fn resolve_glob_matches(
     workspace_root: &Path,
     pattern: &str,
@@ -330,28 +322,12 @@ fn resolve_glob_matches(
     {
         let path =
             entry.map_err(|error| format!("artifact glob failed for '{pattern}': {error}"))?;
-        if !path.is_file() {
+        if !path.is_file() || (started_at.is_some() && file_modified(&path) < threshold) {
             continue;
-        }
-        if started_at.is_some() {
-            let modified = std::fs::metadata(&path)
-                .and_then(|meta| meta.modified())
-                .unwrap_or(UNIX_EPOCH);
-            if modified < threshold {
-                continue;
-            }
         }
         matches.push(path);
     }
-    matches.sort_by(|left, right| {
-        let left_modified = std::fs::metadata(left)
-            .and_then(|meta| meta.modified())
-            .unwrap_or(UNIX_EPOCH);
-        let right_modified = std::fs::metadata(right)
-            .and_then(|meta| meta.modified())
-            .unwrap_or(UNIX_EPOCH);
-        right_modified.cmp(&left_modified)
-    });
+    matches.sort_by(|left, right| file_modified(right).cmp(&file_modified(left)));
     Ok(matches)
 }
 

@@ -1006,6 +1006,12 @@ impl HookExecutor {
         // flaky hook (or a rapid edit burst) in one session never disables or
         // throttles the hook for another session sharing this Arc executor.
         let session_key = Self::session_key(&active_payload);
+        let record_infra_failure = |last_error: &mut Option<String>, i: usize, detail: String| {
+            let new_count = self.breaker_incr(&session_key, i);
+            let msg = format!("{detail} ({}/{})", new_count, self.failure_threshold);
+            warn!("{}", msg);
+            *last_error = Some(msg);
+        };
 
         for (i, hook) in self.hooks.iter().enumerate() {
             if hook.event != event {
@@ -1190,26 +1196,20 @@ impl HookExecutor {
                 }
                 // Any OTHER nonzero exit.
                 Ok((code, stdout, stderr)) => {
-                    let is_before = matches!(
-                        event,
-                        HookEvent::UserPromptSubmit
-                            | HookEvent::BeforeToolCall
-                            | HookEvent::BeforeLlmCall
-                            | HookEvent::BeforeSpawnVerify
-                    );
-                    if is_before {
+                    if is_guard_event {
                         // Before-events: exit 1 DENIES; anything else is infra.
                         if code == 1 {
                             self.breaker_reset(&session_key, i);
                             return HookResult::Deny(stdout);
                         }
-                        let new_count = self.breaker_incr(&session_key, i);
-                        let msg = format!(
-                            "hook {:?} exited with code {} on before-event ({}/{})",
-                            hook.command, code, new_count, self.failure_threshold
+                        record_infra_failure(
+                            &mut last_error,
+                            i,
+                            format!(
+                                "hook {:?} exited with code {} on before-event",
+                                hook.command, code
+                            ),
                         );
-                        warn!("{}", msg);
-                        last_error = Some(msg);
                     } else {
                         // AFTER-events: a checker reporting problems. ANY
                         // nonzero exit WITH output is FEEDBACK and does NOT
@@ -1232,13 +1232,14 @@ impl HookExecutor {
                             "\n... (hook output truncated)",
                         );
                         if output.trim().is_empty() {
-                            let new_count = self.breaker_incr(&session_key, i);
-                            let msg = format!(
-                                "hook {:?} exited with code {} and no output ({}/{})",
-                                hook.command, code, new_count, self.failure_threshold
+                            record_infra_failure(
+                                &mut last_error,
+                                i,
+                                format!(
+                                    "hook {:?} exited with code {} and no output",
+                                    hook.command, code
+                                ),
                             );
-                            warn!("{}", msg);
-                            last_error = Some(msg);
                         } else {
                             self.breaker_reset(&session_key, i);
                             feedback.push(format!("{:?}:\n{}", hook.command, output));
@@ -1246,13 +1247,11 @@ impl HookExecutor {
                     }
                 }
                 Err(e) => {
-                    let new_count = self.breaker_incr(&session_key, i);
-                    let msg = format!(
-                        "hook {:?} failed: {} ({}/{})",
-                        hook.command, e, new_count, self.failure_threshold
+                    record_infra_failure(
+                        &mut last_error,
+                        i,
+                        format!("hook {:?} failed: {}", hook.command, e),
                     );
-                    warn!("{}", msg);
-                    last_error = Some(msg);
                 }
             }
         }

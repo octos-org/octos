@@ -243,6 +243,19 @@ impl ApplyPatchTool {
         let previews: Vec<Value> = applied.iter().map(AppliedOp::preview_entry).collect();
         let mut modified_paths: Vec<String> = applied.iter().map(|op| op.display.clone()).collect();
         let file_modified = applied.first().and_then(|op| op.touched.first().cloned());
+        // #972 / M14-B — structured diff preview event consumed by the
+        // AppUI diff flow. `codex_tool = "apply_patch"` matches the
+        // model-visible tool name so the client routing stays uniform
+        // with `update_plan` / `request_user_input`.
+        let base_metadata = |modified_paths: &[String]| {
+            json!({
+                "codex_tool": "apply_patch",
+                "diff_preview": previews,
+                "modified_paths": modified_paths,
+                "file_created": applied.first().map(|op| op.created),
+                "previous_content": applied.first().and_then(|op| op.previous_content.clone()),
+            })
+        };
 
         if let Some(failure) = failure {
             // Honesty invariant: never claim an untouched workspace when the
@@ -290,19 +303,14 @@ impl ApplyPatchTool {
                     state.join(" ")
                 ));
             }
+            let mut meta = base_metadata(&modified_paths);
+            meta["partial_paths"] = json!(partial_paths);
+            meta["failed_section"] = json!(failure.section_no);
             return Ok(ToolResult {
                 output,
                 success: false,
                 file_modified,
-                structured_metadata: Some(json!({
-                    "codex_tool": "apply_patch",
-                    "diff_preview": previews,
-                    "modified_paths": modified_paths,
-                    "file_created": applied.first().map(|op| op.created),
-                    "previous_content": applied.first().and_then(|op| op.previous_content.clone()),
-                    "partial_paths": partial_paths,
-                    "failed_section": failure.section_no,
-                })),
+                structured_metadata: Some(meta),
                 ..Default::default()
             });
         }
@@ -312,17 +320,7 @@ impl ApplyPatchTool {
             output: format!("Applied patch to {}", listed.join(", ")),
             success: true,
             file_modified,
-            // #972 / M14-B — structured diff preview event consumed by the
-            // AppUI diff flow. `codex_tool = "apply_patch"` matches the
-            // model-visible tool name so the client routing stays uniform
-            // with `update_plan` / `request_user_input`.
-            structured_metadata: Some(json!({
-                "codex_tool": "apply_patch",
-                "diff_preview": previews,
-                "modified_paths": modified_paths,
-                "file_created": applied.first().map(|op| op.created),
-                "previous_content": applied.first().and_then(|op| op.previous_content.clone()),
-            })),
+            structured_metadata: Some(base_metadata(&modified_paths)),
             ..Default::default()
         })
     }
@@ -388,20 +386,9 @@ impl ApplyPatchTool {
                 }
                 PatchOp::Delete { path } => {
                     let resolved = self.resolve_patch_path(ctx, path).map_err(fail)?;
-                    match overlay.get(&resolved) {
-                        Some(Some(_)) => {}
-                        Some(None) => return Err(fail("file not found".to_string())),
-                        None => match disk_entry(&resolved).await.map_err(fail)? {
-                            DiskEntry::File => {}
-                            DiskEntry::Absent => return Err(fail("file not found".to_string())),
-                            DiskEntry::Symlink => {
-                                return Err(fail("Symlinks are not allowed".to_string()));
-                            }
-                            DiskEntry::Other => {
-                                return Err(fail("not a regular file".to_string()));
-                            }
-                        },
-                    }
+                    ensure_regular_overlay_file(&overlay, &resolved)
+                        .await
+                        .map_err(fail)?;
                     overlay.insert(resolved.clone(), None);
                     PlannedChange::Remove {
                         path: resolved,
@@ -414,21 +401,14 @@ impl ApplyPatchTool {
                     hunks,
                 } => {
                     let resolved = self.resolve_patch_path(ctx, path).map_err(fail)?;
-                    let current = match overlay.get(&resolved) {
-                        Some(Some(content)) => content.clone(),
-                        Some(None) => return Err(fail("file not found".to_string())),
-                        None => match disk_entry(&resolved).await.map_err(fail)? {
-                            DiskEntry::File => super::read_no_follow(&resolved)
-                                .await
-                                .map_err(|e| fail(format!("failed to read file: {e}")))?,
-                            DiskEntry::Absent => return Err(fail("file not found".to_string())),
-                            DiskEntry::Symlink => {
-                                return Err(fail("Symlinks are not allowed".to_string()));
-                            }
-                            DiskEntry::Other => {
-                                return Err(fail("not a regular file".to_string()));
-                            }
-                        },
+                    let current = match ensure_regular_overlay_file(&overlay, &resolved)
+                        .await
+                        .map_err(fail)?
+                    {
+                        Some(content) => content,
+                        None => super::read_no_follow(&resolved)
+                            .await
+                            .map_err(|e| fail(format!("failed to read file: {e}")))?,
                     };
                     let updated = apply_codex_hunks(&current, hunks).map_err(fail)?;
                     // A move to the source path is a plain in-place update.
@@ -668,6 +648,24 @@ async fn disk_entry(path: &Path) -> Result<DiskEntry, String> {
             Ok(DiskEntry::Absent)
         }
         Err(e) => Err(format!("failed to stat path: {e}")),
+    }
+}
+
+/// Verify `path` exists as a regular file in `overlay` or on disk. Returns
+/// `Some(content)` when served from `overlay`, or `None` when confirmed on disk.
+async fn ensure_regular_overlay_file(
+    overlay: &HashMap<PathBuf, Option<String>>,
+    path: &Path,
+) -> Result<Option<String>, String> {
+    match overlay.get(path) {
+        Some(Some(content)) => Ok(Some(content.clone())),
+        Some(None) => Err("file not found".to_string()),
+        None => match disk_entry(path).await? {
+            DiskEntry::File => Ok(None),
+            DiskEntry::Absent => Err("file not found".to_string()),
+            DiskEntry::Symlink => Err("Symlinks are not allowed".to_string()),
+            DiskEntry::Other => Err("not a regular file".to_string()),
+        },
     }
 }
 

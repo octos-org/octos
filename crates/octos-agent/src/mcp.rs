@@ -232,15 +232,11 @@ impl McpServerConfig {
 
     /// A stable, human-readable name for this server (for logs / keyring keys).
     pub fn display_name(&self) -> &str {
-        if let Some(name) = &self.name {
-            name
-        } else if let Some(cmd) = &self.command {
-            cmd
-        } else if let Some(url) = &self.url {
-            url
-        } else {
-            "unknown"
-        }
+        self.name
+            .as_deref()
+            .or(self.command.as_deref())
+            .or(self.url.as_deref())
+            .unwrap_or("unknown")
     }
 }
 
@@ -289,22 +285,27 @@ impl reqwest_rmcp::dns::Resolve for SsrfDnsResolver {
     }
 }
 
+fn is_private_parsed_host(parsed: &url::Url) -> Option<bool> {
+    Some(match parsed.host()? {
+        url::Host::Ipv4(ip) => crate::tools::ssrf::is_private_ip(&std::net::IpAddr::V4(ip)),
+        url::Host::Ipv6(ip) => crate::tools::ssrf::is_private_ip(&std::net::IpAddr::V6(ip)),
+        url::Host::Domain(d) => crate::tools::ssrf::is_private_host(d),
+    })
+}
+
 /// Reject a configured URL whose host is a literal private/loopback IP or
 /// `localhost`. reqwest/hyper skip [`SsrfDnsResolver`] for literal-IP hosts, so
 /// this closes the config-level vector the resolver can't see. (Hostname hosts
 /// are covered by the resolver at connect time.)
 pub(crate) fn reject_private_url_host(url: &str) -> Result<()> {
     let parsed = url::Url::parse(url).map_err(|e| eyre::eyre!("invalid MCP url '{url}': {e}"))?;
-    let blocked = match parsed.host() {
-        Some(url::Host::Ipv4(ip)) => crate::tools::ssrf::is_private_ip(&std::net::IpAddr::V4(ip)),
-        Some(url::Host::Ipv6(ip)) => crate::tools::ssrf::is_private_ip(&std::net::IpAddr::V6(ip)),
-        Some(url::Host::Domain(d)) => crate::tools::ssrf::is_private_host(d),
+    match is_private_parsed_host(&parsed) {
+        Some(false) => Ok(()),
+        Some(true) => {
+            eyre::bail!("MCP url '{url}' targets a private/loopback host — refused (SSRF)")
+        }
         None => eyre::bail!("MCP url '{url}' has no host"),
-    };
-    if blocked {
-        eyre::bail!("MCP url '{url}' targets a private/loopback host — refused (SSRF)");
     }
-    Ok(())
 }
 
 /// Build a reqwest client (rmcp's 0.13 major) for talking to a remote MCP
@@ -353,18 +354,13 @@ fn validate_oauth_uri(uri: &oauth2::http::Uri) -> std::result::Result<(), String
             "OAuth endpoint '{s}' must be https — refusing cleartext bearer/credential exchange"
         ));
     }
-    let private = match parsed.host() {
-        Some(url::Host::Ipv4(ip)) => crate::tools::ssrf::is_private_ip(&std::net::IpAddr::V4(ip)),
-        Some(url::Host::Ipv6(ip)) => crate::tools::ssrf::is_private_ip(&std::net::IpAddr::V6(ip)),
-        Some(url::Host::Domain(d)) => crate::tools::ssrf::is_private_host(d),
-        None => return Err(format!("OAuth endpoint '{s}' has no host")),
-    };
-    if private {
-        return Err(format!(
+    match is_private_parsed_host(&parsed) {
+        Some(false) => Ok(()),
+        Some(true) => Err(format!(
             "SSRF blocked: OAuth endpoint '{s}' is private/loopback"
-        ));
+        )),
+        None => Err(format!("OAuth endpoint '{s}' has no host")),
     }
-    Ok(())
 }
 
 /// An rmcp `OAuthHttpClient` that SSRF- and TLS-validates EVERY OAuth request
@@ -578,17 +574,23 @@ impl McpClient {
         let mut tools = Vec::new();
         let mut statuses = Vec::new();
 
+        let make_status =
+            |config: &McpServerConfig,
+             status: &str,
+             tools: Vec<String>,
+             error: Option<String>,
+             service: Option<McpService>| McpServerRuntimeStatus {
+                config: config.clone(),
+                status: status.into(),
+                tools,
+                error,
+                service,
+            };
         let chat_ids = unique_chat_connector_ids(configs);
         for config in configs {
             let server_name = config.display_name().to_string();
             if !config.enabled {
-                statuses.push(McpServerRuntimeStatus {
-                    config: config.clone(),
-                    status: "disabled".into(),
-                    tools: Vec::new(),
-                    error: None,
-                    service: None,
-                });
+                statuses.push(make_status(config, "disabled", Vec::new(), None, None));
                 continue;
             }
             match Self::connect_scoped(config, profile_id, data_dir).await {
@@ -603,13 +605,13 @@ impl McpClient {
                         Ok(Ok(t)) => t,
                         Ok(Err(e)) => {
                             warn!(server = server_name, error = %e, "MCP tools/list failed, skipping server");
-                            statuses.push(McpServerRuntimeStatus {
-                                config: config.clone(),
-                                status: "failed".into(),
-                                tools: Vec::new(),
-                                error: Some(e.to_string()),
-                                service: Some(service.clone()),
-                            });
+                            statuses.push(make_status(
+                                config,
+                                "failed",
+                                Vec::new(),
+                                Some(e.to_string()),
+                                Some(service.clone()),
+                            ));
                             continue;
                         }
                         Err(_) => {
@@ -617,26 +619,26 @@ impl McpClient {
                                 server = server_name,
                                 "MCP tools/list timed out, skipping server"
                             );
-                            statuses.push(McpServerRuntimeStatus {
-                                config: config.clone(),
-                                status: "failed".into(),
-                                tools: Vec::new(),
-                                error: Some("MCP tools/list timed out".into()),
-                                service: Some(service.clone()),
-                            });
+                            statuses.push(make_status(
+                                config,
+                                "failed",
+                                Vec::new(),
+                                Some("MCP tools/list timed out".into()),
+                                Some(service.clone()),
+                            ));
                             continue;
                         }
                     };
-                    statuses.push(McpServerRuntimeStatus {
-                        config: config.clone(),
-                        status: "connected".into(),
-                        tools: discovered
+                    statuses.push(make_status(
+                        config,
+                        "connected",
+                        discovered
                             .iter()
                             .map(|tool| tool.name.to_string())
                             .collect(),
-                        error: None,
-                        service: Some(service.clone()),
-                    });
+                        None,
+                        Some(service.clone()),
+                    ));
                     info!(
                         server = server_name,
                         tools = discovered.len(),
@@ -674,13 +676,13 @@ impl McpClient {
                 }
                 Err(e) => {
                     warn!(server = server_name, error = %e, "failed to start MCP server, skipping");
-                    statuses.push(McpServerRuntimeStatus {
-                        config: config.clone(),
-                        status: "failed".into(),
-                        tools: Vec::new(),
-                        error: Some(e.to_string()),
-                        service: None,
-                    });
+                    statuses.push(make_status(
+                        config,
+                        "failed",
+                        Vec::new(),
+                        Some(e.to_string()),
+                        None,
+                    ));
                 }
             }
         }
@@ -798,8 +800,11 @@ impl McpClient {
         Ok((bounded_stdout, stdin))
     }
 
-    async fn connect_stdio(config: &McpServerConfig) -> Result<McpService> {
-        let transport = Self::spawn_stdio(config)?;
+    async fn handshake_client<T, E, A>(transport: T) -> Result<McpService>
+    where
+        T: rmcp::transport::IntoTransport<RoleClient, E, A>,
+        E: std::error::Error + Send + Sync + 'static,
+    {
         let service = timeout(
             HANDSHAKE_TIMEOUT,
             serve_client(octos_client_info(), transport),
@@ -808,6 +813,10 @@ impl McpClient {
         .map_err(|_| eyre::eyre!("MCP handshake timed out after {HANDSHAKE_TIMEOUT:?}"))?
         .map_err(|e| eyre::eyre!("MCP initialize failed: {e}"))?;
         Ok(Arc::new(service))
+    }
+
+    async fn connect_stdio(config: &McpServerConfig) -> Result<McpService> {
+        Self::handshake_client(Self::spawn_stdio(config)?).await
     }
 
     /// Connect to a streamable-HTTP MCP server. Static headers (incl. a bearer
@@ -847,15 +856,7 @@ impl McpClient {
             client,
             StreamableHttpClientTransportConfig::with_uri(url.to_string()),
         );
-
-        let service = timeout(
-            HANDSHAKE_TIMEOUT,
-            serve_client(octos_client_info(), transport),
-        )
-        .await
-        .map_err(|_| eyre::eyre!("MCP handshake timed out after {HANDSHAKE_TIMEOUT:?}"))?
-        .map_err(|e| eyre::eyre!("MCP initialize failed: {e}"))?;
-        Ok(Arc::new(service))
+        Self::handshake_client(transport).await
     }
 
     /// Register all discovered MCP tools into the given registry. Tools whose
