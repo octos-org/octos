@@ -56,6 +56,10 @@ impl LlmProvider for ContextWindowOverride {
         self.window
     }
 
+    // #2143 part 3: delegate so a concrete provider's request-size override
+    // survives this wrapper (mirrors context_window delegation).
+    // #2194 R4: transparent wrapper — carry the inner slot's cache lane
+    // (and identity) through, or pricing sees the default Residual lane.
     crate::provider::delegate_llm_methods!(self => self.inner;
         max_output_tokens, estimate_request_tokens, accepts_image_input,
         model_id, provider_name, provider_metadata, provider_metadata_for_index,

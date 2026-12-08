@@ -743,6 +743,12 @@ impl LlmProvider for LocalContextProbe {
         )
     }
 
+    // #2143 part 3: delegate so the inner provider's request-size override
+    // reaches the route-fit guard through the probe wrapper.
+    // Full passthrough below (mirrors `ThrottledProvider`): the wrapped
+    // OpenAIProvider overrides the metadata methods to split its
+    // "label@endpoint" tag — falling back to the trait defaults here would
+    // ship the mangled label into usage events and the UI footer.
     crate::provider::delegate_llm_methods!(self => self.inner;
         max_output_tokens, estimate_request_tokens, accepts_image_input,
         model_id, provider_name, api_style, provider_metadata,
