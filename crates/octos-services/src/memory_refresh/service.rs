@@ -7,7 +7,6 @@
 //! consolidation trigger when PR-4 lands — and auto-releases on process
 //! exit or crash because the lock rides the open file descriptor.
 
-use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -475,21 +474,12 @@ pub(crate) async fn run_extraction_pass(
     // captures only into its own memory namespace: the profile-level sweep
     // must never read its transcript into the profile's memory.
     let peers_root = data_dir.join("peers");
-    // Memoize per pass so no session is probed on disk more than once, and
-    // defer calls past pure in-memory filters (extracted_counts, failures,
-    // idle/age bounds, and watermark equality) so unchanged/ineligible
-    // sessions do zero peer-binding disk probes.
-    let mut app_bound_cache: HashMap<String, bool> = HashMap::new();
-    let mut app_bound = |key: &octos_core::SessionKey| -> bool {
-        let Some(filter) = app_bound_filter else {
-            return false;
-        };
-        if let Some(&cached) = app_bound_cache.get(&key.0) {
-            return cached;
-        }
-        let bound = filter(&peers_root, key);
-        app_bound_cache.insert(key.0.clone(), bound);
-        bound
+    // Defer probes past pure in-memory filters (extracted_counts, failures,
+    // idle/age bounds, and watermark equality) without caching results across
+    // phases, so concurrent binding changes or stateful predicates are always
+    // evaluated fresh.
+    let app_bound = |key: &octos_core::SessionKey| {
+        app_bound_filter.is_some_and(|filter| filter(&peers_root, key))
     };
 
     let sessions = manager.list_for_analysis();
@@ -587,6 +577,13 @@ pub(crate) async fn run_extraction_pass(
             break;
         }
         let key = session.key.clone();
+        // Re-check right before provider extraction (UPCR-2026-034): a session
+        // may become app-bound while earlier candidates in this pass were
+        // awaiting the LLM, and stateful filters returning `true` on a second
+        // probe must never send the transcript to the profile provider.
+        if app_bound(&key) {
+            continue;
+        }
         let outcome = extract_one_session(
             &manager,
             memory_store,
