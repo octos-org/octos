@@ -4531,13 +4531,18 @@ client can catch up.
     "from_provider": "zai/glm-5-turbo",
     "to_provider": "ollama/llama3.2",
     "reason": "chat_error: 429 rate limited",
-    "elapsed_ms": 12345
+    "elapsed_ms": 12345,
+    "turn_id": "0193f1c2-7a4b-7c3d-9e8f-0a1b2c3d4e5f"
   }
 }
 ```
 
 `reason` is free-text from `AdaptiveRouter`. `elapsed_ms` is the wall
-time from initial provider attempt to failover decision.
+time from initial provider attempt to failover decision. Optional
+`turn_id` is the turn whose model call switched lanes (absent outside a
+turn). `session/hydrate` returns the retained events, oldest first, as
+optional `router_failovers` alongside `messages`, so a reload can attach
+each switch to its turn.
 
 ### 15.3 `queue/state` (notification — client-emitted today)
 

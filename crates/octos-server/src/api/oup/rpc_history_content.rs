@@ -235,6 +235,7 @@ pub(super) async fn handle_session_rollback(
         replayed_projection_envelopes: None,
         projection_thread_sequences: None,
         work_mode: None,
+        router_failovers: None,
     };
     let result = SessionRollbackResult {
         dropped_turns,
