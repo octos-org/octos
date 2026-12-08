@@ -611,7 +611,9 @@ impl WorkspaceTeams {
     }
 
     /// Linearizes coordinator admission with user-driven leader transfers.
-    /// The closure must not re-enter WorkspaceTeams.
+    /// Acquires the workspace's `io_lock` before `state` so an in-flight
+    /// `set_leader` persist cannot admit a stale epoch once the new epoch is
+    /// durable on disk. The closure must not re-enter WorkspaceTeams.
     pub fn with_leader<T>(
         &self,
         profile_data: &Path,
@@ -621,6 +623,10 @@ impl WorkspaceTeams {
         admit: impl FnOnce(&Team) -> Result<T, String>,
     ) -> Result<T, String> {
         let (dir, _) = location(profile_data, workspace)?;
+        let io_lock = self.io_lock(&dir)?;
+        let _io = io_lock
+            .lock()
+            .map_err(|_| "workspace team io lock poisoned")?;
         let state = self
             .state
             .lock()
