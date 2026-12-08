@@ -155,6 +155,7 @@ fn mark_member_removed(
         params![now, rev, mid],
     )
     .map_err(map_sql)?;
+    crate::team_spend::cancel_member_pending_overrides_tx(tx, mid, None, now)?;
     tx.execute(
         "DELETE FROM team_grants WHERE membership_id = ?1",
         params![mid],
@@ -680,6 +681,14 @@ impl TeamStore {
                     (0, true)
                 }
             };
+            if revoked_or_downgraded {
+                crate::team_spend::cancel_member_pending_overrides_tx(
+                    tx,
+                    membership_id,
+                    Some(workspace_id),
+                    now,
+                )?;
+            }
             insert_audit_tx(tx, tenant, now, TeamAuditInput::allowed(owner.user_id, Some(&owner_id), Some(workspace_id), "member.seat.set", Some(membership_id)))?;
             Ok(SeatUpdateOutcome {
                 membership_id: membership_id.to_owned(),

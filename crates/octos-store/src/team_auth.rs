@@ -239,6 +239,7 @@ impl TeamStore {
              CREATE INDEX IF NOT EXISTS team_audit_ws_ts
                  ON team_audit_log(tenant_id, workspace_id, ts_ms DESC);",
         )?;
+        db.execute_batch(crate::team_spend::TEAM_SPEND_SCHEMA_SQL)?;
         // Upgrade cleanup: an `open` invitation may remain open only if it is
         // the latest row (across ALL states: open, accepted, revoked, expired)
         // for `(tenant_id, recipient_email, workspace_id)`. Revoke any older

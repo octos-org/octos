@@ -24,5 +24,6 @@ pub mod team_audit;
 pub mod team_auth;
 pub mod team_auth_ops;
 pub mod team_ownership;
+pub mod team_spend;
 pub mod usage_ledger;
 pub mod user_store;
