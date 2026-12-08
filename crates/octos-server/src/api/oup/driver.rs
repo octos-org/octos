@@ -1580,6 +1580,11 @@ pub(super) async fn ui_protocol_connection(
     features.browser_handoff &= browser_authenticated && features.browser_view;
     features.browser_effects &= browser_authenticated && features.browser_handoff;
     features.browser_agent_input &= browser_authenticated && features.browser_handoff;
+    // A socket opened with a user session bearer lives only as long as that
+    // session: logout, revocation, expiry or account deletion closes it.
+    let user_session_credential = browser_credential
+        .clone()
+        .filter(|_| matches!(&connection_identity, Some(AuthIdentity::User { .. })));
     let mut browser_connection = browser_view::BrowserConnection::new(
         browser_credential.filter(|_| browser_authenticated),
         routed_profile_id
@@ -1868,6 +1873,15 @@ pub(super) async fn ui_protocol_connection(
                 let _ = close_ws_with_code(&ws, 1008, "session_ingress_revoked");
                 break;
             }
+        }
+        if let Some(credential) = user_session_credential.as_ref()
+            && crate::api::router::resolve_identity_public(&state, &credential.0)
+                .await
+                .as_ref()
+                != connection_identity.as_ref()
+        {
+            let _ = close_ws_with_code(&ws, 1008, "credential_revoked");
+            break;
         }
 
         let request = match parse_ws_text_frame(text.as_str()) {

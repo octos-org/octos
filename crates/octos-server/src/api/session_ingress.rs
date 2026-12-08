@@ -18,7 +18,8 @@ pub(crate) async fn ws_handler(
     uri: Uri,
     ws: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
 ) -> Response {
-    let Some((token, source)) = extract_session_ingress_token(&headers, &uri) else {
+    let query_allowed = super::router::query_token_allowed(&state);
+    let Some((token, source)) = extract_session_ingress_token(&headers, &uri, query_allowed) else {
         let message = if query_has_removed_token_alias(&uri) {
             "credential query parameter removed; send Authorization: Bearer <token> or ?token="
         } else {
@@ -86,6 +87,7 @@ enum IngressTokenSource {
 fn extract_session_ingress_token(
     headers: &HeaderMap,
     uri: &Uri,
+    query_allowed: bool,
 ) -> Option<(String, IngressTokenSource)> {
     if let Some(header_token) = headers
         .get("authorization")
@@ -98,7 +100,9 @@ fn extract_session_ingress_token(
             IngressTokenSource::AuthorizationHeader,
         ));
     }
-    let query_token = uri.query().and_then(|query| {
+    // `serve --host-managed --disable-query-token` refuses URL credentials on
+    // every route, this one included.
+    let query_token = uri.query().filter(|_| query_allowed).and_then(|query| {
         query
             .split('&')
             .find_map(|pair| pair.strip_prefix("token="))

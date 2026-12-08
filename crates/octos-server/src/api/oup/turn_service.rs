@@ -72,24 +72,6 @@ pub(super) async fn turn_session_runtime(
         .map_err(|error| ("runtime_unavailable", error.to_string()))
 }
 
-/// Push a `session/goal/updated` JSON payload to `ws` (ephemeral, owning
-/// connection only); a payload that does not parse is logged with `what`.
-fn send_goal_updated_event(
-    ws: &dyn TurnConnection,
-    ledger: &UiProtocolLedger,
-    session_id: &SessionKey,
-    event: Value,
-    what: &'static str,
-) {
-    match serde_json::from_value::<octos_ui_protocol::ui_protocol::SessionGoalUpdatedEvent>(event) {
-        Ok(event) => {
-            let _ =
-                send_notification_ephemeral(ws, ledger, UiNotification::SessionGoalUpdated(event));
-        }
-        Err(err) => tracing::warn!(error = %err, session_id = %session_id, "{what}"),
-    }
-}
-
 /// Stamp a terminal progress event (`done` / `error`) with the turn's token
 /// counts. `tokens_cache` (#1650) carries cache reads + writes, which are
 /// disjoint from `tokens_in` but still count against a goal budget.
@@ -3320,23 +3302,7 @@ pub(super) async fn run_standalone_turn(
         // Voice-turn only (had_audio_input): replies are spoken aloud by TTS, so
         // ask for short, speakable answers. Text chat (had_audio_input == false)
         // keeps its normal detailed/formatted persona — this branch never runs there.
-        prompt = format!(
-            "{prompt}\n\n[语音模式:用口语化中文、一两句话简短回答;不要使用 Markdown、列表、代码块或 emoji。\
-             \n若(且仅若)可视化更能帮助用户理解——例如他想『看到/画出/演示/直观理解』某个结构性、空间性或图示性的东西(电路、波形、数学曲线、流程、UI 草图等)——\
-             在口播正文之后【另起一行】追加一个标记:[[VISUAL:kind|brief]]。\
-             按【用户的认知需求】选 kind:\
-             html=纯动态/可调交互、靠动手玩参数理解、不需要看实物的样子(电路、波形、数学曲线、流程、算法);\
-             illustrated=既要看清实物真实样子、又要交互讲解/标注的结构性内容(细胞、器官、动植物、解剖、天体、机械构造等)——系统会先生成写实插图再叠加交互标注;\
-             image=只要一张写实或艺术单图(某物长什么样、画作);\
-             infographic=多段并列要点/步骤的信息图。\
-             brief 是给生成器的一句话简述。\
-             普通问答/闲聊/事实回答【不要】加标记。\
-             示例1:用户说『我想直观看到负反馈电路如何负反馈』→ 口播『我给你画一个可调增益的负反馈电路,你可以拖滑块看输出怎么被拉回来。』,然后另起一行:[[VISUAL:html|可调增益的负反馈电路交互演示,滑块调增益,实时显示反馈如何稳定输出]]\
-             示例2:用户说『能结合图片讲讲人类细胞的结构吗』→ 口播『我给你画一张细胞结构图,点各个部分能看它们的作用。』,然后另起一行:[[VISUAL:illustrated|人类动物细胞结构写实插图,标注细胞核、线粒体、细胞膜、细胞质、内质网]]\
-             \n退出意图:当用户明确想结束对话/离开/不聊了/再见/拜拜/静音/退出语音助手时——先用一句简短自然的话告别(如『好的,再见啦!』),然后【另起一行】只追加一个标记:[[EXIT]]。\
-             仅在用户确实想退出时才加;普通问答/闲聊/继续提问【绝对不要】加。\
-             示例:用户说『再见』或『退出吧』→ 口播『好的,再见!』,然后另起一行:[[EXIT]]]"
-        );
+        prompt = turn_voice::with_voice_mode_instructions(&prompt);
         // The audio is now in the prompt as text. Drop it from the
         // agent-visible media so the model answers the transcript directly
         // instead of re-transcribing the workspace audio file — with the
@@ -4463,119 +4429,18 @@ pub(super) async fn run_standalone_turn(
     // Errored fragments and unrelated history rows are never candidates.
     let mut final_goal_reply: Option<String> = None;
 
-    // ── Voice turn: sentence-streamed TTS ─────────────────────────────
-    // For voice turns, synthesize the reply sentence-by-sentence AS the LLM
-    // streams `token` events, instead of waiting for the whole reply. A FIFO
-    // worker keeps the emitted audio ordered without blocking this loop. All
-    // gated on `had_audio_input`, so text chat is untouched.
-    // Voice turn: a `VoiceReplySplitter` feeds complete sentences to the TTS
-    // worker AS tokens stream, while holding back any trailing in-band
-    // `[[VISUAL:kind|brief]]` marker so it never reaches TTS. Sentence-splitting
-    // lives in `voice_turn::VoiceReplySplitter` (unit-tested). The rich-output
-    // directive is parsed later from the authoritative final reply (not the
-    // splitter), so it is robust whether or not the reply was streamed.
-    let mut voice_splitter = if had_audio_input {
-        Some(crate::api::voice_turn::VoiceReplySplitter::new())
-    } else {
-        None
-    };
-    // Voice turn: marker-aware UI delta filter (#1477). Streams the reply to the
-    // chat bubble token-by-token while holding back the trailing
-    // `[[VISUAL:...]]` marker, so the live `message/delta` wire never carries the
-    // internal control protocol (durable surfaces are stripped in the agent task).
-    let mut voice_assistant_iteration = None;
-    let mut voice_delta_filter = if had_audio_input {
-        Some(crate::api::voice_turn::VisibleDeltaFilter::new())
-    } else {
-        None
-    };
-    let mut voice_streamed_count: usize = 0;
-    let (mut voice_tx, mut voice_handle) = if had_audio_input {
-        let (tx, mut rx) = tokio::sync::mpsc::channel::<String>(64);
-        let w_ledger = ledger.clone();
-        let w_session = session_id.clone();
-        let w_turn = turn_id.clone();
-        let w_dir = session_runtime.workspace_root.clone();
-        // Per-tenant reply voice: live override (set via PUT /api/my/voice) wins,
-        // else the profile's bootstrapped default.
-        let w_voice = crate::api::voices::resolve_reply_voice(
-            &session_runtime.profile.profile_id,
-            &session_runtime.profile.voice.default_voice,
-        );
-        let w_provider = session_runtime.profile.voice.tts_provider.clone();
-        let w_cloud = session_runtime.profile.voice.cloud.clone();
-        let w_ws = ws.clone();
-        let w_voice_audio = features.voice_audio;
-        let handle = tokio::spawn(async move {
-            use base64::Engine as _;
-            let mut n: usize = 0;
-            while let Some(sentence) = rx.recv().await {
-                // Streaming cloud path: push reply audio as `voice/audio_chunk`
-                // frames so a negotiated client plays progressively. Falls
-                // through to the whole-file path when the client did not
-                // negotiate, the turn is not cloud-routed, or the stream fails.
-                if w_voice_audio {
-                    let segment_id = uuid::Uuid::now_v7().to_string();
-                    let mut seq: u32 = 0;
-                    let streamed = crate::api::voice_turn::synthesize_reply_streaming(
-                        &sentence,
-                        &w_provider,
-                        w_cloud.as_ref(),
-                        |bytes, last, mime| {
-                            let ev = VoiceAudioChunkEvent {
-                                session_id: w_session.clone(),
-                                topic: None,
-                                turn_id: w_turn.clone(),
-                                segment_id: segment_id.clone(),
-                                seq,
-                                mime: mime.to_string(),
-                                audio_b64: base64::engine::general_purpose::STANDARD.encode(bytes),
-                                last,
-                            };
-                            let _ = send_notification_ephemeral(
-                                &w_ws,
-                                &w_ledger,
-                                UiNotification::VoiceAudioChunk(ev),
-                            );
-                            seq += 1;
-                        },
-                    )
-                    .await;
-                    if streamed.is_some() {
-                        n += 1;
-                        continue;
-                    }
-                }
-                if let Some(path) = crate::api::voice_turn::synthesize_reply(
-                    &sentence,
-                    &w_voice,
-                    &w_provider,
-                    w_cloud.as_ref(),
-                    &w_dir,
-                )
-                .await
-                {
-                    let rel = path
-                        .file_name()
-                        .map(|x| x.to_string_lossy().into_owned())
-                        .unwrap_or_else(|| path.to_string_lossy().into_owned());
-                    crate::api::ui_protocol_lifecycle_emitters::emit_files_attached_from_background(
-                        &w_ledger,
-                        &w_session,
-                        &w_turn,
-                        std::slice::from_ref(&rel),
-                        &[],
-                        None,
-                    );
-                    n += 1;
-                }
-            }
-            n
-        });
-        (Some(tx), Some(handle))
-    } else {
-        (None, None)
-    };
+    // Voice turn: sentence-streamed TTS plus the marker-aware UI delta filter
+    // (`turn_voice::VoiceReply`). `None` for text turns, so text chat is untouched.
+    let mut voice_reply = had_audio_input.then(|| {
+        turn_voice::VoiceReply::start(
+            &ws,
+            &ledger,
+            &session_id,
+            &turn_id,
+            &session_runtime,
+            features.voice_audio,
+        )
+    });
 
     // Terminal-branch tails shared by `done`, `error` and the lost-terminal path below.
     macro_rules! record_peer_turn_result {
@@ -4867,14 +4732,8 @@ pub(super) async fn run_standalone_turn(
                 let (code, wire_msg): (&str, String) = match &voice_failure {
                     Some(failure) => {
                         let speech = crate::api::voice_turn::voice_error_speech(failure);
-                        if let Some(tx) = voice_tx.as_ref() {
-                            let _ = tx.try_send(speech.to_string());
-                        }
-                        if let Some(tx) = voice_tx.take() {
-                            drop(tx);
-                        }
-                        if let Some(handle) = voice_handle.take() {
-                            voice_streamed_count = handle.await.unwrap_or(voice_streamed_count);
+                        if let Some(voice) = voice_reply.as_mut() {
+                            voice.speak_and_drain(speech).await;
                         }
                         let code = match failure {
                             octos_agent::TurnFailure::LlmError { error, .. } => {
@@ -4945,46 +4804,14 @@ pub(super) async fn run_standalone_turn(
                 // AND emit the same text — minus the trailing `[[VISUAL:...]]`
                 // marker — as the UI `message/delta`, then SKIP the generic token
                 // forward so the raw marker never reaches the wire (#1477).
-                if let (Some(tx), Some(sp), Some(uf)) = (
-                    voice_tx.as_ref(),
-                    voice_splitter.as_mut(),
-                    voice_delta_filter.as_mut(),
-                ) {
-                    if event.get("type").and_then(Value::as_str) == Some("token") {
-                        voice_assistant_iteration = progress_assistant_iteration(&event);
-                        if let Some(t) = event.get("text").and_then(Value::as_str) {
-                            for sentence in sp.push(t) {
-                                if tx.try_send(sentence).is_ok() {
-                                    voice_streamed_count += 1;
-                                }
-                            }
-                            let visible = uf.push(t);
-                            if !visible.is_empty() {
-                                // #1477 P2: dual-emit the canonical envelope so
-                                // projection.envelope.v1 clients also receive the
-                                // voice delta — a bare ephemeral send is filtered
-                                // out for them. Mirrors forward_progress_event's
-                                // MessageDelta handling (emit envelope, then legacy).
-                                let delta = UiNotification::MessageDelta(MessageDeltaEvent {
-                                    session_id: session_id.clone(),
-                                    topic: None,
-                                    turn_id: turn_id.clone(),
-                                    text: visible,
-                                });
-                                emit_progress_envelope(
-                                    &ledger,
-                                    &session_id,
-                                    &delta,
-                                    voice_assistant_iteration,
-                                );
-                                let _ = send_notification_ephemeral(&ws, &ledger, delta);
-                                saw_delta = true;
-                            }
-                        }
-                        // Token handled for this voice turn — do NOT forward the
-                        // raw token (it may carry the in-band marker).
-                        continue;
-                    }
+                if let Some(sent_delta) = voice_reply
+                    .as_mut()
+                    .and_then(|voice| voice.on_token(&event))
+                {
+                    saw_delta |= sent_delta;
+                    // Token handled for this voice turn — do NOT forward the
+                    // raw token (it may carry the in-band marker).
+                    continue;
                 }
                 forward_progress_event(
                     &ws,
@@ -5064,95 +4891,25 @@ pub(super) async fn run_standalone_turn(
     // Charge consumed work even on error/truncation/interruption. Completion
     // claims are separate: they require the winning Completed terminal and
     // the current turn's committed final reply, never a history fallback.
+    let goal_end = turn_goal::GoalTurnEnd {
+        ws: ws.as_ref(),
+        ledger: &ledger,
+        session_id: &session_id,
+        session_runtime: &session_runtime,
+        llm_provider: &llm_provider,
+        turn_state: &turn_state,
+        final_goal_reply: final_goal_reply.as_deref(),
+        final_tokens_consumed,
+    };
     if let Some(charge_goal_id) = interactive_goal_id.as_deref() {
-        // Charge on nonzero elapsed OR tokens (codex P2): a
-        // successful turn reporting zero token usage but nonzero
-        // wall-clock still advances `time_used_seconds` /
-        // `updated_at_ms`. `charge_active_goal_tokens` binds to
-        // `charge_goal_id` and matches the profile, so a mid-turn
-        // goal replacement or a cross-tenant turn is rejected inside
-        // the helper. It touches ONLY `tokens_used` /
-        // `time_used_seconds` / `updated_at_ms` (plus the
-        // budget-limited flip on crossing): no rate-window or
-        // completion-sentinel machinery runs for a user-driven turn.
-        let elapsed_seconds = interactive_turn_start
-            .map(|start| start.elapsed().as_secs())
-            .unwrap_or(0);
-        if let Some(goal_event_json) = default_agent_orchestrator().charge_active_goal_tokens(
-            &session_id,
-            &goal_charge_profile,
-            charge_goal_id,
-            final_tokens_consumed,
-            elapsed_seconds,
-            // #2083 — the charge settles additively into the durable goal
-            // ledger under the (profile-checked) owning profile's data dir.
-            Some(session_runtime.profile.data_dir.as_path()),
-        ) {
-            send_goal_updated_event(
-                &ws,
-                &ledger,
-                &session_id,
-                goal_event_json,
-                "interactive goal charge produced an unparseable update event",
-            )
-        }
-        // #1935 — interactive sentinel detection: a completed
-        // interactive turn whose final reply claims `<goal:complete>`
-        // runs the INDEPENDENT verifier and, on a Done verdict, flips
-        // the bound goal to `complete` — parity with the autonomous
-        // `goal_context` accountant below, which was previously the
-        // ONLY sentinel path (an interactive completion claim did
-        // nothing unless the model used the `goal_update` tool).
-        // Detection reads the final answer committed by THIS
-        // turn. Runs while the in-flight
-        // guard is still held, so a concurrent `GoalContinue` drain
-        // stays deferred until the verdict lands. The chip repaint is
-        // NOT pushed here — the unconditional interactive
-        // `SessionGoalUpdated` push at the end of this function emits
-        // the final snapshot (including the completion + the verifier
-        // charge) via the same `turn_pinned_goal_key`.
-        let interactive_reply =
-            goal_completion_reply(&*turn_state.lock().await, final_goal_reply.as_deref());
-        if let Some(reply) = interactive_reply {
-            // #1935 — grade on the INDEPENDENT verifier lane when the
-            // profile configures one (`sub_providers` key
-            // `goal_verifier`); otherwise the turn's own provider.
-            // Configured construction failures stay fail-closed rather
-            // than becoming an unconfigured self-grading fallback.
-            let verifier_provider = crate::runtime::profile::select_goal_verifier_provider(
-                &session_runtime.profile.goal_verifier_llm,
-                llm_provider.clone(),
-            );
-            let sentinel_outcome = run_interactive_sentinel_completion(
-                default_agent_orchestrator(),
-                verifier_provider,
-                &turn_pinned_goal_key,
+        goal_end
+            .charge_interactive(
                 &goal_charge_profile,
                 charge_goal_id,
-                &reply,
-                // #1957 (codex #1) — the goal ledger lives under the
-                // PROFILE data dir, not the session store root (see the
-                // autonomous accountant's `goal_ledger_data_dir` note).
-                Some(session_runtime.profile.data_dir.as_path()),
+                interactive_turn_start,
+                &turn_pinned_goal_key,
             )
             .await;
-            // evo-goal-verifier M1 (cross A2): surface the structured
-            // verifier failure (kind + canonical line) as an ephemeral note
-            // on the interactive path — SessionGoalUpdated schema untouched.
-            if sentinel_outcome.completed {
-                tracing::debug!(
-                    session_id = %turn_pinned_goal_key,
-                    "interactive sentinel flipped goal to complete"
-                );
-            }
-            if let Some((kind, line)) = sentinel_outcome.failure {
-                let _ = send_notification_ephemeral(
-                    &ws,
-                    &ledger,
-                    goal_verifier_failure_warning(&turn_pinned_goal_key, kind, &line),
-                );
-            }
-        }
     }
     // #1650 — release the in-flight marker now that the charge has
     // committed (goal already flipped `budget_limited` if it crossed) and
@@ -5163,44 +4920,10 @@ pub(super) async fn run_standalone_turn(
     // that skip this still drop the guard via RAII.
     drop(interactive_goal_guard);
 
-    // Voice turn: flush the trailing partial sentence (marker already held back
-    // by the splitter), close the channel, and wait for the FIFO TTS worker.
-    if let Some(tx) = voice_tx.take() {
-        if let Some(sp) = voice_splitter.take() {
-            let (tail, _directive) = sp.finish();
-            if !interrupt_observed {
-                if let Some(t) = tail {
-                    if tx.try_send(t).is_ok() {
-                        voice_streamed_count += 1;
-                    }
-                }
-            }
-        }
-        // Flush any held UI text the marker-aware filter retained that turned out
-        // NOT to be a real trailing marker (rare mid-reply `[[VISUAL:`); a genuine
-        // trailing marker yields nothing so it never reaches the wire (#1477).
-        if let Some(uf) = voice_delta_filter.take() {
-            if !interrupt_observed {
-                let recovered = uf.finish();
-                if !recovered.is_empty() {
-                    // #1477 P2: dual-emit the envelope (see the streaming path
-                    // above) so projection.envelope.v1 clients also get the
-                    // recovered tail delta.
-                    let delta = UiNotification::MessageDelta(MessageDeltaEvent {
-                        session_id: session_id.clone(),
-                        topic: None,
-                        turn_id: turn_id.clone(),
-                        text: recovered,
-                    });
-                    emit_progress_envelope(&ledger, &session_id, &delta, voice_assistant_iteration);
-                    let _ = send_notification_ephemeral(&ws, &ledger, delta);
-                }
-            }
-        }
-        drop(tx);
-        if let Some(handle) = voice_handle.take() {
-            voice_streamed_count = handle.await.unwrap_or(voice_streamed_count);
-        }
+    // Voice turn: flush the trailing partial sentence, close the channel, and
+    // wait for the FIFO TTS worker.
+    if let Some(voice) = voice_reply.as_mut() {
+        voice.finish(interrupt_observed).await;
     }
 
     if interrupt_observed {
@@ -5568,60 +5291,16 @@ pub(super) async fn run_standalone_turn(
     // goodbye is heard, violating the "farewell first" contract.
     let exit_requested = exit_directive_rx.await.unwrap_or(false);
 
-    // Voice rich output: dispatch the in-band [[VISUAL]] directive.
-    // HTML → a focused tool-less LLM call (rich_output); image-class → a
-    // backend-orchestrated mofa skill. Fire-and-forget: the artifact arrives
-    // async via the same `files_attached` channel as the reply audio, so the
-    // turn completes while the client shows a "generating" state. The client is
-    // told a visual is coming by the typed `visual/generating` event below (no
-    // in-band marker is on the wire). The model emits no tool call, so the
-    // Gemini-3 thought_signature path never arises.
+    // Voice rich output: dispatch the in-band [[VISUAL]] directive (fire-and-forget).
     if had_audio_input && !interrupt_observed {
         if let Some(directive) = visual_directive {
-            use crate::api::voice_turn::VisualKind;
-            // Tell the client a visual is generating (typed signal, replaces the
-            // old in-band-marker scrape). The lifecycle terminates on the typed
-            // `visual/succeeded` or `visual/failed` (below) — never on
-            // `file/attached`, which is a pure artifact-delivery signal.
-            crate::api::ui_protocol_lifecycle_emitters::emit_visual_generating_from_background(
-                &ledger,
-                &session_id,
-                &turn_id,
-                directive.kind.as_str(),
-            );
-            // #1477 P2: register the visual generation as a SUPERVISED background
-            // task (not a bare detached spawn) so it is observable in the admin
-            // dashboard, carries terminal status, and is cancelable — both via
-            // the session interrupt path (`cancel_session_spawn_only_tasks`) and
-            // its own cancel token, which the worker races below.
-            let r_supervisor = tool_registry.supervisor();
-            let r_task_call_id = format!("voice-visual-{}", uuid::Uuid::now_v7());
-            // Register under the FULL session key (incl. any `#topic` /
-            // profile dimension), NOT `base_key()`: the interrupt path queries
-            // `get_tasks_for_session(&session_id.to_string())` with an EXACT
-            // string match (`cancel_session_spawn_only_tasks`). A `base_key()`
-            // registration would file the task under `…web-123` while the
-            // interrupt of `…web-123#voice` looks for the full key and miss it.
-            // Using the full key also means an interrupt cancels only THIS
-            // topic's visual task, never a sibling topic's.
-            let r_task_id =
-                r_supervisor.register("voice_visual", &r_task_call_id, Some(session_id.0.as_str()));
-            let r_cancel = r_supervisor.cancel_token(&r_task_id);
-            let r_ledger = ledger.clone();
-            let r_session = session_id.clone();
-            let r_turn = turn_id.clone();
-            let r_dir = session_runtime.workspace_root.clone();
-            let r_provider = llm_provider.clone();
-            let r_registry = tool_registry.clone();
-            let r_transcript = voice_transcripts.join("\n");
-            let r_spoken = final_response_content.clone().unwrap_or_default();
             // This turn's camera frame(s) → forwarded to the Illustrated path as
             // reference images so the generated illustration depicts the real
             // subject in front of the camera. Gated on the EXPLICIT live-video
             // signal (#1478), consistent with the loop_runner video-call note —
             // never inferred from "there's an image attached" (a voice note +
             // uploaded image is not a live camera frame).
-            let r_ref_images: Vec<String> = if params.live_video {
+            let ref_images: Vec<String> = if params.live_video {
                 asr_media
                     .iter()
                     .filter(|p| octos_bus::media::is_image(p))
@@ -5630,161 +5309,19 @@ pub(super) async fn run_standalone_turn(
             } else {
                 Vec::new()
             };
-            tracing::info!(
-                kind = ?directive.kind,
-                brief = %directive.brief,
-                // Diagnostics for camera-frame grounding: `live_video` is the
-                // explicit signal from the client; `ref_images` is how many
-                // camera frames are forwarded to the illustration generator.
-                // Both 0/false here means the generated image cannot be
-                // grounded on the real subject in front of the camera.
-                live_video = params.live_video,
-                ref_images = r_ref_images.len(),
-                "voice rich: dispatching visual directive"
+            turn_voice::dispatch_visual(
+                directive,
+                &ledger,
+                &session_id,
+                &turn_id,
+                &session_runtime,
+                &tool_registry,
+                llm_provider.clone(),
+                voice_transcripts.join("\n"),
+                final_response_content.clone().unwrap_or_default(),
+                ref_images,
+                params.live_video,
             );
-            tokio::spawn(async move {
-                r_supervisor.mark_running(&r_task_id);
-                // Capture the kind token before `produce` consumes `directive`
-                // (its `brief` is moved into the skill calls); needed for the
-                // typed `visual/succeeded` on the success branch.
-                let r_kind = directive.kind.as_str();
-                // #1477 P2: bound the background visual task. Image generation +
-                // HTML authoring are network/LLM calls with no other ceiling on
-                // this detached path, so cap them so a hung skill / provider
-                // cannot leak a task for the process lifetime. On timeout we
-                // deliver nothing (observable via the warn below), matching the
-                // other failure branches.
-                const VISUAL_DISPATCH_TIMEOUT: std::time::Duration =
-                    std::time::Duration::from_secs(180);
-                let produce = async {
-                    let rels: Vec<String> = match directive.kind {
-                        VisualKind::Html | VisualKind::Illustrated => {
-                            let png_bytes = if matches!(directive.kind, VisualKind::Illustrated) {
-                                match crate::api::voice_turn::run_illustration_image(
-                                    &r_registry,
-                                    &directive.brief,
-                                    &r_dir,
-                                    &r_ref_images,
-                                )
-                                .await
-                                {
-                                    Some(p) => tokio::fs::read(&p).await.ok(),
-                                    None => None,
-                                }
-                            } else {
-                                None
-                            };
-                            let ctx = octos_agent::rich_output::RichHtmlContext {
-                                transcript: r_transcript,
-                                spoken_reply: r_spoken,
-                                brief: directive.brief,
-                                illustration: png_bytes.is_some(),
-                            };
-                            match octos_agent::rich_output::author_html(r_provider.as_ref(), &ctx)
-                                .await
-                            {
-                                Ok(html) => {
-                                    let html = match png_bytes {
-                                        Some(bytes) => {
-                                            octos_agent::rich_output::inline_illustration(
-                                                &html, &bytes,
-                                            )
-                                        }
-                                        None => html,
-                                    };
-                                    let name = format!("visual-{}.html", uuid::Uuid::now_v7());
-                                    match tokio::fs::write(r_dir.join(&name), html).await {
-                                        Ok(()) => vec![name],
-                                        Err(e) => {
-                                            tracing::warn!(error = %e, "voice rich: html write failed");
-                                            Vec::new()
-                                        }
-                                    }
-                                }
-                                Err(e) => {
-                                    tracing::warn!(error = %e, kind = r_kind, "voice rich: author_html failed");
-                                    Vec::new()
-                                }
-                            }
-                        }
-                        VisualKind::Image | VisualKind::Infographic => {
-                            crate::api::voice_turn::run_image_skill(&r_registry, &directive, &r_dir)
-                                .await
-                        }
-                    };
-                    rels
-                };
-                // Race the work against the task's cancel token (fired by the
-                // session interrupt path) and the timeout. Each terminal branch
-                // reports its OWN reason so the supervisor row + `visual/failed`
-                // distinguish cancellation, timeout, and a clean-but-empty
-                // result (rather than folding all three into one message).
-                let rels = tokio::select! {
-                    biased;
-                    _ = r_cancel.cancelled() => {
-                        tracing::info!("voice rich: visual dispatch cancelled");
-                        r_supervisor.mark_failed(&r_task_id, "cancelled".to_owned());
-                        crate::api::ui_protocol_lifecycle_emitters::emit_visual_failed_from_background(
-                            &r_ledger,
-                            &r_session,
-                            &r_turn,
-                            Some("cancelled".to_owned()),
-                        );
-                        return;
-                    }
-                    res = tokio::time::timeout(VISUAL_DISPATCH_TIMEOUT, produce) => match res {
-                        Ok(rels) => rels,
-                        Err(_) => {
-                            let reason =
-                                format!("timed out after {}s", VISUAL_DISPATCH_TIMEOUT.as_secs());
-                            tracing::warn!(
-                                timeout_s = VISUAL_DISPATCH_TIMEOUT.as_secs(),
-                                "voice rich: visual dispatch timed out, delivering nothing"
-                            );
-                            r_supervisor.mark_failed(&r_task_id, reason.clone());
-                            crate::api::ui_protocol_lifecycle_emitters::emit_visual_failed_from_background(
-                                &r_ledger,
-                                &r_session,
-                                &r_turn,
-                                Some(reason),
-                            );
-                            return;
-                        }
-                    }
-                };
-                if rels.is_empty() {
-                    tracing::warn!("voice rich: produced no artifact to deliver");
-                    r_supervisor.mark_failed(&r_task_id, "produced no artifact".to_owned());
-                    // Clear the client's "generating" placeholder (#1477).
-                    crate::api::ui_protocol_lifecycle_emitters::emit_visual_failed_from_background(
-                        &r_ledger,
-                        &r_session,
-                        &r_turn,
-                        Some("visual generation produced no artifact".to_owned()),
-                    );
-                } else {
-                    tracing::info!(files = ?rels, "voice rich: delivering artifact(s)");
-                    r_supervisor.mark_completed(&r_task_id, rels.clone());
-                    // Deliver the artifact(s) AND emit the typed success signal.
-                    // `file/attached` stays a pure artifact-delivery event; the
-                    // visual lifecycle terminates on `visual/succeeded` (#1477),
-                    // so the client never has to infer success from a file
-                    // extension — and the lifecycle survives a future
-                    // `projection.envelope.v1` cutover that supersedes
-                    // `file/attached`.
-                    crate::api::ui_protocol_lifecycle_emitters::emit_files_attached_from_background(
-                        &r_ledger,
-                        &r_session,
-                        &r_turn,
-                        &rels,
-                        &[],
-                        None,
-                    );
-                    crate::api::ui_protocol_lifecycle_emitters::emit_visual_succeeded_from_background(
-                        &r_ledger, &r_session, &r_turn, r_kind, &rels,
-                    );
-                }
-            });
         }
     }
 
@@ -5799,50 +5336,19 @@ pub(super) async fn run_standalone_turn(
     // 拉取（workspace_root 即 spawn_only 产物的同一可达目录）。
     // Fallback: only synthesize the whole reply at once if the sentence-streamed
     // path above produced no audio (e.g. a reply with no sentence boundaries).
-    if had_audio_input && voice_streamed_count == 0 {
+    if voice_reply
+        .as_ref()
+        .is_some_and(|voice| voice.streamed_count() == 0)
+    {
         if let Some(reply) = final_response_content.as_deref() {
-            // Strip any in-band [[VISUAL:...]] marker so the fallback synth does
-            // not read the marker aloud (the streamed path's splitter already
-            // does this; this is the no-sentence-boundary fallback).
-            let reply = crate::api::voice_turn::strip_visual_marker(reply);
-            // Per-tenant reply voice: live override wins, else profile default.
-            let voice = crate::api::voices::resolve_reply_voice(
-                &session_runtime.profile.profile_id,
-                &session_runtime.profile.voice.default_voice,
-            );
-            let provider = session_runtime.profile.voice.tts_provider.as_str();
-            let cloud = session_runtime.profile.voice.cloud.as_ref();
-            let reply_audio_dir = session_runtime.workspace_root.as_path();
-            if let Some(audio_path) = crate::api::voice_turn::synthesize_reply(
+            turn_voice::synthesize_whole_reply(
                 reply,
-                &voice,
-                provider,
-                cloud,
-                reply_audio_dir,
+                &session_runtime,
+                &ledger,
+                &session_id,
+                &turn_id,
             )
-            .await
-            {
-                // Deliver via the EXISTING file/attached carrier. Emit the
-                // WORKSPACE-RELATIVE filename, NOT the absolute path:
-                // `/api/files` (resolve_within_workspace) rejects absolute
-                // paths and serves only paths resolved inside the session
-                // workspace. The reply wav is written directly under
-                // workspace_root, so the relative form is just its file name.
-                // No `tool_call_id` (server-initiated attach, not a tool result).
-                let audio_rel = audio_path
-                    .file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| audio_path.to_string_lossy().into_owned());
-                crate::api::ui_protocol_lifecycle_emitters::emit_files_attached_from_background(
-                    &ledger,
-                    &session_id,
-                    &turn_id,
-                    std::slice::from_ref(&audio_rel),
-                    &[],
-                    None,
-                );
-                tracing::info!(audio = %audio_path.display(), "voice_turn: synthesized reply audio");
-            }
+            .await;
         }
     }
 
@@ -5918,224 +5424,12 @@ pub(super) async fn run_standalone_turn(
         }
     }
 
-    // #1133 — AppUI goal-turn post-accountant. Mirrors the chat path's
-    // `SessionActor::maybe_advance_goal_runtime_after_turn`:
-    //   1. Find the LAST non-empty assistant message persisted by THIS
-    //      turn (same `enumerate + filter idx >= pre + non-empty + last`
-    //      pattern as the self-paced loop case above).
-    //   2. Call `record_goal_turn(session_id, profile_id, tokens, elapsed)`
-    //      so the goal's `tokens_used` / `continuations_used` /
-    //      `rate_window_count` reflect the real turn (instead of the
-    //      pre-#1133 dispatch-only stub that bumped only the timestamp).
-    //   3. Call `maybe_complete_goal_from_model` so a trailing
-    //      `<goal:complete>` sentinel flips the goal to `complete` and
-    //      stops recurrence.
-    //
-    // Token usage comes from `final_tokens_consumed` — populated when the
-    // agent_task's `done` OR `error` JSON event traversed the main `select!`
-    // loop (`tokens_in + tokens_out + tokens_cache`). #1969: an ERRORED /
-    // rate-limited turn now charges its real accumulated spend (the loop
-    // attaches the turn total to the bailed error and the `error` arm folds
-    // it), closing the under-charge where a goal turn burned tokens then
-    // failed. On INTERRUPT the value remains zero: the agent task is aborted
-    // before it can report usage and this path holds no shared token tracker
-    // to read post-abort — an interrupted turn simply does not exhaust the
-    // goal's budget (tracked follow-up).
     if let Some(goal_ctx) = goal_context.as_ref() {
-        // #1140 codex P2 re-review #2: the turn-start dispatch stamp
-        // can go stale on long goal turns (model + tool work > 30s
-        // exceeds GOAL_MIN_CONTINUATION_INTERVAL_MS). Refresh the
-        // timestamp IMMEDIATELY before the post-turn accountant runs
-        // so a scheduler tick landing in the gap between turn-terminal
-        // emission and `record_goal_turn` can't observe the goal as
-        // due. The refresh is a no-op if the goal was already
-        // transitioned (paused/complete), so it's safe to call
-        // unconditionally for goal_context turns. Note that
-        // `record_goal_turn` below also stamps `last_continued_at_ms
-        // = now`, but terminal-state inspection below can yield first.
-        // #1666 residue — the goal record lives under the cwd-scoped store key
-        // (`goal_ctx.goal_session_key`), NOT the plain wire `session_id` the
-        // turn runs under. Charge/complete the goal via the scoped key so a
-        // folder-A goal turn actually accrues its spend (a wire-keyed lookup
-        // would find nothing and the goal would recur past its budget forever).
-        let goal_key = &goal_ctx.goal_session_key;
-        default_agent_orchestrator()
-            .record_goal_dispatch_timestamp_only(goal_key, &goal_ctx.profile_id);
-        let assistant_reply =
-            goal_completion_reply(&*turn_state.lock().await, final_goal_reply.as_deref());
-        // #1957 (codex #1) — the goal ledger lives under the PROFILE data dir
-        // (`goal_get`, the peer-finding sync, and `GoalUpdateTool` all key off
-        // `profile.data_dir`), NOT the session store root. Under
-        // `appui.sessions_in_cwd` the two diverge (`sessions_root` relocates to
-        // `<cwd>/.octos`), so resolving the ledger dir from the sessions manager
-        // would write a sentinel completion into a SPLIT ledger the master
-        // never reads. Pin it to the profile data dir.
-        let goal_ledger_data_dir = session_runtime.profile.data_dir.clone();
-        let elapsed_seconds = goal_turn_start
-            .map(|start| start.elapsed().as_secs())
-            .unwrap_or(0);
-        let orchestrator = default_agent_orchestrator();
-        if let Some(snapshot) = orchestrator.record_goal_turn(
-            goal_key,
-            &goal_ctx.profile_id,
-            // #2066 round 2 (codex R1c) — goal-id-bound charge: a mid-turn
-            // clear(+recreate) settles the cleared goal's tombstone, never
-            // the replacement goal.
-            goal_ctx.bound_goal_id.as_deref(),
-            final_tokens_consumed,
-            elapsed_seconds,
-            // #2083 — the turn's charge settles additively into the durable
-            // goal ledger under the owning profile's data dir (the same dir
-            // the terminal reconcile below uses).
-            Some(goal_ledger_data_dir.as_path()),
-        ) {
-            // #1982 — a goal completed/blocked mid-turn froze its ledger tokens
-            // at the pre-completion total; reconcile the durable record with the
-            // full turn's spend now.
-            orchestrator.reconcile_terminal_goal_ledger(goal_key, &snapshot, &goal_ledger_data_dir);
-        }
-        if let Some(reply) = assistant_reply {
-            // Loop-engineering completion gate: only spend the INDEPENDENT
-            // verifier LLM call when the agent actually CLAIMS completion —
-            // and only when a goal snapshot exists to verify against. The
-            // verifier judges the objective against the reply evidence and
-            // returns Done/NotDone; maybe_complete_goal_from_model then
-            // requires the sentinel AND a Done verdict AND a live record
-            // still matching the snapshot.
-            //
-            // #1935 codex round 3 (TOCTOU): goal_id + objective are captured
-            // together under ONE state lock (`goal_verification_snapshot`),
-            // so a clear/recreate between two separate reads can no longer
-            // pair the OLD objective with the NEW goal_id (or a
-            // same-objective recreate slip both checks). No goal / wrong
-            // profile ⇒ no snapshot ⇒ no verifier spend.
-            let verification = if orchestrator.goal_completion_claimed(&reply) {
-                orchestrator.goal_verification_snapshot(goal_key, &goal_ctx.profile_id)
-            } else {
-                None
-            };
-            if let Some(snapshot) = verification {
-                // #1935 — grade on the INDEPENDENT verifier lane when the
-                // profile configures one (`sub_providers` key `goal_verifier`);
-                // otherwise the turn's own provider, unchanged. Configured
-                // construction failures stay fail-closed.
-                let verifier_provider = crate::runtime::profile::select_goal_verifier_provider(
-                    &session_runtime.profile.goal_verifier_llm,
-                    llm_provider.clone(),
-                );
-                // #1958 (codex #3) — the sentinel verifier runs AFTER the turn's
-                // routing scopes ended, so restore originating-session
-                // attribution around it (a failover would otherwise publish
-                // unattributed / under another session). Autonomous turns are
-                // Normal policy, so only the router context needs restoring.
-                // evo-goal-verifier: the wrapper owns gate/charge/retry/ledger;
-                // per-attempt usage is charged inside it.
-                let outcome = octos_llm::with_router_context(
-                    octos_llm::RouterContext {
-                        session_id: Some(session_id.to_string()),
-                        ..Default::default()
-                    },
-                    orchestrator.verify_goal_completion_bounded(
-                        goal_key,
-                        &goal_ctx.profile_id,
-                        &snapshot,
-                        verifier_provider,
-                        &reply,
-                        Some(goal_ledger_data_dir.as_path()),
-                    ),
-                )
-                .await;
-                // `maybe_complete_goal_from_model` is idempotent and only
-                // flips when `detect_goal_complete_sentinel` matches the
-                // tail of the reply AND the verdict is Done. The return value
-                // is intentionally unused — the goal is either complete now or
-                // stays active and the next scheduler tick decides whether to
-                // re-queue.
-                let _ = orchestrator.maybe_complete_goal_from_model(
-                    goal_key,
-                    &goal_ctx.profile_id,
-                    &reply,
-                    &outcome.verdict,
-                    &snapshot,
-                    // #1957 (codex #1) — sync a sentinel completion into the ledger.
-                    Some(goal_ledger_data_dir.as_path()),
-                );
-                // evo-goal-verifier M1 (cross A3): the AUTONOMOUS sentinel
-                // station also surfaces the structured failure kind — same
-                // canonical Display line, same ephemeral Warning channel,
-                // SessionGoalUpdated schema untouched.
-                if !outcome.is_done() {
-                    tracing::warn!(
-                        session_id = %session_id,
-                        goal_id = %snapshot.goal_id,
-                        "autonomous sentinel completion not verified: {outcome}"
-                    );
-                    let _ = send_notification_ephemeral(
-                        &ws,
-                        &ledger,
-                        goal_verifier_warning_event(&session_id.clone(), &outcome),
-                    );
-                }
-            }
-        }
-        // #1696/#1698 — push the post-turn goal snapshot to the OWNING
-        // connection so autonomous transitions repaint the chip live:
-        // complete (goal_update tool or sentinel), blocked (circuit
-        // breaker), budget_limited, and plain token-count growth. Same
-        // ephemeral owning-connection delivery as the interactive charge
-        // above — a durable append would fan the goal to every subscriber
-        // of an unprofiled shared session id regardless of profile.
-        if let Some(goal_event_json) =
-            orchestrator.session_goal_updated_event_json(goal_key, &goal_ctx.profile_id)
-        {
-            send_goal_updated_event(
-                &ws,
-                &ledger,
-                &session_id,
-                goal_event_json,
-                "autonomous goal accountant produced an unparseable update event",
-            )
-        }
-        // #1140 codex P2 re-review #5: do NOT call
-        // `clear_goal_dispatch_in_flight` explicitly here. The RAII
-        // `GoalDispatchInFlightGuard` in the AppUI spawn closure
-        // clears the marker on Drop AFTER `run_standalone_turn`
-        // returns, which is the single canonical clear-point.
-        // Calling `clear_goal_dispatch_in_flight` here AND letting
-        // the guard fire on Drop opens a tiny race: between the
-        // explicit clear and the closure's actual return, a new
-        // AppUI tick can mark the session in-flight (mark/clear is
-        // not generation-scoped), and then the old guard's Drop
-        // wipes the NEW marker. Single-source-of-truth via the
-        // guard avoids that.
+        goal_end.settle_autonomous(goal_ctx, goal_turn_start).await;
     }
 
-    // Peer-goal soak fix (bug 5): INTERACTIVE turns pass `goal_context = None`,
-    // so the post-turn chip repaint above (gated on `Some(goal_ctx)`) never
-    // runs. A model-driven `goal_update(complete|blocked)` during an
-    // interactive turn therefore left the goal chip stale at `active` while
-    // `goal_get` already reported `complete`. Emit the same ephemeral
-    // `SessionGoalUpdated` for interactive turns so the chip repaints live.
-    // Use the TURN-PINNED scoped key (codex High #3 — do not re-resolve the
-    // last-writer-wins scope map at turn end) and `usage_profile_id` (codex
-    // Med #4 — the runtime-resolved profile, which is `_main` for a
-    // profile-less session, not the `""` a raw `session_id.profile_id()` would
-    // yield → the `_main` goal would never match).
-    // `session_goal_updated_event_json` emits the wire id in the event for the
-    // client, and returns `None` (no emit) when this session has no goal, so a
-    // plain chat turn stays silent.
     if goal_context.is_none() {
-        if let Some(goal_event_json) = default_agent_orchestrator()
-            .session_goal_updated_event_json(&turn_pinned_goal_key, &usage_profile_id)
-        {
-            send_goal_updated_event(
-                &ws,
-                &ledger,
-                &session_id,
-                goal_event_json,
-                "interactive goal chip repaint produced an unparseable update event",
-            )
-        }
+        goal_end.repaint_interactive_chip(&turn_pinned_goal_key, &usage_profile_id);
     }
 
     // FIX-06: a turn that ends — for any reason — must drop its

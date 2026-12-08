@@ -1020,16 +1020,15 @@ octos cron enable <job-id> --disable
 
 当用户在智能体处理中发送消息时：
 
-- **`followup`**：排队的消息按 FIFO 逐条处理
-- **`collect`**（默认）：同一会话的消息被拼接后一次性处理
-- **`steer`**：将排队消息作为对进行中轮次的转向/重定向应用
-- **`interrupt`**：取消进行中轮次并启动新轮次
-- **`speculative`**：在进行中轮次执行期间并行运行投机轮次，先完成的胜出
+- **`followup`**（默认）：排队的消息按 FIFO 逐条处理
+- **`latest`**（也接受旧写法 `steer`）：只处理最新一条排队消息，较早的排队消息被丢弃
+
+已退役的模式在现有配置中仍可加载：`collect` 与 `speculative` 按 `followup` 处理，`interrupt` 按 `latest` 处理。
 
 ```json
 {
   "gateway": {
-    "queue_mode": "collect"
+    "queue_mode": "followup"
   }
 }
 ```

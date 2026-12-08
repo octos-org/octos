@@ -1497,65 +1497,6 @@ pub(super) fn agent_artifact_json(artifact: &AgentArtifactRecord) -> Value {
     })
 }
 
-/// Match recognizable credentials so encoded artifact data and
-/// hexadecimal evidence survive redaction.
-pub(super) fn redact_artifact_secrets(input: &str) -> std::borrow::Cow<'_, str> {
-    use regex::Regex;
-    use std::sync::LazyLock;
-
-    /// Handle the specific key prefix before the generic sk- matcher.
-    static ANTHROPIC_KEY_RE: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"sk-ant-[A-Za-z0-9_-]{20,}").unwrap());
-    static OPENAI_KEY_RE: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"sk-[A-Za-z0-9_-]{20,}").unwrap());
-    static AWS_KEY_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"AKIA[0-9A-Z]{16}").unwrap());
-    static GITHUB_TOKEN_RE: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"(?:ghp_|gho_|ghs_|ghr_|github_pat_)[A-Za-z0-9_]{20,}").unwrap()
-    });
-    static GITLAB_TOKEN_RE: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"glpat-[A-Za-z0-9_-]{20,}").unwrap());
-    static BEARER_RE: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"Bearer\s+[A-Za-z0-9_.+/=-]{20,}").unwrap());
-    static SECRET_ASSIGN_RE: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(
-            r#"(?i)(?:password|secret|api_key|apikey|access_token|auth_token|private_key)\s*[=:]\s*["']?[A-Za-z0-9_.+/=-]{8,}["']?"#,
-        )
-        .unwrap()
-    });
-
-    fn redact(text: &str) -> String {
-        let prefix: String = text.chars().take(4).collect();
-        format!("{prefix}...[credential-redacted]")
-    }
-
-    let after_anth = ANTHROPIC_KEY_RE
-        .replace_all(input, |caps: &regex::Captures<'_>| redact(&caps[0]))
-        .into_owned();
-    let after_openai = OPENAI_KEY_RE
-        .replace_all(&after_anth, |caps: &regex::Captures<'_>| redact(&caps[0]))
-        .into_owned();
-    let after_aws = AWS_KEY_RE
-        .replace_all(&after_openai, |caps: &regex::Captures<'_>| redact(&caps[0]))
-        .into_owned();
-    let after_gh = GITHUB_TOKEN_RE
-        .replace_all(&after_aws, |caps: &regex::Captures<'_>| redact(&caps[0]))
-        .into_owned();
-    let after_gl = GITLAB_TOKEN_RE
-        .replace_all(&after_gh, |caps: &regex::Captures<'_>| redact(&caps[0]))
-        .into_owned();
-    let after_bearer = BEARER_RE
-        .replace_all(&after_gl, |caps: &regex::Captures<'_>| redact(&caps[0]))
-        .into_owned();
-    let after_assign = SECRET_ASSIGN_RE
-        .replace_all(&after_bearer, |caps: &regex::Captures<'_>| redact(&caps[0]))
-        .into_owned();
-    if after_assign == input {
-        std::borrow::Cow::Borrowed(input)
-    } else {
-        std::borrow::Cow::Owned(after_assign)
-    }
-}
-
 pub(super) fn emit_native_specialist_event(
     sender: &Option<NativeSpecialistEventSender>,
     method: &'static str,
