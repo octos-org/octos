@@ -761,20 +761,17 @@ pub(super) async fn run_standalone_turn(
     let adaptive_router_ref = session_runtime.profile.adaptive_router.clone();
     emit_router_status_durable(&ws, &ledger, &session_id, adaptive_router_ref.as_ref()).await;
 
-    // Wave4-A: subscribe to the AdaptiveRouter's broadcast channel and
-    // forward `FailoverEvent`s as `router/failover` notifications for
+    // Wave4-A: subscribe to the process failover bus (adaptive router and
+    // static provider chain) and forward this session's `FailoverEvent`s
+    // as `router/failover` notifications for
     // the duration of this turn. The abort handle ends the forwarder
     // when the turn ends — see the `.abort()` call near
     // `try_emit_terminal(, steer_buffer.as_ref())` below.
-    let failover_forwarder = spawn_router_failover_forwarder(
-        ws.clone(),
-        ledger.clone(),
-        session_id.clone(),
-        adaptive_router_ref.clone(),
-    );
-    let _failover_abort = failover_forwarder.as_ref().map(|handle| AbortOnDrop {
-        abort: handle.abort_handle(),
-    });
+    let failover_forwarder =
+        spawn_router_failover_forwarder(ws.clone(), ledger.clone(), session_id.clone());
+    let _failover_abort = AbortOnDrop {
+        abort: failover_forwarder.abort_handle(),
+    };
 
     let slash_ctx = ws_slash::SlashCommandContext {
         sessions: sessions.clone(),
