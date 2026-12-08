@@ -278,6 +278,8 @@ mod rpc_history_append;
 mod rpc_history_content;
 #[path = "oup/rpc_peers.rs"]
 mod rpc_peers;
+#[path = "oup/rpc_pending.rs"]
+mod rpc_pending;
 #[path = "oup/rpc_profile_secrets.rs"]
 mod rpc_profile_secrets;
 
@@ -318,6 +320,7 @@ use driver::*;
 use rpc_autonomy::*;
 use rpc_history_content::*;
 use rpc_peers::*;
+use rpc_pending::*;
 use rpc_profile::*;
 use rpc_profile_llm::*;
 use rpc_session::*;
