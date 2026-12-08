@@ -117,11 +117,17 @@ impl BuildCacheConfig {
     /// surfaced as config warnings rather than silently clamped.
     pub fn validate(&self) -> Vec<String> {
         let mut warnings = Vec::new();
-        if self.peer_slots < 1 {
-            warnings.push("build_cache.peer_slots must be >= 1".to_string());
-        }
-        if self.verify_slots < 1 {
-            warnings.push("build_cache.verify_slots must be >= 1".to_string());
+        for (bad, msg) in [
+            (self.peer_slots < 1, "build_cache.peer_slots must be >= 1"),
+            (
+                self.verify_slots < 1,
+                "build_cache.verify_slots must be >= 1",
+            ),
+            (self.stale_hours < 1, "build_cache.stale_hours must be >= 1"),
+        ] {
+            if bad {
+                warnings.push(msg.to_string());
+            }
         }
         if self.min_free_gb > 100_000 {
             warnings.push(format!(
@@ -129,11 +135,8 @@ impl BuildCacheConfig {
                 self.min_free_gb
             ));
         }
-        if self.stale_hours < 1 {
-            warnings.push("build_cache.stale_hours must be >= 1".to_string());
-        }
         if let Err(error) = checked_stale_window_secs(self.stale_hours) {
-            warnings.push(error.to_string());
+            warnings.push(error);
         }
         warnings
     }
@@ -922,27 +925,23 @@ impl ApprovalPolicyConfig {
     /// creating unanswerable or instantly-expiring requests (review finding #4).
     pub fn validate(&self) -> Result<()> {
         for (idx, rule) in self.rules.iter().enumerate() {
-            if rule.tools.is_empty() {
-                eyre::bail!("approval_policy.rules[{idx}].tools must not be empty");
-            }
-            if self.rules[idx].action == ApprovalRuleActionConfig::AllowOnce
-                && !rule.require_approval
-            {
-                eyre::bail!(
+            eyre::ensure!(
+                !rule.tools.is_empty(),
+                "approval_policy.rules[{idx}].tools must not be empty"
+            );
+            if rule.action == ApprovalRuleActionConfig::AllowOnce {
+                eyre::ensure!(
+                    rule.require_approval,
                     "approval_policy.rules[{idx}].require_approval must be true for allow_once"
                 );
-            }
-            if self.rules[idx].action == ApprovalRuleActionConfig::AllowOnce {
-                if rule.authorized_approvers.is_empty() {
-                    eyre::bail!(
-                        "approval_policy.rules[{idx}].authorized_approvers must not be empty for allow_once"
-                    );
-                }
-                if rule.expires_in_secs == 0 {
-                    eyre::bail!(
-                        "approval_policy.rules[{idx}].expires_in_secs must be > 0 for allow_once"
-                    );
-                }
+                eyre::ensure!(
+                    !rule.authorized_approvers.is_empty(),
+                    "approval_policy.rules[{idx}].authorized_approvers must not be empty for allow_once"
+                );
+                eyre::ensure!(
+                    rule.expires_in_secs > 0,
+                    "approval_policy.rules[{idx}].expires_in_secs must be > 0 for allow_once"
+                );
             }
         }
         Ok(())
@@ -1132,36 +1131,26 @@ pub struct MemoryRefreshConfig {
 impl MemoryRefreshConfig {
     /// Resolve the sweep knobs, applying design defaults for unset fields.
     pub fn knobs(config: Option<&MemoryConfig>) -> RefreshKnobs {
-        let refresh = config.and_then(|m| m.refresh.as_ref());
-        let get = |f: fn(&MemoryRefreshConfig) -> Option<u64>, default: u64| {
-            refresh.and_then(f).unwrap_or(default)
-        };
+        let r = config.and_then(|m| m.refresh.as_ref());
+        macro_rules! opt {
+            ($f:ident, $d:expr) => {
+                r.and_then(|r| r.$f).unwrap_or($d)
+            };
+        }
         RefreshKnobs {
-            min_idle: std::time::Duration::from_secs(60 * get(|r| r.min_idle_minutes, 30)),
-            max_session_age: std::time::Duration::from_secs(
-                60 * 60 * 24 * get(|r| r.max_session_age_days, 10),
-            ),
-            max_sessions_per_pass: refresh.and_then(|r| r.max_sessions_per_pass).unwrap_or(2),
-            max_extractions_per_day: refresh
-                .and_then(|r| r.max_extractions_per_day)
-                .unwrap_or(20),
-            max_daily_tokens: get(|r| r.max_daily_tokens, 200_000),
-            interval: std::time::Duration::from_secs(
-                60 * get(|r| r.consolidate_interval_minutes, 30),
-            ),
-            max_extract_input_tokens: refresh
-                .and_then(|r| r.max_extract_input_tokens)
-                .unwrap_or(24_000),
+            min_idle: Duration::from_secs(60 * opt!(min_idle_minutes, 30)),
+            max_session_age: Duration::from_secs(86_400 * opt!(max_session_age_days, 10)),
+            max_sessions_per_pass: opt!(max_sessions_per_pass, 2),
+            max_extractions_per_day: opt!(max_extractions_per_day, 20),
+            max_daily_tokens: opt!(max_daily_tokens, 200_000),
+            interval: Duration::from_secs(60 * opt!(consolidate_interval_minutes, 30)),
+            max_extract_input_tokens: opt!(max_extract_input_tokens, 24_000),
             max_inject_tokens: MemoryConfig::effective_max_inject_tokens(config),
-            max_consolidations_per_day: refresh
-                .and_then(|r| r.max_consolidations_per_day)
-                .unwrap_or(12),
-            debounce: std::time::Duration::from_secs(get(|r| r.debounce_seconds, 90)),
-            max_memory_file_tokens: refresh
-                .and_then(|r| r.max_memory_file_tokens)
-                .unwrap_or(8_000),
-            unused_days: refresh.and_then(|r| r.unused_days).unwrap_or(30),
-            pending_confirm_days: refresh.and_then(|r| r.pending_confirm_days).unwrap_or(7),
+            max_consolidations_per_day: opt!(max_consolidations_per_day, 12),
+            debounce: Duration::from_secs(opt!(debounce_seconds, 90)),
+            max_memory_file_tokens: opt!(max_memory_file_tokens, 8_000),
+            unused_days: opt!(unused_days, 30),
+            pending_confirm_days: opt!(pending_confirm_days, 7),
         }
     }
 }
@@ -1195,21 +1184,13 @@ pub fn merge_host_memory_into_profile(
     config: &mut Option<MemoryConfig>,
     host_memory: Option<&MemoryConfig>,
 ) {
-    let Some(host) = host_memory else {
-        return;
-    };
+    let Some(host) = host_memory else { return };
     let mem = config.get_or_insert_with(Default::default);
-    if mem.max_inject_tokens.is_none() {
-        mem.max_inject_tokens = host.max_inject_tokens;
-    }
-    if mem.refresh.is_none() {
-        mem.refresh = host.refresh.clone();
-    } else if let (Some(profile_refresh), Some(host_refresh)) =
-        (mem.refresh.as_mut(), host.refresh.as_ref())
-    {
-        if profile_refresh.enabled.is_none() {
-            profile_refresh.enabled = host_refresh.enabled;
-        }
+    mem.max_inject_tokens = mem.max_inject_tokens.or(host.max_inject_tokens);
+    match (mem.refresh.as_mut(), host.refresh.as_ref()) {
+        (None, Some(hr)) => mem.refresh = Some(hr.clone()),
+        (Some(pr), Some(hr)) => pr.enabled = pr.enabled.or(hr.enabled),
+        _ => {}
     }
 }
 
@@ -1340,10 +1321,8 @@ impl VoiceConfig {
     /// so each tenant remembers their own reply voice on top of the shared
     /// serve-level voice config.
     pub fn with_default_voice_override(mut self, override_voice: Option<&str>) -> Self {
-        if let Some(v) = override_voice {
-            if !v.is_empty() {
-                self.default_voice = v.to_string();
-            }
+        if let Some(v) = override_voice.filter(|v| !v.is_empty()) {
+            self.default_voice = v.to_string();
         }
         self
     }
@@ -1351,10 +1330,8 @@ impl VoiceConfig {
     /// Apply a per-profile TTS route override (`auto`/`local`/`cloud`). Empty /
     /// `None` leaves the serve-level route untouched.
     pub fn with_tts_provider_override(mut self, override_provider: Option<&str>) -> Self {
-        if let Some(p) = override_provider {
-            if !p.is_empty() {
-                self.tts_provider = p.to_string();
-            }
+        if let Some(p) = override_provider.filter(|p| !p.is_empty()) {
+            self.tts_provider = p.to_string();
         }
         self
     }
@@ -1380,18 +1357,13 @@ impl VoiceConfig {
         mut self,
         env_vars: &std::collections::HashMap<String, String>,
     ) -> Self {
-        if let Some(cloud) = self.cloud.as_mut() {
-            if cloud.token.as_deref().unwrap_or("").is_empty() {
-                if let Some(raw) = env_vars.get("VOLC_TTS_TOKEN") {
-                    if let Some(resolved) =
-                        crate::auth::keychain::resolve_value("VOLC_TTS_TOKEN", raw)
-                    {
-                        if !resolved.is_empty() {
-                            cloud.token = Some(resolved);
-                        }
-                    }
-                }
-            }
+        if let Some(cloud) = self.cloud.as_mut()
+            && cloud.token.as_deref().unwrap_or("").is_empty()
+            && let Some(raw) = env_vars.get("VOLC_TTS_TOKEN")
+            && let Some(resolved) = crate::auth::keychain::resolve_value("VOLC_TTS_TOKEN", raw)
+                .filter(|s| !s.is_empty())
+        {
+            cloud.token = Some(resolved);
         }
         self
     }
@@ -1682,31 +1654,26 @@ impl Config {
     /// from the agent's working directory (`cwd`) to support per-profile file
     /// isolation where `cwd` is narrowed to the profile's data directory.
     pub fn plugin_dirs_from_project(project_dir: &Path) -> Vec<PathBuf> {
-        let mut dirs = Vec::new();
-        let local_plugins = project_dir.join("plugins");
-        if local_plugins.exists() {
-            dirs.push(local_plugins);
-        }
-        let local_skills = project_dir.join("skills");
-        if local_skills.exists() {
-            dirs.push(local_skills);
-        }
         // Layered skill dirs
-        let bundled = project_dir.join(octos_agent::bootstrap::BUNDLED_APP_SKILLS_DIR);
-        if bundled.exists() {
-            dirs.push(bundled);
-        }
+        let mut dirs: Vec<PathBuf> = [
+            "plugins",
+            "skills",
+            octos_agent::bootstrap::BUNDLED_APP_SKILLS_DIR,
+        ]
+        .into_iter()
+        .map(|sub| project_dir.join(sub))
+        .filter(|p| p.exists())
+        .collect();
         // Extra dirs from OCTOS_SKILLS_PATH env var (colon-separated)
         if let Ok(extra) = std::env::var("OCTOS_SKILLS_PATH") {
-            for p in extra.split(':') {
-                let p = p.trim();
-                if !p.is_empty() {
-                    let path = PathBuf::from(p);
-                    if path.exists() {
-                        dirs.push(path);
-                    }
-                }
-            }
+            dirs.extend(
+                extra
+                    .split(':')
+                    .map(str::trim)
+                    .filter(|p| !p.is_empty())
+                    .map(PathBuf::from)
+                    .filter(|p| p.exists()),
+            );
         }
         dirs.dedup();
         dirs
@@ -1719,32 +1686,28 @@ impl Config {
 /// processes pick up the policy via env, even when the profile JSON they
 /// load omits the new `plugins` block.
 pub fn merge_env_plugin_policy_pub(config: &mut Config) {
-    merge_env_plugin_policy(config);
-    merge_env_memory_policy(config);
-}
-
-fn parse_env_bool(raw: &str) -> Option<bool> {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "1" | "true" | "yes" | "on" => Some(true),
-        "0" | "false" | "no" | "off" => Some(false),
-        _ => None,
+    if std::env::var("OCTOS_PLUGINS_REQUIRE_SIGNED")
+        .ok()
+        .and_then(|v| parse_env_bool(&v))
+        == Some(true)
+    {
+        config.plugins.require_signed = true;
     }
-}
-
-/// Fill `memory.max_inject_tokens` from `OCTOS_MEMORY_MAX_INJECT_TOKENS`
-/// (set by `ProcessManager` from the host config.json) when the loaded
-/// config leaves it unset. Field-level merge: an explicit value in the
-/// loaded config always wins; the env var only fills the gap, so spawned
-/// gateways inherit the host budget even when their profile JSON omits it
-/// (or serializes an empty `memory: {}` block).
-fn merge_env_memory_policy(config: &mut Config) {
+    // Fill `memory.max_inject_tokens` from `OCTOS_MEMORY_MAX_INJECT_TOKENS`
+    // (set by `ProcessManager` from the host config.json) when the loaded
+    // config leaves it unset. Field-level merge: an explicit value in the
+    // loaded config always wins; the env var only fills the gap, so spawned
+    // gateways inherit the host budget even when their profile JSON omits it
+    // (or serializes an empty `memory: {}` block).
     if config
         .memory
         .as_ref()
         .and_then(|m| m.max_inject_tokens)
         .is_none()
-        && let Ok(v) = std::env::var("OCTOS_MEMORY_MAX_INJECT_TOKENS")
-        && let Ok(n) = v.trim().parse::<usize>()
+        && let Ok(n) = std::env::var("OCTOS_MEMORY_MAX_INJECT_TOKENS")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .ok_or(())
     {
         config
             .memory
@@ -1779,23 +1742,18 @@ fn merge_env_memory_policy(config: &mut Config) {
                     .enabled = Some(on);
             }
             None if !v.trim().is_empty() => {
-                tracing::warn!(
-                    value = %v,
-                    "ignoring unrecognized OCTOS_MEMORY_REFRESH_ENABLED"
-                );
+                tracing::warn!(value = %v, "ignoring unrecognized OCTOS_MEMORY_REFRESH_ENABLED");
             }
             None => {}
         }
     }
 }
 
-fn merge_env_plugin_policy(config: &mut Config) {
-    if std::env::var("OCTOS_PLUGINS_REQUIRE_SIGNED")
-        .ok()
-        .and_then(|v| parse_env_bool(&v))
-        == Some(true)
-    {
-        config.plugins.require_signed = true;
+fn parse_env_bool(raw: &str) -> Option<bool> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => Some(true),
+        "0" | "false" | "no" | "off" => Some(false),
+        _ => None,
     }
 }
 
@@ -1963,10 +1921,6 @@ pub fn write_mutation<F>(path: &Path, mutate: F) -> Result<()>
 where
     F: FnOnce(&mut serde_json::Value) -> Result<()>,
 {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)
-            .wrap_err_with(|| format!("failed to create dir: {}", parent.display()))?;
-    }
     let mut value: serde_json::Value = if path.exists() {
         let body = std::fs::read_to_string(path)
             .wrap_err_with(|| format!("failed to read {}", path.display()))?;
@@ -1977,11 +1931,8 @@ where
     };
     mutate(&mut value)?;
     let body = serde_json::to_string_pretty(&value)?;
-    let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, &body).wrap_err_with(|| format!("failed to write {}", tmp.display()))?;
-    std::fs::rename(&tmp, path)
-        .wrap_err_with(|| format!("failed to rename into {}", path.display()))?;
-    Ok(())
+    crate::config_context::atomic_write_file(path, body.as_bytes(), None)
+        .wrap_err_with(|| format!("failed to write {}", path.display()))
 }
 
 /// Shared 3-tier config discovery matching [`Config::load_resolved`] and
@@ -2136,14 +2087,10 @@ impl Config {
     /// Expand environment variables in config values.
     /// Supports ${VAR_NAME} syntax.
     fn expand_env_vars(&mut self) {
-        if let Some(ref mut base_url) = self.base_url {
-            *base_url = Self::expand_env_var(base_url);
-        }
-        if let Some(ref mut model) = self.model {
-            *model = Self::expand_env_var(model);
-        }
-        if let Some(ref mut provider) = self.provider {
-            *provider = Self::expand_env_var(provider);
+        for field in [&mut self.base_url, &mut self.model, &mut self.provider] {
+            if let Some(val) = field {
+                *val = Self::expand_env_var(val);
+            }
         }
         // Approval rules: expand ${VAR} in authorized_approvers so a
         // deployment can reference `${MATRIX_APPROVER}` etc. Without this the
@@ -2316,14 +2263,14 @@ impl Config {
         // override (e.g. a proxy key) stays exclusive so a missing override
         // never falls back to an unrelated ambient credential.
         let mut candidates = vec![env_var.clone()];
-        if let Some(entry) = octos_llm::registry::lookup(provider) {
-            // Only expand to sibling key vars when the configured var is itself
-            // a declared key name (case-sensitive — see `is_known_key_env`).
-            if entry.is_known_key_env(&env_var) {
-                for k in entry.key_env_names() {
-                    if !candidates.iter().any(|c| c == k) {
-                        candidates.push(k.to_string());
-                    }
+        // Only expand to sibling key vars when the configured var is itself
+        // a declared key name (case-sensitive — see `is_known_key_env`).
+        if let Some(entry) = octos_llm::registry::lookup(provider)
+            && entry.is_known_key_env(&env_var)
+        {
+            for k in entry.key_env_names() {
+                if !candidates.iter().any(|c| c == k) {
+                    candidates.push(k.to_string());
                 }
             }
         }
@@ -2333,10 +2280,8 @@ impl Config {
         //    an explicit tenant or profile key MUST win over global `auth.json`
         //    and host process env so host login tokens cannot silently hijack
         //    tenant billing.
-        for name in &candidates {
-            if let Some(value) = self.lookup_env_var(name) {
-                return Ok(value);
-            }
+        if let Some(value) = candidates.iter().find_map(|name| self.lookup_env_var(name)) {
+            return Ok(value);
         }
 
         // 2. Global auth store (`auth_home/auth.json`) unless bypassed. Auth is
@@ -2350,16 +2295,14 @@ impl Config {
         //    to the host operator's personal `auth.json`.
         let mut auth_store_error: Option<eyre::Report> = None;
         if !self.bypass_auth_store {
-            let auth_home = match auth_home_override {
-                Some(path) => path.to_path_buf(),
-                None => crate::config_context::resolve_config_context(None).auth_home,
-            };
+            let auth_home = auth_home_override.map_or_else(
+                || crate::config_context::resolve_config_context(None).auth_home,
+                Path::to_path_buf,
+            );
             match crate::auth::AuthStore::at(&auth_home) {
                 Ok(store) => {
-                    if let Some(cred) = store.get(provider) {
-                        if !cred.is_expired() {
-                            return Ok(cred.access_token.clone());
-                        }
+                    if let Some(cred) = store.get(provider).filter(|c| !c.is_expired()) {
+                        return Ok(cred.access_token.clone());
                     }
                 }
                 Err(error) => {
@@ -2375,14 +2318,12 @@ impl Config {
 
         // 3. Host process environment variable fallback (skipped when
         //    `bypass_host_env` is set for isolated tenant profiles).
-        if !self.bypass_host_env {
-            for name in &candidates {
-                if let Ok(value) = std::env::var(name) {
-                    if !value.is_empty() {
-                        return Ok(value);
-                    }
-                }
-            }
+        if !self.bypass_host_env
+            && let Some(value) = candidates
+                .iter()
+                .find_map(|name| std::env::var(name).ok().filter(|v| !v.is_empty()))
+        {
+            return Ok(value);
         }
 
         if let Some(error) = auth_store_error {
@@ -2397,38 +2338,32 @@ impl Config {
     }
 
     /// Validate the configuration, returning any warnings.
-    #[allow(clippy::manual_map)]
     pub fn validate(&self) -> Vec<String> {
         let mut warnings = Vec::new();
-
         // Check provider is valid
-        if let Some(ref provider) = self.provider {
-            if provider != "custom" && octos_llm::registry::lookup(provider).is_none() {
-                let valid = octos_llm::registry::all_names();
-                warnings.push(format!(
-                    "Unknown provider '{}'. Valid options: {}",
-                    provider,
-                    valid.join(", ")
-                ));
-            }
+        if let Some(ref provider) = self.provider
+            && provider != "custom"
+            && octos_llm::registry::lookup(provider).is_none()
+        {
+            warnings.push(format!(
+                "Unknown provider '{provider}'. Valid options: {}",
+                octos_llm::registry::all_names().join(", ")
+            ));
         }
-
         // Check model/provider mismatch
-        if let (Some(provider), Some(model)) = (&self.provider, &self.model) {
-            if !is_valid_model_for_provider(provider, model) {
-                warnings.push(format!(
-                    "Model '{model}' may not be valid for provider '{provider}'. Check provider docs."
-                ));
-            }
+        if let (Some(provider), Some(model)) = (&self.provider, &self.model)
+            && !is_valid_model_for_provider(provider, model)
+        {
+            warnings.push(format!(
+                "Model '{model}' may not be valid for provider '{provider}'. Check provider docs."
+            ));
         }
-
         // Check base_url format
-        if let Some(ref url) = self.base_url {
-            if !(url.starts_with("http://") || url.starts_with("https://")) || url.contains(' ') {
-                warnings.push(format!("base_url '{url}' is not a valid URL"));
-            }
+        if let Some(ref url) = self.base_url
+            && (!(url.starts_with("http://") || url.starts_with("https://")) || url.contains(' '))
+        {
+            warnings.push(format!("base_url '{url}' is not a valid URL"));
         }
-
         // Check gateway config
         if let Some(ref gw) = self.gateway {
             const VALID_CHANNELS: &[&str] = &[
@@ -2456,32 +2391,25 @@ impl Config {
                 ));
             }
         }
-
         // Check build_cache section floors (peer/verify slot caps >= 1,
         // stale window >= 1). Warnings, not errors: a bad value still gets
         // a working (default-clamped) pool.
         if let Some(ref bc) = self.build_cache {
-            for warning in bc.validate() {
-                warnings.push(warning);
-            }
+            warnings.extend(bc.validate());
         }
-
         // Check API key is set
-        let provider = match self.provider.as_deref() {
-            Some(p) => p,
-            None => {
-                warnings.push(
-                    "No provider configured. Run 'octos init' to set up your LLM provider."
-                        .to_string(),
-                );
-                return warnings;
-            }
+        let Some(provider) = self.provider.as_deref() else {
+            warnings.push(
+                "No provider configured. Run 'octos init' to set up your LLM provider.".to_string(),
+            );
+            return warnings;
         };
         if self.get_api_key(provider).is_err() {
-            let env_var = self.effective_env_var(provider);
-            warnings.push(format!("{env_var} environment variable not set"));
+            warnings.push(format!(
+                "{} environment variable not set",
+                self.effective_env_var(provider)
+            ));
         }
-
         warnings
     }
 }

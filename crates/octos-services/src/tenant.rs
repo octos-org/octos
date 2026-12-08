@@ -102,27 +102,17 @@ impl TenantStore {
             Err(e) => return Err(e).wrap_err("failed to read tenants directory"),
         };
         for entry in entries {
-            let entry = entry?;
-            let path = entry.path();
-            if path.extension().is_some_and(|ext| ext == "json") {
-                match std::fs::read_to_string(&path) {
-                    Ok(content) => match serde_json::from_str::<TenantConfig>(&content) {
-                        Ok(tenant) => tenants.push(tenant),
-                        Err(e) => {
-                            tracing::warn!(
-                                path = %path.display(),
-                                error = %e,
-                                "skipping invalid tenant"
-                            );
-                        }
-                    },
-                    Err(e) => {
-                        tracing::warn!(
-                            path = %path.display(),
-                            error = %e,
-                            "failed to read tenant file"
-                        );
-                    }
+            let path = entry?.path();
+            if path.extension().is_none_or(|ext| ext != "json") {
+                continue;
+            }
+            match std::fs::read_to_string(&path)
+                .map_err(eyre::Report::from)
+                .and_then(|c| serde_json::from_str::<TenantConfig>(&c).map_err(eyre::Report::from))
+            {
+                Ok(tenant) => tenants.push(tenant),
+                Err(e) => {
+                    tracing::warn!(path = %path.display(), error = %e, "skipping unreadable/invalid tenant")
                 }
             }
         }
@@ -144,31 +134,16 @@ impl TenantStore {
         Ok(Some(tenant))
     }
 
-    /// Save a tenant (create or update). Uses atomic write-then-rename.
+    /// Save a tenant (create or update). Uses atomic write-then-rename with mode 0600.
     pub fn save(&self, tenant: &TenantConfig) -> Result<()> {
         validate_tenant_id(&tenant.id)?;
         let path = self.tenant_path(&tenant.id);
-        let tmp_path = path.with_extension("json.tmp");
         let content =
             serde_json::to_string_pretty(tenant).wrap_err("failed to serialize tenant")?;
-
-        // Write to temp file then rename for crash safety
-        std::fs::write(&tmp_path, &content)
-            .wrap_err_with(|| format!("failed to write tenant: {}", tmp_path.display()))?;
-        std::fs::rename(&tmp_path, &path)
-            .wrap_err_with(|| format!("failed to rename tenant: {}", path.display()))?;
-
+        // Write to temp file then rename for crash safety.
         // Restrict file permissions to owner-only (mode 0600) — contains tenant auth metadata
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            if let Err(e) = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
-            {
-                tracing::warn!(path = %path.display(), error = %e, "failed to set tenant file permissions");
-            }
-        }
-
-        Ok(())
+        crate::config_context::atomic_write_file(&path, content.as_bytes(), Some(0o600))
+            .wrap_err_with(|| format!("failed to save tenant: {}", path.display()))
     }
 
     /// Delete a tenant by ID.
@@ -184,19 +159,15 @@ impl TenantStore {
 
     /// Allocate the next available SSH port from the pool.
     pub fn next_ssh_port(&self) -> Result<u16> {
-        let tenants = self.list()?;
-        let used: std::collections::HashSet<u16> = tenants.iter().map(|t| t.ssh_port).collect();
-        for port in SSH_PORT_START..=SSH_PORT_END {
-            if !used.contains(&port) {
-                return Ok(port);
-            }
-        }
-        bail!("SSH port pool exhausted ({SSH_PORT_START}–{SSH_PORT_END})")
+        let used: std::collections::HashSet<u16> =
+            self.list()?.iter().map(|t| t.ssh_port).collect();
+        (SSH_PORT_START..=SSH_PORT_END)
+            .find(|p| !used.contains(p))
+            .ok_or_else(|| eyre::eyre!("SSH port pool exhausted ({SSH_PORT_START}–{SSH_PORT_END})"))
     }
     /// Find a tenant by assigned subdomain.
     pub fn find_by_subdomain(&self, subdomain: &str) -> Result<Option<TenantConfig>> {
-        let all = self.list()?;
-        Ok(all.into_iter().find(|t| t.subdomain == subdomain))
+        Ok(self.list()?.into_iter().find(|t| t.subdomain == subdomain))
     }
     /// Find tenant(s) belonging to a user.
     ///
@@ -204,8 +175,8 @@ impl TenantStore {
     /// email, etc.) to handle legacy tenants that stored the full email
     /// address instead of the user ID slug.
     pub fn find_by_owner(&self, identifiers: &[&str]) -> Result<Vec<TenantConfig>> {
-        let all = self.list()?;
-        Ok(all
+        Ok(self
+            .list()?
             .into_iter()
             .filter(|t| !t.owner.is_empty() && identifiers.iter().any(|id| t.owner == *id))
             .collect())

@@ -104,24 +104,30 @@ pub fn backend_name() -> &'static str {
     }
 }
 
+macro_rules! dispatch_secret_store {
+    ($test_expr:expr, $macos_expr:expr, $linux_expr:expr, $other_expr:expr) => {{
+        #[cfg(any(test, feature = "test-util"))]
+        if test_store::root().is_some() {
+            return $test_expr;
+        }
+        #[cfg(target_os = "macos")]
+        {
+            $macos_expr
+        }
+        #[cfg(target_os = "linux")]
+        {
+            $linux_expr
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        {
+            $other_expr
+        }
+    }};
+}
+
 /// Whether a secret-store backend exists on this platform.
 pub fn is_available() -> bool {
-    #[cfg(any(test, feature = "test-util"))]
-    if test_store::root().is_some() {
-        return true;
-    }
-    #[cfg(target_os = "macos")]
-    {
-        true
-    }
-    #[cfg(target_os = "linux")]
-    {
-        linux_file::is_available()
-    }
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-    {
-        false
-    }
+    dispatch_secret_store!(true, true, linux_file::is_available(), false)
 }
 
 /// Explicit error for platforms with no secret-store backend (#2234).
@@ -144,47 +150,26 @@ fn unsupported_store_error(op: &str) -> eyre::Report {
 ///
 /// No-op on Linux (the file store has no lock); unsupported elsewhere.
 pub fn unlock(password: &str) -> Result<()> {
-    #[cfg(any(test, feature = "test-util"))]
-    if test_store::root().is_some() {
-        return Ok(());
-    }
-    #[cfg(target_os = "macos")]
-    {
-        macos_unlock(password)
-    }
-    #[cfg(target_os = "linux")]
-    {
-        // The file-backed store is always usable when the home dir resolves;
-        // there is no keychain lock to open.
-        let _ = password;
-        Ok(())
-    }
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-    {
-        let _ = password;
+    // The file-backed store is always usable when the home dir resolves;
+    // there is no keychain lock to open.
+    let _ = password;
+    dispatch_secret_store!(
+        Ok(()),
+        macos_unlock(password),
+        Ok(()),
         Err(unsupported_store_error("unlock"))
-    }
+    )
 }
 
 /// Store a secret in the platform secret store.
 pub fn set_secret(name: &str, secret: &str) -> Result<()> {
-    #[cfg(any(test, feature = "test-util"))]
-    if test_store::root().is_some() {
-        return test_store::set_secret(name, secret);
-    }
-    #[cfg(target_os = "macos")]
-    {
-        macos_set_secret(name, secret)
-    }
-    #[cfg(target_os = "linux")]
-    {
-        linux_file::set_secret(name, secret)
-    }
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-    {
-        let _ = (name, secret);
+    let _ = (name, secret);
+    dispatch_secret_store!(
+        test_store::set_secret(name, secret),
+        macos_set_secret(name, secret),
+        linux_file::set_secret(name, secret),
         Err(unsupported_store_error("set_secret"))
-    }
+    )
 }
 
 /// Retrieve a secret from the platform secret store.
@@ -192,66 +177,36 @@ pub fn set_secret(name: &str, secret: &str) -> Result<()> {
 /// Returns `Ok(Some(secret))` on success, `Ok(None)` if not found,
 /// or `Err` on unexpected failures (keychain locked, etc.).
 pub fn get_secret(name: &str) -> Result<Option<String>> {
-    #[cfg(any(test, feature = "test-util"))]
-    if test_store::root().is_some() {
-        return test_store::get_secret(name);
-    }
-    #[cfg(target_os = "macos")]
-    {
-        macos_get_secret(name)
-    }
-    #[cfg(target_os = "linux")]
-    {
-        linux_file::get_secret(name)
-    }
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-    {
-        let _ = name;
+    let _ = name;
+    dispatch_secret_store!(
+        test_store::get_secret(name),
+        macos_get_secret(name),
+        linux_file::get_secret(name),
         Err(unsupported_store_error("get_secret"))
-    }
+    )
 }
 
 /// Delete a secret from the platform secret store.
 ///
 /// Returns `Ok(true)` if deleted, `Ok(false)` if not found.
 pub fn delete_secret(name: &str) -> Result<bool> {
-    #[cfg(any(test, feature = "test-util"))]
-    if test_store::root().is_some() {
-        return test_store::delete_secret(name);
-    }
-    #[cfg(target_os = "macos")]
-    {
-        macos_delete_secret(name)
-    }
-    #[cfg(target_os = "linux")]
-    {
-        linux_file::delete_secret(name)
-    }
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-    {
-        let _ = name;
+    let _ = name;
+    dispatch_secret_store!(
+        test_store::delete_secret(name),
+        macos_delete_secret(name),
+        linux_file::delete_secret(name),
         Err(unsupported_store_error("delete_secret"))
-    }
+    )
 }
 
 /// Check if the secret store is accessible (unlocked / usable).
 pub fn is_accessible() -> bool {
-    #[cfg(any(test, feature = "test-util"))]
-    if test_store::root().is_some() {
-        return test_store::is_accessible();
-    }
-    #[cfg(target_os = "macos")]
-    {
-        macos_is_accessible()
-    }
-    #[cfg(target_os = "linux")]
-    {
-        linux_file::is_accessible()
-    }
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-    {
+    dispatch_secret_store!(
+        test_store::is_accessible(),
+        macos_is_accessible(),
+        linux_file::is_accessible(),
         false
-    }
+    )
 }
 
 // ── Linux file-backed store ────────────────────────────────────────────────
@@ -434,7 +389,6 @@ pub(crate) mod linux_file {
 /// Explicit, thread-local test backend on EVERY host; never a no-op that falls
 /// through to the login Keychain. Keep the tempdir alive until the guard drops.
 #[cfg(any(test, feature = "test-util"))]
-#[cfg(any(test, feature = "test-util"))]
 mod test_store {
     use std::path::PathBuf;
 
@@ -494,6 +448,11 @@ mod test_store {
     }
 }
 
+#[cfg(target_os = "macos")]
+fn run_security(args: &[&str]) -> std::io::Result<std::process::Output> {
+    std::process::Command::new("security").args(args).output()
+}
+
 /// Unlock the login keychain so subsequent operations succeed from SSH.
 ///
 /// Also disables auto-lock so the keychain stays unlocked until reboot.
@@ -501,22 +460,15 @@ mod test_store {
 fn macos_unlock(password: &str) -> Result<()> {
     let home = std::env::var("HOME").unwrap_or_default();
     let keychain_path = format!("{home}/Library/Keychains/login.keychain-db");
-
-    let out = std::process::Command::new("security")
-        .args(["unlock-keychain", "-p", password, &keychain_path])
-        .output()
+    let out = run_security(&["unlock-keychain", "-p", password, &keychain_path])
         .wrap_err("failed to run security unlock-keychain")?;
-
-    if !out.status.success() {
-        let err = String::from_utf8_lossy(&out.stderr);
-        eyre::bail!("failed to unlock keychain: {err}");
-    }
-
+    eyre::ensure!(
+        out.status.success(),
+        "failed to unlock keychain: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     // Disable auto-lock so it stays unlocked until reboot
-    let _ = std::process::Command::new("security")
-        .args(["set-keychain-settings", &keychain_path])
-        .output();
-
+    let _ = run_security(&["set-keychain-settings", &keychain_path]);
     Ok(())
 }
 
@@ -531,23 +483,21 @@ fn macos_set_secret(name: &str, secret: &str) -> Result<()> {
     macos_delete_secret(name)?;
 
     // Add new entry
-    let out = std::process::Command::new("security")
-        .args([
-            "add-generic-password",
-            "-s",
-            SERVICE,
-            "-a",
-            name,
-            "-w",
-            secret,
-        ])
-        .output()
-        .wrap_err("failed to run security add-generic-password")?;
-
-    if !out.status.success() {
-        let err = String::from_utf8_lossy(&out.stderr);
-        eyre::bail!("failed to store {name} in keychain: {err}");
-    }
+    let out = run_security(&[
+        "add-generic-password",
+        "-s",
+        SERVICE,
+        "-a",
+        name,
+        "-w",
+        secret,
+    ])
+    .wrap_err("failed to run security add-generic-password")?;
+    eyre::ensure!(
+        out.status.success(),
+        "failed to store {name} in keychain: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     Ok(())
 }
 
@@ -589,17 +539,14 @@ fn macos_get_secret(name: &str) -> Result<Option<String>> {
     let name_owned = name.to_string();
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
-        let out = std::process::Command::new("security")
-            .args([
-                "find-generic-password",
-                "-s",
-                SERVICE,
-                "-a",
-                &name_owned,
-                "-w",
-            ])
-            .output();
-        let _ = tx.send(out);
+        let _ = tx.send(run_security(&[
+            "find-generic-password",
+            "-s",
+            SERVICE,
+            "-a",
+            &name_owned,
+            "-w",
+        ]));
     });
 
     match rx.recv_timeout(std::time::Duration::from_secs(3)) {
@@ -638,9 +585,7 @@ fn macos_get_secret(name: &str) -> Result<Option<String>> {
 fn macos_delete_secret(name: &str) -> Result<bool> {
     let mut deleted = false;
     loop {
-        let out = std::process::Command::new("security")
-            .args(["delete-generic-password", "-s", SERVICE, "-a", name])
-            .output()
+        let out = run_security(&["delete-generic-password", "-s", SERVICE, "-a", name])
             .wrap_err("failed to run security delete-generic-password")?;
         if out.status.success() {
             deleted = true;
@@ -660,37 +605,28 @@ fn macos_delete_secret(name: &str) -> Result<bool> {
 #[cfg(target_os = "macos")]
 fn macos_is_accessible() -> bool {
     // Try to add and immediately delete a test entry
-    let out = std::process::Command::new("security")
-        .args([
-            "add-generic-password",
-            "-s",
-            "octos-access-test",
-            "-a",
-            "test",
-            "-w",
-            "test",
-        ])
-        .output();
-
-    match out {
+    match run_security(&[
+        "add-generic-password",
+        "-s",
+        "octos-access-test",
+        "-a",
+        "test",
+        "-w",
+        "test",
+    ]) {
         Ok(o) if o.status.success() => {
             // Clean up
-            let _ = std::process::Command::new("security")
-                .args([
-                    "delete-generic-password",
-                    "-s",
-                    "octos-access-test",
-                    "-a",
-                    "test",
-                ])
-                .output();
+            let _ = run_security(&[
+                "delete-generic-password",
+                "-s",
+                "octos-access-test",
+                "-a",
+                "test",
+            ]);
             true
         }
-        Ok(o) => {
-            let err = String::from_utf8_lossy(&o.stderr);
-            // "already exists" also means accessible
-            err.contains("already exists")
-        }
+        // "already exists" also means accessible
+        Ok(o) => String::from_utf8_lossy(&o.stderr).contains("already exists"),
         Err(_) => false,
     }
 }
@@ -734,13 +670,10 @@ pub fn resolve_value(name: &str, value: &str) -> Option<String> {
 /// Returns a new `HashMap` with real secrets substituted in.
 /// Entries that fail to resolve are omitted (logged as warnings).
 pub fn resolve_env_vars(env_vars: &HashMap<String, String>) -> HashMap<String, String> {
-    let mut resolved = HashMap::with_capacity(env_vars.len());
-    for (key, value) in env_vars {
-        if let Some(real_value) = resolve_value(key, value) {
-            resolved.insert(key.clone(), real_value);
-        }
-    }
-    resolved
+    env_vars
+        .iter()
+        .filter_map(|(k, v)| resolve_value(k, v).map(|rv| (k.clone(), rv)))
+        .collect()
 }
 
 #[cfg(any(test, feature = "test-util"))]
