@@ -284,7 +284,7 @@ pub(super) fn with_voice_mode_instructions(prompt: &str) -> String {
 pub(super) async fn synthesize_whole_reply(
     reply: &str,
     session_runtime: &crate::runtime::SessionRuntime,
-    ledger: &UiProtocolLedger,
+    ledger: &Arc<UiProtocolLedger>,
     session_id: &SessionKey,
     turn_id: &TurnId,
 ) {
