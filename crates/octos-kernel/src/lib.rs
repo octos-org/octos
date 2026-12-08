@@ -8,7 +8,7 @@
 //! [`Tool`], [`Hook`] and [`Extension`].
 //!
 //! The loop talks to the model through [`Model`]. With the `llm` feature,
-//! [`LlmModel`] runs it on any `octos_llm` provider; without it the crate
+//! `LlmModel` runs it on any `octos_llm` provider; without it the crate
 //! depends on `octos-core` only and the caller implements [`Model`].
 
 mod agent;
