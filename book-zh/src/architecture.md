@@ -1000,7 +1000,7 @@ JSON 持久化位于 `.octos/cron.json`。
 
 每 5 秒轮询。通过文件内容的 SHA-256 哈希比较。
 
-**可热重载**：system_prompt、max_history（实时生效）。
+**可热重载**：system_prompt（实时生效）。
 
 **需要重启**：provider、model、base_url、api_key_env、sandbox、mcp_servers、hooks、gateway.queue_mode、channels。
 
