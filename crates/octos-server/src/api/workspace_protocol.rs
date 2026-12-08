@@ -397,14 +397,27 @@ pub fn session_ref_catalog(
     global: Vec<SessionInfo>,
     busy_sessions: HashSet<SessionKey>,
     params: SessionListParams,
+    caller_connection: u64,
 ) -> Result<SessionListResult, octos_ui_protocol::ui_protocol::RpcError> {
-    let (workspaces, records) = session_ref_records(
+    let (workspaces, mut records) = session_ref_records(
         state,
         profile_id,
         global,
         &busy_sessions,
         params.workspace_id.as_deref(),
     )?;
+    // Issue #3494: a registered host peer's ref (title included) is visible
+    // only to its current host connection — the same rule as open/hydrate/
+    // messages_page. Non-peer records are untouched.
+    records.retain(|record| {
+        let session = SessionKey(record.session_id.clone());
+        match super::ui_protocol_transport::rpc_turn::persisted_host_session_controller(
+            state, &session,
+        ) {
+            Some(Some(host)) => host == caller_connection,
+            _ => true,
+        }
+    });
     let limit = params.limit.unwrap_or(50).clamp(1, 100) as usize;
     let (page, next_cursor) =
         super::workspace_registry::catalog_page(&records, params.cursor.as_deref(), limit)?;

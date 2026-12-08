@@ -293,7 +293,7 @@ mod rpc_session;
 #[path = "oup/rpc_skills.rs"]
 mod rpc_skills;
 #[path = "oup/rpc_turn.rs"]
-mod rpc_turn;
+pub(crate) mod rpc_turn;
 #[path = "oup/turn_helpers.rs"]
 mod turn_helpers;
 #[path = "oup/turn_review.rs"]
