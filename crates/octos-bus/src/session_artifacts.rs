@@ -451,77 +451,6 @@ fn next_seq(manifest: &mut DeliveredManifest) -> std::io::Result<u64> {
     Ok(seq)
 }
 
-fn is_delivered_file(data_dir: &Path, path: &Path) -> bool {
-    let Ok(metadata) = std::fs::symlink_metadata(path) else {
-        return false;
-    };
-    if !metadata.is_file() || metadata.file_type().is_symlink() {
-        return false;
-    }
-    manifest_key(data_dir, path)
-        .and_then(|key| delivered_key_parts(&key))
-        .is_ok()
-}
-
-fn scan_legacy(
-    data_dir: &Path,
-    directory: &Path,
-    found: &mut Vec<(std::time::SystemTime, String)>,
-) -> std::io::Result<()> {
-    let metadata = match std::fs::symlink_metadata(directory) {
-        Ok(metadata) => metadata,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(error),
-    };
-    if !metadata.is_dir() || metadata.file_type().is_symlink() {
-        return Ok(());
-    }
-    let Ok(relative) = directory.strip_prefix(data_dir) else {
-        return Ok(());
-    };
-    let components: Vec<_> = relative
-        .components()
-        .map(|component| component.as_os_str().to_string_lossy())
-        .collect();
-    let allowed = match components.len() {
-        1 | 2 => components[0] == "users",
-        3 => components[0] == "users" && components[2] == "workspace",
-        4 => {
-            components[0] == "users"
-                && components[2] == "workspace"
-                && components[3] == ".artifacts"
-        }
-        5 | 6 => {
-            components[0] == "users"
-                && components[2] == "workspace"
-                && components[3] == ".artifacts"
-                && components[4] == "delivered"
-        }
-        _ => false,
-    };
-    if !allowed {
-        return Ok(());
-    }
-    for entry in std::fs::read_dir(directory)? {
-        let path = entry?.path();
-        let metadata = std::fs::symlink_metadata(&path)?;
-        if metadata.file_type().is_symlink() {
-            continue;
-        }
-        if metadata.is_dir() {
-            scan_legacy(data_dir, &path, found)?;
-        } else if is_delivered_file(data_dir, &path) {
-            found.push((
-                metadata
-                    .modified()
-                    .unwrap_or(std::time::SystemTime::UNIX_EPOCH),
-                manifest_key(data_dir, &path)?,
-            ));
-        }
-    }
-    Ok(())
-}
-
 fn reconcile_manifest(data_dir: &Path, manifest: &mut DeliveredManifest) -> std::io::Result<bool> {
     let mut changed = false;
     let keys: Vec<String> = manifest.entries.keys().cloned().collect();
@@ -563,37 +492,6 @@ fn reconcile_manifest(data_dir: &Path, manifest: &mut DeliveredManifest) -> std:
                 Err(error) => return Err(error),
             },
             (DeliveredState::Evicted, None) => {}
-        }
-    }
-
-    // Legacy adoption is a one-time upgrade step. Once the manifest exists,
-    // avoid recursively scanning the whole profile on every download.
-    if !manifest_path(data_dir).exists() {
-        let mut legacy = Vec::new();
-        scan_legacy(data_dir, &data_dir.join("users"), &mut legacy)?;
-        legacy.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-        for (_, key) in legacy {
-            if manifest.entries.contains_key(&key) {
-                continue;
-            }
-            let (size_bytes, modified_unix_ms) = match retained_file_metadata(data_dir, &key) {
-                Ok(fingerprint) => fingerprint,
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(error) => return Err(error),
-            };
-            let last_used_seq = next_seq(manifest)?;
-            manifest.entries.insert(
-                key,
-                DeliveredEntry {
-                    state: DeliveredState::Present,
-                    size_bytes,
-                    last_used_seq,
-                    message_id: None,
-                    modified_unix_ms,
-                    write_in_progress: false,
-                },
-            );
-            changed = true;
         }
     }
     Ok(changed)

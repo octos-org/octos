@@ -22,11 +22,11 @@
 //!    enter the context are the FORMATTED bytes, and that is what this budget
 //!    counts (the execution loop's cap counts `String::len()` of the same
 //!    string).
-//! 2. That loop cap — `octos_core::tool_output_limit("read_file")` = 50,000 —
+//! 2. That loop cap — `octos_core::tool_output_limit("read_file")` = 24,000 —
 //!    is a blind head/tail backstop (#2124). The whole point of an advising
 //!    window is that the tool's own cut is the ONLY cut, so the window plus
-//!    its footer must provably fit under the loop cap. 50 * 1024 = 51,200
-//!    does not. 48 KiB (49,152) plus a [`FOOTER_RESERVE`]-byte footer does.
+//!    its footer must provably fit under the loop cap. 23 KiB (23,552) plus
+//!    a [`FOOTER_RESERVE`]-byte footer does.
 //!
 //! A tripwire test pins `WINDOW_MAX_BYTES + FOOTER_RESERVE <=
 //! tool_output_limit("read_file")` so lowering the loop budget cannot
@@ -40,8 +40,8 @@
 //!
 //! pi's answer to a line larger than the window is a `sed | head -c` shell
 //! fallback. That is self-defeating under OUR constraints, twice over: the
-//! shell tool's own output cap is 30,000 bytes
-//! (`octos_core::tool_output_limit("shell")`), so the advised `head -c 49152`
+//! shell tool's own output cap is 16,000 bytes
+//! (`octos_core::tool_output_limit("shell")`), so the advised `head -c 23552`
 //! can never arrive intact; and the loop sanitizer redacts exactly the
 //! content giant lines are made of (base64 data URIs, long hex —
 //! `sanitize.rs`), so what survives the cap is then redacted. Hence the
@@ -125,10 +125,10 @@ pub(crate) const WINDOW_MAX_LINES: usize = 2000;
 
 /// Byte half of the armed window, counted on FORMATTED output bytes.
 ///
-/// 48 KiB, not pi's 50 KiB — see the module docs: the window plus its footer
-/// must provably fit under the execution loop's 50,000-byte `read_file` cap
+/// 23 KiB, not pi's 50 KiB — see the module docs: the window plus its footer
+/// must provably fit under the execution loop's 24,000-byte `read_file` cap
 /// so the blind backstop (#2124) can never fire on an armed read.
-pub(crate) const WINDOW_MAX_BYTES: usize = 48 * 1024;
+pub(crate) const WINDOW_MAX_BYTES: usize = 23 * 1024;
 
 /// Bytes reserved above [`WINDOW_MAX_BYTES`] for the window footer.
 pub(crate) const FOOTER_RESERVE: usize = 400;

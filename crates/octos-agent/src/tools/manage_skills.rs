@@ -51,7 +51,7 @@ impl Tool for ManageSkillsTool {
     }
 
     fn description(&self) -> &str {
-        "Manage agent skills: list installed, install from GitHub (user/repo or user/repo/skill-name), update installed skills, remove by name, or search the skill registry. Install checks versions — if already installed and up to date, it reports the version. Use update to force-reinstall from the source repo."
+        "Manage agent skills: list installed, install from GitHub (user/repo or user/repo/skill-name), update installed skills, remove by name, or search the skill registry. Install checks versions — if already installed and up to date, it reports the version. Use update to force-reinstall from the source repo. Always manage skills through this tool, never via shell commands."
     }
 
     fn tags(&self) -> &[&str] {

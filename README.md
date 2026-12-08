@@ -434,7 +434,7 @@ Follow one Calendar request through admission, Tokio tasks, a host tool and its 
 - [Harness developer interface](docs/OCTOS_HARNESS_DEVELOPER_INTERFACE.md)
 - [Artifact and workflow integration guide](docs/OCTOS_HARNESS_DEVELOPER_GUIDE.md)
 - [Harness compatibility and versioning](docs/OCTOS_HARNESS_ABI_VERSIONING.md)
-- [Progress feedback and opt-in periodic reflection](docs/event-driven-reflection.md)
+- [Progress feedback from tool results](docs/event-driven-reflection.md)
 - [Running from source with live patching (experimental)](docs/JIT_DEV_MODE.md)
 - [Documentation site](https://octos-org.github.io/octos/)
 

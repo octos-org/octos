@@ -49,7 +49,6 @@ impl ChannelContext {
 pub struct MessageTool {
     out_tx: mpsc::Sender<OutboundMessage>,
     ctx: ChannelContext,
-    allowed_targets: Vec<(String, String)>,
 }
 
 impl MessageTool {
@@ -57,7 +56,6 @@ impl MessageTool {
         Self {
             out_tx,
             ctx: ChannelContext::new(),
-            allowed_targets: Vec::new(),
         }
     }
 
@@ -70,14 +68,7 @@ impl MessageTool {
         Self {
             out_tx,
             ctx: ChannelContext::with_context(channel, chat_id),
-            allowed_targets: Vec::new(),
         }
-    }
-
-    /// Explicitly authorize additional `(channel, chat_id)` targets beyond the bound conversation.
-    pub fn with_allowed_targets(mut self, targets: Vec<(String, String)>) -> Self {
-        self.allowed_targets = targets;
-        self
     }
 
     /// Update the default channel/chat_id context (called per inbound message).
@@ -156,23 +147,17 @@ impl Tool for MessageTool {
             return Ok(ToolResult::fail("Error: No target channel/chat specified."));
         }
 
-        let is_explicitly_allowed = self
-            .allowed_targets
-            .iter()
-            .any(|(c, id)| c == &channel && id == &chat_id);
-        if !is_explicitly_allowed {
-            for (field, requested, bound) in [
-                ("channel", &explicit_channel, &bound_channel),
-                ("chat_id", &explicit_chat_id, &bound_chat_id),
-            ] {
-                if let Some(req) = requested
-                    && !bound.is_empty()
-                    && req != bound
-                {
-                    return Ok(ToolResult::fail(format!(
-                        "Error: message {field} must match the current conversation ({bound}), not {req}"
-                    )));
-                }
+        for (field, requested, bound) in [
+            ("channel", &explicit_channel, &bound_channel),
+            ("chat_id", &explicit_chat_id, &bound_chat_id),
+        ] {
+            if let Some(req) = requested
+                && !bound.is_empty()
+                && req != bound
+            {
+                return Ok(ToolResult::fail(format!(
+                    "Error: message {field} must match the current conversation ({bound}), not {req}"
+                )));
             }
         }
 

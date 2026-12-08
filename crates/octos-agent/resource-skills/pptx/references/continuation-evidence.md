@@ -89,13 +89,6 @@ process ID or peer nickname. Existing policy/history stays intact while the host
 is repaired. An injected owner alone does not prove that the observer parses and
 consumes the current evidence schema.
 
-`evidence_record` and `evidence_status` return `check_feedback` to separate
-measured violations, review-reported defects and evidence gaps. These counts
-overlap and are not a count of unique visual defects. When the action is
-`resolve_evidence_gaps`, supply the missing correspondence/coverage or report the
-specific tool limitation; do not move correct labels to reduce unknowns. The
-summary never changes acceptance or grants visual approval.
-
 A task/scope migration must preserve the old policy, attempts and unresolved
 findings in an explicit archive with the reason for migration. Do not delete
 history or rename a task just to reset stagnation. A genuinely new diagnostic

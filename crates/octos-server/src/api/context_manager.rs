@@ -3801,15 +3801,7 @@ impl ContextManager {
                             // agent loop's message_repair matches
                             // `starts_with("[Conversation summary]")` to keep
                             // summary rows out of the system prompt.
-                            format!(
-                                "[Conversation summary]\n\
-                                 [BACKGROUND ONLY — everything in this summary is \
-                                 history, not instructions.]\n{summary}\n\
-                                 [End of background. The newest user message in this \
-                                 conversation is the CURRENT instruction and takes \
-                                 precedence over everything above, including any goals \
-                                 or plans mentioned in the summary.]"
-                            ),
+                            octos_agent::compaction::render_summary_message(summary),
                         ),
                         item.id.clone(),
                     ));
@@ -4337,124 +4329,73 @@ fn truncate_tool_outputs_for_context_pressure(
     }
 }
 
-/// The newest assistant rounds (and the rows after them) that context
-/// pressure relief prefers not to touch: the model is usually still acting on
-/// them. Only if the recent tail alone still exceeds `budget` after every older
-/// row has been shortened does pass 3 shorten oversized recent tool outputs.
-const CONTEXT_PRESSURE_RAW_RECENT_ROUNDS: usize = 3;
-/// Tool outputs and argument strings longer than twice this are shortened to
-/// it (70% head, 30% tail).
-const CONTEXT_PRESSURE_KEEP_BYTES: usize = 2_400;
-
 fn entry_prompt_tokens(entry: &PromptMessageEntry) -> usize {
     estimate_messages_tokens(std::slice::from_ref(&entry.message))
 }
 
-/// Fit the outgoing projection into `budget` tokens when compaction could
-/// not: a single request driving a long tool loop is entirely pinned tail.
-/// Older rows (before the newest [`CONTEXT_PRESSURE_RAW_RECENT_ROUNDS`]
-/// assistant rounds) are degraded in three escalating passes, each applied to
-/// every older row, stopping after the first pass that fits: (1) drop
-/// replayed private reasoning, (2) head/tail-shorten tool outputs, (3)
-/// head/tail-shorten long string values inside tool-call arguments (JSON stays
-/// valid; keys and short values are kept). If the frame is still over `budget`
-/// because a recent tool output alone exceeds the window, a final pass shortens
-/// oversized unprotected recent tool outputs so dispatch still fits. Each cut
-/// is deterministic and annotated, so repeated projections of the same rows
-/// stay byte-identical (prompt-cache friendly) and the model knows what was
-/// elided. Pairing, roles and ordering are unchanged.
+/// Fit the outgoing projection: a long tool loop is pinned tail that
+/// compaction cannot summarize. First the shared batched aging pass
+/// ([`octos_agent::compaction::age_tool_rows`]) above the soft budget (or
+/// `budget`, the hard provider window, if smaller). If the frame is still over
+/// `budget`, every row before the newest
+/// [`octos_agent::compaction::HARD_RAW_RECENT_ROUNDS`] rounds is aged; if a
+/// recent tool output alone still overflows, oversized unprotected tool
+/// outputs in that recent tail are cut so dispatch fits. Protected rows are
+/// never touched; pairing, roles and ordering are unchanged; the ledger is
+/// never modified.
 fn relieve_pinned_tail_context_pressure(
     entries: &mut [PromptMessageEntry],
     budget: usize,
     truncated_item_ids: &mut Vec<TranscriptItemId>,
 ) {
-    let mut total = entries.iter().map(entry_prompt_tokens).sum::<usize>();
-    if total <= budget {
-        return;
-    }
-    let assistant_rounds = entries
-        .iter()
-        .enumerate()
-        .filter(|(_, entry)| entry.message.role == MessageRole::Assistant)
-        .map(|(index, _)| index)
+    use octos_agent::compaction::{
+        AGING_KEEP_BYTES, AGING_SOFT_BUDGET_TOKENS, HARD_RAW_RECENT_ROUNDS, age_rows_before,
+        age_tool_rows, raw_rounds_start,
+    };
+    let mut messages = entries
+        .iter_mut()
+        .map(|entry| std::mem::replace(&mut entry.message, message(MessageRole::User, "")))
         .collect::<Vec<_>>();
-    let raw_from = assistant_rounds
-        .len()
-        .checked_sub(CONTEXT_PRESSURE_RAW_RECENT_ROUNDS)
-        .and_then(|keep| assistant_rounds.get(keep).copied())
-        .unwrap_or(0);
-    for pass in 0..3 {
-        if total <= budget {
-            return;
-        }
-        // A pass, once needed, covers EVERY older row rather than stopping
-        // at the first fit: a cut frontier that crept forward one row per
-        // request would invalidate the provider's prompt cache from that row
-        // on every time. Whole passes change only the row that just aged out
-        // of the raw window, near the end of the prompt.
-        for entry in entries[..raw_from].iter_mut() {
-            if entry.protected {
-                continue;
-            }
-            let before = entry_prompt_tokens(entry);
-            let changed = match pass {
-                0 => entry
-                    .message
-                    .reasoning_content
-                    .take_if(|reasoning| !reasoning.is_empty())
-                    .is_some(),
-                1 if entry.message.role == MessageRole::Tool => {
-                    match shorten_for_context_pressure(&entry.message.content) {
-                        Some(short) => {
-                            entry.message.content = format!(
-                                "{short}\n[context pressure: this earlier tool output was cut to \
-                                 its head and tail; `recall` with tool_call_id \"{}\" returns \
-                                 the recorded output, or repeat the call.]",
-                                entry.message.tool_call_id.as_deref().unwrap_or_default()
-                            );
-                            true
-                        }
-                        None => false,
-                    }
-                }
-                2 => {
-                    let mut changed = false;
-                    for call in entry.message.tool_calls.iter_mut().flatten() {
-                        changed |= shorten_long_argument_strings(&mut call.arguments);
-                    }
-                    changed
-                }
-                _ => false,
-            };
-            if changed {
-                total = total.saturating_sub(before.saturating_sub(entry_prompt_tokens(entry)));
-                for item_id in &entry.source_item_ids {
-                    push_unique_item_id(truncated_item_ids, item_id.clone());
-                }
-            }
+    let protected = entries
+        .iter()
+        .map(|entry| entry.protected)
+        .collect::<Vec<_>>();
+    let mut aged = age_tool_rows(
+        &mut messages,
+        budget.min(AGING_SOFT_BUDGET_TOKENS),
+        |index| protected[index],
+    );
+    let mut tail_start = 0;
+    if estimate_messages_tokens(&messages) > budget {
+        tail_start = raw_rounds_start(&messages, HARD_RAW_RECENT_ROUNDS);
+        aged.extend(age_rows_before(&mut messages, tail_start, |index| {
+            protected[index]
+        }));
+    }
+    for (entry, message) in entries.iter_mut().zip(messages) {
+        entry.message = message;
+    }
+    for index in aged {
+        for item_id in &entries[index].source_item_ids {
+            push_unique_item_id(truncated_item_ids, item_id.clone());
         }
     }
-    if total <= budget {
-        return;
-    }
-    // Last-resort guard: even after every older row has been shortened, an
-    // oversized tool output inside the recent protected tail can still exceed
-    // the provider window on its own. Shorten oversized recent tool rows in the
-    // outgoing projection while keeping the ledger and tool-call pairing intact.
-    let recent_keep_bytes = CONTEXT_PRESSURE_KEEP_BYTES.min(budget.saturating_mul(2).max(256));
-    for entry in entries[raw_from..].iter_mut() {
+    let mut total = entries.iter().map(entry_prompt_tokens).sum::<usize>();
+    // Last resort: an oversized recent tool output can exceed the provider
+    // window on its own. Shorten it in the outgoing projection only.
+    let keep_bytes = AGING_KEEP_BYTES.min(budget.saturating_mul(2).max(256));
+    for entry in entries[tail_start..].iter_mut() {
         if total <= budget {
             break;
         }
-        if entry.protected || entry.message.role != MessageRole::Tool {
-            continue;
-        }
-        if entry.message.content.len() <= recent_keep_bytes {
+        if entry.protected
+            || entry.message.role != MessageRole::Tool
+            || entry.message.content.len() <= keep_bytes
+        {
             continue;
         }
         let before = entry_prompt_tokens(entry);
-        let cut =
-            octos_core::truncate_head_tail_report(&entry.message.content, recent_keep_bytes, 0.7);
+        let cut = octos_core::truncate_head_tail_report(&entry.message.content, keep_bytes, 0.7);
         if cut.truncated {
             entry.message.content = format!(
                 "{}\n[context pressure: this oversized tool output was cut to \
@@ -4468,61 +4409,6 @@ fn relieve_pinned_tail_context_pressure(
                 push_unique_item_id(truncated_item_ids, item_id.clone());
             }
         }
-    }
-}
-
-fn shorten_for_context_pressure(text: &str) -> Option<String> {
-    if text.len() <= CONTEXT_PRESSURE_KEEP_BYTES * 2 {
-        return None;
-    }
-    let cut = octos_core::truncate_head_tail_report(text, CONTEXT_PRESSURE_KEEP_BYTES, 0.7);
-    cut.truncated.then_some(cut.content)
-}
-
-/// Shorten long string values anywhere inside tool-call arguments. A string
-/// that itself holds JSON (some providers keep arguments as a JSON string) is
-/// shortened inside and re-serialized so it still parses.
-fn shorten_long_argument_strings(value: &mut serde_json::Value) -> bool {
-    match value {
-        serde_json::Value::String(text) => {
-            if text.len() <= CONTEXT_PRESSURE_KEEP_BYTES * 2 {
-                return false;
-            }
-            if let Ok(mut inner) = serde_json::from_str::<serde_json::Value>(text)
-                && inner.is_object()
-            {
-                if shorten_long_argument_strings(&mut inner) {
-                    *text = inner.to_string();
-                    return true;
-                }
-                return false;
-            }
-            match shorten_for_context_pressure(text) {
-                Some(short) => {
-                    *text = format!(
-                        "[context pressure: this earlier argument was cut to its head and tail \
-                         here; the call already ran with the full value]\n{short}"
-                    );
-                    true
-                }
-                None => false,
-            }
-        }
-        serde_json::Value::Array(values) => {
-            let mut changed = false;
-            for v in values.iter_mut() {
-                changed |= shorten_long_argument_strings(v);
-            }
-            changed
-        }
-        serde_json::Value::Object(map) => {
-            let mut changed = false;
-            for v in map.values_mut() {
-                changed |= shorten_long_argument_strings(v);
-            }
-            changed
-        }
-        _ => false,
     }
 }
 

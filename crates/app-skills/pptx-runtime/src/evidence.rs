@@ -291,8 +291,6 @@ pub fn status(ctx: &Context, r: &Value) -> Result<Value> {
                     v["source_line_coverage"] = lines.clone();
                 }
                 v["verification_route"] = record["verification_route"].clone();
-                v["reference_fidelity"] = record["reference_fidelity"].clone();
-                v["local_background_repairs"] = record["local_background_repairs"].clone();
             }
         }
         let missing: Vec<_> = p["deliverables"]
@@ -314,12 +312,6 @@ pub fn status(ctx: &Context, r: &Value) -> Result<Value> {
         v["delivery_bindings_current"] = json!(missing.is_empty());
         v["unbound_deliverables"] = json!(missing);
         v["checks"] = e["checks"].clone();
-        v["check_feedback"] = crate::check_feedback::summarize(
-            &e["checks"],
-            &v["native_qa"],
-            &v["object_coverage"],
-            &v["comparison_coverage"],
-        );
     }
     if owner_matches && ep.is_file() && sp.is_file() {
         let e = ctx.json(&ep)?;
@@ -541,9 +533,6 @@ pub fn record(ctx: &Context, r: &Value) -> Result<Value> {
         .map(serde_json::from_value)
         .transpose()?
         .unwrap_or_default();
-    for f in findings.values_mut() {
-        *f = crate::finding_guard::refresh(ctx, f, &cycle, &spec)?;
-    }
     let review = if let Some(path) = r["review"].as_str() {
         let review = ctx.json(path)?;
         ensure!(
@@ -600,16 +589,7 @@ pub fn record(ctx: &Context, r: &Value) -> Result<Value> {
             independent,
         )?;
     let line_coverage = crate::source_lines::coverage(lines, &review, line_reviewer)?;
-    let (repair_contract, local_repairs) = crate::fidelity::repair_contract(
-        ctx,
-        &cycle,
-        &spec,
-        &review,
-        &old,
-        independent,
-        &crate::review_routes::load_plan(ctx)?,
-    )?;
-    let native_qa = crate::qa::evaluate(ctx, string(r, "cycle")?, &repair_contract)?;
+    let native_qa = crate::qa::evaluate(ctx, string(r, "cycle")?, &Value::Null)?;
     let accepted_measurements = crate::review_routes::adjudicated(
         &native_qa,
         &review,
@@ -639,7 +619,7 @@ pub fn record(ctx: &Context, r: &Value) -> Result<Value> {
     }
     let qa_binding = ctx.binding(&qa_path)?;
     artifacts.push(qa_binding.clone());
-    let qa_summary = json!({"report":qa_binding,"status":native_qa["status"],"local_background_repairs":local_repairs,
+    let qa_summary = json!({"report":qa_binding,"status":native_qa["status"],
         "independent_visual_acceptances":accepted_measurements,"native_status_unchanged":true,
         "failed":native_qa["failed"],"unknown":native_qa["unknown"],
         "diagnosis":native_qa["diagnosis"],
@@ -655,40 +635,8 @@ pub fn record(ctx: &Context, r: &Value) -> Result<Value> {
     )?;
     artifacts.extend(comparison_coverage.artifacts.iter().cloned());
     let object_coverage = crate::object_review::assess(&cycle, &spec, &review, &old)?;
-    let mut fidelity = crate::fidelity::assess(
-        &cycle,
-        &spec,
-        &review,
-        &crate::review_routes::load_plan(ctx)?,
-    )?;
-    crate::fidelity::require_independent(
-        &mut fidelity,
-        independent,
-        &crate::review_routes::load_plan(ctx)?,
-    );
-    let arbiter =
-        crate::review_routes::arbiter_authorized(ctx, &policy, &review, &ctx.binding(&cp)?)?;
-    let mut transitions = review.clone();
-    // Retain before receipts when direct record callers omit a prior defect.
-    // Only carry omitted fidelity rows into transitions; other historical rows
-    // are already retained by the existing ledger.
-    let mut rows = review["findings"].as_array().cloned().unwrap_or_default();
-    for (id, f) in &findings {
-        if id.starts_with("fidelity-") && !rows.iter().any(|r| r["id"] == *id) {
-            let mut f = f.clone();
-            f.as_object_mut()
-                .context("evidence::record: missing required value")?
-                .remove("evidence");
-            if let Some(local) = crate::finding_guard::scope(ctx, &f, &json!({}), &cycle, &spec)? {
-                f["evidence"] = local["image"]["path"].clone();
-            }
-            rows.push(f);
-        }
-    }
-    transitions["findings"] = json!(rows);
-    crate::fidelity::register_defects(ctx, &cp, &fidelity.summary, &mut transitions)?;
     let mut seen = BTreeSet::new();
-    if let Some(list) = transitions["findings"].as_array() {
+    if let Some(list) = review["findings"].as_array() {
         for f in list {
             let id = string(f, "id")?;
             ensure!(seen.insert(id.to_string()), "duplicate finding id");
@@ -710,15 +658,7 @@ pub fn record(ctx: &Context, r: &Value) -> Result<Value> {
             if let Some(old) = findings.get(id) {
                 ensure!(old["check"] == domain, "finding category changed");
             }
-            let guarded = crate::finding_guard::transition_with_arbitration(
-                ctx,
-                f,
-                findings.get(id),
-                &cycle,
-                &spec,
-                arbiter,
-            )?;
-            findings.insert(id.into(), guarded);
+            findings.insert(id.into(), f.clone());
         }
     }
     let preflight = crate::review::preflight(ctx, &ctx.verify(&cycle["editable"])?)?;
@@ -747,7 +687,7 @@ pub fn record(ctx: &Context, r: &Value) -> Result<Value> {
         let missing = pages.len() - coverage.len();
         let visual = matches!(d, "artwork" | "readability");
         let diff_unknown = if visual {
-            comparison_coverage.unknown + object_coverage.unknown + fidelity.unknown
+            comparison_coverage.unknown + object_coverage.unknown
         } else if d == "copy" {
             line_coverage["unknown"].as_u64().unwrap_or(0) as usize
                 + object_coverage.summary["symbol_unknown"]
@@ -757,7 +697,7 @@ pub fn record(ctx: &Context, r: &Value) -> Result<Value> {
             0
         };
         let diff_defects = if visual {
-            comparison_coverage.defects + object_coverage.defects + fidelity.defects
+            comparison_coverage.defects + object_coverage.defects
         } else if d == "copy" {
             line_coverage["defects"].as_u64().unwrap_or(0) as usize
                 + object_coverage.summary["symbol_defects"]
@@ -831,7 +771,7 @@ pub fn record(ctx: &Context, r: &Value) -> Result<Value> {
     }
     // Keep the kernel's generic Snapshot wire schema unchanged. Detailed PPTX
     // evidence is a bound immutable artifact, not a new kernel-level field.
-    let comparison_record = json!({"source_line_coverage":line_coverage,"local_background_repairs":local_repairs,"reference_fidelity":fidelity.summary,"object_coverage":object_coverage.summary,"object_reviews":object_coverage.reviews,"coverage":comparison_coverage.summary,
+    let comparison_record = json!({"source_line_coverage":line_coverage,"object_coverage":object_coverage.summary,"object_reviews":object_coverage.reviews,"coverage":comparison_coverage.summary,
         "reviews":comparison_coverage.reviews,"required_pages":comparison_coverage.required_pages,
         "verification_route":{"plan":verification_plan,"independent_visual_acceptances":accepted_measurements,
         "attestation":review["attestation"],"native_status_unchanged":true,"feedback":verification_feedback}});
@@ -874,21 +814,9 @@ pub fn record(ctx: &Context, r: &Value) -> Result<Value> {
         None
     };
     ctx.replace_json(".octos/pptx-evidence-detail.json",&json!({"task_id":policy["task_id"],"cycle":cp,"package_preflight":preflight,"review":review,"findings":findings,"native_qa":qa_summary,"comparison_coverage":comparison_coverage.summary,"object_coverage":object_coverage.summary,"visual_quality_verified_by_tool":false}))?;
-    let retained_contract =
-        if !local_repairs.is_empty() && checks.iter().any(|c| c["status"] != "pass") {
-            &old["qa_contract"]
-        } else {
-            &native_qa["contract"]
-        };
-    ctx.replace_json(BOOK,&json!({"source_line_scope":line_scope,"task_id":policy["task_id"],"pages":pages,"attempt":attempt,"key":key,"findings":findings,"verification_plan":verification_plan,"qa_contract":retained_contract,"native_qa":qa_summary,"scope_change_reason":scope_reason,"comparison_reviews":comparison_coverage.reviews,"comparison_required_pages":comparison_coverage.required_pages,"object_reviews":object_coverage.reviews}))?;
+    ctx.replace_json(BOOK,&json!({"source_line_scope":line_scope,"task_id":policy["task_id"],"pages":pages,"attempt":attempt,"key":key,"findings":findings,"verification_plan":verification_plan,"qa_contract":native_qa["contract"],"native_qa":qa_summary,"scope_change_reason":scope_reason,"comparison_reviews":comparison_coverage.reviews,"comparison_required_pages":comparison_coverage.required_pages,"object_reviews":object_coverage.reviews}))?;
     ctx.replace_json(ep, &payload)?;
-    let check_feedback = crate::check_feedback::summarize(
-        &json!(checks),
-        &qa_summary,
-        &object_coverage.summary,
-        &comparison_coverage.summary,
-    );
     Ok(
-        json!({"source_line_coverage":line_coverage,"evidence":ctx.binding(ep)?,"attempt":attempt,"checks":checks,"check_feedback":check_feedback,"verification_feedback":verification_feedback,"reference_fidelity":fidelity.summary,"native_qa":qa_summary,"comparison_coverage":comparison_coverage.summary,"object_coverage":object_coverage.summary,"previous_record":previous_record,"visual_quality_verified_by_tool":false,"review_provenance":"Fresh deterministic native QA plus human/model review of bound renders; model judgments cannot override machine failures"}),
+        json!({"source_line_coverage":line_coverage,"evidence":ctx.binding(ep)?,"attempt":attempt,"checks":checks,"verification_feedback":verification_feedback,"native_qa":qa_summary,"comparison_coverage":comparison_coverage.summary,"object_coverage":object_coverage.summary,"previous_record":previous_record,"visual_quality_verified_by_tool":false,"review_provenance":"Fresh deterministic native QA plus human/model review of bound renders; model judgments cannot override machine failures"}),
     )
 }

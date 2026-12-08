@@ -53,9 +53,7 @@ fn per_page_plan(request: &Value) -> Result<Value> {
         request.get("reviewer_agent").is_none(),
         "assign a separate reviewer_session to each plan page"
     );
-    Ok(
-        json!({"mode":"per_page","repair_gate":crate::repair_gate::VERSION,"fidelity_contract":crate::fidelity::CONTRACT}),
-    )
+    Ok(json!({"mode":"per_page","repair_gate":crate::repair_gate::VERSION}))
 }
 
 pub fn plan(request: &Value, owner: &str) -> Result<Value> {
@@ -66,7 +64,7 @@ pub fn plan(request: &Value, owner: &str) -> Result<Value> {
         None => "strict",
     };
     match mode {
-        "strict" => Ok(json!({"mode":"strict","fidelity_contract":crate::fidelity::CONTRACT})),
+        "strict" => Ok(json!({"mode":"strict"})),
         "independent_visual" => {
             let reviewer = string(request, "reviewer_agent")?;
             ensure!(
@@ -85,7 +83,7 @@ pub fn plan(request: &Value, owner: &str) -> Result<Value> {
                 );
             }
             Ok(
-                json!({"mode":"independent_visual","reviewer_agent":reviewer,"arbiter_agent":request["arbiter_agent"],"fidelity_contract":crate::fidelity::CONTRACT,
+                json!({"mode":"independent_visual","reviewer_agent":reviewer,"arbiter_agent":request["arbiter_agent"],
                 "native_failures_overridable":false,"eligible_unknown_codes":["OWNER_UNVERIFIED","OWNER_BOUNDARY_UNVERIFIED","COMPOSITE_INK_UNVERIFIED","ARTWORK_CONTACT_UNVERIFIED"]}),
             )
         }
@@ -307,18 +305,6 @@ pub fn adjudicated(
                     .all(|k| object["checks"][k]["status"] == "pass"),
                 "unknown/defective object cannot receive visual measurement acceptance"
             );
-            let has_reference = spec
-                .pages
-                .iter()
-                .any(|p| json!(p.id) == page && p.design.is_some());
-            if crate::fidelity::enabled(plan)
-                && has_reference
-                && crate::fidelity::verdict(&object["fidelity"]).0 != "pass"
-            {
-                // Preserve the author's claim but do not count it as acceptance.
-                // Recording unknown/defect evidence must remain possible.
-                continue;
-            }
             accepted.insert(id.to_owned());
         }
     }
@@ -342,10 +328,6 @@ pub fn feedback(qa: &Value, review: &Value, accepted: &BTreeSet<String>, plan: &
                 .map(|r| r["decision"].clone());
             let next = if f["status"] == "fail" {
                 "resolve_native_failure"
-            } else if allowed_by_plan(f, plan)
-                && decision.as_ref().is_some_and(|d| *d == "accepted_visual")
-            {
-                "resolve_reference_fidelity_before_visual_acceptance"
             } else if allowed_by_plan(f, plan) {
                 "independent_review_required"
             } else {
@@ -358,7 +340,7 @@ pub fn feedback(qa: &Value, review: &Value, accepted: &BTreeSet<String>, plan: &
     let instruction = if plan["mode"] == "independent_visual" {
         "Reviewer uses measurement_reviews with each exact ID, decision and concrete visual basis. Object checks alone do not adjudicate native unknowns. Remaining fail/unknown checks are incomplete acceptance; Supervisor may report a blocker, never declare the deck accepted. Do not edit a correct slide or change the frozen plan to clear measurement gaps."
     } else {
-        "Strict verification has no measurement_reviews or native_review_candidates route. Native fail/unknown checks remain incomplete acceptance; Supervisor must report the concrete measurement/contract blocker, never declare the deck accepted. Object and reference-fidelity observations are still required where present, but they do not adjudicate native QA unknowns. Do not edit a correct slide or change the frozen plan to clear measurement gaps."
+        "Strict verification has no measurement_reviews or native_review_candidates route. Native fail/unknown checks remain incomplete acceptance; Supervisor must report the concrete measurement/contract blocker, never declare the deck accepted. Object observations are still required where present, but they do not adjudicate native QA unknowns. Do not edit a correct slide or change the frozen plan to clear measurement gaps."
     };
     json!({"remaining":remaining,"accepted_count":accepted.len(),
         "instruction":instruction,

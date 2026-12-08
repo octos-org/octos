@@ -34,10 +34,6 @@ impl Agent {
     /// Call the LLM with before/after lifecycle hooks.
     /// Automatically retries on empty responses and retryable stream errors.
     ///
-    /// `emit_progress = false` is the internal checkpoint call: it retains
-    /// hooks, retries, usage attribution and provider failover, but does not
-    /// stream private reflection into the user's transcript.
-    ///
     /// `tracker` counts the call as open until it returns. The caller records
     /// the returned usage before its next await, so an interrupt (which stops
     /// the turn at an await) finds the tracker exact; a call cut off before
@@ -51,22 +47,13 @@ impl Agent {
         iteration: u32,
         total_usage: &TokenUsage,
         turn: &mut LoopTurnState,
-        emit_progress: bool,
         tracker: Option<&TokenTracker>,
     ) -> Result<(ChatResponse, bool, Option<f64>)> {
         if let Some(tracker) = tracker {
             tracker.begin_spend();
         }
         let result = self
-            .call_llm_attempts(
-                messages,
-                tools_spec,
-                config,
-                iteration,
-                total_usage,
-                turn,
-                emit_progress,
-            )
+            .call_llm_attempts(messages, tools_spec, config, iteration, total_usage, turn)
             .await;
         if let Some(tracker) = tracker {
             tracker.end_spend();
@@ -83,7 +70,6 @@ impl Agent {
         iteration: u32,
         total_usage: &TokenUsage,
         turn: &mut LoopTurnState,
-        emit_progress: bool,
         // Returns `(response, streamed, attributed_cost_usd)`. The response's
         // `usage` MERGES discarded retry attempts into the final attempt, and
         // those attempts can come from DIFFERENT provider slots (an empty
@@ -177,18 +163,8 @@ impl Agent {
                     _ = self.wait_for_steer_input() => Box::pin(futures::stream::empty()),
                     result = self.llm.chat_stream(messages, tools_spec, attempt_config) => result?,
                 };
-                if emit_progress {
-                    self.consume_stream_with_input_estimate(stream, iteration, input_estimate)
-                        .await
-                } else {
-                    self.consume_stream_with_input_estimate_mode(
-                        stream,
-                        iteration,
-                        input_estimate,
-                        false,
-                    )
+                self.consume_stream_with_input_estimate(stream, iteration, input_estimate)
                     .await
-                }
             };
             // Voice fail-fast: bound the WHOLE {build + consume} future with the
             // voice overall deadline. The per-chunk `StreamTimeouts` only start
@@ -407,19 +383,17 @@ impl Agent {
                     );
                     // Clear stream forwarder buffer before retry so partial
                     // text from this attempt isn't concatenated with the next.
-                    if emit_progress {
-                        self.reporter()
-                            .report(ProgressEvent::StreamRetry { iteration });
-                        self.reporter().report(ProgressEvent::LlmStatus {
-                            message: format!(
-                                "Retrying ({}/{})... {}",
-                                attempt + 1,
-                                retry_max + 1,
-                                reason,
-                            ),
-                            iteration,
-                        });
-                    }
+                    self.reporter()
+                        .report(ProgressEvent::StreamRetry { iteration });
+                    self.reporter().report(ProgressEvent::LlmStatus {
+                        message: format!(
+                            "Retrying ({}/{})... {}",
+                            attempt + 1,
+                            retry_max + 1,
+                            reason,
+                        ),
+                        iteration,
+                    });
                     tokio::time::sleep(delay).await;
                 }
                 Err(e) if octos_llm::LlmError::rate_limit_retries_exhausted(&e) => return Err(e),
@@ -458,18 +432,16 @@ impl Agent {
                         );
                         // Clear stream forwarder buffer before retry so partial
                         // text from this attempt isn't concatenated with the next.
-                        if emit_progress {
-                            self.reporter()
-                                .report(ProgressEvent::StreamRetry { iteration });
-                            self.reporter().report(ProgressEvent::LlmStatus {
-                                message: format!(
-                                    "Retrying ({}/{})... stream error",
-                                    attempt + 1,
-                                    retry_max + 1,
-                                ),
-                                iteration,
-                            });
-                        }
+                        self.reporter()
+                            .report(ProgressEvent::StreamRetry { iteration });
+                        self.reporter().report(ProgressEvent::LlmStatus {
+                            message: format!(
+                                "Retrying ({}/{})... stream error",
+                                attempt + 1,
+                                retry_max + 1,
+                            ),
+                            iteration,
+                        });
                         last_error = Some(e);
                         tokio::time::sleep(delay).await;
                     } else if attempt == retry_max {

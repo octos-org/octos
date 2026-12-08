@@ -47,7 +47,7 @@ use crate::local_discovery::{
     parse_props_context_window,
 };
 use crate::provider::{LlmProvider, build_http_client};
-use crate::types::{ChatResponse, ChatStream, ProviderMetadata, ToolSpec};
+use crate::types::{ChatResponse, ChatStream, ToolSpec};
 
 /// Default probe timeouts: a local server answers these endpoints in
 /// milliseconds; these apply only when no HTTP timeout was configured.
@@ -743,66 +743,11 @@ impl LlmProvider for LocalContextProbe {
         )
     }
 
-    fn max_output_tokens(&self) -> u32 {
-        self.inner.max_output_tokens()
-    }
-
-    fn estimate_request_tokens(
-        &self,
-        messages: &[Message],
-        tools: &[crate::types::ToolSpec],
-    ) -> u32 {
-        // #2143 part 3: delegate so the inner provider's request-size override
-        // reaches the route-fit guard through the probe wrapper.
-        self.inner.estimate_request_tokens(messages, tools)
-    }
-
-    fn accepts_image_input(&self) -> bool {
-        self.inner.accepts_image_input()
-    }
-
-    fn model_id(&self) -> &str {
-        self.inner.model_id()
-    }
-
-    fn provider_name(&self) -> &str {
-        self.inner.provider_name()
-    }
-
-    // Full passthrough below (mirrors `ThrottledProvider`): the wrapped
-    // OpenAIProvider overrides the metadata methods to split its
-    // "label@endpoint" tag — falling back to the trait defaults here would
-    // ship the mangled label into usage events and the UI footer.
-    fn api_style(&self) -> Option<crate::provider::ApiStyle> {
-        self.inner.api_style()
-    }
-
-    fn provider_metadata(&self) -> ProviderMetadata {
-        self.inner.provider_metadata()
-    }
-
-    fn provider_metadata_for_index(&self, provider_index: Option<usize>) -> ProviderMetadata {
-        self.inner.provider_metadata_for_index(provider_index)
-    }
-
-    fn provider_lane_count(&self) -> usize {
-        self.inner.provider_lane_count()
-    }
-
-    fn supports_semantic_checkpoint_hints(&self) -> bool {
-        self.inner.supports_semantic_checkpoint_hints()
-    }
-
-    fn export_metrics(&self) -> Option<serde_json::Value> {
-        self.inner.export_metrics()
-    }
-
-    fn report_late_failure(&self) {
-        self.inner.report_late_failure();
-    }
-
-    fn report_stream_metrics(&self, output_tokens: u32, stream_duration_us: u64) {
-        self.inner
-            .report_stream_metrics(output_tokens, stream_duration_us);
-    }
+    crate::provider::delegate_llm_methods!(self => self.inner;
+        max_output_tokens, estimate_request_tokens, accepts_image_input,
+        model_id, provider_name, api_style, provider_metadata,
+        provider_metadata_for_index, provider_lane_count,
+        supports_semantic_checkpoint_hints, export_metrics,
+        report_late_failure, report_stream_metrics
+    );
 }

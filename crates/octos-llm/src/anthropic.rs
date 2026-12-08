@@ -39,35 +39,14 @@ pub struct AnthropicProvider {
     /// Emit `cache_control: {"type": "ephemeral"}` breakpoints so Anthropic
     /// serves the replayed prefix from its prompt cache (~0.1x input rate on
     /// reads) instead of billing the whole conversation at full rate every
-    /// round. The official endpoint defaults ON, while custom compatible
-    /// endpoints require an explicit opt-in. The `OCTOS_PROMPT_CACHING` env
-    /// kill-switch can force the official default off at startup — see
-    /// [`Self::with_prompt_caching`] and [`prompt_caching_default`].
+    /// round. Defaults ON for the official endpoint and for custom
+    /// Anthropic-compatible relays alike; the `OCTOS_PROMPT_CACHING=0` env
+    /// kill-switch forces the default off at startup, and
+    /// [`Self::with_prompt_caching`] overrides it per provider.
     prompt_caching: bool,
-    /// Whether a builder call explicitly selected the prompt-caching mode.
-    /// Custom Anthropic-compatible endpoints default to off, but an explicit
-    /// override must survive either builder-call order.
-    prompt_caching_override: Option<bool>,
 }
 
 const OFFICIAL_ANTHROPIC_BASE_URL: &str = "https://api.anthropic.com";
-
-fn is_official_anthropic_base_url(base_url: &str) -> bool {
-    base_url
-        .trim()
-        .trim_end_matches('/')
-        .eq_ignore_ascii_case(OFFICIAL_ANTHROPIC_BASE_URL)
-}
-
-fn prompt_caching_default_for_base_url(base_url: &str) -> bool {
-    is_official_anthropic_base_url(base_url) && prompt_cache_features_enabled()
-}
-
-/// Default prompt-caching state, honoring the `OCTOS_PROMPT_CACHING`
-/// kill-switch. See [`prompt_caching_default_from`].
-fn prompt_caching_default() -> bool {
-    prompt_caching_default_for_base_url(OFFICIAL_ANTHROPIC_BASE_URL)
-}
 
 impl AnthropicProvider {
     /// Create a new Anthropic provider.
@@ -85,8 +64,7 @@ impl AnthropicProvider {
             model: model.into(),
             base_url: OFFICIAL_ANTHROPIC_BASE_URL.to_string(),
             provider_label: "anthropic".to_string(),
-            prompt_caching: prompt_caching_default(),
-            prompt_caching_override: None,
+            prompt_caching: prompt_cache_features_enabled(),
         }
     }
 
@@ -101,9 +79,6 @@ impl AnthropicProvider {
     pub fn with_base_url(mut self, base_url: impl Into<String>) -> Self {
         self.output_probe = Default::default();
         self.base_url = base_url.into();
-        if self.prompt_caching_override.is_none() {
-            self.prompt_caching = prompt_caching_default_for_base_url(&self.base_url);
-        }
         self
     }
 
@@ -133,17 +108,17 @@ impl AnthropicProvider {
     /// user-role message — caching the stable prefix (tools + system) plus
     /// the rolling conversation history across loop iterations.
     ///
-    /// The official Anthropic endpoint defaults ON. Custom compatible
-    /// endpoints default OFF because some reject `cache_control` or the
-    /// block-array `system` form. Disabling restores the exact pre-caching
+    /// Defaults ON for every endpoint, including custom Anthropic-compatible
+    /// relays (a relay without breakpoints never hits the prefix cache).
+    /// Disable for an endpoint that rejects `cache_control` or the
+    /// block-array `system` form; disabling restores the exact pre-caching
     /// wire shape (plain-string `system`, verbatim tools).
     ///
     /// Operators can flip the default OFF at startup without a rebuild via
-    /// `OCTOS_PROMPT_CACHING=0` (see [`prompt_caching_default`]); this
-    /// explicit builder still wins over the env default when called.
+    /// `OCTOS_PROMPT_CACHING=0`; this explicit builder still wins over the
+    /// env default when called.
     pub fn with_prompt_caching(mut self, enabled: bool) -> Self {
         self.prompt_caching = enabled;
-        self.prompt_caching_override = Some(enabled);
         self
     }
 

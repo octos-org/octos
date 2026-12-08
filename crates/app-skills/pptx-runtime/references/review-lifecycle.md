@@ -11,21 +11,11 @@ Supervisor routes work using the original evidence.
  "previous_cycle":"attempt-a/cycle.json"}
 ```
 
-The tool resolves the object to a contextual viewport and saves the exact current,
-blank, and available design crops. A page plus canvas/image-appropriate `box` may
-be used for a non-object defect (registration boxes are actual rendered pixels).
-Keep the stable finding ID. With `previous_cycle` and `previous_review`, Rust
-inherits the registered viewport and receipt automatically; current observations
-only need the ID, state and new observation. Omitted old findings stay open.
-Explicitly changed identities, boxes or receipts are rejected. Without a bound
-predecessor, supply the returned registration. Do not replace before evidence.
-`review_submit` also registers new open findings automatically, but immediate
-registration allows repair to begin before the whole review is finished.
-
-Missing scope fails at registration. A resolved claim with unchanged local
-pixels stays open; editing an unrelated label cannot close it. Changed pixels
-are only evidence that a change occurred. Reviewer must still inspect the actual
-result and surrounding objects before claiming resolution.
+Read `view_index` and author the returned `observations_template`, preserving its
+`review_id`. Review every object in `objects_requiring_review` together with the
+all-page overview/sweep views and every changed region with its neighbors.
+Changed pixels are only evidence that a change occurred. Reviewer must still
+inspect the actual result and surrounding objects before claiming resolution.
 
 ## Choose the verification route before work
 
@@ -101,94 +91,21 @@ unknowns, rejects conflicting overlapping rows, stale/tampered inputs and scores
 and cannot turn missing checks into passes. Source reviews and receipts remain
 required artifacts; keep them with the final QA evidence. Nested merges are not
 supported. Merge receipts do not impersonate an Arbiter for new arbitration.
-Reviews from earlier cycles require the existing local evidence reuse route,
-not a cross-cycle merge. Do not change identities or reset the policy to make
+Reviews from earlier cycles are not merged across cycles. Do not change identities or reset the policy to make
 aggregation succeed. After repair, resubmit a replacement page review and merge
 the current set once; do not combine contradictory old and replacement rows.
 
-## Reference fidelity is separate from readability
-
-New tasks freeze `fidelity_contract: reference-fidelity-v1`. Older task policies
-and histories remain unchanged. Each referenced object gains a `fidelity`
-section in the existing observations template. Rust binds original/blank/current
-images and their matched viewport. Keep `evidence` or omit it for Rust to supply;
-altered/stale evidence is rejected. After reading those images and neighbors, fill:
-
-```json
-{"comparison_reliable":true,"layout_relation":"preserved",
- "reference_interference":"absent","current_interference":"absent",
- "interference_change":"equivalent",
- "basis":"Describe the actual source/current spatial relationship and background differences"}
-```
-
-- `layout_relation`: `preserved`, `changed`, or `unknown`.
-- Both interference fields: `absent`, `present`, or `unknown`.
-- `interference_change`: `equivalent`, `reduced`, `increased`, or `unknown`.
-- `comparison_reliable`: true, false, or null; uncertainty remains blocking.
-
-Rust derives the outcome. A changed relationship or added/increased interference
-is a defect even if foreground strokes remain readable. Preserved slanted type,
-an intentional crossing or texture already in the approved design is not an
-automatic defect. Conflicting facts stay unknown. Font rasterization differences
-alone do not establish a defect; inspect owner, direction, clearance and neighbors.
-A readable/whole-page pass or `accepted_visual` cannot waive failed fidelity.
-The three review/evidence tools return `reference_fidelity` with blocking codes.
-They do not verify the truth of model observations or subjective aesthetics.
-
-Confirmed defects receive stable `fidelity-...` finding IDs and immutable before
-crops. Omitting them or changing later prose to pass/optional does not close them.
-Resolve through the existing registered-finding workflow after an actual local
-change and independent re-review. Reuse requires passing fidelity evidence plus
-unchanged local pixels and neighbors; legacy legibility passes cannot substitute.
-
-## Local repair and bounded arbitration
+## Local repair
 
 Build repairs into fresh cycle directories; preserve original images and the
-last accepted output. Use previous_cycle/previous_review in review_pack. Inspect
-changed areas and neighbors, and record candidates before replacing deliveries.
-For a background repair, Rust permits a contract revision only with a previously
-registered fidelity defect, unchanged design/canvas, fresh independent passing
-observations, and pixel changes confined to its registered viewport(s). An edit
-outside those regions or a resolution change remains a constraint blocker. Other
-constraints remain frozen. The revision and pixel proof are recorded; adoption
-requires all existing gates to pass. No automatic artwork rewriting occurs.
+last accepted output. Inspect changed areas and neighbors, and record candidates
+before replacing deliveries. No automatic artwork rewriting occurs.
 
-If arbitration may be needed, freeze an optional `arbiter_agent` at evidence_init
-alongside reviewer_agent. It must be an actual host session distinct from the
-policy owner and Reviewer. An existing Supervisor can serve only when it is not
-that policy owner. The coordinator owning a shared-workspace fleet policy cannot
-also be its Arbiter; do not invent another role or change an active policy to
-work around that constraint. No extra vision service is
-introduced. This Arbiter can submit a current review that dismisses a registered
-false positive using `state:"dismissed", arbitration:{"basis":"..."}`. Host
-attestation and original/current evidence are required. The policy owner and Reviewer cannot
-grant themselves this role. Native failures and currently reported fidelity
-defects remain blocking. Changed local pixels invalidate an arbitrated exception.
-
-Without a frozen Arbiter, preserve the dispute as unresolved. Do not reset policy
-or add a role after failures to clear it. Use the existing stagnant_attempts and
-user/host budget: stop a stagnant repair method and return candidate plus remaining
+Preserve an unresolved dispute as unresolved. Do not reset policy or add a role
+after failures to clear it. Use the existing stagnant_attempts and user/host
+budget: stop a stagnant repair method and return candidate plus remaining
 defects, never declare full quality acceptance. Repeated same-model votes are not
-independent pixel evidence. Structured checks prevent shortcuts, not shared vision
-errors. Do not create another supervisor loop.
-
-## Reuse observations without guessing
-
-After a batch repair call:
-
-```json
-{"action":"review_pack","cycle":"attempt-b/cycle.json","output":"review/b",
- "previous_cycle":"attempt-a/cycle.json","previous_review":"review/a-bound.json"}
-```
-
-Read `view_index` and author the returned `observations_template`, preserving its
-`review_id`. Rust can carry forward prior complete pass observations only if
-the exact local design/blank/render pixels, viewport, declarations, neighboring
-objects and relation candidates are unchanged. Defects and unknowns are not
-promoted. Changed or unreviewed objects stay in `objects_requiring_review`.
-Fresh authored observations take precedence. `review_submit` revalidates all
-reuse inputs; changed previous files or cycles are rejected. Keep all-page
-overview/sweep review and review every changed region with its neighbors.
+independent pixel evidence. Do not create another supervisor loop.
 
 ## Use the host's actual collaboration tools
 

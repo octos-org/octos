@@ -19,14 +19,10 @@ pub(super) const TERMINAL_SEND_BUDGET: std::time::Duration = std::time::Duration
 /// parks past this budget sheds instead of parking the whole turn forever
 /// — the same stall model as [`TERMINAL_SEND_BUDGET`].
 pub(super) const PROMPT_SEND_BUDGET: std::time::Duration = std::time::Duration::from_secs(10);
-pub(super) const APPUI_CONTEXT_COMPACT_RATIO_NUMERATOR: usize = 7;
-pub(super) const APPUI_CONTEXT_COMPACT_RATIO_DENOMINATOR: usize = 10;
 /// Share of the provider window the outgoing projection may fill before
 /// pinned-tail rows are degraded (headroom for estimate error and output).
 pub(super) const APPUI_CONTEXT_PRESSURE_NUMERATOR: usize = 85;
 pub(super) const APPUI_CONTEXT_PRESSURE_DENOMINATOR: usize = 100;
-pub(super) const APPUI_CONTEXT_COMPACT_TARGET_NUMERATOR: usize = 2;
-pub(super) const APPUI_CONTEXT_COMPACT_TARGET_DENOMINATOR: usize = 3;
 /// Wall-clock budget for delivering a *terminal* task lifecycle update
 /// (`completed` / `failed` / `cancelled`) when the bounded progress
 /// channel is full. Long enough that real WebSocket backpressure can
