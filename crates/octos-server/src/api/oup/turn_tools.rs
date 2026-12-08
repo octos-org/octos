@@ -241,7 +241,6 @@ pub(super) async fn wire_turn_tools(
         .clone()
         .or_else(|| routed_profile_id.clone())
         .unwrap_or_else(|| MAIN_PROFILE_ID.to_owned());
-    let peer_adopt_profile = session_runtime.profile.profile_id.clone();
     let peer_adopt_data_dir = session_runtime.profile.data_dir.clone();
     // #2353 — capture a `Weak`, not strong clones: the composed callback
     // is stored back into THIS supervisor's own `on_restore` slot, so a
@@ -250,7 +249,6 @@ pub(super) async fn wire_turn_tools(
     // shutdown. The upgrade can only fail once the turn's registry is
     // gone, when there is nothing left to adopt or reconcile for.
     let restore_supervisor = Arc::downgrade(&task_supervisor);
-    let peer_adopt_master = session_id.to_string();
     crate::autonomy::agent_orchestrator::install_peer_restore_observers_composed(
         &task_supervisor,
         &session_runtime.profile.data_dir,
@@ -259,17 +257,6 @@ pub(super) async fn wire_turn_tools(
             let Some(supervisor) = restore_supervisor.upgrade() else {
                 return;
             };
-            // B — adopt FIRST (its `mark_completed` re-stashes the
-            // task→goal binding from the staged dir's `goal` file), then
-            // reconcile the POST-adoption table so the adopted row's
-            // terminal verdict reaches the goal ledger.
-            crate::peers::adopt_parked_peer_tasks_with_results(
-                &supervisor,
-                &peer_adopt_profile,
-                &peer_adopt_master,
-                &peer_adopt_data_dir,
-                &supervisor.get_all_tasks(),
-            );
             let orchestrator = default_agent_orchestrator();
             let binding = if let Some((goal_key, profile)) = restore_goal_key.as_ref() {
                 orchestrator
