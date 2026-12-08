@@ -49,6 +49,7 @@ pub mod storage_accounting;
 pub mod team_auth;
 pub mod team_revocation;
 pub mod team_scope;
+pub mod team_spend;
 mod ui_protocol_alpha2_bridge;
 mod ui_protocol_alpha9_bridge;
 pub(crate) mod workspace_protocol;

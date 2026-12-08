@@ -142,7 +142,9 @@ pub fn is_team_storage_path(data_dir: &Path, path: &Path) -> bool {
 }
 
 pub fn is_method(method: &str) -> bool {
-    TEAM_METHODS.contains(&method) || super::team_scope::is_method(method)
+    TEAM_METHODS.contains(&method)
+        || super::team_scope::is_method(method)
+        || super::team_spend::is_method(method)
 }
 
 pub fn available(
@@ -167,6 +169,7 @@ pub fn advertise(capabilities: &mut UiProtocolCapabilities) {
         TEAM_CONDITIONAL_WRITES,
         TEAM_OWNERSHIP_TRANSFER_FEATURE,
         TEAM_AUDIT_FEATURE,
+        super::team_spend::TEAM_SPEND_FEATURE,
     ] {
         if !capabilities.supported_features.iter().any(|f| f == feature) {
             capabilities.supported_features.push(feature.to_owned());
@@ -175,6 +178,7 @@ pub fn advertise(capabilities: &mut UiProtocolCapabilities) {
     for method in TEAM_METHODS
         .iter()
         .chain(super::team_scope::TEAM_SCOPE_METHODS)
+        .chain(super::team_spend::TEAM_SPEND_METHODS)
     {
         if !capabilities.supported_methods.iter().any(|m| m == method) {
             capabilities.supported_methods.push((*method).to_owned());

@@ -3603,6 +3603,8 @@ pub(super) async fn run_standalone_turn(
     };
     let run_provider_task = run_provider.clone();
     let run_model_task = run_model.clone();
+    let state_for_team_usage = Arc::clone(&state);
+    let ws_for_team_usage = Arc::clone(&ws);
     let billing = spend_rpc::accounting(
         &session_runtime.profile,
         &state,
@@ -4255,6 +4257,18 @@ pub(super) async fn run_standalone_turn(
                             "failed to record AppUI usage event"
                         );
                     }
+                    crate::api::team_spend::record_completed_run_if_team(
+                        &state_for_team_usage,
+                        ws_for_team_usage.spend_identity(),
+                        &usage_profile_id_for_result,
+                        &SessionKey(usage_session_id_for_result.clone()),
+                        &usage_run_id_for_result,
+                        run_provider_task.as_deref(),
+                        run_model_task.as_deref(),
+                        u64::from(response.token_usage.input_tokens),
+                        u64::from(response.token_usage.output_tokens),
+                        estimated_cost_usd,
+                    );
                 }
                 // Issue #1332: include `message_id` so the consumer
                 // can build `TurnSessionResult` for the
