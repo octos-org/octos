@@ -2,19 +2,22 @@
 //!
 //! One loop: stream an assistant message from the model, run the tool calls it
 //! asks for, append the results to one linear session, repeat until the model
-//! stops asking. Everything else (approval, retries, budgets, persistence,
+//! stops asking. The session is compacted explicitly before a request that
+//! would not fit. Everything else (approval, retries, budgets, persistence,
 //! transports, product features) lives outside and reaches the loop through
 //! [`Tool`], [`Hook`] and [`Extension`].
 
 mod agent;
+mod compact;
 
 use std::sync::Arc;
 
 use async_trait::async_trait;
 use octos_core::{Message, ToolCall};
-use octos_llm::{StopReason, ToolSpec};
+use octos_llm::{StopReason, TokenUsage, ToolSpec};
 
 pub use agent::{Agent, RunEnd, RunOutcome};
+pub use compact::Compaction;
 pub use tokio_util::sync::CancellationToken;
 
 /// What a tool hands back to the model.
@@ -71,6 +74,10 @@ pub enum Event {
         call_id: String,
         output: ToolOutput,
     },
+    Compacted {
+        tokens_before: u32,
+        tokens_after: u32,
+    },
     TurnEnd,
 }
 
@@ -79,6 +86,8 @@ pub struct Turn<'a> {
     pub assistant: &'a Message,
     pub stop: StopReason,
     pub tool_results: &'a [Message],
+    /// Tokens used by this turn's model call.
+    pub usage: &'a TokenUsage,
     pub session: &'a [Message],
 }
 
@@ -91,6 +100,8 @@ pub enum TurnDecision {
     /// End the run now.
     End,
     /// Run one more turn even though the model asked for no tools.
+    /// The request then ends on an assistant message, which some providers
+    /// reject; a hook that asks for this should also queue a steering message.
     Continue,
 }
 
