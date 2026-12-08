@@ -17,6 +17,7 @@
 //! threads or wrap it in `spawn_blocking`.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::io::{BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
@@ -43,6 +44,15 @@ const MANIFEST_FILE: &str = "manifest.json";
 const SNAPSHOT_FILE: &str = "snapshot.bin";
 const SNAPSHOT_MAGIC: [u8; 8] = *b"OCTRCL01";
 const SNAPSHOT_VERSION: u32 = 1;
+/// Hard ceiling on the serialized snapshot header (normal header is <100 B).
+const MAX_SNAPSHOT_HEADER_BYTES: u64 = 64 * 1024;
+/// Hard ceiling on the persisted snapshot file size (15k × 2 KB records ≈ 12–15 MiB).
+/// Enforced via file metadata before reading, via `Read::take` during reading
+/// (defending against TOCTOU growth), and in bincode deserialization so an
+/// oversized or sparse `snapshot.bin` falls back cleanly without unbounded allocation.
+const MAX_SNAPSHOT_BYTES: u64 = 256 * 1024 * 1024;
+/// Upper bound on upfront `Vec::with_capacity` when buffering the snapshot body.
+const MAX_SNAPSHOT_PREALLOC_BYTES: u64 = 16 * 1024 * 1024;
 /// Tombstones tolerated in the graph before a compaction rebuild.
 const COMPACT_MIN_TOMBSTONES: usize = 1_000;
 
@@ -204,6 +214,19 @@ struct SnapshotBody {
     sources: Vec<String>,
     meta: Vec<MetaWire>,
     bm25: Bm25Snapshot,
+}
+
+struct CountingReader<R> {
+    inner: R,
+    bytes_read: u64,
+}
+
+impl<R: Read> Read for CountingReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        self.bytes_read = self.bytes_read.saturating_add(n as u64);
+        Ok(n)
+    }
 }
 
 /// Coherent in-memory index, metadata, and generation state under a single lock.
@@ -554,8 +577,24 @@ impl RecallStore {
             bm25,
         };
         let opts = bincode::DefaultOptions::new().with_fixint_encoding();
-        let mut bytes = opts.serialize(&header)?;
-        opts.serialize_into(&mut bytes, &body)?;
+        let header_size = opts.serialized_size(&header)?;
+        let body_size = opts.serialized_size(&body)?;
+        if header_size > MAX_SNAPSHOT_HEADER_BYTES
+            || header_size.saturating_add(body_size) > MAX_SNAPSHOT_BYTES
+        {
+            tracing::warn!(
+                header_bytes = header_size,
+                total_bytes = header_size.saturating_add(body_size),
+                max_bytes = MAX_SNAPSHOT_BYTES,
+                "recall snapshot exceeds size cap, skipping snapshot persist"
+            );
+            return Ok(None);
+        }
+        let mut bytes = Vec::with_capacity((header_size + body_size) as usize);
+        opts.with_limit(MAX_SNAPSHOT_HEADER_BYTES)
+            .serialize_into(&mut bytes, &header)?;
+        opts.with_limit(MAX_SNAPSHOT_BYTES - header_size)
+            .serialize_into(&mut bytes, &body)?;
         Ok(Some(bytes))
     }
 
@@ -567,17 +606,55 @@ impl RecallStore {
     ) -> Result<Option<RecallState>> {
         let dir = self.index_dir();
         let path = dir.join(SNAPSHOT_FILE);
-        let bytes = match std::fs::read(&path) {
-            Ok(b) => b,
+        // Pre-open check: reject symlinks, FIFOs/devices/dirs (opening a FIFO
+        // would block), and oversized files before opening or reading anything.
+        let path_meta = match std::fs::symlink_metadata(&path) {
+            Ok(m) => m,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(e.into()),
         };
-        let mut cursor = bytes.as_slice();
+        if !path_meta.is_file() {
+            eyre::bail!("recall snapshot path is not a regular file");
+        }
+        if path_meta.len() > MAX_SNAPSHOT_BYTES {
+            eyre::bail!(
+                "recall snapshot size ({} bytes) exceeds cap ({MAX_SNAPSHOT_BYTES} bytes)",
+                path_meta.len()
+            );
+        }
+        let file = match std::fs::File::open(&path) {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e.into()),
+        };
+        // Re-check on the open descriptor (fstat) to close lstat-to-open races
+        // before reading or allocating any snapshot buffer.
+        let fd_meta = file.metadata()?;
+        if !fd_meta.is_file() {
+            eyre::bail!("recall snapshot descriptor is not a regular file");
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if fd_meta.dev() != path_meta.dev() || fd_meta.ino() != path_meta.ino() {
+                eyre::bail!("recall snapshot path changed during open");
+            }
+        }
+        if fd_meta.len() > MAX_SNAPSHOT_BYTES {
+            eyre::bail!(
+                "recall snapshot size ({} bytes) exceeds cap ({MAX_SNAPSHOT_BYTES} bytes)",
+                fd_meta.len()
+            );
+        }
+        let mut reader = CountingReader {
+            inner: BufReader::with_capacity(8 * 1024, file),
+            bytes_read: 0,
+        };
         let header: SnapshotHeader = bincode::DefaultOptions::new()
             .with_fixint_encoding()
             .allow_trailing_bytes()
-            .with_limit(cursor.len() as u64)
-            .deserialize_from(&mut cursor)?;
+            .with_limit(MAX_SNAPSHOT_HEADER_BYTES)
+            .deserialize_from(&mut reader)?;
         if header.magic != SNAPSHOT_MAGIC
             || header.version != SNAPSHOT_VERSION
             || header.embedder_id != embedder_cfg
@@ -587,13 +664,30 @@ impl RecallStore {
         {
             return Ok(None);
         }
-        let body_bytes = cursor;
+        let header_bytes = reader.bytes_read;
+        if header_bytes > MAX_SNAPSHOT_HEADER_BYTES || header_bytes > MAX_SNAPSHOT_BYTES {
+            eyre::bail!("recall snapshot header exceeded cap ({MAX_SNAPSHOT_HEADER_BYTES} bytes)");
+        }
+        let remaining_cap = MAX_SNAPSHOT_BYTES - header_bytes;
+        let initial_cap = fd_meta
+            .len()
+            .saturating_sub(header_bytes)
+            .min(remaining_cap)
+            .min(MAX_SNAPSHOT_PREALLOC_BYTES) as usize;
+        let mut body_bytes = Vec::with_capacity(initial_cap);
+        reader
+            .inner
+            .take(remaining_cap.saturating_add(1))
+            .read_to_end(&mut body_bytes)?;
+        if body_bytes.len() as u64 > remaining_cap {
+            eyre::bail!("recall snapshot exceeded cap ({MAX_SNAPSHOT_BYTES} bytes) while reading");
+        }
         let decode_body = || -> Result<(HybridIndex, HashMap<String, Meta>)> {
             let body: SnapshotBody = bincode::DefaultOptions::new()
                 .with_fixint_encoding()
                 .reject_trailing_bytes()
-                .with_limit(body_bytes.len() as u64)
-                .deserialize(body_bytes)?;
+                .with_limit(remaining_cap)
+                .deserialize(&body_bytes)?;
             let index = HybridIndex::from_snapshot(self.config.dimension, body.bm25, None)?;
             if body.meta.len() != index.live_docs() {
                 eyre::bail!("recall snapshot meta count mismatch");
