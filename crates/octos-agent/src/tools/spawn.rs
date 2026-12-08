@@ -3506,8 +3506,9 @@ impl Tool for SpawnTool {
                 crate::native_subagent::cancellation_token(id)
                     .or_else(|| task_supervisor.as_ref().map(|s| s.cancel_token(id)))
             });
+            let captured_turn_billing = octos_llm::openai::capture_turn_billing();
 
-            tokio::spawn(async move {
+            let detached_worker = async move {
                 // Declared first so this drops LAST: a successor may acquire
                 // output paths only after the actual worker and claims finish.
                 let execution_lifetime = Arc::new(NativeExecutionLifetime {
@@ -4383,7 +4384,11 @@ impl Tool for SpawnTool {
                 } else {
                     record_result_delivery("relay_inbound_message", "enqueued", result_kind);
                 }
-            });
+            };
+            tokio::spawn(octos_llm::openai::with_captured_turn_billing(
+                captured_turn_billing,
+                detached_worker,
+            ));
 
             Ok(ToolResult {
                 output: match response_task_id.as_deref() {

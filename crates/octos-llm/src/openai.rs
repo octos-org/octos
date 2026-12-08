@@ -1,8 +1,11 @@
 //! OpenAI (GPT) provider implementation.
 
 mod billing;
-pub use billing::{OpenAiBilling, has_turn_billing, with_turn_billing};
-pub(crate) use billing::{billing_origin, without_turn_billing};
+pub use billing::{
+    CapturedTurnBilling, OpenAiBilling, capture_turn_billing, has_turn_billing,
+    with_captured_turn_billing, with_turn_billing,
+};
+pub(crate) use billing::{billing_origin, current_team_billing, without_turn_billing};
 
 use crate::discovery::{DiscoveryProtocol, ModelOutputDiscovery, OutputProbe};
 use async_trait::async_trait;

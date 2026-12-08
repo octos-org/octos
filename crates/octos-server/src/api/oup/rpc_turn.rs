@@ -1530,7 +1530,19 @@ pub(super) async fn maybe_spawn_appui_master_continuation_runner(
         let turn_dispatched = requires_message_dispatch
             .then(|| std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)));
         let physical_turn = params.turn_id.0.to_string();
-        run_standalone_turn(
+        let cron_spend_ctx = matches!(
+            &continuation.reason,
+            MasterContinuationReason::External(kind)
+                if kind == crate::autonomy::agent_orchestrator::CRON_FIRE_EXTERNAL_KIND
+        )
+        .then(|| {
+            continuation
+                .metadata
+                .get(crate::autonomy::agent_orchestrator::CRON_FIRE_META_JOB_ID)
+                .map(|jid| (jid.clone(), continuation.profile_id.as_str().to_owned()))
+        })
+        .flatten();
+        let turn_fut = run_standalone_turn(
             Arc::new(ws_for_turn),
             state_for_turn,
             ledger_for_turn,
@@ -1590,8 +1602,8 @@ pub(super) async fn maybe_spawn_appui_master_continuation_runner(
                 .get(crate::autonomy::agent_orchestrator::PEER_SEND_INPUT_META_INPUTS)
                 .cloned(),
             continuation.metadata.contains_key("cron_mailbox"),
-        )
-        .await;
+        );
+        crate::api::team_spend::with_cron_job_context(cron_spend_ctx, turn_fut).await;
         // #436 P1 #2 — keep an undelivered peer injection durable; every other
         // continuation keeps its unconditional completion. `None` (non-peer)
         // counts as dispatched so the rule is a no-op there.

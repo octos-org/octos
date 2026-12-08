@@ -17,6 +17,11 @@ pub trait OpenAiBilling: Send + Sync {
         None
     }
 
+    /// True when this billing policy governs team workspace spend across all providers.
+    fn is_team_billing(&self) -> bool {
+        false
+    }
+
     /// Commit a fresh reservation before returning. The body is the final wire JSON.
     /// The implementation must pause here if it cannot price or admit the request.
     async fn reserve(&self, endpoint: &Url, body: &[u8]) -> Result<String>;
@@ -26,6 +31,35 @@ pub trait OpenAiBilling: Send + Sync {
 }
 
 tokio::task_local! { static TURN_BILLING: Billing; }
+
+/// Snapshot of the active turn billing context for propagation across `tokio::spawn`.
+#[derive(Clone)]
+pub struct CapturedTurnBilling(Billing);
+
+pub fn capture_turn_billing() -> Option<CapturedTurnBilling> {
+    has_turn_billing().then(|| CapturedTurnBilling(TURN_BILLING.with(Clone::clone)))
+}
+
+pub async fn with_captured_turn_billing<T>(
+    captured: Option<CapturedTurnBilling>,
+    future: impl std::future::Future<Output = T>,
+) -> T {
+    match captured {
+        Some(CapturedTurnBilling(b)) => TURN_BILLING.scope(b, future).await,
+        None => future.await,
+    }
+}
+
+pub(crate) fn current_team_billing() -> Option<Arc<dyn OpenAiBilling>> {
+    if !has_turn_billing() {
+        return None;
+    }
+    TURN_BILLING.with(|b| {
+        b.accounting
+            .is_team_billing()
+            .then(|| Arc::clone(&b.accounting))
+    })
+}
 
 pub async fn with_turn_billing<T>(
     accounting: Option<Arc<dyn OpenAiBilling>>,

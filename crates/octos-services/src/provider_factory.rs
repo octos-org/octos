@@ -59,7 +59,9 @@ pub fn create_provider_with_api_type(
             octos_llm::middleware::MiddlewareStack::new(provider).require_turn_billing(),
         ));
     }
-    Ok(provider)
+    Ok(Arc::new(octos_llm::middleware::MiddlewareStack::new(
+        provider,
+    )))
 }
 
 fn gateway_timeouts(config: &Config) -> (Option<u64>, Option<u64>) {
