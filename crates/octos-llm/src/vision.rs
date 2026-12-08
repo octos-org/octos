@@ -1,8 +1,13 @@
 //! Vision support: base64 image encoding for LLM providers.
 
+#[cfg(unix)]
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(unix)]
+use std::path::PathBuf;
+#[cfg(unix)]
 use std::sync::{Arc, Mutex, OnceLock};
+#[cfg(unix)]
 use std::time::SystemTime;
 
 use base64::Engine;
@@ -14,10 +19,15 @@ use sha2::{Digest, Sha256};
 pub const MAX_MEDIA_BYTES: u64 = 20 * 1024 * 1024;
 
 /// Bounded in-memory LRU cache for encoded media (`(mime, base64)`), keyed on
-/// fd-verified path and file metadata. Keeps repeated multi-turn requests from
-/// re-reading and re-encoding unchanged media while bounding memory usage.
+/// fd-verified path and Unix `dev + ctime` metadata. Keeps repeated multi-turn
+/// requests from re-reading and re-encoding unchanged media while bounding
+/// memory usage. Disabled on non-Unix platforms that lack an unforgeable
+/// metadata change token.
+#[cfg(unix)]
 const MAX_MEDIA_CACHE_ENTRIES: usize = 64;
+#[cfg(unix)]
 const MAX_MEDIA_CACHE_BYTES: usize = 64 * 1024 * 1024;
+#[cfg(unix)]
 const MAX_CACHED_ENTRY_BYTES: usize = MAX_MEDIA_CACHE_BYTES / 2;
 
 /// Read a media file for encoding without following a symlink and without
@@ -574,12 +584,14 @@ fn read_open_media(file: std::fs::File, path: &Path) -> Result<Vec<u8>> {
     read_open_media_with_meta(file, &meta, path)
 }
 
+#[cfg(unix)]
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 enum MediaKind {
     Image,
     Video,
 }
 
+#[cfg(unix)]
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 struct MediaCacheKey {
     kind: MediaKind,
@@ -587,14 +599,11 @@ struct MediaCacheKey {
     scope_root: Option<PathBuf>,
     len: u64,
     modified: SystemTime,
-    #[cfg(unix)]
     dev: u64,
-    #[cfg(unix)]
     ctime: (i64, i64),
-    #[cfg(not(unix))]
-    created: Option<SystemTime>,
 }
 
+#[cfg(unix)]
 impl MediaCacheKey {
     fn from_metadata(
         kind: MediaKind,
@@ -602,39 +611,31 @@ impl MediaCacheKey {
         scope_root: Option<&Path>,
         meta: &std::fs::Metadata,
     ) -> Option<Self> {
+        use std::os::unix::fs::MetadataExt;
         let modified = meta.modified().ok()?;
         let effective_scope_root = scope_root
             .filter(|root| path.starts_with(root))
             .map(Path::to_path_buf);
-        #[cfg(unix)]
-        let (dev, ctime) = {
-            use std::os::unix::fs::MetadataExt;
-            (meta.dev(), (meta.ctime(), meta.ctime_nsec()))
-        };
-        #[cfg(not(unix))]
-        let created = meta.created().ok();
         Some(Self {
             kind,
             path: path.to_path_buf(),
             scope_root: effective_scope_root,
             len: meta.len(),
             modified,
-            #[cfg(unix)]
-            dev,
-            #[cfg(unix)]
-            ctime,
-            #[cfg(not(unix))]
-            created,
+            dev: meta.dev(),
+            ctime: (meta.ctime(), meta.ctime_nsec()),
         })
     }
 }
 
+#[cfg(unix)]
 struct MediaCacheEntry {
     value: Arc<(String, String)>,
     encoded_bytes: usize,
     last_used: u64,
 }
 
+#[cfg(unix)]
 #[derive(Default)]
 struct MediaEncodeCache {
     entries: HashMap<MediaCacheKey, MediaCacheEntry>,
@@ -642,6 +643,7 @@ struct MediaEncodeCache {
     clock: u64,
 }
 
+#[cfg(unix)]
 impl MediaEncodeCache {
     fn get(&mut self, key: &MediaCacheKey) -> Option<Arc<(String, String)>> {
         let entry = self.entries.get_mut(key)?;
@@ -703,12 +705,15 @@ impl MediaEncodeCache {
     }
 }
 
+#[cfg(unix)]
 static MEDIA_ENCODE_CACHE: OnceLock<Mutex<MediaEncodeCache>> = OnceLock::new();
 
+#[cfg(unix)]
 fn media_encode_cache() -> &'static Mutex<MediaEncodeCache> {
     MEDIA_ENCODE_CACHE.get_or_init(|| Mutex::new(MediaEncodeCache::default()))
 }
 
+#[cfg(unix)]
 fn encode_media_cached<F>(
     path: &str,
     scope_root: Option<&Path>,
@@ -751,6 +756,26 @@ where
         }
     }
     Ok(encoded)
+}
+
+#[cfg(not(unix))]
+fn encode_media_uncached<F>(
+    path: &str,
+    scope_root: Option<&Path>,
+    encode_bytes: F,
+) -> Result<(String, String)>
+where
+    F: FnOnce(&[u8]) -> Result<(String, String)>,
+{
+    // Non-Unix filesystems lack a kernel-maintained unforgeable change token
+    // (e.g. Windows SetFileTime can restore mtime after a same-length in-place
+    // overwrite while keeping created unchanged), so never skip reading the
+    // current fd bytes or running snapshot/magic verification.
+    let path_ref = Path::new(path);
+    let file = open_media_no_follow_inner(path_ref, scope_root, || {})?;
+    let meta = validated_open_media_metadata(&file, path_ref)?;
+    let bytes = read_open_media_with_meta(file, &meta, path_ref)?;
+    encode_bytes(&bytes)
 }
 
 /// Walk every ancestor of `resolved` (including `resolved` itself) and
@@ -828,7 +853,7 @@ fn is_sniffed_video_container(bytes: &[u8]) -> bool {
 
 /// Encode an image file as base64 and return (mime_type, base64_data).
 pub fn encode_image(path: &str, scope_root: Option<&Path>) -> Result<(String, String)> {
-    encode_media_cached(path, scope_root, MediaKind::Image, |bytes| {
+    let encode = |bytes: &[u8]| -> Result<(String, String)> {
         verify_snapshot(path, bytes)?;
         // The tool sniffed a recognised image header when it ran; the file may
         // have been swapped since. Re-sniff so arbitrary payload cannot leave
@@ -843,7 +868,15 @@ pub fn encode_image(path: &str, scope_root: Option<&Path>) -> Result<(String, St
 
         let encoded = base64::engine::general_purpose::STANDARD.encode(bytes);
         Ok((mime.to_string(), encoded))
-    })
+    };
+    #[cfg(unix)]
+    {
+        encode_media_cached(path, scope_root, MediaKind::Image, encode)
+    }
+    #[cfg(not(unix))]
+    {
+        encode_media_uncached(path, scope_root, encode)
+    }
 }
 
 /// MIME derived from bytes, never an untrusted filename or server label.
@@ -1067,7 +1100,7 @@ pub fn is_video(path: &str) -> bool {
 
 /// Encode a video file as base64 and return (mime_type, base64_data).
 pub(crate) fn encode_video(path: &str, scope_root: Option<&Path>) -> Result<(String, String)> {
-    encode_media_cached(path, scope_root, MediaKind::Video, |bytes| {
+    let encode = |bytes: &[u8]| -> Result<(String, String)> {
         if !is_sniffed_video_container(bytes) {
             eyre::bail!(
                 "media file does not match a recognised video container (MP4 / MOV / MKV / WebM): {path}"
@@ -1086,5 +1119,13 @@ pub(crate) fn encode_video(path: &str, scope_root: Option<&Path>) -> Result<(Str
         };
         let encoded = base64::engine::general_purpose::STANDARD.encode(bytes);
         Ok((mime.to_string(), encoded))
-    })
+    };
+    #[cfg(unix)]
+    {
+        encode_media_cached(path, scope_root, MediaKind::Video, encode)
+    }
+    #[cfg(not(unix))]
+    {
+        encode_media_uncached(path, scope_root, encode)
+    }
 }
