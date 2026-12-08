@@ -30,10 +30,15 @@ const DEEP_HELPERS_JS: &str = "\
 const deepQuery=(s,r=document)=>{const h=r&&r.querySelector?r.querySelector(s):null;if(h)return h;\
 if(!r||!r.querySelectorAll)return null;for(const n of r.querySelectorAll('*'))if(n.shadowRoot){\
 const x=deepQuery(s,n.shadowRoot);if(x)return x;}return null;};\
-const deepActive=()=>{let a=document.activeElement;while(a&&a.shadowRoot&&a.shadowRoot.activeElement)a=a.shadowRoot.activeElement;return a;};\
+const frameDoc=(n)=>{try{return n&&n.contentDocument||null;}catch(_){return null;}};\
+const deepActive=()=>{let a=document.activeElement;for(;;){\
+const n=a&&a.shadowRoot&&a.shadowRoot.activeElement?a.shadowRoot.activeElement:(frameDoc(a)?frameDoc(a).activeElement:null);\
+if(!n||n===a)return a;a=n;}};\
 const deepFromPoint=(x,y)=>{const out=[],seen=new Set();\
-const push=(r)=>{if(!r||!r.elementsFromPoint)return;for(const n of r.elementsFromPoint(x,y)){\
-if(!seen.has(n)){seen.add(n);if(n.shadowRoot)push(n.shadowRoot);out.push(n);}}};push(document);return out;};\
+const push=(r,x,y)=>{if(!r||!r.elementsFromPoint)return;for(const n of r.elementsFromPoint(x,y)){\
+if(!seen.has(n)){seen.add(n);if(n.shadowRoot)push(n.shadowRoot,x,y);const d=frameDoc(n);\
+if(d){const b=n.getBoundingClientRect();push(d,x-b.left-n.clientLeft,y-b.top-n.clientTop);}out.push(n);}}};\
+push(document,x,y);return out;};\
 const isJsLink=(n)=>{const a=n&&n.closest?n.closest('a[href]'):null;\
 return !!(a&&(a.getAttribute('href')||a.href||'').trim().toLowerCase().startsWith('javascript:'));};\
 const labelCtrl=(n)=>{const l=n&&n.closest?n.closest('label'):null;if(!l)return null;\
