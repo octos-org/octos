@@ -2611,7 +2611,7 @@ pub(super) async fn run_standalone_turn(
         None
     };
     let reporter: Arc<dyn octos_agent::ProgressReporter> = Arc::new(
-        crate::api::ui_protocol_ledger::LedgerToolProgressReporter::new(
+        crate::api::ui_protocol_progress_mirror::LedgerToolProgressReporter::new(
             inner_reporter,
             ledger.clone(),
             session_id.clone(),
