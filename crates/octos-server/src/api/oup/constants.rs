@@ -23,8 +23,6 @@ pub(super) const PROMPT_SEND_BUDGET: std::time::Duration = std::time::Duration::
 /// pinned-tail rows are degraded (headroom for estimate error and output).
 pub(super) const APPUI_CONTEXT_PRESSURE_NUMERATOR: usize = 85;
 pub(super) const APPUI_CONTEXT_PRESSURE_DENOMINATOR: usize = 100;
-pub(super) const APPUI_CONTEXT_COMPACT_TARGET_NUMERATOR: usize = 2;
-pub(super) const APPUI_CONTEXT_COMPACT_TARGET_DENOMINATOR: usize = 3;
 /// Wall-clock budget for delivering a *terminal* task lifecycle update
 /// (`completed` / `failed` / `cancelled`) when the bounded progress
 /// channel is full. Long enough that real WebSocket backpressure can
