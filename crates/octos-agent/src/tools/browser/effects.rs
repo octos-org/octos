@@ -483,7 +483,7 @@ pub async fn execute_download_click(page: &Page, selector: &str) -> Result<()> {
         .evaluate(format!(
             "(()=>{{{TARGET_RESOLVER_JS}\
             const raw=deepQuery({sel});if(!raw)return false;\
-            const a=raw.closest?raw.closest('a[href],area[href]'):null;\
+            const a=raw.closest?raw.closest('a[href]'):null;\
             (a||raw).click();return true;}})()"
         ))
         .await

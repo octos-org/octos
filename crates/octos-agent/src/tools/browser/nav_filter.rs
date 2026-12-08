@@ -13,8 +13,8 @@ use chromiumoxide::cdp::browser_protocol::fetch::{
 };
 use chromiumoxide::cdp::browser_protocol::network::{ErrorReason, ResourceType};
 use chromiumoxide::cdp::browser_protocol::page::{
-    AddScriptToEvaluateOnNewDocumentParams, EventFrameAttached, EventFrameNavigated, FrameTree,
-    GetFrameTreeParams,
+    AddScriptToEvaluateOnNewDocumentParams, EventFrameAttached, EventFrameNavigated, Frame,
+    FrameTree, GetFrameTreeParams,
 };
 use chromiumoxide::cdp::browser_protocol::target::{
     CloseTargetParams, EventTargetCreated, GetTargetsParams, TargetId,
@@ -55,10 +55,22 @@ fn header_value<'a>(headers: &'a serde_json::Value, name: &str) -> Option<&'a st
     None
 }
 
+/// Derive a frame's effective security origin, treating opaque/sandboxed
+/// origins (`"://"`, `"null"`, empty) as `None` (fail-closed).
+fn frame_effective_origin(frame: &Frame) -> Option<String> {
+    let sec = frame.security_origin.trim();
+    if sec.is_empty() || sec == "://" || sec.eq_ignore_ascii_case("null") {
+        return None;
+    }
+    let sec_origin = display_origin(sec)?;
+    let url_origin = display_origin(&frame.url)?;
+    (sec_origin == url_origin).then_some(sec_origin)
+}
+
 fn collect_frame_tree(tree: &FrameTree, out: &mut HashMap<String, Option<String>>) {
     out.insert(
         tree.frame.id.as_ref().to_owned(),
-        display_origin(&tree.frame.url),
+        frame_effective_origin(&tree.frame),
     );
     if let Some(children) = &tree.child_frames {
         for child in children {
@@ -67,27 +79,33 @@ fn collect_frame_tree(tree: &FrameTree, out: &mut HashMap<String, Option<String>
     }
 }
 
-async fn refresh_primary_frames(page: &Page, out: &mut HashMap<String, Option<String>>) {
+async fn refresh_primary_frames(page: &Page, out: &mut HashMap<String, Option<String>>) -> bool {
     if let Ok(Ok(resp)) = tokio::time::timeout(
         Duration::from_millis(250),
         page.execute(GetFrameTreeParams::default()),
     )
     .await
     {
+        out.clear();
         collect_frame_tree(&resp.result.frame_tree, out);
+        return true;
     }
+    false
 }
 
 /// Fail-closed check that a non-read-only request targets the exact same origin
-/// as its initiator/document origin.
+/// as its initiator headers (`Origin`/`Referer`, at least one required, opaque
+/// `"null"` rejected), the requesting frame, and the top-level document.
 fn same_origin_write_allowed(
     target_url: &str,
     headers: &serde_json::Value,
-    doc_origin: Option<&str>,
+    frame_origin: Option<&str>,
+    top_origin: Option<&str>,
 ) -> bool {
     let Some(target_origin) = display_origin(target_url) else {
         return false;
     };
+    let mut header_proof = false;
     if let Some(raw_origin) = header_value(headers, "origin") {
         let trimmed = raw_origin.trim();
         if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("null") {
@@ -96,19 +114,25 @@ fn same_origin_write_allowed(
         if display_origin(trimmed).as_deref() != Some(target_origin.as_str()) {
             return false;
         }
+        header_proof = true;
     }
     if let Some(raw_referer) = header_value(headers, "referer") {
         let trimmed = raw_referer.trim();
-        if !trimmed.is_empty() && display_origin(trimmed).as_deref() != Some(target_origin.as_str())
-        {
-            return false;
+        if !trimmed.is_empty() {
+            if display_origin(trimmed).as_deref() != Some(target_origin.as_str()) {
+                return false;
+            }
+            header_proof = true;
         }
     }
-    doc_origin == Some(target_origin.as_str())
+    header_proof
+        && frame_origin == Some(target_origin.as_str())
+        && top_origin == Some(target_origin.as_str())
 }
 
 async fn request_allowed(
     managed: Option<&ManagedFilterContext>,
+    primary_target: &str,
     ev: &EventRequestPaused,
     primary_frames: &mut HashMap<String, Option<String>>,
     page: &Page,
@@ -131,24 +155,27 @@ async fn request_allowed(
                 if !ctx.config.allows(url) || !ssrf_ok {
                     return false;
                 }
-                let frame_id = ev.frame_id.as_ref();
-                let mut doc_origin = primary_frames.get(frame_id).and_then(|o| o.as_deref());
-                let target_origin = display_origin(url);
-                // If committed frame origin hasn't caught up with a just-committed
-                // same-origin navigation yet (and Origin header doesn't contradict),
-                // refresh from Page.getFrameTree once before deciding.
-                let origin_hdr = header_value(ev.request.headers.inner(), "origin");
-                let origin_contradicts = origin_hdr.is_some_and(|raw| {
-                    let t = raw.trim();
-                    t.is_empty()
-                        || t.eq_ignore_ascii_case("null")
-                        || display_origin(t) != target_origin
-                });
-                if !origin_contradicts && doc_origin != target_origin.as_deref() {
-                    refresh_primary_frames(page, primary_frames).await;
-                    doc_origin = primary_frames.get(frame_id).and_then(|o| o.as_deref());
+                // Refresh live frame tree on non-read-only writes so stale
+                // cross-stream navigation state cannot fail open. For top-level
+                // Document POST navigations, Page.getFrameTree may block while
+                // the navigation itself is paused in Fetch, so preserve tracked
+                // frames on timeout while still requiring matching Origin/Referer.
+                let refreshed = refresh_primary_frames(page, primary_frames).await;
+                if !is_doc && !refreshed {
+                    return false;
                 }
-                return same_origin_write_allowed(url, ev.request.headers.inner(), doc_origin);
+                let frame_origin = primary_frames
+                    .get(ev.frame_id.as_ref())
+                    .and_then(|o| o.as_deref());
+                let top_origin = primary_frames
+                    .get(primary_target)
+                    .and_then(|o| o.as_deref());
+                return same_origin_write_allowed(
+                    url,
+                    ev.request.headers.inner(),
+                    frame_origin,
+                    top_origin,
+                );
             }
             if is_doc {
                 return ctx.config.allows(url) && ssrf_ok;
@@ -208,7 +235,7 @@ pub(super) async fn install(
     let primary_target = page.target_id().as_ref().to_owned();
     let mut primary_frames: HashMap<String, Option<String>> = HashMap::new();
     primary_frames.insert(primary_target.clone(), None);
-    refresh_primary_frames(page, &mut primary_frames).await;
+    let _ = refresh_primary_frames(page, &mut primary_frames).await;
 
     // Close any pre-existing secondary page targets (e.g., default startup blank tab).
     if managed.is_some() {
@@ -250,6 +277,8 @@ pub(super) async fn install(
     let filter_page = page.clone();
     let handle = tokio::spawn(async move {
         let mut blocked_targets: HashSet<String> = HashSet::new();
+        let mut frame_attached_open = true;
+        let mut frame_navigated_open = true;
         loop {
             tokio::select! {
                 ev = target_created.next() => {
@@ -267,21 +296,27 @@ pub(super) async fn install(
                         .await;
                     }
                 }
-                ev = frame_attached.next() => {
-                    if let Some(ev) = ev
-                        && primary_frames.contains_key(ev.parent_frame_id.as_ref())
-                    {
-                        primary_frames
-                            .entry(ev.frame_id.as_ref().to_owned())
-                            .or_insert(None);
+                ev = frame_attached.next(), if frame_attached_open => {
+                    match ev {
+                        Some(ev) => {
+                            if primary_frames.contains_key(ev.parent_frame_id.as_ref()) {
+                                primary_frames
+                                    .entry(ev.frame_id.as_ref().to_owned())
+                                    .or_insert(None);
+                            }
+                        }
+                        None => frame_attached_open = false,
                     }
                 }
-                ev = frame_navigated.next() => {
-                    if let Some(ev) = ev {
-                        primary_frames.insert(
-                            ev.frame.id.as_ref().to_owned(),
-                            display_origin(&ev.frame.url),
-                        );
+                ev = frame_navigated.next(), if frame_navigated_open => {
+                    match ev {
+                        Some(ev) => {
+                            primary_frames.insert(
+                                ev.frame.id.as_ref().to_owned(),
+                                frame_effective_origin(&ev.frame),
+                            );
+                        }
+                        None => frame_navigated_open = false,
                     }
                 }
                 ev = paused.next() => {
@@ -302,24 +337,44 @@ pub(super) async fn install(
                             .await;
                         }
                     }
-                    while let Some(Some(a)) = frame_attached.next().now_or_never() {
-                        if primary_frames.contains_key(a.parent_frame_id.as_ref()) {
-                            primary_frames
-                                .entry(a.frame_id.as_ref().to_owned())
-                                .or_insert(None);
+                    if frame_attached_open {
+                        while let Some(next_ev) = frame_attached.next().now_or_never() {
+                            match next_ev {
+                                Some(a) => {
+                                    if primary_frames.contains_key(a.parent_frame_id.as_ref()) {
+                                        primary_frames
+                                            .entry(a.frame_id.as_ref().to_owned())
+                                            .or_insert(None);
+                                    }
+                                }
+                                None => {
+                                    frame_attached_open = false;
+                                    break;
+                                }
+                            }
                         }
                     }
-                    while let Some(Some(n)) = frame_navigated.next().now_or_never() {
-                        primary_frames.insert(
-                            n.frame.id.as_ref().to_owned(),
-                            display_origin(&n.frame.url),
-                        );
+                    if frame_navigated_open {
+                        while let Some(next_ev) = frame_navigated.next().now_or_never() {
+                            match next_ev {
+                                Some(n) => {
+                                    primary_frames.insert(
+                                        n.frame.id.as_ref().to_owned(),
+                                        frame_effective_origin(&n.frame),
+                                    );
+                                }
+                                None => {
+                                    frame_navigated_open = false;
+                                    break;
+                                }
+                            }
+                        }
                     }
 
                     let frame_id = ev.frame_id.as_ref();
                     let mut unmanaged_popup = blocked_targets.contains(frame_id);
                     if !unmanaged_popup && managed.is_some() && !primary_frames.contains_key(frame_id) {
-                        refresh_primary_frames(&filter_page, &mut primary_frames).await;
+                        let _ = refresh_primary_frames(&filter_page, &mut primary_frames).await;
                         if !primary_frames.contains_key(frame_id) {
                             unmanaged_popup = true;
                             blocked_targets.insert(frame_id.to_owned());
@@ -335,8 +390,14 @@ pub(super) async fn install(
                     let allowed = if unmanaged_popup {
                         false
                     } else {
-                        request_allowed(managed.as_ref(), &ev, &mut primary_frames, &filter_page)
-                            .await
+                        request_allowed(
+                            managed.as_ref(),
+                            &primary_target,
+                            &ev,
+                            &mut primary_frames,
+                            &filter_page,
+                        )
+                        .await
                     };
 
                     if allowed {
