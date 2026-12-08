@@ -1027,12 +1027,12 @@ impl GatewayRuntime {
             let serve_url = std::env::var("OCTOS_SERVE_URL")
                 .unwrap_or_else(|_| "http://127.0.0.1:8080".to_string());
             let admin_token = std::env::var("OCTOS_ADMIN_TOKEN").unwrap_or_default();
-            let admin_ctx = Arc::new(octos_agent::AdminApiContext {
+            let admin_ctx = Arc::new(octos_ext_admin::AdminApiContext {
                 http: reqwest::Client::new(),
                 serve_url,
                 admin_token,
             });
-            octos_agent::register_admin_api_tools(&mut tools, admin_ctx);
+            octos_ext_admin::register_admin_api_tools(&mut tools, admin_ctx);
             info!("admin mode: added admin API tools on top of full tool set");
         }
 

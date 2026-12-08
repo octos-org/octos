@@ -955,7 +955,6 @@ pub mod web_search;
 pub mod write_file;
 pub mod write_grant;
 
-pub mod admin;
 pub mod browser;
 pub mod cargo_fetch;
 pub mod check;

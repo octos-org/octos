@@ -15,6 +15,7 @@ members = [
     "crates/octos-llm",
     "crates/octos-kernel",
     "crates/octos-agent",
+    "crates/octos-ext-admin",
     "crates/octos-ext-peers",
     "crates/octos-bus",
     "crates/octos-workflows",
@@ -59,6 +60,7 @@ oasp-sdk = { git = "https://github.com/OminiX-ai/oasp-sdk-rs.git", tag = "v0.1.0
 octos-llm = { path = "crates/octos-llm" }
 octos-kernel = { path = "crates/octos-kernel" }
 octos-agent = { path = "crates/octos-agent" }
+octos-ext-admin = { path = "crates/octos-ext-admin" }
 octos-ext-peers = { path = "crates/octos-ext-peers" }
 octos-bus = { path = "crates/octos-bus" }
 octos-workflows = { path = "crates/octos-workflows" }
