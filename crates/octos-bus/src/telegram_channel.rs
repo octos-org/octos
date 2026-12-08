@@ -57,6 +57,21 @@ fn parse_reply_to(msg: &OutboundMessage) -> Option<MessageId> {
         .map(MessageId)
 }
 
+fn format_telegram_sender(u: &teloxide::types::User) -> String {
+    let id = u.id.to_string();
+    match &u.username {
+        Some(name) => format!("{id}|{name}"),
+        None => id,
+    }
+}
+
+fn file_ext_or(file_name: Option<&String>, default: &str) -> String {
+    file_name
+        .and_then(|n| std::path::Path::new(n).extension())
+        .map(|e| format!(".{}", e.to_string_lossy()))
+        .unwrap_or_else(|| default.to_string())
+}
+
 pub struct TelegramChannel {
     bot: Bot,
     allowed_senders: HashSet<String>,
@@ -169,6 +184,33 @@ impl TelegramChannel {
 
         let filename = format!("{}{}", file.meta.unique_id, ext);
         download_media(&self.http, &url, &[], &self.media_dir, &filename).await
+    }
+
+    async fn try_download_attachment(
+        &self,
+        media: &mut Vec<String>,
+        file_id: &FileId,
+        ext: &str,
+        kind: &str,
+    ) {
+        match tokio::time::timeout(
+            MEDIA_DOWNLOAD_TIMEOUT,
+            self.download_telegram_file(file_id, ext),
+        )
+        .await
+        {
+            Ok(Ok(path)) => media.push(path.display().to_string()),
+            Ok(Err(e)) => warn!("failed to download {kind}: {e}"),
+            Err(_) => warn!("{kind} download timed out after {MEDIA_DOWNLOAD_TIMEOUT:?}"),
+        }
+    }
+
+    async fn send_action(&self, chat_id: &str, action: ChatAction, label: &str) -> Result<()> {
+        self.bot
+            .send_chat_action(ChatId(parse_chat_id(chat_id)?), action)
+            .await
+            .wrap_err_with(|| format!("failed to send {label} action"))?;
+        Ok(())
     }
 
     /// Try to send an HTML message, falling back to plain text on parse error.
@@ -365,79 +407,38 @@ impl Channel for TelegramChannel {
 
                         // Download media attachments with timeout so we don't block polling
                         let mut media = Vec::new();
-
-                        if let Some(sizes) = msg.photo() {
-                            if let Some(photo) = sizes.last() {
-                                match tokio::time::timeout(
-                                    MEDIA_DOWNLOAD_TIMEOUT,
-                                    self.download_telegram_file(&photo.file.id, ".jpg"),
-                                )
-                                .await
-                                {
-                                    Ok(Ok(path)) => media.push(path.display().to_string()),
-                                    Ok(Err(e)) => warn!("failed to download photo: {e}"),
-                                    Err(_) => warn!(
-                                        "photo download timed out after {MEDIA_DOWNLOAD_TIMEOUT:?}"
-                                    ),
-                                }
-                            }
+                        if let Some(photo) = msg.photo().and_then(|sizes| sizes.last()) {
+                            self.try_download_attachment(
+                                &mut media,
+                                &photo.file.id,
+                                ".jpg",
+                                "photo",
+                            )
+                            .await;
                         }
-
                         if let Some(voice) = msg.voice() {
-                            match tokio::time::timeout(
-                                MEDIA_DOWNLOAD_TIMEOUT,
-                                self.download_telegram_file(&voice.file.id, ".ogg"),
+                            self.try_download_attachment(
+                                &mut media,
+                                &voice.file.id,
+                                ".ogg",
+                                "voice",
                             )
-                            .await
-                            {
-                                Ok(Ok(path)) => media.push(path.display().to_string()),
-                                Ok(Err(e)) => warn!("failed to download voice: {e}"),
-                                Err(_) => warn!(
-                                    "voice download timed out after {MEDIA_DOWNLOAD_TIMEOUT:?}"
-                                ),
-                            }
+                            .await;
                         }
-
                         if let Some(audio) = msg.audio() {
-                            let ext = audio
-                                .file_name
-                                .as_ref()
-                                .and_then(|n| std::path::Path::new(n).extension())
-                                .map(|e| format!(".{}", e.to_string_lossy()))
-                                .unwrap_or_else(|| ".mp3".to_string());
-                            match tokio::time::timeout(
-                                MEDIA_DOWNLOAD_TIMEOUT,
-                                self.download_telegram_file(&audio.file.id, &ext),
-                            )
-                            .await
-                            {
-                                Ok(Ok(path)) => media.push(path.display().to_string()),
-                                Ok(Err(e)) => warn!("failed to download audio: {e}"),
-                                Err(_) => warn!(
-                                    "audio download timed out after {MEDIA_DOWNLOAD_TIMEOUT:?}"
-                                ),
-                            }
+                            let ext = file_ext_or(audio.file_name.as_ref(), ".mp3");
+                            self.try_download_attachment(&mut media, &audio.file.id, &ext, "audio")
+                                .await;
                         }
-
                         if let Some(doc) = msg.document() {
-                            let ext = doc
-                                .file_name
-                                .as_ref()
-                                .and_then(|n| std::path::Path::new(n).extension())
-                                .map(|e| format!(".{}", e.to_string_lossy()))
-                                .unwrap_or_default();
-                            match tokio::time::timeout(
-                                MEDIA_DOWNLOAD_TIMEOUT,
-                                self.download_telegram_file(&doc.file.id, &ext),
+                            let ext = file_ext_or(doc.file_name.as_ref(), "");
+                            self.try_download_attachment(
+                                &mut media,
+                                &doc.file.id,
+                                &ext,
+                                "document",
                             )
-                            .await
-                            {
-                                Ok(Ok(path)) => media.push(path.display().to_string()),
-                                Ok(Err(e)) => warn!("failed to download document: {e}"),
-                                Err(_) => warn!(
-                                    "document download timed out after {MEDIA_DOWNLOAD_TIMEOUT:?}"
-                                ),
-                            }
+                            .await;
                         }
 
                         // Skip messages with no text and no media
@@ -448,13 +449,7 @@ impl Channel for TelegramChannel {
                         let sender_id = msg
                             .from
                             .as_ref()
-                            .map(|u| {
-                                let id = u.id.to_string();
-                                match &u.username {
-                                    Some(name) => format!("{id}|{name}"),
-                                    None => id,
-                                }
-                            })
+                            .map(format_telegram_sender)
                             .unwrap_or_default();
 
                         if !self.is_allowed(&sender_id) {
@@ -487,13 +482,7 @@ impl Channel for TelegramChannel {
                             warn!("Failed to answer callback query: {e}");
                         }
 
-                        let sender_id = {
-                            let id = cb.from.id.to_string();
-                            match &cb.from.username {
-                                Some(name) => format!("{id}|{name}"),
-                                None => id,
-                            }
-                        };
+                        let sender_id = format_telegram_sender(&cb.from);
 
                         if !self.is_allowed(&sender_id) {
                             continue;
@@ -634,19 +623,13 @@ impl Channel for TelegramChannel {
     }
 
     async fn send_typing(&self, chat_id: &str) -> Result<()> {
-        self.bot
-            .send_chat_action(ChatId(parse_chat_id(chat_id)?), ChatAction::Typing)
+        self.send_action(chat_id, ChatAction::Typing, "typing")
             .await
-            .wrap_err("failed to send typing action")?;
-        Ok(())
     }
 
     async fn send_listening(&self, chat_id: &str) -> Result<()> {
-        self.bot
-            .send_chat_action(ChatId(parse_chat_id(chat_id)?), ChatAction::RecordVoice)
+        self.send_action(chat_id, ChatAction::RecordVoice, "record_voice")
             .await
-            .wrap_err("failed to send record_voice action")?;
-        Ok(())
     }
 
     async fn send_with_id(&self, msg: &OutboundMessage) -> Result<Option<String>> {

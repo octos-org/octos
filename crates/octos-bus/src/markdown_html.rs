@@ -319,93 +319,55 @@ fn is_ordered_list_item(s: &str) -> bool {
 /// in the escaped text. The patterns we convert don't contain `<`, `>`, `&`
 /// so they survive HTML escaping unchanged.
 fn convert_inline(input: &str) -> String {
+    // Bold: **...** and __...__; strikethrough: ~~...~~ (must check before single *)
+    const DOUBLE_RULES: &[(char, &str)] = &[('*', "b"), ('_', "b"), ('~', "s")];
+    // Italic: *...* and _..._ (single, not ** / __)
+    const ITALIC_RULES: &[(char, &str)] = &[('*', "i"), ('_', "i")];
+
     let chars: Vec<char> = input.chars().collect();
     let len = chars.len();
     let mut result = String::with_capacity(input.len());
     let mut i = 0;
 
-    while i < len {
+    'outer: while i < len {
         // Inline code: `...`
-        if chars[i] == '`' {
-            if let Some((code, end)) = extract_delimited(&chars, i, '`', '`') {
-                result.push_str("<code>");
-                result.push_str(&code);
-                result.push_str("</code>");
-                i = end;
-                continue;
-            }
+        if chars[i] == '`'
+            && let Some((code, end)) = extract_delimited(&chars, i, '`', 1)
+        {
+            result.push_str(&format!("<code>{code}</code>"));
+            i = end;
+            continue;
         }
-
-        // Bold: **...** (must check before single *)
-        if i + 1 < len && chars[i] == '*' && chars[i + 1] == '*' {
-            if let Some((text, end)) = extract_double_delimited(&chars, i, '*') {
-                result.push_str("<b>");
-                result.push_str(&text);
-                result.push_str("</b>");
-                i = end;
-                continue;
-            }
-        }
-
-        // Bold: __...__
-        if i + 1 < len && chars[i] == '_' && chars[i + 1] == '_' {
-            if let Some((text, end)) = extract_double_delimited(&chars, i, '_') {
-                result.push_str("<b>");
-                result.push_str(&text);
-                result.push_str("</b>");
-                i = end;
-                continue;
-            }
-        }
-
-        // Strikethrough: ~~...~~
-        if i + 1 < len && chars[i] == '~' && chars[i + 1] == '~' {
-            if let Some((text, end)) = extract_double_delimited(&chars, i, '~') {
-                result.push_str("<s>");
-                result.push_str(&text);
-                result.push_str("</s>");
-                i = end;
-                continue;
-            }
-        }
-
-        // Italic: *...* (single, not **)
-        if chars[i] == '*' && (i + 1 >= len || chars[i + 1] != '*') {
-            if let Some((text, end)) = extract_delimited(&chars, i, '*', '*') {
-                if !text.is_empty() {
-                    result.push_str("<i>");
-                    result.push_str(&text);
-                    result.push_str("</i>");
+        if i + 1 < len {
+            for &(delim, tag) in DOUBLE_RULES {
+                if chars[i] == delim
+                    && chars[i + 1] == delim
+                    && let Some((text, end)) = extract_delimited(&chars, i, delim, 2)
+                {
+                    result.push_str(&format!("<{tag}>{text}</{tag}>"));
                     i = end;
-                    continue;
+                    continue 'outer;
                 }
             }
         }
-
-        // Italic: _..._ (single, not __)
-        if chars[i] == '_' && (i + 1 >= len || chars[i + 1] != '_') {
-            if let Some((text, end)) = extract_delimited(&chars, i, '_', '_') {
-                if !text.is_empty() {
-                    result.push_str("<i>");
-                    result.push_str(&text);
-                    result.push_str("</i>");
-                    i = end;
-                    continue;
-                }
+        for &(delim, tag) in ITALIC_RULES {
+            if chars[i] == delim
+                && (i + 1 >= len || chars[i + 1] != delim)
+                && let Some((text, end)) = extract_delimited(&chars, i, delim, 1)
+            {
+                result.push_str(&format!("<{tag}>{text}</{tag}>"));
+                i = end;
+                continue 'outer;
             }
         }
 
         // Link: [text](url)
-        if chars[i] == '[' {
-            if let Some((link_text, url, end)) = extract_link(&chars, i) {
-                result.push_str("<a href=\"");
-                result.push_str(&url);
-                result.push_str("\">");
-                result.push_str(&link_text);
-                result.push_str("</a>");
-                i = end;
-                continue;
-            }
+        if chars[i] == '['
+            && let Some((link_text, url, end)) = extract_link(&chars, i)
+        {
+            result.push_str(&format!("<a href=\"{url}\">{link_text}</a>"));
+            i = end;
+            continue;
         }
 
         result.push(chars[i]);
@@ -415,49 +377,32 @@ fn convert_inline(input: &str) -> String {
     result
 }
 
-/// Extract content between single-character delimiters.
+/// Extract content between single-character delimiters (`width == 1`) or
+/// double-character delimiters (**, __, ~~; `width == 2`).
 /// Returns (content, position after closing delimiter).
 fn extract_delimited(
     chars: &[char],
     start: usize,
-    open: char,
-    close: char,
+    delim: char,
+    width: usize,
 ) -> Option<(String, usize)> {
-    if chars[start] != open {
+    if start + width > chars.len() || !chars[start..start + width].iter().all(|&c| c == delim) {
         return None;
     }
-    let content_start = start + 1;
+    let content_start = start + width;
     let mut j = content_start;
-    while j < chars.len() {
-        if chars[j] == close && j > content_start {
-            let content: String = chars[content_start..j].iter().collect();
-            return Some((content, j + 1));
+    while j + width <= chars.len() {
+        if chars[j..j + width].iter().all(|&c| c == delim) {
+            if j > content_start {
+                return Some((chars[content_start..j].iter().collect(), j + width));
+            }
+            // An immediately closing single delimiter is skipped, as before;
+            // an empty double-delimited span is not a match.
+            if width == 2 {
+                return None;
+            }
         }
         // Don't span across newlines for inline elements
-        if chars[j] == '\n' {
-            return None;
-        }
-        j += 1;
-    }
-    None
-}
-
-/// Extract content between double-character delimiters (**, __, ~~).
-/// Returns (content, position after closing delimiter).
-fn extract_double_delimited(chars: &[char], start: usize, delim: char) -> Option<(String, usize)> {
-    if start + 1 >= chars.len() || chars[start] != delim || chars[start + 1] != delim {
-        return None;
-    }
-    let content_start = start + 2;
-    let mut j = content_start;
-    while j + 1 < chars.len() {
-        if chars[j] == delim && chars[j + 1] == delim {
-            if j > content_start {
-                let content: String = chars[content_start..j].iter().collect();
-                return Some((content, j + 2));
-            }
-            return None;
-        }
         if chars[j] == '\n' {
             return None;
         }

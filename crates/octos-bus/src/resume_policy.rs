@@ -332,9 +332,8 @@ pub fn filter_orphaned_thinking_only_messages(
         // retry is under way (`preserve_in_flight_tail`). On a cold reload it
         // is an interrupted turn with no live task behind it, so it is dropped
         // like any other orphan rather than resumed.
-        let is_tail = idx + 1 == total;
-        let is_live_tail = is_tail && preserve_in_flight_tail;
-        if !is_live_tail && is_thinking_only(&msg) {
+        let is_live_tail = idx + 1 == total && preserve_in_flight_tail;
+        if !is_live_tail && is_empty_assistant(&msg, true) {
             dropped += 1;
         } else {
             kept.push(msg);
@@ -344,25 +343,15 @@ pub fn filter_orphaned_thinking_only_messages(
     (kept, dropped)
 }
 
-fn is_thinking_only(msg: &Message) -> bool {
-    if !matches!(msg.role, MessageRole::Assistant) {
-        return false;
-    }
-    let reasoning = msg
-        .reasoning_content
-        .as_deref()
-        .map(|r| !r.trim().is_empty())
-        .unwrap_or(false);
-    if !reasoning {
-        return false;
-    }
-    let empty_content = msg.content.trim().is_empty();
-    let empty_calls = msg
-        .tool_calls
-        .as_ref()
-        .map(|calls| calls.is_empty())
-        .unwrap_or(true);
-    empty_content && empty_calls
+fn is_empty_assistant(msg: &Message, want_reasoning: bool) -> bool {
+    matches!(msg.role, MessageRole::Assistant)
+        && msg.content.trim().is_empty()
+        && msg.tool_calls.as_ref().is_none_or(Vec::is_empty)
+        && msg
+            .reasoning_content
+            .as_deref()
+            .is_some_and(|r| !r.trim().is_empty())
+            == want_reasoning
 }
 
 /// Pass 3: drop assistant messages that carry no useful payload.
@@ -371,44 +360,13 @@ fn is_thinking_only(msg: &Message) -> bool {
 /// `tool_calls` AND no `reasoning_content`. The message contributes nothing
 /// to the transcript and some providers reject it outright.
 pub fn filter_whitespace_only_assistant_messages(messages: Vec<Message>) -> (Vec<Message>, usize) {
-    let mut dropped = 0_usize;
-    let mut kept = Vec::with_capacity(messages.len());
-
-    for msg in messages.into_iter() {
-        if is_whitespace_only_assistant(&msg) {
-            dropped += 1;
-        } else {
-            kept.push(msg);
-        }
-    }
-
+    let before = messages.len();
+    let kept: Vec<Message> = messages
+        .into_iter()
+        .filter(|msg| !is_empty_assistant(msg, false))
+        .collect();
+    let dropped = before - kept.len();
     (kept, dropped)
-}
-
-fn is_whitespace_only_assistant(msg: &Message) -> bool {
-    if !matches!(msg.role, MessageRole::Assistant) {
-        return false;
-    }
-    if !msg.content.trim().is_empty() {
-        return false;
-    }
-    let has_calls = msg
-        .tool_calls
-        .as_ref()
-        .map(|calls| !calls.is_empty())
-        .unwrap_or(false);
-    if has_calls {
-        return false;
-    }
-    let has_reasoning = msg
-        .reasoning_content
-        .as_deref()
-        .map(|r| !r.trim().is_empty())
-        .unwrap_or(false);
-    if has_reasoning {
-        return false;
-    }
-    true
 }
 
 fn roots_user_turn(msg: &Message) -> bool {

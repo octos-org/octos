@@ -431,37 +431,37 @@ impl ChannelManager {
     }
 }
 
+fn record_outbound_send_error(channel: &str, kind: &'static str) {
+    metrics::counter!(
+        "octos_bus_outbound_send_errors_total",
+        "channel" => channel.to_string(),
+        "kind" => kind,
+    )
+    .increment(1);
+}
+
 /// Send one outbound message (or its platform-formatted chunks) on a single
 /// channel's dedicated worker, with one bounded transient retry and error
 /// metrics.
 async fn deliver_outbound_to_channel(channel: &dyn Channel, msg: &OutboundMessage) {
     if !msg.media.is_empty() {
         if let Err(e) = send_with_retry(channel, msg).await {
-            metrics::counter!(
-                "octos_bus_outbound_send_errors_total",
-                "channel" => msg.channel.clone(),
-                "kind" => "file",
-            )
-            .increment(1);
+            record_outbound_send_error(&msg.channel, "file");
             error!(
                 channel = msg.channel,
-                "Failed to send outbound file message: {e}",
+                "Failed to send outbound file message: {e}"
             );
         }
     } else if msg.content.is_empty() {
-        if !msg.metadata.is_null() && msg.metadata != serde_json::json!({}) {
-            if let Err(e) = send_with_retry(channel, msg).await {
-                metrics::counter!(
-                    "octos_bus_outbound_send_errors_total",
-                    "channel" => msg.channel.clone(),
-                    "kind" => "metadata",
-                )
-                .increment(1);
-                error!(
-                    channel = msg.channel,
-                    "Failed to send metadata message: {e}",
-                );
-            }
+        if !msg.metadata.is_null()
+            && msg.metadata != serde_json::json!({})
+            && let Err(e) = send_with_retry(channel, msg).await
+        {
+            record_outbound_send_error(&msg.channel, "metadata");
+            error!(
+                channel = msg.channel,
+                "Failed to send metadata message: {e}"
+            );
         }
     } else {
         let config = ChunkConfig {
@@ -473,12 +473,7 @@ async fn deliver_outbound_to_channel(channel: &dyn Channel, msg: &OutboundMessag
             let mut chunk_msg = msg.clone();
             chunk_msg.content = chunk;
             if let Err(e) = send_with_retry(channel, &chunk_msg).await {
-                metrics::counter!(
-                    "octos_bus_outbound_send_errors_total",
-                    "channel" => msg.channel.clone(),
-                    "kind" => "text",
-                )
-                .increment(1);
+                record_outbound_send_error(&msg.channel, "text");
                 error!(
                     channel = msg.channel,
                     chunk = i + 1,
