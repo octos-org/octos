@@ -42,9 +42,9 @@ pub type IdTakenProbe = Arc<dyn Fn(&str, bool) -> bool + Send + Sync>;
 /// OTP and session manager with optional disk persistence.
 pub struct AuthManager {
     pending_otps: RwLock<HashMap<String, PendingOtp>>,
-    /// One-time login links: SHA-256 of the link token -> (user id, expiry).
-    /// Minted by an admin or team owner; consumed on first use.
-    login_links: RwLock<HashMap<Vec<u8>, (String, DateTime<Utc>)>>,
+    /// One-time login links: token -> (user id, expiry), in memory like
+    /// `sessions`. Minted by an admin or team owner; consumed on first use.
+    login_links: RwLock<HashMap<String, (String, DateTime<Utc>)>>,
     sessions: RwLock<HashMap<String, ActiveSession>>,
     smtp_config: RwLock<Option<SmtpConfig>>,
     /// Pre-resolved SMTP password from the selected profile email settings or
@@ -520,23 +520,17 @@ impl AuthManager {
     /// Mint a one-time login link token for `user_id`, valid for 24 hours.
     /// The caller authorizes (deployment admin, or the team owner for a member).
     pub async fn create_login_link(&self, user_id: &str) -> (String, DateTime<Utc>) {
-        use sha2::Digest;
         let token = generate_session_token();
         let expires_at = Utc::now() + Duration::hours(24);
         let mut links = self.login_links.write().await;
         links.retain(|_, (_, exp)| *exp > Utc::now());
-        links.insert(
-            sha2::Sha256::digest(token.as_bytes()).to_vec(),
-            (user_id.to_owned(), expires_at),
-        );
+        links.insert(token.clone(), (user_id.to_owned(), expires_at));
         (token, expires_at)
     }
 
     /// Consume a login link token: the user id it was minted for, once.
     pub async fn consume_login_link(&self, token: &str) -> Option<String> {
-        use sha2::Digest;
-        let digest = sha2::Sha256::digest(token.trim().as_bytes()).to_vec();
-        let (user_id, expires_at) = self.login_links.write().await.remove(&digest)?;
+        let (user_id, expires_at) = self.login_links.write().await.remove(token.trim())?;
         (expires_at > Utc::now()).then_some(user_id)
     }
 
