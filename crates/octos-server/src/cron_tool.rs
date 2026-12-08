@@ -633,6 +633,8 @@ impl Tool for CronTool {
 
     fn description(&self) -> &str {
         "Manage recurring or one-time tasks: add, list, remove, enable, disable. \
+         Only add, remove, enable or disable jobs when the user explicitly asks for \
+         scheduling; never create jobs proactively. Listing is always allowed. \
          In agent mode, message is your task at firing time; use tools as needed and \
          return [SILENT] when no delivery is needed. Channel/chat_id default to this \
          conversation; do not ask for them. Cron defaults to UTC: always set an IANA \
