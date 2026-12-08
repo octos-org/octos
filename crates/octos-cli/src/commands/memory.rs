@@ -264,11 +264,10 @@ async fn run_reindex(dry_run: bool, data_dir: Option<PathBuf>) -> Result<()> {
     let before = store.vector_coverage();
     let pending = store.episodes_needing_vectors().await?;
 
-    println!("{}", "Episode vector coverage".bold());
-    println!("  data dir      {}", data_dir.display());
-    println!("  index width   {dimension}");
-    println!(
-        "  vectorized    {} / {} ({:.0}%)",
+    print!(
+        "{}\n  data dir      {}\n  index width   {dimension}\n  vectorized    {} / {} ({:.0}%)\n",
+        "Episode vector coverage".bold(),
+        data_dir.display(),
         before.vectorized,
         before.total,
         before.ratio() * 100.0
@@ -464,40 +463,31 @@ async fn run_embedder(fetch: bool, data_dir: Option<PathBuf>) -> Result<()> {
         None => octos_services::config_context::resolve_config_context(None).data_dir,
     };
     let status = em::model_status(&root);
-    println!("{}", "Bundled embedding model".bold());
-    println!(
-        "  model         EmbeddingGemma-300M Q8_0 ({})",
-        em::DEFAULT_MODEL_ID
-    );
-    println!("  path          {}", status.path.display());
-    println!(
-        "  on disk       {}",
-        if status.complete {
-            "complete".green().to_string()
-        } else if status.present {
-            format!(
-                "{} of {} bytes (incomplete)",
-                status.bytes,
-                em::DEFAULT_MODEL_BYTES
-            )
-            .yellow()
-            .to_string()
-        } else {
-            "absent".yellow().to_string()
-        }
-    );
-    println!("  source        {}", em::DEFAULT_MODEL_URL);
-    println!(
-        "  licence       {} (Gemma Terms of Use)",
-        em::DEFAULT_MODEL_LICENSE_URL
-    );
-    println!(
-        "  auto-download {}",
+    let on_disk = if status.complete {
+        "complete".green().to_string()
+    } else if status.present {
+        format!(
+            "{} of {} bytes (incomplete)",
+            status.bytes,
+            em::DEFAULT_MODEL_BYTES
+        )
+        .yellow()
+        .to_string()
+    } else {
+        "absent".yellow().to_string()
+    };
+    print!(
+        "{}\n  model         EmbeddingGemma-300M Q8_0 ({})\n  path          {}\n  on disk       {on_disk}\n  source        {}\n  licence       {} (Gemma Terms of Use)\n  auto-download {}\n",
+        "Bundled embedding model".bold(),
+        em::DEFAULT_MODEL_ID,
+        status.path.display(),
+        em::DEFAULT_MODEL_URL,
+        em::DEFAULT_MODEL_LICENSE_URL,
         if em::downloads_allowed(None) {
             "enabled"
         } else {
             "disabled"
-        }
+        },
     );
     if !cfg!(feature = "embed-llama") {
         println!(
