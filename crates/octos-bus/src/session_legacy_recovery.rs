@@ -235,12 +235,19 @@ pub(super) fn reconcile_for_rewrite(
 }
 
 fn refuse_frozen(path: &'static str, key: &SessionKey, reason: &'static str) -> eyre::Report {
-    warn!(
-        key = %key,
-        path,
-        reason,
-        "refusing legacy frozen session operation"
-    );
+    if path == "rewrite" {
+        warn!(
+            key = %key,
+            reason,
+            "refusing to rewrite: the active meta does not name its sealed count while sealed segments are on disk"
+        );
+    } else {
+        warn!(
+            key = %key,
+            reason,
+            "refusing legacy frozen session recovery on append"
+        );
+    }
     record_frozen_state(path, "refused");
     eyre::Report::new(LegacyFrozenSessionError {
         session_key: key.0.clone(),

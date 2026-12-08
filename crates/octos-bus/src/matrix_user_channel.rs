@@ -555,6 +555,9 @@ fn content_other_mentions(content: &Value, body: &str, self_user_id: &str) -> Ve
         }
     }
 
+    // The hand-typed MXID mentions in the text. The `@` must start a token
+    // (preceded by whitespace or opening punctuation) so email addresses do
+    // not count.
     let text = strip_reply_fallback(content, body);
     let bytes = text.as_bytes();
     let mut i = 0;

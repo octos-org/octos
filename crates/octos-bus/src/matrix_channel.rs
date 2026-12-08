@@ -185,6 +185,7 @@ impl BotRouter {
         Ok(())
     }
 
+    /// Apply `mutate` to the room-bot mappings and persist them to disk.
     async fn mutate_room_bots(
         &self,
         mutate: impl FnOnce(&mut HashMap<String, HashSet<String>>),
@@ -457,6 +458,7 @@ impl BotRouter {
     }
 }
 
+/// Atomically persist `value` to disk (write to temp file, then rename).
 fn write_json_atomic<T: Serialize>(path: &std::path::Path, value: &T, label: &str) -> Result<()> {
     let data = serde_json::to_string_pretty(value)
         .wrap_err_with(|| format!("failed to serialize {label}"))?;
@@ -1639,6 +1641,11 @@ async fn handle_transaction(
                     {
                         warn!(txn_id, room_id, invited_user = state_key, error = %e, "failed to join invited room");
                     } else if let Some(profile_id) = state.bot_router.route(state_key).await
+                        // Record room → bot mapping for routing.
+                        // When only one bot is in a room, messages route to
+                        // that bot without requiring @mention (DM and
+                        // single-bot group rooms). When multiple bots are in
+                        // the same room, @mention is required to disambiguate.
                         && let Err(e) = state.bot_router.add_room_bot(room_id, &profile_id).await
                     {
                         warn!(txn_id, room_id, error = %e, "failed to record room-bot mapping");
@@ -2234,8 +2241,11 @@ fn extract_prompt_flag(args: &str) -> (String, Option<String>) {
     let before = args[..idx].trim().to_string();
     let after = args[idx + prompt_marker.len()..].trim();
     let prompt = if let Some(stripped) = after.strip_prefix('"') {
+        // Up to the closing quote; with no closing quote, take everything
+        // after the opening quote.
         Some(stripped.split('"').next().unwrap_or(stripped).to_string())
     } else {
+        // No quotes — take everything as prompt
         (!after.is_empty()).then(|| after.to_string())
     };
     (before, prompt)

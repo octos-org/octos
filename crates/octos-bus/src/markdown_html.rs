@@ -319,8 +319,10 @@ fn is_ordered_list_item(s: &str) -> bool {
 /// in the escaped text. The patterns we convert don't contain `<`, `>`, `&`
 /// so they survive HTML escaping unchanged.
 fn convert_inline(input: &str) -> String {
+    // Bold: **...** and __...__; strikethrough: ~~...~~ (must check before single *)
     const DOUBLE_RULES: &[(char, &str)] = &[('*', "b"), ('_', "b"), ('~', "s")];
-    const SINGLE_RULES: &[(char, &str)] = &[('`', "code"), ('*', "i"), ('_', "i")];
+    // Italic: *...* and _..._ (single, not ** / __)
+    const ITALIC_RULES: &[(char, &str)] = &[('*', "i"), ('_', "i")];
 
     let chars: Vec<char> = input.chars().collect();
     let len = chars.len();
@@ -328,7 +330,7 @@ fn convert_inline(input: &str) -> String {
     let mut i = 0;
 
     'outer: while i < len {
-        // Inline code: `...` (checked before bold/italic), plus **bold**, __bold__, ~~strike~~
+        // Inline code: `...`
         if chars[i] == '`'
             && let Some((code, end)) = extract_delimited(&chars, i, '`', 1)
         {
@@ -348,7 +350,7 @@ fn convert_inline(input: &str) -> String {
                 }
             }
         }
-        for &(delim, tag) in &SINGLE_RULES[1..] {
+        for &(delim, tag) in ITALIC_RULES {
             if chars[i] == delim
                 && (i + 1 >= len || chars[i + 1] != delim)
                 && let Some((text, end)) = extract_delimited(&chars, i, delim, 1)
@@ -375,7 +377,8 @@ fn convert_inline(input: &str) -> String {
     result
 }
 
-/// Extract content between single- or double-character delimiters (`, *, _, **, __, ~~).
+/// Extract content between single-character delimiters (`width == 1`) or
+/// double-character delimiters (**, __, ~~; `width == 2`).
 /// Returns (content, position after closing delimiter).
 fn extract_delimited(
     chars: &[char],
@@ -390,8 +393,14 @@ fn extract_delimited(
     let mut j = content_start;
     while j + width <= chars.len() {
         if chars[j..j + width].iter().all(|&c| c == delim) {
-            return (j > content_start)
-                .then(|| (chars[content_start..j].iter().collect(), j + width));
+            if j > content_start {
+                return Some((chars[content_start..j].iter().collect(), j + width));
+            }
+            // An immediately closing single delimiter is skipped, as before;
+            // an empty double-delimited span is not a match.
+            if width == 2 {
+                return None;
+            }
         }
         // Don't span across newlines for inline elements
         if chars[j] == '\n' {

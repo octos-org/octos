@@ -151,6 +151,7 @@ impl WeComBotChannel {
                 .unwrap_or_default()
                 .trim()
                 .to_string(),
+            // Extract text parts from mixed message items
             "mixed" => body
                 .pointer("/mixed/msg_item")
                 .and_then(Value::as_array)
