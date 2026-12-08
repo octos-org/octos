@@ -84,4 +84,6 @@ pub use profile::ProfileRuntime;
 pub mod model_spend;
 pub use profile_registry::ProfileRuntimeRegistry;
 pub use session::SessionRuntime;
-pub use turn_engine::{AgentRuntimeDeps, TurnEngine, TurnOutcome, TurnRequest};
+pub use turn_engine::{
+    AgentRuntimeDeps, InlineToolApproval, TurnEngine, TurnOutcome, TurnRequest, TurnScopes,
+};
