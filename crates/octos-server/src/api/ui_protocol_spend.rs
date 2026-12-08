@@ -18,6 +18,16 @@ pub(super) fn accounting(
     turn: &TurnId,
 ) -> Arc<dyn octos_llm::openai::OpenAiBilling> {
     let limits = profile.config.spend_limits.clone().unwrap_or_default();
+    if let Some(team_billing) = crate::api::team_spend::for_interactive_turn(
+        state,
+        ws.spend_identity(),
+        &profile.profile_id,
+        session,
+        turn,
+        limits.model_pricing.clone(),
+    ) {
+        return team_billing;
+    }
     let (state, ws, ledger, wire, id) = (
         state.clone(),
         ws.clone(),

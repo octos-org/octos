@@ -633,6 +633,15 @@ pub(super) async fn handle_raw_appui_rpc_with_identity(
         method if crate::api::snapshot_sharing::METHODS.contains(&method) => {
             crate::api::snapshot_sharing::rpc(state, ws.snapshot_owner.as_deref(), request).await
         }
+        method if crate::api::team_spend::is_method(method) => {
+            crate::api::team_spend::rpc(
+                state,
+                features.team_workspaces,
+                connection_identity.or(ws.notification_identity.as_ref()),
+                request,
+            )
+            .await
+        }
         method if crate::api::team_scope::is_method(method) => {
             crate::api::team_scope::rpc(
                 state,
