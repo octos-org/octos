@@ -4,7 +4,6 @@
 //! workflows, sandbox) depend only on pure primitives without recompiling on
 //! protocol changes.
 
-pub mod app_ui;
 pub mod app_ui_codec;
 pub mod autonomy_rpc;
 pub mod browser_action;

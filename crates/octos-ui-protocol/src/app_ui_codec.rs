@@ -41,11 +41,6 @@ pub fn strip_ndjson_line_ending_bytes(line: &mut Vec<u8>) {
     }
 }
 
-/// Parse one NDJSON frame after removing one optional trailing line ending.
-pub fn parse_ndjson_frame(text: &str) -> Result<AppUiFrame, RpcError> {
-    parse_text_frame(strip_ndjson_line_ending(text))
-}
-
 /// Parse and validate one AppUI JSON-RPC text frame.
 pub fn parse_text_frame(text: &str) -> Result<AppUiFrame, RpcError> {
     validate_text_frame_boundary(text)?;
@@ -81,12 +76,6 @@ pub fn frame_too_large_error() -> RpcError {
         format!("AppUI text frame exceeds {MAX_TEXT_FRAME_BYTES} bytes"),
     )
     .with_data(json!({ "limit_bytes": MAX_TEXT_FRAME_BYTES }))
-}
-
-fn strip_ndjson_line_ending(text: &str) -> &str {
-    text.strip_suffix('\n')
-        .map(|line| line.strip_suffix('\r').unwrap_or(line))
-        .unwrap_or(text)
 }
 
 fn validate_text_frame_boundary(text: &str) -> Result<(), RpcError> {
