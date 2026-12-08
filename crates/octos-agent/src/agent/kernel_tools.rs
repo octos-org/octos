@@ -17,8 +17,10 @@ use octos_core::{Message, MessageRole, ToolCall};
 use octos_kernel::{CancellationToken, Event, Hook, RunEnd, Tool, ToolOutput, Turn, TurnDecision};
 use octos_llm::{ChatResponse, StopReason, ToolSpec};
 
+use super::loop_runner::terminal_tool_retry_message;
 use super::loop_state::LoopRetryState;
 use super::message_repair::sanitize_tool_call_id;
+use super::tool_failures::ToolFailures;
 use super::turn_state::LoopTurnState;
 use super::verifier::TurnLedger;
 use super::{Agent, AssistantSegmentProvenance, ConversationResponse, TokenTracker};
@@ -66,6 +68,14 @@ impl Agent {
                 files_to_send: Vec::new(),
                 tool_results: Vec::new(),
                 pending_approval: None,
+                failures: self.interactive_failure_budget.then(|| {
+                    ToolFailures::new(
+                        LoopRetryState::new().limits.tool_execution,
+                        self.config.default_interactive_tool_timeout_secs,
+                    )
+                }),
+                stop: None,
+                model_usage: octos_core::TokenUsage::default(),
             }),
         });
         kernel.hooks.push(steps.clone());
@@ -82,19 +92,50 @@ impl Agent {
         let Some(steps) = Arc::into_inner(steps) else {
             eyre::bail!("the kernel run still holds the turn's tool state");
         };
-        let done = steps.state.into_inner();
+        let mut done = steps.state.into_inner();
+        // A model call that failed or was cancelled never reached `after_turn`;
+        // what it spent is the part of the run's usage not recorded yet.
+        let recorded = &done.model_usage;
+        let unrecorded = octos_core::TokenUsage {
+            input_tokens: out.usage.input_tokens.saturating_sub(recorded.input_tokens),
+            output_tokens: out
+                .usage
+                .output_tokens
+                .saturating_sub(recorded.output_tokens),
+            reasoning_tokens: out
+                .usage
+                .reasoning_tokens
+                .saturating_sub(recorded.reasoning_tokens),
+            cache_read_tokens: out
+                .usage
+                .cache_read_tokens
+                .saturating_sub(recorded.cache_read_tokens),
+            cache_write_tokens: out
+                .usage
+                .cache_write_tokens
+                .saturating_sub(recorded.cache_write_tokens),
+        };
+        let cost = self.usage_cost(&unrecorded);
+        done.turn.record_usage(&unrecorded, tracker, cost);
         let usage = done.turn.total_usage().clone();
         if let Some(error) = out.error {
             return Err(error);
         }
+        let stopped_with = match done.stop {
+            Some(Stop::Fail(error)) => return Err(error),
+            Some(Stop::Reply(reply)) => Some(reply),
+            None => None,
+        };
 
-        let content = out
-            .messages
-            .iter()
-            .rev()
-            .find(|message| message.role == MessageRole::Assistant)
-            .map(|message| message.content.clone())
-            .unwrap_or_default();
+        let content = stopped_with.unwrap_or_else(|| {
+            let last = out
+                .messages
+                .iter()
+                .rev()
+                .find(|message| message.role == MessageRole::Assistant);
+            last.map(|message| message.content.clone())
+                .unwrap_or_default()
+        });
         // The response lists this turn's rows, starting with the user message.
         let mut rows = vec![user];
         rows.extend(out.messages);
@@ -160,6 +201,30 @@ struct StepState {
     files_to_send: Vec<std::path::PathBuf>,
     tool_results: Vec<(String, serde_json::Value)>,
     pending_approval: Option<crate::approval::PendingApprovalDraft>,
+    failures: Option<ToolFailures>,
+    /// Set when the turn has to end after the current batch.
+    stop: Option<Stop>,
+    /// Model usage recorded so far, tool usage excluded.
+    model_usage: octos_core::TokenUsage,
+}
+
+/// Why the turn ends before the model stops asking for tools.
+enum Stop {
+    Fail(eyre::Report),
+    /// End the turn with this reply.
+    Reply(String),
+}
+
+impl Agent {
+    fn usage_cost(&self, usage: &octos_core::TokenUsage) -> Option<f64> {
+        self.response_usage_cost(
+            usage.input_tokens,
+            usage.output_tokens,
+            usage.cache_read_tokens,
+            usage.cache_write_tokens,
+            None,
+        )
+    }
 }
 
 /// Runs every tool batch through the agent loop's own tool step, so approval
@@ -192,6 +257,27 @@ impl Hook for ToolSteps<'_> {
         };
         let mut state = self.state.lock().await;
         let state = &mut *state;
+        let not_run = |calls: &[ToolCall]| {
+            let output = ToolOutput {
+                terminate: true,
+                ..ToolOutput::error("Not run: the turn is ending.")
+            };
+            vec![output; calls.len()]
+        };
+        // The checks the agent's loop makes before it runs a batch.
+        for call in calls {
+            let call = self.agent.effective_tool_call(call);
+            let budget = state.failures.as_ref();
+            if let Some(reason) = budget.and_then(|budget| budget.before_command(&call)) {
+                state.stop = Some(Stop::Fail(eyre::eyre!(reason)));
+                return not_run(calls);
+            }
+            if state.terminal_tools.contains(&call.name) {
+                tracing::warn!(tool = %call.name, "terminal tool retried in the same turn");
+                state.stop = Some(Stop::Reply(terminal_tool_retry_message(&call.name)));
+                return not_run(calls);
+            }
+        }
         // The step appends the assistant message and the results; the kernel
         // owns the session, so they go to a scratch list and only the results
         // are handed back.
@@ -214,14 +300,23 @@ impl Hook for ToolSteps<'_> {
             Some(&mut state.terminal_tools),
             Some(&mut pending),
         );
-        if let Err(error) = step.await {
-            let failed = ToolOutput::error(format!("{error:#}"));
-            return vec![failed; calls.len()];
+        let ran = match step.await {
+            Ok(ran) => ran,
+            Err(error) => {
+                state.stop = Some(Stop::Fail(error));
+                return not_run(calls);
+            }
+        };
+        let budget = state.failures.as_mut();
+        if let Some(reason) = budget.and_then(|b| b.observe(&ran.tool_calls, &outcomes, &rows)) {
+            state.stop = Some(Stop::Fail(eyre::eyre!(reason)));
         }
         // A call waiting for approval suspends the turn: nothing in the batch
         // ran, and the run ends here so the host can ask.
         let suspended = pending.is_some();
-        state.pending_approval = pending;
+        if suspended {
+            state.pending_approval = pending;
+        }
         let output = |call: &ToolCall| {
             let id = sanitize_tool_call_id(&call.id);
             let row = rows.iter().find(|row| {
@@ -254,15 +349,19 @@ impl Hook for ToolSteps<'_> {
             cache_read_tokens: turn.usage.cache_read_tokens,
             cache_write_tokens: turn.usage.cache_write_tokens,
         };
-        let cost = self.agent.response_usage_cost(
-            usage.input_tokens,
-            usage.output_tokens,
-            usage.cache_read_tokens,
-            usage.cache_write_tokens,
-            None,
-        );
+        let cost = self.agent.usage_cost(&usage);
         let mut state = self.state.lock().await;
         state.turn.record_usage(&usage, self.tracker, cost);
+        state.model_usage.input_tokens += usage.input_tokens;
+        state.model_usage.output_tokens += usage.output_tokens;
+        state.model_usage.reasoning_tokens += usage.reasoning_tokens;
+        state.model_usage.cache_read_tokens += usage.cache_read_tokens;
+        state.model_usage.cache_write_tokens += usage.cache_write_tokens;
+        // A batch can hold calls the kernel answered itself, whose results do
+        // not ask to stop; the turn still ends when the step said so.
+        if state.stop.is_some() || state.pending_approval.is_some() {
+            return TurnDecision::End;
+        }
         TurnDecision::Natural
     }
 }

@@ -3213,7 +3213,7 @@ fn is_productive_tool_message(content: &str) -> bool {
 /// intentionally free of internal error details: the first tool result
 /// already carries those details in the transcript and the user only needs
 /// to know that the repeated wait was prevented.
-fn terminal_tool_retry_message(tool_name: &str) -> String {
+pub(super) fn terminal_tool_retry_message(tool_name: &str) -> String {
     format!(
         "The requested operation already exhausted its internal retries. I stopped a repeated '{tool_name}' call in this turn so you do not have to wait for the same work again. Please send a new message if you want to retry."
     )
