@@ -20,6 +20,7 @@ pub(crate) const SSH_PORT_END: u16 = 6999;
 /// They're separate fields to allow future flexibility: `name` for display,
 /// `subdomain` for DNS routing (could differ from `id` if custom domains are added).
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TenantConfig {
     /// Unique identifier (slug: lowercase alphanumeric + hyphens).
     pub id: String,
