@@ -1,22 +1,12 @@
 //! Admin tool for checking and applying octos updates via the serve API.
 
-use std::sync::Arc;
-
 use async_trait::async_trait;
 use eyre::Result;
 use serde::Deserialize;
 
-use super::{AdminApiContext, Tool, ToolResult};
+use super::{Tool, ToolResult, admin_tool_struct, json_bool, json_str, parse_input};
 
-pub(crate) struct UpdateOctosTool {
-    ctx: Arc<AdminApiContext>,
-}
-
-impl UpdateOctosTool {
-    pub fn new(ctx: Arc<AdminApiContext>) -> Self {
-        Self { ctx }
-    }
-}
+admin_tool_struct!(pub(crate) UpdateOctosTool);
 
 #[derive(Deserialize)]
 struct UpdateInput {
@@ -57,8 +47,7 @@ impl Tool for UpdateOctosTool {
         })
     }
     async fn execute(&self, args: &serde_json::Value) -> Result<ToolResult> {
-        let input: UpdateInput =
-            serde_json::from_value(args.clone()).map_err(|e| eyre::eyre!("invalid input: {e}"))?;
+        let input: UpdateInput = parse_input(args)?;
 
         let token = input
             .github_token
@@ -84,14 +73,8 @@ impl UpdateOctosTool {
             .await
         {
             Ok(info) => {
-                let current = info
-                    .get("current")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("unknown");
-                let update_available = info
-                    .get("update_available")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(false);
+                let current = json_str(&info, "current", "unknown");
+                let update_available = json_bool(&info, "update_available");
 
                 let mut out = format!("Current version: {current}\n");
 
@@ -99,11 +82,8 @@ impl UpdateOctosTool {
                     if latest.is_null() {
                         out.push_str("Could not check latest version (GitHub API error).\n");
                     } else {
-                        let tag = latest.get("tag").and_then(|v| v.as_str()).unwrap_or("?");
-                        let published = latest
-                            .get("published_at")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("?");
+                        let tag = json_str(latest, "tag", "?");
+                        let published = json_str(latest, "published_at", "?");
                         out.push_str(&format!("Latest release: {tag} (published {published})\n"));
 
                         if update_available {
@@ -129,19 +109,10 @@ impl UpdateOctosTool {
 
         match self.ctx.post("/api/admin/system/update", Some(&body)).await {
             Ok(resp) => {
-                let success = resp
-                    .get("success")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(false);
-                let old = resp
-                    .get("old_version")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("?");
-                let new = resp
-                    .get("new_version")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("?");
-                let message = resp.get("message").and_then(|v| v.as_str()).unwrap_or("");
+                let success = json_bool(&resp, "success");
+                let old = json_str(&resp, "old_version", "?");
+                let new = json_str(&resp, "new_version", "?");
+                let message = json_str(&resp, "message", "");
                 let binaries = resp
                     .get("binaries_updated")
                     .and_then(|v| v.as_array())

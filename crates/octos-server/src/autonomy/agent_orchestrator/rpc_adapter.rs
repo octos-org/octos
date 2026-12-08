@@ -158,14 +158,11 @@ impl AgentOrchestrator for InProcessAgentOrchestrator {
             // parent session through this RPC, and any leaked provider
             // key / bearer token / AWS access key in the payload would
             // become reachable by every successful parent-controls-child
-            // caller. See `redact_artifact_secrets` for the full pattern
-            // set (intentionally a conservative subset of
-            // `octos_agent::sanitize` so legitimate evidence payloads —
-            // long hex digests, base64 blobs — pass through unchanged).
-            let content = artifact
-                .content
-                .as_deref()
-                .map(|raw| redact_artifact_secrets(raw).into_owned());
+            // caller. The code-safe redactor leaves hex digests and base64
+            // evidence unchanged.
+            let content = artifact.content.as_deref().map(|raw| {
+                octos_core::secret_redaction::redact_secret_tokens_in_text(raw).into_owned()
+            });
             return Ok(json!({
                 "agent_id": agent.agent_id,
                 "session_id": agent.session_id,

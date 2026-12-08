@@ -589,7 +589,7 @@ pub fn record(ctx: &Context, r: &Value) -> Result<Value> {
             independent,
         )?;
     let line_coverage = crate::source_lines::coverage(lines, &review, line_reviewer)?;
-    let native_qa = crate::qa::evaluate(ctx, string(r, "cycle")?, &Value::Null)?;
+    let native_qa = crate::qa::evaluate(ctx, string(r, "cycle")?, &old["qa_contract"])?;
     let accepted_measurements = crate::review_routes::adjudicated(
         &native_qa,
         &review,
