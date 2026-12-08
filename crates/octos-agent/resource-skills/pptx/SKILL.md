@@ -88,7 +88,7 @@ Octos 制作流程按 [continuation evidence](references/continuation-evidence.m
 4. 制作/返修阶段每个 maker 用带 `page` 选择器的单页 `cycle` 完成构建、重开、全稿/无字稿 PNG 和检查；全部页面独立验收通过后，优先用 `page_assemble` 按计划顺序合并已审核的实际单页 PPTX。逐页终审模式用 `evidence_assembled(assembly,qa)` 核验合并包并汇总各页签收，再读 `evidence_status` 核实宿主已接收。明确要求合并后终审的任务另按整稿路径提交 `assembly_review_submit`。批量修正数据用 `patch`，新候选用新目录。有参考设计的页必须声明 `design`；逐页完整分类差分标记与未标记区域，不只挑封面或已知缺陷。缺失、过期或未判定不能算通过。复用未改部分的有效证据，用 `crop` 看有上下文的局部；差分与零越界不能代替看图。无参考的原生页面不虚构参考。接口及旧稿补检见 [Rust runtime](references/rust-runtime.md)。
 5. 按 [三项独立核对](references/review-evidence.md) 检查最终 PPTX：原稿与原生文字的完整意思、有字设计与无字底图的图形变化、实际渲染的阅读与标签归属。另按 [视觉验收](references/visual-review.md) 比较整页图文关系、信息密度和全稿节奏。全页检查不局限于检测器标记的对象；密集区域用清晰的上下文裁图。检查结果中的未知项保留为未知，复用未改变部分的有效证据。首个可读 cycle 完成文件/构建检查就发布交接，不先进行完整逐对象视觉自审；完整审查由独立 Reviewer 负责。制作 peer 返修后只自查改动及相邻对象，再发布新候选，按退出标准完成，不要求用户逐轮批准。
 
-Maker 首次发布前只核对构建成功、文件存在与页数，不做整稿逐对象审查、不填逐对象验收模板，也不等待“自己满意”。完整首轮视觉审查只由 Reviewer 执行；Maker 可直接查看必要的局部图来实施修复。首次可读的 `cycle` 就把返回值中的 `peer_review_handoff` 数据交给评审主会话；它不是工具名，不要搜索或调用同名工具，也不自动发送通知。工作流按候选文件和回执直接派评审。采用交互路径时，Octos 制作 peer 用 `peer_publish` 发布中间成果，协调者用 `peer_gather` 读取并用 `peer_send_input` 派发评审，不能先自修几十轮。该字段绑定实际文件；评审与后续制作复用同一组缺陷 ID，参见 peer 退出规则。
+Maker 首次发布前只核对构建成功、文件存在与页数，不制作完整 review_pack、不填逐对象验收模板，也不等待“自己满意”。完整首轮视觉审查只由 Reviewer 执行；Maker 可直接查看必要的局部图来实施修复。首次可读的 `cycle` 就把返回值中的 `peer_review_handoff` 数据交给评审主会话；它不是工具名，不要搜索或调用同名工具，也不自动发送通知。工作流按候选文件和回执直接派评审。采用交互路径时，Octos 制作 peer 用 `peer_publish` 发布中间成果，协调者用 `peer_gather` 读取并用 `peer_send_input` 派发评审，不能先自修几十轮。该字段绑定实际文件；评审与后续制作复用同一组缺陷 ID，参见 peer 退出规则。
 
 生成新插画属于用户另行指定的美术任务。已有底图的可编辑制作和文字返修直接使用绑定的素材，不调用图像生成或编辑工具处理底图。用户要求箭头、图标或表格也可编辑时，按约定使用原生形状、图表或矢量对象，并说明实际可编辑范围。
 
@@ -122,7 +122,7 @@ Maker 首次发布前只核对构建成功、文件存在与页数，不做整�
 
 参考图重建中遇到重影、小字错位或倾斜标签越界时，制作员和独审员都用[同一区域的三图对照](references/label-comparison.md#compare-a-registered-region)定位问题。把原图、当前候选隐藏原生文字后的渲染、同一候选显示文字的渲染合成一张可读的局部图。独审员在能看到三个区域的回合记录观察，再核对修订后的整页。局部结论只覆盖实际看过的对象。
 
-每个 `cycle` 之后调用一次 `{"action":"check","cycle":"<attempt>/cycle.json"}`，一次拿到该版候选的全部原生问题（`findings`、`by_code`、`diagnosis`），集中在一次 `patch` + `cycle` 里修完再查。内容和版式定稿时加 `"record":true`，之后挪动或删除已记录的目标会报 `CONSTRAINT_CHANGED`，不能借此消掉失败。看图时把整页概览和全部可疑区域放进一次 `review_sheet`，对照原图、底稿和实际渲染逐个文字对象核对归属、越界、对齐、方向和字体，不以 OCR 结论替代看图。`review_pack`、`review_view`、`review_submit`、`review_merge`、`evidence_record`、`evidence_retarget` 已退役，调用只返回 `status:"retired"`，不做任何评估。同页发生修改后必须复核最终渲染。修前登记缺陷和局部证据复用见 [review lifecycle](references/review-lifecycle.md)。判断由任务选定模型作出，不隐式改用其他视觉模型。
+使用新版 Rust 工具时，多页 `review_pack` 默认只返回逐页请求计划，不生成整稿大证据包。Reviewer 按计划生成各页包并 `review_submit`；协调者再对同一 cycle 调用一次 `check`，一次拿到全部原生问题，内容和版式定稿时加 `"record":true`。`review_merge`、`evidence_record`、`evidence_retarget` 已退役，调用只返回 `status:"retired"`，不做评估。先用第一页验证完整证据交接，不能等整稿评分后才发现无法收尾。先用 `review_pack` 读整页关系，再按 `view_batches` 逐组读原图／底稿／实际 PPTX 的原像素局部图；不把整稿图片一次塞给模型，也不以 OCR 结论替代看图。同时检查工具返回的 `relation_signals`，对测得的倾角／偏移逐项说明缺陷、有意设计或未知；“有意设计”还须引用该信号 `intentional_options` 中的 `support_id`，无依据保留未知；不能用保留左起点解释原图居中关系丢失。用 `review_submit` 绑定验收记录，避免手抄哈希。按 [对象级视觉证据](references/object-visual-review.md) 为每个文字对象记录归属、越界、对齐、方向、字体五项简短观察。工具会把漏检对象、未知判断和过期版本留为未完成；同页发生修改后必须复核最终渲染。修前登记缺陷、预先冻结独立视觉验证路径和局部证据复用见 [review lifecycle](references/review-lifecycle.md)。判断由任务选定模型作出，不隐式改用其他视觉模型。
 
 - 以实际交付 PPTX 为检查对象。调用 `pptx_tool` 的 `inspect` 做限定结构检查；DeckCraft 成功不能证明 PowerPoint 能打开。测试过哪些应用就报告哪些。
 - 查看最终实际渲染，核对文字与原文、数字/公式/单位、重复次数、字体、对齐、卡片归属、遮挡和小字。标题统一要求来自用户/风格约定。缺少 owner region 或整张大面板作为 owner，均不能证明局部标签摆放正确。
@@ -131,4 +131,4 @@ Maker 首次发布前只核对构建成功、文件存在与页数，不做整�
 
 复用宿主已有 peer 与退出能力，不另写裁决模型、轮询守护进程或第二套调度器。停滞窗口不是总轮数上限；时间/费用预算是另一项约束，只采用用户或宿主明确给定的值。技能约定、工具证据与内核强制能力分开报告。
 
-For repeated visual repair, use `operations` and `review_sheet` in [Rust runtime](references/rust-runtime.md) to return source pixels together. Keep independent object judgments and final rendered-PPTX review; batching does not approve quality.
+For repeated visual repair, use the batch and `review_view` interfaces in [Rust runtime](references/rust-runtime.md) to return source pixels plus measurements together. Keep independent object judgments and final rendered-PPTX review; batching does not approve quality.

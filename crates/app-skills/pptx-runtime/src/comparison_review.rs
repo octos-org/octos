@@ -3,7 +3,10 @@ use crate::{Context, fs::digest, spec::Spec, string, visual_diff};
 use anyhow::Context as _;
 use anyhow::{Result, ensure};
 use serde_json::{Value, json};
-use std::{collections::BTreeSet, path::Path};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::Path,
+};
 
 fn inputs(ctx: &Context, cycle: &Value, spec: &Spec, i: usize) -> Result<Value> {
     let render = ctx.verify(&cycle["renders"]["editable"]["pages"][i])?;
@@ -234,4 +237,322 @@ pub fn compare_cycle(ctx: &Context, r: &Value) -> Result<Value> {
     )?;
     let value = ctx.json(ctx.verify(&manifest)?)?;
     Ok(json!({"comparisons":manifest,"pages":value["pages"],"quality_approved":false}))
+}
+
+pub struct Coverage {
+    pub artifacts: Vec<Value>,
+    pub reviews: BTreeMap<String, Value>,
+    pub required_pages: BTreeSet<String>,
+    pub unknown: usize,
+    pub defects: usize,
+    pub summary: Value,
+}
+
+fn nonempty_note(value: &Value) -> Result<()> {
+    ensure!(
+        !string(value, "note")?.trim().is_empty(),
+        "comparison review needs an observation/reason"
+    );
+    Ok(())
+}
+
+/// A page pack validates only the reports it contains. Whole-deck recording
+/// always uses assess() above and cannot omit any page or reference binding.
+pub fn assess_scoped(
+    ctx: &Context,
+    cycle: &Value,
+    spec: &Spec,
+    review: &Value,
+    old: &Value,
+    override_path: Option<&str>,
+    pages: Option<&BTreeSet<String>>,
+) -> Result<Coverage> {
+    let mut out = Coverage {
+        artifacts: vec![],
+        reviews: BTreeMap::new(),
+        required_pages: BTreeSet::new(),
+        unknown: 0,
+        defects: 0,
+        summary: Value::Null,
+    };
+    let old_required: BTreeSet<String> = serde_json::from_value(
+        old.get("comparison_required_pages")
+            .cloned()
+            .unwrap_or(json!([])),
+    )?;
+    let current_required: BTreeSet<String> = spec
+        .pages
+        .iter()
+        .filter(|p| p.design.is_some())
+        .filter(|p| pages.is_none_or(|selected| selected.contains(&p.id)))
+        .map(|p| p.id.clone())
+        .collect();
+    ensure!(
+        old_required.is_subset(&current_required),
+        "previously supplied design reference was removed; preserve reference coverage"
+    );
+    out.required_pages = current_required.clone();
+    let binding = override_path
+        .map(|p| ctx.binding(p))
+        .transpose()?
+        .or_else(|| cycle.get("comparisons").cloned());
+    let manifest = if let Some(binding) = binding {
+        let manifest = ctx.json(ctx.verify(&binding)?)?;
+        ensure!(
+            manifest["schema_version"] == 1 && manifest["algorithm"] == visual_diff::ALGORITHM,
+            "unsupported comparison manifest; regenerate with compare_cycle"
+        );
+        out.artifacts.push(binding);
+        Some(manifest)
+    } else {
+        None
+    };
+    let mut entries = BTreeMap::new();
+    let mut cycle = cycle.clone();
+    if let Some(manifest) = &manifest {
+        if cycle["inspection"].is_null() && !manifest["inspection"].is_null() {
+            cycle["inspection"] = manifest["inspection"].clone();
+        }
+        for entry in manifest["pages"]
+            .as_array()
+            .ok_or_else(|| anyhow::anyhow!("missing comparison pages"))?
+        {
+            let page = string(entry, "page")?;
+            ensure!(
+                spec.pages.iter().any(|p| p.id == page) && entries.insert(page, entry).is_none(),
+                "unknown/duplicate comparison page"
+            );
+        }
+        ensure!(
+            entries.len() == spec.pages.len(),
+            "comparison manifest omits pages"
+        );
+    }
+    let mut submitted = BTreeMap::new();
+    if let Some(rows) = review.get("comparisons") {
+        for row in rows
+            .as_array()
+            .ok_or_else(|| anyhow::anyhow!("review.comparisons must be an array"))?
+        {
+            let page = string(row, "page")?;
+            ensure!(
+                current_required.contains(page) && submitted.insert(page, row).is_none(),
+                "unknown/duplicate comparison review page"
+            );
+        }
+    }
+    let mut summaries = Vec::new();
+    for (i, page) in spec
+        .pages
+        .iter()
+        .enumerate()
+        .filter(|(_, p)| p.design.is_some())
+        .filter(|(_, p)| pages.is_none_or(|selected| selected.contains(&p.id)))
+    {
+        let current = inputs(ctx, &cycle, spec, i)?;
+        let fingerprint = key(&current);
+        let Some(entry) = entries.get(page.id.as_str()) else {
+            out.unknown += 1;
+            summaries.push(json!({"page":page.id,"status":"missing_comparison","next":"Run compare_cycle and supply its manifest via comparisons"}));
+            continue;
+        };
+        ensure!(
+            entry["comparison_key"] == fingerprint,
+            "stale comparison for {}; regenerate from the current cycle",
+            page.id
+        );
+        if entry["status"] != "ready" {
+            out.unknown += 1;
+            summaries.push(
+                json!({"page":page.id,"status":"comparison_unavailable","error":entry["error"]}),
+            );
+            continue;
+        }
+        let report = validate_report(ctx, &entry["report"], &current)?;
+        // A model's region dispositions cannot make mismatched artwork a valid
+        // subtraction baseline. Keep generating panels for diagnosis.
+        let alignment_unknown = usize::from(report["reference_alignment"]["status"] != "supported");
+        out.artifacts.push(entry["report"].clone());
+        out.artifacts.push(report["panel"].clone());
+        out.artifacts.extend(
+            report["views"]
+                .as_object()
+                .context("comparison_review::assess: missing required value")?
+                .values()
+                .cloned(),
+        );
+        for label in report["label_evidence"]["labels"]
+            .as_array()
+            .context("comparison_review::assess: missing required value")?
+        {
+            if !label["panel"].is_null() {
+                out.artifacts.push(label["panel"].clone());
+            }
+        }
+        for finding in report["label_evidence"]["findings"]
+            .as_array()
+            .context("comparison_review::assess: missing required value")?
+        {
+            if !out.artifacts.contains(&finding["evidence"]) {
+                out.artifacts.push(finding["evidence"].clone());
+            }
+        }
+        // A supplied stale review is a caller error. A stale retained review is
+        // simply invalidated, with only that page returned for fresh review.
+        let explicit = submitted.get(page.id.as_str()).copied();
+        if let Some(row) = explicit {
+            ensure!(
+                row["comparison_key"] == fingerprint,
+                "stale comparison review for {}",
+                page.id
+            );
+        }
+        let retained = old["comparison_reviews"]
+            .get(&page.id)
+            .filter(|v| v["comparison_key"] == fingerprint);
+        let Some(row) = explicit.or(retained) else {
+            out.unknown += 1;
+            summaries.push(json!({"page":page.id,"status":"unreviewed","comparison_key":fingerprint,"report":entry["report"]}));
+            continue;
+        };
+        nonempty_note(row)?;
+        let inspected = row["inspected"]
+            .as_bool()
+            .ok_or_else(|| anyhow::anyhow!("comparison inspected must be boolean"))?;
+        let ids: BTreeSet<&str> = report["regions"]
+            .as_array()
+            .context("comparison_review::assess: missing required value")?
+            .iter()
+            .map(|r| string(r, "id"))
+            .collect::<Result<_>>()?;
+        let mut dispositions = BTreeMap::new();
+        for group in row["regions"].as_array().ok_or_else(|| {
+            anyhow::anyhow!(
+                "comparison region dispositions required (use [] when no marked regions)"
+            )
+        })? {
+            nonempty_note(group)?;
+            let state = string(group, "classification")?;
+            ensure!(
+                matches!(state, "defect" | "acceptable_difference" | "unresolved"),
+                "invalid comparison classification"
+            );
+            let group_ids = group["ids"]
+                .as_array()
+                .filter(|a| !a.is_empty())
+                .ok_or_else(|| anyhow::anyhow!("region ids required"))?;
+            for id in group_ids {
+                let id = id
+                    .as_str()
+                    .ok_or_else(|| anyhow::anyhow!("region id must be string"))?;
+                ensure!(
+                    ids.contains(id) && dispositions.insert(id, state).is_none(),
+                    "unknown/duplicate region disposition"
+                );
+            }
+        }
+        let missing: Vec<_> = ids
+            .iter()
+            .filter(|id| !dispositions.contains_key(**id))
+            .copied()
+            .collect();
+        let (label_unknown, label_defects, label_pending) = assess_label_findings(&report, row)?;
+        let unknown = alignment_unknown
+            + label_unknown
+            + usize::from(!inspected)
+            + missing.len()
+            + dispositions
+                .values()
+                .filter(|s| **s == "unresolved")
+                .count();
+        let defects = label_defects + dispositions.values().filter(|s| **s == "defect").count();
+        out.unknown += unknown;
+        out.defects += defects;
+        out.reviews.insert(page.id.clone(), row.clone());
+        summaries.push(json!({"page":page.id,"comparison_key":fingerprint,
+            "status":if defects>0{"fail"}else if unknown>0{"unknown"}else{"reviewed"},
+            "reference_alignment":report["reference_alignment"],"reused_review":explicit.is_none(),"unclassified_regions":missing,"unreviewed_label_findings":label_pending,"unresolved":unknown,"defects":defects}));
+    }
+    out.summary = json!({"required_pages":current_required,"pages":summaries,
+        "unknown":out.unknown,"defects":out.defects,"visual_quality_verified_by_tool":false});
+    Ok(out)
+}
+
+/// Evidence completeness only. A model can recognize an intentional underline,
+/// but cannot acknowledge every page region and silently skip the label warning.
+fn assess_label_findings(report: &Value, row: &Value) -> Result<(usize, usize, Vec<String>)> {
+    let findings = report["label_evidence"]["findings"]
+        .as_array()
+        .ok_or_else(|| anyhow::anyhow!("missing label findings"))?;
+    let mut submitted = BTreeMap::new();
+    if let Some(values) = row.get("label_findings") {
+        for disposition in values
+            .as_array()
+            .ok_or_else(|| anyhow::anyhow!("label_findings must be an array"))?
+        {
+            let id = string(disposition, "id")?;
+            let finding = findings
+                .iter()
+                .find(|f| f["id"] == id)
+                .ok_or_else(|| anyhow::anyhow!("unknown label finding {id}"))?;
+            ensure!(
+                submitted.insert(id, disposition).is_none(),
+                "duplicate label finding {id}"
+            );
+            nonempty_note(disposition)?;
+            ensure!(
+                disposition["evidence_sha256"] == finding["evidence"]["sha256"]
+                    && finding["evidence"]["sha256"].is_string(),
+                "label finding needs its current context panel hash"
+            );
+            let state = string(disposition, "classification")?;
+            ensure!(
+                matches!(state, "defect" | "acceptable_difference" | "unresolved"),
+                "invalid label finding classification"
+            );
+            if state == "acceptable_difference" {
+                let reason = string(disposition, "reason_code")?;
+                ensure!(
+                    matches!(
+                        reason,
+                        "intentional_change"
+                            | "measurement_artifact"
+                            | "reference_relation"
+                            | "font_metrics"
+                    ),
+                    "unsupported label acceptance reason"
+                );
+                ensure!(
+                    reason != "font_metrics"
+                        || matches!(
+                            finding["kind"].as_str(),
+                            Some("ink_extent_changed" | "ink_position_changed")
+                        ),
+                    "font metrics cannot dismiss artwork clearance, peer alignment or uncertain reference geometry"
+                );
+                if reason == "reference_relation" && finding["kind"] == "artwork_line_clearance" {
+                    let m = &finding["measurements"];
+                    ensure!(
+                        m["reference_geometry_reliable"] == true
+                            && m["reference_clearance_px"]
+                                .as_f64()
+                                .zip(m["clearance_tolerance_px"].as_f64())
+                                .is_some_and(|(gap, tolerance)| gap <= tolerance),
+                        "reference_relation contradicts missing/unreliable/clear reference clearance; inspect the context and document a measurement artifact or intentional change instead"
+                    );
+                }
+            }
+        }
+    }
+    let mut pending = Vec::new();
+    let mut defects = 0;
+    for finding in findings {
+        let id = string(finding, "id")?;
+        match submitted.get(id).map(|d| d["classification"].as_str()) {
+            Some(Some("acceptable_difference")) => (),
+            Some(Some("defect")) => defects += 1,
+            _ => pending.push(id.to_owned()),
+        }
+    }
+    Ok((pending.len(), defects, pending))
 }

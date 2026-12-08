@@ -10,10 +10,13 @@ pub mod composite_ink;
 pub mod deck;
 mod editable_copy;
 pub mod evidence;
+pub mod feedback;
 pub mod fit;
 pub mod fs;
 pub mod geometry;
+pub mod intent_evidence;
 pub mod label_diff;
+pub mod object_review;
 pub mod ocr;
 mod ocr_placement;
 pub mod operations;
@@ -31,6 +34,7 @@ pub mod qa;
 pub mod raster_overlap;
 mod region_comparison;
 pub mod region_layout;
+pub mod relations;
 mod renderer_probe;
 mod repair_commands;
 mod repair_export;
@@ -93,7 +97,7 @@ impl Context {
                     "example":{"action":"review_preview","input":"final/rendered/slide-001.png","output":"review/views/slide-001.png"},
                     "description":"Source-bound whole-page PNG at up to 1024 px on the long edge, within the host image reader's 5 MiB limit. Open the returned view and use native crop on the original for finer detail.","quality_approved":false})),
                 "evidence_blocked" => Ok(json!({"action":"evidence_blocked","required":[],"owner":"page and continuation coordinator","purpose":"Record a blocked attempt after the native page gate verifies that every unresolved page has a bound blocker. Retains independent review evidence and leaves final deck quality unapproved."})),
-                "review" | "check" => Ok(json!({"topic":request["topic"],"documentation":include_str!("../references/review-lifecycle.md"),"quality_approved":false})),
+                "review" | "review_pack" | "review_submit" | "check" => Ok(json!({"topic":request["topic"],"documentation":include_str!("../references/review-lifecycle.md"),"quality_approved":false})),
                 "patch" => Ok(json!({"topic":"patch","supports_output_page":true,
                     "output_page":"Optional page ID; all edits must target that page, and output contains one page object instead of a full spec.",
                     "page_scoped_assets":"Page output verifies only that page's assets; all page source JSON is bound and structurally validated. Image bindings are in the emitted page, not sources. Compare their hashes to the frozen image inventory; the final full build verifies every page's assets.",
@@ -167,11 +171,11 @@ impl Context {
                 "doctor" => Ok(json!({"topic":request["topic"],"example":{"action":"doctor"},"note":"Check ocr.available before calling action=ocr (false on Linux).","quality_approved":false})),
                 "inspect" => Ok(json!({"topic":request["topic"],"required":["input"],"optional":["output"],"example":{"action":"inspect","input":"delivery/P01-editable.pptx","output":"work/inspect.json"},"quality_approved":false})),
                 "render" => Ok(json!({"topic":request["topic"],"required":["input","output"],"optional":["width","page_numbers"],"example":{"action":"render","input":"delivery/P01-editable.pptx","output":"work/render","width":1376},"quality_approved":false})),
-                _=>bail!("Unknown help topic. Use page_gate, check, review, review_sheet, source_lines, operations, crop, cycle, build, patch, raster_overlap, fit, layout_search, layout_region, doctor, inspect, render or batch. Omit topic for the full operation list."),
+                _=>bail!("Unknown help topic. Use page_gate, check, review (review_pack/review_submit), review_sheet, source_lines, operations, crop, cycle, build, patch, raster_overlap, fit, layout_search, layout_region, doctor, inspect, render or batch. Omit topic for the full operation list."),
             },
             "help" => Ok(
                 json!({"version":env!("CARGO_PKG_VERSION"),"engine_revision":ENGINE_REV,
-                "actions":["review_sheet","source_lines","source_copy_review","operations","review_preview","doctor","page_gate","page_progress","page_assignments","page_dispatch","page_publish","page_review_submit","page_repair_decide","page_assemble","assembly_review_submit","evidence_assembled","build","cycle","render","inspect","check","qa_check","qa_help","fit","layout_search","layout_region","patch","split_text","represent_symbol","batch","commands","image_info","ocr","raster_overlap","compare","compare_cycle","crop","geometry","evidence_init","evidence_blocked","evidence_status"],"retired_actions":check::RETIRED,
+                "actions":["review_sheet","source_lines","source_copy_review","operations","review_view","review_preview","doctor","page_gate","page_progress","page_assignments","page_dispatch","page_publish","page_review_submit","page_repair_decide","page_assemble","assembly_review_submit","evidence_assembled","build","cycle","render","inspect","review_pack","review_submit","check","qa_check","qa_help","fit","layout_search","layout_region","patch","split_text","represent_symbol","batch","commands","image_info","ocr","raster_overlap","compare","compare_cycle","crop","geometry","evidence_init","evidence_blocked","evidence_status"],"retired_actions":check::RETIRED,
                 "units":"spec geometry: canvas pixels; font: points; DeckCraft commands: points",
                 "quality_approved":false,"fit":fit::usage(),"layout_search":placement::usage(),"layout_region":region_layout::usage(),"workflow":"Fast enforced loop: (1) build complete spec in one shot -> (2) run `cycle` (auto-attaches compact [design|render] review-overview.jpg) -> (3) inspect all suspect regions in ONE `review_sheet` call (.jpg, normalized 0..1 boxes; standalone top-level `crop` is disabled) -> (4) batch all edits in one `patch`+`cycle` (or `operations`).","instructions":"Read the bundled pptx skill and rust-runtime reference for schemas."}),
             ),
@@ -197,8 +201,11 @@ impl Context {
             "page_repair_decide" => repair_gate::decide(self, &request),
             "render" => deck::render(self, &request),
             "inspect" => review::inspect(self, &request),
+            "review_pack" => feedback::create(self, &request),
+            "review_view" => operations::review_view(self, &request),
             "review_preview" => review::review_preview(self, &request),
             "operations" => operations::run(self, &request),
+            "review_submit" => object_review::submit(self, &request),
             "qa_check" => qa::check(self, &request),
             "qa_help" => Ok(json!({"algorithm":qa::ALGORITHM,
                 "documentation":include_str!("../references/qa-gates.md"),"quality_approved":false})),

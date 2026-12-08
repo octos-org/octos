@@ -6,7 +6,7 @@ authentic revision. Use this key at the top level of `page_review_submit`,
 alongside `page`, `candidate_id` and `verdict`. Reuse your observations if the
 submission was rejected only for its argument shape.
 
-The reviewer uses `page_review_submit` after inspecting the exact candidate and completing its required visual/object checks. Use the opaque `candidate_id` from the publisher's handoff (also returned by `page_gate`). List the immutable evidence files actually inspected. Paths or existing path/hash bindings are accepted. The tool supplies the reviewer identity and all publication bindings; it does not judge pixels.
+The reviewer uses `page_review_submit` after inspecting the exact candidate and completing its required visual/object checks. Use the opaque `candidate_id` from the publisher's handoff (also returned by `page_gate`). List the immutable evidence files actually inspected, including applicable `review_submit` receipts. Paths or existing path/hash bindings are accepted. The tool supplies the reviewer identity and all publication bindings; it does not judge pixels.
 
     {"action":"page_review_submit","page":"intro","candidate_id":"<from handoff>",
      "verdict":{"accepted":false,"score":91,"critical_defects":[],

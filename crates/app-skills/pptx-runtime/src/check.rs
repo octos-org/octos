@@ -7,17 +7,10 @@ use std::collections::BTreeMap;
 /// Findings returned inline; the full report is written to `output` when given.
 const LISTED: usize = 40;
 
-/// Whole-deck single-session review actions replaced by `check`. They stay
+/// Whole-deck single-session ledger actions replaced by `check`. They stay
 /// callable so existing skill text never hits "unknown action", but they do
 /// not evaluate anything and never report a pass.
-pub const RETIRED: &[&str] = &[
-    "review_pack",
-    "review_view",
-    "review_submit",
-    "review_merge",
-    "evidence_record",
-    "evidence_retarget",
-];
+pub const RETIRED: &[&str] = &["review_merge", "evidence_record", "evidence_retarget"];
 
 pub fn retired(r: &Value) -> Value {
     let action = r["action"].as_str().unwrap_or_default();
