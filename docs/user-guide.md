@@ -2065,10 +2065,6 @@ Bot: [uses translate tool with text="Hello world", target_lang="JA"]
 | Variable | Description |
 |----------|-------------|
 | **Long-running turns** | |
-| `OCTOS_CONVERGENCE_LLM_CALLS` | Tools-disabled reflection interval by LLM calls (default `20`) |
-| `OCTOS_CONVERGENCE_ACTIVE_TOKENS` | Reflection interval by uncached input + output tokens (default `100000`) |
-| `OCTOS_CONVERGENCE_SECS` | Reflection interval by elapsed seconds (default `300`) |
-| `OCTOS_FILE_CHURN_THRESHOLD` | Successful edits to one file before an early reflection; the second threshold also requests model/provider escalation (default `5`) |
 | **LLM Providers** | |
 | `ANTHROPIC_API_KEY` | Anthropic (Claude) API key |
 | `OPENAI_API_KEY` | OpenAI API key |

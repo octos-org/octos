@@ -13,7 +13,6 @@ use tracing::{Instrument, info, info_span, warn};
 
 use super::activity::{ActivityTrackingReporter, LoopActivityState};
 use super::budget::BudgetStop;
-use super::convergence::{CheckpointReason, ConvergenceController, active_tokens};
 use super::loop_compaction::{prepare_conversation_messages, prepare_task_messages};
 use super::loop_state::{LoopDecision, LoopRetryState, SHELL_SPIRAL_VARIANT};
 use super::message_repair::sanitize_tool_call_id;
@@ -513,11 +512,6 @@ impl Agent {
             return None;
         }
         let recovery = recover_shell_retry(window, SHELL_RETRY_RECOVERY_THRESHOLD)?;
-        // #1656: a firing spiral IS a loop detection — mark the two-stage
-        // dedup flag so a generic loop detection later in the SAME turn is
-        // treated as the second fire (terminal) instead of restarting the
-        // warn-then-terminate ladder with no memory of this one.
-        self.mark_loop_detected_recently();
         let decision = retry_state.observe_shell_spiral();
         tracing::warn!(
             recovery_kind = ?recovery.kind,
@@ -786,22 +780,6 @@ impl Agent {
         self.llm.provider_metadata().provider == "local"
     }
 
-    /// Decide what to surface when the loop detector fires.
-    ///
-    /// First fire in a session-burst: returns the warning text and marks the
-    /// session as having warned. Subsequent fires within the same burst
-    /// (before the next `process_message` reset) return a terminal error so
-    /// the loop cannot keep emitting identical noise to the user.
-    pub(super) fn dedup_loop_warning(&self, warning: String) -> Result<String> {
-        if self.is_loop_detected_recently() {
-            return Err(eyre::eyre!(
-                "agent loop got stuck — please rephrase or simplify your request"
-            ));
-        }
-        self.mark_loop_detected_recently();
-        Ok(warning)
-    }
-
     /// Drain the per-turn steer buffer (mid-turn injected user inputs) into
     /// the live conversation.
     ///
@@ -946,7 +924,6 @@ impl Agent {
                 TASK_REPORTER.scope(activity_reporter, async move {
                 // Reset per-run flags
                 self.tools.reset_spawn_only_invoked();
-                self.reset_loop_detected_recently();
 
                 // Refresh provider-backed prompt segments (e.g. the memory
                 // block when MEMORY.md changed on disk) before composing.
@@ -1078,15 +1055,6 @@ impl Agent {
                 let mut tool_structured_metadata: Vec<(String, serde_json::Value)> = Vec::new();
                 let turn_started_at = Instant::now();
                 let mut turn = LoopTurnState::new_with_budget(turn_started_at, &self.config);
-                let mut convergence = match self.convergence_intervals {
-                    Some((llm_calls, active_tokens, elapsed)) => ConvergenceController::new(
-                        turn_started_at,
-                        llm_calls,
-                        active_tokens,
-                        elapsed,
-                    ),
-                    None => ConvergenceController::from_env(turn_started_at),
-                };
                 // M6.2: per-turn retry-bucket state machine. Lives alongside
                 // `LoopTurnState` rather than inside it so the file boundary
                 // from issue #489 stays exact.
@@ -1098,10 +1066,6 @@ impl Agent {
                 let mut retry_state =
                     PersistentRetryStateGuard::new(self.persistent_retry_state.clone());
                 let mut loop_detector = LoopDetector::new(12);
-                // Multiple edits may be productive. Count-only churn and its
-                // provider escalation belong to the explicitly opted-in old
-                // reflection mode; result-aware warnings remain on by default.
-                loop_detector.set_file_churn_enabled(convergence.standalone_enabled());
                 // #27d — turn-local malformed-tool-call feedback counter.
                 let mut malformed_feedback_used: u32 = 0;
                 // Tools may report that they have already exhausted all
@@ -1248,14 +1212,8 @@ impl Agent {
                             &tool_structured_metadata,
                         ));
                     }
-                    // Reflections stay at their original chronological position.
-                    // Re-appending an old checkpoint as the newest row makes
-                    // completed work look pending and invalidates prefix reuse.
-                    // #1691 grace: when the budget stop is converted into one
-                    // FINAL action call, that call must be the model's, not a
-                    // convergence reflection (which would `continue` straight
-                    // back into the exhausted budget and end the turn without
-                    // the deliverable the grace exists for).
+                    // #1691 grace: the budget stop is converted into one FINAL
+                    // action call that carries the model's deliverable.
                     let mut grace_iteration = false;
                     // #2359: the canned message, kept as the final answer of
                     // last resort when the grace call returns no text at all.
@@ -1385,138 +1343,22 @@ impl Agent {
                         },
                         iteration,
                     );
-                    // Typed User-role tail (ADR "Stable versus volatile prompt
-                    // content"): a System row here would rewrite the stable
-                    // prefix at every checkpoint (Anthropic hoists all System
-                    // rows into `system`; exact-prefix caches key on it).
-                    if let Some(context) = convergence.take_context_message() {
-                        messages.push(Message::user(context));
-                    }
                     let total_usage = turn.total_usage().clone();
 
                     // Item 8: project a single compact status line through the
                     // existing UI protocol. This is deliberately token/time
                     // telemetry, not a fee budget or cost-enforcement rail.
-                    let tokens = active_tokens(&total_usage);
+                    let tokens = u64::from(total_usage.input_tokens)
+                        + u64::from(total_usage.output_tokens);
                     self.reporter().report(ProgressEvent::AgentProgress {
                         iteration,
                         active_tokens: tokens,
                         elapsed: turn_started_at.elapsed(),
-                        checkpoints: convergence.checkpoints(),
+                        checkpoints: 0,
                         reflecting: false,
                     });
 
                     let call_config = config.clone();
-
-                    // A convergence threshold is a soft checkpoint, never a
-                    // terminal budget. Run one private, tools-disabled LLM
-                    // round, store its synthesis as transient working memory,
-                    // then continue the same user turn with normal tools. A
-                    // budget-grace iteration is exempt: its single remaining
-                    // call belongs to the model's deliverable.
-                    let checkpoint_due = if grace_iteration {
-                        None
-                    } else {
-                        convergence.due(&total_usage)
-                    };
-                    if let Some(reason) = checkpoint_due {
-                        self.reporter().report(ProgressEvent::AgentProgress {
-                            iteration,
-                            active_tokens: tokens,
-                            elapsed: turn_started_at.elapsed(),
-                            checkpoints: convergence.checkpoints(),
-                            reflecting: true,
-                        });
-                        // The instruction is the final User row and the call
-                        // carries the SAME tool slice as the action call, so
-                        // the checkpoint request is the action request plus
-                        // appended rows: byte-identical stable prefix, same
-                        // epoch, a cache hit instead of a full re-prefill.
-                        // `tool_choice = None` still forbids tool use; a
-                        // provider that ignores it contributes only its text
-                        // (tool calls on the reflection are dropped below).
-                        let mut checkpoint_messages = messages.clone();
-                        checkpoint_messages.push(Message::user(ConvergenceController::prompt(
-                            &reason,
-                        )));
-                        // Derived from `call_config`, not the bare `config`:
-                        // the `context_management` payload is a stable cache
-                        // segment on Anthropic, so the checkpoint must carry
-                        // it exactly like the action call. The output cap
-                        // bounds reflection spend only when no reasoning
-                        // effort is configured — Anthropic derives the
-                        // `thinking` budget from `max_tokens`, and a changed
-                        // thinking config invalidates the message cache.
-                        let mut checkpoint_config = call_config.clone();
-                        checkpoint_config.tool_choice = octos_llm::ToolChoice::None;
-                        if checkpoint_config.reasoning_effort.is_none() {
-                            checkpoint_config.max_tokens = Some(
-                                checkpoint_config
-                                    .max_tokens
-                                    .unwrap_or(1_024)
-                                    .min(1_024),
-                            );
-                        }
-                        match self
-                            .call_llm_with_hooks(
-                                &checkpoint_messages,
-                                &tools_spec,
-                                &checkpoint_config,
-                                iteration,
-                                &total_usage,
-                                &mut turn,
-                                /*emit_progress=*/ false,
-                                tracker,
-                            )
-                            .await
-                        {
-                            Ok((reflection, _streamed, attributed_cost)) => {
-                                turn.record_llm_usage(
-                                    &reflection.usage,
-                                    tracker,
-                                    attributed_cost,
-                                );
-                                let content = reflection.content.unwrap_or_else(|| {
-                                    "Checkpoint returned no text; continue with one bounded next action."
-                                        .to_string()
-                                });
-                                let usage_after_checkpoint = turn.total_usage().clone();
-                                // The reflection's own usage is real spend for
-                                // the turn (recorded above) but is excluded
-                                // from the convergence thresholds.
-                                let reflection_usage = TokenUsage {
-                                    input_tokens: reflection.usage.input_tokens,
-                                    output_tokens: reflection.usage.output_tokens,
-                                    cache_read_tokens: reflection.usage.cache_read_tokens,
-                                    cache_write_tokens: reflection.usage.cache_write_tokens,
-                                    ..Default::default()
-                                };
-                                convergence.complete(
-                                    &usage_after_checkpoint,
-                                    Some(&reflection_usage),
-                                    content,
-                                );
-                                tracing::info!(
-                                    iteration,
-                                    checkpoint = convergence.checkpoints(),
-                                    "convergence checkpoint completed; continuing user turn"
-                                );
-                                continue 'agent_loop;
-                            }
-                            Err(error) => {
-                                // Reflection is a guardrail, not a new failure
-                                // mode. Rearm it and proceed with the normal
-                                // call when the checkpoint provider fails.
-                                warn!(%error, iteration, "convergence checkpoint failed open");
-                                convergence.complete(
-                                    turn.total_usage(),
-                                    None,
-                                    "Checkpoint failed; continue with one bounded, evidence-driven action."
-                                        .to_string(),
-                                );
-                            }
-                        }
-                    }
 
                     if iteration == 1 && tools_spec.len() > 25 {
                         tracing::warn!(
@@ -1556,7 +1398,6 @@ impl Agent {
                             iteration,
                             &total_usage,
                             &mut turn,
-                            /*emit_progress=*/ true,
                             tracker,
                         )
                         .await
@@ -1593,7 +1434,6 @@ impl Agent {
                                     iteration,
                                     &total_usage,
                                     &mut turn,
-                                    /*emit_progress=*/ true,
                                     tracker,
                                 )
                                 .await
@@ -1765,10 +1605,6 @@ impl Agent {
                         // misprice cross-provider retries.
                         attributed_cost,
                     );
-                    // One COMPLETED action call. The convergence call
-                    // threshold counts these, never the pre-call iteration
-                    // index and never the checkpoint's own reflection call.
-                    convergence.record_action_call();
 
                     match response.stop_reason {
                         StopReason::EndTurn | StopReason::StopSequence => {
@@ -1800,8 +1636,7 @@ impl Agent {
                             // #2359: the grace call is exempt — a veto here
                             // would only convert the synthesis into the canned
                             // budget-stop message, with no budget left to act
-                            // on the verdict (same reasoning as the
-                            // convergence-checkpoint exemption above).
+                            // on the verdict.
                             if !grace_iteration
                                 && !self
                                     .verifier_allows_termination(
@@ -1831,8 +1666,7 @@ impl Agent {
                             });
                         }
                         StopReason::ToolUse => {
-                            // Terminal tool contracts always apply. Heuristic
-                            // pre-execution stops belong to legacy periodic mode.
+                            // Terminal tool contracts always apply.
                             for raw_call in &response.tool_calls {
                                 let tc = self.effective_tool_call(raw_call);
                                 if let Some(reason) = tool_failures.as_ref()
@@ -1861,222 +1695,6 @@ impl Agent {
                                         streamed,
                                         &tool_structured_metadata,
                                     ));
-                                }
-                                // Identical calls can observe changing external
-                                // state. Inline mode checks the actual results
-                                // in handle_tool_use and leaves the next action
-                                // to the ordinary model request.
-                                if !convergence.standalone_enabled() {
-                                    continue;
-                                }
-                                // Legacy #1765 doom-loop guard: 3+ CONSECUTIVE
-                                // identical tool calls (same name + identical
-                                // arguments JSON) abort the turn before the
-                                // next LLM call. Checked ahead of the cycle
-                                // detector so the tighter threshold owns pure
-                                // identical streaks; the cycle detector keeps
-                                // owning alternating (cycle 2/3) patterns,
-                                // which never build a doom streak. When the
-                                // guard fires, the shell-spiral recovery is
-                                // still consulted first — extracting real
-                                // shell output from a retry spiral is a
-                                // strictly better outcome than a doom abort.
-                                //
-                                // Verifier-configured agents are exempt: the
-                                // verifier lane classifies each repeated
-                                // failure into the turn ledger and injects a
-                                // `verdict: Repeating` note the planner acts
-                                // on at exactly this streak length — a
-                                // strictly richer recovery than an abort
-                                // (see `verifier_repeating_note_changes_
-                                // next_planner_action`). The cycle detector
-                                // below still terminates true thrash there.
-                                let doom_streak = if self.verifier_config.is_some() {
-                                    None
-                                } else {
-                                    loop_detector.record_doom(&tc.name, &tc.arguments)
-                                };
-                                let cycle_warning = if doom_streak.is_some() {
-                                    None
-                                } else {
-                                    loop_detector.record(&tc.name, &tc.arguments)
-                                };
-                                if doom_streak.is_none() && cycle_warning.is_none() {
-                                    continue;
-                                }
-                                warn!("loop detected — breaking agent loop");
-                                {
-                                    let spiral_iteration = turn.iteration();
-                                    if let Some(outcome) = self
-                                        .dispatch_shell_retry_recovery(
-                                            &messages,
-                                            &mut retry_state,
-                                            spiral_iteration,
-                                        )
-                                    {
-                                        // Fix #2 (codex round 2): branch on
-                                        // (recovery.kind, decision).
-                                        //   - RetryLimit + Escalate: splice
-                                        //     the system-shaped instruction
-                                        //     into the latest Tool message
-                                        //     and continue — the LLM gets ONE
-                                        //     iteration to produce a real
-                                        //     user-facing summary.
-                                        //   - RetryLimit + Exhausted: the
-                                        //     model already had its summary
-                                        //     chance and ignored it. Don't
-                                        //     loop again — return the recovery
-                                        //     content as terminal content.
-                                        //   - Success kinds: recovery.content
-                                        //     is RAW shell output extracted
-                                        //     from the noise. Original
-                                        //     return-as-content was correct
-                                        //     for these.
-                                        let should_splice = matches!(
-                                            (
-                                                &outcome.recovery.kind,
-                                                outcome.decision,
-                                            ),
-                                            (
-                                                ShellRetryRecoveryKind::RetryLimit,
-                                                LoopDecision::Escalate,
-                                            ),
-                                        );
-                                        if should_splice {
-                                            // Codex round-2 #d: target the
-                                            // latest SHELL Tool message in
-                                            // the trailing batch, not
-                                            // whichever Tool happens to be
-                                            // last. In a mixed
-                                            // `[shell, read_file]` batch
-                                            // the trailing Tool is read_file
-                                            // — splicing into it would
-                                            // mis-attribute the recovery
-                                            // instruction and silently drop
-                                            // the actual shell output.
-                                            if let Some(idx) =
-                                                latest_tool_batch_index(&messages, "shell")
-                                            {
-                                                messages[idx].content = outcome.recovery.content;
-                                                warn!(
-                                                    "shell spiral fired pre-execution; injected recovery notice into latest shell Tool and continuing for LLM summary"
-                                                );
-                                                continue 'agent_loop;
-                                            }
-                                        }
-                                        let terminal_content = if matches!(
-                                            outcome.recovery.kind,
-                                            ShellRetryRecoveryKind::RetryLimit,
-                                        ) {
-                                            shell_retry_terminal_user_message(
-                                                &outcome.recovery.content,
-                                            )
-                                        } else {
-                                            outcome.recovery.content
-                                        };
-                                        warn!(
-                                            recovery_kind = ?outcome.recovery.kind,
-                                            decision = %outcome.decision,
-                                            "shell spiral terminal: returning recovered content as final assistant reply"
-                                        );
-                                        self.emit_cost_update(&turn, &response, attributed_cost);
-                                        return Ok(turn_output_log.response(
-                                            &turn,
-                                            terminal_content,
-                                            files_modified,
-                                            files_to_send,
-                                            streamed,
-                                            &tool_structured_metadata,
-                                        ));
-                                    }
-                                    self.emit_cost_update(&turn, &response, attributed_cost);
-                                    // #1765 v1 escalation: the doom guard
-                                    // aborts the turn with a clear model-and-
-                                    // user-facing message — no further LLM
-                                    // call, no execution of the tripping
-                                    // call. (Interactive continue/edit
-                                    // options are follow-up work; v1
-                                    // deliberately avoids a new AppUI
-                                    // approval kind.)
-                                    if let Some(streak) = doom_streak {
-                                        self.mark_loop_detected_recently();
-                                        warn!(
-                                            tool = %tc.name,
-                                            streak,
-                                            "doom loop detected — aborting turn before the next LLM call (#1765)"
-                                        );
-                                        return Ok(turn_output_log.response(
-                                            &turn,
-                                            doom_loop_terminal_message(&tc.name, streak),
-                                            files_modified,
-                                            files_to_send,
-                                            streamed,
-                                            &tool_structured_metadata,
-                                        ));
-                                    }
-                                    let Some(warning) = cycle_warning else {
-                                        // Unreachable: doom returned above and
-                                        // the earlier gate skipped no-signal
-                                        // calls. Kept defensive.
-                                        continue;
-                                    };
-                                    // Two-stage loop-detector recovery:
-                                    //
-                                    // 1. First fire in this turn — inject the
-                                    //    warning as a SYNTHETIC tool-result
-                                    //    message paired with the looping
-                                    //    assistant message, then continue
-                                    //    the loop. The LLM gets one more
-                                    //    iteration to synthesise an answer
-                                    //    from prior context or switch
-                                    //    tools/arguments. This rescues the
-                                    //    kimi-k2.5 tool retry spiral
-                                    //    documented in PR
-                                    //    `fix/news-fetch-loop-and-detect-recovery`
-                                    //    (session `web-1779494658716-mxrxe8`,
-                                    //    ledger seq 214-562).
-                                    //
-                                    // 2. Second fire in the same turn — the
-                                    //    LLM ignored the warning and looped
-                                    //    again. Return a terminal
-                                    //    ConversationResponse with a
-                                    //    hard-stop message so the user sees
-                                    //    a clean reply rather than a thrash.
-                                    //
-                                    // The single-fire-per-burst flag
-                                    // (`loop_detected_recently`) is owned by
-                                    // `dedup_loop_warning`. The Err it
-                                    // returns on second fire is caught and
-                                    // converted to a terminal Ok response
-                                    // here so callers don't see an error.
-                                    match self.dedup_loop_warning(warning) {
-                                        Ok(warning_content) => {
-                                            inject_loop_detected_synthetic_results_with_log(
-                                                &mut messages,
-                                                &response,
-                                                &warning_content,
-                                                self,
-                                                Some(&mut turn_output_log),
-                                            );
-                                            warn!(
-                                                "loop detected — injected synthetic tool results with warning and continuing for ONE more iteration"
-                                            );
-                                            continue 'agent_loop;
-                                        }
-                                        Err(_) => {
-                                            warn!(
-                                                "loop detected AGAIN after warning was already injected — terminating turn"
-                                            );
-                                            return Ok(turn_output_log.response(
-                                                &turn,
-                                                loop_detected_terminal_message(),
-                                                files_modified,
-                                                files_to_send,
-                                                streamed,
-                                                &tool_structured_metadata,
-                                            ));
-                                        }
-                                    }
                                 }
                             }
                             // Codex round-2 MAJOR 2 (PR #1187 fixup): collect
@@ -2133,38 +1751,6 @@ impl Agent {
                                     }
                                 }
                             };
-
-                            if let Some(tool_name) = loop_detector.take_peer_polling_signal() {
-                                convergence.force(CheckpointReason::PeerPolling { tool_name });
-                            }
-
-                            if let Some(churn) = loop_detector.take_file_churn_signal() {
-                                if churn.escalation {
-                                    // Existing adaptive/fallback providers
-                                    // interpret this as a late failure and may
-                                    // choose a stronger/healthier slot next.
-                                    // A single-provider setup safely no-ops.
-                                    self.llm.report_late_failure();
-                                }
-                                self.reporter().report(ProgressEvent::LlmStatus {
-                                    message: format!(
-                                        "File churn: {} edits to {}{}; synthesizing before continuing",
-                                        churn.edits,
-                                        churn.path,
-                                        if churn.escalation {
-                                            " · model escalation requested"
-                                        } else {
-                                            ""
-                                        },
-                                    ),
-                                    iteration,
-                                });
-                                convergence.force(CheckpointReason::FileChurn {
-                                    path: churn.path,
-                                    edits: churn.edits,
-                                    escalation: churn.escalation,
-                                });
-                            }
 
                             // Phase 4 (docs/ROBRIX-PHASE4-APPROVAL-FLOW-ADR.md):
                             // a tool call matched a human-approval rule —
@@ -2752,7 +2338,6 @@ impl Agent {
                         iteration,
                         &total_usage,
                         &mut turn,
-                        /*emit_progress=*/ true,
                         tracker,
                     )
                     .await
@@ -3234,10 +2819,8 @@ impl Agent {
         // `TaskResult`, not `ConversationResponse`, so no log is
         // needed there).
         turn_output_log: Option<&mut TurnOutputLog>,
-        // PR #1363 (this PR): the outer-scope LoopDetector. Hard cycle
-        // detection runs in the caller BEFORE this is invoked (so the
-        // turn can be terminated cleanly); the soft "no progress" hint
-        // — which augments the just-produced tool result — runs INSIDE
+        // The outer-scope LoopDetector. The soft "no progress" hint —
+        // which augments the just-produced tool result — runs INSIDE
         // this function because we need the actual result content. The
         // soft check is non-terminating: if it fires, the hint is
         // appended to the matching Tool message's content and the
@@ -3583,13 +3166,6 @@ impl Agent {
                 } else {
                     false
                 };
-                if let Some(hint) = loop_detector.record_file_mutation(
-                    name,
-                    args,
-                    success_by_id.get(id).copied().unwrap_or(false),
-                ) {
-                    message.content.push_str(&hint);
-                }
                 if let Some(ledger) = turn_ledger.as_deref_mut() {
                     ledger.push_entry(ledger_entry_from_tool_result(
                         turn.iteration(),
@@ -4139,76 +3715,6 @@ fn shell_retry_terminal_user_message(content: &str) -> String {
     }
 }
 
-/// NEW-16: same as `inject_loop_detected_synthetic_results`, but also
-/// mirrors the synthetic assistant + tool rows into the conversation
-/// loop's append-only `turn_output_log` when supplied. Keeps the
-/// `messages` mutation behaviour byte-identical for callers that pass
-/// `None` (tests in particular).
-fn inject_loop_detected_synthetic_results_with_log(
-    messages: &mut Vec<Message>,
-    response: &ChatResponse,
-    warning: &str,
-    agent: &Agent,
-    turn_output_log: Option<&mut TurnOutputLog>,
-) {
-    let synthesis_hint = "\n\nTry a different approach — synthesise from prior tool results already in this conversation, call a different tool, or finish the turn with the partial information you have.";
-    let primary_body = format!("{warning}{synthesis_hint}");
-    let stub_body =
-        "[LOOP DETECTED] (companion call in the same batch; see paired result for the warning).";
-
-    // Sanitize tool_call_ids the same way the normal `handle_tool_use` path
-    // does (see loop_runner.rs line ~1685): some providers (Moonshot/kimi)
-    // emit IDs containing colons like "admin_view_sessions:11" which OpenAI
-    // and our duplicate-repair logic both reject/collapse. Skipping this on
-    // the synthetic path would leave the next LLM call with unanswered
-    // tool_calls or a 400 from the next request. We sanitize on a clone of
-    // the response so the SAME id flows into BOTH the assistant message's
-    // `tool_calls` (via `response_to_message`) and the matching tool-result
-    // `tool_call_id` below, preserving the 1:1 pairing end-to-end.
-    let mut sanitized_response = response.clone();
-    for tc in sanitized_response.tool_calls.iter_mut() {
-        tc.id = sanitize_tool_call_id(&tc.id);
-    }
-
-    // Push the assistant turn (carries the sanitized `tool_calls`) so the
-    // synthetic tool-result messages have a corresponding `tool_use` to
-    // bind to.
-    let assistant_msg = agent.response_to_message(&sanitized_response);
-    messages.push(assistant_msg.clone());
-    // Collect the same rows we just pushed so we can mirror them into
-    // the append-only turn log below (when a sink was supplied).
-    let mut rows_for_log: Vec<Message> =
-        Vec::with_capacity(1 + sanitized_response.tool_calls.len());
-    rows_for_log.push(assistant_msg);
-
-    for (idx, tc) in sanitized_response.tool_calls.iter().enumerate() {
-        let body = if idx == 0 { &primary_body } else { stub_body };
-        let tool_msg = super::tool_message(tc.id.clone(), body.to_string());
-        messages.push(tool_msg.clone());
-        rows_for_log.push(tool_msg);
-    }
-
-    if let Some(log) = turn_output_log {
-        log.extend(rows_for_log);
-    }
-}
-
-/// #1765: terminal message returned when the doom-loop guard fires —
-/// the model issued the same tool call (same name + identical arguments
-/// JSON) [`crate::loop_detect::DOOM_LOOP_THRESHOLD`]+ times in a row.
-/// The text is both model-facing (it lands in session history, so the
-/// model can change course next turn) and user-facing (it is the
-/// assistant reply for the aborted turn).
-fn doom_loop_terminal_message(tool_name: &str, streak: usize) -> String {
-    format!(
-        "[DOOM LOOP DETECTED] The `{tool_name}` tool was called {streak} times in a row \
-         with identical arguments, so this turn was stopped before issuing another model \
-         call. Repeating the exact same call cannot produce a different result. Try a \
-         different approach — vary the arguments, use a different tool, or rephrase the \
-         request."
-    )
-}
-
 /// A tool that has already exhausted its own retries can mark the failure as
 /// terminal for the current user turn. If the model asks for it again, stop
 /// before execution even when it rewrites the arguments. This message is
@@ -4219,15 +3725,6 @@ fn terminal_tool_retry_message(tool_name: &str) -> String {
     format!(
         "The requested operation already exhausted its internal retries. I stopped a repeated '{tool_name}' call in this turn so you do not have to wait for the same work again. Please send a new message if you want to retry."
     )
-}
-
-/// Terminal message returned when the LLM ignores the loop-detector
-/// warning and trips the detector a SECOND time in the same turn.
-fn loop_detected_terminal_message() -> String {
-    "[LOOP DETECTED] The agent kept calling the same tool with the same arguments \
-     even after a warning was injected. Stopping the turn to avoid a thrash. \
-     Please rephrase your request or try a different angle."
-        .to_string()
 }
 
 fn is_useful_shell_output(content: &str) -> bool {
