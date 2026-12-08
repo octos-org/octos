@@ -4179,32 +4179,11 @@ pub(crate) fn install_peer_restore_observers_resolving_at_callback(
         session_id,
         profile_id,
         profile_data_dir,
-        // #14 (codex round 2) — the callback ORDER flips from #8's
-        // reconcile-then-adopt to ADOPT-then-reconcile. The `restored` slice
-        // is the PRE-adoption snapshot: feeding it to reconcile first settled
-        // nothing for the parked peer rows (they are non-terminal in it), and
-        // adoption's own `mark_completed` then fired the change-feed settle
-        // with the task→goal binding already lost to the restart — the row
-        // stayed `running` forever. Adoption first re-stashes the binding
-        // from the staged dir's `goal` file (see
-        // `adopt_parked_peer_tasks_with_results`), and reconcile afterwards
-        // sees the POST-adoption table (`get_all_tasks()` — the same public
-        // full snapshot `notify_restore` itself delivers; no new octos-agent
-        // API needed), where the adopted rows are terminal with bindings
-        // intact.
         Some(Box::new(move |_restored| {
             let Some(supervisor) = restore_supervisor.upgrade() else {
-                // #2353 — the session's supervisor is gone; the parked rows it
-                // would have adopted went with it.
+                // #2353 — the session's supervisor is gone.
                 return;
             };
-            crate::peers::adopt_parked_peer_tasks_with_results(
-                &supervisor,
-                &adoption_profile,
-                &adoption_master_session,
-                &adoption_data_dir,
-                &supervisor.get_all_tasks(),
-            );
             if let Some(goal_id) = default_agent_orchestrator().bound_goal_id(
                 &SessionKey(adoption_master_session.clone()),
                 &adoption_profile,
