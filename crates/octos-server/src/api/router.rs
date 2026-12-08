@@ -13,6 +13,7 @@ use tower_http::trace::TraceLayer;
 use url::Url;
 
 use super::AppState;
+use super::activity_audit;
 use super::admin;
 use super::admin_audit;
 use super::admin_setup;
@@ -561,6 +562,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .layer(DefaultBodyLimit::max(1024 * 1024))
         .route("/api/admin/overview", get(admin::overview))
         .route("/api/admin/audit", get(admin_audit::list_audit))
+        .route(
+            "/api/admin/audit/activity",
+            get(activity_audit::list_activity_audit),
+        )
         .route("/api/admin/profiles", get(admin::list_profiles))
         .route("/api/admin/profiles", post(admin::create_profile))
         .route("/api/admin/profiles/{id}", get(admin::get_profile))
