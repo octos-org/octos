@@ -449,27 +449,21 @@ impl SessionBrowser {
         let running = live
             .as_ref()
             .ok_or_else(|| eyre::eyre!("Session browser is not running"))?;
-        let will_begin = running
-            .chrome
-            .browser
-            .event_listener::<EventDownloadWillBegin>()
-            .await?;
-        let progress = running
-            .chrome
-            .browser
-            .event_listener::<EventDownloadProgress>()
-            .await?;
-        set_download_behavior_allow(&running.chrome.browser, staging_dir).await?;
+        let browser = running.chrome.browser.read().await;
+        let will_begin = browser.event_listener::<EventDownloadWillBegin>().await?;
+        let progress = browser.event_listener::<EventDownloadProgress>().await?;
+        set_download_behavior_allow(&browser, staging_dir).await?;
         Ok((will_begin, progress))
     }
 
     pub async fn finish_cdp_download(&self, cancel_guid: Option<&str>) {
         let live = self.live.lock().await;
         if let Some(running) = live.as_ref() {
+            let browser = running.chrome.browser.read().await;
             if let Some(guid) = cancel_guid {
-                cancel_cdp_download(&running.chrome.browser, guid).await;
+                cancel_cdp_download(&browser, guid).await;
             }
-            let _ = set_download_behavior_deny(&running.chrome.browser).await;
+            let _ = set_download_behavior_deny(&browser).await;
         }
     }
 
@@ -599,7 +593,7 @@ impl SessionBrowser {
             eyre::eyre!("Session browser limit reached")
         })?;
         let persisted = self.active_profile_for_bound_owner();
-        let mut chrome = BrowserSession::launch(
+        let chrome = BrowserSession::launch(
             Some(&self.config.limits),
             persisted.as_ref().map(|(_, p)| p.chrome_dir.clone()),
             Some(ManagedFilterContext {
@@ -636,6 +630,8 @@ impl SessionBrowser {
         }
         let pid = chrome
             .browser
+            .write()
+            .await
             .get_mut_child()
             .and_then(|child| child.inner.id())
             .ok_or_else(|| eyre::eyre!("Session browser exited during launch"))?;
