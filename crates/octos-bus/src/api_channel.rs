@@ -346,10 +346,8 @@ struct ChatRequest {
     target_profile_id: Option<String>,
     #[serde(default)]
     attach_only: bool,
-    /// Canonical per-turn routing id. During the one-release migration the
-    /// legacy `client_message_id` request key is accepted as an alias, but
-    /// business logic reads only this `thread_id` field.
-    #[serde(default, alias = "client_message_id")]
+    /// Canonical per-turn routing id.
+    #[serde(default)]
     thread_id: Option<String>,
 }
 
@@ -373,8 +371,6 @@ pub struct ApiChannel {
     /// content originally from A — the web client then mis-paints A's
     /// trailing text under B's bubble (overflow-stress phantom-content
     /// regression observed on mini1 #680 follow-up).
-    /// The `chat_id`-only key is preserved as a fallback for legacy events
-    /// that arrive without a thread_id.
     last_content: Arc<Mutex<HashMap<String, String>>>,
     /// Monotonic event sequence per `(session, topic, thread)` for the
     /// web/SSE ownership envelope.
@@ -604,17 +600,10 @@ fn outbound_thread_id(metadata: &serde_json::Value) -> Option<String> {
 }
 
 /// Build the per-(chat_id, thread_id) key used by `last_content` to track
-/// per-stream delta state. When `thread_id` is `None`/empty (legacy daemon
-/// or pre-bind events) the key falls back to the bare `chat_id`, preserving
-/// the historical behaviour for that path. Two concurrent same-chat streams
-/// each carrying their own `thread_id` get separate keys, so neither
-/// stream's `prev` content can poison the other's delta computation
-/// (overflow-stress phantom-content regression — mini1).
-fn last_content_key(chat_id: &str, thread_id: Option<&str>) -> String {
-    match thread_id.filter(|tid| !tid.is_empty()) {
-        Some(tid) => format!("{chat_id}\x1F{tid}"),
-        None => chat_id.to_string(),
-    }
+/// per-stream delta state so concurrent same-chat streams never poison each
+/// other's delta computation.
+fn last_content_key(chat_id: &str, thread_id: &str) -> String {
+    format!("{chat_id}\x1F{thread_id}")
 }
 
 /// Sentinel that delimits the chat_id and the thread_id inside the synthetic
@@ -627,61 +616,16 @@ const SSE_THREAD_DELIM: char = '\u{1F}';
 /// Encode a synthetic SSE message_id that round-trips both the chat_id and
 /// the bound thread_id. Decoded back in `edit_message` to tag streaming
 /// `token`/`replace` events with the right thread.
-fn encode_sse_message_id(chat_id: &str, thread_id: Option<&str>) -> String {
-    match thread_id {
-        Some(tid) if !tid.is_empty() => format!("sse-{chat_id}{SSE_THREAD_DELIM}{tid}"),
-        _ => format!("sse-{chat_id}"),
-    }
+fn encode_sse_message_id(chat_id: &str, thread_id: &str) -> String {
+    format!("sse-{chat_id}{SSE_THREAD_DELIM}{thread_id}")
 }
 
 /// Decode an `(chat_id, thread_id)` pair from a synthetic SSE message_id.
-/// Returns the bare chat_id and `None` when the legacy single-segment
-/// encoding is used.
 fn decode_sse_message_id(message_id: &str) -> (&str, Option<&str>) {
     match message_id.split_once(SSE_THREAD_DELIM) {
         Some((bare, tid)) => (bare, Some(tid).filter(|s| !s.is_empty())),
         None => (message_id, None),
     }
-}
-
-fn compatibility_tool_name_for_task(task: &serde_json::Value) -> Option<&'static str> {
-    match task.get("tool_name").and_then(|value| value.as_str()) {
-        Some("Direct TTS") => Some("fm_tts"),
-        _ => None,
-    }
-}
-
-fn build_bg_task_tool_start_events(tasks: &serde_json::Value) -> Vec<serde_json::Value> {
-    let mut seen = std::collections::HashSet::new();
-    tasks
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter(|task| {
-            matches!(
-                task.get("status").and_then(|value| value.as_str()),
-                Some("spawned" | "running")
-            )
-        })
-        .filter_map(|task| {
-            compatibility_tool_name_for_task(task).map(|tool_name| {
-                let tool_call_id = task
-                    .get("tool_call_id")
-                    .and_then(|value| value.as_str())
-                    .unwrap_or("")
-                    .to_string();
-                (tool_name, tool_call_id)
-            })
-        })
-        .filter(|(tool_name, _)| seen.insert((*tool_name).to_string()))
-        .map(|(tool_name, tool_call_id)| {
-            serde_json::json!({
-                "type": "tool_start",
-                "tool": tool_name,
-                "tool_call_id": tool_call_id,
-            })
-        })
-        .collect()
 }
 
 fn build_replay_complete_event(topic: Option<&str>) -> serde_json::Value {
@@ -959,8 +903,7 @@ impl Channel for ApiChannel {
                 let sess = self.sessions.lock().await;
                 sess.data_dir()
             };
-            let should_materialize_media = !history_already_persisted || session_result.is_none();
-            let persisted_media = if should_materialize_media {
+            let persisted_media = if !history_already_persisted {
                 self.materialize_media_for_session(&msg.chat_id, topic, &msg.media)
                     .await
             } else {
@@ -1013,9 +956,6 @@ impl Channel for ApiChannel {
                             msg.chat_id
                         )
                     })?;
-                    record_duplicate_result_suppressed(
-                        "session_result_preferred_over_legacy_file_event",
-                    );
                     self.broadcast_session_event(ctx, event).await;
                 }
                 return Ok(());
@@ -1033,9 +973,6 @@ impl Channel for ApiChannel {
                         msg.chat_id
                     )
                 })?;
-                record_duplicate_result_suppressed(
-                    "committed_session_result_preferred_over_legacy_file_event",
-                );
                 self.broadcast_session_event(
                     ctx,
                     build_session_result_event_from_message(message, topic),
@@ -1044,46 +981,11 @@ impl Channel for ApiChannel {
                 return Ok(());
             }
 
-            // Fallback for already-persisted callers that did not supply
-            // session_result metadata. This keeps legacy realtime delivery
-            // working until every media path is upgraded to the committed
-            // session_result contract.
-            let pending = self.pending.lock().await;
-            if turn_context.is_none() && pending.has_chat(&msg.chat_id) {
+            if turn_context.is_none() && self.pending.lock().await.has_chat(&msg.chat_id) {
                 return Err(eyre!(
                     "refusing to emit live SSE without required thread_id for session {}",
                     msg.chat_id
                 ));
-            }
-            if let Some((ctx, stream)) = turn_context
-                .as_ref()
-                .and_then(|ctx| pending.get(ctx).map(|stream| (ctx, stream)))
-            {
-                let tx = &stream.sender;
-                record_result_delivery("legacy_file_event", "fallback", "file");
-                for (original_path, persisted_path) in msg.media.iter().zip(persisted_media.iter())
-                {
-                    let filename = std::path::Path::new(original_path)
-                        .file_name()
-                        .map(|n| n.to_string_lossy().to_string())
-                        .unwrap_or_default();
-                    let tool_call_id = msg
-                        .metadata
-                        .get("tool_call_id")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("");
-                    let event = serde_json::json!({
-                        "type": "file",
-                        "path": response_path_for_session_file(&data_dir, Path::new(persisted_path))
-                            .unwrap_or_else(|| persisted_path.clone()),
-                        "filename": filename,
-                        "caption": msg.content,
-                        "tool_call_id": tool_call_id,
-                    });
-                    let ctx = &stream.context_for(ctx);
-                    let payload = self.ui_event_sink().encode(ctx, event)?;
-                    let _ = tx.send(payload);
-                }
             }
             return Ok(());
         }
@@ -1168,20 +1070,6 @@ impl Channel for ApiChannel {
                     .get("has_bg_tasks")
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false);
-                if has_bg {
-                    if let Some(query_fn) = self.task_query.as_ref() {
-                        let tasks = query_tasks_for_session_candidates(
-                            query_fn.as_ref(),
-                            self.profile_id.as_deref(),
-                            &msg.chat_id,
-                            topic,
-                        );
-                        for event in build_bg_task_tool_start_events(&tasks) {
-                            let payload = self.ui_event_sink().encode(ctx, event)?;
-                            let _ = tx.send(payload);
-                        }
-                    }
-                }
                 let mut done = serde_json::json!({
                     "type": "done",
                     "content": "",
@@ -1255,16 +1143,10 @@ impl Channel for ApiChannel {
                     pending.remove(ctx);
                 }
                 drop(pending);
-                // Drop both the per-thread and the legacy chat-only entries
-                // for this turn so subsequent turns start fresh. The
-                // chat-only key is removed defensively — older code paths
-                // may have written to it for events without thread_id.
-                let mut last = self.last_content.lock().await;
-                last.remove(&last_content_key(
-                    &msg.chat_id,
-                    metadata_thread_id.as_deref(),
-                ));
-                last.remove(&msg.chat_id);
+                self.last_content
+                    .lock()
+                    .await
+                    .remove(&last_content_key(&msg.chat_id, ctx.thread_id_str()));
             } else if !msg.content.is_empty() {
                 // Regular message — send as replace event (full text replacement).
                 let event = serde_json::json!({
@@ -1293,17 +1175,11 @@ impl Channel for ApiChannel {
         })?;
         // Reset delta tracking for this stream — keyed by (chat, thread)
         // so that turn A's reset never wipes turn B's prev-content under
-        // concurrent overflow. The chat-only entry is also cleared so
-        // legacy single-keyed state from before per-thread keying does
-        // not leak across.
-        {
-            let mut last = self.last_content.lock().await;
-            last.remove(&last_content_key(
-                &msg.chat_id,
-                Some(metadata_thread_id.as_str()),
-            ));
-            last.remove(&msg.chat_id);
-        }
+        // concurrent overflow.
+        self.last_content
+            .lock()
+            .await
+            .remove(&last_content_key(&msg.chat_id, &metadata_thread_id));
         self.send(msg).await?;
         // M8.10 follow-up (#632): seed `last_content` with what `send`
         // just emitted on the wire so the FIRST subsequent `edit_message`
@@ -1317,7 +1193,7 @@ impl Channel for ApiChannel {
         // cross-talk under concurrent overflow.
         if !msg.content.is_empty() {
             self.last_content.lock().await.insert(
-                last_content_key(&msg.chat_id, Some(metadata_thread_id.as_str())),
+                last_content_key(&msg.chat_id, &metadata_thread_id),
                 msg.content.clone(),
             );
         }
@@ -1330,7 +1206,7 @@ impl Channel for ApiChannel {
         // same chat_id is the speculative-overflow case).
         Ok(Some(encode_sse_message_id(
             &msg.chat_id,
-            Some(metadata_thread_id.as_str()),
+            &metadata_thread_id,
         )))
     }
 
@@ -1381,7 +1257,7 @@ impl Channel for ApiChannel {
             // erroneous token delta " world" leaked out tagged with
             // thread_B, even though B never streamed "Hello". The web
             // client then painted A's trailing text under B's bubble.
-            let key = last_content_key(chat_id, Some(thread_id));
+            let key = last_content_key(chat_id, thread_id);
             let prev = last.get(&key).map(|s| s.as_str()).unwrap_or("");
 
             // If new content starts with the previous content, send only the delta.
