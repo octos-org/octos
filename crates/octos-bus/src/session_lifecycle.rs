@@ -213,27 +213,38 @@ impl Guard {
 
     fn save(&self) -> Result<()> {
         let path = self.dir.join("state.json");
-        let tmp = rewrite_tmp_path(&path);
-        let result = (|| -> Result<()> {
-            let mut file = File::create(&tmp)?;
-            serde_json::to_writer(&mut file, &self.state)?;
+        atomic_write_file(&path, |file| {
+            serde_json::to_writer(&mut *file, &self.state)?;
             file.write_all(b"\n")?;
-            file.sync_all()?;
-            std::fs::rename(&tmp, &path)?;
-            sync_dir(&self.dir)?;
-            if let Some(parent) = self.dir.parent() {
-                sync_dir(parent)?;
-                if let Some(root) = parent.parent() {
-                    sync_dir(root)?;
-                }
-            }
             Ok(())
-        })();
-        if result.is_err() {
-            let _ = std::fs::remove_file(tmp);
+        })?;
+        sync_dir(&self.dir)?;
+        if let Some(parent) = self.dir.parent() {
+            sync_dir(parent)?;
+            if let Some(root) = parent.parent() {
+                sync_dir(root)?;
+            }
         }
-        result
+        Ok(())
     }
+}
+
+pub(super) fn atomic_write_file(
+    path: &Path,
+    write_fn: impl FnOnce(&mut File) -> Result<()>,
+) -> Result<()> {
+    let tmp = rewrite_tmp_path(path);
+    let result = (|| -> Result<()> {
+        let mut file = File::create(&tmp)?;
+        write_fn(&mut file)?;
+        file.sync_all()?;
+        std::fs::rename(&tmp, path)?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(tmp);
+    }
+    result
 }
 
 pub(super) fn is_deleted(root: &Path, key: &SessionKey) -> Result<bool> {
