@@ -2897,14 +2897,12 @@ fn finish_media_inspect(
     mime: &str,
     byte_length: u64,
     shown_ok: bool,
-    mut payload: Value,
-    not_shown: Option<String>,
+    payload: Value,
     model_media: Vec<PathBuf>,
 ) -> ToolResult {
-    payload["shown_to_model"] = json!(shown_ok);
-    if let Some(reason) = not_shown {
-        payload["not_shown_because"] = json!(reason);
-    }
+    // The payload's model-visible keys are written by the caller, in the
+    // caller's order: serde_json has `preserve_order` on, so key order is
+    // part of what the model sees. This only assembles the ToolResult.
     ToolResult {
         output: payload.to_string(),
         success: true,
@@ -3019,14 +3017,19 @@ pub(crate) fn inspect_image_file(
     };
     let mut payload =
         json!({"path": path, "format": format, "mime_type": mime, "byte_length": byte_length});
-    let (model_media, not_shown) = match shown {
+    let (model_media, shown_ok) = match shown {
         Ok(()) => {
             let snapshot =
                 octos_llm::vision::snapshot_image(&resolved.to_string_lossy(), ancestor_stop)?;
+            payload["shown_to_model"] = json!(true);
             payload["image_id"] = json!(snapshot.file_name().map(|n| n.to_string_lossy()));
-            (vec![snapshot], None)
+            (vec![snapshot], true)
         }
-        Err(reason) => (Vec::new(), Some(reason)),
+        Err(reason) => {
+            payload["shown_to_model"] = json!(false);
+            payload["not_shown_because"] = json!(reason);
+            (Vec::new(), false)
+        }
     };
     Ok(finish_media_inspect(
         tool_name,
@@ -3034,9 +3037,8 @@ pub(crate) fn inspect_image_file(
         format,
         mime,
         byte_length,
-        not_shown.is_none(),
+        shown_ok,
         payload,
-        not_shown,
         model_media,
     ))
 }
@@ -3158,14 +3160,19 @@ impl Tool for ViewVideoTool {
         };
         let mut payload =
             json!({"path": path, "format": format, "mime_type": mime, "byte_length": byte_length});
-        let (model_media, not_shown) = match shown {
+        let (model_media, shown_ok) = match shown {
             Ok(()) => {
+                payload["shown_to_model"] = json!(true);
                 payload["note"] = json!(
                     "Shown when the model takes video; a model that does not is told it could not watch the file."
                 );
-                (vec![resolved], None)
+                (vec![resolved], true)
             }
-            Err(reason) => (Vec::new(), Some(reason)),
+            Err(reason) => {
+                payload["shown_to_model"] = json!(false);
+                payload["not_shown_because"] = json!(reason);
+                (Vec::new(), false)
+            }
         };
         Ok(finish_media_inspect(
             "view_video",
@@ -3173,9 +3180,8 @@ impl Tool for ViewVideoTool {
             format,
             mime,
             byte_length,
-            not_shown.is_none(),
+            shown_ok,
             payload,
-            not_shown,
             model_media,
         ))
     }
