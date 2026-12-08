@@ -102,16 +102,14 @@ CLI/服务端使用原生 `search` 和 `deep_crawl` 执行研究。运行时已�
 `run_pipeline` 和 DOT 引擎。未使用的独立 `octos-pipeline` crate 已于
 #3044 删除，历史见 git。
 
-在源码仓库中，构建原生 Agent 库或供其他语言调用的库：
+在源码仓库中，构建原生 Agent 库：
 
 ```bash
 cargo build --release -p octos-agent
-cargo build --release -p octos-ffi
 ```
 
 集成到其他 workspace 时，将相关 Octos crates 固定在同一个 Git revision。
-其他宿主语言可以使用 [C ABI](crates/octos-ffi/README.md)，它同时提供动态库和静态库。
-C ABI 提供任务执行接口；下文的 OUP 提供会话、轮次、监督与回放接口。
+其他宿主语言运行 `octos serve --stdio` 并使用 OUP，它提供下文的会话、轮次、监督与回放接口。
 
 ### 操作系统与处理器架构
 

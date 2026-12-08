@@ -6056,27 +6056,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "octos-ffi"
-version = "2.1.0"
-dependencies = [
- "async-trait",
- "chrono",
- "eyre",
- "libc",
- "octos-agent",
- "octos-core",
- "octos-embed-llama",
- "octos-llm",
- "octos-memory",
- "octos-services",
- "serde",
- "serde_json",
- "tempfile",
- "tokio",
- "tracing",
-]
-
-[[package]]
 name = "octos-fleet"
 version = "2.1.0"
 dependencies = [

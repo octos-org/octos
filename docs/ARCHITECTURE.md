@@ -11,7 +11,6 @@ For the next hardening/generalization round after the runtime refactor, see [OCT
 - Foundation and integrations: `octos-core`, `octos-ui-protocol`, `octos-runtime-support`, `octos-diagnostics`, `octos-research`, `octos-plugin`, `octos-sandbox`
 - Runtime: `octos-memory`, `octos-llm`, `octos-agent`, `octos-bus`, `octos-workflows`
 - Host and execution: `octos-server`, `octos-cli`, `octos-services`, `octos-store`, `octos-fleet`, `octos-fleet-worker`, `octos-embed-llama`
-- Bindings: `octos-ffi` (C ABI)
 - App-skill workspace crates (auto-bootstrapped at gateway startup are exactly the contents of `BUNDLED_APP_SKILLS` in `crates/octos-agent/src/bundled_app_skills.rs` — deep-search, deep-crawl, weather, office, smart-home; `pptx-runtime` is a member but not auto-bootstrapped)
 - Platform-skill crate: voice (auto-bootstrapped)
 
@@ -27,7 +26,7 @@ octos-cli ──→ octos-agent ──→ octos-bus ──→ octos-core
     └─→ octos-workflows                         │
 ```
 
-`octos-agent → octos-bus` and `octos-ffi → octos-cli` are present in the current graph, not desired target-state dependencies.
+`octos-agent → octos-bus` is present in the current graph, not a desired target-state dependency.
 
 ---
 

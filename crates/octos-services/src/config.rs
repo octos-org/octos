@@ -300,8 +300,8 @@ pub struct Config {
     pub env_vars: std::collections::HashMap<String, String>,
 
     /// When true, [`Config::get_api_key`] skips the global `AuthStore` lookup so
-    /// an explicitly-supplied key (e.g. the `env_vars`-injected key the
-    /// `octos-ffi` embedding API passes) is authoritative and cannot be silently
+    /// an explicitly-supplied key (e.g. a per-profile `env_vars` key) is
+    /// authoritative and cannot be silently
     /// shadowed by a host's `octos auth login` credentials for the same
     /// provider. Internal, not (de)serialized; default `false` preserves the
     /// CLI / gateway resolution order.
@@ -2290,7 +2290,7 @@ impl Config {
         //    so local profiles without explicit `env_vars` keep the host's
         //    shared `octos auth login` credentials.
         //
-        //    `bypass_auth_store` opts out (used by octos-ffi and non-main tenant
+        //    `bypass_auth_store` opts out (used by non-main tenant
         //    profiles): a tenant without its own key must not silently fall back
         //    to the host operator's personal `auth.json`.
         let mut auth_store_error: Option<eyre::Report> = None;
