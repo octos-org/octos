@@ -3,23 +3,13 @@
 //! Actions: status, health, start, stop, restart, logs, models, download_model,
 //!          install, remove.
 
-use std::sync::Arc;
-
 use async_trait::async_trait;
 use eyre::Result;
 use serde::Deserialize;
 
-use super::{AdminApiContext, Tool, ToolResult};
+use super::{Tool, ToolResult, admin_tool_struct, json_str, parse_input, pretty_json_result};
 
-pub(crate) struct PlatformSkillsTool {
-    ctx: Arc<AdminApiContext>,
-}
-
-impl PlatformSkillsTool {
-    pub fn new(ctx: Arc<AdminApiContext>) -> Self {
-        Self { ctx }
-    }
-}
+admin_tool_struct!(pub(crate) PlatformSkillsTool);
 
 #[derive(Deserialize)]
 struct PlatformSkillsInput {
@@ -90,197 +80,98 @@ impl Tool for PlatformSkillsTool {
         })
     }
     async fn execute(&self, args: &serde_json::Value) -> Result<ToolResult> {
-        let input: PlatformSkillsInput =
-            serde_json::from_value(args.clone()).map_err(|e| eyre::eyre!("invalid input: {e}"))?;
+        let input: PlatformSkillsInput = parse_input(args)?;
+        let req_name = |act: &str| {
+            input
+                .name
+                .as_deref()
+                .ok_or_else(|| eyre::eyre!("'name' is required for {act}"))
+        };
+        let req_model = |act: &str| {
+            input
+                .model_id
+                .as_deref()
+                .ok_or_else(|| eyre::eyre!("'model_id' is required for {act}"))
+        };
 
-        match input.action.as_str() {
-            "status" => match self.ctx.get("/api/admin/platform-skills").await {
-                Ok(resp) => Ok(ToolResult::ok(
-                    serde_json::to_string_pretty(&resp).unwrap_or_default(),
-                )),
-                Err(e) => Ok(ToolResult::fail(format!(
-                    "Failed to get platform skills status: {e}"
-                ))),
-            },
+        let (res, err_ctx) = match input.action.as_str() {
+            "status" => (
+                self.ctx.get("/api/admin/platform-skills").await,
+                "Failed to get platform skills status",
+            ),
             "health" => {
-                let name = input
-                    .name
-                    .as_deref()
-                    .ok_or_else(|| eyre::eyre!("'name' is required for health"))?;
-                let path = format!("/api/admin/platform-skills/{name}/health");
-                match self.ctx.get(&path).await {
-                    Ok(resp) => Ok(ToolResult::ok(
-                        serde_json::to_string_pretty(&resp).unwrap_or_default(),
-                    )),
-                    Err(e) => Ok(ToolResult::fail(format!("Health check failed: {e}"))),
-                }
+                let path = format!("/api/admin/platform-skills/{}/health", req_name("health")?);
+                (self.ctx.get(&path).await, "Health check failed")
             }
             "start" | "stop" | "restart" => {
                 let path = format!("/api/admin/platform-skills/ominix-api/{}", input.action);
-                match self.ctx.post(&path, None).await {
-                    Ok(resp) => {
-                        let msg = resp
-                            .get("message")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("Done");
-                        Ok(ToolResult::ok(msg.to_string()))
+                return Ok(match self.ctx.post(&path, None).await {
+                    Ok(resp) => ToolResult::ok(json_str(&resp, "message", "Done").to_string()),
+                    Err(e) => {
+                        ToolResult::fail(format!("Failed to {} ominix-api: {e}", input.action))
                     }
-                    Err(e) => Ok(ToolResult::fail(format!(
-                        "Failed to {} ominix-api: {e}",
-                        input.action
-                    ))),
-                }
+                });
             }
             "logs" => {
                 let lines = input.lines.unwrap_or(50).min(200);
                 let path = format!("/api/admin/platform-skills/ominix-api/logs?lines={lines}");
-                match self.ctx.get(&path).await {
-                    Ok(resp) => Ok(ToolResult::ok(
-                        serde_json::to_string_pretty(&resp).unwrap_or_default(),
-                    )),
-                    Err(e) => Ok(ToolResult::fail(format!("Failed to get logs: {e}"))),
-                }
+                (self.ctx.get(&path).await, "Failed to get logs")
             }
             "install" => {
-                let name = input
-                    .name
-                    .as_deref()
-                    .ok_or_else(|| eyre::eyre!("'name' is required for install"))?;
-                let path = format!("/api/admin/platform-skills/{name}/install");
-                match self.ctx.post(&path, None).await {
-                    Ok(resp) => Ok(ToolResult::ok(
-                        serde_json::to_string_pretty(&resp).unwrap_or_default(),
-                    )),
-                    Err(e) => Ok(ToolResult::fail(format!("Install failed: {e}"))),
-                }
+                let path = format!(
+                    "/api/admin/platform-skills/{}/install",
+                    req_name("install")?
+                );
+                (self.ctx.post(&path, None).await, "Install failed")
             }
             "remove" => {
-                let name = input
-                    .name
-                    .as_deref()
-                    .ok_or_else(|| eyre::eyre!("'name' is required for remove"))?;
-                let path = format!("/api/admin/platform-skills/{name}");
-                match self.ctx.delete(&path).await {
-                    Ok(resp) => Ok(ToolResult::ok(
-                        serde_json::to_string_pretty(&resp).unwrap_or_default(),
-                    )),
-                    Err(e) => Ok(ToolResult::fail(format!("Remove failed: {e}"))),
-                }
+                let path = format!("/api/admin/platform-skills/{}", req_name("remove")?);
+                (self.ctx.delete(&path).await, "Remove failed")
             }
-            "models" => {
-                match self
-                    .ctx
+            "models" => (
+                self.ctx
                     .get("/api/admin/platform-skills/ominix-api/models")
-                    .await
-                {
-                    Ok(resp) => Ok(ToolResult::ok(
-                        serde_json::to_string_pretty(&resp).unwrap_or_default(),
-                    )),
-                    Err(e) => Ok(ToolResult::fail(format!(
-                        "Failed to get model catalog: {e}"
-                    ))),
-                }
-            }
-            "download_model" => {
-                let model_id = input
-                    .model_id
-                    .as_deref()
-                    .ok_or_else(|| eyre::eyre!("'model_id' is required for download_model"))?;
-                let body = serde_json::json!({ "model_id": model_id });
-                match self
-                    .ctx
-                    .post(
-                        "/api/admin/platform-skills/ominix-api/models/download",
-                        Some(&body),
-                    )
-                    .await
-                {
-                    Ok(resp) => Ok(ToolResult::ok(
-                        serde_json::to_string_pretty(&resp).unwrap_or_default(),
-                    )),
-                    Err(e) => Ok(ToolResult::fail(format!("Download failed: {e}"))),
-                }
-            }
-            "remove_model" => {
-                let model_id = input
-                    .model_id
-                    .as_deref()
-                    .ok_or_else(|| eyre::eyre!("'model_id' is required for remove_model"))?;
-                let body = serde_json::json!({ "model_id": model_id });
-                match self
-                    .ctx
-                    .post(
-                        "/api/admin/platform-skills/ominix-api/models/remove",
-                        Some(&body),
-                    )
-                    .await
-                {
-                    Ok(resp) => Ok(ToolResult::ok(
-                        serde_json::to_string_pretty(&resp).unwrap_or_default(),
-                    )),
-                    Err(e) => Ok(ToolResult::fail(format!("Remove model failed: {e}"))),
-                }
-            }
-            "available_models" => {
-                match self
-                    .ctx
+                    .await,
+                "Failed to get model catalog",
+            ),
+            "available_models" => (
+                self.ctx
                     .get("/api/admin/platform-skills/ominix-api/models/available")
-                    .await
-                {
-                    Ok(resp) => Ok(ToolResult::ok(
-                        serde_json::to_string_pretty(&resp).unwrap_or_default(),
-                    )),
-                    Err(e) => Ok(ToolResult::fail(format!(
-                        "Failed to get available models: {e}"
-                    ))),
-                }
+                    .await,
+                "Failed to get available models",
+            ),
+            act @ ("download_model" | "remove_model" | "disable_model") => {
+                let (suffix, err) = match act {
+                    "download_model" => ("download", "Download failed"),
+                    "remove_model" => ("remove", "Remove model failed"),
+                    _ => ("disable", "Disable model failed"),
+                };
+                let body = serde_json::json!({ "model_id": req_model(act)? });
+                let path = format!("/api/admin/platform-skills/ominix-api/models/{suffix}");
+                (self.ctx.post(&path, Some(&body)).await, err)
             }
             "enable_model" => {
-                let model_id = input
-                    .model_id
-                    .as_deref()
-                    .ok_or_else(|| eyre::eyre!("'model_id' is required for enable_model"))?;
+                let model_id = req_model("enable_model")?;
                 let role = input.role.as_deref().ok_or_else(|| {
                     eyre::eyre!("'role' is required for enable_model (e.g. 'asr', 'tts')")
                 })?;
                 let body = serde_json::json!({ "model_id": model_id, "role": role });
-                match self
-                    .ctx
-                    .post(
-                        "/api/admin/platform-skills/ominix-api/models/enable",
-                        Some(&body),
-                    )
-                    .await
-                {
-                    Ok(resp) => Ok(ToolResult::ok(
-                        serde_json::to_string_pretty(&resp).unwrap_or_default(),
-                    )),
-                    Err(e) => Ok(ToolResult::fail(format!("Enable model failed: {e}"))),
-                }
+                (
+                    self.ctx
+                        .post(
+                            "/api/admin/platform-skills/ominix-api/models/enable",
+                            Some(&body),
+                        )
+                        .await,
+                    "Enable model failed",
+                )
             }
-            "disable_model" => {
-                let model_id = input
-                    .model_id
-                    .as_deref()
-                    .ok_or_else(|| eyre::eyre!("'model_id' is required for disable_model"))?;
-                let body = serde_json::json!({ "model_id": model_id });
-                match self
-                    .ctx
-                    .post(
-                        "/api/admin/platform-skills/ominix-api/models/disable",
-                        Some(&body),
-                    )
-                    .await
-                {
-                    Ok(resp) => Ok(ToolResult::ok(
-                        serde_json::to_string_pretty(&resp).unwrap_or_default(),
-                    )),
-                    Err(e) => Ok(ToolResult::fail(format!("Disable model failed: {e}"))),
-                }
+            other => {
+                return Ok(ToolResult::fail(format!(
+                    "Unknown action: {other}. Use: status, health, start, stop, restart, logs, models, available_models, enable_model, disable_model, download_model, remove_model, install, remove."
+                )));
             }
-            other => Ok(ToolResult::fail(format!(
-                "Unknown action: {other}. Use: status, health, start, stop, restart, logs, models, available_models, enable_model, disable_model, download_model, remove_model, install, remove."
-            ))),
-        }
+        };
+        Ok(pretty_json_result(res, err_ctx, ""))
     }
 }
