@@ -241,7 +241,7 @@ pub fn create(ctx: &Context, r: &Value) -> Result<Value> {
             .collect();
         let plan = json!({"algorithm":ALGORITHM,"mode":"page_batches","pack_created":false,
             "cycle":ctx.binding(&cycle_path)?,"batches":batches,"quality_approved":false,
-            "next":"Dispatch these page requests to the frozen independent review route. Submit each page with review_submit, then combine bound results with review_merge. No crops or observations have been generated."});
+            "next":"Dispatch these page requests to the frozen independent review route. Submit each page with review_submit, then run check on the same cycle. No crops or observations have been generated."});
         let path = ctx.write_json(output.join("review-plan.json"), &plan)?;
         let mut result = plan;
         result["report"] = ctx.binding(path)?;

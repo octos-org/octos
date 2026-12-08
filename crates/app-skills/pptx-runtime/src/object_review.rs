@@ -71,18 +71,6 @@ pub fn attach_relations(ctx: &Context, template: &mut Value, binding: &Value) ->
     Ok(())
 }
 
-/// Include the actual difference reports in the receipt. Reviewers name pages
-/// and findings; Rust supplies digests that a model-facing redactor may hide.
-pub fn attach_comparisons(
-    ctx: &Context,
-    template: &mut Value,
-    cycle: &Value,
-    spec: &Spec,
-    binding: &Value,
-) -> Result<()> {
-    attach_comparisons_scoped(ctx, template, cycle, spec, binding, None)
-}
-
 pub fn attach_comparisons_scoped(
     ctx: &Context,
     template: &mut Value,
@@ -355,7 +343,7 @@ pub fn submit(ctx: &Context, request: &Value) -> Result<Value> {
     Ok(
         json!({"review":ctx.binding(path)?,"observations":ctx.binding(observation_path)?,
         "object_coverage":assessment.summary,"comparison_coverage":comparisons.summary,"quality_approved":false,
-        "note":"Only metadata was bound. Visual observations are unchanged; missing checks remain unknown. Submit this file through evidence_record for the existing complete QA gates."}),
+        "note":"Only metadata was bound. Visual observations are unchanged; missing checks remain unknown. Run check on the same cycle for the native QA findings."}),
     )
 }
 
