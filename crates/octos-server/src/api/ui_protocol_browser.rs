@@ -20,6 +20,7 @@ static NEXT_CONN_ID: AtomicU64 = AtomicU64::new(1);
 pub(super) const FEATURE: &str = "session.browser_view.v1";
 pub(super) const HANDOFF_FEATURE: &str = handoff::FEATURE;
 pub(super) const EFFECTS_FEATURE: &str = effects::FEATURE;
+pub(super) const AGENT_INPUT_FEATURE: &str = "session.browser_agent_input.v1";
 pub(super) const METHODS: &[&str] = &[
     "session/browser/read",
     "session/browser/watch",
@@ -51,6 +52,10 @@ pub(super) fn advertise_handoff(caps: &mut UiProtocolCapabilities) {
 
 pub(super) fn advertise_effects(caps: &mut UiProtocolCapabilities) {
     effects::advertise(caps);
+}
+
+pub(super) fn advertise_agent_input(caps: &mut UiProtocolCapabilities) {
+    caps.supported_features.push(AGENT_INPUT_FEATURE.into());
 }
 
 #[derive(Clone)]
@@ -181,6 +186,7 @@ impl BrowserConnection {
         enabled: bool,
         handoff_enabled: bool,
         effects_enabled: bool,
+        agent_input_enabled: bool,
     ) {
         let result = self
             .handle(
@@ -190,6 +196,7 @@ impl BrowserConnection {
                 enabled,
                 handoff_enabled,
                 effects_enabled,
+                agent_input_enabled,
             )
             .await;
         match result {
@@ -216,6 +223,7 @@ impl BrowserConnection {
         enabled: bool,
         handoff_enabled: bool,
         effects_enabled: bool,
+        agent_input_enabled: bool,
     ) -> Result<Value, RpcError> {
         let is_handoff_rpc = handoff::METHODS.contains(&request.method.as_str());
         let is_effects_rpc = effects::METHODS.contains(&request.method.as_str());
@@ -261,7 +269,8 @@ impl BrowserConnection {
             crate::api::team_revocation::team_browser_action(request.method.as_str()),
         )?;
         if is_effects_rpc {
-            return effects::dispatch_check(reference, target, self.conn_id).await;
+            return effects::dispatch_check(reference, target, self.conn_id, agent_input_enabled)
+                .await;
         }
         if is_handoff_rpc {
             return handoff::dispatch(
@@ -271,12 +280,19 @@ impl BrowserConnection {
                 target,
                 self.conn_id,
                 effects_enabled,
+                agent_input_enabled,
                 &mut self.held_leases,
             )
             .await;
         }
         let conn_id = self.conn_id;
-        let status = target.status(reference, handoff_enabled, effects_enabled, conn_id);
+        let status = target.status(
+            reference,
+            handoff_enabled,
+            effects_enabled,
+            agent_input_enabled,
+            conn_id,
+        );
         if request.method == "session/browser/read" {
             return Ok(status);
         }
@@ -376,6 +392,7 @@ impl BrowserConnection {
                     authorized.config.as_ref(),
                     handoff_enabled,
                     effects_enabled,
+                    agent_input_enabled,
                     conn_id,
                 );
                 if status != last_status {
@@ -444,6 +461,34 @@ fn notify(ws: &WsConnection, method: &str, params: Value) {
     let _ = ws.send_lifecycle(notification(method, params));
 }
 
+fn wire_agent_action(update: &BrowserUpdate, cfg: Option<&BrowserViewConfig>) -> Value {
+    let available = cfg.is_some_and(|c| c.agent_input_enabled);
+    let max_steps = cfg.map_or(0, |c| c.max_agent_actions_per_turn);
+    if !available || update.control.private {
+        return json!({
+            "available": available,
+            "sequence": 0,
+            "status": "idle",
+            "steps_used": 0,
+            "max_steps": max_steps,
+        });
+    }
+    let a = &update.agent_action;
+    json!({
+        "available": true,
+        "sequence": a.sequence,
+        "kind": a.kind,
+        "x": a.x,
+        "y": a.y,
+        "label": a.label,
+        "status": if a.status.is_empty() { "idle" } else { a.status.as_str() },
+        "detail": a.detail,
+        "at": a.at,
+        "steps_used": a.steps_used,
+        "max_steps": if a.max_steps > 0 { a.max_steps } else { max_steps },
+    })
+}
+
 pub(super) fn wire_state(
     reference: &str,
     update: &BrowserUpdate,
@@ -452,6 +497,7 @@ pub(super) fn wire_state(
     cfg: Option<&BrowserViewConfig>,
     handoff_enabled: bool,
     effects_enabled: bool,
+    agent_input_enabled: bool,
     conn_id: u64,
 ) -> Value {
     let state = if update.reason.is_some() {
@@ -473,6 +519,9 @@ pub(super) fn wire_state(
         if effects_enabled {
             map.insert("effect".into(), effects::wire_effect(browser, update, cfg));
         }
+        if agent_input_enabled {
+            map.insert("agent_action".into(), wire_agent_action(update, cfg));
+        }
     }
     obj
 }
@@ -483,6 +532,7 @@ impl Target {
         reference: &str,
         handoff_enabled: bool,
         effects_enabled: bool,
+        agent_input_enabled: bool,
         conn_id: u64,
     ) -> Value {
         let update = self
@@ -502,6 +552,7 @@ impl Target {
             self.config.as_ref(),
             handoff_enabled,
             effects_enabled,
+            agent_input_enabled,
             conn_id,
         )
     }
