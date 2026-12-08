@@ -221,6 +221,7 @@ impl PersonaService {
             warn!("LLM returned empty persona");
             return None;
         }
+        // Write to persona.md
         if let Err(e) = tokio::fs::write(self.data_dir.join("persona.md"), &persona).await {
             warn!("failed to write persona.md: {e}");
             return None;
@@ -251,6 +252,7 @@ impl PersonaService {
 
         for entry in entries.flatten() {
             let path = entry.path();
+            // Skip non-JSONL and oversized files
             if path.extension().and_then(|e| e.to_str()) != Some("jsonl")
                 || path.metadata().map_or(true, |m| m.len() > 10 * 1024 * 1024)
             {
@@ -259,6 +261,9 @@ impl PersonaService {
             let Ok(content) = std::fs::read_to_string(&path) else {
                 continue;
             };
+            // Parse last N messages from JSONL (skip header line) using a
+            // bounded ring buffer so large transcripts don't allocate a full
+            // `Vec<&str>` of every line.
             let mut tail = std::collections::VecDeque::with_capacity(MAX_MSGS_PER_SESSION);
             for line in content.lines().skip(1) {
                 if tail.len() == MAX_MSGS_PER_SESSION {
@@ -317,6 +322,7 @@ impl PersonaService {
             }
         };
         let raw = response.content.unwrap_or_default();
+        // Extract JSON array from response (may have markdown fences)
         let json_str = extract_json_array(&raw)?;
         let words: Vec<String> = match serde_json::from_str(json_str) {
             Ok(w) => w,
@@ -330,6 +336,7 @@ impl PersonaService {
             return None;
         }
         let json = serde_json::to_string_pretty(&words).unwrap_or_default();
+        // Write to status_words.json
         if let Err(e) = tokio::fs::write(self.data_dir.join("status_words.json"), &json).await {
             warn!("failed to write status_words.json: {e}");
             return None;
@@ -364,9 +371,11 @@ impl PersonaService {
 /// Extract a JSON array from text that may contain markdown fences or preamble.
 fn extract_json_array(s: &str) -> Option<&str> {
     let trimmed = s.trim();
+    // Try direct parse first
     if trimmed.starts_with('[') {
         return Some(trimmed);
     }
+    // Look for ```json ... ``` fences (or any text around the array)
     let (start, end) = (trimmed.find('[')?, trimmed.rfind(']')?);
     (end > start).then(|| &trimmed[start..=end])
 }

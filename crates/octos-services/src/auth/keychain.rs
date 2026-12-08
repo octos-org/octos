@@ -133,6 +133,11 @@ pub fn is_available() -> bool {
 /// Explicit error for platforms with no secret-store backend (#2234).
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
 fn unsupported_store_error(op: &str) -> eyre::Report {
+    // TODO(#2234): implement a native Windows secret store (keyring/windows-native).
+    // The workarounds are real today (#2415) for plain API keys: non-marker
+    // `env_vars` values pass through unresolved, and `api_key_env` reads the
+    // process environment. (Service-account JSON is different: the dashboard
+    // refuses a plaintext SA value when no store exists.)
     eyre::eyre!(
         "secret store unsupported on {} ({op} failed); store plain API keys \
          in the process environment or the profile's `env_vars` instead \
@@ -145,6 +150,8 @@ fn unsupported_store_error(op: &str) -> eyre::Report {
 ///
 /// No-op on Linux (the file store has no lock); unsupported elsewhere.
 pub fn unlock(password: &str) -> Result<()> {
+    // The file-backed store is always usable when the home dir resolves;
+    // there is no keychain lock to open.
     let _ = password;
     dispatch_secret_store!(
         Ok(()),
@@ -460,6 +467,7 @@ fn macos_unlock(password: &str) -> Result<()> {
         "failed to unlock keychain: {}",
         String::from_utf8_lossy(&out.stderr)
     );
+    // Disable auto-lock so it stays unlocked until reboot
     let _ = run_security(&["set-keychain-settings", &keychain_path]);
     Ok(())
 }
@@ -473,6 +481,8 @@ fn macos_set_secret(name: &str, secret: &str) -> Result<()> {
     // Replace = delete-before-add; only a not-found delete may be ignored,
     // a real delete failure stops here (issue #3494).
     macos_delete_secret(name)?;
+
+    // Add new entry
     let out = run_security(&[
         "add-generic-password",
         "-s",
@@ -594,6 +604,7 @@ fn macos_delete_secret(name: &str) -> Result<bool> {
 /// Check if the keychain is accessible (unlocked).
 #[cfg(target_os = "macos")]
 fn macos_is_accessible() -> bool {
+    // Try to add and immediately delete a test entry
     match run_security(&[
         "add-generic-password",
         "-s",
@@ -604,6 +615,7 @@ fn macos_is_accessible() -> bool {
         "test",
     ]) {
         Ok(o) if o.status.success() => {
+            // Clean up
             let _ = run_security(&[
                 "delete-generic-password",
                 "-s",
@@ -613,6 +625,7 @@ fn macos_is_accessible() -> bool {
             ]);
             true
         }
+        // "already exists" also means accessible
         Ok(o) => String::from_utf8_lossy(&o.stderr).contains("already exists"),
         Err(_) => false,
     }

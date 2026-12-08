@@ -368,6 +368,9 @@ impl Updater {
             if has_valid_code_signature(&target) {
                 tracing::debug!(binary = %name, "incoming code signature kept");
             } else {
+                // Nothing valid to preserve here (unsigned or corrupt
+                // signature): `--force` re-signs it either way, keeping
+                // today's recovery path for a corrupt one.
                 match std::process::Command::new("codesign")
                     .args(["--force", "-s", "-"])
                     .arg(&target)

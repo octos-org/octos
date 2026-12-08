@@ -1315,6 +1315,11 @@ impl Default for VoiceConfig {
 }
 
 impl VoiceConfig {
+    /// Apply a per-profile timbre choice: replaces `default_voice` when
+    /// `override_voice` is a non-empty per-user selection, leaving the
+    /// platform-level route/ASR settings untouched. Used at profile bootstrap
+    /// so each tenant remembers their own reply voice on top of the shared
+    /// serve-level voice config.
     pub fn with_default_voice_override(mut self, override_voice: Option<&str>) -> Self {
         if let Some(v) = override_voice.filter(|v| !v.is_empty()) {
             self.default_voice = v.to_string();
@@ -1322,6 +1327,8 @@ impl VoiceConfig {
         self
     }
 
+    /// Apply a per-profile TTS route override (`auto`/`local`/`cloud`). Empty /
+    /// `None` leaves the serve-level route untouched.
     pub fn with_tts_provider_override(mut self, override_provider: Option<&str>) -> Self {
         if let Some(p) = override_provider.filter(|p| !p.is_empty()) {
             self.tts_provider = p.to_string();
@@ -1329,6 +1336,8 @@ impl VoiceConfig {
         self
     }
 
+    /// Apply a per-profile cloud-TTS settings override. `None` leaves the
+    /// serve-level (or env-fallback) settings untouched.
     pub fn with_cloud_override(mut self, override_cloud: Option<&CloudTtsConfig>) -> Self {
         if let Some(c) = override_cloud {
             self.cloud = Some(c.clone());
@@ -1336,6 +1345,14 @@ impl VoiceConfig {
         self
     }
 
+    /// Resolve the cloud-TTS API token from a profile's `env_vars`
+    /// (`VOLC_TTS_TOKEN`, keychain-aware) and stash it on `cloud.token`.
+    ///
+    /// This bridges the gap that the in-process `serve` path does not get the
+    /// profile's `env_vars` injected into `std::env` (only the gateway worker
+    /// does), so `voice_turn::resolve_volcano` can read the token from the
+    /// runtime config instead. No-op when there is no `cloud` config, when the
+    /// token is already set, or when `env_vars` has no (resolvable) token.
     pub fn with_cloud_token_from_env(
         mut self,
         env_vars: &std::collections::HashMap<String, String>,
@@ -1637,6 +1654,7 @@ impl Config {
     /// from the agent's working directory (`cwd`) to support per-profile file
     /// isolation where `cwd` is narrowed to the profile's data directory.
     pub fn plugin_dirs_from_project(project_dir: &Path) -> Vec<PathBuf> {
+        // Layered skill dirs
         let mut dirs: Vec<PathBuf> = [
             "plugins",
             "skills",
@@ -1646,6 +1664,7 @@ impl Config {
         .map(|sub| project_dir.join(sub))
         .filter(|p| p.exists())
         .collect();
+        // Extra dirs from OCTOS_SKILLS_PATH env var (colon-separated)
         if let Ok(extra) = std::env::var("OCTOS_SKILLS_PATH") {
             dirs.extend(
                 extra
@@ -1674,6 +1693,12 @@ pub fn merge_env_plugin_policy_pub(config: &mut Config) {
     {
         config.plugins.require_signed = true;
     }
+    // Fill `memory.max_inject_tokens` from `OCTOS_MEMORY_MAX_INJECT_TOKENS`
+    // (set by `ProcessManager` from the host config.json) when the loaded
+    // config leaves it unset. Field-level merge: an explicit value in the
+    // loaded config always wins; the env var only fills the gap, so spawned
+    // gateways inherit the host budget even when their profile JSON omits it
+    // (or serializes an empty `memory: {}` block).
     if config
         .memory
         .as_ref()
@@ -1689,6 +1714,13 @@ pub fn merge_env_plugin_policy_pub(config: &mut Config) {
             .get_or_insert_with(Default::default)
             .max_inject_tokens = Some(n);
     }
+    // Same field-level rule for the refresh switch: the env only fills the
+    // gap when the loaded config says nothing about `memory.refresh.enabled`
+    // (block absent OR the tri-state left unset). With the DEFAULT-ON
+    // semantics the OFF direction matters most: a host that disabled
+    // memory mirrors `OCTOS_MEMORY_REFRESH_ENABLED=0` to spawned
+    // subprocesses, and that must beat the child's default-on. An explicit
+    // `enabled` in the config file still wins over the env.
     if config
         .memory
         .as_ref()
@@ -1697,6 +1729,9 @@ pub fn merge_env_plugin_policy_pub(config: &mut Config) {
         .is_none()
         && let Ok(v) = std::env::var("OCTOS_MEMORY_REFRESH_ENABLED")
     {
+        // Recognized values only — an empty or misspelled variable
+        // (easy in shell/Docker) must not silently opt out of the
+        // default-on behavior.
         match parse_env_bool(&v) {
             Some(on) => {
                 config
@@ -2045,6 +2080,10 @@ impl Config {
                 *val = Self::expand_env_var(val);
             }
         }
+        // Approval rules: expand ${VAR} in authorized_approvers so a
+        // deployment can reference `${MATRIX_APPROVER}` etc. Without this the
+        // literal `${VAR}` would pass the non-empty validation check and then
+        // never match a real Matrix user id (review finding #4).
         if let Some(ref mut policy) = self.approval_policy {
             for rule in &mut policy.rules {
                 for approver in &mut rule.authorized_approvers {
@@ -2205,7 +2244,15 @@ impl Config {
         env_var: String,
         auth_home_override: Option<&std::path::Path>,
     ) -> Result<String> {
+        // Candidate env-var names. A provider may declare sibling key vars in
+        // the registry (e.g. Moonshot accepts MOONSHOT_API_KEY or KIMI_API_KEY).
+        // We only expand to those siblings when the configured var is ITSELF one
+        // of the provider's known key names — an arbitrary custom `api_key_env`
+        // override (e.g. a proxy key) stays exclusive so a missing override
+        // never falls back to an unrelated ambient credential.
         let mut candidates = vec![env_var.clone()];
+        // Only expand to sibling key vars when the configured var is itself
+        // a declared key name (case-sensitive — see `is_known_key_env`).
         if let Some(entry) = octos_llm::registry::lookup(provider)
             && entry.is_known_key_env(&env_var)
         {
@@ -2217,10 +2264,23 @@ impl Config {
         }
         octos_agent::register_secret_env_names(candidates.iter());
 
+        // 1. Explicit per-profile / per-config `env_vars` (highest precedence):
+        //    an explicit tenant or profile key MUST win over global `auth.json`
+        //    and host process env so host login tokens cannot silently hijack
+        //    tenant billing.
         if let Some(value) = candidates.iter().find_map(|name| self.lookup_env_var(name)) {
             return Ok(value);
         }
 
+        // 2. Global auth store (`auth_home/auth.json`) unless bypassed. Auth is
+        //    GLOBAL: it lives under the resolver's `auth_home` (OCTOS_CONFIG_DIR
+        //    if set, else the XDG default). This is independent of `--data-dir`,
+        //    so local profiles without explicit `env_vars` keep the host's
+        //    shared `octos auth login` credentials.
+        //
+        //    `bypass_auth_store` opts out (used by octos-ffi and non-main tenant
+        //    profiles): a tenant without its own key must not silently fall back
+        //    to the host operator's personal `auth.json`.
         let mut auth_store_error: Option<eyre::Report> = None;
         if !self.bypass_auth_store {
             let auth_home = auth_home_override.map_or_else(
@@ -2244,6 +2304,8 @@ impl Config {
             }
         }
 
+        // 3. Host process environment variable fallback (skipped when
+        //    `bypass_host_env` is set for isolated tenant profiles).
         if !self.bypass_host_env
             && let Some(value) = candidates
                 .iter()
@@ -2263,8 +2325,10 @@ impl Config {
         ))
     }
 
+    /// Validate the configuration, returning any warnings.
     pub fn validate(&self) -> Vec<String> {
         let mut warnings = Vec::new();
+        // Check provider is valid
         if let Some(ref provider) = self.provider
             && provider != "custom"
             && octos_llm::registry::lookup(provider).is_none()
@@ -2274,6 +2338,7 @@ impl Config {
                 octos_llm::registry::all_names().join(", ")
             ));
         }
+        // Check model/provider mismatch
         if let (Some(provider), Some(model)) = (&self.provider, &self.model)
             && !is_valid_model_for_provider(provider, model)
         {
@@ -2281,11 +2346,13 @@ impl Config {
                 "Model '{model}' may not be valid for provider '{provider}'. Check provider docs."
             ));
         }
+        // Check base_url format
         if let Some(ref url) = self.base_url
             && (!(url.starts_with("http://") || url.starts_with("https://")) || url.contains(' '))
         {
             warnings.push(format!("base_url '{url}' is not a valid URL"));
         }
+        // Check gateway config
         if let Some(ref gw) = self.gateway {
             const VALID_CHANNELS: &[&str] = &[
                 "cli",
@@ -2312,9 +2379,13 @@ impl Config {
                 ));
             }
         }
+        // Check build_cache section floors (peer/verify slot caps >= 1,
+        // stale window >= 1). Warnings, not errors: a bad value still gets
+        // a working (default-clamped) pool.
         if let Some(ref bc) = self.build_cache {
             warnings.extend(bc.validate());
         }
+        // Check API key is set
         let Some(provider) = self.provider.as_deref() else {
             warnings.push(
                 "No provider configured. Run 'octos init' to set up your LLM provider.".to_string(),

@@ -140,6 +140,8 @@ impl TenantStore {
         let path = self.tenant_path(&tenant.id);
         let content =
             serde_json::to_string_pretty(tenant).wrap_err("failed to serialize tenant")?;
+        // Write to temp file then rename for crash safety.
+        // Restrict file permissions to owner-only (mode 0600) — contains tenant auth metadata
         crate::config_context::atomic_write_file(&path, content.as_bytes(), Some(0o600))
             .wrap_err_with(|| format!("failed to save tenant: {}", path.display()))
     }

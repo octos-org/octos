@@ -329,6 +329,11 @@ fn acquire_refresh_lock(data_dir: &Path) -> Result<Option<RefreshLock>> {
             Ok(lock) => return Ok(lock),
             Err(e) if attempt < LOCK_SETUP_ATTEMPTS => {
                 tracing::warn!(error = %e, attempt, "memory refresh lock setup failed; retrying");
+                // Failure path only: at most `LOCK_SETUP_ATTEMPTS - 1`
+                // sleeps (~300ms total) block the caller's thread. Every
+                // caller is a cold path — `try_start` at serve/gateway
+                // bootstrap or the `octos memory refresh/status`
+                // commands — never a hot loop.
                 std::thread::sleep(LOCK_SETUP_RETRY_DELAY);
             }
             Err(e) => return Err(e),
@@ -488,6 +493,8 @@ pub(crate) async fn run_extraction_pass(
             continue;
         }
         let snaps = recorded.clone();
+        // Pre-read snapshot rule: a turn appended DURING this read
+        // would be stamped consumed without extraction.
         if let Some(transcript) = manager.export_transcript(&session.key).await
             && snapshots_current(&snaps)
         {
@@ -622,11 +629,18 @@ pub(crate) fn has_priority_note(data_dir: &Path) -> bool {
             continue;
         };
         let mut head = String::new();
+        // 16KB covers the whole frontmatter even when a parked note's
+        // `candidates:` JSON is long (it precedes `expires_at:` in the
+        // render order — a short prefix would misread parked notes as
+        // fast-lane triggers and spin every debounce).
         if std::io::Read::read_to_string(&mut std::io::Read::take(file, 16 * 1024), &mut head)
             .is_err()
         {
             continue;
         }
+        // Only the fenced FRONTMATTER counts — untrusted note bodies could
+        // contain these literals and must not steer the fast lane.
+        // (The fenced frontmatter region of a staging note, when present.)
         let Some(fm) = head
             .strip_prefix("---")
             .and_then(|s| s.strip_prefix("\r\n").or_else(|| s.strip_prefix('\n')))
@@ -634,6 +648,8 @@ pub(crate) fn has_priority_note(data_dir: &Path) -> bool {
         else {
             continue;
         };
+        // Already-parked pending-confirm notes wait on a HUMAN, not on the
+        // fast lane — re-running every debounce would only spin.
         if !fm.contains("expires_at:")
             && !fm.contains("candidates:")
             && fm
@@ -670,6 +686,9 @@ pub(crate) async fn run_consolidation_pass(
     params.pending_confirm_days = knobs.pending_confirm_days;
     params.allow_merge = allow_merge;
 
+    // Pre-capture the staging payload size: a successful merge deletes
+    // consumed files, so a post-hoc scan would under-charge zero-usage
+    // providers for the prompt's staging content.
     let staging_bytes_before: u64 = ["notes", "extract"]
         .into_iter()
         .filter_map(|d| std::fs::read_dir(data_dir.join("memory/staging").join(d)).ok())

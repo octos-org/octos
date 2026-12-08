@@ -82,6 +82,10 @@ impl AuthStore {
                     error.column()
                 )
             })?,
+            // Windows maps a non-directory path component to NotFound too.
+            // Only a store beneath a real directory (or an entirely absent
+            // home) is genuinely missing; an existing non-directory home or
+            // an unreadable home must retain the original read failure.
             Err(error)
                 if error.kind() == std::io::ErrorKind::NotFound
                     && match std::fs::metadata(auth_home) {

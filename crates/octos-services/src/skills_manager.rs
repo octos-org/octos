@@ -345,14 +345,19 @@ fn run_current_thread<F: std::future::Future>(fut: F) -> std::io::Result<F::Outp
 /// succeeds without error, matching HTTP DELETE semantics and the harness
 /// compatibility contract (M4.4).
 pub fn remove_skill(skills_dir: &Path, name: &str) -> Result<()> {
+    // Reject path traversal attempts
     if name.contains(['/', '\\', '\0']) || name == ".." || name == "." {
         eyre::bail!("Invalid skill name: {name}");
     }
     let dest = skills_dir.join(name);
     if !dest.exists() {
+        // Idempotent: already removed.
         return Ok(());
     }
 
+    // Run shutdown lifecycle phase (best-effort — failure is logged but does
+    // not block removal). Only runs if the skill has manifest.json with a
+    // `hardware_lifecycle.shutdown` section.
     let lifecycle_allowed = std::env::var("OCTOS_SKILLS_LIFECYCLE").as_deref() == Ok("1");
     if let Err(e) = run_current_thread(octos_agent::plugins::run_shutdown_phase(
         &dest,
@@ -474,6 +479,7 @@ pub fn cmd_search(query: Option<&str>, registry_url: Option<&str>) -> Result<()>
     Ok(())
 }
 
+/// Parsed repo specification.
 enum InstallSource {
     Local(PathBuf),
     Repo(RepoSpec),
@@ -482,9 +488,14 @@ enum InstallSource {
 pub fn looks_like_local_path(input: &str) -> bool {
     const PREFIXES: &[&str] = &["/", "./", "../", "~", ".\\", "..\\", "\\\\"];
     let b = input.as_bytes();
+    // Windows: backslash-relative, UNC/verbatim, and drive-absolute paths.
+    // `octos skills install C:\path\to\skill` must resolve as Local, not a
+    // git-repo shorthand. None of these tokens match a real POSIX path, so
+    // no `cfg(windows)` gate is needed; `canonicalize` still validates it.
     input == "."
         || input == ".."
         || PREFIXES.iter().any(|p| input.starts_with(p))
+        // True for a Windows drive-absolute prefix like `C:\` or `C:/`.
         || (b.len() >= 3
             && b[0].is_ascii_alphabetic()
             && b[1] == b':'
@@ -558,11 +569,18 @@ fn github_clone_url(user: &str, repo: &str) -> String {
 }
 
 struct RepoSpec {
+    /// Canonical repo source stored in .source for future updates.
     source: String,
+    /// Original user-provided source, including any subdir suffix.
     requested_source: String,
+    /// Clone URL passed to git.
     clone_url: String,
+    /// Repository directory name after clone.
     repo_name: String,
+    /// Optional subdirectory within the repo (for single-skill install).
     subdir: Option<String>,
+    /// GitHub owner for shorthand sources. `Some` also marks the source as
+    /// GitHub shorthand, the only kind that supports the raw HTTP fallback.
     github_user: Option<String>,
 }
 
@@ -716,6 +734,7 @@ pub fn cmd_install_all(skills_dir: &Path, force: bool, branch: &str) -> Result<(
         }
     }
 
+    // Summary
     println!("\n{}\n{}", "Summary".cyan().bold(), "=".repeat(40));
     if !total_installed.is_empty() {
         println!(
@@ -804,11 +823,22 @@ fn install_via_git_result(
     let mut skipped = Vec::new();
     let mut deps_installed = Vec::new();
 
+    // RFC-2 (codex follow-up, 2026-05-25): pre-flight validate
+    // the target subdir AND every auto-detected shared dep that
+    // we'll actually copy BEFORE we touch the user-visible
+    // skills dir. Skip-only paths (already installed, no
+    // `--force`) are NOT validated — a user with a working
+    // skill already in place must not be blocked just because
+    // the cloned repo's copy of that skill/dep has a malformed
+    // manifest.
+    //
     // Build the exact list of (src, name, is_forced_dep) trees to install after
     // pre-flight manifest validation. Skip-only entries are never validated.
     let mut copies: Vec<(PathBuf, String, bool)> = Vec::new();
     let mut queue_copy =
         |src: PathBuf, name: String, forced_dep: bool, skip_label: &str| -> Result<()> {
+            // RFC-2: validate only when we'll actually copy — a
+            // skip path preserves the user's existing install.
             if skills_dir.join(&name).exists() && !force {
                 print_skip_existing(skip_label);
                 if !forced_dep {
@@ -822,6 +852,7 @@ fn install_via_git_result(
         };
 
     if let Some(subdir) = &spec.subdir {
+        // Targeted install: just one subdirectory + shared deps
         let src = clone_dir.join(subdir);
         eyre::ensure!(
             src.is_dir(),
@@ -837,13 +868,16 @@ fn install_via_git_result(
             .ok()
             .map(|content| find_shared_deps(&content, &clone_dir, &name))
             .unwrap_or_default();
+        // Install the target skill/dir
         queue_copy(src, name.clone(), false, &format!("'{name}'"))?;
+        // Validate only the deps the copy loop will actually touch.
         for dep in shared_deps {
             let dep_src = clone_dir.join(&dep);
             let label = format!("dependency '{dep}'");
             queue_copy(dep_src, dep, true, &label)?;
         }
     } else if clone_dir.join("SKILL.md").exists() {
+        // Single-skill repo: install as repo_name/
         queue_copy(
             clone_dir.clone(),
             spec.repo_name.clone(),
@@ -851,6 +885,11 @@ fn install_via_git_result(
             &format!("'{}'", spec.repo_name),
         )?;
     } else {
+        // Multi-skill repo: pre-flight validate every subdir we
+        // intend to copy before touching the skills dir. Skip-
+        // only subdirs are NOT validated so a malformed sibling
+        // in the cloned repo doesn't block users whose existing
+        // installs are unrelated.
         for entry in std::fs::read_dir(&clone_dir)? {
             let entry = entry?;
             if !entry.file_type()?.is_dir() {
@@ -864,6 +903,8 @@ fn install_via_git_result(
         }
     }
 
+    // Now actually copy the validated subdirs (and every shared dep we
+    // already validated above).
     for (src_path, name, forced_dep) in copies {
         install_cloned_tree(&src_path, &skills_dir.join(&name))?;
         if !forced_dep && src_path.join("SKILL.md").exists() {
@@ -1000,6 +1041,7 @@ pub fn cmd_info(skills_dir: &Path, name: &str) -> Result<()> {
         "Skill Package Info".cyan().bold(),
         "=".repeat(50)
     );
+    // Frontmatter fields
     println!("  {}    {}", "Name:".dimmed(), name.cyan());
     for (key, label) in [
         ("description", "Desc:   "),
@@ -1014,6 +1056,7 @@ pub fn cmd_info(skills_dir: &Path, name: &str) -> Result<()> {
         }
     }
 
+    // Tools (manifest.json)
     if let Ok(s) = std::fs::read_to_string(skill_dir.join("manifest.json"))
         && let Ok(manifest) = serde_json::from_str::<serde_json::Value>(&s)
         && let Some(tools) = manifest.get("tools").and_then(|t| t.as_array())
@@ -1029,6 +1072,7 @@ pub fn cmd_info(skills_dir: &Path, name: &str) -> Result<()> {
         }
     }
 
+    // Source info
     if let Ok(s) = std::fs::read_to_string(skill_dir.join(".source"))
         && let Ok(source) = serde_json::from_str::<SourceInfo>(&s)
     {
@@ -1055,6 +1099,7 @@ pub fn cmd_info(skills_dir: &Path, name: &str) -> Result<()> {
         }
         println!("  {} {}", "Package:".dimmed(), dev.package);
     }
+    // Node.js deps, Rust crate
     for (file, label) in [
         ("package.json", "Node.js (package.json present)"),
         ("Cargo.toml", "Rust crate (Cargo.toml present)"),
@@ -1114,9 +1159,12 @@ fn update_single(skills_dir: &Path, name: &str, branch_override: Option<&str>) -
 
     let source: SourceInfo = serde_json::from_str(&std::fs::read_to_string(&source_path)?)?;
 
+    // Pre-clone version check: compare local version against registry
     let local_ver = std::fs::read_to_string(skill_dir.join("SKILL.md"))
         .ok()
         .and_then(|c| extract_fm_value(&c, "version"));
+    // Try fetching registry to compare versions before cloning.
+    // If registry fetch fails or entry not found, fall through to clone.
     if let Some(lv) = local_ver.as_deref()
         && let Ok(entries) = fetch_registry_from(None)
         && let Some(rv) = entries
@@ -1400,6 +1448,7 @@ fn maybe_install_binary(dir: &Path, trusted_local: bool) -> Result<()> {
 
     let key = platform_key();
 
+    // Try 1: download from manifest.json binaries (skill repo's own CI/CD)
     if let Some(manifest) = &manifest
         && let Some(info) = manifest.binaries.get(&key)
     {
@@ -1415,11 +1464,14 @@ fn maybe_install_binary(dir: &Path, trusted_local: bool) -> Result<()> {
             info.signature.as_deref(),
             None,
         )? {
+            // Log installation
             install_main_to_cargo_bin(dir, &manifest.name);
             return Ok(());
         }
     }
 
+    // Try 2: registry policy belongs to remote installs only; an explicitly
+    // selected local source path must not depend on a same-named hub entry.
     if !trusted_local
         && let Some(registry) = lookup_registry_binaries(&dir_name, None)?
         && download_binary(dir, &registry)?
@@ -1481,6 +1533,8 @@ fn maybe_cargo_build_with(dir: &Path, opted_in: bool) -> Result<()> {
         eyre::bail!("cargo build failed in {}", dir.display());
     }
 
+    // Copy the built binary to 'main' for PluginLoader to find,
+    // Copy built binary to skill dir as `main` for plugin loader discovery.
     let target_dir = dir.join("target").join("release");
     if let Ok(cargo_toml) = std::fs::read_to_string(dir.join("Cargo.toml")) {
         for name in cargo_toml
@@ -1498,6 +1552,7 @@ fn maybe_cargo_build_with(dir: &Path, opted_in: bool) -> Result<()> {
                 let dest_main = dir.join(if cfg!(windows) { "main.exe" } else { "main" });
                 std::fs::copy(&bin_path, &dest_main)?;
                 set_executable_mode(&dest_main)?;
+                // Log installation
                 install_main_to_cargo_bin(dir, name);
                 println!("  {} Built and installed binary '{}'", "OK".green(), name);
                 break;
@@ -1636,9 +1691,13 @@ fn install_main_to_cargo_bin(dir: &Path, name: &str) {
 /// local path, not the HTTP-only SKILL.md-only fallback). On failure the skill
 /// directory is removed so re-install starts clean.
 fn run_activate_lifecycle(skill_dir: &Path, name: &str, trusted_local: bool) -> Result<()> {
+    // Skip if no manifest.json — HTTP-only installs have only SKILL.md.
     if !skill_dir.join("manifest.json").exists() {
         return Ok(());
     }
+    // The `registry` is intentionally discarded here — we call `activate_skill`
+    // for its side effects (lifecycle phases start the dataflow). At runtime,
+    // agent startup's PluginLoader scan re-registers tools via the same path.
     let mut registry = octos_agent::tools::ToolRegistry::new();
     let lifecycle_allowed =
         trusted_local || std::env::var("OCTOS_SKILLS_LIFECYCLE").as_deref() == Ok("1");
@@ -1651,6 +1710,8 @@ fn run_activate_lifecycle(skill_dir: &Path, name: &str, trusted_local: bool) -> 
     .map_err(|e| eyre::eyre!("failed to build runtime for skill activation: {e}"))?;
 
     if let Err(e) = activation {
+        // Best-effort cleanup: remove the partially-installed skill dir so
+        // re-install starts from a clean state.
         let _ = std::fs::remove_dir_all(skill_dir);
         eyre::bail!("skill '{name}' activation failed: {e}");
     }
@@ -2196,6 +2257,10 @@ pub fn install_reviewed_skill_with_registry(
             "reviewed_install_verification_failed",
             "the downloaded artifact failed verification",
         )?;
+        // Extract the executable payload from the VERIFIED bytes. Archives are
+        // read in memory with the shared per-member cap; member names are never
+        // used as paths — the first regular file becomes the skill's `main` —
+        // so archive path traversal has no target.
         let payload = extract_binary_payload(&binary.url, &bytes)
             .rev_err_alt(
                 "reviewed_install_fetch_failed",
