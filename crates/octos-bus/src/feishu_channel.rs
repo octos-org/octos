@@ -110,22 +110,31 @@ impl Frame {
             let field_number = (tag >> 3) as u32;
             let wire_type = (tag & 0x7) as u8;
             match (field_number, wire_type) {
+                // SeqID: varint
                 (1, 0) => frame.seq_id = decode_varint(buf, &mut pos)?,
+                // LogID: varint
                 (2, 0) => frame.log_id = decode_varint(buf, &mut pos)?,
+                // service: varint
                 (3, 0) => frame.service = decode_varint(buf, &mut pos)? as i32,
+                // method: varint
                 (4, 0) => frame.method = decode_varint(buf, &mut pos)? as i32,
+                // headers: length-delimited (embedded Header message)
                 (5, 2) => frame
                     .headers
                     .push(decode_header(decode_bytes(buf, &mut pos)?)?),
+                // payload: length-delimited bytes
                 (8, 2) => frame.payload = decode_bytes(buf, &mut pos)?.to_vec(),
                 (9, 2) => {
+                    // LogIDNew: length-delimited string
                     frame.log_id_new = String::from_utf8(decode_bytes(buf, &mut pos)?.to_vec())
                         .unwrap_or_default();
                 }
                 (_, 2) => {
+                    // Unknown length-delimited — skip
                     decode_bytes(buf, &mut pos)?;
                 }
                 (_, 0) => {
+                    // Unknown varint — skip
                     decode_varint(buf, &mut pos)?;
                 }
                 _ => {
@@ -203,6 +212,7 @@ fn decode_header(buf: &[u8]) -> Result<FrameHeader> {
         let tag = decode_varint(buf, &mut pos)?;
         let field_number = (tag >> 3) as u32;
         if (tag & 0x7) as u8 != 2 {
+            // skip unknown varint
             decode_varint(buf, &mut pos)?;
             continue;
         }
@@ -311,14 +321,25 @@ fn sha256(data: &[u8]) -> [u8; 32] {
 }
 
 /// Standard base64 decode, tolerating surrounding whitespace and line breaks.
+///
+/// Non-zero trailing bits in the last symbol are accepted, matching the
+/// previous hand-written decoder. WeCom's 43-char `EncodingAESKey` is random,
+/// so with the appended `=` its last char usually carries non-zero spare bits;
+/// the strict `STANDARD` engine would reject ~3 in 4 real keys.
 fn base64_decode(input: &str) -> Result<Vec<u8>> {
     use base64::Engine;
+    use base64::alphabet;
+    use base64::engine::{GeneralPurpose, GeneralPurposeConfig};
+    const LENIENT: GeneralPurpose = GeneralPurpose::new(
+        &alphabet::STANDARD,
+        GeneralPurposeConfig::new().with_decode_allow_trailing_bits(true),
+    );
     let cleaned: Vec<u8> = input
         .trim()
         .bytes()
         .filter(|&b| b != b'\n' && b != b'\r')
         .collect();
-    base64::engine::general_purpose::STANDARD
+    LENIENT
         .decode(&cleaned)
         .map_err(|e| eyre::eyre!("invalid base64: {e}"))
 }
@@ -976,6 +997,7 @@ impl FeishuChannel {
 
     fn extract_message_id(resp: &serde_json::Value, action: &str) -> Option<String> {
         Self::check_feishu_ok(resp, action).then(|| {
+            // Extract message_id from response: { "data": { "message_id": "om_..." } }
             resp.get("data")
                 .and_then(|d| d.get("message_id"))
                 .and_then(|v| v.as_str())

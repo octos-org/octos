@@ -492,8 +492,12 @@ fn do_install(
     check_install_abort(abort)?;
     std::fs::create_dir_all(skills_dir)?;
 
-    let mut installed = Vec::new();
-    let mut skipped = Vec::new();
+    let mut ctx = SkillInstallCtx {
+        force: input.force,
+        abort,
+        installed: Vec::new(),
+        skipped: Vec::new(),
+    };
 
     if let Some(ref sub) = subdir {
         // Single skill install
@@ -515,95 +519,36 @@ fn do_install(
                 spec.owner, spec.repository
             )));
         }
-        let name = spec.install_name.clone();
-        let dest = skills_dir.join(&name);
-        if dest.exists() && !input.force {
-            // Version check: compare local vs remote
-            let local_ver = skill_version(&dest);
-            let remote_ver = skill_version(&src);
-            if let (Some(lv), Some(rv)) = (&local_ver, &remote_ver) {
-                if version_newer(rv, lv) {
-                    skipped.push(format!(
-                        "{name} (update available: {lv} → {rv}, use force=true to update)"
-                    ));
-                } else {
-                    skipped.push(format!("{name} (up to date: {lv})"));
-                }
-            } else {
-                skipped.push(name);
-            }
-        } else {
-            // Verify/build in the temporary clone before touching any prior
-            // live installation; proof failure leaves the old skill intact.
-            maybe_install_binary(&src, abort)?;
-            check_install_abort(abort)?;
-            crate::plugins::source_runtime::clear_for_installed_tree(&dest)?;
-            copy_dir_recursive(&src, &dest, abort)?;
-            installed.push(name);
-        }
-    } else {
+        ctx.install_or_skip(
+            &src,
+            &skills_dir.join(&spec.install_name),
+            spec.install_name.clone(),
+            false,
+        )?;
+    } else if clone_dir.join("SKILL.md").exists() {
         // Whole repo: single skill or multi-skill
-        if clone_dir.join("SKILL.md").exists() {
-            let dest = skills_dir.join(&spec.repository);
-            if dest.exists() && !input.force {
-                let local_ver = skill_version(&dest);
-                let remote_ver = skill_version(&clone_dir);
-                if let (Some(lv), Some(rv)) = (&local_ver, &remote_ver) {
-                    if version_newer(rv, lv) {
-                        skipped.push(format!(
-                            "{} (update available: {lv} → {rv}, use force=true to update)",
-                            spec.repository
-                        ));
-                    } else {
-                        skipped.push(format!("{} (up to date: {lv})", spec.repository));
-                    }
-                } else {
-                    skipped.push(spec.repository.clone());
-                }
-            } else {
-                maybe_install_binary(&clone_dir, abort)?;
-                check_install_abort(abort)?;
-                crate::plugins::source_runtime::clear_for_installed_tree(&dest)?;
-                copy_dir_recursive(&clone_dir, &dest, abort)?;
-                installed.push(spec.repository.clone());
+        ctx.install_or_skip(
+            &clone_dir,
+            &skills_dir.join(&spec.repository),
+            spec.repository.clone(),
+            false,
+        )?;
+    } else {
+        for entry in std::fs::read_dir(&clone_dir)? {
+            let entry = entry?;
+            if !entry.file_type()?.is_dir() {
+                continue;
             }
-        } else {
-            for entry in std::fs::read_dir(&clone_dir)? {
-                let entry = entry?;
-                if !entry.file_type()?.is_dir() {
-                    continue;
-                }
-                let name = entry.file_name().to_string_lossy().to_string();
-                if name.starts_with('.') {
-                    continue;
-                }
-                let dest = skills_dir.join(&name);
-                if dest.exists() && !input.force {
-                    let local_ver = skill_version(&dest);
-                    let remote_ver = skill_version(&entry.path());
-                    if let (Some(lv), Some(rv)) = (&local_ver, &remote_ver) {
-                        if version_newer(rv, lv) {
-                            skipped.push(format!(
-                                "{name} (update available: {lv} → {rv}, use force=true to update)"
-                            ));
-                        } else {
-                            skipped.push(format!("{name} (up to date: {lv})"));
-                        }
-                    } else {
-                        skipped.push(name);
-                    }
-                    continue;
-                }
-                check_install_abort(abort)?;
-                maybe_install_binary(&entry.path(), abort)?;
-                crate::plugins::source_runtime::clear_for_installed_tree(&dest)?;
-                copy_dir_recursive(&entry.path(), &dest, abort)?;
-                if entry.path().join("SKILL.md").exists() {
-                    installed.push(name);
-                }
+            let name = entry.file_name().to_string_lossy().to_string();
+            if name.starts_with('.') {
+                continue;
             }
+            ctx.install_or_skip(&entry.path(), &skills_dir.join(&name), name, true)?;
         }
     }
+
+    let installed = ctx.installed;
+    let skipped = ctx.skipped;
 
     let repo_path = format!("{}/{}", spec.owner, spec.repository);
 
@@ -661,17 +606,63 @@ fn do_remove(skills_dir: &std::path::Path, input: &Input) -> Result<ToolResult> 
     Ok(ToolResult::ok(format!("Removed skill '{name}'")))
 }
 
-fn do_search(input: &Input) -> Result<ToolResult> {
-    let url = "https://raw.githubusercontent.com/octos-org/octos-hub/main/registry.json";
+const HUB_REGISTRY_URL: &str =
+    "https://raw.githubusercontent.com/octos-org/octos-hub/main/registry.json";
 
-    let entries: Vec<serde_json::Value> = reqwest::blocking::Client::builder()
+struct SkillInstallCtx<'a> {
+    force: bool,
+    abort: &'a AtomicBool,
+    installed: Vec<String>,
+    skipped: Vec<String>,
+}
+
+impl SkillInstallCtx<'_> {
+    fn install_or_skip(
+        &mut self,
+        src: &std::path::Path,
+        dest: &std::path::Path,
+        name: String,
+        require_skill_md: bool,
+    ) -> Result<()> {
+        if dest.exists() && !self.force {
+            // Version check: compare local vs remote
+            let label = match (skill_version(dest), skill_version(src)) {
+                (Some(lv), Some(rv)) if version_newer(&rv, &lv) => {
+                    format!("{name} (update available: {lv} → {rv}, use force=true to update)")
+                }
+                (Some(lv), Some(_)) => format!("{name} (up to date: {lv})"),
+                _ => name,
+            };
+            self.skipped.push(label);
+            return Ok(());
+        }
+        check_install_abort(self.abort)?;
+        // Verify/build in the temporary clone before touching any prior live
+        // installation; proof failure leaves the old skill intact.
+        maybe_install_binary(src, self.abort)?;
+        check_install_abort(self.abort)?;
+        crate::plugins::source_runtime::clear_for_installed_tree(dest)?;
+        copy_dir_recursive(src, dest, self.abort)?;
+        if !require_skill_md || src.join("SKILL.md").exists() {
+            self.installed.push(name);
+        }
+        Ok(())
+    }
+}
+
+fn fetch_registry_response() -> Result<reqwest::blocking::Response> {
+    reqwest::blocking::Client::builder()
         .timeout(std::time::Duration::from_secs(15))
         .build()?
-        .get(url)
+        .get(HUB_REGISTRY_URL)
         .send()
         .map_err(|e| eyre::eyre!("failed to fetch registry: {e}"))?
         .error_for_status()
-        .map_err(|e| eyre::eyre!("registry request failed: {e}"))?
+        .map_err(|e| eyre::eyre!("registry request failed: {e}"))
+}
+
+fn do_search(input: &Input) -> Result<ToolResult> {
+    let entries: Vec<serde_json::Value> = fetch_registry_response()?
         .json()
         .map_err(|e| eyre::eyre!("invalid registry JSON: {e}"))?;
 
@@ -749,18 +740,7 @@ fn do_search(input: &Input) -> Result<ToolResult> {
 
 /// Fetch the registry version for a repo (e.g. "mofa-org/mofa-skills") or skill name.
 fn registry_version_for(repo: &str, skill_name: Option<&str>) -> Option<String> {
-    let url = "https://raw.githubusercontent.com/octos-org/octos-hub/main/registry.json";
-    let entries: Vec<serde_json::Value> = reqwest::blocking::Client::builder()
-        .timeout(std::time::Duration::from_secs(15))
-        .build()
-        .ok()?
-        .get(url)
-        .send()
-        .ok()?
-        .error_for_status()
-        .ok()?
-        .json()
-        .ok()?;
+    let entries: Vec<serde_json::Value> = fetch_registry_response().ok()?.json().ok()?;
 
     entries.iter().find_map(|e| {
         let e_repo = e.get("repo").and_then(|v| v.as_str()).unwrap_or("");
@@ -1155,18 +1135,10 @@ struct RegistryBinarySet {
 }
 
 fn lookup_registry_binaries(package_name: &str) -> Result<Option<RegistryBinarySet>> {
-    let url = "https://raw.githubusercontent.com/octos-org/octos-hub/main/registry.json";
     // Transport absence keeps the existing local/source-development path;
     // a registry response that did arrive but is corrupt/stale must fail.
-    let response = match reqwest::blocking::Client::builder()
-        .timeout(std::time::Duration::from_secs(15))
-        .build()?
-        .get(url)
-        .send()
-        .and_then(reqwest::blocking::Response::error_for_status)
-    {
-        Ok(response) => response,
-        Err(_) => return Ok(None),
+    let Ok(response) = fetch_registry_response() else {
+        return Ok(None);
     };
     let entries: Vec<RegistryEntry> = response
         .json()

@@ -1,24 +1,17 @@
 //! Sub-account management tools.
 
-use std::sync::Arc;
-
 use async_trait::async_trait;
 use eyre::Result;
 use serde::Deserialize;
 
-use super::{AdminApiContext, ProfileIdInput, Tool, ToolResult, gateway_status};
+use super::{
+    ProfileIdInput, Tool, ToolResult, admin_tool_struct, gateway_status, json_bool, json_str,
+    parse_input, profile_id_schema,
+};
+
+admin_tool_struct!(pub(crate) ListSubAccountsTool, pub(crate) CreateSubAccountTool);
 
 // ── admin_list_sub_accounts ───────────────────────────────────────────
-
-pub(crate) struct ListSubAccountsTool {
-    ctx: Arc<AdminApiContext>,
-}
-
-impl ListSubAccountsTool {
-    pub fn new(ctx: Arc<AdminApiContext>) -> Self {
-        Self { ctx }
-    }
-}
 
 #[async_trait]
 impl Tool for ListSubAccountsTool {
@@ -29,17 +22,10 @@ impl Tool for ListSubAccountsTool {
         "List all sub-accounts for a given parent profile. Returns each sub-account's ID, name, status, channels, and config."
     }
     fn input_schema(&self) -> serde_json::Value {
-        serde_json::json!({
-            "type": "object",
-            "properties": {
-                "profile_id": { "type": "string", "description": "Parent profile ID" }
-            },
-            "required": ["profile_id"]
-        })
+        profile_id_schema("Parent profile ID")
     }
     async fn execute(&self, args: &serde_json::Value) -> Result<ToolResult> {
-        let input: ProfileIdInput =
-            serde_json::from_value(args.clone()).map_err(|e| eyre::eyre!("invalid input: {e}"))?;
+        let input: ProfileIdInput = parse_input(args)?;
 
         match self
             .ctx
@@ -60,12 +46,9 @@ impl Tool for ListSubAccountsTool {
 
                 let mut lines = Vec::new();
                 for item in &items {
-                    let id = item.get("id").and_then(|v| v.as_str()).unwrap_or("?");
-                    let name = item.get("name").and_then(|v| v.as_str()).unwrap_or("?");
-                    let enabled = item
-                        .get("enabled")
-                        .and_then(|v| v.as_bool())
-                        .unwrap_or(false);
+                    let id = json_str(item, "id", "?");
+                    let name = json_str(item, "name", "?");
+                    let enabled = json_bool(item, "enabled");
                     let (running, pid, uptime) = gateway_status(item);
 
                     let channels = item
@@ -102,16 +85,6 @@ impl Tool for ListSubAccountsTool {
 }
 
 // ── admin_create_sub_account ──────────────────────────────────────────
-
-pub(crate) struct CreateSubAccountTool {
-    ctx: Arc<AdminApiContext>,
-}
-
-impl CreateSubAccountTool {
-    pub fn new(ctx: Arc<AdminApiContext>) -> Self {
-        Self { ctx }
-    }
-}
 
 #[derive(Deserialize)]
 struct CreateSubAccountInput {
@@ -162,8 +135,7 @@ impl Tool for CreateSubAccountTool {
         })
     }
     async fn execute(&self, args: &serde_json::Value) -> Result<ToolResult> {
-        let input: CreateSubAccountInput =
-            serde_json::from_value(args.clone()).map_err(|e| eyre::eyre!("invalid input: {e}"))?;
+        let input: CreateSubAccountInput = parse_input(args)?;
 
         let mut body = serde_json::json!({
             "sub_account_id": input.sub_account_id,
@@ -192,8 +164,8 @@ impl Tool for CreateSubAccountTool {
             .await
         {
             Ok(resp) => {
-                let sub_id = resp.get("id").and_then(|v| v.as_str()).unwrap_or("?");
-                let name = resp.get("name").and_then(|v| v.as_str()).unwrap_or("?");
+                let sub_id = json_str(&resp, "id", "?");
+                let name = json_str(&resp, "name", "?");
                 Ok(ToolResult::ok(format!(
                     "Created sub-account '{name}' ({sub_id}) under parent '{}'.",
                     input.profile_id

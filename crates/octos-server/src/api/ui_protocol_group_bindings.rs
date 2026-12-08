@@ -53,6 +53,7 @@ pub(super) async fn dispatch(
         .ok_or_else(not_found)?;
     workspace_registry::notification_session(state, &data_dir, profile, &p.session_ref)
         .ok_or_else(not_found)?;
+    let workspace_path = PathBuf::from(&workspace.canonical_path);
     let workspace = store::Workspace {
         owner: owner_key_for_account(state, profile, generation).map_err(storage)?,
         profile: profile.clone(),
@@ -100,6 +101,16 @@ pub(super) async fn dispatch(
         .as_deref()
         .filter(|id| !id.is_empty() && id.len() <= 256)
         .ok_or_else(invalid)?;
+    if let Some(team) = state.team_workspaces.as_ref()
+        && let Some(team_ws_id) = team.store().workspace_for_path(&workspace_path)
+    {
+        team.authorize_workspace(
+            state,
+            Some(identity),
+            &team_ws_id,
+            crate::api::team_auth::TeamAction::Write,
+        )?;
+    }
     let _admission = ledger.group_admission.lock().await;
     let mutation = match request.method.as_str() {
         wire::PAIR => {
@@ -122,13 +133,22 @@ pub(super) async fn dispatch(
                 _ => return Err(invalid()),
             };
             let expected_revision = parse_revision(p.expected_revision)?;
-            let members = p
+            let members_in = p
                 .members
                 .filter(|members| members.len() <= 64)
                 .ok_or_else(invalid)?;
-            let count = members.len();
-            let members: BTreeMap<_, _> =
-                members.into_iter().map(|m| (m.sender_id, m.role)).collect();
+            let count = members_in.len();
+            let mut members = BTreeMap::new();
+            let mut member_users = BTreeMap::new();
+            for m in members_in {
+                if let Some(user_id) = m.member_user_id {
+                    if user_id.is_empty() || user_id.len() > 256 || user_id.trim() != user_id {
+                        return Err(invalid());
+                    }
+                    member_users.insert(m.sender_id.clone(), user_id);
+                }
+                members.insert(m.sender_id, m.role);
+            }
             if members.len() != count {
                 return Err(invalid());
             }
@@ -146,6 +166,7 @@ pub(super) async fn dispatch(
                 destination,
                 expected_revision,
                 members,
+                member_users,
             }
         }
         wire::REVOKE => store::Mutation::Revoke {
@@ -230,7 +251,14 @@ fn binding_view(
         members: binding
             .members
             .into_iter()
-            .map(|(sender_id, role)| wire::Member { sender_id, role })
+            .map(|(sender_id, role)| {
+                let member_user_id = binding.member_users.get(&sender_id).cloned();
+                wire::Member {
+                    sender_id,
+                    role,
+                    member_user_id,
+                }
+            })
             .collect(),
     }
 }

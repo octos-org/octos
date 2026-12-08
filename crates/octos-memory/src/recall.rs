@@ -21,12 +21,13 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 
+use bincode::Options;
 use chrono::{DateTime, Utc};
 use eyre::{Context, Result};
-use redb::{Database, ReadableTable, TableDefinition};
+use redb::{Database, ReadableTable, ReadableTableMetadata, TableDefinition};
 use serde::{Deserialize, Serialize};
 
-use crate::hybrid_search::HybridIndex;
+use crate::hybrid_search::{Bm25Snapshot, HybridIndex};
 use crate::quant::{QuantizedVector, mrl_truncate};
 use crate::record::{Record, RecordKind, Trust, heat_from_parts};
 
@@ -39,6 +40,9 @@ const META_TABLE: TableDefinition<&str, &str> = TableDefinition::new("meta");
 const INDEX_DIR: &str = "recall-index";
 const GRAPH_BASENAME: &str = "recall";
 const MANIFEST_FILE: &str = "manifest.json";
+const SNAPSHOT_FILE: &str = "snapshot.bin";
+const SNAPSHOT_MAGIC: [u8; 8] = *b"OCTRCL01";
+const SNAPSHOT_VERSION: u32 = 1;
 /// Tombstones tolerated in the graph before a compaction rebuild.
 const COMPACT_MIN_TOMBSTONES: usize = 1_000;
 
@@ -108,6 +112,98 @@ impl Meta {
             half_life_days,
         )
     }
+
+    fn to_wire(&self, source_idx: u32) -> MetaWire {
+        let kind = match self.kind {
+            RecordKind::Episode => 0,
+            RecordKind::Document => 1,
+            RecordKind::Knowledge => 2,
+        };
+        MetaWire {
+            kind,
+            source_idx,
+            ts_secs: self.timestamp.timestamp(),
+            ts_nsecs: self.timestamp.timestamp_subsec_nanos(),
+            size_bytes: self.size_bytes as u64,
+            stored_vector: self.stored_vector,
+            resident: self.resident,
+            visits: self.visits,
+            last_visit: self
+                .last_visit
+                .map(|t| (t.timestamp(), t.timestamp_subsec_nanos())),
+            promoted: self.promoted,
+        }
+    }
+
+    fn from_wire(w: MetaWire, sources: &[String]) -> Result<Self> {
+        let kind = match w.kind {
+            0 => RecordKind::Episode,
+            1 => RecordKind::Document,
+            2 => RecordKind::Knowledge,
+            other => {
+                return Err(eyre::eyre!(
+                    "invalid record kind in recall snapshot: {other}"
+                ));
+            }
+        };
+        let source = sources
+            .get(w.source_idx as usize)
+            .ok_or_else(|| eyre::eyre!("invalid source index in recall snapshot"))?
+            .clone();
+        let timestamp = DateTime::from_timestamp(w.ts_secs, w.ts_nsecs)
+            .ok_or_else(|| eyre::eyre!("invalid timestamp in recall snapshot"))?;
+        let last_visit = match w.last_visit {
+            Some((secs, nsecs)) => Some(
+                DateTime::from_timestamp(secs, nsecs)
+                    .ok_or_else(|| eyre::eyre!("invalid last_visit in recall snapshot"))?,
+            ),
+            None => None,
+        };
+        Ok(Self {
+            kind,
+            source,
+            timestamp,
+            size_bytes: usize::try_from(w.size_bytes)
+                .map_err(|_| eyre::eyre!("size_bytes overflow in recall snapshot"))?,
+            stored_vector: w.stored_vector,
+            resident: w.resident,
+            visits: w.visits,
+            last_visit,
+            promoted: w.promoted,
+        })
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct MetaWire {
+    kind: u8,
+    source_idx: u32,
+    ts_secs: i64,
+    ts_nsecs: u32,
+    size_bytes: u64,
+    stored_vector: bool,
+    resident: bool,
+    visits: u32,
+    last_visit: Option<(i64, u32)>,
+    promoted: bool,
+}
+
+#[derive(Serialize, Deserialize)]
+struct SnapshotHeader {
+    magic: [u8; 8],
+    version: u32,
+    embedder_id: String,
+    dimension: usize,
+    generation: u64,
+    state_rev: u64,
+    has_hnsw: bool,
+}
+
+#[derive(Serialize, Deserialize)]
+struct SnapshotBody {
+    sources: Vec<String>,
+    meta: Vec<MetaWire>,
+    bm25: Bm25Snapshot,
 }
 
 /// Coherent in-memory index, metadata, and generation state under a single lock.
@@ -115,6 +211,7 @@ struct RecallState {
     index: HybridIndex,
     meta: HashMap<String, Meta>,
     generation: u64,
+    state_rev: u64,
     graph_persisted: bool,
 }
 
@@ -123,6 +220,11 @@ impl RecallState {
         self.generation += 1;
         self.graph_persisted = false;
         self.generation
+    }
+
+    fn bump_state_rev(&mut self) -> u64 {
+        self.state_rev += 1;
+        self.state_rev
     }
 }
 
@@ -215,11 +317,15 @@ fn read_qvec(
         .and_then(|b| QuantizedVector::from_bytes(b.value())))
 }
 
+fn read_opt_u64_meta(
+    mt: &impl ReadableTable<&'static str, &'static str>,
+    key: &str,
+) -> Result<Option<u64>> {
+    Ok(mt.get(key)?.and_then(|v| v.value().parse().ok()))
+}
+
 fn read_u64_meta(mt: &impl ReadableTable<&'static str, &'static str>, key: &str) -> Result<u64> {
-    Ok(mt
-        .get(key)?
-        .and_then(|v| v.value().parse().ok())
-        .unwrap_or(0))
+    Ok(read_opt_u64_meta(mt, key)?.unwrap_or(0))
 }
 
 impl RecallStore {
@@ -256,7 +362,13 @@ impl RecallStore {
             }
             Err(e) => return Err(eyre::Report::new(e).wrap_err("failed to open recall.redb")),
         };
-        {
+        let tables_exist = {
+            let txn = db.begin_read()?;
+            txn.open_table(RECORDS_TABLE).is_ok()
+                && txn.open_table(VECTORS_TABLE).is_ok()
+                && txn.open_table(META_TABLE).is_ok()
+        };
+        if !tables_exist {
             let txn = db.begin_write()?;
             let _ = txn.open_table(RECORDS_TABLE)?;
             let _ = txn.open_table(VECTORS_TABLE)?;
@@ -274,6 +386,7 @@ impl RecallStore {
                 index: HybridIndex::new(0),
                 meta: HashMap::new(),
                 generation: 0,
+                state_rev: 0,
                 graph_persisted: false,
             }),
             index_mutations: AtomicU64::new(0),
@@ -306,9 +419,12 @@ impl RecallStore {
     pub fn adopt_embedder(&self, embedder_id: &str) -> Result<()> {
         let txn = self.db.begin_write()?;
         {
+            let mut st = self.state.write().unwrap();
+            let rev = st.bump_state_rev();
             let mut mt = txn.open_table(META_TABLE)?;
             mt.insert("embedder", embedder_id)?;
             mt.insert("dimension", self.config.dimension.to_string().as_str())?;
+            mt.insert("state_rev", rev.to_string().as_str())?;
         }
         txn.commit()?;
         *self
@@ -326,14 +442,29 @@ impl RecallStore {
         visits > 0 || (now - timestamp).num_days() <= self.config.hot_days
     }
 
-    /// Commit the generation (and geometry) with the same transaction that
-    /// changed vectors, so a crash before the next dump is detected on open
-    /// as a manifest/database mismatch rather than accepted silently.
-    fn write_meta(&self, txn: &redb::WriteTransaction, generation: u64) -> Result<()> {
+    /// Commit only the state revision without touching stored embedder geometry
+    /// (safe for keyless CLI handles such as `octos memory promote`).
+    fn write_state_rev(txn: &redb::WriteTransaction, state_rev: u64) -> Result<()> {
+        let mut mt = txn.open_table(META_TABLE)?;
+        mt.insert("state_rev", state_rev.to_string().as_str())?;
+        Ok(())
+    }
+
+    /// Commit the generation, state revision, and geometry with the same
+    /// transaction that changed vectors, so a crash before the next dump is
+    /// detected on open as a manifest/database mismatch rather than accepted
+    /// silently.
+    fn write_meta(
+        &self,
+        txn: &redb::WriteTransaction,
+        generation: u64,
+        state_rev: u64,
+    ) -> Result<()> {
         let mut mt = txn.open_table(META_TABLE)?;
         mt.insert("embedder", self.embedder_id().as_str())?;
         mt.insert("dimension", self.config.dimension.to_string().as_str())?;
         mt.insert("generation", generation.to_string().as_str())?;
+        mt.insert("state_rev", state_rev.to_string().as_str())?;
         Ok(())
     }
 
@@ -377,10 +508,194 @@ impl RecallStore {
         (index, is_resident)
     }
 
+    fn encode_snapshot(
+        embedder_id: String,
+        dimension: usize,
+        st: &RecallState,
+        has_hnsw: bool,
+    ) -> Result<Option<Vec<u8>>> {
+        let Some(bm25) = st.index.snapshot_bm25() else {
+            return Ok(None);
+        };
+        let mut sources = Vec::new();
+        let mut source_to_idx: HashMap<&str, u32> = HashMap::new();
+        let mut meta = Vec::with_capacity(st.meta.len());
+        for id in st.index.live_ids() {
+            let Some(m) = st.meta.get(id) else {
+                return Ok(None);
+            };
+            let idx = if let Some(&i) = source_to_idx.get(m.source.as_str()) {
+                i
+            } else {
+                let Ok(i) = u32::try_from(sources.len()) else {
+                    return Ok(None);
+                };
+                sources.push(m.source.clone());
+                source_to_idx.insert(m.source.as_str(), i);
+                i
+            };
+            meta.push(m.to_wire(idx));
+        }
+        if meta.len() != st.meta.len() {
+            return Ok(None);
+        }
+        let header = SnapshotHeader {
+            magic: SNAPSHOT_MAGIC,
+            version: SNAPSHOT_VERSION,
+            embedder_id,
+            dimension,
+            generation: st.generation,
+            state_rev: st.state_rev,
+            has_hnsw,
+        };
+        let body = SnapshotBody {
+            sources,
+            meta,
+            bm25,
+        };
+        let opts = bincode::DefaultOptions::new().with_fixint_encoding();
+        let mut bytes = opts.serialize(&header)?;
+        opts.serialize_into(&mut bytes, &body)?;
+        Ok(Some(bytes))
+    }
+
+    fn try_load_snapshot(
+        &self,
+        embedder_cfg: &str,
+        generation: u64,
+        state_rev: u64,
+    ) -> Result<Option<RecallState>> {
+        let dir = self.index_dir();
+        let path = dir.join(SNAPSHOT_FILE);
+        let bytes = match std::fs::read(&path) {
+            Ok(b) => b,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e.into()),
+        };
+        let mut cursor = bytes.as_slice();
+        let header: SnapshotHeader = bincode::DefaultOptions::new()
+            .with_fixint_encoding()
+            .allow_trailing_bytes()
+            .with_limit(cursor.len() as u64)
+            .deserialize_from(&mut cursor)?;
+        if header.magic != SNAPSHOT_MAGIC
+            || header.version != SNAPSHOT_VERSION
+            || header.embedder_id != embedder_cfg
+            || header.dimension != self.config.dimension
+            || header.generation != generation
+            || header.state_rev != state_rev
+        {
+            return Ok(None);
+        }
+        let body_bytes = cursor;
+        let decode_body = || -> Result<(HybridIndex, HashMap<String, Meta>)> {
+            let body: SnapshotBody = bincode::DefaultOptions::new()
+                .with_fixint_encoding()
+                .reject_trailing_bytes()
+                .with_limit(body_bytes.len() as u64)
+                .deserialize(body_bytes)?;
+            let index = HybridIndex::from_snapshot(self.config.dimension, body.bm25, None)?;
+            if body.meta.len() != index.live_docs() {
+                eyre::bail!("recall snapshot meta count mismatch");
+            }
+            let mut meta = HashMap::with_capacity(body.meta.len());
+            for (id, wire) in index.live_ids().zip(body.meta) {
+                meta.insert(id.to_owned(), Meta::from_wire(wire, &body.sources)?);
+            }
+            Ok((index, meta))
+        };
+        let (index, meta) = if header.has_hnsw {
+            let (hnsw_res, body_res) = std::thread::scope(|s| {
+                let hnsw_handle = s.spawn(|| HybridIndex::load_hnsw(&dir, GRAPH_BASENAME));
+                let body_res = decode_body();
+                let hnsw_res = hnsw_handle
+                    .join()
+                    .unwrap_or_else(|_| Err(eyre::eyre!("hnsw reload thread panicked")));
+                (hnsw_res, body_res)
+            });
+            let (mut index, meta) = body_res?;
+            index.set_hnsw(hnsw_res?);
+            (index, meta)
+        } else {
+            let (index, meta) = decode_body()?;
+            if index.has_live_embeddings() {
+                eyre::bail!("recall snapshot has live embeddings without HNSW graph");
+            }
+            (index, meta)
+        };
+        Ok(Some(RecallState {
+            index,
+            meta,
+            generation,
+            state_rev,
+            graph_persisted: header.has_hnsw,
+        }))
+    }
+
     fn load(&mut self) -> Result<()> {
-        let now = Utc::now();
         let embedder_cfg = self.embedder_id();
-        let (records, valid_vec_ids, total_vectors, stored_embedder, generation) = {
+        // Fast path: check META_TABLE and emptiness before scanning RECORDS_TABLE
+        // or VECTORS_TABLE. On a valid persisted snapshot this avoids full-table
+        // JSON reparsing and BM25 re-tokenization (#2390).
+        let (
+            stored_embedder,
+            stored_dimension,
+            generation,
+            db_state_rev,
+            records_empty,
+            vectors_empty,
+        ) = {
+            let txn = self.db.begin_read()?;
+            let mt = txn.open_table(META_TABLE)?;
+            let rt = txn.open_table(RECORDS_TABLE)?;
+            let vt = txn.open_table(VECTORS_TABLE)?;
+            (
+                mt.get("embedder")?
+                    .map(|v| v.value().to_string())
+                    .unwrap_or_default(),
+                read_u64_meta(&mt, "dimension")? as usize,
+                read_u64_meta(&mt, "generation")?,
+                read_opt_u64_meta(&mt, "state_rev")?,
+                rt.is_empty()?,
+                vt.is_empty()?,
+            )
+        };
+        if records_empty && vectors_empty {
+            *self.state.write().unwrap() = RecallState {
+                index: HybridIndex::new(self.config.dimension),
+                meta: HashMap::new(),
+                generation,
+                state_rev: db_state_rev.unwrap_or(0),
+                graph_persisted: false,
+            };
+            return Ok(());
+        }
+        if let Some(state_rev) = db_state_rev
+            && stored_embedder == embedder_cfg
+            && (stored_dimension == self.config.dimension
+                || (stored_dimension == 0 && vectors_empty))
+        {
+            match self.try_load_snapshot(&embedder_cfg, generation, state_rev) {
+                Ok(Some(loaded)) => {
+                    let record_count = loaded.meta.len();
+                    let graph_persisted = loaded.graph_persisted;
+                    *self.state.write().unwrap() = loaded;
+                    tracing::debug!(
+                        records = record_count,
+                        graph_persisted,
+                        "opened recall store from persisted snapshot"
+                    );
+                    return Ok(());
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    tracing::warn!("recall snapshot reload failed, falling back to full load: {e}")
+                }
+            }
+        }
+
+        let now = Utc::now();
+        let (records, valid_vec_ids, total_vectors, stored_embedder, generation, mut state_rev) = {
             let txn = self.db.begin_read()?;
             let records = Self::records_from_snapshot(&txn)?;
             let vt = txn.open_table(VECTORS_TABLE)?;
@@ -390,6 +705,7 @@ impl RecallStore {
                 .map(|v| v.value().to_string())
                 .unwrap_or_default();
             let generation = read_u64_meta(&mt, "generation")?;
+            let state_rev = read_u64_meta(&mt, "state_rev")?;
             let embedder_ok = stored_embedder == embedder_cfg;
             let (mut valid_ids, mut total) = (HashSet::with_capacity(records.len()), 0usize);
             for entry in vt.iter()? {
@@ -401,7 +717,14 @@ impl RecallStore {
                     }
                 }
             }
-            (records, valid_ids, total, stored_embedder, generation)
+            (
+                records,
+                valid_ids,
+                total,
+                stored_embedder,
+                generation,
+                state_rev,
+            )
         };
 
         let vectors_valid = valid_vec_ids.len() == total_vectors;
@@ -436,8 +759,10 @@ impl RecallStore {
                     for id in &foreign {
                         vt.remove(id.as_str())?;
                     }
+                    state_rev += 1;
                     mt.insert("embedder", embedder_cfg.as_str())?;
                     mt.insert("dimension", self.config.dimension.to_string().as_str())?;
+                    mt.insert("state_rev", state_rev.to_string().as_str())?;
                     tracing::info!(
                         purged = foreign.len(),
                         "recall: adopted the store for a new embedder"
@@ -524,6 +849,7 @@ impl RecallStore {
             index,
             meta,
             generation,
+            state_rev,
             graph_persisted: reloaded,
         };
         if !reloaded {
@@ -538,7 +864,8 @@ impl RecallStore {
         Ok(())
     }
 
-    /// Dump the graph and write the manifest.
+    /// Dump the graph, write the manifest, and persist the binary BM25+Meta
+    /// snapshot for fast reopen.
     pub fn persist_index(&self) -> Result<()> {
         if self.degraded {
             return Ok(());
@@ -546,35 +873,75 @@ impl RecallStore {
         let _serial = self.persist_lock.lock().unwrap_or_else(|e| e.into_inner());
         let dir = self.index_dir();
         std::fs::create_dir_all(&dir)?;
-        let (dumped, layout, generation) = {
+        // Invalidate previous snapshot/manifest before overwriting the HNSW
+        // files so a crash mid-dump cannot pair new graph bytes with an old
+        // snapshot/manifest.
+        let _ = std::fs::remove_file(dir.join(SNAPSHOT_FILE));
+        let _ = std::fs::remove_file(dir.join(MANIFEST_FILE));
+        let embedder_id = self.embedder_id();
+        let (dumped, layout, generation, state_rev, meta_empty, snapshot_bytes) = {
             let st = self.state.read().unwrap();
+            let dumped = st.index.dump_hnsw(&dir, GRAPH_BASENAME)?;
+            let layout = dumped.then(|| st.index.layout());
+            let meta_empty = st.meta.is_empty();
+            let snapshot_bytes = if dumped || !meta_empty {
+                Self::encode_snapshot(embedder_id.clone(), self.config.dimension, &st, dumped)?
+            } else {
+                None
+            };
             (
-                st.index.dump_hnsw(&dir, GRAPH_BASENAME)?,
-                st.index.layout(),
+                dumped,
+                layout,
                 st.generation,
+                st.state_rev,
+                meta_empty,
+                snapshot_bytes,
             )
         };
-        if !dumped {
-            let _ = std::fs::remove_file(dir.join(MANIFEST_FILE));
+        if !dumped && meta_empty {
             self.state.write().unwrap().graph_persisted = false;
             return Ok(());
         }
-        let manifest = Manifest {
-            embedder_id: self.embedder_id(),
-            dimension: self.config.dimension,
-            generation,
-            layout,
-        };
-        let tmp = dir.join(format!("{MANIFEST_FILE}.{}.tmp", std::process::id()));
-        std::fs::write(&tmp, serde_json::to_vec(&manifest)?)?;
-        std::fs::rename(&tmp, dir.join(MANIFEST_FILE))?;
+        if let Some(bytes) = snapshot_bytes {
+            let tmp = dir.join(format!("{SNAPSHOT_FILE}.{}.tmp", std::process::id()));
+            std::fs::write(&tmp, bytes)?;
+            std::fs::rename(&tmp, dir.join(SNAPSHOT_FILE))?;
+        }
+        if let Some(layout) = layout {
+            let manifest = Manifest {
+                embedder_id,
+                dimension: self.config.dimension,
+                generation,
+                layout,
+            };
+            let tmp = dir.join(format!("{MANIFEST_FILE}.{}.tmp", std::process::id()));
+            std::fs::write(&tmp, serde_json::to_vec(&manifest)?)?;
+            std::fs::rename(&tmp, dir.join(MANIFEST_FILE))?;
+        }
         let txn = self.db.begin_write()?;
-        let stale = read_u64_meta(&txn.open_table(META_TABLE)?, "generation")? > generation;
+        let (db_gen, db_rev) = {
+            let mt = txn.open_table(META_TABLE)?;
+            (
+                read_u64_meta(&mt, "generation")?,
+                read_u64_meta(&mt, "state_rev")?,
+            )
+        };
+        let stale = db_gen > generation || db_rev > state_rev;
         if !stale {
-            self.write_meta(&txn, generation)?;
+            if dumped {
+                self.write_meta(&txn, generation, state_rev)?;
+            } else {
+                Self::write_state_rev(&txn, state_rev)?;
+            }
         }
         txn.commit()?;
-        self.state.write().unwrap().graph_persisted = !stale;
+        if stale {
+            let _ = std::fs::remove_file(dir.join(SNAPSHOT_FILE));
+            if db_gen > generation {
+                let _ = std::fs::remove_file(dir.join(MANIFEST_FILE));
+            }
+        }
+        self.state.write().unwrap().graph_persisted = dumped && !stale;
         Ok(())
     }
 
@@ -706,7 +1073,11 @@ impl RecallStore {
             }
             if vector_changes {
                 let g = st.bump_generation();
-                self.write_meta(&txn, g)?;
+                let rev = st.bump_state_rev();
+                self.write_meta(&txn, g, rev)?;
+            } else if report.inserted + report.updated > 0 {
+                let rev = st.bump_state_rev();
+                Self::write_state_rev(&txn, rev)?;
             }
             if report.inserted + report.updated > 0 {
                 self.index_mutations.fetch_add(1, Ordering::Relaxed);
@@ -753,13 +1124,14 @@ impl RecallStore {
             .state
             .write()
             .map_err(|_| eyre::eyre!("Recall state lock poisoned"))?;
-        self.write_meta(&txn, st.generation + 1)?;
+        self.write_meta(&txn, st.generation + 1, st.state_rev + 1)?;
         txn.commit()?;
         for id in &removed {
             st.index.remove(id);
             st.meta.remove(*id);
         }
         st.bump_generation();
+        st.bump_state_rev();
         Ok(removed.len())
     }
 
@@ -792,9 +1164,12 @@ impl RecallStore {
                     revived = true;
                 }
             }
+            let rev = st.bump_state_rev();
             if revived {
                 let g = st.bump_generation();
-                self.write_meta(&txn, g)?;
+                self.write_meta(&txn, g, rev)?;
+            } else {
+                Self::write_state_rev(&txn, rev)?;
             }
         }
         txn.commit()?;
@@ -877,7 +1252,8 @@ impl RecallStore {
                     }
                 }
                 let g = st.bump_generation();
-                self.write_meta(&txn, g)?;
+                let rev = st.bump_state_rev();
+                self.write_meta(&txn, g, rev)?;
             }
             txn.commit()?;
         }
@@ -931,6 +1307,7 @@ impl RecallStore {
             }
             st.index = index;
             st.bump_generation();
+            st.bump_state_rev();
         }
         self.persist_index()?;
         Ok(true)
@@ -1026,7 +1403,8 @@ impl RecallStore {
                 m.resident = resident;
             }
             let g = st.bump_generation();
-            self.write_meta(&txn, g)?;
+            let rev = st.bump_state_rev();
+            self.write_meta(&txn, g, rev)?;
         }
         txn.commit()?;
         Ok(true)
@@ -1163,6 +1541,10 @@ impl RecallStore {
                 if let Some(m) = st.meta.get_mut(&r.id) {
                     m.promoted = true;
                 }
+            }
+            if n > 0 {
+                let rev = st.bump_state_rev();
+                Self::write_state_rev(&txn, rev)?;
             }
         }
         txn.commit()?;

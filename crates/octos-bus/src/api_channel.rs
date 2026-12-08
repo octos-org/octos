@@ -947,6 +947,9 @@ impl Channel for ApiChannel {
                 None
             };
 
+            // Forward a committed session result as one authoritative event.
+            // This avoids the old split-brain path where file delivery arrived
+            // over SSE but the assistant message only appeared after polling.
             if let Some(result) = session_result.as_ref() {
                 if let Some(event) =
                     build_session_result_event(result, &data_dir, Some(&persisted_media), topic)
@@ -1983,6 +1986,22 @@ async fn replay_committed_session_results(
         return Vec::new();
     };
 
+    // Collect candidate-events first WITHOUT early-returning. The previous
+    // shape returned `events` as soon as ANY candidate file resolved, even
+    // when its filtered output was empty — short-circuiting the topic-less
+    // fallback below for the case where a topic-less candidate JSONL exists
+    // but only contains user/tool-trace lines (no displayable assistant
+    // content). The fallback is the only path that surfaces a topic-bearing
+    // audio bubble to a topic-less reconnect, so we must NOT early-return on
+    // an empty candidate result.
+    //
+    // Both branches stash `(timestamp, payload)` so the combined-replay path
+    // can globally sort by timestamp before returning. Pre-fix, candidate
+    // events were concatenated in disk order in front of fallback events
+    // — if the two branches' timestamps interleaved (e.g. candidate=T0,T2,T4
+    // and fallback=T1,T3,T5), replay surfaced T0,T2,T4,T1,T3,T5 instead of
+    // T0..T5. The web client renders bubbles in delivery order, so the
+    // mis-sort manifested as a "leap back in time" mid-replay.
     let push_displayable =
         |messages: &[octos_core::Message],
          min_seq: Option<usize>,
@@ -1994,6 +2013,7 @@ async fn replay_committed_session_results(
                     && assistant_message_has_displayable_content(message)
                 {
                     let payload = build_session_result_event_from_message(
+                        // Assistant-only lane: no tool rows, no media projection.
                         message_info_from_history_message(message, None, &data_dir, seq),
                         event_topic,
                     )
@@ -2007,10 +2027,19 @@ async fn replay_committed_session_results(
     for candidate in &candidates {
         if let Some(session) = session_loader.load(candidate).await {
             push_displayable(&session.messages, since_seq, topic, &mut candidate_events);
+            // Stop at the first resolved candidate file even if it produced
+            // zero displayable events — we do not want to layer multiple
+            // candidate JSONLs on top of each other; the fallback below
+            // handles the topic-less union case explicitly.
             break;
         }
     }
 
+    // Topic-less reconnect fallback. The actor writes spawn_only file
+    // deliveries to per-user `<topic>.jsonl`; when the watcher subscribes
+    // without a topic, none of the topic-less candidates above resolves to
+    // that file. Scan every per-user JSONL for these candidates' base_keys
+    // and union the assistant messages so the audio bubble re-materialises.
     let mut fallback_events = Vec::new();
     if topic.is_none() {
         let mut scanned = std::collections::HashSet::new();
@@ -2021,11 +2050,20 @@ async fn replay_committed_session_results(
             }
             for topic_key in session_loader.list_user_session_keys(base_key) {
                 if topic_key.topic().is_none() {
-                    continue;
+                    continue; // already covered by candidate-load above
                 }
                 let Some(session) = session_loader.load(&topic_key).await else {
                     continue;
                 };
+                // NOTE: we deliberately do NOT apply `since_seq` here.
+                // `since_seq` is a per-watcher cursor measured against the
+                // unified replay sequence — comparing it to a per-file
+                // index is the wrong axis (a cursor of 5 must NOT mean
+                // "skip 5 messages of EACH topic file"). The fallback's
+                // job is to re-materialise spawn_only file deliveries on
+                // a topic-less reconnect; tracking per-file cursors is
+                // meaningless here and was silently dropping legitimate
+                // assistant rows.
                 push_displayable(
                     &session.messages,
                     None,
@@ -2045,6 +2083,9 @@ async fn replay_committed_session_results(
             return Vec::new();
         }
     };
+    // When both branches produced events, globally sort by timestamp so the
+    // unified set surfaces in true chronological order. (See top-of-fn
+    // comment for the previous out-of-order shape.)
     candidate_events.extend(fallback_events);
     candidate_events.sort_by_key(|(timestamp, _)| *timestamp);
     let payloads: Vec<String> = candidate_events

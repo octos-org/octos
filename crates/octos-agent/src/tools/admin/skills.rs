@@ -1,22 +1,12 @@
 //! Per-profile skill management (install/remove GitHub skills for a profile).
 
-use std::sync::Arc;
-
 use async_trait::async_trait;
 use eyre::Result;
 use serde::Deserialize;
 
-use super::{AdminApiContext, Tool, ToolResult};
+use super::{Tool, ToolResult, admin_tool_struct, parse_input, pretty_json_result};
 
-pub struct ManageSkillsTool {
-    ctx: Arc<AdminApiContext>,
-}
-
-impl ManageSkillsTool {
-    pub fn new(ctx: Arc<AdminApiContext>) -> Self {
-        Self { ctx }
-    }
-}
+admin_tool_struct!(pub ManageSkillsTool);
 
 #[derive(Deserialize)]
 struct ManageSkillsInput {
@@ -74,19 +64,10 @@ impl Tool for ManageSkillsTool {
         })
     }
     async fn execute(&self, args: &serde_json::Value) -> Result<ToolResult> {
-        let input: ManageSkillsInput =
-            serde_json::from_value(args.clone()).map_err(|e| eyre::eyre!("invalid input: {e}"))?;
-
-        match input.action.as_str() {
-            "list" => {
-                let path = format!("/api/admin/profiles/{}/skills", input.profile_id);
-                match self.ctx.get(&path).await {
-                    Ok(resp) => Ok(ToolResult::ok(
-                        serde_json::to_string_pretty(&resp).unwrap_or_default(),
-                    )),
-                    Err(e) => Ok(ToolResult::fail(format!("Failed to list skills: {e}"))),
-                }
-            }
+        let input: ManageSkillsInput = parse_input(args)?;
+        let base = format!("/api/admin/profiles/{}/skills", input.profile_id);
+        let (res, err_ctx) = match input.action.as_str() {
+            "list" => (self.ctx.get(&base).await, "Failed to list skills"),
             "install" => {
                 let repo = input
                     .repo
@@ -97,30 +78,24 @@ impl Tool for ManageSkillsTool {
                     "force": input.force,
                     "branch": input.branch.as_deref().unwrap_or("main"),
                 });
-                let path = format!("/api/admin/profiles/{}/skills", input.profile_id);
-                match self.ctx.post(&path, Some(&body)).await {
-                    Ok(resp) => Ok(ToolResult::ok(
-                        serde_json::to_string_pretty(&resp).unwrap_or_default(),
-                    )),
-                    Err(e) => Ok(ToolResult::fail(format!("Install failed: {e}"))),
-                }
+                (self.ctx.post(&base, Some(&body)).await, "Install failed")
             }
             "remove" => {
                 let name = input
                     .name
                     .as_deref()
                     .ok_or_else(|| eyre::eyre!("name is required for remove"))?;
-                let path = format!("/api/admin/profiles/{}/skills/{}", input.profile_id, name);
-                match self.ctx.delete(&path).await {
-                    Ok(resp) => Ok(ToolResult::ok(
-                        serde_json::to_string_pretty(&resp).unwrap_or_default(),
-                    )),
-                    Err(e) => Ok(ToolResult::fail(format!("Remove failed: {e}"))),
-                }
+                (
+                    self.ctx.delete(&format!("{base}/{name}")).await,
+                    "Remove failed",
+                )
             }
-            other => Ok(ToolResult::fail(format!(
-                "Unknown action: {other}. Use list, install, or remove."
-            ))),
-        }
+            other => {
+                return Ok(ToolResult::fail(format!(
+                    "Unknown action: {other}. Use list, install, or remove."
+                )));
+            }
+        };
+        Ok(pretty_json_result(res, err_ctx, ""))
     }
 }

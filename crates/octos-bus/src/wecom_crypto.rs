@@ -85,14 +85,25 @@ pub(crate) fn sha1(data: &[u8]) -> [u8; 20] {
 // ---------------------------------------------------------------------------
 
 /// Standard base64 decode, tolerating surrounding whitespace and line breaks.
+///
+/// Non-zero trailing bits in the last symbol are accepted, matching the
+/// previous hand-written decoder. WeCom's 43-char `EncodingAESKey` is random,
+/// so with the appended `=` its last char usually carries non-zero spare bits;
+/// the strict `STANDARD` engine would reject ~3 in 4 real keys.
 pub(crate) fn base64_decode(input: &str) -> Result<Vec<u8>> {
     use base64::Engine;
+    use base64::alphabet;
+    use base64::engine::{GeneralPurpose, GeneralPurposeConfig};
+    const LENIENT: GeneralPurpose = GeneralPurpose::new(
+        &alphabet::STANDARD,
+        GeneralPurposeConfig::new().with_decode_allow_trailing_bits(true),
+    );
     let cleaned: Vec<u8> = input
         .trim()
         .bytes()
         .filter(|&b| b != b'\n' && b != b'\r')
         .collect();
-    base64::engine::general_purpose::STANDARD
+    LENIENT
         .decode(&cleaned)
         .map_err(|e| eyre::eyre!("invalid base64: {e}"))
 }
@@ -212,3 +223,17 @@ pub(crate) fn xml_extract(xml: &str, tag: &str) -> Option<String> {
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Regression for #4003: the example key from WeCom's docs ends in `C`,
+    /// whose 2 spare bits are non-zero. The strict base64 engine rejected it.
+    #[test]
+    fn decode_aes_key_accepts_wecom_doc_example_key() {
+        let key = decode_aes_key("jWmYm7qr5nMoAUwZRjGtBxmz3KA1tkAj3ykkR6q2B2C").unwrap();
+        assert_eq!(key[..4], [0x8d, 0x69, 0x98, 0x9b]);
+        assert_eq!(key[28..], [0xaa, 0xb6, 0x07, 0x60]);
+    }
+}
