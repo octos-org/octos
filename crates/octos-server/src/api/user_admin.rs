@@ -469,3 +469,67 @@ async fn delete_profile_record(
 
     Ok(())
 }
+
+#[derive(Deserialize)]
+pub struct LoginLinkRequest {
+    #[serde(default)]
+    pub user_id: Option<String>,
+    #[serde(default)]
+    pub email: Option<String>,
+}
+
+/// POST /api/admin/users/login-link — mint a one-time login link (24 h) for
+/// a user by `user_id`, or by `email` (creating the account when the email
+/// has none, the way the first team owner gets in without SMTP). The web
+/// signs in with it via `POST /api/auth/link`.
+pub async fn create_login_link(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<LoginLinkRequest>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<ErrorBody>)> {
+    let unavailable = || {
+        error_body(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "auth_not_configured",
+            "user login is not configured",
+        )
+    };
+    let auth = state.auth_manager.as_ref().ok_or_else(unavailable)?;
+    let users = state.user_store.as_ref().ok_or_else(unavailable)?;
+    let lookup_failed = |error: eyre::Report| {
+        tracing::error!(%error, "login link user lookup failed");
+        error_body(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "user_lookup_failed",
+            "failed to read users",
+        )
+    };
+    let user = match (req.user_id.as_deref(), req.email.as_deref()) {
+        (Some(id), _) => users
+            .get(id)
+            .map_err(lookup_failed)?
+            .ok_or_else(|| error_body(StatusCode::NOT_FOUND, "user_not_found", "user not found"))?,
+        (None, Some(email)) => {
+            let email = crate::login_allowlist::normalize_email(email);
+            super::admin::validate_email(&email)
+                .map_err(|message| error_body(StatusCode::BAD_REQUEST, "invalid_email", message))?;
+            match users.get_by_email(&email).map_err(lookup_failed)? {
+                Some(user) => user,
+                None => auth.register_user(&email, true).map_err(lookup_failed)?,
+            }
+        }
+        (None, None) => {
+            return Err(error_body(
+                StatusCode::BAD_REQUEST,
+                "invalid_request",
+                "user_id or email is required",
+            ));
+        }
+    };
+    let (token, expires_at) = auth.create_login_link(&user.id).await;
+    Ok(Json(serde_json::json!({
+        "user_id": user.id,
+        "email": user.email,
+        "token": token,
+        "expires_at": expires_at,
+    })))
+}

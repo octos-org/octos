@@ -42,6 +42,9 @@ pub type IdTakenProbe = Arc<dyn Fn(&str, bool) -> bool + Send + Sync>;
 /// OTP and session manager with optional disk persistence.
 pub struct AuthManager {
     pending_otps: RwLock<HashMap<String, PendingOtp>>,
+    /// One-time login links: token -> (user id, expiry), in memory like
+    /// `sessions`. Minted by an admin or team owner; consumed on first use.
+    login_links: RwLock<HashMap<String, (String, DateTime<Utc>)>>,
     sessions: RwLock<HashMap<String, ActiveSession>>,
     smtp_config: RwLock<Option<SmtpConfig>>,
     /// Pre-resolved SMTP password from the selected profile email settings or
@@ -99,6 +102,7 @@ impl AuthManager {
             };
         Self {
             pending_otps: RwLock::new(HashMap::new()),
+            login_links: RwLock::new(HashMap::new()),
             sessions: RwLock::new(HashMap::new()),
             smtp_config: RwLock::new(smtp_config),
             smtp_password: None,
@@ -422,69 +426,10 @@ impl AuthManager {
             return Ok(None);
         }
 
-        let user = self.user_store.get_by_email(&email_lower)?;
-        let user = match user {
+        let user = match self.user_store.get_by_email(&email_lower)? {
             Some(u) => u,
-            None => {
-                if !allow_registration {
-                    bail!("no account found for this email");
-                }
-                let id = crate::user_store::email_to_user_id(&email_lower);
-                let mut final_id = id.clone();
-                let mut suffix = 1u32;
-                // A candidate is taken when a user row exists OR the
-                // bootstrap probe says the id is occupied elsewhere (a
-                // profile file on disk): self-registration must never
-                // claim an admin-created-but-unclaimed profile, or
-                // /api/auth/verify hands the existing profile to the
-                // new user (codex #1613 r6). Allowlist provenance
-                // authorizes claiming ONLY the exact derived id — an
-                // invitee keeps their pre-provisioned profile (r7 P1)
-                // — but a suffix candidate minted after a collision
-                // carries no such authorization, or the invitee would
-                // silently absorb some OTHER unclaimed profile
-                // (`alice-1`, r8 P1). The probe itself still reserves
-                // unloadable records even for authorized claims
-                // (r8 P2 — see id_reserved_for_registration).
-                loop {
-                    // T-0923: a deleted id stays taken — re-registering the
-                    // same email must mint a NEW identity, never rebuild the
-                    // revoked one under a surviving invitation.
-                    let user_taken = self.user_store.get(&final_id)?.is_some()
-                        || self.user_store.is_tombstoned(&final_id);
-                    let candidate_authorized = authorized_claim && final_id == id;
-                    let probe_taken = self
-                        .id_taken_probe
-                        .as_ref()
-                        .is_some_and(|probe| probe(&final_id, candidate_authorized));
-                    if !user_taken && !probe_taken {
-                        break;
-                    }
-                    // Reserve room for `-N` within the 63-char slug
-                    // budget (matching email_to_user_id's own cap): a
-                    // 63-char base id would otherwise mint a 65-char
-                    // candidate that validate_user_id rejects, failing
-                    // a VALID OTP with a generic error (codex #1613
-                    // r7 P2). Trailing hyphens from the cut are
-                    // trimmed so the candidate stays slug-shaped.
-                    let suffix_str = suffix.to_string();
-                    let max_base = 63usize.saturating_sub(suffix_str.len() + 1);
-                    let base: String = id.chars().take(max_base).collect();
-                    let base = base.trim_end_matches('-');
-                    final_id = format!("{base}-{suffix_str}");
-                    suffix += 1;
-                }
-                let new_user = crate::user_store::User {
-                    id: final_id,
-                    email: email_lower.clone(),
-                    name: email_lower.split('@').next().unwrap_or("User").to_string(),
-                    role: UserRole::User,
-                    created_at: now,
-                    last_login_at: Some(now),
-                };
-                self.user_store.save(&new_user)?;
-                new_user
-            }
+            None if allow_registration => self.register_user(&email_lower, authorized_claim)?,
+            None => bail!("no account found for this email"),
         };
 
         let mut updated_user = user.clone();
@@ -509,6 +454,84 @@ impl AuthManager {
         }
 
         Ok(Some(token))
+    }
+
+    /// Create the account for `email` (lowercased by the caller), picking a
+    /// free id. `authorized_claim` follows [`Self::verify_otp_with_authorized_claim`].
+    pub fn register_user(&self, email_lower: &str, authorized_claim: bool) -> Result<User> {
+        let now = Utc::now();
+        let id = crate::user_store::email_to_user_id(email_lower);
+        let mut final_id = id.clone();
+        let mut suffix = 1u32;
+        // A candidate is taken when a user row exists OR the
+        // bootstrap probe says the id is occupied elsewhere (a
+        // profile file on disk): self-registration must never
+        // claim an admin-created-but-unclaimed profile, or
+        // /api/auth/verify hands the existing profile to the
+        // new user (codex #1613 r6). Allowlist provenance
+        // authorizes claiming ONLY the exact derived id — an
+        // invitee keeps their pre-provisioned profile (r7 P1)
+        // — but a suffix candidate minted after a collision
+        // carries no such authorization, or the invitee would
+        // silently absorb some OTHER unclaimed profile
+        // (`alice-1`, r8 P1). The probe itself still reserves
+        // unloadable records even for authorized claims
+        // (r8 P2 — see id_reserved_for_registration).
+        loop {
+            // T-0923: a deleted id stays taken — re-registering the
+            // same email must mint a NEW identity, never rebuild the
+            // revoked one under a surviving invitation.
+            let user_taken = self.user_store.get(&final_id)?.is_some()
+                || self.user_store.is_tombstoned(&final_id);
+            let candidate_authorized = authorized_claim && final_id == id;
+            let probe_taken = self
+                .id_taken_probe
+                .as_ref()
+                .is_some_and(|probe| probe(&final_id, candidate_authorized));
+            if !user_taken && !probe_taken {
+                break;
+            }
+            // Reserve room for `-N` within the 63-char slug
+            // budget (matching email_to_user_id's own cap): a
+            // 63-char base id would otherwise mint a 65-char
+            // candidate that validate_user_id rejects, failing
+            // a VALID OTP with a generic error (codex #1613
+            // r7 P2). Trailing hyphens from the cut are
+            // trimmed so the candidate stays slug-shaped.
+            let suffix_str = suffix.to_string();
+            let max_base = 63usize.saturating_sub(suffix_str.len() + 1);
+            let base: String = id.chars().take(max_base).collect();
+            let base = base.trim_end_matches('-');
+            final_id = format!("{base}-{suffix_str}");
+            suffix += 1;
+        }
+        let new_user = crate::user_store::User {
+            id: final_id,
+            email: email_lower.to_owned(),
+            name: email_lower.split('@').next().unwrap_or("User").to_string(),
+            role: UserRole::User,
+            created_at: now,
+            last_login_at: Some(now),
+        };
+        self.user_store.save(&new_user)?;
+        Ok(new_user)
+    }
+
+    /// Mint a one-time login link token for `user_id`, valid for 24 hours.
+    /// The caller authorizes (deployment admin, or the team owner for a member).
+    pub async fn create_login_link(&self, user_id: &str) -> (String, DateTime<Utc>) {
+        let token = generate_session_token();
+        let expires_at = Utc::now() + Duration::hours(24);
+        let mut links = self.login_links.write().await;
+        links.retain(|_, (_, exp)| *exp > Utc::now());
+        links.insert(token.clone(), (user_id.to_owned(), expires_at));
+        (token, expires_at)
+    }
+
+    /// Consume a login link token: the user id it was minted for, once.
+    pub async fn consume_login_link(&self, token: &str) -> Option<String> {
+        let (user_id, expires_at) = self.login_links.write().await.remove(token.trim())?;
+        (expires_at > Utc::now()).then_some(user_id)
     }
 
     pub async fn verify_otp_for_user(

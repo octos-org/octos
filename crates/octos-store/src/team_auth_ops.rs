@@ -368,6 +368,26 @@ impl TeamStore {
         })
     }
 
+    /// Recipient email of an open, unexpired invitation (invite-link login).
+    pub fn open_invitation_email(&self, raw_token: &str) -> Result<String, TeamAuthError> {
+        let (digest, now, tenant) = (digest_token(raw_token), now_ms(), self.tenant_id());
+        self.tx(|tx| {
+            let inv = lookup_invitation(tx, tenant, &digest)?
+                .ok_or_else(|| TeamAuthError::NotFound("invitation not found".into()))?;
+            if inv.state == "revoked" || !TeamStore::is_active_owner_id(tx, &inv.issuer_member_id)?
+            {
+                return Err(TeamAuthError::Revoked);
+            }
+            if inv.state == "accepted" {
+                return Err(TeamAuthError::AlreadyAccepted);
+            }
+            if inv.expires_ms <= now {
+                return Err(TeamAuthError::Expired);
+            }
+            Ok(inv.recipient_email)
+        })
+    }
+
     pub fn accept_invitation(
         &self,
         raw_token: &str,

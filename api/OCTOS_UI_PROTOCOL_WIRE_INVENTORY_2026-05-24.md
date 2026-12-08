@@ -213,6 +213,7 @@ spec and UPCR documents. The authoritative source remains code:
 | `team/roster/get` | opt-in team workspaces (`team.workspaces.v1`, `team.conditional-writes.v1`), owner roster with revisions and invitation states, UPCR-2026-N175 |
 | `team/member/seat/set` | opt-in conditional team writes (`team.conditional-writes.v1`), paired `member_revision`/`grant_revision` check (`team_revision_conflict`), UPCR-2026-N175 |
 | `team/member/remove` | opt-in conditional team writes (`team.conditional-writes.v1`), conditional `member_revision` check (`team_revision_conflict`), UPCR-2026-N175 |
+| `team/member/login_link` | owner mints a one-time login link (24 h) for a non-admin member: `{membership_id}` → `{membership_id, token, expires_at}`; the web signs in with `POST /api/auth/link` |
 | `team/workspace/files/list` | opt-in team workspaces (`team.workspaces.v1`), scoped workspace directory listing, UPCR-2026-N175 |
 | `team/workspace/files/search` | opt-in team workspaces (`team.workspaces.v1`), scoped search (empty for non-members), UPCR-2026-N175 |
 | `team/workspace/file/read` | opt-in team workspaces (`team.workspaces.v1`), scoped file read, UPCR-2026-N175 |

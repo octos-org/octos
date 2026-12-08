@@ -469,7 +469,7 @@ pub async fn send_code(
         return Ok(Json(SendCodeResponse {
             ok: false,
             message: Some(
-                "Email login is not available on this server because SMTP is not configured. Contact the administrator.".into(),
+                "Email codes are not available on this server. Ask your administrator for a login link.".into(),
             ),
         }));
     }
@@ -740,26 +740,8 @@ pub async fn verify(
                 }
             }
 
-            // Auto-create profile if user has none
             if let Some(ref user) = user {
-                if let Some(ref profile_store) = state.profile_store {
-                    if profile_store.get(&user.id).unwrap_or(None).is_none() {
-                        let profile = crate::profiles::UserProfile {
-                            id: user.id.clone(),
-                            name: user.name.clone(),
-                            public_subdomain: None,
-                            enabled: false,
-                            data_dir: None,
-                            parent_id: None,
-                            config: crate::profiles::ProfileConfig::default(),
-                            created_at: chrono::Utc::now(),
-                            updated_at: chrono::Utc::now(),
-                        };
-                        if let Err(e) = profile_store.save(&profile) {
-                            tracing::warn!(user_id = %user.id, error = %e, "failed to auto-create profile");
-                        }
-                    }
-                }
+                super::link_login::ensure_user_profile(&state, user);
             }
 
             Ok(Json(VerifyResponse {

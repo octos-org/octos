@@ -24,6 +24,7 @@ pub(crate) mod folder_jobs;
 mod frps_plugin;
 pub mod handlers;
 pub mod host_managed;
+mod link_login;
 mod local_model_inventory;
 pub(crate) mod mcp_connectors;
 pub mod member_export;

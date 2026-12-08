@@ -22,6 +22,7 @@ use super::events_harness;
 use super::frps_plugin;
 use super::handlers;
 use super::host_managed;
+use super::link_login;
 use super::member_export;
 use super::metrics;
 use super::pairing;
@@ -299,6 +300,8 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/auth/status", get(auth_handlers::auth_status))
         .route("/api/auth/send-code", post(auth_handlers::send_code))
         .route("/api/auth/verify", post(auth_handlers::verify))
+        .route("/api/auth/link", post(link_login::link_login))
+        .route("/api/auth/invite", post(link_login::invite_login))
         .route("/api/auth/solo", post(solo_auth::solo_login))
         .route("/api/auth/solo/create", post(solo_auth::solo_create))
         .route("/api/auth/logout", post(auth_handlers::logout));
@@ -671,6 +674,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         )
         // User management
         .route("/api/admin/users", get(user_admin::list_users))
+        .route(
+            "/api/admin/users/login-link",
+            post(user_admin::create_login_link),
+        )
         .route(
             "/api/admin/users/{id}",
             delete(user_admin::delete_user).patch(user_admin::update_user),
