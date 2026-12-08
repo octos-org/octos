@@ -167,7 +167,24 @@ pub fn redact_secrets_in_value(value: &Value) -> Value {
 /// Replace secret substrings in free text (command lines, JSON embedded in
 /// strings, env assignments). Returns `Borrowed` when nothing changed.
 pub fn redact_secrets_in_text(text: &str) -> Cow<'_, str> {
+    redact_text(Scanner::new(text))
+}
+
+/// Code-safe variant of [`redact_secrets_in_text`] for text a model reads or
+/// writes back verbatim (tool output, file content, transcripts). Token
+/// shapes, PEM blocks, URL passwords, cookies and bearer credentials are
+/// redacted as usual, but a `key = value` / `key: value` pair is redacted only
+/// when the value itself looks like a secret (letters and digits, no `.`,
+/// `::` or call), so source such as `token: String` or
+/// `password = os.environ["X"]` stays byte-identical.
+pub fn redact_secret_tokens_in_text(text: &str) -> Cow<'_, str> {
     let mut scanner = Scanner::new(text);
+    scanner.code_safe = true;
+    redact_text(scanner)
+}
+
+fn redact_text(mut scanner: Scanner<'_>) -> Cow<'_, str> {
+    let text = scanner.text;
     let mut output: Option<String> = None;
     let mut copied_to = 0;
     let mut position = 0;
@@ -573,6 +590,17 @@ fn looks_like_opaque_token(token: &str) -> bool {
     (token.len() >= 12 && mixed_case) || token.len() >= 32
 }
 
+/// Code-safe `key = value` check: a literal secret mixes letters and digits
+/// and is not an expression (`config.api_key2`, `Foo::new1`).
+fn looks_like_secret_value(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    value.len() >= 8
+        && bytes.iter().any(u8::is_ascii_digit)
+        && bytes.iter().any(u8::is_ascii_alphabetic)
+        && !value.contains('.')
+        && !value.contains("::")
+}
+
 // ---------------------------------------------------------------------------
 // Byte classes
 // ---------------------------------------------------------------------------
@@ -670,6 +698,8 @@ struct Scanner<'a> {
     /// Earliest offset from which a closing quote of each kind is known to be
     /// absent (memo that keeps unclosed-quote scans linear).
     unclosed_from: [usize; 3],
+    /// See [`redact_secret_tokens_in_text`].
+    code_safe: bool,
 }
 
 impl<'a> Scanner<'a> {
@@ -678,6 +708,7 @@ impl<'a> Scanner<'a> {
             text,
             bytes: text.as_bytes(),
             unclosed_from: [usize::MAX; 3],
+            code_safe: false,
         }
     }
 
@@ -904,6 +935,13 @@ impl<'a> Scanner<'a> {
             (start, end)
         };
         if is_exempt_secret_value(&self.text[start..end]) {
+            return None;
+        }
+        if self.code_safe
+            && kind == KeyKind::Secret
+            && !basic_auth_flag
+            && !looks_like_secret_value(&self.text[start..end])
+        {
             return None;
         }
         Some(Hit { start, end, resume })
