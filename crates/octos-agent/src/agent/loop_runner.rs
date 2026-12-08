@@ -576,7 +576,7 @@ impl Agent {
     /// errors for metrics and then bailed with `Err(e)` unconditionally;
     /// every `LoopDecision` other than `Escalate` was dead. Now every
     /// decision arm is reachable.
-    fn handle_loop_error_with_dispatch(
+    pub(super) fn handle_loop_error_with_dispatch(
         &self,
         error: &eyre::Report,
         retry_state: &mut LoopRetryState,
