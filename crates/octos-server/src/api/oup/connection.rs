@@ -1306,6 +1306,8 @@ pub(crate) struct ConnectionUiFeatures {
     pub(super) stdio_transport: bool,
     /// Set from the authenticated server-side connection only, never from feature tokens.
     pub(super) local_model_operator: bool,
+    pub(super) admin_onboarding: bool,
+    pub(super) admin_llm_operator: bool,
 }
 
 impl ConnectionUiFeatures {
@@ -1502,6 +1504,8 @@ impl ConnectionUiFeatures {
             header_present: has_any_ui_feature_token(headers, query),
             stdio_transport: false,
             local_model_operator: false,
+            admin_onboarding: false,
+            admin_llm_operator: false,
         }
     }
 
@@ -1580,6 +1584,8 @@ impl ConnectionUiFeatures {
             header_present: true,
             stdio_transport: true,
             local_model_operator: false,
+            admin_onboarding: false,
+            admin_llm_operator: false,
         }
     }
 
@@ -1678,6 +1684,8 @@ impl ConnectionUiFeatures {
             header_present: true,
             stdio_transport,
             local_model_operator: false,
+            admin_onboarding: false,
+            admin_llm_operator: false,
         }
     }
 
@@ -1911,6 +1919,15 @@ impl ConnectionUiFeatures {
             && supports_local_solo_profile_create(state)
     }
 
+    pub(super) fn can_onboard_local_profile(self, state: &AppState) -> bool {
+        supports_local_solo_profile_create(state)
+            || (self.admin_onboarding && supports_admin_local_onboarding(state))
+    }
+
+    pub(super) fn can_mutate_profile_llm(self, state: &AppState) -> bool {
+        self.stdio_transport || supports_local_solo_profile_create(state) || self.admin_llm_operator
+    }
+
     pub(super) fn advertised_capabilities(self, state: &AppState) -> UiProtocolCapabilities {
         let mut capabilities = self.negotiated_capabilities();
         if self.mcp_text {
@@ -2039,8 +2056,16 @@ impl ConnectionUiFeatures {
             {
                 continue;
             }
-            if *method == APPUI_METHOD_PROFILE_LOCAL_CREATE
-                && !supports_local_solo_profile_create(state)
+            if (*method == APPUI_METHOD_PROFILE_LOCAL_CREATE
+                && !self.can_onboard_local_profile(state))
+                || (matches!(
+                    *method,
+                    APPUI_METHOD_PROFILE_LLM_UPSERT
+                        | APPUI_METHOD_PROFILE_LLM_TEST
+                        | APPUI_METHOD_PROFILE_LLM_SELECT
+                        | APPUI_METHOD_PROFILE_LLM_DELETE
+                        | APPUI_METHOD_PROFILE_LLM_FETCH_MODELS
+                ) && !self.can_mutate_profile_llm(state))
             {
                 continue;
             }
@@ -2076,7 +2101,7 @@ impl ConnectionUiFeatures {
                 APPUI_METHOD_ONBOARDING_WORKSPACE_PROBE
                     | APPUI_METHOD_ONBOARDING_WORKSPACE_LIST
                     | APPUI_METHOD_ONBOARDING_WORKSPACE_CREATE
-            ) && !supports_local_solo_profile_create(state)
+            ) && !self.can_onboard_local_profile(state)
             {
                 continue;
             }
@@ -2216,7 +2241,7 @@ impl ConnectionUiFeatures {
                 octos_ui_protocol::ui_protocol::UI_PROTOCOL_FEATURE_HARNESS_TASK_ARTIFACTS_V1,
             );
         }
-        if supports_local_solo_profile_create(state) {
+        if self.can_onboard_local_profile(state) {
             push_capability_feature(
                 &mut capabilities.supported_features,
                 APPUI_FEATURE_PROFILE_LOCAL_CREATE_V1,
@@ -2251,6 +2276,8 @@ impl ConnectionUiFeatures {
                 &mut capabilities.supported_features,
                 APPUI_FEATURE_ONBOARDING_WORKSPACE_BROWSE_V1,
             );
+        }
+        if supports_local_solo_profile_create(state) {
             // UPCR-2026-R9F618644: storage accounting and plan-bound
             // cleanup are advertised independently — a server can ship
             // reads without mutation by withholding the cleanup flag.

@@ -90,38 +90,35 @@ async fn register_gateway(state: &AppState, profile_id: &str, port: u16) {
         .await;
 }
 
-async fn legacy_mutation(
-    state: &Arc<AppState>,
-    deleting: bool,
-    identity: AuthIdentity,
-) -> Response {
+async fn legacy_mutation(state: &Arc<AppState>, deleting: bool) -> Response {
     let id = SessionKey("web-legacy".into());
     if deleting {
-        delete_session(state, &HeaderMap::new(), Some(&identity), &id.0, None).await
+        delete_session(
+            state,
+            &HeaderMap::new(),
+            Some(&AuthIdentity::Admin),
+            &id.0,
+            None,
+        )
+        .await
     } else {
-        rename(state, &id, Some(identity)).await
-    }
-}
-
-async fn assert_local_mutation(dir: &tempfile::TempDir, present: bool, deleting: bool) {
-    let fresh = octos_bus::SessionManager::open(&dir.path().join("data")).unwrap();
-    let row = fresh
-        .load(&SessionKey::with_profile(
-            MAIN_PROFILE_ID,
-            "api",
-            "web-legacy",
-        ))
-        .await;
-    if !present || deleting {
-        assert!(row.is_none(), "present={present}, deleting={deleting}");
-    } else {
-        assert_eq!(row.unwrap().title.as_deref(), Some("新的标题"));
+        match SessionQueryService::new(state.clone())
+            .title(
+                &HeaderMap::new(),
+                Some(&AuthIdentity::Admin),
+                &id.0,
+                "新的标题",
+            )
+            .await
+        {
+            Ok(()) => StatusCode::NO_CONTENT.into_response(),
+            Err(error) => error.into_response(),
+        }
     }
 }
 
 #[cfg_attr(test, tokio::test)]
 pub async fn session_mutation_unreachable_gateway_preserves_only_actual_local_success() {
-    // Port zero is unreachable. A live stub returns the chosen status instead.
     for upstream in [
         None,
         Some(StatusCode::UNAUTHORIZED),
@@ -139,8 +136,20 @@ pub async fn session_mutation_unreachable_gateway_preserves_only_actual_local_su
             for deleting in [false, true] {
                 let (dir, state) = legacy_fixture(MAIN_PROFILE_ID, present).await;
                 register_gateway(&state, MAIN_PROFILE_ID, port).await;
-                let response = legacy_mutation(&state, deleting, AuthIdentity::Admin).await;
-                assert_local_mutation(&dir, present, deleting).await;
+                let response = legacy_mutation(&state, deleting).await;
+                let row = octos_bus::SessionManager::open(&dir.path().join("data"))
+                    .unwrap()
+                    .load(&SessionKey::with_profile(
+                        MAIN_PROFILE_ID,
+                        "api",
+                        "web-legacy",
+                    ))
+                    .await;
+                if !present || deleting {
+                    assert!(row.is_none(), "present={present}, deleting={deleting}");
+                } else {
+                    assert_eq!(row.unwrap().title.as_deref(), Some("新的标题"));
+                }
                 assert_eq!(
                     response.status(),
                     if present {
@@ -152,20 +161,6 @@ pub async fn session_mutation_unreachable_gateway_preserves_only_actual_local_su
                 );
             }
         }
-    }
-}
-
-async fn rename(
-    state: &Arc<AppState>,
-    key: &SessionKey,
-    identity: Option<AuthIdentity>,
-) -> Response {
-    match SessionQueryService::new(state.clone())
-        .title(&HeaderMap::new(), identity.as_ref(), &key.0, "新的标题")
-        .await
-    {
-        Ok(()) => StatusCode::NO_CONTENT.into_response(),
-        Err(error) => error.into_response(),
     }
 }
 

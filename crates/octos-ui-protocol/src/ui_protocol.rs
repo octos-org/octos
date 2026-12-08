@@ -3842,7 +3842,7 @@ pub enum LaunchDecisionKind {
     /// The folder holds conversation(s) for other profile(s) but not the
     /// resolved one — offer switch-and-resume or start-fresh.
     CrossProfile,
-    /// No profile exists on the machine — send the user to `octoscode onboard`.
+    /// No profile exists on the machine — onboard via Web setup or `octos init`.
     NoProfile,
 }
 

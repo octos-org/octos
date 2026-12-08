@@ -10,15 +10,9 @@ const SECOND_CHAT: i64 = ME + 1;
 pub(crate) const ME: i64 = 4242;
 const TTL: Duration = Duration::from_secs(600);
 
-/// A channel that keeps what it was asked to send, and fails sends while
-/// `fail` is set.
 #[derive(Default)]
 pub(crate) struct FakeChannel {
     sent: StdMutex<Vec<(i64, String, Option<i64>)>>,
-    /// Callback data for each keyboard in delivery order.
-    buttoned: StdMutex<Vec<Vec<String>>>,
-    /// Each callback ACK: whether it was an alert.
-    pub(crate) acked: StdMutex<Vec<bool>>,
 }
 
 #[async_trait::async_trait]
@@ -34,33 +28,6 @@ impl ImChannel for FakeChannel {
             .lock()
             .unwrap()
             .push((chat, text.into(), reply_to));
-        Ok(())
-    }
-
-    fn buttons(&self) -> bool {
-        true
-    }
-
-    async fn send_buttons(
-        &self,
-        _chat: i64,
-        _text: &str,
-        _reply_to: Option<i64>,
-        buttons: &[(String, String)],
-    ) -> eyre::Result<Option<i64>> {
-        let data = buttons.iter().map(|(_, data)| data.clone()).collect();
-        let mut sent = self.buttoned.lock().unwrap();
-        sent.push(data);
-        Ok(Some(sent.len() as i64))
-    }
-
-    async fn edit(&self, chat: i64, _message_id: i64, text: &str) -> eyre::Result<()> {
-        self.sent.lock().unwrap().push((chat, text.into(), None));
-        Ok(())
-    }
-
-    async fn answer_callback(&self, _id: &str, _text: &str, alert: bool) -> eyre::Result<()> {
-        self.acked.lock().unwrap().push(alert);
         Ok(())
     }
 }
@@ -129,10 +96,6 @@ async fn delivered(handled: Handled) -> Delivery {
     }
 }
 
-fn prompts(llm: &ScriptedLlm) -> Vec<String> {
-    llm.prompts.lock().unwrap().clone()
-}
-
 #[cfg_attr(test, tokio::test)]
 pub async fn a_deleted_chat_runs_nothing_more() {
     let (_dir, llm, fx, first) = setup("im").await;
@@ -147,8 +110,6 @@ pub async fn a_deleted_chat_runs_nothing_more() {
         assert_eq!(delivered(handled).await, Delivery::Sent);
     }
 
-    // Each chat deleted while its message 2 is under way: the first while
-    // its turn is admitted, the second after that and before it runs.
     let mut racing = Vec::new();
     for (chat, target, at) in [(ME, &first, ""), (SECOND_CHAT, &second, "/run")] {
         let pause = || Arc::new(tokio::sync::Notify::new());
@@ -175,19 +136,16 @@ pub async fn a_deleted_chat_runs_nothing_more() {
         racing[0],
         Handled::Refused(Refusal::NotStarted(_))
     ));
-    // Admitted, it ends before the model or a tool runs.
     assert_eq!(delivered(racing.remove(1)).await, Delivery::Sent);
-    // A message after the delete is refused: its chat is gone.
     match bridge.handle(in_chat(ME, 3, "later")).await {
         Handled::Refused(Refusal::NotStarted(why)) => assert!(why.contains("not a chat"), "{why}"),
         other => panic!("ran after the delete: {other:?}"),
     }
-    assert_eq!(prompts(&llm), ["hello", "hello"]);
+    assert_eq!(*llm.prompts.lock().unwrap(), ["hello", "hello"]);
     assert!(
         channel
             .take()
             .contains(&(SECOND_CHAT, "The turn failed.".into(), Some(2)))
     );
-    // Nothing stays recorded.
     assert!(fx.entry.reconcile(&fx.profile).await.is_empty());
 }

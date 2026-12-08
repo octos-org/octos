@@ -909,7 +909,14 @@ pub(crate) fn create_or_get_local_solo_profile(
             state,
         ));
     }
+    create_or_get_local_profile_inner(state, params, "solo")
+}
 
+pub(super) fn create_or_get_local_profile_inner(
+    state: &AppState,
+    params: octos_ui_protocol::ui_protocol::ProfileLocalCreateParams,
+    runtime_mode: &str,
+) -> Result<octos_ui_protocol::ui_protocol::ProfileLocalCreateResult, RpcError> {
     let profile_store = profile_store(state)?;
     let user_store = user_store(state)?;
 
@@ -944,7 +951,11 @@ pub(crate) fn create_or_get_local_solo_profile(
             &user_store,
             &params,
             requested_slug,
-        );
+        )
+        .map(|mut result| {
+            result.runtime_mode = runtime_mode.to_owned();
+            result
+        });
     }
 
     // ---- Legacy path: id derived from the provided username (idempotent
@@ -1003,7 +1014,7 @@ pub(crate) fn create_or_get_local_solo_profile(
                 username,
                 email,
                 created: false,
-                runtime_mode: "solo".to_owned(),
+                runtime_mode: runtime_mode.to_owned(),
             });
         }
         if stored_username.as_deref() != Some(username.as_str())
@@ -1054,7 +1065,7 @@ pub(crate) fn create_or_get_local_solo_profile(
         username,
         email,
         created: true,
-        runtime_mode: "solo".to_owned(),
+        runtime_mode: runtime_mode.to_owned(),
     })
 }
 
