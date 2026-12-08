@@ -21,6 +21,7 @@ use super::events_harness;
 use super::frps_plugin;
 use super::handlers;
 use super::host_managed;
+use super::member_export;
 use super::metrics;
 use super::pairing;
 use super::private_asr;
@@ -565,6 +566,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/admin/profiles/{id}", get(admin::get_profile))
         .route("/api/admin/profiles/{id}", put(admin::update_profile))
         .route("/api/admin/profiles/{id}", delete(admin::delete_profile))
+        .route(
+            "/api/admin/profiles/{id}/export",
+            get(member_export::export_profile_handler),
+        )
         .route(
             "/api/admin/profiles/{id}/purge",
             post(purge::purge_profile_handler),

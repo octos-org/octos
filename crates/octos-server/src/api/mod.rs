@@ -25,6 +25,7 @@ pub mod handlers;
 pub mod host_managed;
 mod local_model_inventory;
 pub(crate) mod mcp_connectors;
+pub mod member_export;
 mod memory_panel;
 pub mod metrics;
 pub mod notification_events;
