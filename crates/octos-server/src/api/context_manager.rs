@@ -1071,6 +1071,14 @@ fn context_event_semantic_content(event_kind: ContextEventKind, content: &str) -
     }
 }
 
+/// The newest row replaces earlier same-label rows (memory snapshot, peer-team
+/// index). `peer-results-ready`/`peer-input-rejected` are incremental notices
+/// (reading advances a per-peer cursor), so none of their rows is superseded.
+fn is_full_snapshot_event(event_kind: ContextEventKind, label: &str) -> bool {
+    event_kind == ContextEventKind::MemoryUpdate
+        || (event_kind == ContextEventKind::PeerResultsReady && label == "workspace-peer-team")
+}
+
 /// Keep the latest revision of semantically unchanged goal state in the
 /// active projection. The canonical ledger retains every revision. Rebuild
 /// this selection on hydration as well, including after a compaction.
@@ -2130,7 +2138,8 @@ impl ContextManager {
     }
 
     /// Append a runtime fact, returning its id whenever the prompt changes.
-    /// Identical facts are no-ops. Goal counter revisions retain the old
+    /// A fact identical to the newest one of the same kind and label is a
+    /// no-op. Goal counter revisions retain the old
     /// ledger row but replace it in the active projection with a fresh tail.
     #[cfg(feature = "api")]
     pub(crate) fn record_context_event(
@@ -2141,7 +2150,7 @@ impl ContextManager {
     ) -> Option<TranscriptItemId> {
         let label = label.into();
         let content = content.into();
-        if let Some((existing_label, existing_content)) = self.items.iter().rev().find_map(|item| {
+        if let Some(existing_content) = self.items.iter().rev().find_map(|item| {
             let TranscriptItemKind::ContextEvent {
                 event_kind: existing_kind,
                 label: existing_label,
@@ -2150,12 +2159,11 @@ impl ContextManager {
             else {
                 return None;
             };
-            (*existing_kind == event_kind)
-                .then_some((existing_label.as_str(), existing_content.as_str()))
-        }) {
-            if existing_label == label && existing_content == content {
-                return None;
-            }
+            (*existing_kind == event_kind && *existing_label == label)
+                .then_some(existing_content.as_str())
+        }) && existing_content == content
+        {
+            return None;
         }
         let id = self.record_item(
             TranscriptItemKind::ContextEvent {
@@ -4114,10 +4122,32 @@ impl ContextManager {
             .filter(|block| retained_block_ids.contains(&block.id))
             .flat_map(|block| block.item_ids.iter().cloned())
             .collect::<Vec<_>>();
-        let retained_ids = retained_block_item_ids
+        let mut retained_ids = retained_block_item_ids
             .iter()
             .cloned()
             .collect::<HashSet<_>>();
+        // Superseded full snapshots leave here, where the prefix is rebuilt
+        // anyway, never on insert (that would invalidate the cached prefix).
+        let mut newest_snapshot_seen = HashSet::new();
+        let superseded_snapshots = self
+            .items
+            .iter()
+            .rev()
+            .filter(|item| retained_ids.contains(&item.id))
+            .filter_map(|item| match &item.kind {
+                TranscriptItemKind::ContextEvent {
+                    event_kind, label, ..
+                } if is_full_snapshot_event(*event_kind, label)
+                    && !newest_snapshot_seen.insert(label.as_str()) =>
+                {
+                    Some(item.id.clone())
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        for id in &superseded_snapshots {
+            retained_ids.remove(id);
+        }
         let retained = self
             .items
             .iter()
