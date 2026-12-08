@@ -118,15 +118,16 @@ impl Agent {
                 let compacted = self
                     .compaction
                     .run(&*self.provider, session, &specs, cancel);
+                // The summary call is part of this turn's spend.
+                let mut turn_usage = TokenUsage::default();
                 if let Some(compacted) = compacted.await? {
-                    add_usage(&mut out.usage, &compacted.usage);
+                    add_usage(&mut turn_usage, &compacted.usage);
                     self.emit(Event::Compacted {
                         tokens_before: compacted.tokens_before,
                         tokens_after: compacted.tokens_after,
                     });
                 }
 
-                let mut turn_usage = TokenUsage::default();
                 let streamed = self.stream(session, &specs, cancel, &mut turn_usage).await;
                 add_usage(&mut out.usage, &turn_usage);
                 let streamed = streamed?;
