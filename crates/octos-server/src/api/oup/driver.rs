@@ -1564,16 +1564,14 @@ pub(super) async fn ui_protocol_connection(
     // await on the socket — that fixes the slow-client wedge.
     let (writer_tx, writer_rx) = mpsc::channel::<WsMessage>(WS_WRITER_CHANNEL_CAPACITY);
     let (frames, frame_rx) = tokio::sync::watch::channel(None);
-    let browser_authenticated = (state.solo_login_enabled
-        && matches!(&connection_identity, Some(AuthIdentity::Admin))
-        || matches!(
-            &connection_identity,
-            Some(AuthIdentity::User {
+    let browser_authenticated = matches!(
+        &connection_identity,
+        Some(AuthIdentity::Admin)
+            | Some(AuthIdentity::User {
                 account_created_at: Some(_),
                 ..
             })
-        ))
-        && browser_credential.is_some()
+    ) && browser_credential.is_some()
         && !connection_is_external
         && session_ingress_scope.is_none();
     features.browser_view &= browser_authenticated;

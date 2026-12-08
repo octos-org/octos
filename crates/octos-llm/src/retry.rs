@@ -457,6 +457,14 @@ impl LlmProvider for RetryProvider {
         self.inner.ensure_ready().await;
     }
 
+    // #2135 review P1: without these delegations the trait defaults re-read
+    // the static catalog by model id, silently discarding a probed or
+    // overridden window on the standard runtime path (every session wraps
+    // the base provider in RetryProvider).
+    // #2143 part 3: delegate so a concrete provider's request-size override
+    // survives this wrapper (mirrors context_window delegation).
+    // #2194 R4: transparent wrapper — carry the inner slot's cache lane
+    // (and identity) through, or pricing sees the default Residual lane.
     crate::provider::delegate_llm_methods!(self => self.inner;
         context_window, estimate_request_tokens, probed_model_limits, max_output_tokens,
         accepts_image_input, model_id, provider_name, provider_metadata,

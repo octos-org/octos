@@ -28,8 +28,10 @@ pub(super) fn wire_effect(
     browser: Option<&SessionBrowser>,
     update: &BrowserUpdate,
     cfg: Option<&BrowserViewConfig>,
+    can_control: bool,
 ) -> Value {
-    let available = cfg.is_some_and(|c| c.enabled && c.handoff_enabled && c.effects_enabled)
+    let available = can_control
+        && cfg.is_some_and(|c| c.enabled && c.handoff_enabled && c.effects_enabled)
         && browser.is_some();
     json!({
         "available": available,
@@ -71,9 +73,12 @@ pub(super) async fn dispatch_check(
                 &target.limits,
                 Some(&browser),
                 target.config.as_ref(),
-                true,
-                true,
-                agent_input_enabled,
+                super::WireFlags {
+                    handoff: true,
+                    can_control: target.team_can_write,
+                    effects: true,
+                    agent_input: agent_input_enabled,
+                },
                 conn_id,
             );
             Ok(json!({ "cleared": cleared, "state": state }))

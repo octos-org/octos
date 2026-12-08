@@ -70,30 +70,14 @@ explicit opt-in for a combined pack, not the default final-review workflow.
 Final coverage must still include every page.
 
 Reviewer reads each page's actual evidence and calls `review_submit` for that
-page. After every required page is submitted, the coordinator combines the
-bound results without re-authoring observations:
-
-```json
-{"action":"review_merge","cycle":"final/cycle.json",
- "reviews":["reviews/page-001-bound.json","reviews/page-002-bound.json"],
- "output":"reviews/final-bound.json"}
-```
-
-Then call `evidence_record` with that merged review, followed by `evidence_status`
-on a subsequent tool turn. A deck score or `accepted: true` report does not
-replace structured object, comparison, relation or measurement observations.
-Do this evidence handoff on the first page before producing the full deck, so
-interface failures surface early rather than after all pages have been scored.
-
-`review_merge` accepts only direct `review_submit` outputs for the exact same
-cycle from the frozen independent Reviewer/Arbiter. It preserves provenance and
-unknowns, rejects conflicting overlapping rows, stale/tampered inputs and scores,
-and cannot turn missing checks into passes. Source reviews and receipts remain
-required artifacts; keep them with the final QA evidence. Nested merges are not
-supported. Merge receipts do not impersonate an Arbiter for new arbitration.
-Reviews from earlier cycles are not merged across cycles. Do not change identities or reset the policy to make
-aggregation succeed. After repair, resubmit a replacement page review and merge
-the current set once; do not combine contradictory old and replacement rows.
+page. Then run `check` on the same cycle for every native problem at once; add
+`"record":true` once content and layout are settled. `review_merge`,
+`evidence_record` and `evidence_retarget` are retired: they return
+`status:"retired"` without evaluating anything. A deck score or
+`accepted: true` report does not replace structured object, comparison,
+relation or measurement observations. Do this handoff on the first page before
+producing the full deck, so interface failures surface early rather than after
+all pages have been scored.
 
 ## Local repair
 

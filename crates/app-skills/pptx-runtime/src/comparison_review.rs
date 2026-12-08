@@ -256,19 +256,6 @@ fn nonempty_note(value: &Value) -> Result<()> {
     Ok(())
 }
 
-/// Reuse observations only for exactly unchanged reference/blank/render bytes.
-/// The model still supplies judgments; missing/stale coverage never means pass.
-pub fn assess(
-    ctx: &Context,
-    cycle: &Value,
-    spec: &Spec,
-    review: &Value,
-    old: &Value,
-    override_path: Option<&str>,
-) -> Result<Coverage> {
-    assess_scoped(ctx, cycle, spec, review, old, override_path, None)
-}
-
 /// A page pack validates only the reports it contains. Whole-deck recording
 /// always uses assess() above and cannot omit any page or reference binding.
 pub fn assess_scoped(

@@ -526,6 +526,7 @@ fn do_install(
             false,
         )?;
     } else if clone_dir.join("SKILL.md").exists() {
+        // Whole repo: single skill or multi-skill
         ctx.install_or_skip(
             &clone_dir,
             &skills_dir.join(&spec.repository),
@@ -624,6 +625,7 @@ impl SkillInstallCtx<'_> {
         require_skill_md: bool,
     ) -> Result<()> {
         if dest.exists() && !self.force {
+            // Version check: compare local vs remote
             let label = match (skill_version(dest), skill_version(src)) {
                 (Some(lv), Some(rv)) if version_newer(&rv, &lv) => {
                     format!("{name} (update available: {lv} → {rv}, use force=true to update)")

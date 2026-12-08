@@ -300,28 +300,44 @@ fn run_glob_walk(
     pattern: String,
     limit: usize,
 ) -> Result<Vec<String>> {
+    // Step 1 + 2: compute prefix and anchor walker root.
     let pattern_path = PathBuf::from(&pattern);
     let (prefix, remainder) = split_glob_prefix(&pattern);
     let root = if allow_absolute && pattern_path.is_absolute() {
+        // Absolute pattern. Prefix is the absolute prefix; remainder is
+        // matched relative to that prefix.
         if prefix.is_empty() {
+            // Degenerate case: pattern starts with `/*` etc. Use `/`
+            // as the walker root; classification will refuse it.
             PathBuf::from("/")
         } else {
             PathBuf::from(&prefix)
         }
     } else if prefix.is_empty() {
+        // Relative pattern. Resolve `<anchor>/<prefix>` as the root;
+        // the remainder is the globset pattern matched against
+        // entry-relative-to-root.
         anchor_dir.to_path_buf()
     } else {
         anchor_dir.join(&prefix)
     };
 
+    // Step 3: canonicalize + classify the walker root before descent.
+    // Refuses any pattern whose non-glob prefix already escapes scope —
+    // we never start a walk in out-of-scope territory.
     let in_scope = |p: &std::path::Path| {
         scope
             .is_none_or(|s| !matches!(s.classify_canonical_path(p), PathClassification::OutOfScope))
     };
     if !in_scope(&root) {
+        // Refusing here is semantically the same as "no matches" from
+        // the LLM's perspective; the canonical-classify guard would
+        // also drop every entry anyway. We choose the cheap exit.
         return Ok(Vec::new());
     }
 
+    // Display path: relative to the anchor (`scope.workspace()` or
+    // `base_dir`) when possible.
     let display_rel = |p: &std::path::Path| {
         p.strip_prefix(anchor_dir)
             .unwrap_or(p)
@@ -329,7 +345,13 @@ fn run_glob_walk(
             .to_string()
     };
 
+    // Step 4: compile globset from the remainder pattern. When the
+    // remainder is empty, the pattern was a pure literal path; we
+    // treat the root itself as a single match if it exists and is a
+    // file, mirroring `glob::glob` (which returns the literal path when
+    // it exists).
     let mut files = Vec::new();
+    // Literal-only pattern fast path: no walking needed.
     if remainder.is_empty() {
         if root.is_file() && in_scope(&root) {
             files.push(display_rel(&root));
@@ -338,22 +360,46 @@ fn run_glob_walk(
     }
 
     let glob_set = build_glob_set(&remainder)?;
+    // Step 5: walk with follow_links(false) so symlinks aren't traversed.
+    // FIX 2: prune well-known noisy/system trees (`Library`, `.git`,
+    // `node_modules`, `target`) during DESCENT via `filter_entry` so a broad
+    // glob stays fast. The walker root is never pruned (anchoring AT such a
+    // dir still enumerates it).
     for entry in pruned_walker(&root) {
         if files.len() >= limit {
+            // FIX 2: log ONCE on truncation (no silent unbounded scans).
             tracing::info!(limit, "glob result truncated at limit");
             break;
         }
         let entry = match entry {
             Ok(e) => e,
             Err(e) => {
+                // FIX 2: an unreadable/permission-denied subtree must NOT
+                // emit a per-entry WARN (the mini5 log flood). Record at
+                // debug and skip silently.
                 tracing::debug!(error = %e, "glob walker entry skipped (unreadable)");
                 continue;
             }
         };
         let path = entry.path();
+        // Skip the walker root itself (matches the prior `glob::glob`
+        // behaviour, which never returned the literal anchor as a
+        // result), and skip directories — glob matches files only.
+        //
+        // Per-entry canonicalize+classify (`in_scope`, scoped path only).
+        // Closes the symlink-leaf hole: a symlink under `root` pointing at
+        // `/etc/passwd` would surface as `<root>/escape`; canonicalize
+        // resolves to `/etc/passwd`, which classifies `OutOfScope`. The
+        // PRIMARY containment guarantee comes from `follow_links(false)`
+        // pruning subtree descent; this is the defence-in-depth check
+        // for individual entries.
         if path == root || path.is_dir() || !in_scope(path) {
             continue;
         }
+        // Match the entry against the globset using the
+        // entry-relative-to-root path. Both `**/*.rs` and `*.rs`
+        // patterns should match files at any depth (when `**` is
+        // present) or only at the root depth (otherwise).
         let Ok(rel) = path.strip_prefix(&root) else {
             continue;
         };
@@ -368,6 +414,25 @@ fn run_glob_scoped(scope: &SessionScope, pattern: String, limit: usize) -> Resul
     run_glob_walk(scope.workspace(), true, Some(scope), pattern, limit)
 }
 
+/// Legacy `base_dir + FilesystemScope` glob execution (pre-PR-B).
+///
+/// Used by callers without a `SessionScope` (`octos chat`, and the
+/// unscoped `serve` factory path). The containment guarantee is the
+/// lexical `..` / absolute rejection at the input boundary plus the
+/// `base_dir` anchor — that's still in force. Host-absolute patterns
+/// anchor at the absolute non-glob prefix; everything else anchors
+/// under `base_dir`.
+///
+/// FIX 2 (mini5 soak): this path previously used `glob::glob`, which (a)
+/// recursed into `~/Library/...` when the cwd was an unscoped home dir,
+/// emitting thousands of per-entry `glob entry error attempting to read`
+/// WARN lines, and (b) ran until the 1800s tool timeout fired. It now
+/// uses an `ignore::WalkBuilder` rooted at the pattern's non-glob prefix
+/// with `filter_entry` pruning of well-known noisy/system trees
+/// (`Library`, `.git`, `node_modules`, `target`) and debug-level (never
+/// WARN) handling of unreadable entries. Match semantics are preserved:
+/// `*` does not cross `/`, `**` does (globset `literal_separator(true)`),
+/// matched against the entry path relative to the walk root.
 fn run_glob_legacy(
     base_dir: PathBuf,
     filesystem_scope: FilesystemScope,

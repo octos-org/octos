@@ -235,6 +235,13 @@ pub(super) fn workspace_allowed(state: &AppState, path: &Path) -> bool {
     if crate::runtime::chat_workspace::workspace_inside_server_root(path) {
         return false;
     }
+    if state
+        .team_workspaces
+        .as_ref()
+        .is_some_and(|team| team.store().workspace_for_path(path).is_some())
+    {
+        return true;
+    }
     canonical_allowed_roots(state)
         .iter()
         .any(|root| path == root || path.starts_with(root))

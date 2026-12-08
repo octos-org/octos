@@ -358,11 +358,13 @@ impl WeComChannel {
             Query(params): Query<CallbackParams>,
             body: String,
         ) -> impl IntoResponse {
+            // Extract Encrypt field from outer XML
             let Some(encrypt_msg) = xml_extract(&body, "Encrypt") else {
                 warn!("WeCom callback: no <Encrypt> in body");
                 return plain_resp(400, "no Encrypt field");
             };
 
+            // Verify signature
             let computed = verify_wecom_signature(
                 &state.verification_token,
                 &params.timestamp,
@@ -374,6 +376,7 @@ impl WeComChannel {
                 return plain_resp(403, "signature mismatch");
             }
 
+            // Decrypt
             match decrypt_wecom_message(&state.aes_key, &encrypt_msg) {
                 Ok((xml_content, ref received_corp_id)) if *received_corp_id == state.corp_id => {
                     let _ = state.inbound_tx.send(xml_content).await;
