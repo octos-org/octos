@@ -831,7 +831,7 @@ impl Drop for ServeDataDirLock {
 /// canonical lock-contended errno (`fs2::lock_contended_error`), never string
 /// matching. Fully-qualified `fs2::FileExt` calls: std 1.89 grew inherent
 /// methods of the same names and the workspace MSRV is 1.85.
-fn acquire_serve_data_dir_lock(data_dir: &std::path::Path) -> Result<ServeDataDirLock> {
+async fn acquire_serve_data_dir_lock(data_dir: &std::path::Path) -> Result<ServeDataDirLock> {
     std::fs::create_dir_all(data_dir)
         .wrap_err_with(|| format!("failed to create data dir: {}", data_dir.display()))?;
     let lock_path = data_dir.join(".octos-serve.lock");
@@ -855,7 +855,7 @@ fn acquire_serve_data_dir_lock(data_dir: &std::path::Path) -> Result<ServeDataDi
                         data_dir.display()
                     ));
                 }
-                std::thread::sleep(SERVE_LOCK_CONTENTION_RETRY_STEP.min(deadline - now));
+                tokio::time::sleep(SERVE_LOCK_CONTENTION_RETRY_STEP.min(deadline - now)).await;
             }
             Err(error) => {
                 return Err(eyre::Report::new(error).wrap_err(format!(
@@ -993,7 +993,7 @@ impl ServeCommand {
         // conflict must never produce one. Held for the whole process via
         // `_data_dir_lock`; released on exit so a relaunch after the prior
         // serve quits still starts.
-        let _data_dir_lock = match acquire_serve_data_dir_lock(&data_dir) {
+        let _data_dir_lock = match acquire_serve_data_dir_lock(&data_dir).await {
             Ok(guard) => guard,
             Err(error) => {
                 if error.to_string().contains(DATA_DIR_LOCKED_MARKER) {
@@ -2013,46 +2013,13 @@ impl ServeCommand {
 
         let gateway_auto_start_enabled = !solo_in_process;
 
-        // Auto-start enabled profiles
         let enabled_count = all_profiles.iter().filter(|p| p.enabled).count();
         tracing::info!(
             total = all_profiles.len(),
             enabled = enabled_count,
             "loaded profiles"
         );
-        if gateway_auto_start_enabled && enabled_count > 0 {
-            for p in &all_profiles {
-                if !p.enabled {
-                    continue;
-                }
-                if !p.config.has_llm_selection() {
-                    tracing::warn!(
-                        profile = %p.id,
-                        "skipping auto-start: no LLM provider configured"
-                    );
-                    continue;
-                }
-                // A stop signal already latched must not START more
-                // gateways: each `start()` spends ~2s in its startup
-                // health check, so finishing the loop for every profile
-                // would keep spawning children for N×2s after the
-                // operator asked to stop — children `stop_all()` then
-                // has to reap under the drain deadline. The in-flight
-                // `start()` completes (it cannot be interrupted); the
-                // loop just stops starting new ones.
-                if *shutdown_rx.borrow() {
-                    tracing::info!(
-                        "stop signal latched during auto-start; skipping remaining gateways"
-                    );
-                    break;
-                }
-                tracing::info!(profile = %p.id, "auto-starting gateway");
-                if let Err(e) = process_manager.start(p).await {
-                    tracing::warn!(profile = %p.id, error = %e, "failed to auto-start gateway");
-                }
-                hold_test_gateway_auto_start_gate(&data_dir, &p.id, &shutdown_rx).await;
-            }
-        } else if solo_in_process && enabled_count > 0 {
+        if solo_in_process && enabled_count > 0 {
             // Solo in-process serve runs the agent inside this process, so
             // the gateway auto-start loop is skipped by design. Say so once
             // (tracing + console) so "not started" stays distinguishable
@@ -2068,124 +2035,6 @@ impl ServeCommand {
                 )
                 .yellow()
             ));
-        }
-
-        // Profile file watcher: auto-restart gateways when profile JSON changes.
-        if gateway_auto_start_enabled {
-            let ps = profile_store.clone();
-            let pm = process_manager.clone();
-            tokio::spawn(async move {
-                use crate::profiles::{ProfileChange, UserProfile, diff_profiles};
-
-                async fn start_gateway(
-                    pm: &crate::process_manager::ProcessManager,
-                    profile: &UserProfile,
-                    info_msg: &'static str,
-                    err_msg: &'static str,
-                ) {
-                    tracing::info!(profile = %profile.id, "{info_msg}");
-                    if let Err(e) = pm.start(profile).await {
-                        tracing::warn!(profile = %profile.id, error = %e, "{err_msg}");
-                    }
-                }
-
-                let mut known: HashMap<String, (Vec<u8>, UserProfile)> = HashMap::new();
-                // Seed with startup profiles
-                for p in all_profiles {
-                    if let Ok(bytes) = std::fs::read(ps.profile_path(&p.id)) {
-                        known.insert(p.id.clone(), (bytes, p));
-                    }
-                }
-
-                // NOTE(#149): The 5-second poll interval is hardcoded. This could be made
-                // configurable (e.g. via a CLI flag or config field) for deployments that
-                // need faster detection or want to reduce filesystem polling overhead.
-                let mut interval = tokio::time::interval(std::time::Duration::from_secs(5));
-                loop {
-                    interval.tick().await;
-                    let Ok(current) = ps.list() else {
-                        continue;
-                    };
-                    for profile in current {
-                        let Ok(bytes) = std::fs::read(ps.profile_path(&profile.id)) else {
-                            continue;
-                        };
-
-                        if let Some((old_bytes, old_profile)) = known.get(&profile.id) {
-                            if bytes == *old_bytes {
-                                continue; // no change
-                            }
-                            let status = pm.status(&profile.id).await;
-
-                            // Handle enable/disable transitions
-                            if !old_profile.enabled && profile.enabled && !status.running {
-                                // disabled → enabled: start gateway
-                                start_gateway(
-                                    &pm,
-                                    &profile,
-                                    "profile enabled, starting gateway",
-                                    "failed to start gateway after enable",
-                                )
-                                .await;
-                            } else if old_profile.enabled && !profile.enabled && status.running {
-                                // enabled → disabled: stop gateway
-                                tracing::info!(profile = %profile.id, "profile disabled, stopping gateway");
-                                if let Err(e) = pm.stop(&profile.id).await {
-                                    tracing::warn!(
-                                        profile = %profile.id,
-                                        error = %e,
-                                        "failed to stop gateway after disable"
-                                    );
-                                }
-                            } else if status.running {
-                                // Config changed while running — check if restart needed
-                                match diff_profiles(old_profile, &profile) {
-                                    ProfileChange::RestartRequired(fields) => {
-                                        tracing::info!(
-                                            profile = %profile.id,
-                                            fields = ?fields,
-                                            "profile changed (restart-required fields), restarting gateway"
-                                        );
-                                        if let Err(e) = pm.restart(&profile).await {
-                                            tracing::warn!(
-                                                profile = %profile.id,
-                                                error = %e,
-                                                "failed to restart gateway after profile change"
-                                            );
-                                        }
-                                    }
-                                    ProfileChange::HotReloadable => {
-                                        tracing::debug!(
-                                            profile = %profile.id,
-                                            "profile changed (hot-reloadable only), gateway watcher will handle"
-                                        );
-                                    }
-                                    ProfileChange::Unchanged => {}
-                                }
-                            } else if profile.enabled && !status.running {
-                                // Profile changed & enabled but not running — start it
-                                start_gateway(
-                                    &pm,
-                                    &profile,
-                                    "profile changed and enabled but not running, starting gateway",
-                                    "failed to start gateway",
-                                )
-                                .await;
-                            }
-                        } else if profile.enabled {
-                            // New profile detected — auto-start its gateway
-                            start_gateway(
-                                &pm,
-                                &profile,
-                                "new profile detected, starting gateway",
-                                "failed to auto-start gateway for new profile",
-                            )
-                            .await;
-                        }
-                        known.insert(profile.id.clone(), (bytes, profile));
-                    }
-                }
-            });
         }
 
         // Start monitor (watchdog + health checks + alerts)
@@ -2271,7 +2120,10 @@ impl ServeCommand {
         tracing::info!(address = %addr, "octos API server starting");
         tracing::info!(dashboard = %format!("http://{}/admin/", addr), "admin dashboard available");
         if gateway_auto_start_enabled && enabled_count > 0 {
-            tracing::info!(count = enabled_count, "gateway profiles auto-started");
+            tracing::info!(
+                count = enabled_count,
+                "gateway profiles auto-starting in background"
+            );
         }
 
         use super::serve_console;
@@ -2284,7 +2136,7 @@ impl ServeCommand {
         ));
         if gateway_auto_start_enabled && enabled_count > 0 {
             let _ = serve_console::print_stdout(&format!(
-                "{}: {} profiles auto-started",
+                "{}: {} profiles auto-starting",
                 "Gateways".green(),
                 enabled_count
             ));
@@ -2316,6 +2168,158 @@ impl ServeCommand {
         }
         let _ = serve_console::print_stdout("");
 
+        // Spawn gateway auto-start and profile watcher AFTER all fallible boot
+        // steps so HTTP serves immediately without waiting on N×~2s serial
+        // gateway starts (#2419) and every exit path drains them before stop_all.
+        let auto_start_handle = (gateway_auto_start_enabled && enabled_count > 0).then(|| {
+            let profiles = all_profiles.clone();
+            let ps = profile_store.clone();
+            let pm = process_manager.clone();
+            let data_dir = data_dir.clone();
+            let shutdown_rx = shutdown_rx.clone();
+            tokio::spawn(async move {
+                let mut interrupted = false;
+                let mut started = 0usize;
+                for p in &profiles {
+                    if !p.enabled {
+                        continue;
+                    }
+                    if !p.config.has_llm_selection() {
+                        tracing::warn!(profile = %p.id, "skipping auto-start: no LLM provider configured");
+                        continue;
+                    }
+                    if *shutdown_rx.borrow() {
+                        tracing::info!(
+                            "stop signal latched during auto-start; skipping remaining gateways"
+                        );
+                        interrupted = true;
+                        break;
+                    }
+                    let Ok(Some(current)) = ps.get(&p.id) else {
+                        continue;
+                    };
+                    if !current.enabled || !current.config.has_llm_selection() {
+                        continue;
+                    }
+                    if pm.status(&current.id).await.running {
+                        continue;
+                    }
+                    tracing::info!(profile = %current.id, "auto-starting gateway");
+                    match pm.start(&current).await {
+                        Ok(()) => started += 1,
+                        Err(e) => {
+                            tracing::warn!(profile = %current.id, error = %e, "failed to auto-start gateway");
+                        }
+                    }
+                    hold_test_gateway_auto_start_gate(&data_dir, &current.id, &shutdown_rx).await;
+                }
+                if !interrupted {
+                    tracing::info!(
+                        started,
+                        enabled = enabled_count,
+                        "gateway profiles auto-started"
+                    );
+                }
+            })
+        });
+        let watcher_handle = gateway_auto_start_enabled.then(|| {
+            let ps = profile_store.clone();
+            let pm = process_manager.clone();
+            let mut watcher_shutdown_rx = shutdown_rx.clone();
+            tokio::spawn(async move {
+                use crate::profiles::{ProfileChange, UserProfile, diff_profiles};
+
+                async fn start_gateway(
+                    pm: &crate::process_manager::ProcessManager,
+                    profile: &UserProfile,
+                    info_msg: &'static str,
+                    err_msg: &'static str,
+                ) {
+                    tracing::info!(profile = %profile.id, "{info_msg}");
+                    if let Err(e) = pm.start(profile).await {
+                        tracing::warn!(profile = %profile.id, error = %e, "{err_msg}");
+                    }
+                }
+
+                let mut known: HashMap<String, (Vec<u8>, UserProfile)> = HashMap::new();
+                for p in all_profiles {
+                    if let Ok(bytes) = std::fs::read(ps.profile_path(&p.id)) {
+                        known.insert(p.id.clone(), (bytes, p));
+                    }
+                }
+
+                let mut interval = tokio::time::interval(std::time::Duration::from_secs(5));
+                loop {
+                    tokio::select! {
+                        biased;
+                        _ = watcher_shutdown_rx.wait_for(|&stopped| stopped) => break,
+                        _ = interval.tick() => {}
+                    }
+                    let Ok(current) = ps.list() else {
+                        continue;
+                    };
+                    for profile in current {
+                        if *watcher_shutdown_rx.borrow() {
+                            return;
+                        }
+                        let Ok(bytes) = std::fs::read(ps.profile_path(&profile.id)) else {
+                            continue;
+                        };
+                        if let Some((old_bytes, old_profile)) = known.get(&profile.id) {
+                            if bytes == *old_bytes {
+                                continue;
+                            }
+                            let status = pm.status(&profile.id).await;
+                            if !old_profile.enabled && profile.enabled && !status.running {
+                                start_gateway(
+                                    &pm,
+                                    &profile,
+                                    "profile enabled, starting gateway",
+                                    "failed to start gateway after enable",
+                                )
+                                .await;
+                            } else if old_profile.enabled && !profile.enabled && status.running {
+                                tracing::info!(profile = %profile.id, "profile disabled, stopping gateway");
+                                if let Err(e) = pm.stop(&profile.id).await {
+                                    tracing::warn!(profile = %profile.id, error = %e, "failed to stop gateway after disable");
+                                }
+                            } else if status.running {
+                                match diff_profiles(old_profile, &profile) {
+                                    ProfileChange::RestartRequired(fields) => {
+                                        tracing::info!(profile = %profile.id, fields = ?fields, "profile changed (restart-required fields), restarting gateway");
+                                        if let Err(e) = pm.restart(&profile).await {
+                                            tracing::warn!(profile = %profile.id, error = %e, "failed to restart gateway after profile change");
+                                        }
+                                    }
+                                    ProfileChange::HotReloadable => {
+                                        tracing::debug!(profile = %profile.id, "profile changed (hot-reloadable only), gateway watcher will handle");
+                                    }
+                                    ProfileChange::Unchanged => {}
+                                }
+                            } else if profile.enabled && !status.running {
+                                start_gateway(
+                                    &pm,
+                                    &profile,
+                                    "profile changed and enabled but not running, starting gateway",
+                                    "failed to start gateway",
+                                )
+                                .await;
+                            }
+                        } else if profile.enabled {
+                            start_gateway(
+                                &pm,
+                                &profile,
+                                "new profile detected, starting gateway",
+                                "failed to auto-start gateway for new profile",
+                            )
+                            .await;
+                        }
+                        known.insert(profile.id.clone(), (bytes, profile));
+                    }
+                }
+            })
+        });
+
         // Cap the drain: after the stop signal axum waits for in-flight
         // connections, and an SSE stream never closes on its own. Past the
         // cap we proceed to stop_all() + runtime shutdown anyway — better to cut a
@@ -2342,6 +2346,16 @@ impl ServeCommand {
         };
         if let Err(e) = &serve_result {
             tracing::error!(error = %e, "HTTP serve loop failed; stopping gateways before exit");
+        }
+
+        // Stop background gateway launchers before stop_all() so no task can
+        // spawn a child during or after reaping.
+        serve_shutdown_tx.send_replace(true);
+        if let Some(handle) = auto_start_handle {
+            let _ = handle.await;
+        }
+        if let Some(handle) = watcher_handle {
+            let _ = handle.await;
         }
 
         // Stop all gateway child processes before exiting
