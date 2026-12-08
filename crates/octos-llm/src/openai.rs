@@ -328,15 +328,11 @@ impl OpenAIProvider {
     pub fn new(api_key: impl Into<String>, model: impl Into<String>) -> Self {
         let model = model.into();
         let hints = ModelHints::detect(&model);
+        let (client, stream_client) = crate::provider::default_http_clients();
         Self {
             output_probe: Default::default(),
-            client: crate::provider::build_http_client(
-                crate::provider::DEFAULT_LLM_TIMEOUT_SECS,
-                crate::provider::DEFAULT_LLM_CONNECT_TIMEOUT_SECS,
-            ),
-            stream_client: crate::provider::build_streaming_http_client(
-                crate::provider::DEFAULT_LLM_CONNECT_TIMEOUT_SECS,
-            ),
+            client,
+            stream_client,
             api_key: SecretString::from(api_key.into()),
             hints,
             model,
@@ -440,8 +436,8 @@ impl OpenAIProvider {
     /// it never takes a total timeout, so a long streamed generation is not
     /// capped regardless of this value.
     pub fn with_http_timeout(mut self, timeout_secs: u64, connect_timeout_secs: u64) -> Self {
-        self.client = crate::provider::build_http_client(timeout_secs, connect_timeout_secs);
-        self.stream_client = crate::provider::build_streaming_http_client(connect_timeout_secs);
+        (self.client, self.stream_client) =
+            crate::provider::build_http_clients(timeout_secs, connect_timeout_secs);
         self
     }
 
@@ -453,60 +449,135 @@ impl OpenAIProvider {
         self
     }
 
-    /// POST a non-streaming chat request. Factored so the graceful
-    /// image-modality fallback can re-send a rebuilt (text-only) request
-    /// without duplicating the wire setup.
-    async fn post_chat(
+    async fn post_wire(
         &self,
         request: &OpenAIRequest<'_>,
+        streaming: bool,
     ) -> Result<(reqwest::Response, Option<billing::Attempt>)> {
-        let builder = self
-            .client
-            .post(format!("{}/chat/completions", self.base_url))
-            .header(
-                "Authorization",
-                format!("Bearer {}", self.api_key.expose_secret()),
-            )
-            .header("Content-Type", "application/json")
-            .timeout(std::time::Duration::from_secs(
-                crate::provider::DEFAULT_LLM_TIMEOUT_SECS,
-            ))
-            .json(request);
-        self.send_chat(builder, false).await
+        let url = format!("{}/chat/completions", self.base_url);
+        let auth = format!("Bearer {}", self.api_key.expose_secret());
+        let builder = if streaming {
+            let mut body = serde_json::to_value(request).wrap_err_with(|| {
+                self.operational_message(crate::provider::OperationalStage::SerializeRequest)
+            })?;
+            let obj = body.as_object_mut().ok_or_else(|| {
+                eyre::Report::msg(
+                    self.operational_message(crate::provider::OperationalStage::BuildRequestBody),
+                )
+            })?;
+            obj.insert("stream".into(), true.into());
+            obj.insert(
+                "stream_options".into(),
+                serde_json::json!({"include_usage": true}),
+            );
+            self.stream_client
+                .post(url)
+                .header("Authorization", auth)
+                .header("Content-Type", "application/json")
+                .json(&body)
+        } else {
+            self.client
+                .post(url)
+                .header("Authorization", auth)
+                .header("Content-Type", "application/json")
+                .timeout(std::time::Duration::from_secs(
+                    crate::provider::DEFAULT_LLM_TIMEOUT_SECS,
+                ))
+                .json(request)
+        };
+        self.send_chat(builder, streaming).await
     }
 
-    /// POST a streaming chat request (adds `stream` + `stream_options`).
-    /// Factored for the same image-modality fallback as [`Self::post_chat`].
-    async fn post_chat_stream(
+    async fn send_with_fallbacks(
         &self,
-        request: &OpenAIRequest<'_>,
+        messages: &[Message],
+        tools: &[ToolSpec],
+        config: &ChatConfig,
+        streaming: bool,
     ) -> Result<(reqwest::Response, Option<billing::Attempt>)> {
-        let mut body = serde_json::to_value(request).wrap_err_with(|| {
-            self.operational_message(crate::provider::OperationalStage::SerializeRequest)
-        })?;
-        let obj = body.as_object_mut().ok_or_else(|| {
-            eyre::Report::msg(
-                self.operational_message(crate::provider::OperationalStage::BuildRequestBody),
+        let mut request = self.build_request(messages, tools, config, false);
+        let (mut response, mut attempt) = self.post_wire(&request, streaming).await?;
+        let suffix = if streaming { " (stream)" } else { "" };
+
+        if response.status().as_u16() == 413
+            && !self.hints.lacks_vision
+            && self.hints.retain_tool_images
+            && crate::current_llm_call_policy() != crate::LlmCallPolicy::FailFast
+            && crate::tool_media::has_retained_historical_images(messages)
+        {
+            tracing::warn!(
+                provider = %self.provider_label,
+                model = %self.model,
+                "endpoint rejected request payload size (413); retrying with current-batch images only{suffix}"
+            );
+            let retry = self.build_request_stripping(messages, tools, config, false, false, true);
+            (response, attempt) = self.post_wire(&retry, streaming).await?;
+        }
+
+        let status = response.status().as_u16();
+        if (status == 400 || status == 422)
+            && (request
+                .max_tokens
+                .or(request.max_completion_tokens)
+                .is_some()
+                || request_has_user_media(messages, &self.hints))
+        {
+            let text = response.text().await.unwrap_or_default();
+            let fail_fast = crate::current_llm_call_policy() == crate::LlmCallPolicy::FailFast;
+            let keeps_images = must_keep_its_images(messages, &self.hints, &text);
+            let retry = if !fail_fast && fit_rejected_output(&mut request, &text) {
+                Some(request)
+            } else if !fail_fast
+                && request_has_user_videos(messages, &self.hints)
+                && is_video_modality_error(&text)
+            {
+                tracing::warn!(
+                    provider = %self.provider_label,
+                    model = %self.model,
+                    status,
+                    "endpoint rejected video content; retrying without video{suffix}"
+                );
+                Some(self.build_request_stripping(messages, tools, config, false, true, false))
+            } else if !fail_fast
+                && !keeps_images
+                && request_has_user_images(messages, &self.hints)
+                && is_image_modality_error(&text)
+            {
+                tracing::warn!(
+                    provider = %self.provider_label,
+                    model = %self.model,
+                    "endpoint rejected image content (400); retrying text-only{suffix}"
+                );
+                note_dropped_input_images(messages);
+                Some(self.build_request(messages, tools, config, true))
+            } else {
+                None
+            };
+            match retry {
+                Some(retry) => (response, attempt) = self.post_wire(&retry, streaming).await?,
+                None => {
+                    let body = unretried_body(keeps_images, &text);
+                    return Err(crate::error::LlmError::from_status_with_label(
+                        status,
+                        &body,
+                        format!("{}/{}", self.provider_label, self.model),
+                    )
+                    .with_api_style(crate::provider::ApiStyle::OpenAiChatCompletions)
+                    .into());
+                }
+            }
+        }
+
+        if !response.status().is_success() {
+            return Err(crate::provider::response_http_error(
+                response,
+                &self.provider_label,
+                &self.model,
+                crate::provider::ApiStyle::OpenAiChatCompletions,
             )
-        })?;
-        obj.insert("stream".into(), true.into());
-        obj.insert(
-            "stream_options".into(),
-            serde_json::json!({"include_usage": true}),
-        );
-        // Stream client: no total timeout, so a long healthy generation is not
-        // cut off. Stalls are bounded by the client's per-read timeout and the
-        // agent's stream-timeout guards (see build_streaming_http_client).
-        let builder = self
-            .stream_client
-            .post(format!("{}/chat/completions", self.base_url))
-            .header(
-                "Authorization",
-                format!("Bearer {}", self.api_key.expose_secret()),
-            )
-            .header("Content-Type", "application/json")
-            .json(&body);
-        self.send_chat(builder, true).await
+            .await);
+        }
+        Ok((response, attempt))
     }
 
     /// Lane-attributed wording for operational failures (see
@@ -568,6 +639,16 @@ impl OpenAIProvider {
         // on the wire only, never persisted — naming the calls it answers.
         let mut pending_media: Vec<OpenAIContentPart> = Vec::new();
         let mut pending_notes: Vec<String> = Vec::new();
+        let model_lower = self.model.to_lowercase();
+        let needs_reasoning_stub = self.hints.fixed_temperature
+            && (model_lower.contains("kimi-k2")
+                || model_lower.contains("kimi-k3")
+                || model_lower == "k3"
+                || model_lower.starts_with("k3-")
+                || model_lower.starts_with("kimi-for-coding"));
+        let deepseek_tool_continuation = self.hints.reasoning_style
+            == ReasoningStyle::EffortAndThinkingToggle
+            && !tools.is_empty();
         for (index, m) in messages.iter().enumerate() {
             // Drop empty assistant messages (no content, no tool_calls) —
             // these can appear in session history and cause 400 errors.
@@ -581,7 +662,6 @@ impl OpenAIProvider {
                 openai_messages.push(media_turn(&mut pending_media, &mut pending_notes));
             }
             let role = m.role.as_str();
-            // Convert tool_calls from octos_core format to OpenAI format
             let tool_calls = m.tool_calls.as_ref().map(|tcs| {
                 tcs.iter()
                     .map(|tc| OpenAIToolCall {
@@ -594,56 +674,15 @@ impl OpenAIProvider {
                     })
                     .collect()
             });
-            // Preserve provider continuation fields according to the selected
-            // protocol, not a blanket assumption that prior reasoning is waste.
-            // DeepSeek's tool-enabled API requires prior reasoning on ALL
-            // assistant rows, including answers without tool calls:
-            // https://api-docs.deepseek.com/guides/thinking_mode/
-            // Without tools, DeepSeek ignores that field. The route's hints
-            // remain authoritative for compatible/non-official endpoints.
-            //
-            // With thinking enabled kimi-k2 (a)
-            // returns 400 "reasoning_content is missing in assistant tool call
-            // message" if the field is absent, AND (b) per kimi's docs preserves
-            // historical assistant reasoning for multi-step tool-use continuity
-            // (K3's quickstart likewise mandates "add the complete assistant
-            // message returned by the API to the next request. Do not keep only
-            // `content`"). So for kimi-k2/k3 we keep the REAL reasoning when
-            // present, and fall back to a minimal "." stub only to satisfy the
-            // presence check when it's absent.
-            //
-            // kimi-k2/k3 are detected via fixed_temperature + model name
-            // containing "kimi-k2"/"kimi-k3". Only Kimi receives a fabricated
-            // stub; missing DeepSeek history stays missing rather than being
-            // replaced with invented reasoning.
-            let model_lower = self.model.to_lowercase();
-            let needs_reasoning_stub = self.hints.fixed_temperature
-                && (model_lower.contains("kimi-k2")
-                    || model_lower.contains("kimi-k3")
-                    // Kimi Code API ids: bare `k3`/`k3-256k` and the
-                    // K2.7 Code alias — thinking is always on for them,
-                    // so assistant tool-call messages need the stub too.
-                    || model_lower == "k3"
-                    || model_lower.starts_with("k3-")
-                    || model_lower.starts_with("kimi-for-coding"));
-            let deepseek_tool_continuation = self.hints.reasoning_style
-                == ReasoningStyle::EffortAndThinkingToggle
-                && !tools.is_empty();
             let reasoning = if role == "assistant" && deepseek_tool_continuation {
-                // DeepSeek checks that the field is PRESENT on every assistant
-                // row of a tool-enabled thinking request and answers HTTP 400
-                // "The `reasoning_content` in the thinking mode must be passed
-                // back to the API" when any row lacks it, e.g. a step the
-                // model answered without thinking, whose empty reasoning was
-                // not retained in history. An empty string satisfies the check
-                // (verified against api.deepseek.com, 2026-11-22), so a
-                // missing value is sent as "" rather than invented reasoning.
                 Some(m.reasoning_content.as_deref().unwrap_or(""))
             } else if role == "assistant" && needs_reasoning_stub {
-                match m.reasoning_content.as_deref() {
-                    Some(r) if !r.is_empty() => Some(r),
-                    _ => Some("."),
-                }
+                Some(
+                    m.reasoning_content
+                        .as_deref()
+                        .filter(|r| !r.is_empty())
+                        .unwrap_or("."),
+                )
             } else {
                 None
             };
@@ -716,138 +755,27 @@ impl OpenAIProvider {
             openai_messages
         };
 
-        let openai_tools: Option<Vec<OpenAITool>> = if tools.is_empty() {
-            None
-        } else {
-            Some(
-                tools
-                    .iter()
-                    .map(|t| OpenAITool {
-                        r#type: "function",
-                        function: OpenAIFunction {
-                            name: &t.name,
-                            description: &t.description,
-                            parameters: &t.input_schema,
-                        },
-                    })
-                    .collect(),
-            )
-        };
+        let openai_tools = build_openai_tools(tools);
 
-        let temperature = if self.hints.fixed_temperature {
-            None
-        } else {
-            config.temperature
-        };
+        let temperature = (!self.hints.fixed_temperature)
+            .then_some(config.temperature)
+            .flatten();
 
         let response_format = config.response_format.as_ref().map(|rf| match rf {
-            crate::config::ResponseFormat::Text => {
-                serde_json::json!({"type": "text"})
-            }
-            crate::config::ResponseFormat::JsonObject => {
-                serde_json::json!({"type": "json_object"})
-            }
+            crate::config::ResponseFormat::Text => serde_json::json!({"type": "text"}),
+            crate::config::ResponseFormat::JsonObject => serde_json::json!({"type": "json_object"}),
             crate::config::ResponseFormat::JsonSchema {
                 name,
                 schema,
                 strict,
-            } => {
-                serde_json::json!({
-                    "type": "json_schema",
-                    "json_schema": {
-                        "name": name,
-                        "schema": schema,
-                        "strict": strict,
-                    }
-                })
-            }
+            } => serde_json::json!({
+                "type": "json_schema",
+                "json_schema": { "name": name, "schema": schema, "strict": strict }
+            }),
         });
 
-        // Translate the provider-agnostic `reasoning_effort` into the chat-path
-        // request fields the model's ReasoningStyle expects. Enabled effort is
-        // emitted only for a declared style. Explicitly disabled reasoning is
-        // also forwarded to generic OpenAI-compatible endpoints because local
-        // servers such as Ollama accept the standard `reasoning_effort: "none"`.
-        let (reasoning_effort, thinking): (Option<&str>, Option<serde_json::Value>) =
-            match (config.reasoning_effort, self.hints.reasoning_style) {
-                (Some(effort), style) => {
-                    use crate::config::ReasoningEffort as RE;
-                    let enabled = || serde_json::json!({ "type": "enabled" });
-                    let disabled = || serde_json::json!({ "type": "disabled" });
-                    match (effort, style) {
-                        // Toggle-based providers disable thinking through their
-                        // native binary control and reject reasoning_effort.
-                        (
-                            RE::Disabled,
-                            ReasoningStyle::ThinkingToggle
-                            | ReasoningStyle::EffortAndThinkingToggle,
-                        ) => (None, Some(disabled())),
-                        // Kimi K3 and MiniMax M4 have no off value (reject `"none"`).
-                        // Omitting the control preserves the provider default.
-                        (
-                            RE::Disabled,
-                            ReasoningStyle::EffortLowHighMax
-                            | ReasoningStyle::EffortAlwaysOn
-                            | ReasoningStyle::EffortMaxOnly,
-                        ) => (None, None),
-                        // Standard and generic OpenAI-compatible endpoints use
-                        // reasoning_effort:"none" to disable reasoning.
-                        (RE::Disabled, ReasoningStyle::Effort | ReasoningStyle::None) => {
-                            (Some("none"), None)
-                        }
-                        // GLM-4.5+/5.x: binary thinking toggle, NO reasoning_effort.
-                        (_, ReasoningStyle::ThinkingToggle) => (None, Some(enabled())),
-                        // Kimi K3: low|high|max (no medium tier → clamp up to high;
-                        // Max stays "max", NOT clamped to "high"). Thinking always on.
-                        (_, ReasoningStyle::EffortLowHighMax) => {
-                            let e = match effort {
-                                RE::Disabled => unreachable!(),
-                                RE::Low => "low",
-                                RE::Medium | RE::High => "high",
-                                RE::Max => "max",
-                            };
-                            (Some(e), None)
-                        }
-                        // MiniMax M4: low|medium|high|max (thinking always on).
-                        (_, ReasoningStyle::EffortAlwaysOn) => {
-                            let e = match effort {
-                                RE::Disabled => unreachable!(),
-                                RE::Low => "low",
-                                RE::Medium => "medium",
-                                RE::High => "high",
-                                RE::Max => "max",
-                            };
-                            (Some(e), None)
-                        }
-                        // Legacy manual-override: everything → "max".
-                        (_, ReasoningStyle::EffortMaxOnly) => (Some("max"), None),
-                        // DeepSeek V4: reasoning_effort + `thinking` toggle.
-                        (_, ReasoningStyle::EffortAndThinkingToggle) => {
-                            let e = match effort {
-                                RE::Disabled => unreachable!(),
-                                RE::Low => "low",
-                                RE::Medium => "medium",
-                                RE::High => "high",
-                                RE::Max => "max",
-                            };
-                            (Some(e), Some(enabled()))
-                        }
-                        // OpenAI/Grok: low|medium|high, no max tier → clamp to high.
-                        (_, ReasoningStyle::Effort) => {
-                            let e = match effort {
-                                RE::Disabled => unreachable!(),
-                                RE::Low => "low",
-                                RE::Medium => "medium",
-                                RE::High => "high",
-                                RE::Max => "high",
-                            };
-                            (Some(e), None)
-                        }
-                        (_, ReasoningStyle::None) => (None, None),
-                    }
-                }
-                _ => (None, None),
-            };
+        let (reasoning_effort, thinking) =
+            resolve_reasoning_controls(config.reasoning_effort, self.hints.reasoning_style);
 
         let output = self
             .request_output_tokens(config, messages, tools)
@@ -994,230 +922,17 @@ impl LlmProvider for OpenAIProvider {
         config: &ChatConfig,
     ) -> Result<ChatResponse> {
         let config = &self.output_config(config, messages, tools).await;
-        let mut request = self.build_request(messages, tools, config, false);
-        let (mut response, mut attempt) = self.post_chat(&request).await?;
-
-        // Graceful image-modality fallback: a vision-capable model behind a
-        // proxy that rejects `image_url` parts (or a genuinely text-only
-        // model) returns a 400 when images are present. Retry once text-only
-        // so the turn proceeds instead of erroring — the agent can still
-        // `read_file` the attachment via the media note. See
-        // `is_image_modality_error` / `ModelHints::detect`.
-        // The same for video: an image-capable endpoint that does not take
-        // `video_url` (DeepSeek answers 422 naming the part) gets the request
-        // again with the video parts replaced by a note, so the turn proceeds
-        // and the model is told what it did not get to see.
-        if response.status().as_u16() == 413
-            && !self.hints.lacks_vision
-            && self.hints.retain_tool_images
-            && crate::current_llm_call_policy() != crate::LlmCallPolicy::FailFast
-            && crate::tool_media::has_retained_historical_images(messages)
-        {
-            tracing::warn!(
-                provider = %self.provider_label,
-                model = %self.model,
-                "endpoint rejected request payload size (413); retrying with current-batch images only"
-            );
-            let retry = self.build_request_stripping(messages, tools, config, false, false, true);
-            (response, attempt) = self.post_chat(&retry).await?;
-        }
-
-        let status = response.status().as_u16();
-        if (status == 400 || status == 422)
-            && (request
-                .max_tokens
-                .or(request.max_completion_tokens)
-                .is_some()
-                || request_has_user_media(messages, &self.hints))
-        {
-            let body = response.text().await.unwrap_or_default();
-            let fail_fast = crate::current_llm_call_policy() == crate::LlmCallPolicy::FailFast;
-            let keeps_images = must_keep_its_images(messages, &self.hints, &body);
-            let retry = if !fail_fast && fit_rejected_output(&mut request, &body) {
-                Some(request)
-            } else if !fail_fast
-                && request_has_user_videos(messages, &self.hints)
-                && is_video_modality_error(&body)
-            {
-                tracing::warn!(
-                    provider = %self.provider_label,
-                    model = %self.model,
-                    status,
-                    "endpoint rejected video content; retrying without video"
-                );
-                Some(self.build_request_stripping(messages, tools, config, false, true, false))
-            } else if !fail_fast
-                && !keeps_images
-                && request_has_user_images(messages, &self.hints)
-                && is_image_modality_error(&body)
-            {
-                tracing::warn!(
-                    provider = %self.provider_label,
-                    model = %self.model,
-                    "endpoint rejected image content (400); retrying text-only"
-                );
-                note_dropped_input_images(messages);
-                Some(self.build_request(messages, tools, config, true))
-            } else {
-                None
-            };
-            match retry {
-                Some(retry) => {
-                    (response, attempt) = self.post_chat(&retry).await?;
-                }
-                None => {
-                    let body = unretried_body(keeps_images, &body);
-                    return Err(crate::error::LlmError::from_status_with_label(
-                        status,
-                        &body,
-                        format!("{}/{}", self.provider_label, self.model),
-                    )
-                    .with_api_style(crate::provider::ApiStyle::OpenAiChatCompletions)
-                    .into());
-                }
-            }
-        }
-
-        if !response.status().is_success() {
-            let status = response.status();
-            let retry_after = crate::error::LlmError::parse_retry_after_secs(response.headers());
-            let body = response.text().await.unwrap_or_default();
-            // Route through LlmError so the loop-boundary classifier
-            // (`HarnessError::classify_report`) can downcast and pick the
-            // correct user-facing variant (auth / quota / bad-request /
-            // rate-limited / server) instead of falling through to
-            // Internal/Bug. The truncated body is preserved so the
-            // operator sees the provider's actual error payload.
-            //
-            // Codex round-2 MINOR: thread the provider_label so the
-            // operator sees e.g. "minimax/MiniMax-M2.5-highspeed"
-            // instead of just "MiniMax-M2.5-highspeed". This is the
-            // lane label the AdaptiveRouter and failover ledger use,
-            // so the wire envelope can be cross-referenced with the
-            // router events.
-            let body = crate::provider::truncate_error_body(&body);
-            return Err(crate::error::LlmError::from_status_with_label(
-                status.as_u16(),
-                &body,
-                format!("{}/{}", self.provider_label, self.model),
-            )
-            .with_retry_after(retry_after)
-            .with_api_style(crate::provider::ApiStyle::OpenAiChatCompletions)
-            .into());
-        }
-
+        let (response, attempt) = self
+            .send_with_fallbacks(messages, tools, config, false)
+            .await?;
         let api_response = self.decode_chat_response(response, attempt).await?;
-
-        let choice = api_response.choices.into_iter().next().ok_or_else(|| {
-            eyre::Report::msg(
-                self.operational_message(crate::provider::OperationalStage::NoChoices),
-            )
-        })?;
-
-        let truncated = choice.finish_reason == "length";
-        let tool_calls = choice
-            .message
-            .tool_calls
-            .unwrap_or_default()
-            .into_iter()
-            .map(|tc| {
-                let call_id = tc.id;
-                let name = tc.function.name;
-                let arguments = serde_json::from_str(&tc.function.arguments).map_err(|error| {
-                    let detail = format!(
-                        "{} malformed tool arguments: {error}",
-                        self.operational_message(crate::provider::OperationalStage::ParseResponse)
-                    );
-                    if truncated {
-                        eyre::Report::new(crate::error::StreamError::TruncatedToolCall {
-                            tool_id: call_id.clone(),
-                            tool_name: name.clone(),
-                            error: detail,
-                        })
-                    } else {
-                        eyre::Report::new(crate::error::StreamError::MalformedArgs {
-                            tool_id: call_id.clone(),
-                            tool_name: name.clone(),
-                            error: detail,
-                        })
-                    }
-                })?;
-                Ok(octos_core::ToolCall {
-                    id: call_id,
-                    name,
-                    arguments,
-                    metadata: None,
-                })
-            })
-            .collect::<Result<Vec<_>>>()?;
-
-        let stop_reason = match choice.finish_reason.as_str() {
-            "stop" => StopReason::EndTurn,
-            "tool_calls" => StopReason::ToolUse,
-            "length" => StopReason::MaxTokens,
-            "content_filter" => StopReason::ContentFiltered,
-            _ => StopReason::EndTurn,
-        };
-
-        // Strip <think> tags from content (DeepSeek, MiniMax, Qwen thinking models
-        // embed chain-of-thought in <think> tags instead of reasoning_content).
-        let (content, reasoning_content) = match choice.message.content {
-            Some(text) => {
-                let (cleaned, thinking) = crate::types::strip_think_tags(&text);
-                let content = if cleaned.is_empty() {
-                    None
-                } else {
-                    Some(cleaned)
-                };
-                // Prefer the structured reasoning_content if the provider sent one;
-                // otherwise use what we extracted from <think> tags.
-                let reasoning = choice.message.reasoning_content.or(thinking);
-                (content, reasoning)
-            }
-            None => (None, choice.message.reasoning_content),
-        };
-
-        Ok(ChatResponse {
-            content,
-            reasoning_content,
-            tool_calls,
-            stop_reason,
-            usage: {
-                // OpenAI reports cached tokens INSIDE prompt_tokens; the
-                // TokenUsage contract is disjoint (Anthropic-style: total
-                // prompt = input + cache_read), so subtract at the boundary.
-                let cached = api_response
-                    .usage
-                    .prompt_tokens_details
-                    .as_ref()
-                    .map(|d| d.cached_tokens)
-                    .unwrap_or(0);
-                let cache_write = api_response
-                    .usage
-                    .prompt_tokens_details
-                    .as_ref()
-                    .map(|d| d.cache_write_tokens)
-                    .unwrap_or(0);
-                TokenUsage {
-                    input_tokens: api_response
-                        .usage
-                        .prompt_tokens
-                        .saturating_sub(cached)
-                        .saturating_sub(cache_write),
-                    output_tokens: api_response.usage.completion_tokens,
-                    reasoning_tokens: api_response
-                        .usage
-                        .completion_tokens_details
-                        .as_ref()
-                        .map(|details| details.reasoning_tokens)
-                        .unwrap_or(0),
-                    cache_read_tokens: cached,
-                    cache_write_tokens: cache_write,
-                    ..Default::default()
-                }
-            },
-            provider_index: None,
-        })
+        openai_response_to_chat_response(
+            api_response,
+            &self.provider_label,
+            &self.model,
+            crate::provider::ApiStyle::OpenAiChatCompletions,
+            true,
+        )
     }
 
     async fn chat_stream(
@@ -1227,103 +942,15 @@ impl LlmProvider for OpenAIProvider {
         config: &ChatConfig,
     ) -> Result<ChatStream> {
         let config = &self.output_config(config, messages, tools).await;
-        let mut request = self.build_request(messages, tools, config, false);
-        let (mut response, mut attempt) = self.post_chat_stream(&request).await?;
-
-        // Graceful image-modality fallback (see `chat()`): retry once
-        // text-only if the endpoint rejected the image content parts.
-        if response.status().as_u16() == 413
-            && !self.hints.lacks_vision
-            && self.hints.retain_tool_images
-            && crate::current_llm_call_policy() != crate::LlmCallPolicy::FailFast
-            && crate::tool_media::has_retained_historical_images(messages)
-        {
-            tracing::warn!(
-                provider = %self.provider_label,
-                model = %self.model,
-                "endpoint rejected request payload size (413); retrying with current-batch images only (stream)"
-            );
-            let retry = self.build_request_stripping(messages, tools, config, false, false, true);
-            (response, attempt) = self.post_chat_stream(&retry).await?;
-        }
-
-        let status = response.status().as_u16();
-        if (status == 400 || status == 422)
-            && (request
-                .max_tokens
-                .or(request.max_completion_tokens)
-                .is_some()
-                || request_has_user_media(messages, &self.hints))
-        {
-            let text = response.text().await.unwrap_or_default();
-            let fail_fast = crate::current_llm_call_policy() == crate::LlmCallPolicy::FailFast;
-            let keeps_images = must_keep_its_images(messages, &self.hints, &text);
-            let retry = if !fail_fast && fit_rejected_output(&mut request, &text) {
-                Some(request)
-            } else if !fail_fast
-                && request_has_user_videos(messages, &self.hints)
-                && is_video_modality_error(&text)
-            {
-                tracing::warn!(
-                    provider = %self.provider_label,
-                    model = %self.model,
-                    status,
-                    "endpoint rejected video content; retrying without video (stream)"
-                );
-                Some(self.build_request_stripping(messages, tools, config, false, true, false))
-            } else if !fail_fast
-                && !keeps_images
-                && request_has_user_images(messages, &self.hints)
-                && is_image_modality_error(&text)
-            {
-                tracing::warn!(
-                    provider = %self.provider_label,
-                    model = %self.model,
-                    "endpoint rejected image content (400); retrying text-only (stream)"
-                );
-                note_dropped_input_images(messages);
-                Some(self.build_request(messages, tools, config, true))
-            } else {
-                None
-            };
-            if let Some(retry) = retry {
-                (response, attempt) = self.post_chat_stream(&retry).await?;
-            } else {
-                let body = unretried_body(keeps_images, &text);
-                return Err(crate::error::LlmError::from_status_with_label(
-                    status,
-                    &body,
-                    format!("{}/{}", self.provider_label, self.model),
-                )
-                .with_api_style(crate::provider::ApiStyle::OpenAiChatCompletions)
-                .into());
-            }
-        }
-
-        if !response.status().is_success() {
-            let status = response.status();
-            let retry_after = crate::error::LlmError::parse_retry_after_secs(response.headers());
-            let text = response.text().await.unwrap_or_default();
-            let body = crate::provider::truncate_error_body(&text);
-            // Codex round-2 MINOR: see chat() — thread provider_label so
-            // the streaming error path identifies the lane the same way.
-            return Err(crate::error::LlmError::from_status_with_label(
-                status.as_u16(),
-                &body,
-                format!("{}/{}", self.provider_label, self.model),
-            )
-            .with_retry_after(retry_after)
-            .with_api_style(crate::provider::ApiStyle::OpenAiChatCompletions)
-            .into());
-        }
-
+        let (response, attempt) = self
+            .send_with_fallbacks(messages, tools, config, true)
+            .await?;
         let sse_stream = crate::sse::parse_sse_response(response);
         if let Some(attempt) = attempt {
             return Ok(attempt.stream(sse_stream));
         }
         let event_stream =
             sse_stream.flat_map(|event| futures::stream::iter(parse_openai_sse_events(&event)));
-
         Ok(Box::pin(event_stream))
     }
 
@@ -1419,34 +1046,30 @@ struct OpenAIMessage<'a> {
 /// Content can be plain text or multipart (text + images).
 #[derive(Serialize)]
 #[serde(untagged)]
-enum OpenAIContent {
+pub(crate) enum OpenAIContent {
     Text(String),
     Parts(Vec<OpenAIContentPart>),
 }
 
 #[derive(Serialize)]
 #[serde(tag = "type")]
-enum OpenAIContentPart {
+pub(crate) enum OpenAIContentPart {
     #[serde(rename = "text")]
     Text { text: String },
     #[serde(rename = "image_url")]
     ImageUrl { image_url: OpenAIImageUrl },
-    /// A video as a data URL. The part the multimodal OpenAI-compatible
-    /// endpoints take (GLM's coding endpoint, Kimi); a text-or-image-only
-    /// endpoint rejects the request naming `video_url`, and the retry in
-    /// `chat()` / `chat_stream()` then resends without it.
     #[serde(rename = "video_url")]
     VideoUrl { video_url: OpenAIVideoUrl },
 }
 
 #[derive(Serialize)]
-struct OpenAIImageUrl {
-    url: String,
+pub(crate) struct OpenAIImageUrl {
+    pub(crate) url: String,
 }
 
 #[derive(Serialize)]
-struct OpenAIVideoUrl {
-    url: String,
+pub(crate) struct OpenAIVideoUrl {
+    pub(crate) url: String,
 }
 
 /// Merge consecutive system messages into a single system message.
@@ -1793,84 +1416,238 @@ fn media_turn<'a>(
     }
 }
 
-#[derive(Serialize)]
-struct OpenAITool<'a> {
-    r#type: &'a str,
-    function: OpenAIFunction<'a>,
+fn resolve_reasoning_controls(
+    effort: Option<crate::config::ReasoningEffort>,
+    style: ReasoningStyle,
+) -> (Option<&'static str>, Option<serde_json::Value>) {
+    use crate::config::ReasoningEffort as RE;
+    let Some(effort) = effort else {
+        return (None, None);
+    };
+    let toggle = |t: &str| Some(serde_json::json!({ "type": t }));
+    if effort == RE::Disabled {
+        return match style {
+            ReasoningStyle::ThinkingToggle | ReasoningStyle::EffortAndThinkingToggle => {
+                (None, toggle("disabled"))
+            }
+            ReasoningStyle::Effort | ReasoningStyle::None => (Some("none"), None),
+            ReasoningStyle::EffortLowHighMax
+            | ReasoningStyle::EffortAlwaysOn
+            | ReasoningStyle::EffortMaxOnly => (None, None),
+        };
+    }
+    let std_str = match effort {
+        RE::Low => "low",
+        RE::Medium => "medium",
+        RE::High => "high",
+        RE::Max => "max",
+        RE::Disabled => unreachable!(),
+    };
+    match style {
+        ReasoningStyle::ThinkingToggle => (None, toggle("enabled")),
+        ReasoningStyle::EffortLowHighMax => (
+            Some(if effort == RE::Medium {
+                "high"
+            } else {
+                std_str
+            }),
+            None,
+        ),
+        ReasoningStyle::EffortAlwaysOn => (Some(std_str), None),
+        ReasoningStyle::EffortMaxOnly => (Some("max"), None),
+        ReasoningStyle::EffortAndThinkingToggle => (Some(std_str), toggle("enabled")),
+        ReasoningStyle::Effort => (Some(if effort == RE::Max { "high" } else { std_str }), None),
+        ReasoningStyle::None => (None, None),
+    }
+}
+
+pub(crate) fn build_openai_tools(tools: &[ToolSpec]) -> Option<Vec<OpenAITool<'_>>> {
+    (!tools.is_empty()).then(|| {
+        tools
+            .iter()
+            .map(|t| OpenAITool {
+                r#type: "function",
+                function: OpenAIFunction {
+                    name: &t.name,
+                    description: &t.description,
+                    parameters: &t.input_schema,
+                },
+            })
+            .collect()
+    })
+}
+
+pub(crate) fn openai_response_to_chat_response(
+    api_response: OpenAIResponse,
+    provider: &str,
+    model: &str,
+    api_style: crate::provider::ApiStyle,
+    strip_think: bool,
+) -> Result<ChatResponse> {
+    let choice = api_response.choices.into_iter().next().ok_or_else(|| {
+        eyre::Report::msg(crate::provider::operational_error_message(
+            crate::provider::OperationalStage::NoChoices,
+            provider,
+            model,
+            api_style,
+        ))
+    })?;
+    let truncated = choice.finish_reason == "length";
+    let tool_calls = choice
+        .message
+        .tool_calls
+        .unwrap_or_default()
+        .into_iter()
+        .map(|tc| {
+            let arguments = crate::provider::parse_tool_arguments(
+                &tc.function.arguments,
+                truncated,
+                &tc.id,
+                &tc.function.name,
+                provider,
+                model,
+                api_style,
+            )?;
+            Ok(octos_core::ToolCall {
+                id: tc.id,
+                name: tc.function.name,
+                arguments,
+                metadata: None,
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+
+    let stop_reason = match choice.finish_reason.as_str() {
+        "stop" => StopReason::EndTurn,
+        "tool_calls" => StopReason::ToolUse,
+        "length" => StopReason::MaxTokens,
+        "content_filter" => StopReason::ContentFiltered,
+        _ => StopReason::EndTurn,
+    };
+
+    let (content, reasoning_content) = if strip_think {
+        match choice.message.content {
+            Some(text) => {
+                let (cleaned, thinking) = crate::types::strip_think_tags(&text);
+                (
+                    (!cleaned.is_empty()).then_some(cleaned),
+                    choice.message.reasoning_content.or(thinking),
+                )
+            }
+            None => (None, choice.message.reasoning_content),
+        }
+    } else {
+        (
+            choice.message.content,
+            choice
+                .message
+                .reasoning
+                .or(choice.message.reasoning_content),
+        )
+    };
+
+    let ptd = api_response.usage.prompt_tokens_details.as_ref();
+    let cached = ptd.map_or(0, |d| d.cached_tokens);
+    let cache_write = ptd.map_or(0, |d| d.cache_write_tokens);
+    Ok(ChatResponse {
+        content,
+        reasoning_content,
+        tool_calls,
+        stop_reason,
+        usage: TokenUsage {
+            input_tokens: api_response
+                .usage
+                .prompt_tokens
+                .saturating_sub(cached)
+                .saturating_sub(cache_write),
+            output_tokens: api_response.usage.completion_tokens,
+            reasoning_tokens: api_response
+                .usage
+                .completion_tokens_details
+                .as_ref()
+                .map_or(0, |d| d.reasoning_tokens),
+            cache_read_tokens: cached,
+            cache_write_tokens: cache_write,
+            ..Default::default()
+        },
+        provider_index: None,
+    })
 }
 
 #[derive(Serialize)]
-struct OpenAIFunction<'a> {
-    name: &'a str,
-    description: &'a str,
-    parameters: &'a serde_json::Value,
+pub(crate) struct OpenAITool<'a> {
+    pub(crate) r#type: &'a str,
+    pub(crate) function: OpenAIFunction<'a>,
+}
+
+#[derive(Serialize)]
+pub(crate) struct OpenAIFunction<'a> {
+    pub(crate) name: &'a str,
+    pub(crate) description: &'a str,
+    pub(crate) parameters: &'a serde_json::Value,
 }
 
 #[derive(Deserialize)]
-struct OpenAIResponse {
-    choices: Vec<Choice>,
-    usage: Usage,
+pub(crate) struct OpenAIResponse {
+    pub(crate) choices: Vec<Choice>,
+    pub(crate) usage: Usage,
 }
 
 #[derive(Deserialize)]
-struct Choice {
-    message: ResponseMessage,
-    finish_reason: String,
+pub(crate) struct Choice {
+    pub(crate) message: ResponseMessage,
+    pub(crate) finish_reason: String,
 }
 
 #[derive(Deserialize)]
-struct ResponseMessage {
-    content: Option<String>,
-    reasoning_content: Option<String>,
-    tool_calls: Option<Vec<OpenAIToolCall>>,
+pub(crate) struct ResponseMessage {
+    pub(crate) content: Option<String>,
+    #[serde(default)]
+    pub(crate) reasoning: Option<String>,
+    pub(crate) reasoning_content: Option<String>,
+    pub(crate) tool_calls: Option<Vec<OpenAIToolCall>>,
 }
 
 #[derive(Serialize, Deserialize)]
-struct OpenAIToolCall {
-    id: String,
+pub(crate) struct OpenAIToolCall {
+    pub(crate) id: String,
     #[serde(rename = "type", default = "default_function_type")]
-    call_type: String,
-    function: FunctionCall,
+    pub(crate) call_type: String,
+    pub(crate) function: FunctionCall,
 }
 
-fn default_function_type() -> String {
+pub(crate) fn default_function_type() -> String {
     "function".to_string()
 }
 
 #[derive(Serialize, Deserialize)]
-struct FunctionCall {
-    name: String,
-    arguments: String,
+pub(crate) struct FunctionCall {
+    pub(crate) name: String,
+    pub(crate) arguments: String,
 }
 
 #[derive(Deserialize)]
-struct Usage {
-    prompt_tokens: u32,
-    completion_tokens: u32,
-    /// Automatic prompt-cache breakdown. `cached_tokens` counts the portion
-    /// of `prompt_tokens` served from OpenAI's cache (INCLUDED in
-    /// `prompt_tokens`, unlike Anthropic's disjoint accounting). Compat
-    /// providers that omit the object parse as `None`.
+pub(crate) struct Usage {
+    pub(crate) prompt_tokens: u32,
+    pub(crate) completion_tokens: u32,
     #[serde(default)]
-    prompt_tokens_details: Option<PromptTokensDetails>,
-    /// Reasoning is already included in completion_tokens; retain this
-    /// diagnostic breakdown without adding it to the billed output total.
+    pub(crate) prompt_tokens_details: Option<PromptTokensDetails>,
     #[serde(default)]
-    completion_tokens_details: Option<CompletionTokensDetails>,
+    pub(crate) completion_tokens_details: Option<CompletionTokensDetails>,
 }
 
 #[derive(Deserialize, Default)]
-struct CompletionTokensDetails {
+pub(crate) struct CompletionTokensDetails {
     #[serde(default)]
-    reasoning_tokens: u32,
+    pub(crate) reasoning_tokens: u32,
 }
 
 #[derive(Deserialize, Default)]
-struct PromptTokensDetails {
+pub(crate) struct PromptTokensDetails {
     #[serde(default)]
-    cached_tokens: u32,
+    pub(crate) cached_tokens: u32,
     #[serde(default)]
-    cache_write_tokens: u32,
+    pub(crate) cache_write_tokens: u32,
 }
 
 // --- Streaming SSE helpers (shared with OpenRouter) ---
@@ -1886,38 +1663,10 @@ fn parse_openai_sse_with_usage(
     if event.data == "[DONE]" {
         return vec![];
     }
-
-    // Detect error events from the SSE layer (network failures, etc.)
-    if event.event.as_deref() == Some("error") {
-        let msg = serde_json::from_str::<serde_json::Value>(&event.data)
-            .ok()
-            .and_then(|v| {
-                v["error"]["message"]
-                    .as_str()
-                    .or_else(|| v["error"].as_str())
-                    .map(String::from)
-            })
-            .unwrap_or_else(|| event.data.clone());
-        return vec![StreamEvent::Error(msg)];
-    }
-
-    let mut data: serde_json::Value = match serde_json::from_str(&event.data) {
+    let mut data = match crate::provider::parse_sse_json_or_error(event, "OpenAI-compatible") {
         Ok(v) => v,
-        Err(e) => {
-            return vec![StreamEvent::Error(format!(
-                "invalid OpenAI-compatible SSE JSON: {e}"
-            ))];
-        }
+        Err(err) => return vec![err],
     };
-
-    // Provider-level error in JSON payload (e.g. DashScope {"error":{"message":"..."}})
-    if let Some(err) = data.get("error") {
-        let msg = err["message"]
-            .as_str()
-            .or_else(|| err.as_str())
-            .unwrap_or("unknown error");
-        return vec![StreamEvent::Error(msg.to_string())];
-    }
 
     let mut events = Vec::new();
 

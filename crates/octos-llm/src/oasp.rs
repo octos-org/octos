@@ -204,11 +204,12 @@ impl OaspProvider {
 
     fn map_oasp_error(&self, err: OaspError) -> LlmError {
         let label = self.lane_label();
-        match err {
-            OaspError::HttpStatus { status, body } => {
-                LlmError::from_status_with_label(status, &body, label)
-                    .with_api_style(ApiStyle::Oasp)
-            }
+        if let OaspError::HttpStatus { status, body } = err {
+            return LlmError::from_status_with_label(status, &body, label)
+                .with_api_style(ApiStyle::Oasp);
+        }
+        let (kind, msg) = match err {
+            OaspError::HttpStatus { .. } => unreachable!(),
             OaspError::Rpc(rpc) => {
                 let kind = match rpc.kind() {
                     OaspErrorCode::PermissionDenied => LlmErrorKind::Authentication,
@@ -236,31 +237,22 @@ impl OaspProvider {
                         code: Some(rpc.code.to_string()),
                     },
                 };
-                LlmError::new(kind, format!("OASP RPC {}: {}", rpc.code, rpc.message))
-                    .with_provider(label)
-                    .with_api_style(ApiStyle::Oasp)
+                (kind, format!("OASP RPC {}: {}", rpc.code, rpc.message))
             }
-            OaspError::Timeout => LlmError::new(LlmErrorKind::Timeout, "OASP request timed out")
-                .with_provider(label)
-                .with_api_style(ApiStyle::Oasp),
-            OaspError::Closed => LlmError::new(LlmErrorKind::Network, "OASP connection closed")
-                .with_provider(label)
-                .with_api_style(ApiStyle::Oasp),
-            OaspError::Transport(msg) => LlmError::new(LlmErrorKind::Network, msg)
-                .with_provider(label)
-                .with_api_style(ApiStyle::Oasp),
-            OaspError::Json(e) => LlmError::new(LlmErrorKind::StreamError, e.to_string())
-                .with_provider(label)
-                .with_api_style(ApiStyle::Oasp),
-            OaspError::Protocol(msg) => LlmError::new(
+            OaspError::Timeout => (LlmErrorKind::Timeout, "OASP request timed out".into()),
+            OaspError::Closed => (LlmErrorKind::Network, "OASP connection closed".into()),
+            OaspError::Transport(msg) => (LlmErrorKind::Network, msg),
+            OaspError::Json(e) => (LlmErrorKind::StreamError, e.to_string()),
+            OaspError::Protocol(msg) => (
                 LlmErrorKind::InvalidRequest {
                     detail: msg.chars().take(200).collect(),
                 },
                 msg,
-            )
+            ),
+        };
+        LlmError::new(kind, msg)
             .with_provider(label)
-            .with_api_style(ApiStyle::Oasp),
-        }
+            .with_api_style(ApiStyle::Oasp)
     }
 
     async fn build_submit_plan(
@@ -452,30 +444,8 @@ impl LlmProvider for OaspProvider {
                         }
                     }
                     Some("tool_call_start") => {
-                        if let Some(item) = ev.item.as_ref()
-                            && item.get("type").and_then(Value::as_str) == Some("function_call")
-                        {
-                            let item_id = item
-                                .get("id")
-                                .and_then(Value::as_str)
-                                .unwrap_or("")
-                                .to_string();
-                            let call_id = item
-                                .get("call_id")
-                                .and_then(Value::as_str)
-                                .unwrap_or(&item_id)
-                                .to_string();
-                            let name = item
-                                .get("name")
-                                .and_then(Value::as_str)
-                                .unwrap_or("")
-                                .to_string();
-                            let args = item
-                                .get("arguments")
-                                .and_then(Value::as_str)
-                                .unwrap_or("")
-                                .to_string();
-                            tool_calls_map.push((item_id, call_id, name, args));
+                        if let Some(fc) = ev.item.as_ref().and_then(parse_function_call_start) {
+                            tool_calls_map.push(fc);
                         }
                     }
                     Some("tool_call_args") => {
@@ -489,11 +459,14 @@ impl LlmProvider for OaspProvider {
                         }
                     }
                     Some("tool_call") => {
-                        let item_id = ev.item_id.clone().unwrap_or_default();
-                        let call_id = ev.call_id.clone().unwrap_or_else(|| item_id.clone());
-                        let name = ev.name.clone().unwrap_or_default();
-                        let args = ev.arguments.clone().unwrap_or_default();
-                        tool_calls_map.push((item_id, call_id, name, args));
+                        let item_id = ev.item_id.unwrap_or_default();
+                        let call_id = ev.call_id.unwrap_or_else(|| item_id.clone());
+                        tool_calls_map.push((
+                            item_id,
+                            call_id,
+                            ev.name.unwrap_or_default(),
+                            ev.arguments.unwrap_or_default(),
+                        ));
                     }
                     _ => {}
                 },
@@ -510,64 +483,49 @@ impl LlmProvider for OaspProvider {
         };
 
         if done.event_type != "task.completed" {
-            let msg = done
-                .message
-                .or(done.reason)
-                .unwrap_or_else(|| format!("OASP task ended with {}", done.event_type));
             let kind = if done.event_type == "task.deadline_missed" {
                 LlmErrorKind::Timeout
             } else {
                 LlmErrorKind::ServerError { status: 502 }
             };
             return Err(eyre::Report::new(
-                LlmError::new(kind, msg)
+                LlmError::new(kind, oasp_terminal_error_msg(&done))
                     .with_provider(self.lane_label())
                     .with_api_style(ApiStyle::Oasp),
             ));
         }
 
-        let final_text = {
-            let from_output = done.completed_text();
-            if !from_output.is_empty() {
-                from_output
-            } else {
-                streamed_text
-            }
+        let from_text = done.completed_text();
+        let final_text = if !from_text.is_empty() {
+            from_text
+        } else {
+            streamed_text
         };
-        let final_reasoning = {
-            let from_output = done.completed_reasoning();
-            if !from_output.is_empty() {
-                from_output
-            } else {
-                streamed_reasoning
-            }
+        let from_reason = done.completed_reasoning();
+        let final_reasoning = if !from_reason.is_empty() {
+            from_reason
+        } else {
+            streamed_reasoning
         };
 
         let mut tool_calls = parse_output_tool_calls(done.output.as_deref());
-        if tool_calls.is_empty() && !tool_calls_map.is_empty() {
-            for (_, call_id, name, raw_args) in tool_calls_map {
-                let args = serde_json::from_str(&raw_args).unwrap_or_else(|_| json!({}));
-                tool_calls.push(ToolCall {
-                    id: call_id,
+        if tool_calls.is_empty() {
+            tool_calls = tool_calls_map
+                .into_iter()
+                .map(|(_, id, name, raw_args)| ToolCall {
+                    id,
                     name,
-                    arguments: args,
+                    arguments: serde_json::from_str(&raw_args).unwrap_or_else(|_| json!({})),
                     metadata: None,
-                });
-            }
+                })
+                .collect();
         }
 
         if let Some(out_ctx) = done.output_ctx_id.as_deref() {
             pending.record(out_ctx, &final_text, &tool_calls).await;
         }
 
-        let stop_reason = if !tool_calls.is_empty() {
-            StopReason::ToolUse
-        } else if done.status.as_ref().and_then(Value::as_str) == Some("incomplete") {
-            StopReason::MaxTokens
-        } else {
-            StopReason::EndTurn
-        };
-
+        let stop_reason = oasp_stop_reason(!tool_calls.is_empty(), done.status.as_ref());
         let usage = map_usage(done.usage.as_ref());
         Ok(ChatResponse {
             content: (!final_text.is_empty()).then_some(final_text),
@@ -659,29 +617,9 @@ fn async_stream_from_task(
                         }
                     }
                     Some("tool_call_start") => {
-                        if let Some(item) = ev.item.as_ref()
-                            && item.get("type").and_then(Value::as_str) == Some("function_call")
+                        if let Some((item_id, call_id, name, init_args)) =
+                            ev.item.as_ref().and_then(parse_function_call_start)
                         {
-                            let item_id = item
-                                .get("id")
-                                .and_then(Value::as_str)
-                                .unwrap_or("")
-                                .to_string();
-                            let call_id = item
-                                .get("call_id")
-                                .and_then(Value::as_str)
-                                .unwrap_or(&item_id)
-                                .to_string();
-                            let name = item
-                                .get("name")
-                                .and_then(Value::as_str)
-                                .unwrap_or("")
-                                .to_string();
-                            let init_args = item
-                                .get("arguments")
-                                .and_then(Value::as_str)
-                                .unwrap_or("")
-                                .to_string();
                             let idx = next_tool_index;
                             next_tool_index += 1;
                             if !item_id.is_empty() {
@@ -792,23 +730,13 @@ fn async_stream_from_task(
                     if ev.usage.is_some() {
                         let _ = tx.send(StreamEvent::Usage(map_usage(ev.usage.as_ref())));
                     }
-                    let stop = if !final_calls.is_empty() {
-                        StopReason::ToolUse
-                    } else if ev.status.as_ref().and_then(Value::as_str) == Some("incomplete") {
-                        StopReason::MaxTokens
-                    } else {
-                        StopReason::EndTurn
-                    };
+                    let stop = oasp_stop_reason(!final_calls.is_empty(), ev.status.as_ref());
                     let _ = tx.send(StreamEvent::Done(stop));
                     break;
                 }
                 "task.failed" | "task.cancelled" | "task.deadline_missed" => {
                     finished = true;
-                    let msg = ev
-                        .message
-                        .or(ev.reason)
-                        .unwrap_or_else(|| format!("OASP task ended with {}", ev.event_type));
-                    let _ = tx.send(StreamEvent::Error(msg));
+                    let _ = tx.send(StreamEvent::Error(oasp_terminal_error_msg(&ev)));
                     break;
                 }
                 _ => {}
@@ -821,6 +749,49 @@ fn async_stream_from_task(
         }
     });
     tokio_stream_from_rx(rx)
+}
+
+fn parse_function_call_start(item: &Value) -> Option<(String, String, String, String)> {
+    (item.get("type").and_then(Value::as_str) == Some("function_call")).then(|| {
+        let item_id = item
+            .get("id")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let call_id = item
+            .get("call_id")
+            .and_then(Value::as_str)
+            .unwrap_or(&item_id)
+            .to_string();
+        let name = item
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let args = item
+            .get("arguments")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        (item_id, call_id, name, args)
+    })
+}
+
+fn oasp_stop_reason(has_tool_calls: bool, status: Option<&Value>) -> StopReason {
+    if has_tool_calls {
+        StopReason::ToolUse
+    } else if status.and_then(Value::as_str) == Some("incomplete") {
+        StopReason::MaxTokens
+    } else {
+        StopReason::EndTurn
+    }
+}
+
+fn oasp_terminal_error_msg(ev: &TaskEvent) -> String {
+    ev.message
+        .clone()
+        .or_else(|| ev.reason.clone())
+        .unwrap_or_else(|| format!("OASP task ended with {}", ev.event_type))
 }
 
 fn tokio_stream_from_rx(
