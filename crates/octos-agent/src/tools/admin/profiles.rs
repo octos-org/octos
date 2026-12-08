@@ -6,19 +6,19 @@ use async_trait::async_trait;
 use eyre::Result;
 use serde::Deserialize;
 
-use super::{AdminApiContext, ProfileIdInput, Tool, ToolResult, gateway_status};
+use super::{
+    AdminApiContext, ProfileIdInput, Tool, ToolResult, admin_tool_struct, gateway_status,
+    json_bool, json_str, parse_input, pretty_json_result, profile_id_schema,
+};
+
+admin_tool_struct!(
+    pub(crate) ListProfilesTool,
+    pub(crate) ProfileStatusTool,
+    pub(crate) EnableProfileTool,
+    pub(crate) UpdateProfileTool,
+);
 
 // ── admin_list_profiles ────────────────────────────────────────────────
-
-pub(crate) struct ListProfilesTool {
-    ctx: Arc<AdminApiContext>,
-}
-
-impl ListProfilesTool {
-    pub fn new(ctx: Arc<AdminApiContext>) -> Self {
-        Self { ctx }
-    }
-}
 
 #[derive(Deserialize, Default)]
 struct ListProfilesInput {
@@ -58,9 +58,9 @@ impl Tool for ListProfilesTool {
 
                 let mut lines = Vec::new();
                 for p in &profiles {
-                    let name = p.get("name").and_then(|v| v.as_str()).unwrap_or("?");
-                    let id = p.get("id").and_then(|v| v.as_str()).unwrap_or("?");
-                    let enabled = p.get("enabled").and_then(|v| v.as_bool()).unwrap_or(false);
+                    let name = json_str(p, "name", "?");
+                    let id = json_str(p, "id", "?");
+                    let enabled = json_bool(p, "enabled");
                     let (running, pid, uptime) = gateway_status(p);
 
                     // Apply filter
@@ -74,16 +74,9 @@ impl Tool for ListProfilesTool {
 
                     let state = if running { "RUNNING" } else { "STOPPED" };
                     let en = if enabled { "enabled" } else { "disabled" };
-                    let provider = p
-                        .get("config")
-                        .and_then(|c| c.get("provider"))
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("-");
-                    let model = p
-                        .get("config")
-                        .and_then(|c| c.get("model"))
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("-");
+                    let cfg = p.get("config").unwrap_or(&serde_json::Value::Null);
+                    let provider = json_str(cfg, "provider", "-");
+                    let model = json_str(cfg, "model", "-");
 
                     lines.push(format!(
                         "- **{name}** ({id}) [{state}] {pid} {uptime} ({en}) provider={provider} model={model}"
@@ -107,16 +100,6 @@ impl Tool for ListProfilesTool {
 
 // ── admin_profile_status ───────────────────────────────────────────────
 
-pub(crate) struct ProfileStatusTool {
-    ctx: Arc<AdminApiContext>,
-}
-
-impl ProfileStatusTool {
-    pub fn new(ctx: Arc<AdminApiContext>) -> Self {
-        Self { ctx }
-    }
-}
-
 #[async_trait]
 impl Tool for ProfileStatusTool {
     fn name(&self) -> &str {
@@ -126,30 +109,19 @@ impl Tool for ProfileStatusTool {
         "Get detailed status for a single profile: PID, uptime, channels, provider, model, enabled."
     }
     fn input_schema(&self) -> serde_json::Value {
-        serde_json::json!({
-            "type": "object",
-            "properties": {
-                "profile_id": { "type": "string", "description": "Profile ID" }
-            },
-            "required": ["profile_id"]
-        })
+        profile_id_schema("Profile ID")
     }
     async fn execute(&self, args: &serde_json::Value) -> Result<ToolResult> {
-        let input: ProfileIdInput =
-            serde_json::from_value(args.clone()).map_err(|e| eyre::eyre!("invalid input: {e}"))?;
-
-        match self
+        let input: ProfileIdInput = parse_input(args)?;
+        let res = self
             .ctx
             .get(&format!("/api/admin/profiles/{}", input.profile_id))
-            .await
-        {
-            Ok(profile) => Ok(ToolResult::ok(
-                serde_json::to_string_pretty(&profile).unwrap_or_else(|_| "{}".into()),
-            )),
-            Err(e) => Ok(ToolResult::fail(format!(
-                "Failed to get profile status: {e}"
-            ))),
-        }
+            .await;
+        Ok(pretty_json_result(
+            res,
+            "Failed to get profile status",
+            "{}",
+        ))
     }
 }
 
@@ -207,24 +179,14 @@ impl Tool for ProfileActionTool {
         self.description
     }
     fn input_schema(&self) -> serde_json::Value {
-        serde_json::json!({
-            "type": "object",
-            "properties": {
-                "profile_id": { "type": "string", "description": format!("Profile ID to {}", self.action) }
-            },
-            "required": ["profile_id"]
-        })
+        profile_id_schema(&format!("Profile ID to {}", self.action))
     }
     async fn execute(&self, args: &serde_json::Value) -> Result<ToolResult> {
-        let input: ProfileIdInput =
-            serde_json::from_value(args.clone()).map_err(|e| eyre::eyre!("invalid input: {e}"))?;
+        let input: ProfileIdInput = parse_input(args)?;
         let path = format!("/api/admin/profiles/{}/{}", input.profile_id, self.action);
         match self.ctx.post(&path, None).await {
             Ok(resp) => {
-                let msg = resp
-                    .get("message")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or(self.done);
+                let msg = json_str(&resp, "message", self.done);
                 Ok(ToolResult::ok(format!(
                     "Gateway '{}': {msg}",
                     input.profile_id
@@ -239,16 +201,6 @@ impl Tool for ProfileActionTool {
 }
 
 // ── admin_enable_profile ───────────────────────────────────────────────
-
-pub(crate) struct EnableProfileTool {
-    ctx: Arc<AdminApiContext>,
-}
-
-impl EnableProfileTool {
-    pub fn new(ctx: Arc<AdminApiContext>) -> Self {
-        Self { ctx }
-    }
-}
 
 #[derive(Deserialize)]
 struct EnableInput {
@@ -275,8 +227,7 @@ impl Tool for EnableProfileTool {
         })
     }
     async fn execute(&self, args: &serde_json::Value) -> Result<ToolResult> {
-        let input: EnableInput =
-            serde_json::from_value(args.clone()).map_err(|e| eyre::eyre!("invalid input: {e}"))?;
+        let input: EnableInput = parse_input(args)?;
 
         let body = serde_json::json!({ "enabled": input.enabled });
         match self
@@ -300,16 +251,6 @@ impl Tool for EnableProfileTool {
 }
 
 // ── admin_update_profile ──────────────────────────────────────────────
-
-pub(crate) struct UpdateProfileTool {
-    ctx: Arc<AdminApiContext>,
-}
-
-impl UpdateProfileTool {
-    pub fn new(ctx: Arc<AdminApiContext>) -> Self {
-        Self { ctx }
-    }
-}
 
 #[derive(Deserialize)]
 struct UpdateProfileInput {
@@ -393,8 +334,7 @@ impl Tool for UpdateProfileTool {
         })
     }
     async fn execute(&self, args: &serde_json::Value) -> Result<ToolResult> {
-        let input: UpdateProfileInput =
-            serde_json::from_value(args.clone()).map_err(|e| eyre::eyre!("invalid input: {e}"))?;
+        let input: UpdateProfileInput = parse_input(args)?;
 
         // Auto-detect provider from model name when provider is not explicitly set
         let provider = input.provider.clone().or_else(|| {
@@ -405,46 +345,46 @@ impl Tool for UpdateProfileTool {
                 .map(String::from)
         });
 
-        // Build the update body with only specified fields
+        // Build the update body and change summary in a single pass
         let mut body = serde_json::Map::new();
         let mut config = serde_json::Map::new();
         let mut gateway = serde_json::Map::new();
+        let mut changes = Vec::new();
 
-        if let Some(ref name) = input.name {
-            body.insert("name".into(), serde_json::json!(name));
+        macro_rules! set_field {
+            ($map:expr, $key:literal, $opt:expr, show) => {
+                if let Some(ref v) = $opt {
+                    $map.insert($key.into(), serde_json::json!(v));
+                    changes.push(format!("{}={v}", $key));
+                }
+            };
+            ($map:expr, $key:literal, $opt:expr, mask $tag:literal) => {
+                if let Some(ref v) = $opt {
+                    $map.insert($key.into(), serde_json::json!(v));
+                    changes.push(format!("{}={}", $key, $tag));
+                }
+            };
         }
-        if let Some(enabled) = input.enabled {
-            body.insert("enabled".into(), serde_json::json!(enabled));
-        }
-        if let Some(ref provider) = provider {
-            config.insert("provider".into(), serde_json::json!(provider));
-        }
-        if let Some(ref model) = input.model {
-            config.insert("model".into(), serde_json::json!(model));
-        }
-        if let Some(ref base_url) = input.base_url {
-            config.insert("base_url".into(), serde_json::json!(base_url));
-        }
-        if let Some(ref api_key_env) = input.api_key_env {
-            config.insert("api_key_env".into(), serde_json::json!(api_key_env));
-        }
-        if let Some(ref sp) = input.system_prompt {
-            gateway.insert("system_prompt".into(), serde_json::json!(sp));
-        }
-        if let Some(mi) = input.max_iterations {
-            gateway.insert("max_iterations".into(), serde_json::json!(mi));
-        }
-        if let Some(mh) = input.max_history {
-            gateway.insert("max_history".into(), serde_json::json!(mh));
-        }
+
+        set_field!(config, "provider", provider, show);
+        set_field!(config, "model", input.model, show);
+        set_field!(body, "name", input.name, show);
+        set_field!(body, "enabled", input.enabled, show);
+        set_field!(gateway, "system_prompt", input.system_prompt, mask "<updated>");
+        set_field!(gateway, "max_iterations", input.max_iterations, show);
+        set_field!(gateway, "max_history", input.max_history, show);
+        set_field!(config, "base_url", input.base_url, mask "<updated>");
+        set_field!(config, "api_key_env", input.api_key_env, mask "<updated>");
         if let Some(ref email) = input.email {
             config.insert("email".into(), email.clone());
+            changes.push("email=<configured>".into());
         }
         if let Some(ref env_vars) = input.env_vars {
             config.insert(
                 "env_vars".into(),
                 serde_json::Value::Object(env_vars.clone()),
             );
+            changes.push("env_vars=<updated>".into());
         }
         if !gateway.is_empty() {
             config.insert("gateway".into(), serde_json::Value::Object(gateway));
@@ -454,13 +394,9 @@ impl Tool for UpdateProfileTool {
         }
 
         if body.is_empty() {
-            return Ok(ToolResult {
-                output:
-                    "No fields to update. Specify at least one field (provider, model, name, etc.)."
-                        .into(),
-                success: false,
-                ..Default::default()
-            });
+            return Ok(ToolResult::fail(
+                "No fields to update. Specify at least one field (provider, model, name, etc.).",
+            ));
         }
 
         let body_value = serde_json::Value::Object(body);
@@ -473,41 +409,6 @@ impl Tool for UpdateProfileTool {
             .await
         {
             Ok(_) => {
-                let mut changes: Vec<String> = Vec::new();
-                if let Some(ref p) = provider {
-                    changes.push(format!("provider={p}"));
-                }
-                if let Some(ref m) = input.model {
-                    changes.push(format!("model={m}"));
-                }
-                if let Some(ref n) = input.name {
-                    changes.push(format!("name={n}"));
-                }
-                if let Some(enabled) = input.enabled {
-                    changes.push(format!("enabled={enabled}"));
-                }
-                if input.system_prompt.is_some() {
-                    changes.push("system_prompt=<updated>".into());
-                }
-                if let Some(mi) = input.max_iterations {
-                    changes.push(format!("max_iterations={mi}"));
-                }
-                if let Some(mh) = input.max_history {
-                    changes.push(format!("max_history={mh}"));
-                }
-                if input.base_url.is_some() {
-                    changes.push("base_url=<updated>".into());
-                }
-                if input.api_key_env.is_some() {
-                    changes.push("api_key_env=<updated>".into());
-                }
-                if input.email.is_some() {
-                    changes.push("email=<configured>".into());
-                }
-                if input.env_vars.is_some() {
-                    changes.push("env_vars=<updated>".into());
-                }
-
                 let mut msg = format!(
                     "Profile '{}' updated: {}",
                     input.profile_id,

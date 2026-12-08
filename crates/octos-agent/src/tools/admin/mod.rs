@@ -77,14 +77,71 @@ impl AdminApiContext {
 
 // ── Shared helpers ──────────────────────────────────────────────────
 
+macro_rules! admin_tool_struct {
+    ($($vis:vis $name:ident),+ $(,)?) => {
+        $(
+            $vis struct $name {
+                ctx: std::sync::Arc<crate::tools::admin::AdminApiContext>,
+            }
+
+            impl $name {
+                pub fn new(ctx: std::sync::Arc<crate::tools::admin::AdminApiContext>) -> Self {
+                    Self { ctx }
+                }
+            }
+        )+
+    };
+}
+pub(crate) use admin_tool_struct;
+
+pub(crate) fn parse_input<T: serde::de::DeserializeOwned>(args: &serde_json::Value) -> Result<T> {
+    serde_json::from_value(args.clone()).map_err(|e| eyre::eyre!("invalid input: {e}"))
+}
+
+pub(crate) fn profile_id_schema(desc: &str) -> serde_json::Value {
+    serde_json::json!({
+        "type": "object",
+        "properties": {
+            "profile_id": { "type": "string", "description": desc }
+        },
+        "required": ["profile_id"]
+    })
+}
+
+pub(crate) fn empty_schema() -> serde_json::Value {
+    serde_json::json!({ "type": "object", "properties": {} })
+}
+
+pub(crate) fn pretty_json_result(
+    res: Result<serde_json::Value>,
+    err_ctx: &str,
+    empty_fallback: &str,
+) -> ToolResult {
+    match res {
+        Ok(resp) => ToolResult::ok(
+            serde_json::to_string_pretty(&resp).unwrap_or_else(|_| empty_fallback.into()),
+        ),
+        Err(e) => ToolResult::fail(format!("{err_ctx}: {e}")),
+    }
+}
+
+pub(crate) fn json_str<'a>(v: &'a serde_json::Value, key: &str, default: &'a str) -> &'a str {
+    v.get(key).and_then(|v| v.as_str()).unwrap_or(default)
+}
+
+pub(crate) fn json_u64(v: &serde_json::Value, key: &str) -> u64 {
+    v.get(key).and_then(|v| v.as_u64()).unwrap_or(0)
+}
+
+pub(crate) fn json_bool(v: &serde_json::Value, key: &str) -> bool {
+    v.get(key).and_then(|v| v.as_bool()).unwrap_or(false)
+}
+
 /// `(running, "PID <n>", "<uptime>")` from an admin API item's `status`
 /// object; missing fields read as stopped / empty.
 pub(crate) fn gateway_status(item: &serde_json::Value) -> (bool, String, String) {
     let status = item.get("status").unwrap_or(&serde_json::Value::Null);
-    let running = status
-        .get("running")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
+    let running = json_bool(status, "running");
     let pid = status
         .get("pid")
         .and_then(|v| v.as_u64())
