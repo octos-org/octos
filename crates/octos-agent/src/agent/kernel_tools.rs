@@ -82,6 +82,7 @@ impl Agent {
                 seen: 0,
                 reminded: false,
                 empty_replies: 0,
+                last_reply: None,
             }),
         });
         let mut kernel = octos_kernel::Agent::new(Arc::new(AgentModel(steps.clone())));
@@ -106,6 +107,22 @@ impl Agent {
         };
         let done = steps.state.into_inner();
         let usage = done.turn.total_usage().clone();
+        let failed = matches!(
+            (&done.stop, &out.error),
+            (Some(Stop::Fail(_)), _) | (None, Some(_))
+        );
+        // One cost update per turn, for the reply that ended it.
+        if let Some((usage, provider_index, cost)) = done.last_reply.filter(|_| !failed) {
+            let reply = ChatResponse {
+                content: None,
+                reasoning_content: None,
+                tool_calls: Vec::new(),
+                stop_reason: StopReason::EndTurn,
+                usage,
+                provider_index,
+            };
+            self.emit_cost_update(&done.turn, &reply, cost);
+        }
         // A stop the adapter asked for ends the kernel run with an error of
         // its own making; the stop says how the turn really ended.
         let mut cut_off = None;
@@ -229,6 +246,9 @@ struct StepState {
     reminded: bool,
     /// Replies cut off at the output limit with nothing in them, so far.
     empty_replies: usize,
+    /// Usage, provider and cost of the latest model reply, for the cost
+    /// update sent once when the turn ends.
+    last_reply: Option<(octos_llm::TokenUsage, Option<usize>, Option<f64>)>,
 }
 
 /// Why the turn ends before the model stops asking for tools.
@@ -287,6 +307,7 @@ impl Model for AgentModel<'_> {
             if !agent.try_budget_grace_call(&stop, &mut state.turn, &mut state.retry, at) {
                 state.turn.record_budget_stop(&stop);
                 state.stop = Some(Stop::Reply(stop.message()));
+                state.last_reply = None;
                 eyre::bail!("the turn is out of budget");
             }
             state
@@ -362,7 +383,7 @@ impl Model for AgentModel<'_> {
         state
             .turn
             .record_llm_usage(&response.usage, steps.tracker, cost);
-        agent.emit_cost_update(&state.turn, &response, cost);
+        state.last_reply = Some((response.usage.clone(), response.provider_index, cost));
         if let Some(message) = last_call {
             // The last call's text is the answer; it cannot ask for tools.
             response.stop_reason = StopReason::EndTurn;
