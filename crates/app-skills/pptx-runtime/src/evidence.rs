@@ -24,7 +24,8 @@ pub(crate) fn init_workflow_policy(ctx: &Context, r: &Value, resume: bool) -> Re
             BOOK,
             ".octos/continuation-state.json",
             ".octos/iteration-evidence.json",
-            crate::review_routes::PLAN_PATH
+            crate::review_routes::PLAN_PATH,
+            crate::qa::HISTORY
         ]
         .iter()
         .all(|p| (resume
@@ -33,7 +34,7 @@ pub(crate) fn init_workflow_policy(ctx: &Context, r: &Value, resume: bool) -> Re
                 ".octos/iteration-evidence.json" | crate::review_routes::PLAN_PATH
             ))
             || ctx.path(p).is_ok_and(|p| !p.exists())),
-        "preserve existing task policy/history; use evidence_retarget for delivery path changes, never reinitialize to reset history"
+        "preserve existing task policy/history; never reinitialize to reset history"
     );
     let task = string(r, "task_id")?;
     let owner = match ctx.continuation_owner.as_deref() {

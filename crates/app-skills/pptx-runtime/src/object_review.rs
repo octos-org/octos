@@ -343,7 +343,7 @@ pub fn submit(ctx: &Context, request: &Value) -> Result<Value> {
     Ok(
         json!({"review":ctx.binding(path)?,"observations":ctx.binding(observation_path)?,
         "object_coverage":assessment.summary,"comparison_coverage":comparisons.summary,"quality_approved":false,
-        "note":"Only metadata was bound. Visual observations are unchanged; missing checks remain unknown. Submit this file through evidence_record for the existing complete QA gates."}),
+        "note":"Only metadata was bound. Visual observations are unchanged; missing checks remain unknown. Run check on the same cycle for the native QA findings."}),
     )
 }
 
