@@ -117,6 +117,8 @@ fn accept_or_log_keyed(
         }
         Ok(r) => {
             let is_empty = if prefix_empty_check {
+                // Match the "no results" line at the start only: a query or snippet can
+                // contain the same words.
                 r.output.starts_with("No results found for:")
             } else {
                 r.output.contains("No results found")
@@ -722,30 +724,35 @@ impl Tool for WebSearchTool {
         // 5. Keenable
         // 6. Perplexity Sonar (AI-synthesized, most expensive — fallback only)
         // Then, only with OCTOS_ALLOW_SERP_SCRAPE=1: DuckDuckGo HTML, Bing CDP.
+        // Tavily (AI-optimized search — best for recent/niche topics)
         if let Some(api_key) = self.provider_key("tavily", "TAVILY_API_KEY") {
             let result = self.tavily_search(&input.query, count, &api_key).await;
             if let Some(ok) = accept_or_log_keyed("tavily", &input.query, result, false, false) {
                 return ok;
             }
         }
+        // Exa (neural search — best for niche/recent topics)
         if let Ok(api_key) = std::env::var("EXA_API_KEY") {
             let result = self.exa_search(&input.query, count, &api_key).await;
             if let Some(ok) = accept_or_log_keyed("exa", &input.query, result, false, false) {
                 return ok;
             }
         }
+        // Brave Search
         if let Some(api_key) = self.provider_key("brave", "BRAVE_API_KEY") {
             let result = self.brave_search(&input.query, count, &api_key).await;
             if let Some(ok) = accept_or_log_keyed("brave", &input.query, result, false, false) {
                 return ok;
             }
         }
+        // You.com
         if let Some(api_key) = self.provider_key("you", "YDC_API_KEY") {
             let result = self.you_search(&input.query, count, &api_key).await;
             if let Some(ok) = accept_or_log_keyed("you.com", &input.query, result, false, false) {
                 return ok;
             }
         }
+        // Keenable
         // An empty `KEENABLE_API_KEY=` counts as unset. A bare-URL query is skipped: Keenable
         // would fetch that page instead of searching.
         if let Some(api_key) = self
@@ -758,6 +765,12 @@ impl Tool for WebSearchTool {
                 return ok;
             }
         }
+        // Perplexity Sonar as last resort (AI-synthesized, costs money).
+        // M8.10-B: previously this branch returned UNCONDITIONALLY, so a quota
+        // error from Perplexity surfaced directly to the LLM (issue #575
+        // problem B). Now we mirror the structure of every other provider:
+        // success → return; quota → log + fall through to DDG fallback;
+        // other failure → log + fall through.
         if let Some(api_key) = self.provider_key("perplexity", "PERPLEXITY_API_KEY") {
             let result = self.perplexity_search(&input.query, &api_key).await;
             if let Some(ok) = accept_or_log_keyed("perplexity", &input.query, result, false, false)
@@ -783,6 +796,8 @@ impl Tool for WebSearchTool {
         // Chrome this is a fast, clean miss (see `browser_cdp_search`).
         #[cfg(feature = "browser")]
         if legacy_serp {
+            // Bound a touch above the per-action browser default headroom so
+            // launch + Bing nav fit, but a wedged Chrome can't block forever.
             let cdp = self
                 .browser_cdp_search(&input.query, count, Duration::from_secs(45))
                 .await;

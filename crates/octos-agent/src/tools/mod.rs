@@ -1554,6 +1554,11 @@ pub(crate) fn is_symlink_error(e: &std::io::Error) -> bool {
     }
 }
 
+/// Open a file, atomically rejecting symlinks (O_NOFOLLOW on Unix).
+///
+/// SECURITY: every no-follow read AND write MUST open through this helper so
+/// the `O_NOFOLLOW` flag (and the non-Unix symlink rejection) can never drift
+/// between [`read_no_follow`] and the armed/checked paths.
 fn open_no_follow(
     path: &Path,
     configure: impl FnOnce(&mut std::fs::OpenOptions),
@@ -1579,6 +1584,19 @@ fn open_no_follow(
 
 fn read_fd_text_or_pdf(file: &mut std::fs::File) -> std::io::Result<(String, bool)> {
     use std::io::{Read, Seek, SeekFrom};
+    // Peek the first 5 bytes to detect a PDF (`%PDF-`). PDF content is
+    // binary so `read_to_string` would fail with a UTF-8 error — for
+    // those we route through `pdf-extract` to recover plain text. Pinned
+    // by the mini5 invoice upload regression (2026-05-12).
+    //
+    // Both branches read the REST from the SAME O_NOFOLLOW file
+    // descriptor (seek back to 0), never by re-opening the path. The
+    // previous PDF branch did `std::fs::read(&path)`, which follows
+    // symlinks and does no symlink re-check — a leaf swapped between the
+    // O_NOFOLLOW open (time-of-check) and that read (time-of-use) was
+    // followed, so an attacker could redirect the read to `/etc/passwd`
+    // or any file and feed its contents to the LLM. Reading from the
+    // held fd binds every byte to the inode we already validated.
     let mut magic = [0u8; 5];
     let n = file.read(&mut magic)?;
     file.seek(SeekFrom::Start(0))?;
@@ -1617,17 +1635,29 @@ pub async fn read_no_follow(path: &Path) -> std::io::Result<String> {
 
 /// The descriptor-derived facts an armed windowed read needs beyond the bytes.
 pub(crate) struct ReadMeta {
+    /// [`crate::tools::read_window::ViewEpoch`] taken from the SAME descriptor
+    /// the bytes came from — not a separate path stat — so it describes the
+    /// exact inode whose bytes were shown (#2193 R4, read-side TOCTOU).
+    /// `None` only if the descriptor's metadata was unavailable, which never
+    /// authorizes a write.
     pub epoch: Option<crate::tools::read_window::ViewEpoch>,
+    /// The returned content is a DECODE of the on-disk bytes (PDF text
+    /// extraction), not the bytes themselves — so a whole-file rewrite
+    /// reconstructed from it can never be faithful, and the view must never be
+    /// allowed to reach COMPLETE (#2193 R4, PDF false-COMPLETE).
     pub transformed: bool,
 }
 
 /// Like [`read_no_follow`] but also returns the [`ReadMeta`] the armed
-/// windowed-read ledger needs.
+/// windowed-read ledger needs. Kept as a distinct entry point so the many
+/// non-armed `read_no_follow` callers pay nothing for the extra `fstat`.
 pub(crate) async fn read_no_follow_with_meta(path: &Path) -> std::io::Result<(String, ReadMeta)> {
     read_with_meta(path, None).await
 }
 
-/// Open every component relative to the already bound workspace.
+/// Open every component relative to the already bound workspace. A sibling
+/// shell may replace directories concurrently, so checking a canonical path
+/// before a leaf-only O_NOFOLLOW open is insufficient.
 pub(crate) async fn read_confined_with_meta(
     root: &Path,
     path: &Path,
@@ -1676,6 +1706,8 @@ async fn read_with_meta(path: &Path, root: Option<&Path>) -> std::io::Result<(St
                 "file exceeds read limit",
             ));
         }
+        // fstat the DESCRIPTOR (not a re-resolution of the path): binds the
+        // epoch to the exact inode these bytes are read from.
         let epoch = file
             .metadata()
             .ok()
@@ -1710,6 +1742,8 @@ fn check_not_git_internal(path: &Path) -> std::io::Result<()> {
 }
 
 /// Write content to a file, atomically rejecting symlinks via O_NOFOLLOW on Unix.
+///
+/// Eliminates the TOCTOU race between `reject_symlink` and `tokio::fs::write`.
 pub async fn write_no_follow(path: &Path, content: &[u8]) -> std::io::Result<()> {
     check_not_git_internal(path)?;
     let path = path.to_owned();
@@ -1728,14 +1762,29 @@ pub async fn write_no_follow(path: &Path, content: &[u8]) -> std::io::Result<()>
 /// Outcome of an epoch-bound overwrite ([`write_no_follow_checked`]).
 #[derive(Debug)]
 pub(crate) enum CheckedWrite {
+    /// The opened descriptor matched the authorizing epoch and was truncated
+    /// and rewritten.
     Written,
+    /// The opened descriptor's epoch (mtime/size/ctime/inode) no longer
+    /// matched what authorized the write — nothing was written.
     EpochChanged {
+        /// The descriptor's actual epoch at open time.
         found: crate::tools::read_window::ViewEpoch,
     },
 }
 
 /// Overwrite an EXISTING file, but only if the descriptor we open still
 /// matches `expected` (#1638 R1 — TOCTOU).
+///
+/// The armed write guard authorizes an overwrite against a *stat of the path*.
+/// A plain `write_no_follow` then opens the path AGAIN and truncates whatever
+/// it resolves to — so an external replacement in that narrow authorize→open
+/// window is silently clobbered. This binds the authorization to the exact
+/// opened inode: it opens WITHOUT `O_TRUNC`, `fstat`s the descriptor, and only
+/// truncates + writes when that descriptor's `(mtime, size)` still equals the
+/// epoch that authorized the write. `O_NOFOLLOW` still rejects a symlink swap;
+/// operating on the validated descriptor (not a re-resolved path) closes the
+/// race even against a same-name inode swap after validation.
 pub(crate) async fn write_no_follow_checked(
     path: &Path,
     content: &[u8],
@@ -1747,14 +1796,20 @@ pub(crate) async fn write_no_follow_checked(
     spawn_file_write(move || {
         use std::io::Write;
         let mut file = open_no_follow(&path, |o| {
+            // No create, no truncate — we must inspect the descriptor before
+            // destroying its contents.
             o.write(true);
         })?;
+        // fstat the DESCRIPTOR itself (not a re-resolution of the path). The
+        // epoch binds mtime/size/ctime/inode, so a same-size replacement that
+        // forged mtime is caught by the ctime (or inode) mismatch.
         let meta = file.metadata()?;
         let found = crate::tools::read_window::ViewEpoch::from_metadata(&meta)
             .ok_or_else(|| std::io::Error::other("descriptor metadata unavailable"))?;
         if found != expected {
             return Ok(CheckedWrite::EpochChanged { found });
         }
+        // The validated descriptor is the one we truncate and rewrite.
         file.set_len(0)?;
         file.write_all(&content)?;
         Ok(CheckedWrite::Written)

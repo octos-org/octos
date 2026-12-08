@@ -2226,6 +2226,21 @@ impl TaskSupervisor {
         }
     }
 
+    // Count LIVE children only. `tasks` is never pruned, so an
+    // unfiltered count is the session's lifetime total — a
+    // long-lived session that merely completed `cap` tasks over
+    // its life would trip the cap, poison the key forever, and
+    // force-fail its active work. The cap's job is to bound
+    // runaway CONCURRENT fan-out; terminal children are done and
+    // hold no resources this cap protects.
+    //
+    // "Live" is status-active OR worker-still-running (codex P2):
+    // `cancel` flips the STATUS to Cancelled immediately, but the
+    // detached worker keeps executing until it observes the token
+    // — status alone would let a spawn→cancel-all→spawn cycle run
+    // 2× the cap concurrently. The process-global live-set
+    // (armed by `TaskTerminalGuard::new`, cleared on its Drop at
+    // every worker exit path) tracks actual worker liveness.
     fn count_live_children(
         tasks: &HashMap<String, BackgroundTask>,
         parent_session_key: &str,
@@ -2253,6 +2268,9 @@ impl TaskSupervisor {
             if !mutate(task) {
                 return;
             }
+            // Stamp updated_at so reconnect hydration / dashboards see
+            // the projection update even when no lifecycle transition
+            // fires.
             task.updated_at = Utc::now();
             task.clone()
         };
@@ -2533,12 +2551,18 @@ impl TaskSupervisor {
         if let Some(parent_session_key) = session_key {
             let cap = max_children_per_parent();
 
+            // Fast path: a previously-poisoned parent stays poisoned for the
+            // lifetime of the supervisor so the runaway loop's downstream
+            // registers see the rejection without re-counting.
             let already_poisoned = self
                 .poisoned_parents
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .contains(parent_session_key);
             if already_poisoned {
+                // Diagnostic count for the error payload — live children
+                // (status-active OR worker-still-running), matching the
+                // semantics of the gating count below.
                 let count = Self::count_live_children(
                     &self.tasks.lock().unwrap_or_else(|e| e.into_inner()),
                     parent_session_key,
@@ -2558,6 +2582,15 @@ impl TaskSupervisor {
                 return Err(error);
             }
 
+            // Codex P2 follow-up #2: combine the per-session cap query
+            // AND the parent-terminal recheck under the SAME `tasks`
+            // lock acquisition. If the parent has flipped to terminal
+            // since the pre-cap check, return `ParentTerminal` instead
+            // of triggering the cap path's side effects (poisoning the
+            // session, force-failing every active sibling). The
+            // recheck is gated on `parent_terminal_check_tool_call_id`
+            // so non-pipeline callers (e.g. spawn_only register paths)
+            // continue to hit the cap path as before.
             let (current_count, parent_terminal_status) = {
                 let tasks = self.tasks.lock().unwrap_or_else(|e| e.into_inner());
                 let count = Self::count_live_children(&tasks, parent_session_key);
@@ -2772,6 +2805,12 @@ impl TaskSupervisor {
         artifact_count: Option<u32>,
         runtime_policy_stamp: Option<Value>,
     ) {
+        // Codex P2 fix: also persist + notify + emit_progress so the
+        // reconnect-hydration and `task/updated` subscribers actually
+        // observe the new metadata. Without this the projection fields
+        // sit in-memory until some unrelated state change fires the
+        // callbacks. Mirror the persist/notify/emit pattern used by
+        // mark_running / mark_completed / cancel.
         self.update_task_and_notify(task_id, true, |task| {
             let mut changed = false;
             if source.is_some() {
@@ -2798,6 +2837,14 @@ impl TaskSupervisor {
         });
     }
 
+    /// #1707 round 5 codex round 2 (board item #13 round 2) — stamp the
+    /// MASTER session's workspace root onto an already-registered task.
+    /// Same post-registration shape as [`Self::set_m13b_projection`]:
+    /// keeps every `register_*` signature unchanged (octos-agent stays
+    /// additive) while letting the registration site record the purge-side
+    /// workspace value the background-task mirror derives `cwd` from. A
+    /// `None` / empty value is ignored — the task keeps any existing stamp
+    /// (and the legacy `output_files` derivation stays the fallback).
     pub fn set_workspace_root(&self, task_id: &str, workspace_root: Option<&str>) {
         let Some(workspace_root) = workspace_root.filter(|value| !value.is_empty()) else {
             return;
@@ -3042,6 +3089,18 @@ impl TaskSupervisor {
     /// on state transitions, and the subsequent `mark_completed`/`mark_failed`
     /// snapshot (same lock domain) carries the field to persistence again.
     pub fn record_final_output(&self, task_id: &str, output: &str) {
+        // #1723: `record_final_output` runs AFTER `mark_completed` (the
+        // content isn't assembled until the child's turn ends), so the
+        // terminal `on_change` → `upsert_background_task_agent` mirror that
+        // copies `final_output` → the roster agent's readable output already
+        // fired while `final_output` was still `None` — leaving the agent
+        // view empty despite a captured result. Fire `on_change` again now
+        // that `final_output` is set so the mirror (idempotent
+        // `set_agent_output_if_empty`) runs with it present and re-emits an
+        // `agent/updated` carrying the output. Without this the TUI agent
+        // view / `/ps` detail shows "no output" for a completed child.
+        // (`update_task_and_notify` persists + fires `notify_change`; no
+        // progress emit, matching the pre-refactor behaviour.)
         self.update_task_and_notify(task_id, false, |task| {
             task.final_output = Some(octos_core::truncated_utf8(
                 output,

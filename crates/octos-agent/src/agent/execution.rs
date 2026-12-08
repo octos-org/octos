@@ -80,22 +80,6 @@ use crate::workspace_contract::{
     SpawnTaskContractResult, enforce_spawn_task_contract_with_args_and_output_and_context,
 };
 
-struct BgTeardownGuard<F: FnOnce()>(Option<F>);
-
-impl<F: FnOnce()> BgTeardownGuard<F> {
-    fn new(on_drop: F) -> Self {
-        Self(Some(on_drop))
-    }
-}
-
-impl<F: FnOnce()> Drop for BgTeardownGuard<F> {
-    fn drop(&mut self) {
-        if let Some(f) = self.0.take() {
-            f();
-        }
-    }
-}
-
 /// Per-tool-call result returned from the in-process dispatcher. Kept as a
 /// tuple so the aggregation path can reuse today's `futures::join_all` style
 /// fan-in without an intermediate struct.
@@ -1044,43 +1028,93 @@ impl Agent {
                 let bg_agent_definitions = agent_definitions.clone();
                 let bg_file_state_cache = file_state_cache.clone();
                 let bg_permissions = permissions.clone();
+                // M8.7 (item 4): clone the optional router/generator so
+                // the background branch can mark_terminal on completion
+                // and stop the watcher when the task is done.
                 let bg_output_router = subagent_output_router.clone();
                 let bg_summary_generator = subagent_summary_generator.clone();
+                // M8 parity (W1.A1/A4): clone the optional router/generator/
+                // supervisor/cost-accountant so the make_ctx closure below
+                // can thread them onto every sub-agent that runs in the
+                // spawn_only branch (pipelines, recursive spawns).
+                let bg_subagent_output_router = subagent_output_router.clone();
+                let bg_subagent_summary_generator = subagent_summary_generator.clone();
                 let bg_task_supervisor = Some(bg_supervisor.clone());
                 let bg_parent_session_key = parent_session_key.clone();
                 let bg_continuation_owner = continuation_owner.clone();
+                // Guard C (issue #607): clone the agent's spawn nesting
+                // depth into the spawn_only TOOL_CTX builder.
                 let bg_spawn_depth = spawn_depth;
+                // Phase 1 of the SessionScope migration: clone the
+                // agent's session scope into the spawn_only TOOL_CTX
+                // builder so background sub-agents see the same
+                // filesystem contract as the parent session. None
+                // keeps pre-Phase-1 behaviour.
                 let bg_session_scope = session_scope.clone();
                 let bg_session_sandbox = session_sandbox.clone();
+                // #1774 review: the formatting opt-in must reach spawn_only
+                // background tools too (pipeline steps editing files). Copy of
+                // the pre-spawn local — `self` cannot cross into the 'static
+                // task.
                 let bg_format_after_edit = format_after_edit;
                 let bg_session_id_for_watcher = format!("agent:{tc_id}");
+                // M10 Phase 4: keep a copy of the task_id so the synthesized
+                // tool-result message returned to the LLM (built after this
+                // `tokio::spawn` moves `task_id` into the closure) can carry
+                // the same handle the supervisor and the SubAgentOutputRouter
+                // know it by.
+                // C1 step 2 / codex round-5 (orphan-sweep liveness): arm the
+                // RAII terminal guard HERE, in the FOREGROUND, before the
+                // `tokio::spawn`. `register_task_with_input_and_cmid` above
+                // already persisted a non-terminal `Spawned` row; arming the
+                // guard inside the spawned future (its previous home) left a
+                // window where a fast next-turn orphan-sweep could see the row
+                // non-terminal AND not-live and falsely reap a
+                // scheduled-but-not-yet-polled worker. Constructing it
+                // synchronously within the spawning turn inserts the id into
+                // the process-global live-set before the turn returns (turns
+                // are serialized per session, so this completes before any
+                // next-turn `enable_persistence` sweep). The guard is MOVED
+                // into the future below so its Drop — which clears the live-set
+                // and drives an unfinished task to Failed (so the TUI task
+                // count decrements instead of hanging on "N running") — still
+                // fires when the worker terminates. Idempotent on normal
+                // completion: the body's own terminal mark wins; Drop no-ops.
                 let terminal_guard = TaskTerminalGuard::new(bg_supervisor.clone(), task_id.clone());
                 let task_id_for_handle = task_id.clone();
+                // Esc/`/stop`/`turn/interrupt` cancellation: acquire the
+                // supervisor's per-task cancel token in the FOREGROUND (so it
+                // exists before any `supervisor.cancel(task_id)` race) and move
+                // it into the detached worker. Without this the spawn_only
+                // background task — a `run_pipeline` / `deep_research` fan-out —
+                // runs to completion regardless of a turn interrupt: aborting
+                // the foreground agent loop never touches this independent
+                // `tokio::spawn`, and the body never polled a cancel signal. We
+                // race the tool future against `cancel_token.cancelled()` below
+                // so the in-flight pipeline/LLM/web_search await is DROPPED at
+                // the next poll and the worker terminates promptly.
                 let cancel_token = bg_supervisor.cancel_token(&task_id);
+                // The spawn-only result returns before this second future
+                // finishes; retain ownership in the actual tool worker too.
                 let bg_execution_lifetime_guard = _execution_lifetime_guard.clone();
                 let bg_turn_billing = captured_turn_billing.clone();
                 tokio::spawn(async move {
-                    let _teardown_guard = BgTeardownGuard::new({
-                        let router = bg_output_router.clone();
-                        let summary_gen = bg_summary_generator.clone();
-                        let tid = task_id.clone();
-                        move || {
-                            if let Some(ref router) = router {
-                                router.mark_terminal(&tid);
-                            }
-                            if let Some(ref summary_gen) = summary_gen {
-                                summary_gen.stop_watcher(&tid);
-                            }
-                        }
-                    });
                     let _execution_lifetime_guard = bg_execution_lifetime_guard;
                     let _terminal_guard = terminal_guard;
                     bg_supervisor.mark_running(&task_id);
+                    // M8.7 (item 4): start a periodic-summary watcher for
+                    // this background task. The watcher honours
+                    // `min_runtime` so short tasks never trigger an LLM
+                    // call. It self-terminates when the supervisor marks
+                    // the task complete or failed.
                     if let Some(ref summary_gen) = bg_summary_generator {
                         summary_gen
                             .spawn_watcher(bg_session_id_for_watcher.as_str(), task_id.as_str());
                     }
                     let bg_started_at = std::time::SystemTime::now();
+                    // Every terminal background-result path (C1 step 3) sends a
+                    // notification for this task that differs only in content,
+                    // media, envelope media and terminal status.
                     let bg_payload =
                         |content: String,
                          media: Vec<String>,
@@ -1100,48 +1134,10 @@ impl Agent {
                                 terminal_status: Some(status),
                             }
                         };
-                    let send_bg_status =
-                        |content: String, status: crate::task_supervisor::TaskStatus| {
-                            let payload = bg_payload(content, vec![], vec![], status);
-                            let sender = bg_sender.clone();
-                            async move {
-                                if let Some(sender) = sender {
-                                    let _ = sender(payload).await;
-                                }
-                            }
-                        };
-                    let fail_and_notify = |supervisor_err: String, user_msg: String| {
-                        bg_supervisor.mark_failed(&task_id, supervisor_err);
-                        send_bg_status(user_msg, crate::task_supervisor::TaskStatus::Failed)
-                    };
-                    let maybe_send_produced_files = |raw_output: &str, files: &[String]| {
-                        let payload = raw_output
-                            .trim()
-                            .is_empty()
-                            .then(|| {
-                                build_spawn_only_produced_files_message(
-                                    &bg_name,
-                                    files,
-                                    bg_tools.workspace_root(),
-                                )
-                            })
-                            .flatten()
-                            .map(|msg| {
-                                bg_payload(
-                                    msg,
-                                    vec![],
-                                    vec![],
-                                    crate::task_supervisor::TaskStatus::Completed,
-                                )
-                            });
-                        let sender = bg_sender.clone();
-                        async move {
-                            if let (Some(sender), Some(payload)) = (sender, payload) {
-                                let _ = sender(payload).await;
-                            }
-                        }
-                    };
 
+                    // Helper to create TOOL_CTX for plugin stderr progress streaming.
+                    // Base it on the zero-value context so M8.x placeholder fields
+                    // carry their default-populated values.
                     let make_ctx = || ToolContext {
                         tool_id: bg_tc_id.clone(),
                         continuation_owner: bg_continuation_owner.clone(),
@@ -1152,19 +1148,46 @@ impl Agent {
                         file_attachment_paths: bg_attachment_ctx.file_attachment_paths.clone(),
                         agent_definitions: bg_agent_definitions.clone(),
                         file_state_cache: bg_file_state_cache.clone(),
+                        // M8 fix-first item 8 (gap 4b): carry the
+                        // profile-derived permissions so spawn_only
+                        // background tools see the same gate the
+                        // foreground branch enforces.
                         permissions: bg_permissions.clone(),
-                        subagent_output_router: bg_output_router.clone(),
-                        subagent_summary_generator: bg_summary_generator.clone(),
+                        // M8 parity (W1.A1): thread the shared router /
+                        // summary generator / supervisor / cost
+                        // accountant into the spawn_only TOOL_CTX so
+                        // sub-agents downstream (pipeline workers,
+                        // recursive spawns) inherit them via the
+                        // task-local read path.
+                        subagent_output_router: bg_subagent_output_router.clone(),
+                        subagent_summary_generator: bg_subagent_summary_generator.clone(),
                         task_supervisor: bg_task_supervisor.clone(),
                         parent_session_key: bg_parent_session_key.clone(),
+                        // Guard C (issue #607): inherit the parent
+                        // agent's spawn nesting depth so spawn-only
+                        // background tools that themselves dispatch
+                        // sub-agents (e.g. fm_tts → spawn) see the
+                        // higher value when their TOOL_CTX is read.
                         spawn_depth: bg_spawn_depth,
+                        // Phase 1 SessionScope migration: thread the
+                        // shared scope onto the spawn_only TOOL_CTX so
+                        // every background sub-agent sees the same
+                        // filesystem contract as the parent.
                         session_scope: bg_session_scope.clone(),
+                        // #1774 review: spawn_only background tools (pipeline
+                        // steps, sub-agent edits) honor the same post-edit
+                        // formatting opt-in as the foreground path — without
+                        // this the flag silently defaulted to false here.
                         format_after_edit: bg_format_after_edit,
                         effective_permissions: bg_tools.effective_permissions.clone(),
                         sandbox: Some(bg_session_sandbox.clone()),
                         ..ToolContext::zero()
                     };
 
+                    // M8.7 (item 4): seed the router with a startup line
+                    // so a handle exists before the tool starts producing
+                    // output. Without this, mark_terminal is a no-op and
+                    // dashboards never know the task ran.
                     if let Some(ref router) = bg_output_router {
                         let _ = router.append(
                             bg_session_id_for_watcher.as_str(),
@@ -1179,45 +1202,80 @@ impl Agent {
                         );
                     }
 
-                    let invoke_tool = || async {
+                    // M8.2/M8.4 reconciliation: use the typed
+                    // `execute_with_context` so the spawn-only background
+                    // branch carries `agent_definitions` and
+                    // `file_state_cache` through to the tool. The TOOL_CTX
+                    // scope still wraps the call so plugin/MCP tools that
+                    // read the task-local see the same fields.
+                    let mut result = {
+                        // Bind the inner ctx to a `let` so the `&exec_ctx`
+                        // borrow lives across the `select!` (the previous
+                        // inline `&make_ctx()` temporary was freed at the end
+                        // of the statement, which the longer-lived `exec`
+                        // future would outlive).
                         let exec_ctx = make_ctx();
-                        octos_llm::openai::with_captured_turn_billing(
+                        let exec = octos_llm::openai::with_captured_turn_billing(
                             bg_turn_billing.clone(),
                             TOOL_CTX.scope(
                                 make_ctx(),
                                 bg_tools.execute_with_context(&exec_ctx, &bg_name, &bg_args),
                             ),
-                        )
-                        .await
-                    };
-
-                    let mut result = tokio::select! {
-                        biased;
-                        _ = cancel_token.cancelled() => {
-                            tracing::info!(
-                                tool = %bg_name,
-                                task_id = %task_id,
-                                "spawn_only background tool cancelled (turn interrupt)"
-                            );
-                            bg_supervisor.mark_failed(&task_id, "cancelled by turn interrupt".to_string());
-                            if let Some(ref router) = bg_output_router {
-                                let _ = router.append(
-                                    bg_session_id_for_watcher.as_str(),
-                                    task_id.as_str(),
-                                    b"[cancelled] turn interrupted by client\n",
+                        );
+                        tokio::select! {
+                            biased;
+                            // Interrupt won the race: a `turn/interrupt` (or any
+                            // `supervisor.cancel(task_id)`) fired the token while
+                            // the tool was mid-await. Drop `exec` (the pipeline /
+                            // LLM / web_search future) on the spot and short-
+                            // circuit the worker so a hung pipeline stops promptly
+                            // instead of running to completion.
+                            _ = cancel_token.cancelled() => {
+                                tracing::info!(
+                                    tool = %bg_name,
+                                    task_id = %task_id,
+                                    "spawn_only background tool cancelled (turn interrupt)"
                                 );
+                                // `supervisor.cancel` already transitioned the
+                                // record to `Cancelled`; mark again defensively
+                                // for the path where the token fires without a
+                                // supervisor transition (idempotent — the
+                                // terminal guard inside `mark_*` no-ops on an
+                                // already-terminal task).
+                                bg_supervisor.mark_failed(&task_id, "cancelled by turn interrupt".to_string());
+                                if let Some(ref router) = bg_output_router {
+                                    let _ = router.append(
+                                        bg_session_id_for_watcher.as_str(),
+                                        task_id.as_str(),
+                                        b"[cancelled] turn interrupted by client\n",
+                                    );
+                                    // Codex #1429 P2: a cancelled spawn_only task must run
+                                    // the same terminal teardown as the completion path.
+                                    // Otherwise the output handle stays in the running
+                                    // phase and the summary watcher keeps polling —
+                                    // AgentSummaryGenerator does NOT treat `Cancelled` as
+                                    // terminal, so it would re-summarise an aborted task.
+                                    router.mark_terminal(&task_id);
+                                }
+                                if let Some(ref summary_gen) = bg_summary_generator {
+                                    summary_gen.stop_watcher(&task_id);
+                                }
+                                return;
                             }
-                            return;
+                            res = exec => res,
                         }
-                        res = invoke_tool() => res,
                     };
 
+                    // M8.7 (item 4): route the tool's textual output to
+                    // the router so it lands on disk for the dashboard
+                    // and so AgentSummaryGenerator's tail_lines source
+                    // has something to summarise.
                     if let Some(ref router) = bg_output_router {
                         if let Ok(ref r) = result {
                             let preview = if r.output.is_empty() {
-                                "[no stdout]"
+                                "[no stdout]".to_string()
                             } else {
-                                r.output.as_str()
+                                r.output.clone()
                             };
                             let _ = router.append(
                                 bg_session_id_for_watcher.as_str(),
@@ -1237,9 +1295,23 @@ impl Agent {
                                 || r.output.contains("connection refused"))
                         {
                             tracing::warn!(tool = %bg_name, "spawn_only tool failed (transient), retrying in 5s");
+                            // Cancel-aware backoff + retry: a `turn/interrupt`
+                            // during the 5s wait or the retried execute must
+                            // still abort the worker rather than soldier on.
                             let retry = async {
                                 tokio::time::sleep(std::time::Duration::from_secs(5)).await;
-                                invoke_tool().await
+                                octos_llm::openai::with_captured_turn_billing(
+                                    bg_turn_billing.clone(),
+                                    TOOL_CTX.scope(
+                                        make_ctx(),
+                                        bg_tools.execute_with_context(
+                                            &make_ctx(),
+                                            &bg_name,
+                                            &bg_args,
+                                        ),
+                                    ),
+                                )
+                                .await
                             };
                             tokio::select! {
                                 biased;
@@ -1251,6 +1323,16 @@ impl Agent {
                                     );
                                     bg_supervisor
                                         .mark_failed(&task_id, "cancelled by turn interrupt".to_string());
+                                    // Codex #1429 P2: same terminal teardown as the
+                                    // completion path so a task cancelled during the
+                                    // transient-retry wait doesn't leave its output
+                                    // handle running / summary watcher registered.
+                                    if let Some(ref router) = bg_output_router {
+                                        router.mark_terminal(&task_id);
+                                    }
+                                    if let Some(ref summary_gen) = bg_summary_generator {
+                                        summary_gen.stop_watcher(&task_id);
+                                    }
                                     return;
                                 }
                                 res = retry => {
@@ -1267,6 +1349,12 @@ impl Agent {
                                 success = true,
                                 "spawn_only background tool completed"
                             );
+                            // Forward the tool's `named_outputs` map (parsed
+                            // from its stdout envelope by the plugin
+                            // wrapper) so validators can resolve
+                            // `${output.<key>}` references against
+                            // tool-emitted values (e.g. `mofa_publish`
+                            // emitting `deploy_url`).
                             let named_outputs_value = r.named_outputs.as_ref().map(|map| {
                                 serde_json::Value::Object(
                                     map.iter()
@@ -1285,12 +1373,40 @@ impl Agent {
                                 Some((&bg_supervisor, &task_id)),
                                 Some(&bg_args),
                                 named_outputs_value.as_ref(),
+                                // #1607: the Agent's own registry is built
+                                // sandboxed (session_actor
+                                // `create_registry_for_workspace` ->
+                                // `rebind_cwd(create_sandbox(&sandbox_config))`),
+                                // so its stored sandbox IS the session backend.
                                 bg_tools.sandbox(),
                                 &make_ctx(),
                             )
                             .await
                             {
                                 SpawnTaskContractResult::Satisfied { output_files } => {
+                                    // octos #997 (round-3 fix): the session-scope
+                                    // contract above runs validators at the SESSION
+                                    // root and writes
+                                    // `<session>/.octos/validator_outcomes.jsonl`,
+                                    // but `inspect_workspace_contract` reads
+                                    // `<session>/<kind>/<slug>/.octos/validator_outcomes.jsonl`.
+                                    // Without this call, a direct spawn_only
+                                    // invocation of `mofa_slides` (or any kind-
+                                    // managed tool) lands in the project workspace
+                                    // but never writes the project ledger — so a
+                                    // subsequent contract gate surfaces
+                                    // `ready = false` even when the hard-required
+                                    // validator (octos #997:
+                                    // `slides.mofa_slides.pptx_magic_bytes`)
+                                    // would have passed at the project root.
+                                    //
+                                    // Kind-agnostic: the helper iterates every
+                                    // slides/sites project beneath
+                                    // `workspace_root` and runs each project's
+                                    // own declared completion-phase validators.
+                                    // Non-slides/sites tools simply find no
+                                    // projects to validate and the helper
+                                    // returns an empty report.
                                     if let Some(workspace_root) = bg_tools.workspace_root() {
                                         let _project_root_report =
                                             crate::workspace_contract::run_project_root_validators(
@@ -1302,14 +1418,41 @@ impl Agent {
                                             )
                                             .await;
                                     }
+                                    // When the tool emitted real text output
+                                    // (run_pipeline synthesize summary, plugin
+                                    // structured result), surface it in the
+                                    // chat bubble alongside any file
+                                    // attachments — otherwise the user sees an
+                                    // empty bubble with a `.md` attachment for
+                                    // research pipelines that explicitly
+                                    // produced a ~1000-word summary as their
+                                    // final text response.
+                                    //
+                                    // Empty / whitespace-only output falls back
+                                    // to `satisfied_completion_content`, which
+                                    // preserves the Wave-3b mofa_publish path
+                                    // (no files + URL text -> emit URL) and
+                                    // the legacy fm_tts / podcast_generate
+                                    // path (files + no text -> empty bubble,
+                                    // files carry the deliverable).
                                     let bubble_content = if r.output.trim().is_empty() {
                                         satisfied_completion_content(&output_files, &r.output)
                                     } else {
                                         r.output.clone()
                                     };
+                                    // `None` = no background channel is wired
+                                    // (chat mode): the contract is Satisfied and
+                                    // there is simply nowhere to deliver the
+                                    // notification — that is NOT a failure.
+                                    // `Some(false)` = a sender ran and genuinely
+                                    // failed to persist. Keeping these apart
+                                    // stops a Satisfied chat-mode contract from
+                                    // being recorded as Failed.
                                     let delivery = if let Some(ref sender) = bg_sender {
                                         Some(
                                             sender(bg_payload(
+                                                // C1 step 3: contract-Satisfied success path
+                                                // (mark_completed below).
                                                 bubble_content,
                                                 output_files.clone(),
                                                 vec![],
@@ -1320,10 +1463,64 @@ impl Agent {
                                     } else {
                                         None
                                     };
-                                    if !satisfied_delivery_is_failure(delivery) {
+
+                                    // A Satisfied contract is a success unless a
+                                    // wired sender actually failed to persist.
+                                    let delivery_failed = satisfied_delivery_is_failure(delivery);
+                                    if !delivery_failed {
+                                        // Workspace contract already verified
+                                        // the declared artifacts. Trust it —
+                                        // the supervisor's job is to record
+                                        // the skill's reported outcome, not
+                                        // to re-validate file contents.
                                         bg_supervisor
                                             .mark_completed(&task_id, output_files.clone());
-                                        maybe_send_produced_files(&r.output, &output_files).await;
+                                        // Only emit the auto-generated
+                                        // "<tool> produced files: …" follow-up
+                                        // when the first payload carried no
+                                        // text — otherwise the chat would
+                                        // render TWO assistant bubbles in a
+                                        // row (summary, then a redundant
+                                        // file-list notice). For run_pipeline
+                                        // the synthesize node already supplied
+                                        // a user-readable executive summary
+                                        // in `r.output`, so we suppress the
+                                        // file-list bubble. For tools whose
+                                        // `r.output` was empty (some
+                                        // plugin-only flows that deliver via
+                                        // files alone) the fallback notice
+                                        // still fires.
+                                        //
+                                        // `trim().is_empty()` so whitespace-only
+                                        // output (e.g. a stray "\n" from a
+                                        // tool that meant to emit no summary)
+                                        // is NOT treated as a real summary —
+                                        // otherwise we'd suppress the file-list
+                                        // bubble and the user would see no
+                                        // signal that the task completed.
+                                        let already_sent_summary = !r.output.trim().is_empty();
+                                        if !already_sent_summary {
+                                            if let Some(ref sender) = bg_sender {
+                                                if let Some(produced_msg) =
+                                                    build_spawn_only_produced_files_message(
+                                                        &bg_name,
+                                                        &output_files,
+                                                        bg_tools.workspace_root(),
+                                                    )
+                                                {
+                                                    let _ =
+                                                        sender(bg_payload(
+                                                            // C1 step 3: produced-files
+                                                            // follow-up after mark_completed.
+                                                            produced_msg,
+                                                            vec![],
+                                                            vec![],
+                                                            crate::task_supervisor::TaskStatus::Completed,
+                                                        ))
+                                                        .await;
+                                                }
+                                            }
+                                        }
                                     } else {
                                         let err_msg = format!(
                                             "verified outputs for {bg_name} but failed to persist background result"
@@ -1342,11 +1539,26 @@ impl Agent {
                                         error = %error,
                                         "workspace contract rejected spawn_only result"
                                     );
-                                    let content = match notify_user {
-                                        Some(message) => format!("✗ {message}: {error}"),
-                                        None => format!("✗ {bg_name} failed: {error}"),
-                                    };
-                                    fail_and_notify(error, content).await;
+                                    bg_supervisor.mark_failed(&task_id, error.clone());
+                                    if let Some(ref sender) = bg_sender {
+                                        let content = match notify_user {
+                                            Some(message) => {
+                                                format!("✗ {message}: {error}")
+                                            }
+                                            None => {
+                                                format!("✗ {bg_name} failed: {error}")
+                                            }
+                                        };
+                                        let _ = sender(bg_payload(
+                                            // C1 step 3: contract-rejected failure
+                                            // (mark_failed above).
+                                            content,
+                                            vec![],
+                                            vec![],
+                                            crate::task_supervisor::TaskStatus::Failed,
+                                        ))
+                                        .await;
+                                    }
                                 }
                                 SpawnTaskContractResult::NotConfigured { required, reason } => {
                                     if required {
@@ -1355,12 +1567,52 @@ impl Agent {
                                                 "workspace contract is required for {bg_name} but not configured"
                                             )
                                         });
-                                        let user_msg = format!("✗ {bg_name} failed: {err_msg}");
-                                        fail_and_notify(err_msg, user_msg).await;
+                                        bg_supervisor.mark_failed(&task_id, err_msg.clone());
+                                        if let Some(ref sender) = bg_sender {
+                                            let _ = sender(bg_payload(
+                                                // C1 step 3: required-but-unconfigured
+                                                // contract failure (mark_failed above).
+                                                format!("✗ {bg_name} failed: {err_msg}"),
+                                                vec![],
+                                                vec![],
+                                                crate::task_supervisor::TaskStatus::Failed,
+                                            ))
+                                            .await;
+                                        }
+                                        // M8.7 (item 4): early-return path
+                                        // — emit terminal signals before
+                                        // returning so the router/watcher
+                                        // wiring is not skipped.
+                                        if let Some(ref router) = bg_output_router {
+                                            router.mark_terminal(&task_id);
+                                        }
+                                        if let Some(ref summary_gen) = bg_summary_generator {
+                                            summary_gen.stop_watcher(&task_id);
+                                        }
                                         return;
                                     }
 
                                     if r.files_to_send.is_empty() {
+                                        // spawn_only tool finished without
+                                        // file outputs. Two sub-cases:
+                                        //
+                                        //   (a) Informational tool (e.g.
+                                        //       `fm_voice_list`) — produced
+                                        //       a textual result on stdout
+                                        //       but has nothing to attach.
+                                        //       Treat as success and deliver
+                                        //       the text as a Notification.
+                                        //   (b) Genuinely-failed tool — no
+                                        //       text either. Mark failed
+                                        //       with the legacy error.
+                                        //
+                                        // The strict "no output files
+                                        // produced" failure was too sharp
+                                        // for skills with mixed sync/async
+                                        // tool families (e.g. mofa-fm marks
+                                        // its list/delete tools spawn_only
+                                        // for uniformity with the
+                                        // file-producing fm_tts/fm_voice_save).
                                         let trimmed_output = r.output.trim();
                                         if !trimmed_output.is_empty() {
                                             tracing::info!(
@@ -1369,11 +1621,23 @@ impl Agent {
                                                 "spawn_only tool produced text-only result"
                                             );
                                             bg_supervisor.mark_completed(&task_id, Vec::new());
-                                            send_bg_status(
-                                                r.output.clone(),
-                                                crate::task_supervisor::TaskStatus::Completed,
-                                            )
-                                            .await;
+                                            if let Some(ref sender) = bg_sender {
+                                                let _ = sender(bg_payload(
+                                                    // C1 step 3: text-only success
+                                                    // (mark_completed above).
+                                                    r.output.clone(),
+                                                    vec![],
+                                                    vec![],
+                                                    crate::task_supervisor::TaskStatus::Completed,
+                                                ))
+                                                .await;
+                                            }
+                                            if let Some(ref router) = bg_output_router {
+                                                router.mark_terminal(&task_id);
+                                            }
+                                            if let Some(ref summary_gen) = bg_summary_generator {
+                                                summary_gen.stop_watcher(&task_id);
+                                            }
                                             return;
                                         }
 
@@ -1385,11 +1649,30 @@ impl Agent {
                                             tool = %bg_name,
                                             "spawn_only tool produced no files and no text"
                                         );
-                                        fail_and_notify(
-                                            err_msg,
-                                            format!("✗ {bg_name} failed: no output files produced"),
-                                        )
-                                        .await;
+                                        bg_supervisor.mark_failed(&task_id, err_msg);
+                                        if let Some(ref sender) = bg_sender {
+                                            let _ = sender(bg_payload(
+                                                // C1 step 3: no-files-no-text failure
+                                                // (mark_failed above).
+                                                format!(
+                                                    "✗ {bg_name} failed: no output files produced"
+                                                ),
+                                                vec![],
+                                                vec![],
+                                                crate::task_supervisor::TaskStatus::Failed,
+                                            ))
+                                            .await;
+                                        }
+                                        // M8.7 (item 4): early-return path
+                                        // — emit terminal signals before
+                                        // returning so the router/watcher
+                                        // wiring is not skipped.
+                                        if let Some(ref router) = bg_output_router {
+                                            router.mark_terminal(&task_id);
+                                        }
+                                        if let Some(ref summary_gen) = bg_summary_generator {
+                                            summary_gen.stop_watcher(&task_id);
+                                        }
                                         return;
                                     }
 
@@ -1411,6 +1694,28 @@ impl Agent {
                                             "file_path": path_str,
                                             "tool_call_id": bg_tc_id,
                                         });
+                                        // M10 Phase 5a (coalesce): enter the
+                                        // `spawn_complete_companion` task-local
+                                        // scope so the in-flight `send_file`
+                                        // emits an OutboundMessage carrying
+                                        // `metadata.spawn_complete_companion =
+                                        // true`. The api/serve consumer reads
+                                        // the flag and persists each per-file
+                                        // row as a transcript-only companion.
+                                        // The api/serve consumer suppresses
+                                        // that companion's UI projection; the
+                                        // subsequent background-result commit
+                                        // emits the single canonical v2 child
+                                        // envelope, carrying the same media
+                                        // via `BackgroundResultPayload
+                                        // .envelope_media` populated below.
+                                        // Internal-only by
+                                        // design: the scope is keyed on a
+                                        // `tokio::task_local!`, NOT on tool
+                                        // args, so an LLM cannot spoof the
+                                        // flag through generated JSON. The typed
+                                        // context also carries the originating
+                                        // reporter; bare execute() would erase it.
                                         let mut delivered = false;
                                         for attempt in 0..3 {
                                             let send_ctx = make_ctx();
@@ -1478,29 +1783,169 @@ impl Agent {
                                             sent_files.len(),
                                             r.files_to_send.len()
                                         );
-                                        let user_msg = format!("✗ {bg_name} failed: {err_msg}");
-                                        fail_and_notify(err_msg, user_msg).await;
-                                    } else {
-                                        bg_supervisor.mark_completed(&task_id, sent_files.clone());
+                                        bg_supervisor.mark_failed(&task_id, err_msg.clone());
                                         if let Some(ref sender) = bg_sender {
-                                            let bubble_content = if r.output.trim().is_empty() {
-                                                let file_info = sent_files
+                                            let _ = sender(bg_payload(
+                                                // C1 step 3: file-delivery failure
+                                                // (mark_failed above).
+                                                format!("✗ {bg_name} failed: {err_msg}"),
+                                                vec![],
+                                                vec![],
+                                                crate::task_supervisor::TaskStatus::Failed,
+                                            ))
+                                            .await;
+                                        }
+                                    } else {
+                                        // Workspace contract already verified
+                                        // the declared artifacts. Trust it —
+                                        // the supervisor's job is to record
+                                        // the skill's reported outcome, not
+                                        // to re-validate file contents.
+                                        bg_supervisor.mark_completed(&task_id, sent_files.clone());
+                                        {
+                                            let file_info = format!(
+                                                " ({})",
+                                                sent_files
                                                     .iter()
                                                     .map(|f| f.rsplit('/').next().unwrap_or(f))
                                                     .collect::<Vec<_>>()
-                                                    .join(", ");
-                                                format!("✓ {bg_name} completed ({file_info})")
-                                            } else {
-                                                r.output.clone()
-                                            };
-                                            let _ = sender(bg_payload(
-                                                bubble_content,
-                                                vec![],
-                                                sent_files.clone(),
-                                                crate::task_supervisor::TaskStatus::Completed,
-                                            ))
-                                            .await;
-                                            maybe_send_produced_files(&r.output, &sent_files).await;
+                                                    .join(", ")
+                                            );
+                                            if let Some(ref sender) = bg_sender {
+                                                // M10 Phase 5a (coalesce):
+                                                // - `media: vec![]` keeps the
+                                                //   background-result transcript
+                                                //   row separate from the
+                                                //   per-file `send_file`
+                                                //   transcript companions.
+                                                // - `envelope_media:
+                                                //   sent_files.clone()` puts
+                                                //   those files on the single
+                                                //   canonical v2
+                                                //   background-child envelope.
+                                                //
+                                                // The api/serve consumer
+                                                // suppresses UI projection for
+                                                // the per-file companions, so
+                                                // this split preserves durable
+                                                // history while avoiding
+                                                // duplicate attachments on the
+                                                // one visible completion.
+                                                // Mirror the
+                                                // `Satisfied`-branch fix
+                                                // above: when the tool has
+                                                // produced a real textual
+                                                // result (e.g. run_pipeline's
+                                                // synthesize node returning a
+                                                // 5K-char executive summary
+                                                // in `r.output`), surface
+                                                // that as the chat bubble
+                                                // content. Without this, the
+                                                // user gets the bare ack
+                                                // `"✓ run_pipeline completed
+                                                // (research.md)"` while the
+                                                // summary lives only inside
+                                                // the attached file. The
+                                                // `NotConfigured` branch
+                                                // fires when the tool
+                                                // doesn't declare a
+                                                // workspace_policy.toml
+                                                // contract — which is the
+                                                // default for spawn_only
+                                                // tools whose deliverable is
+                                                // text + a file rather than
+                                                // a fixed-shape artifact.
+                                                // `trim().is_empty()` so a
+                                                // whitespace-only `r.output`
+                                                // doesn't masquerade as a real
+                                                // summary — without trim, the
+                                                // user would get a chat bubble
+                                                // containing just "\n" instead
+                                                // of the "✓ completed" notice.
+                                                let bubble_content = if r.output.trim().is_empty() {
+                                                    format!("✓ {bg_name} completed{file_info}")
+                                                } else {
+                                                    r.output.clone()
+                                                };
+                                                let _ = sender(bg_payload(
+                                                    // C1 step 3: file-delivery success
+                                                    // (mark_completed above).
+                                                    bubble_content,
+                                                    vec![],
+                                                    sent_files.clone(),
+                                                    crate::task_supervisor::TaskStatus::Completed,
+                                                ))
+                                                .await;
+
+                                                // Issue #896: append an
+                                                // additional notification
+                                                // listing the produced file
+                                                // paths (workspace-relative
+                                                // when possible) so the
+                                                // LLM has stable filenames
+                                                // to reference on its next
+                                                // turn. The legacy "✓
+                                                // completed (basenames)"
+                                                // bubble above only shows
+                                                // basenames in parentheses
+                                                // — enough to display in
+                                                // the chat UI, but not
+                                                // enough for the LLM to
+                                                // pass to `read_file({path:
+                                                // ...})` on the next turn.
+                                                // Token-budget invariant
+                                                // (M10 Phase 4): paths
+                                                // only, never file
+                                                // contents. Emitted only
+                                                // on success and only when
+                                                // `sent_files` is
+                                                // non-empty (the helper
+                                                // returns None and we
+                                                // skip otherwise).
+                                                //
+                                                // Mirroring the `Satisfied`
+                                                // branch above: when the
+                                                // tool emitted real summary
+                                                // text in `r.output` we
+                                                // already used it as the
+                                                // primary bubble content,
+                                                // so suppressing this
+                                                // file-path notice keeps
+                                                // the chat from rendering
+                                                // two trailing assistant
+                                                // bubbles (summary, then a
+                                                // redundant file-list).
+                                                //
+                                                // `trim().is_empty()` so a
+                                                // whitespace-only `r.output`
+                                                // (e.g. a stray "\n") doesn't
+                                                // suppress the file-path
+                                                // notice — without trim, the
+                                                // LLM loses its stable
+                                                // filename reference for the
+                                                // next turn.
+                                                let already_sent_summary =
+                                                    !r.output.trim().is_empty();
+                                                if !already_sent_summary {
+                                                    if let Some(produced_msg) =
+                                                        build_spawn_only_produced_files_message(
+                                                            &bg_name,
+                                                            &sent_files,
+                                                            bg_tools.workspace_root(),
+                                                        )
+                                                    {
+                                                        let _ = sender(bg_payload(
+                                                            // C1 step 3: produced-files
+                                                            // follow-up after mark_completed.
+                                                            produced_msg,
+                                                            vec![],
+                                                            vec![],
+                                                            crate::task_supervisor::TaskStatus::Completed,
+                                                        ))
+                                                        .await;
+                                                    }
+                                                }
+                                            }
                                         }
                                     }
                                 }
@@ -1512,8 +1957,19 @@ impl Agent {
                                 error = %r.output,
                                 "spawn_only background tool failed"
                             );
-                            let user_msg = format!("✗ {} failed: {}", bg_name, r.output);
-                            fail_and_notify(r.output, user_msg).await;
+                            bg_supervisor.mark_failed(&task_id, r.output.clone());
+                            // Notify session of failure
+                            if let Some(ref sender) = bg_sender {
+                                let _ = sender(bg_payload(
+                                    // C1 step 3: tool returned non-success
+                                    // (mark_failed above).
+                                    format!("✗ {} failed: {}", bg_name, r.output),
+                                    vec![],
+                                    vec![],
+                                    crate::task_supervisor::TaskStatus::Failed,
+                                ))
+                                .await;
+                            }
                         }
                         Err(e) => {
                             tracing::warn!(
@@ -1521,8 +1977,34 @@ impl Agent {
                                 error = %e,
                                 "spawn_only background tool error"
                             );
-                            fail_and_notify(e.to_string(), format!("✗ {bg_name} error: {e}")).await;
+                            bg_supervisor.mark_failed(&task_id, e.to_string());
+                            if let Some(ref sender) = bg_sender {
+                                let _ = sender(bg_payload(
+                                    // C1 step 3: tool execution errored
+                                    // (mark_failed above).
+                                    format!("✗ {bg_name} error: {e}"),
+                                    vec![],
+                                    vec![],
+                                    crate::task_supervisor::TaskStatus::Failed,
+                                ))
+                                .await;
+                            }
                         }
+                    }
+
+                    // M8.7 (item 4): tear down router/watcher state once
+                    // the task has reached a terminal supervisor status.
+                    // mark_terminal flips the dashboard "task running"
+                    // bit and stops further tail streams. The watcher
+                    // exits on its own next iteration via
+                    // `is_terminal(supervisor, task_id)`, but we also
+                    // call stop_watcher to release the registry slot
+                    // promptly.
+                    if let Some(ref router) = bg_output_router {
+                        router.mark_terminal(&task_id);
+                    }
+                    if let Some(ref summary_gen) = bg_summary_generator {
+                        summary_gen.stop_watcher(&task_id);
                     }
                 });
                 reporter.report(ProgressEvent::ToolCompleted {

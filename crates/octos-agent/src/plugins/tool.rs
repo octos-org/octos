@@ -609,6 +609,10 @@ impl PluginTool {
                         };
                         let mut slide_map = slide_obj.clone();
                         if let Some(src) = slide_obj.get("source_image").and_then(|v| v.as_str()) {
+                            // Codex round-2 BLOCKER 1 (scoped path): canonical-classify
+                            // per-slide source images for the same
+                            // symlink-escape closure as the top-level
+                            // input-path keys (via `resolve_input`).
                             slide_map.insert(
                                 "source_image".into(),
                                 serde_json::Value::String(resolve_input(src)?),
@@ -633,8 +637,21 @@ impl PluginTool {
     ) -> Result<serde_json::Value, eyre::Report> {
         let resolve_input = |path: &str| -> Result<String, eyre::Report> {
             let absolute = absolutise_against_base(path, join_base);
+            // Codex round-2 BLOCKER 1: canonical-classify to
+            // close the ancestor-symlink escape — a `skill_dir`
+            // (or any zone root) containing
+            // `link -> /outside` previously let the lexical
+            // check accept `<skill_dir>/link/secret` as
+            // `InSkillDir`.
             let (classification, normalised) = classify_canonical_for_plugin_arg(scope, &absolute);
             let resolved = accept_for_intent(&classification, &normalised, path, PathIntent::Read)?;
+            // Codex round-1 P2 + round-2 P2 (scope review):
+            // basename rescue ONLY fires for `InWorkspace`.
+            // Shared zones and granted dirs (when missing)
+            // must report cleanly through the plugin's own
+            // `read_to_string` so the LLM sees "file not
+            // found" instead of being silently redirected to
+            // a same-basename workspace file.
             Ok(
                 if matches!(classification, PathClassification::InWorkspace) {
                     rescue_workspace_input_existence(scope, join_base, path, &resolved)
@@ -648,6 +665,14 @@ impl PluginTool {
             let (classification, normalised) = classify_canonical_for_plugin_arg(scope, &absolute);
             accept_for_intent(&classification, &normalised, path, PathIntent::Write)
         };
+        // Same routing as `resolve_slides_style_in_work_dir`:
+        // if the style value looks like a path (absolute or
+        // contains a separator), classify it as an input
+        // path. Otherwise probe `<workspace>/styles/<style>.toml`
+        // and only rewrite when it exists; otherwise leave
+        // unchanged so the plugin can fall back to its own
+        // style registry (matching the legacy `Ok(None)`
+        // branch in `resolve_slides_style_in_work_dir`).
         let resolve_style = |style: &str| -> Result<Option<String>, eyre::Report> {
             let trimmed = style.trim();
             if trimmed.is_empty() {
@@ -655,6 +680,13 @@ impl PluginTool {
             }
             let candidate = std::path::Path::new(trimmed);
             if candidate.is_absolute() || trimmed.contains('/') || trimmed.contains('\\') {
+                // Codex round-2 BLOCKER 1: canonical-classify
+                // the style path so a symlink anywhere on the
+                // chain (including inside a skill_dir) is
+                // resolved before the prefix comparison.
+                // `resolve_input` also applies the same
+                // `InWorkspace`-only basename rescue bound as the
+                // top-level input-path keys (codex round-2 P2).
                 return resolve_input(trimmed).map(Some);
             }
             let filename = if trimmed.ends_with(".toml") {
@@ -662,6 +694,11 @@ impl PluginTool {
             } else {
                 format!("{trimmed}.toml")
             };
+            // Probe `<join_base>/styles/<filename>` first so the
+            // registry-rebound work_dir wins (mirrors the legacy
+            // `resolve_slides_style_in_work_dir` behaviour),
+            // then `<scope.workspace>/styles/<filename>` as a
+            // secondary lookup for scope-only sessions.
             for probe_root in [join_base, scope.workspace()] {
                 let probe = probe_root.join("styles").join(&filename);
                 if probe.exists() {
@@ -682,8 +719,33 @@ impl PluginTool {
         };
         self.rewrite_file_args_with(
             args,
+            // Codex round-3 BLOCKER fix (PR #1186 review): propagate
+            // the resolver Err up to the call site (execute()) so
+            // a path with `..` components surfaces as a tool error
+            // envelope rather than being passed to the spawned
+            // plugin (which would resolve it relative to
+            // `work_dir` and escape the chroot).
             |path| resolve_plugin_input_path(path, work_dir),
+            // Codex round-4 BLOCKER fix (PR #1186 review):
+            // propagate the absolutize Err for output-path keys
+            // so a `{"out":"../sneaky"}` or
+            // `{"slide_dir":"../escape"}` surfaces as a tool
+            // error envelope rather than being passed to the
+            // spawned plugin (which writes its output relative
+            // to `cmd.current_dir(work_dir)` and would escape
+            // the chroot). Matches the round-3 contract on
+            // input-path keys (resolve_plugin_input_path).
             |path| absolutize_path_in_work_dir(path, work_dir),
+            // Codex round-4 BLOCKER fix (PR #1186 review):
+            // propagate the Err from
+            // `resolve_slides_style_in_work_dir` so a raw `..`
+            // in a style path fails closed at the rewrite step
+            // instead of being silently dropped (the previous
+            // `Option`-returning signature swallowed the
+            // unsafe-path case and fell through to the catch-
+            // all `.clone()` branch below, which would have
+            // passed the raw escape attempt straight to the
+            // plugin).
             |style| resolve_slides_style_in_work_dir(style, work_dir),
         )
     }
@@ -2245,6 +2307,7 @@ impl Tool for PluginTool {
             None
         };
 
+        // Inject extra environment variables (e.g. provider base URLs, API keys)
         for (key, val) in &self.extra_env {
             if key == "VERTEX_SA_JSON" && prepared_vertex_token.is_some() {
                 continue;
@@ -2564,6 +2627,11 @@ impl Tool for PluginTool {
                     )));
                 }
                 Err(_) => {
+                    // Timeout — kill the child's whole process group. The plugin
+                    // was spawned with `process_group(0)`, so `kill -9 -<pid>`
+                    // reaps the leader AND any grandchildren it spawned, not just
+                    // the leader. We disarm the drop guard afterward since the
+                    // group is already reaped.
                     let _ = child.kill().await;
                     kill_plugin_process_tree(child_pid);
                     #[cfg(unix)]
@@ -2572,9 +2640,17 @@ impl Tool for PluginTool {
                 }
             };
 
+        // Normal-completion path: `child.wait()` above returned the exit status,
+        // so the plugin leader has already exited and been reaped. Disarm the
+        // process-group kill guard so a cleanly-finished plugin isn't redundantly
+        // group-killed when this future returns. (A group-kill after exit would
+        // be a harmless ESRCH no-op, but disarming is the clean approach.)
         #[cfg(unix)]
         group_kill_guard.disarm();
 
+        // R-23: stdout overflow past the capture cap is a hard protocol
+        // failure — the retained prefix is not a parseable result, and a
+        // plugin flooding stdout must not be trusted to continue.
         if stdout_overflow {
             return Err(protocol_err(format!(
                 "plugin '{}' tool '{}' exceeded the {}-byte stdout capture cap",
