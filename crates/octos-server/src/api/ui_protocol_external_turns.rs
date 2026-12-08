@@ -658,13 +658,7 @@ mod group {
         }
     }
 
-    type InlineApproval = Arc<
-        dyn Fn(
-                octos_agent::approval::PendingApprovalDraft,
-            ) -> futures::future::BoxFuture<'static, bool>
-            + Send
-            + Sync,
-    >;
+    type InlineApproval = crate::runtime::InlineToolApproval;
 
     pub(in super::super) fn configure_group_tools(
         requester: &Arc<UiProtocolApprovalRequester>,

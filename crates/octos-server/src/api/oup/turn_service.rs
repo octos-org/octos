@@ -3640,62 +3640,28 @@ pub(super) async fn run_standalone_turn(
             turn_attachments,
             token_tracker_task,
         );
-        let scoped_message_future: std::pin::Pin<
-            Box<
-                dyn std::future::Future<Output = eyre::Result<octos_agent::ConversationResponse>>
-                    + Send,
-            >,
-        > = match user_question_requester {
-            Some(requester) => {
-                Box::pin(octos_agent::tools::USER_QUESTION_CTX.scope(requester, message_future))
-            }
-            None => Box::pin(message_future),
-        };
-        let scoped_message_future: std::pin::Pin<
-            Box<
-                dyn std::future::Future<Output = eyre::Result<octos_agent::ConversationResponse>>
-                    + Send,
-            >,
-        > = match browser_effect_bridge {
-            Some(bridge) => {
-                Box::pin(octos_agent::tools::BROWSER_EFFECT_CTX.scope(bridge, scoped_message_future))
-            }
-            None => scoped_message_future,
-        };
-        // Voice fail-fast: wrap the whole provider stack outermost so every
-        // wrapper + the leaf provider short-circuit retry/failover/hedge no
-        // matter how deep the agent loop recurses into `chat()`. Text turns run
-        // Normal (full retry ladder), unchanged.
+        // Voice fail-fast: the call policy wraps the whole provider stack so
+        // every wrapper + the leaf provider short-circuit retry/failover/hedge
+        // no matter how deep the agent loop recurses into `chat()`. Text turns
+        // run Normal (full retry ladder), unchanged.
         let call_policy = if had_audio_input {
             octos_llm::LlmCallPolicy::FailFast
         } else {
             octos_llm::LlmCallPolicy::Normal
         };
+        let scopes = crate::runtime::TurnScopes {
+            call_policy: Some(call_policy),
+            router: Some(router_ctx),
+            lane: Some(lane_ctx),
+            approval: Some(approval_requester),
+            inline_approval: group_inline_approval,
+            billing: Some((billing, connect_timeout)),
+            browser_effect: browser_effect_bridge,
+            user_question: user_question_requester,
+        };
         let result = match prompt_commit {
             Err(error) => Err(error.wrap_err("cannot persist turn prompt; reconnect and resend")),
-            Ok(_) => {
-                octos_llm::with_llm_call_policy(
-            call_policy,
-            octos_llm::with_router_context(
-                router_ctx,
-                octos_llm::with_lane_context(
-                    lane_ctx,
-                    octos_agent::tools::TOOL_APPROVAL_CTX.scope(
-                        approval_requester,
-                        octos_agent::Agent::with_inline_tool_approval(
-                            group_inline_approval,
-                            octos_llm::openai::with_turn_billing(
-                            Some(billing),
-                            connect_timeout,
-                            scoped_message_future,
-                        ),
-                        ),
-                    ),
-                ),
-            ),
-        )
-        .await
-            }
+            Ok(_) => scopes.run(message_future).await,
         };
         let llm_latency = start.elapsed();
         // Drain the ordered reporter before the directly-sent terminal event.
