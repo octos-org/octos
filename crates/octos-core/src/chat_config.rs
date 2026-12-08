@@ -88,7 +88,7 @@ pub struct ChatConfig {
     /// WRITES for this one request — on Anthropic that means emitting NO
     /// `cache_control` breakpoints, since every breakpoint both reads and
     /// writes and an unread write still bills the 1.25x premium. Set it on
-    /// one-shot calls (compaction summaries, sub-agent digests) whose
+    /// one-shot calls (compaction summaries, sub-agent summaries) whose
     /// prefix is never sent again; the agent loop, whose prefix IS replayed
     /// every iteration, must stay on [`CacheRetention::Default`]. Mirrors
     /// pi's `cacheRetention: "none"` on its summarization requests.
