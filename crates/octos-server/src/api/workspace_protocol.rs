@@ -23,7 +23,14 @@ pub async fn handle_workspace_list(
 ) {
     let profile_id = connection_profile_id.unwrap_or(MAIN_PROFILE_ID);
     match super::workspace_registry::list_workspaces(state, profile_id) {
-        Ok(workspaces) => {
+        Ok(mut workspaces) => {
+            workspaces.retain(|w| {
+                super::team_scope::can_read_team_path(
+                    state,
+                    ws.notification_identity.as_ref(),
+                    Path::new(&w.canonical_path),
+                )
+            });
             let result = octos_ui_protocol::ui_protocol::WorkspaceListResult { workspaces };
             let _ = send_rpc_result(
                 ws,
@@ -75,6 +82,15 @@ pub async fn handle_workspace_get(
     let profile_id = connection_profile_id.unwrap_or(MAIN_PROFILE_ID);
     match super::workspace_registry::get_workspace(state, profile_id, &params.workspace_id) {
         Ok(workspace) => {
+            if let Err(error) = super::team_scope::authorize_path(
+                state,
+                ws.notification_identity.as_ref(),
+                Path::new(&workspace.canonical_path),
+                super::team_auth::TeamAction::Read,
+            ) {
+                let _ = send_rpc_error(ws, Some(id), error);
+                return;
+            }
             let result = octos_ui_protocol::ui_protocol::WorkspaceGetResult { workspace };
             let _ = send_rpc_result(
                 ws,
@@ -218,8 +234,16 @@ pub async fn handle_catalog_bootstrap(
         }
     }
     let state = state.clone();
+    let identity_owned = identity.cloned();
     let result = tokio::task::spawn_blocking(move || {
-        catalog_bootstrap(&state, &profile_ids, global, &busy_sessions, params)
+        catalog_bootstrap(
+            &state,
+            identity_owned.as_ref(),
+            &profile_ids,
+            global,
+            &busy_sessions,
+            params,
+        )
     })
     .await;
     match result {
@@ -252,6 +276,7 @@ pub async fn handle_catalog_bootstrap(
 
 fn session_ref_records(
     state: &AppState,
+    identity: Option<&super::router::AuthIdentity>,
     profile_id: &str,
     global: Vec<SessionInfo>,
     busy_sessions: &HashSet<SessionKey>,
@@ -267,7 +292,10 @@ fn session_ref_records(
         .into_iter()
         .map(|info| (SessionKey(info.id.clone()), None, info))
         .collect();
-    let workspaces = super::workspace_registry::list_workspaces(state, profile_id)?;
+    let mut workspaces = super::workspace_registry::list_workspaces(state, profile_id)?;
+    workspaces.retain(|w| {
+        super::team_scope::can_read_team_path(state, identity, Path::new(&w.canonical_path))
+    });
     for workspace in workspaces
         .iter()
         .filter(|workspace| workspace_id.is_none_or(|id| id == workspace.workspace_id))
@@ -283,6 +311,11 @@ fn session_ref_records(
     super::workspace_registry::index_session_refs(state, profile_id, entries)?;
 
     let mut records = super::workspace_registry::catalog_records(state, profile_id, workspace_id)?;
+    records.retain(|r| {
+        r.workspace.as_ref().is_none_or(|w| {
+            super::team_scope::can_read_team_path(state, identity, Path::new(&w.canonical_path))
+        })
+    });
     for record in &mut records {
         record.active_turn = super::handlers::session_id_has_active_turn(
             busy_sessions,
@@ -298,6 +331,7 @@ fn session_ref_records(
 /// no second registry or offset-based catalog is introduced.
 pub fn catalog_bootstrap(
     state: &AppState,
+    identity: Option<&super::router::AuthIdentity>,
     profile_ids: &[String],
     mut global: HashMap<String, Vec<SessionInfo>>,
     busy_sessions: &HashSet<SessionKey>,
@@ -308,6 +342,7 @@ pub fn catalog_bootstrap(
     for profile_id in profile_ids {
         let (profile_workspaces, mut profile_records) = session_ref_records(
             state,
+            identity,
             profile_id,
             global.remove(profile_id).unwrap_or_default(),
             busy_sessions,
@@ -393,6 +428,7 @@ pub fn catalog_bootstrap(
 /// reconciled in one batch; unchanged reads do not rewrite either catalog.
 pub fn session_ref_catalog(
     state: &Arc<AppState>,
+    identity: Option<&super::router::AuthIdentity>,
     profile_id: &str,
     global: Vec<SessionInfo>,
     busy_sessions: HashSet<SessionKey>,
@@ -400,6 +436,7 @@ pub fn session_ref_catalog(
 ) -> Result<SessionListResult, octos_ui_protocol::ui_protocol::RpcError> {
     let (workspaces, records) = session_ref_records(
         state,
+        identity,
         profile_id,
         global,
         &busy_sessions,

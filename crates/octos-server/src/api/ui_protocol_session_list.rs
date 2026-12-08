@@ -171,9 +171,11 @@ async fn handle_session_ref_list(
     };
     let catalog_state = Arc::clone(state);
     let catalog_profile_id = profile_id.to_owned();
+    let catalog_identity = ws.notification_identity.clone();
     let result = match tokio::task::spawn_blocking(move || {
         super::workspace_protocol::session_ref_catalog(
             &catalog_state,
+            catalog_identity.as_ref(),
             &catalog_profile_id,
             global,
             busy_sessions,

@@ -608,6 +608,17 @@ pub(super) async fn handle_raw_appui_rpc_with_identity(
         return true;
     }
 
+    if let Err(err) = crate::api::team_revocation::authorize_raw_rpc(
+        state,
+        connection_identity.or(ws.notification_identity.as_ref()),
+        connection_profile_id,
+        request.method.as_str(),
+        &request.params,
+    ) {
+        let _ = send_rpc_error(ws, Some(id), err);
+        return true;
+    }
+
     let result = match request.method.as_str() {
         SAMPLE_PREPARE => {
             if !sample_prepare_available(state, features) || ws.is_external() || ws.session_ingress
@@ -936,7 +947,13 @@ pub(super) async fn handle_raw_appui_rpc_with_identity(
             session_history_search::page(ws, state, request, connection_profile_id, features).await
         }
         APPUI_METHOD_SESSION_HISTORY_LIST => {
-            session_history::list(state, request, connection_profile_id).await
+            session_history::list(
+                state,
+                connection_identity.or(ws.notification_identity.as_ref()),
+                request,
+                connection_profile_id,
+            )
+            .await
         }
         APPUI_METHOD_PROFILE_SKILLS_LIST => {
             raw_profile_skills_list(state, request, connection_profile_id).await

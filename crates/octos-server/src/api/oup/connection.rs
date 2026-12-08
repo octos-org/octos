@@ -101,7 +101,7 @@ pub(crate) trait FrameSink: Send + Sync {
 #[derive(Clone)]
 pub(crate) struct WsConnection {
     pub(super) browser_authenticated: bool,
-    pub(super) notification_identity: Option<AuthIdentity>,
+    pub(crate) notification_identity: Option<AuthIdentity>,
     pub(super) snapshot_owner: Option<Arc<crate::api::snapshot_sharing::Owner>>,
     pub(super) writer: mpsc::Sender<WsMessage>,
     pub(super) stdio_writer: Option<std::sync::mpsc::SyncSender<WsMessage>>,

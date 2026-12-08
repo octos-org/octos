@@ -195,7 +195,20 @@ pub(super) async fn handle_session_open_with_mode(
             Path::new(ws_root),
             crate::api::team_auth::TeamAction::Read,
         ) {
-            Ok(Some(g)) => outcome.result.opened.seat = Some(g.seat.as_str().to_owned()),
+            Ok(Some(g)) => {
+                if !features.team_workspaces {
+                    let _ = send_rpc_error(
+                        ws,
+                        Some(id),
+                        RpcError::permission_denied(
+                            "team workspaces require a team-capable client",
+                        )
+                        .with_data(json!({ "kind": "team_client_upgrade_required" })),
+                    );
+                    return false;
+                }
+                outcome.result.opened.seat = Some(g.seat.as_str().to_owned());
+            }
             Ok(None) => {}
             Err(e) => {
                 let _ = send_rpc_error(ws, Some(id), e);
