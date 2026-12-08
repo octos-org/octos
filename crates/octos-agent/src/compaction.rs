@@ -897,42 +897,37 @@ fn shorten_long_argument_strings(value: &mut serde_json::Value) -> bool {
     }
 }
 
-/// Age old tool rows once `messages` exceed `soft_budget` tokens: a long tool
-/// loop is pinned tail that compaction cannot summarize. Every row before the
-/// aging frontier that `is_protected` does not exempt loses replayed
-/// reasoning and has its tool output and long tool-call argument strings cut
-/// to their head and tail. The frontier keeps at least
-/// [`AGING_RAW_RECENT_ROUNDS`] assistant rounds raw and moves in whole
-/// [`AGING_BATCH_ROUNDS`] steps; the cuts are deterministic and idempotent,
-/// so the aged prefix stays byte-identical between frontier moves. Returns
-/// the indices of the rows it changed.
-pub fn age_tool_rows(
-    messages: &mut [Message],
-    soft_budget: usize,
-    is_protected: impl Fn(usize) -> bool,
-) -> Vec<usize> {
-    let total: usize = messages
-        .iter()
-        .map(|m| estimate_message_tokens(m) as usize)
-        .sum();
-    if total <= soft_budget {
-        return Vec::new();
-    }
+/// Newest assistant rounds left raw when the request would overflow the
+/// provider window even after batched aging.
+pub const HARD_RAW_RECENT_ROUNDS: usize = 3;
+
+/// Index of the first row of the newest `keep` assistant rounds; 0 when the
+/// conversation has fewer rounds.
+pub fn raw_rounds_start(messages: &[Message], keep: usize) -> usize {
     let rounds = messages
         .iter()
         .enumerate()
         .filter(|(_, m)| m.role == MessageRole::Assistant)
         .map(|(index, _)| index)
         .collect::<Vec<_>>();
-    let aged_rounds = rounds.len().saturating_sub(AGING_RAW_RECENT_ROUNDS) / AGING_BATCH_ROUNDS
-        * AGING_BATCH_ROUNDS;
-    let raw_from = if aged_rounds == 0 {
-        0
-    } else {
-        rounds[aged_rounds]
-    };
+    rounds
+        .len()
+        .checked_sub(keep)
+        .and_then(|first| rounds.get(first).copied())
+        .unwrap_or(0)
+}
+
+/// Age every row before `end` that `is_protected` does not exempt: drop
+/// replayed reasoning and cut the tool output and long tool-call argument
+/// strings to their head and tail. The cuts are deterministic and
+/// idempotent. Returns the indices of the rows it changed.
+pub fn age_rows_before(
+    messages: &mut [Message],
+    end: usize,
+    is_protected: impl Fn(usize) -> bool,
+) -> Vec<usize> {
     let mut changed = Vec::new();
-    for (index, message) in messages[..raw_from].iter_mut().enumerate() {
+    for (index, message) in messages[..end].iter_mut().enumerate() {
         if is_protected(index) {
             continue;
         }
@@ -959,6 +954,33 @@ pub fn age_tool_rows(
         }
     }
     changed
+}
+
+/// Batched aging once `messages` exceed `soft_budget` tokens: a long tool
+/// loop is pinned tail that compaction cannot summarize. Rows before the
+/// frontier are aged by [`age_rows_before`]; the frontier keeps at least
+/// [`AGING_RAW_RECENT_ROUNDS`] assistant rounds raw and moves in whole
+/// [`AGING_BATCH_ROUNDS`] steps, so the aged prefix stays byte-identical
+/// between frontier moves. Returns the indices of the rows it changed.
+pub fn age_tool_rows(
+    messages: &mut [Message],
+    soft_budget: usize,
+    is_protected: impl Fn(usize) -> bool,
+) -> Vec<usize> {
+    if estimate_messages_tokens(messages) as usize <= soft_budget {
+        return Vec::new();
+    }
+    let rounds = messages
+        .iter()
+        .filter(|m| m.role == MessageRole::Assistant)
+        .count();
+    let aged_rounds =
+        rounds.saturating_sub(AGING_RAW_RECENT_ROUNDS) / AGING_BATCH_ROUNDS * AGING_BATCH_ROUNDS;
+    if aged_rounds == 0 {
+        return Vec::new();
+    }
+    let raw_from = raw_rounds_start(messages, rounds - aged_rounds);
+    age_rows_before(messages, raw_from, is_protected)
 }
 
 /// Workspace-declared compaction settings for an agent without a
@@ -1129,9 +1151,13 @@ impl PromptContextManager for LocalPromptContext<'_> {
         {
             compacted = self.compact(messages, KEEP_RECENT_TOKENS.min(threshold / 2));
         }
-        // The verbatim tail alone can still overflow the window (one huge
-        // tool output): drop oldest rows until the request fits.
+        // Still over the window: age everything but the newest rounds, then
+        // drop the oldest rows until the request fits.
         let hard_limit = (request.context_window as f64 * 0.8 / SAFETY_MARGIN) as u32;
+        if estimate_messages_tokens(messages) > hard_limit {
+            let raw_from = raw_rounds_start(messages, HARD_RAW_RECENT_ROUNDS);
+            compacted |= !age_rows_before(messages, raw_from, |_| false).is_empty();
+        }
         if estimate_messages_tokens(messages) > hard_limit {
             let dropped = fallback_trim(messages, hard_limit);
             if dropped > 0 {

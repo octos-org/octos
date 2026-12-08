@@ -4333,28 +4333,45 @@ fn entry_prompt_tokens(entry: &PromptMessageEntry) -> usize {
     estimate_messages_tokens(std::slice::from_ref(&entry.message))
 }
 
-/// Age the outgoing projection with the shared batched aging pass
-/// ([`octos_agent::compaction::age_tool_rows`]) once it exceeds the soft
-/// budget (or `budget`, the hard provider window, if smaller): a long tool
-/// loop is pinned tail that compaction cannot summarize. Protected rows are
-/// never aged. If the frame is still over `budget` because a recent tool
-/// output alone exceeds the window, a final pass shortens oversized
-/// unprotected tool outputs so dispatch still fits. Pairing, roles and
-/// ordering are unchanged; the ledger is never modified.
+/// Fit the outgoing projection: a long tool loop is pinned tail that
+/// compaction cannot summarize. First the shared batched aging pass
+/// ([`octos_agent::compaction::age_tool_rows`]) above the soft budget (or
+/// `budget`, the hard provider window, if smaller). If the frame is still over
+/// `budget`, every row before the newest
+/// [`octos_agent::compaction::HARD_RAW_RECENT_ROUNDS`] rounds is aged; if a
+/// recent tool output alone still overflows, oversized unprotected tool
+/// outputs in that recent tail are cut so dispatch fits. Protected rows are
+/// never touched; pairing, roles and ordering are unchanged; the ledger is
+/// never modified.
 fn relieve_pinned_tail_context_pressure(
     entries: &mut [PromptMessageEntry],
     budget: usize,
     truncated_item_ids: &mut Vec<TranscriptItemId>,
 ) {
+    use octos_agent::compaction::{
+        AGING_KEEP_BYTES, AGING_SOFT_BUDGET_TOKENS, HARD_RAW_RECENT_ROUNDS, age_rows_before,
+        age_tool_rows, raw_rounds_start,
+    };
     let mut messages = entries
         .iter_mut()
         .map(|entry| std::mem::replace(&mut entry.message, message(MessageRole::User, "")))
         .collect::<Vec<_>>();
-    let aged = octos_agent::compaction::age_tool_rows(
+    let protected = entries
+        .iter()
+        .map(|entry| entry.protected)
+        .collect::<Vec<_>>();
+    let mut aged = age_tool_rows(
         &mut messages,
-        budget.min(octos_agent::compaction::AGING_SOFT_BUDGET_TOKENS),
-        |index| entries[index].protected,
+        budget.min(AGING_SOFT_BUDGET_TOKENS),
+        |index| protected[index],
     );
+    let mut tail_start = 0;
+    if estimate_messages_tokens(&messages) > budget {
+        tail_start = raw_rounds_start(&messages, HARD_RAW_RECENT_ROUNDS);
+        aged.extend(age_rows_before(&mut messages, tail_start, |index| {
+            protected[index]
+        }));
+    }
     for (entry, message) in entries.iter_mut().zip(messages) {
         entry.message = message;
     }
@@ -4364,17 +4381,16 @@ fn relieve_pinned_tail_context_pressure(
         }
     }
     let mut total = entries.iter().map(entry_prompt_tokens).sum::<usize>();
-    // Last-resort guard: an oversized tool output can exceed the provider
+    // Last resort: an oversized recent tool output can exceed the provider
     // window on its own. Shorten it in the outgoing projection only.
-    let keep_bytes =
-        octos_agent::compaction::AGING_KEEP_BYTES.min(budget.saturating_mul(2).max(256));
-    for entry in entries.iter_mut() {
+    let keep_bytes = AGING_KEEP_BYTES.min(budget.saturating_mul(2).max(256));
+    for entry in entries[tail_start..].iter_mut() {
         if total <= budget {
             break;
         }
         if entry.protected
             || entry.message.role != MessageRole::Tool
-            || entry.message.content.len() <= keep_bytes * 2
+            || entry.message.content.len() <= keep_bytes
         {
             continue;
         }
