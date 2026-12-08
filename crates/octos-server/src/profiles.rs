@@ -585,11 +585,6 @@ pub struct CredentialPoolEntry {
     /// each id with an API key env var from `env_vars` via `api_key_env`.
     #[serde(default)]
     pub credential_ids: Vec<String>,
-    /// Per-credential env var names (legacy bulk form). When both this and
-    /// `credential_ids` are present, `credential_ids` takes priority and
-    /// env vars are looked up by id.
-    #[serde(default)]
-    pub credential_env_vars: Vec<String>,
     /// Default cooldown applied to 429 responses without an explicit
     /// `reset_at` hint. Milliseconds.
     #[serde(default)]
@@ -605,7 +600,6 @@ impl Default for CredentialPoolEntry {
         Self {
             strategy: default_rotation_strategy(),
             credential_ids: Vec::new(),
-            credential_env_vars: Vec::new(),
             default_cooldown_ms: None,
             state_path: None,
         }
