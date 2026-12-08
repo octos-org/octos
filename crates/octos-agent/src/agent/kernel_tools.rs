@@ -24,7 +24,8 @@ use super::activity::LoopActivityState;
 use super::loop_runner::{
     GRACE_FINAL_ITERATION_NOTICE, LoopErrorAction, MALFORMED_TOOLCALL_FEEDBACK_LIMIT,
     MAX_TOKENS_CONTINUATION_LIMIT, MAX_TOKENS_EMPTY_EXHAUSTED_MESSAGE,
-    MAX_TOKENS_EMPTY_RECOVERY_PROMPT, budget_reminder, terminal_tool_retry_message,
+    MAX_TOKENS_EMPTY_RECOVERY_PROMPT, any_tool_invocation_errored, budget_reminder, spawn_only_ack,
+    terminal_tool_retry_message,
 };
 use super::loop_state::LoopRetryState;
 use super::message_repair::sanitize_tool_call_id;
@@ -89,6 +90,7 @@ impl Agent {
                 last_reply: None,
                 notes: Vec::new(),
                 malformed: 0,
+                spawn_ack: false,
                 progress_checks: Vec::new(),
             }),
         });
@@ -203,7 +205,7 @@ impl Agent {
             messages: rows,
             assistant_segments,
             tool_results: done.tool_results,
-            synthesized_from_spawn_only: false,
+            synthesized_from_spawn_only: done.spawn_ack,
             pending_approval: done.pending_approval,
         };
         // A failed model call ends the turn with an error that carries the
@@ -296,6 +298,8 @@ struct StepState {
     notes: Vec<Message>,
     /// Tool calls with unparseable arguments reported back to the model.
     malformed: u32,
+    /// Whether the turn ended on the acknowledgement of background work.
+    spawn_ack: bool,
     /// Progress checks added to tool results in `prompt`: the result's place
     /// in the session and the text, so the stored row gets the same text.
     progress_checks: Vec<(usize, String)>,
@@ -655,9 +659,72 @@ impl Hook for ToolSteps<'_> {
                 self.tracker,
             );
             if let Err(error) = check.await {
-                state.stop = Some(Stop::Fail(error));
+                // The agent loop lets its retry rules decide about a failed
+                // verifier call; so does this.
+                let action = self.agent.handle_loop_error_with_dispatch(
+                    &error,
+                    &mut state.retry,
+                    at,
+                    &mut state.prompt,
+                );
+                if matches!(action, LoopErrorAction::Bail) {
+                    state.stop = Some(Stop::Fail(error));
+                }
             }
         }
+        // A batch that started background work ends the turn with an
+        // acknowledgement, unless a call in it failed or the verifier objects.
+        let tools = &self.agent.tools;
+        let started_background = calls
+            .iter()
+            .any(|call| tools.is_spawn_only(&self.agent.effective_tool_call(call).name));
+        let mut acknowledged = false;
+        if started_background
+            && !suspended
+            && state.stop.is_none()
+            && !any_tool_invocation_errored(&rows, &ran, &outcomes)
+        {
+            let gated = state
+                .ledger
+                .as_ref()
+                .is_some_and(TurnLedger::ready_gate_active);
+            let at = state.turn.iteration();
+            let allowed = match gated {
+                false => Ok(true),
+                true => {
+                    let verdict = self.agent.verifier_allows_termination(
+                        &mut state.notes,
+                        state.ledger.as_mut(),
+                        "Background work started.",
+                        at,
+                        &mut state.turn,
+                        self.tracker,
+                    );
+                    verdict.await
+                }
+            };
+            match allowed {
+                Ok(true) => {
+                    let ran = self.agent.effective_tool_response(&ran);
+                    let background = ran
+                        .tool_calls
+                        .iter()
+                        .filter(|c| tools.is_spawn_only(&c.name));
+                    let supervisor = tools.supervisor();
+                    let mut names = Vec::new();
+                    for call in background {
+                        supervisor.mark_synth_ack_emitted(&call.id);
+                        names.push(call.name.as_str());
+                    }
+                    state.stop = Some(Stop::Reply(spawn_only_ack(&names)));
+                    state.spawn_ack = true;
+                    acknowledged = true;
+                }
+                Ok(false) => {}
+                Err(error) => state.stop = Some(Stop::Fail(error)),
+            }
+        }
+        let ending = suspended || acknowledged;
         let output = |call: &ToolCall| {
             let id = sanitize_tool_call_id(&call.id);
             let row = rows.iter().find(|row| {
@@ -668,10 +735,10 @@ impl Hook for ToolSteps<'_> {
                     content: row.content.clone(),
                     media: row.media.clone(),
                     is_error: outcomes.iter().any(|(done, ok)| *done == id && !ok),
-                    terminate: suspended,
+                    terminate: ending,
                 },
                 None => ToolOutput {
-                    terminate: suspended,
+                    terminate: ending,
                     ..ToolOutput::error(format!(
                         "Tool {} was not run: it repeats an identical call in this batch.",
                         call.name
