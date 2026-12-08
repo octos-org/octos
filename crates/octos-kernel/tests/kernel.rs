@@ -7,11 +7,8 @@ use std::sync::{Arc, Mutex};
 use async_trait::async_trait;
 use octos_core::{Message, MessageRole, ToolCall};
 use octos_kernel::{
-    Agent, CancellationToken, Compaction, Hook, RunEnd, Tool, ToolOutput, Turn, TurnDecision,
-};
-use octos_llm::{
-    ChatConfig, ChatResponse, ChatStream, LlmProvider, StopReason, StreamEvent, TokenUsage,
-    ToolSpec,
+    Agent, CancellationToken, ChatConfig, Compaction, Hook, Model, ModelStream, RunEnd, StopReason,
+    StreamEvent, TokenUsage, Tool, ToolOutput, ToolSpec, Turn, TurnDecision,
 };
 
 /// Replays one scripted stream per request and records what it was sent.
@@ -34,33 +31,25 @@ impl Script {
 }
 
 #[async_trait]
-impl LlmProvider for Script {
-    async fn chat(
+impl Model for Script {
+    async fn stream(
         &self,
         messages: &[Message],
         _: &[ToolSpec],
         _: &ChatConfig,
-    ) -> eyre::Result<ChatResponse> {
-        self.summaries.lock().unwrap().push(messages.to_vec());
-        Ok(ChatResponse {
-            content: Some("SUMMARY".into()),
-            reasoning_content: None,
-            tool_calls: Vec::new(),
-            stop_reason: StopReason::EndTurn,
-            usage: TokenUsage {
+    ) -> eyre::Result<ModelStream> {
+        if messages[0].content.starts_with("You summarize") {
+            self.summaries.lock().unwrap().push(messages.to_vec());
+            let usage = TokenUsage {
                 input_tokens: 7,
                 ..TokenUsage::default()
-            },
-            provider_index: None,
-        })
-    }
-
-    async fn chat_stream(
-        &self,
-        messages: &[Message],
-        _: &[ToolSpec],
-        _: &ChatConfig,
-    ) -> eyre::Result<ChatStream> {
+            };
+            let reply = vec![
+                StreamEvent::TextDelta("SUMMARY".into()),
+                StreamEvent::Usage(usage),
+            ];
+            return Ok(Box::pin(futures::stream::iter(reply)));
+        }
         self.requests.lock().unwrap().push(messages.to_vec());
         let reply = self
             .replies
@@ -69,14 +58,6 @@ impl LlmProvider for Script {
             .pop_front()
             .expect("unscripted request");
         Ok(Box::pin(futures::stream::iter(reply)))
-    }
-
-    fn model_id(&self) -> &str {
-        "scripted"
-    }
-
-    fn provider_name(&self) -> &str {
-        "scripted"
     }
 }
 
@@ -422,7 +403,7 @@ async fn the_summary_request_fits_the_budget_for_cjk_text() {
 
     assert_eq!(out.end, RunEnd::Done);
     let summaries = script.summaries.lock().unwrap();
-    let request_tokens = script.estimate_request_tokens(&summaries[0], &[]);
+    let request_tokens = script.estimate_tokens(&summaries[0], &[]);
     assert!(
         request_tokens <= 7_000,
         "summary request is {request_tokens} tokens"

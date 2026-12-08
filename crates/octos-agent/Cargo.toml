@@ -14,7 +14,7 @@ octos-ui-protocol = { workspace = true }
 octos-runtime-support = { workspace = true }
 octos-memory = { workspace = true }
 octos-llm = { workspace = true }
-octos-kernel = { workspace = true }
+octos-kernel = { workspace = true, features = ["llm"] }
 octos-plugin = { workspace = true }
 # codex-execpolicy = { workspace = true }  # Enable when codex builds
 # codex-file-search = { workspace = true }
