@@ -33,7 +33,6 @@ const EVENTS_ROTATED_FILE_NAME: &str = "supervisor-events.jsonl.old";
 const EVENTS_LOCK_FILE_NAME: &str = "supervisor-events.lock";
 const SNAPSHOT_FILE_NAME: &str = "supervisor-snapshot.json";
 const CONTINUATIONS_DB_FILE_NAME: &str = "supervisor-continuations.db";
-const CONTINUATIONS_MIGRATED_KEY: &str = "migrated_from_jsonl";
 const CONTINUATIONS_SEQ_KEY: &str = "last_seq";
 const SNAPSHOT_SCHEMA_VERSION: u32 = 1;
 const APPEND_LOCK_TIMEOUT: Duration = Duration::from_secs(30);
@@ -1166,18 +1165,6 @@ impl SupervisorStore {
     }
 
     fn load_state_with_cutoff(&self) -> io::Result<(SupervisorState, u64)> {
-        let (mut state, snapshot_last_sequence) = self.load_jsonl_state_with_cutoff()?;
-        if self.continuations_db_path.exists() {
-            let (wal_continuations, wal_event_ids) = self.load_continuations_from_sqlite()?;
-            for (key, rec) in wal_continuations {
-                state.continuations.insert(key, rec);
-            }
-            state.applied_event_ids.extend(wal_event_ids);
-        }
-        Ok((state, snapshot_last_sequence))
-    }
-
-    fn load_jsonl_state_with_cutoff(&self) -> io::Result<(SupervisorState, u64)> {
         let rows = self.read_ledger_rows()?;
         let snapshot = self.load_snapshot()?;
         let snapshot_last_sequence = snapshot.as_ref().map_or(0, |s| s.last_sequence);
@@ -1189,17 +1176,23 @@ impl SupervisorStore {
                 state.apply_ledger_row(&row);
             }
         }
+        if self.continuations_db_path.exists() {
+            let (wal_continuations, wal_event_ids) = self.load_continuations_from_sqlite()?;
+            for (key, rec) in wal_continuations {
+                state.continuations.insert(key, rec);
+            }
+            state.applied_event_ids.extend(wal_event_ids);
+        }
         Ok((state, snapshot_last_sequence))
     }
 
     /// Execute `work` against the SQLite WAL continuation outbox database,
-    /// opening and initializing WAL mode + one-shot legacy JSONL migration on
-    /// first use.
+    /// opening and initializing WAL mode on first use.
     fn with_continuations_conn<T>(
         &self,
         work: impl FnOnce(&mut rusqlite::Connection) -> rusqlite::Result<T>,
     ) -> io::Result<T> {
-        use rusqlite::{Connection, OptionalExtension, params};
+        use rusqlite::Connection;
 
         let mut slot = self
             .continuations_db
@@ -1207,7 +1200,7 @@ impl SupervisorStore {
             .unwrap_or_else(|e| e.into_inner());
         if slot.is_none() {
             self.ensure_root_dir()?;
-            let mut conn = Connection::open(&self.continuations_db_path).map_err(sqlite_io_err)?;
+            let conn = Connection::open(&self.continuations_db_path).map_err(sqlite_io_err)?;
             conn.busy_timeout(Duration::from_secs(5))
                 .map_err(sqlite_io_err)?;
             conn.pragma_update(None, "journal_mode", "WAL")
@@ -1228,65 +1221,6 @@ impl SupervisorStore {
                  );",
             )
             .map_err(sqlite_io_err)?;
-
-            // One-shot import of legacy JSONL/snapshot continuations into SQLite WAL.
-            let migrated: Option<String> = conn
-                .query_row(
-                    "SELECT v FROM continuation_meta WHERE k = ?1",
-                    params![CONTINUATIONS_MIGRATED_KEY],
-                    |row| row.get(0),
-                )
-                .optional()
-                .map_err(sqlite_io_err)?;
-            if migrated.is_none() {
-                let legacy = if self.events_path.exists() || self.snapshot_path.exists() {
-                    Some(self.load_jsonl_state_with_cutoff()?.0)
-                } else {
-                    None
-                };
-                let tx = conn
-                    .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
-                    .map_err(sqlite_io_err)?;
-                if let Some(legacy_state) = legacy {
-                    {
-                        let mut stmt = tx
-                            .prepare(
-                                "INSERT OR IGNORE INTO continuations (continuation_key, record_json)
-                                 VALUES (?1, ?2)",
-                            )
-                            .map_err(sqlite_io_err)?;
-                        for (key, rec) in legacy_state.continuations {
-                            let json = serde_json::to_string(&rec).map_err(invalid_data)?;
-                            stmt.execute(params![key, json]).map_err(sqlite_io_err)?;
-                        }
-                    }
-                    {
-                        let mut ev_stmt = tx
-                            .prepare(
-                                "INSERT OR IGNORE INTO continuation_events (event_id)
-                                 VALUES (?1)",
-                            )
-                            .map_err(sqlite_io_err)?;
-                        for event_id in legacy_state.applied_event_ids {
-                            if !event_id.is_empty() {
-                                ev_stmt.execute(params![event_id]).map_err(sqlite_io_err)?;
-                            }
-                        }
-                    }
-                    let seq_str = legacy_state.last_sequence.to_string();
-                    tx.execute(
-                        "INSERT OR IGNORE INTO continuation_meta (k, v) VALUES (?1, ?2)",
-                        params![CONTINUATIONS_SEQ_KEY, seq_str],
-                    )
-                    .map_err(sqlite_io_err)?;
-                }
-                tx.execute(
-                    "INSERT OR IGNORE INTO continuation_meta (k, v) VALUES (?1, ?2)",
-                    params![CONTINUATIONS_MIGRATED_KEY, "1"],
-                )
-                .map_err(sqlite_io_err)?;
-                tx.commit().map_err(sqlite_io_err)?;
-            }
             *slot = Some(conn);
         }
         let conn = slot.as_mut().expect("connection initialized above");
