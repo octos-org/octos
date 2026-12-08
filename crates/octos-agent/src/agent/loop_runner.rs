@@ -511,7 +511,7 @@ impl Agent {
     /// A provider that learns its true context window asynchronously (the
     /// local probe, #2135) is resolved first, so the prompt is sized against
     /// the real window.
-    async fn prepare_model_prompt(
+    pub(super) async fn prepare_model_prompt(
         &self,
         messages: &mut Vec<Message>,
         turn: &mut LoopTurnState,
