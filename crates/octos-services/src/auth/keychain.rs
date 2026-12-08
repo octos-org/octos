@@ -526,8 +526,9 @@ fn macos_unlock(password: &str) -> Result<()> {
 /// Handles updates by deleting existing entries first.
 #[cfg(target_os = "macos")]
 fn macos_set_secret(name: &str, secret: &str) -> Result<()> {
-    // Delete all existing entries for this name
-    let _ = macos_delete_secret(name);
+    // Replace = delete-before-add; only a not-found delete may be ignored,
+    // a real delete failure stops here (issue #3494).
+    macos_delete_secret(name)?;
 
     // Add new entry
     let out = std::process::Command::new("security")
@@ -630,21 +631,29 @@ fn macos_get_secret(name: &str) -> Result<Option<String>> {
 ///
 /// Returns `Ok(true)` if deleted, `Ok(false)` if not found.
 #[cfg(target_os = "macos")]
+/// `security delete-generic-password` exit 44 = errSecItemNotFound: the
+/// replace path may ignore ONLY that; every other failure (locked
+/// keychain, permission, malformed input) is a real error and must not be
+/// silently swallowed before the add (issue #3494).
 fn macos_delete_secret(name: &str) -> Result<bool> {
     let mut deleted = false;
     loop {
         let out = std::process::Command::new("security")
             .args(["delete-generic-password", "-s", SERVICE, "-a", name])
-            .output();
-        match out {
-            Ok(o) if o.status.success() => {
-                deleted = true;
-                continue;
-            }
-            _ => break,
+            .output()
+            .wrap_err("failed to run security delete-generic-password")?;
+        if out.status.success() {
+            deleted = true;
+            continue;
         }
+        if out.status.code() == Some(44) {
+            return Ok(deleted);
+        }
+        eyre::bail!(
+            "security delete-generic-password failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
     }
-    Ok(deleted)
 }
 
 /// Check if the keychain is accessible (unlocked).
