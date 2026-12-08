@@ -85,6 +85,13 @@ impl Drop for TaskPromptHistory {
 
 /// Keep projection provenance beside the immutable output log, not in prompt
 /// messages: compaction, voice rewrites and skipped user rows cannot shift it.
+#[derive(Default)]
+struct TurnArtifacts {
+    files_modified: Vec<PathBuf>,
+    files_to_send: Vec<PathBuf>,
+    tool_results: Vec<(String, serde_json::Value)>,
+}
+
 struct TurnOutputLog {
     messages: Vec<Message>,
     provenance: AssistantSegmentProvenance,
@@ -115,10 +122,8 @@ impl TurnOutputLog {
         &self,
         turn: &LoopTurnState,
         content: String,
-        files_modified: Vec<std::path::PathBuf>,
-        files_to_send: Vec<std::path::PathBuf>,
+        artifacts: TurnArtifacts,
         streamed: bool,
-        tool_results: &[(String, serde_json::Value)],
     ) -> ConversationResponse {
         ConversationResponse {
             content,
@@ -126,12 +131,12 @@ impl TurnOutputLog {
             provider_metadata: None,
             token_usage: turn.total_usage().clone(),
             estimated_spend_usd: turn.priced_spend(),
-            files_modified,
-            files_to_send,
+            files_modified: artifacts.files_modified,
+            files_to_send: artifacts.files_to_send,
             streamed,
             messages: self.messages.clone(),
             assistant_segments: self.provenance.clone(),
-            tool_results: tool_results.to_vec(),
+            tool_results: artifacts.tool_results,
             synthesized_from_spawn_only: false,
             pending_approval: None,
         }
@@ -150,7 +155,7 @@ fn attach_conversation_progress(
     log: &TurnOutputLog,
 ) -> eyre::Report {
     let message = error.to_string();
-    let partial = log.response(turn, String::new(), Vec::new(), Vec::new(), false, &[]);
+    let partial = log.response(turn, String::new(), TurnArtifacts::default(), false);
     attach_partial_usage(error, turn.total_usage().clone())
         .wrap_err(super::FailedConversationProgress { partial, message })
 }
@@ -167,17 +172,26 @@ fn attach_evidence_progress(
     error: eyre::Report,
     turn: &LoopTurnState,
     log: &TurnOutputLog,
-    files_modified: &[PathBuf],
-    files_to_send: &[PathBuf],
-    metadata: &[(String, serde_json::Value)],
+    artifacts: &TurnArtifacts,
 ) -> eyre::Report {
     let mut error = attach_conversation_progress(error, turn, log);
     if let Some(progress) = error.downcast_mut::<super::FailedConversationProgress>() {
-        progress.partial.files_modified = files_modified.to_vec();
-        progress.partial.files_to_send = files_to_send.to_vec();
-        progress.partial.tool_results = metadata.to_vec();
+        progress.partial.files_modified = artifacts.files_modified.clone();
+        progress.partial.files_to_send = artifacts.files_to_send.clone();
+        progress.partial.tool_results = artifacts.tool_results.clone();
     }
     error
+}
+
+const GRACE_FINAL_ITERATION_NOTICE: &str = "[budget notice] This is your FINAL iteration — the run stops \
+     immediately after it, and tools are disabled in this response. \
+     Do NOT start new work; give your final answer NOW: what you \
+     completed and validated, which files you changed, and what \
+     remains.";
+
+enum ShellSpiralResolution {
+    SplicedContinue,
+    Terminal(String),
 }
 
 /// Prepended to the user content on a live video-call turn so the model treats
@@ -472,6 +486,129 @@ impl Agent {
         (session_id, "agent".to_string())
     }
 
+    fn emit_retry_event(
+        &self,
+        retry_state: &mut LoopRetryState,
+        variant: &str,
+        decision: LoopDecision,
+        iteration: u32,
+        err_msg: &str,
+    ) {
+        if let Some(sink) = self.harness_event_sink.as_deref() {
+            let (session_id, task_id) = self.harness_error_context();
+            let event = retry_state.emit_event(
+                variant,
+                decision,
+                session_id,
+                task_id,
+                None,
+                None,
+                Some(iteration),
+            );
+            if let Err(error) = write_event_to_sink(sink, &event) {
+                tracing::debug!(error = %error, "{err_msg}");
+            }
+        }
+    }
+
+    fn resolve_shell_spiral(
+        &self,
+        messages: &mut [Message],
+        retry_state: &mut LoopRetryState,
+        iteration: u32,
+        phase: &str,
+    ) -> Option<ShellSpiralResolution> {
+        let outcome = self.dispatch_shell_retry_recovery(messages, retry_state, iteration)?;
+        let should_splice = matches!(
+            (&outcome.recovery.kind, outcome.decision),
+            (ShellRetryRecoveryKind::RetryLimit, LoopDecision::Escalate),
+        );
+        if should_splice {
+            if let Some(idx) = latest_tool_batch_index(messages, "shell") {
+                messages[idx].content = outcome.recovery.content;
+                warn!(
+                    phase,
+                    "shell spiral fired; injected recovery notice into latest shell Tool and continuing for LLM summary"
+                );
+                return Some(ShellSpiralResolution::SplicedContinue);
+            }
+        }
+        let terminal_content =
+            if matches!(outcome.recovery.kind, ShellRetryRecoveryKind::RetryLimit) {
+                shell_retry_terminal_user_message(&outcome.recovery.content)
+            } else {
+                outcome.recovery.content
+            };
+        warn!(
+            recovery_kind = ?outcome.recovery.kind,
+            decision = %outcome.decision,
+            "shell spiral terminal: returning recovered content as final assistant reply"
+        );
+        Some(ShellSpiralResolution::Terminal(terminal_content))
+    }
+
+    fn maybe_retry_loop_error(
+        &self,
+        error: eyre::Report,
+        retry_state: &mut LoopRetryState,
+        iteration: u32,
+        messages: &mut Vec<Message>,
+        check_failfast: bool,
+    ) -> std::result::Result<(), eyre::Report> {
+        if check_failfast && self.failfast_llm_bail(&error) {
+            return Err(error);
+        }
+        match self.handle_loop_error_with_dispatch(&error, retry_state, iteration, messages) {
+            LoopErrorAction::Retry => Ok(()),
+            LoopErrorAction::Bail => Err(error),
+        }
+    }
+
+    async fn prepare_iteration_prompt(
+        &self,
+        messages: &mut Vec<Message>,
+        turn: &mut LoopTurnState,
+        iteration: u32,
+        grace_iteration: bool,
+        is_task: bool,
+    ) -> Result<std::sync::Arc<octos_llm::SharedToolSpecs>> {
+        let tools_spec = if grace_iteration {
+            std::sync::Arc::new(octos_llm::SharedToolSpecs::new(Vec::new()))
+        } else {
+            self.tools.specs_shared()
+        };
+        if iteration == 1 {
+            if let Some(summary) = self.maybe_run_preflight_compaction(messages)? {
+                self.save_conversation_episode(summary).await;
+            }
+        }
+        self.llm.ensure_ready().await;
+        if is_task {
+            prepare_task_messages(self, messages, turn);
+        } else {
+            prepare_conversation_messages(self, messages, turn);
+        }
+        let compact = self.maybe_run_turn_compaction(messages, iteration);
+        let summary = if is_task {
+            compact.map_err(|error| attach_partial_usage(error, turn.total_usage().clone()))?
+        } else {
+            compact?
+        };
+        if let Some(summary) = summary {
+            self.save_conversation_episode(summary).await;
+        }
+        self.prepare_prompt_with_context_manager(
+            messages,
+            if iteration == 1 {
+                PromptContextPhase::TurnStart
+            } else {
+                PromptContextPhase::Iteration
+            },
+            iteration,
+        );
+        Ok(tools_spec)
+    }
+
     /// Shell-spiral dispatch (M6.2, issue #489). Routes the existing shell
     /// retry recovery through the [`LoopRetryState`] state machine so
     /// operators see one coherent retry ledger and the spiral bucket is
@@ -489,24 +626,6 @@ impl Agent {
         retry_state: &mut LoopRetryState,
         iteration: u32,
     ) -> Option<ShellSpiralOutcome> {
-        // Fix #1 (2026-05-10, codex round 2): the spiral detector must be
-        // INTRA-TURN. Two prior bugs:
-        //   (a) the unconditional dispatch scanned the entire session's
-        //       message history, so once any past turn accumulated a
-        //       4-shell streak with failures, every subsequent turn was
-        //       force-ended regardless of its tool;
-        //   (b) gating only on `latest_completed_tool_name == shell`
-        //       would (i) miss multi-tool batches like
-        //       `[shell, read_file]` where the trailing Tool message is
-        //       `read_file`, AND (ii) trip on a single fresh shell call
-        //       in a new user turn that happens to come AFTER stale
-        //       history.
-        //
-        // Restrict the scan to the slice from the most recent
-        // `MessageRole::User` onward (the current user turn) and gate on
-        // "did the latest completed Tool BATCH contain shell". With both
-        // in place the detector matches its intent: the LLM is currently
-        // spiraling on shell within this turn.
         let window_start = current_user_turn_start(messages);
         let window = &messages[window_start..];
         if !latest_tool_batch_contains(window, "shell") {
@@ -524,22 +643,13 @@ impl Agent {
             decision = %decision,
             "shell spiral detected; routing through LoopRetryState"
         );
-
-        if let Some(sink) = self.harness_event_sink.as_deref() {
-            let (session_id, task_id) = self.harness_error_context();
-            let event = retry_state.emit_event(
-                SHELL_SPIRAL_VARIANT,
-                decision,
-                session_id,
-                task_id,
-                /* workflow */ None,
-                /* phase */ None,
-                Some(iteration),
-            );
-            if let Err(error) = write_event_to_sink(sink, &event) {
-                tracing::debug!(error = %error, "failed to write shell-spiral retry event");
-            }
-        }
+        self.emit_retry_event(
+            retry_state,
+            SHELL_SPIRAL_VARIANT,
+            decision,
+            iteration,
+            "failed to write shell-spiral retry event",
+        );
         Some(ShellSpiralOutcome { recovery, decision })
     }
 
@@ -547,11 +657,6 @@ impl Agent {
     /// [`LoopRetryState`] state machine (M6.2). Returns the bucketed
     /// [`LoopDecision`] for the caller to act on. Also emits a typed
     /// `HarnessEventPayload::Retry` event to the harness sink.
-    ///
-    /// This does NOT replace [`Self::classify_loop_error`]: the error event
-    /// still gets emitted, metrics still update, and the caller still owns
-    /// the decision of whether to return `Err(report)` after the state
-    /// machine has been driven.
     pub(crate) fn dispatch_loop_error(
         &self,
         error: &HarnessError,
@@ -559,21 +664,13 @@ impl Agent {
         iteration: u32,
     ) -> LoopDecision {
         let decision = retry_state.observe(error);
-        if let Some(sink) = self.harness_event_sink.as_deref() {
-            let (session_id, task_id) = self.harness_error_context();
-            let event = retry_state.emit_event(
-                error.variant_name(),
-                decision,
-                session_id,
-                task_id,
-                /* workflow */ None,
-                /* phase */ None,
-                Some(iteration),
-            );
-            if let Err(error) = write_event_to_sink(sink, &event) {
-                tracing::debug!(error = %error, "failed to write harness retry event");
-            }
-        }
+        self.emit_retry_event(
+            retry_state,
+            error.variant_name(),
+            decision,
+            iteration,
+            "failed to write harness retry event",
+        );
         decision
     }
 
@@ -733,30 +830,21 @@ impl Agent {
         } else {
             LoopDecision::Escalate
         };
-        if let Some(sink) = self.harness_event_sink.as_deref() {
-            let (session_id, task_id) = self.harness_error_context();
-            let event = retry_state.emit_event(
-                "budget_exhaustion",
-                decision,
-                session_id,
-                task_id,
-                /* workflow */ None,
-                /* phase */ None,
-                Some(iteration),
+        self.emit_retry_event(
+            retry_state,
+            "budget_exhaustion",
+            decision,
+            iteration,
+            "failed to write budget-grace retry event",
+        );
+        if matches!(decision, LoopDecision::Grace) {
+            tracing::warn!(
+                iteration,
+                "absolute budget exhausted; granting one per-turn synthesis call"
             );
-            if let Err(error) = write_event_to_sink(sink, &event) {
-                tracing::debug!(error = %error, "failed to write budget-grace retry event");
-            }
-        }
-        match decision {
-            LoopDecision::Grace => {
-                tracing::warn!(
-                    iteration,
-                    "absolute budget exhausted; granting one per-turn synthesis call"
-                );
-                true
-            }
-            _ => false,
+            true
+        } else {
+            false
         }
     }
 
@@ -1068,14 +1156,7 @@ impl Agent {
                 let mut turn_output_log = TurnOutputLog::new(current_user);
 
                 let config = self.chat_config();
-                let mut files_modified = Vec::new();
-                let mut files_to_send = Vec::new();
-                // Accumulate the structured side-channel metadata that tools
-                // surface during this turn (today: `node_costs` from
-                // `run_pipeline`). Threaded into every `ConversationResponse`
-                // built below so the session actor can plumb it into the SSE
-                // `done` event for the W1.G4 cost panel.
-                let mut tool_structured_metadata: Vec<(String, serde_json::Value)> = Vec::new();
+                let mut artifacts = TurnArtifacts::default();
                 let turn_started_at = Instant::now();
                 let mut turn = LoopTurnState::new_with_budget(turn_started_at, &self.config);
                 let mut convergence = match self.convergence_intervals {
@@ -1170,14 +1251,7 @@ impl Agent {
                             // user's message (turn_output_log) and surface the
                             // deny reason as the assistant content. The LLM is
                             // never called.
-                            return Ok(turn_output_log.response(
-                                &turn,
-                                message,
-                                files_modified,
-                                files_to_send,
-                                false,
-                                &tool_structured_metadata,
-                            ));
+                            return Ok(turn_output_log.response(&turn, message, artifacts, false));
                         }
                         HookResult::Context(contexts) => {
                             // Inject each hook's stdout as a per-turn System
@@ -1239,26 +1313,9 @@ impl Agent {
                         let notice = "Turn stopped by user: in-flight tool calls were cancelled (subprocesses terminated).";
                         messages.push(Message::assistant(notice));
                         turn_output_log.push(Message::assistant(notice));
-                        return Ok(turn_output_log.response(
-                            &turn,
-                            notice.to_owned(),
-                            files_modified,
-                            files_to_send,
-                            false,
-                            &tool_structured_metadata,
-                        ));
+                        return Ok(turn_output_log.response(&turn, notice.to_owned(), artifacts, false));
                     }
-                    // Reflections stay at their original chronological position.
-                    // Re-appending an old checkpoint as the newest row makes
-                    // completed work look pending and invalidates prefix reuse.
-                    // #1691 grace: when the budget stop is converted into one
-                    // FINAL action call, that call must be the model's, not a
-                    // convergence reflection (which would `continue` straight
-                    // back into the exhausted budget and end the turn without
-                    // the deliverable the grace exists for).
                     let mut grace_iteration = false;
-                    // #2359: the canned message, kept as the final answer of
-                    // last resort when the grace call returns no text at all.
                     let mut grace_stop_message = String::new();
                     if let Some(stop) = turn.check_budget(self, activity.as_ref()) {
                         let stop_iteration = turn.iteration();
@@ -1270,30 +1327,9 @@ impl Agent {
                         ) {
                             turn.record_budget_stop(&stop);
                             // Skip system prompt + history; return only new messages
-                            return Ok(turn_output_log.response(
-                                &turn,
-                                stop.message(),
-                                files_modified,
-                                files_to_send,
-                                false,
-                                &tool_structured_metadata,
-                            ));
+                            return Ok(turn_output_log.response(&turn, stop.message(), artifacts, false));
                         }
-                        // #1691: grace was granted (we did not return) — this is
-                        // the FINAL iteration. Tell the model to deliver now
-                        // rather than start new work, so a grace call is not
-                        // wasted on more exploration (the mini4 failure mode).
-                        // #2359: the call also runs tools-disabled — a tool
-                        // result here could never be summarized, because the
-                        // budget is exhausted and the next response would be
-                        // the canned budget-stop message.
-                        messages.push(Message::user(
-                            "[budget notice] This is your FINAL iteration — the run stops \
-                             immediately after it, and tools are disabled in this response. \
-                             Do NOT start new work; give your final answer NOW: what you \
-                             completed and validated, which files you changed, and what \
-                             remains.",
-                        ));
+                        messages.push(Message::user(GRACE_FINAL_ITERATION_NOTICE));
                         grace_stop_message = stop.message();
                         grace_iteration = true;
                     }
@@ -1307,11 +1343,6 @@ impl Agent {
                         turn_started_at.elapsed(),
                         self.config.max_iterations,
                     );
-                    // #1691 (codex gap G6): as the run approaches its iteration
-                    // cap, warn the model in-band ONCE (~80%) so a long task
-                    // converges on a written deliverable instead of silently
-                    // hitting the wall with nothing produced (the mini4
-                    // review-worker failure mode). Non-forcing — it only nudges.
                     let max_iters = self.config.max_iterations;
                     if !budget_reminder_sent
                         && max_iters > 0
@@ -1329,62 +1360,15 @@ impl Agent {
                     self.reporter()
                         .report(ProgressEvent::Thinking { iteration });
 
-                    // RFC-0 (#1289): LRU tool deferral removed — every enabled
-                    // tool is emitted every turn (full schema).
-                    let tools_spec = if grace_iteration {
-                        std::sync::Arc::new(octos_llm::SharedToolSpecs::new(Vec::new()))
-                    } else {
-                        self.tools.specs_shared()
-                    };
-                    // #2359: the grace iteration is the turn's terminal
-                    // response, so it runs tools-disabled. A provider that
-                    // ignores the empty slice gets its calls dropped below
-                    // (the same convention as the reflection round above).
-                    // Harness M6.3: run preflight compaction before the first
-                    // LLM call when a compaction policy is wired and the
-                    // context already exceeds the declared threshold.
-                    if iteration == 1 {
-                        if let Some(summary) =
-                            self.maybe_run_preflight_compaction(&mut messages)?
-                        {
-                            // #1587 write side: a conversation large enough to
-                            // compact on entry is worth recalling later. Upserts
-                            // the per-session episode (see save_conversation_episode).
-                            self.save_conversation_episode(summary).await;
-                        }
-                    }
-                    // #2135 review P1: a provider that learns its true
-                    // context window asynchronously (the local probe) must
-                    // resolve BEFORE the trim below reads context_window() —
-                    // otherwise a resumed long transcript is compacted
-                    // against the stale catalog value. No-op (immediate) for
-                    // every other provider and once resolved.
-                    self.llm.ensure_ready().await;
-                    prepare_conversation_messages(self, &mut messages, &mut turn);
-                    // Harness M6.3: post-prep compaction pass so the declarative
-                    // runner sees the final shape of the conversation (after
-                    // tool-pair repair + system-message normalization). This
-                    // also feeds the validator rail on subsequent iterations.
-                    if let Some(summary) =
-                        self.maybe_run_turn_compaction(&mut messages, iteration)?
-                    {
-                        // #1587 write side: a conversation that compacts is
-                        // substantial enough to be worth recalling later.
-                        // Persist the compaction summary as an embedded
-                        // episode so a future conversation's session-start
-                        // recall can surface it. No-op without an embedder
-                        // or when episodes are disabled.
-                        self.save_conversation_episode(summary).await;
-                    }
-                    self.prepare_prompt_with_context_manager(
-                        &mut messages,
-                        if iteration == 1 {
-                            PromptContextPhase::TurnStart
-                        } else {
-                            PromptContextPhase::Iteration
-                        },
-                        iteration,
-                    );
+                    let tools_spec = self
+                        .prepare_iteration_prompt(
+                            &mut messages,
+                            &mut turn,
+                            iteration,
+                            grace_iteration,
+                            false,
+                        )
+                        .await?;
                     // Typed User-role tail (ADR "Stable versus volatile prompt
                     // content"): a System row here would rewrite the stable
                     // prefix at every checkpoint (Anthropic hoists all System
@@ -1599,20 +1583,16 @@ impl Agent {
                                 .await
                             {
                                 Ok(r) => r,
-                                Err(e) => {
-                                    if self.failfast_llm_bail(&e) {
-                                        return Err(attach_conversation_progress(e, &turn, &turn_output_log));
-                                    }
-                                    match self.handle_loop_error_with_dispatch(
-                                        &e,
-                                        &mut retry_state,
-                                        iteration,
-                                        &mut messages,
-                                    ) {
-                                        LoopErrorAction::Retry => continue,
-                                        LoopErrorAction::Bail => return Err(attach_conversation_progress(e, &turn, &turn_output_log)),
-                                    }
-                                }
+                                Err(e) => match self.maybe_retry_loop_error(
+                                    e,
+                                    &mut retry_state,
+                                    iteration,
+                                    &mut messages,
+                                    true,
+                                ) {
+                                    Ok(()) => continue,
+                                    Err(e) => return Err(attach_conversation_progress(e, &turn, &turn_output_log)),
+                                },
                             }
                         }
                         Err(e) => {
@@ -1688,17 +1668,15 @@ impl Agent {
                                     turn.total_usage().clone(),
                                 ));
                             }
-                            if self.failfast_llm_bail(&e) {
-                                return Err(attach_conversation_progress(e, &turn, &turn_output_log));
-                            }
-                            match self.handle_loop_error_with_dispatch(
-                                &e,
+                            match self.maybe_retry_loop_error(
+                                e,
                                 &mut retry_state,
                                 iteration,
                                 &mut messages,
+                                true,
                             ) {
-                                LoopErrorAction::Retry => continue,
-                                LoopErrorAction::Bail => return Err(attach_conversation_progress(e, &turn, &turn_output_log)),
+                                Ok(()) => continue,
+                                Err(e) => return Err(attach_conversation_progress(e, &turn, &turn_output_log)),
                             }
                         }
                     };
@@ -1820,14 +1798,7 @@ impl Agent {
                             return Ok(ConversationResponse {
                                 reasoning_content: response.reasoning_content.clone(),
                                 provider_metadata: Some(self.llm.provider_metadata_for_index(response.provider_index)),
-                                ..turn_output_log.response(
-                                    &turn,
-                                    content,
-                                    files_modified,
-                                    files_to_send,
-                                    streamed,
-                                    &tool_structured_metadata,
-                                )
+                                ..turn_output_log.response(&turn, content, artifacts, streamed)
                             });
                         }
                         StopReason::ToolUse => {
@@ -1842,9 +1813,7 @@ impl Agent {
                                         eyre::eyre!(reason),
                                         &turn,
                                         &turn_output_log,
-                                        &files_modified,
-                                        &files_to_send,
-                                        &tool_structured_metadata,
+                                        &artifacts,
                                     ));
                                 }
                                 if terminal_tools_for_turn.contains(&tc.name) {
@@ -1856,10 +1825,8 @@ impl Agent {
                                     return Ok(turn_output_log.response(
                                         &turn,
                                         terminal_tool_retry_message(&tc.name),
-                                        files_modified,
-                                        files_to_send,
+                                        artifacts,
                                         streamed,
-                                        &tool_structured_metadata,
                                     ));
                                 }
                                 // Identical calls can observe changing external
@@ -1907,97 +1874,28 @@ impl Agent {
                                 warn!("loop detected — breaking agent loop");
                                 {
                                     let spiral_iteration = turn.iteration();
-                                    if let Some(outcome) = self
-                                        .dispatch_shell_retry_recovery(
-                                            &messages,
-                                            &mut retry_state,
-                                            spiral_iteration,
-                                        )
-                                    {
-                                        // Fix #2 (codex round 2): branch on
-                                        // (recovery.kind, decision).
-                                        //   - RetryLimit + Escalate: splice
-                                        //     the system-shaped instruction
-                                        //     into the latest Tool message
-                                        //     and continue — the LLM gets ONE
-                                        //     iteration to produce a real
-                                        //     user-facing summary.
-                                        //   - RetryLimit + Exhausted: the
-                                        //     model already had its summary
-                                        //     chance and ignored it. Don't
-                                        //     loop again — return the recovery
-                                        //     content as terminal content.
-                                        //   - Success kinds: recovery.content
-                                        //     is RAW shell output extracted
-                                        //     from the noise. Original
-                                        //     return-as-content was correct
-                                        //     for these.
-                                        let should_splice = matches!(
-                                            (
-                                                &outcome.recovery.kind,
-                                                outcome.decision,
-                                            ),
-                                            (
-                                                ShellRetryRecoveryKind::RetryLimit,
-                                                LoopDecision::Escalate,
-                                            ),
-                                        );
-                                        if should_splice {
-                                            // Codex round-2 #d: target the
-                                            // latest SHELL Tool message in
-                                            // the trailing batch, not
-                                            // whichever Tool happens to be
-                                            // last. In a mixed
-                                            // `[shell, read_file]` batch
-                                            // the trailing Tool is read_file
-                                            // — splicing into it would
-                                            // mis-attribute the recovery
-                                            // instruction and silently drop
-                                            // the actual shell output.
-                                            if let Some(idx) =
-                                                latest_tool_batch_index(&messages, "shell")
-                                            {
-                                                messages[idx].content = outcome.recovery.content;
-                                                warn!(
-                                                    "shell spiral fired pre-execution; injected recovery notice into latest shell Tool and continuing for LLM summary"
-                                                );
+                                    if let Some(resolution) = self.resolve_shell_spiral(
+                                        &mut messages,
+                                        &mut retry_state,
+                                        spiral_iteration,
+                                        "pre-execution",
+                                    ) {
+                                        match resolution {
+                                            ShellSpiralResolution::SplicedContinue => {
                                                 continue 'agent_loop;
                                             }
+                                            ShellSpiralResolution::Terminal(terminal_content) => {
+                                                self.emit_cost_update(&turn, &response, attributed_cost);
+                                                return Ok(turn_output_log.response(
+                                                    &turn,
+                                                    terminal_content,
+                                                    artifacts,
+                                                    streamed,
+                                                ));
+                                            }
                                         }
-                                        let terminal_content = if matches!(
-                                            outcome.recovery.kind,
-                                            ShellRetryRecoveryKind::RetryLimit,
-                                        ) {
-                                            shell_retry_terminal_user_message(
-                                                &outcome.recovery.content,
-                                            )
-                                        } else {
-                                            outcome.recovery.content
-                                        };
-                                        warn!(
-                                            recovery_kind = ?outcome.recovery.kind,
-                                            decision = %outcome.decision,
-                                            "shell spiral terminal: returning recovered content as final assistant reply"
-                                        );
-                                        self.emit_cost_update(&turn, &response, attributed_cost);
-                                        return Ok(turn_output_log.response(
-                                            &turn,
-                                            terminal_content,
-                                            files_modified,
-                                            files_to_send,
-                                            streamed,
-                                            &tool_structured_metadata,
-                                        ));
                                     }
                                     self.emit_cost_update(&turn, &response, attributed_cost);
-                                    // #1765 v1 escalation: the doom guard
-                                    // aborts the turn with a clear model-and-
-                                    // user-facing message — no further LLM
-                                    // call, no execution of the tripping
-                                    // call. (Interactive continue/edit
-                                    // options are follow-up work; v1
-                                    // deliberately avoids a new AppUI
-                                    // approval kind.)
                                     if let Some(streak) = doom_streak {
                                         self.mark_loop_detected_recently();
                                         warn!(
@@ -2008,47 +1906,13 @@ impl Agent {
                                         return Ok(turn_output_log.response(
                                             &turn,
                                             doom_loop_terminal_message(&tc.name, streak),
-                                            files_modified,
-                                            files_to_send,
+                                            artifacts,
                                             streamed,
-                                            &tool_structured_metadata,
                                         ));
                                     }
                                     let Some(warning) = cycle_warning else {
-                                        // Unreachable: doom returned above and
-                                        // the earlier gate skipped no-signal
-                                        // calls. Kept defensive.
                                         continue;
                                     };
-                                    // Two-stage loop-detector recovery:
-                                    //
-                                    // 1. First fire in this turn — inject the
-                                    //    warning as a SYNTHETIC tool-result
-                                    //    message paired with the looping
-                                    //    assistant message, then continue
-                                    //    the loop. The LLM gets one more
-                                    //    iteration to synthesise an answer
-                                    //    from prior context or switch
-                                    //    tools/arguments. This rescues the
-                                    //    kimi-k2.5 tool retry spiral
-                                    //    documented in PR
-                                    //    `fix/news-fetch-loop-and-detect-recovery`
-                                    //    (session `web-1779494658716-mxrxe8`,
-                                    //    ledger seq 214-562).
-                                    //
-                                    // 2. Second fire in the same turn — the
-                                    //    LLM ignored the warning and looped
-                                    //    again. Return a terminal
-                                    //    ConversationResponse with a
-                                    //    hard-stop message so the user sees
-                                    //    a clean reply rather than a thrash.
-                                    //
-                                    // The single-fire-per-burst flag
-                                    // (`loop_detected_recently`) is owned by
-                                    // `dedup_loop_warning`. The Err it
-                                    // returns on second fire is caught and
-                                    // converted to a terminal Ok response
-                                    // here so callers don't see an error.
                                     match self.dedup_loop_warning(warning) {
                                         Ok(warning_content) => {
                                             inject_loop_detected_synthetic_results_with_log(
@@ -2070,10 +1934,8 @@ impl Agent {
                                             return Ok(turn_output_log.response(
                                                 &turn,
                                                 loop_detected_terminal_message(),
-                                                files_modified,
-                                                files_to_send,
+                                                artifacts,
                                                 streamed,
-                                                &tool_structured_metadata,
                                             ));
                                         }
                                     }
@@ -2105,12 +1967,12 @@ impl Agent {
                                 .handle_tool_use(
                                     &response,
                                     &mut messages,
-                                    &mut files_modified,
-                                    Some(&mut files_to_send),
+                                    &mut artifacts.files_modified,
+                                    Some(&mut artifacts.files_to_send),
                                     &mut turn,
                                     &mut retry_state,
                                     tracker,
-                                    Some(&mut tool_structured_metadata),
+                                    Some(&mut artifacts.tool_results),
                                     Some(&mut iter_tool_success),
                                     Some(&mut turn_output_log),
                                     &mut loop_detector,
@@ -2121,17 +1983,16 @@ impl Agent {
                                 .await
                             {
                                 Ok(sanitized) => sanitized,
-                                Err(e) => {
-                                    match self.handle_loop_error_with_dispatch(
-                                        &e,
-                                        &mut retry_state,
-                                        iteration,
-                                        &mut messages,
-                                    ) {
-                                        LoopErrorAction::Retry => continue,
-                                        LoopErrorAction::Bail => return Err(attach_conversation_progress(e, &turn, &turn_output_log)),
-                                    }
-                                }
+                                Err(e) => match self.maybe_retry_loop_error(
+                                    e,
+                                    &mut retry_state,
+                                    iteration,
+                                    &mut messages,
+                                    false,
+                                ) {
+                                    Ok(()) => continue,
+                                    Err(e) => return Err(attach_conversation_progress(e, &turn, &turn_output_log)),
+                                },
                             };
 
                             if let Some(tool_name) = loop_detector.take_peer_polling_signal() {
@@ -2178,14 +2039,7 @@ impl Agent {
                                 return Ok(ConversationResponse {
                                     provider_metadata: Some(self.llm.provider_metadata_for_index(sanitized_response.provider_index)),
                                     pending_approval: Some(draft),
-                                    ..turn_output_log.response(
-                                        &turn,
-                                        String::new(),
-                                        files_modified,
-                                        files_to_send,
-                                        streamed,
-                                        &tool_structured_metadata,
-                                    )
+                                    ..turn_output_log.response(&turn, String::new(), artifacts, streamed)
                                 });
                             }
 
@@ -2200,9 +2054,7 @@ impl Agent {
                                     eyre::eyre!(reason),
                                     &turn,
                                     &turn_output_log,
-                                    &files_modified,
-                                    &files_to_send,
-                                    &tool_structured_metadata,
+                                    &artifacts,
                                 ));
                             }
                             if let Err(e) = self
@@ -2215,78 +2067,37 @@ impl Agent {
                                 )
                                 .await
                             {
-                                match self.handle_loop_error_with_dispatch(
-                                    &e,
+                                match self.maybe_retry_loop_error(
+                                    e,
                                     &mut retry_state,
                                     iteration,
                                     &mut messages,
+                                    false,
                                 ) {
-                                    LoopErrorAction::Retry => continue,
-                                    LoopErrorAction::Bail => return Err(attach_conversation_progress(e, &turn, &turn_output_log)),
+                                    Ok(()) => continue,
+                                    Err(e) => return Err(attach_conversation_progress(e, &turn, &turn_output_log)),
                                 }
                             }
 
                             let spiral_iteration = turn.iteration();
-                            if let Some(outcome) = self.dispatch_shell_retry_recovery(
-                                &messages,
+                            if let Some(resolution) = self.resolve_shell_spiral(
+                                &mut messages,
                                 &mut retry_state,
                                 spiral_iteration,
+                                "post-execution",
                             ) {
-                                // Fix #2 (codex round 2): see
-                                // ShellSpiralOutcome doc — only splice +
-                                // continue on (RetryLimit, Escalate).
-                                // Everything else (RetryLimit+Exhausted,
-                                // success-kind extractions) returns the
-                                // recovery content as the terminal assistant
-                                // reply, matching original behaviour for the
-                                // success kinds and bounding the LLM-summary
-                                // attempt to a single shot for RetryLimit.
-                                let should_splice = matches!(
-                                    (&outcome.recovery.kind, outcome.decision),
-                                    (
-                                        ShellRetryRecoveryKind::RetryLimit,
-                                        LoopDecision::Escalate,
-                                    ),
-                                );
-                                if should_splice {
-                                    // Codex round-2 #d: target latest SHELL
-                                    // Tool, not last Tool. See pre-execution
-                                    // call site for rationale.
-                                    if let Some(idx) =
-                                        latest_tool_batch_index(&messages, "shell")
-                                    {
-                                        messages[idx].content = outcome.recovery.content;
-                                        warn!(
-                                            "shell spiral fired post-execution; injected recovery notice into latest shell Tool and continuing for LLM summary"
-                                        );
-                                        continue;
+                                match resolution {
+                                    ShellSpiralResolution::SplicedContinue => continue,
+                                    ShellSpiralResolution::Terminal(terminal_content) => {
+                                        self.emit_cost_update(&turn, &response, attributed_cost);
+                                        return Ok(ConversationResponse {
+                                            provider_metadata: Some(
+                                                self.llm.provider_metadata_for_index(response.provider_index),
+                                            ),
+                                            ..turn_output_log.response(&turn, terminal_content, artifacts, streamed)
+                                        });
                                     }
                                 }
-                                let terminal_content = if matches!(
-                                    outcome.recovery.kind,
-                                    ShellRetryRecoveryKind::RetryLimit,
-                                ) {
-                                    shell_retry_terminal_user_message(&outcome.recovery.content)
-                                } else {
-                                    outcome.recovery.content
-                                };
-                                warn!(
-                                    recovery_kind = ?outcome.recovery.kind,
-                                    decision = %outcome.decision,
-                                    "shell spiral terminal: returning recovered content as final assistant reply"
-                                );
-                                self.emit_cost_update(&turn, &response, attributed_cost);
-                                return Ok(ConversationResponse {
-                                    provider_metadata: Some(self.llm.provider_metadata_for_index(response.provider_index)),
-                                    ..turn_output_log.response(
-                                        &turn,
-                                        terminal_content,
-                                        files_modified,
-                                        files_to_send,
-                                        streamed,
-                                        &tool_structured_metadata,
-                                    )
-                                });
                             }
 
                             // Codex round-2 MAJOR 1 (PR #1187 fixup):
@@ -2448,23 +2259,8 @@ impl Agent {
                                     };
                                     return Ok(ConversationResponse {
                                         provider_metadata: Some(self.llm.provider_metadata_for_index(response.provider_index)),
-                                        // dspfac "two bubbles per turn" fix: this
-                                        // branch synthesises `content` as the
-                                        // "Background work started for `<tool>`..."
-                                        // acknowledgement. The API persist site
-                                        // reads this flag and skips that
-                                        // synthesized row entirely; the actual
-                                        // background result later emits its
-                                        // canonical v2 child envelope.
                                         synthesized_from_spawn_only: true,
-                                        ..turn_output_log.response(
-                                            &turn,
-                                            content,
-                                            files_modified,
-                                            files_to_send,
-                                            streamed,
-                                            &tool_structured_metadata,
-                                        )
+                                        ..turn_output_log.response(&turn, content, artifacts, streamed)
                                     });
                                 }
                             }
@@ -2512,14 +2308,7 @@ impl Agent {
                             let partial = ConversationResponse {
                                 reasoning_content: response.reasoning_content.clone(),
                                 provider_metadata: Some(self.llm.provider_metadata_for_index(response.provider_index)),
-                                ..turn_output_log.response(
-                                    &turn,
-                                    content,
-                                    files_modified,
-                                    files_to_send,
-                                    streamed,
-                                    &tool_structured_metadata,
-                                )
+                                ..turn_output_log.response(&turn, content, artifacts, streamed)
                             };
                             return Err(attach_partial_usage(
                                 super::IncompleteResponseError { partial }.into(),
@@ -2540,10 +2329,8 @@ impl Agent {
                                          Please rephrase your request.]"
                                             .to_string()
                                     }),
-                                    files_modified,
-                                    files_to_send,
+                                    artifacts,
                                     streamed,
-                                    &tool_structured_metadata,
                                 )
                             });
                         }
@@ -2682,16 +2469,7 @@ impl Agent {
                             token_usage: turn.total_usage().clone(),
                         });
                     }
-                    // #1691/#2359: grace was granted — this is the FINAL
-                    // iteration, and it runs tools-disabled (see the
-                    // conversation loop). Tell the model what the call is for.
-                    messages.push(Message::user(
-                        "[budget notice] This is your FINAL iteration — the run stops \
-                         immediately after it, and tools are disabled in this response. \
-                         Do NOT start new work; give your final answer NOW: what you \
-                         completed and validated, which files you changed, and what \
-                         remains.",
-                    ));
+                    messages.push(Message::user(GRACE_FINAL_ITERATION_NOTICE));
                     grace_stop_message = stop.message();
                     grace_iteration = true;
                 }
@@ -2701,46 +2479,15 @@ impl Agent {
                 self.reporter()
                     .report(ProgressEvent::Thinking { iteration });
 
-                // RFC-0 (#1289): LRU tool deferral removed — every enabled
-                // tool is emitted every turn (full schema).
-                let tools_spec = if grace_iteration {
-                    std::sync::Arc::new(octos_llm::SharedToolSpecs::new(Vec::new()))
-                } else {
-                    self.tools.specs_shared()
-                };
-                // #2359: the grace iteration is the task's terminal response,
-                // so it runs tools-disabled, like the conversation loop.
-                // Native workers inherit the workspace policy, including a
-                // budget smaller than the provider's context window. Apply it
-                // on entry just as the conversational loop does. A wired
-                // ContextManager remains the sole prompt owner.
-                if iteration == 1 {
-                    if let Some(summary) = self.maybe_run_preflight_compaction(&mut messages)? {
-                        self.save_conversation_episode(summary).await;
-                    }
-                }
-                // #2135 re-review P1: task mode (delegated workers, MCP task
-                // runs) sizes its prompt here too — resolve a lazily-probed
-                // window before the trim reads context_window().
-                self.llm.ensure_ready().await;
-                prepare_task_messages(self, &mut messages, &mut turn);
-                // Tool results can cross the workspace budget long before a
-                // provider overflow. Compact before the next model request.
-                if let Some(summary) = self
-                    .maybe_run_turn_compaction(&mut messages, iteration)
-                    .map_err(|error| attach_partial_usage(error, turn.total_usage().clone()))?
-                {
-                    self.save_conversation_episode(summary).await;
-                }
-                self.prepare_prompt_with_context_manager(
-                    &mut messages,
-                    if iteration == 1 {
-                        PromptContextPhase::TurnStart
-                    } else {
-                        PromptContextPhase::Iteration
-                    },
-                    iteration,
-                );
+                let tools_spec = self
+                    .prepare_iteration_prompt(
+                        &mut messages,
+                        &mut turn,
+                        iteration,
+                        grace_iteration,
+                        true,
+                    )
+                    .await?;
                 let total_usage = turn.total_usage().clone();
 
                 let call_config = config.clone();
@@ -2758,20 +2505,16 @@ impl Agent {
                     .await
                 {
                     Ok(pair) => pair,
-                    Err(e) => {
-                        if self.failfast_llm_bail(&e) {
-                            return Err(attach_partial_usage(e, turn.total_usage().clone()));
-                        }
-                        match self.handle_loop_error_with_dispatch(
-                            &e,
-                            &mut retry_state,
-                            iteration,
-                            &mut messages,
-                        ) {
-                            LoopErrorAction::Retry => continue,
-                            LoopErrorAction::Bail => return Err(attach_partial_usage(e, turn.total_usage().clone())),
-                        }
-                    }
+                    Err(e) => match self.maybe_retry_loop_error(
+                        e,
+                        &mut retry_state,
+                        iteration,
+                        &mut messages,
+                        true,
+                    ) {
+                        Ok(()) => continue,
+                        Err(e) => return Err(attach_partial_usage(e, turn.total_usage().clone())),
+                    },
                 };
                 Self::normalize_inline_invokes(&mut response);
                 // #2359: the grace call cannot continue the loop — the budget
@@ -3054,21 +2797,19 @@ impl Agent {
                                 &mut loop_detector,
                                 turn_ledger.as_mut(),
                                 None,
-                                // Background task loop: no resume host —
-                                // rule-matched tools are denied, not
-                                // suspended (see handle_tool_use doc).
                                 None,
                             )
                             .await
                         {
-                            match self.handle_loop_error_with_dispatch(
-                                &e,
+                            match self.maybe_retry_loop_error(
+                                e,
                                 &mut retry_state,
                                 iteration,
                                 &mut messages,
+                                false,
                             ) {
-                                LoopErrorAction::Retry => continue,
-                                LoopErrorAction::Bail => return Err(attach_partial_usage(e, turn.total_usage().clone())),
+                                Ok(()) => continue,
+                                Err(e) => return Err(attach_partial_usage(e, turn.total_usage().clone())),
                             }
                         }
                         if let Err(e) = self
@@ -3081,14 +2822,15 @@ impl Agent {
                             )
                             .await
                         {
-                            match self.handle_loop_error_with_dispatch(
-                                &e,
+                            match self.maybe_retry_loop_error(
+                                e,
                                 &mut retry_state,
                                 iteration,
                                 &mut messages,
+                                false,
                             ) {
-                                LoopErrorAction::Retry => continue,
-                                LoopErrorAction::Bail => return Err(attach_partial_usage(e, turn.total_usage().clone())),
+                                Ok(()) => continue,
+                                Err(e) => return Err(attach_partial_usage(e, turn.total_usage().clone())),
                             }
                         }
                     }
@@ -3352,22 +3094,10 @@ impl Agent {
                     matched_args,
                     chrono::Utc::now(),
                 );
-                let tool_placeholder = |tc_id: &str, content: String| Message {
-                    role: MessageRole::Tool,
-                    content,
-                    media: vec![],
-                    tool_calls: None,
-                    tool_call_id: Some(tc_id.to_string()),
-                    reasoning_content: None,
-                    client_message_id: None,
-                    thread_id: None,
-                    timestamp: chrono::Utc::now(),
-                    source: None,
-                    participant: None,
-                };
-                match outcome {
+                let placeholders: Option<Vec<Message>> = match outcome {
                     Ok(Some(draft)) => {
-                        let placeholders: Vec<Message> = response
+                        let request_id = draft.request.request_id.clone();
+                        let rows = response
                             .tool_calls
                             .iter()
                             .map(|tc| {
@@ -3376,7 +3106,7 @@ impl Agent {
                                         format!(
                                             "[APPROVAL REQUESTED] Tool '{}' is waiting for human \
                                              approval (request {}).",
-                                            tc.name, draft.request.request_id
+                                            tc.name, request_id
                                         )
                                     } else {
                                         format!(
@@ -3392,18 +3122,13 @@ impl Agent {
                                          for human approval of '{matched_name}'."
                                     )
                                 };
-                                tool_placeholder(&tc.id, content)
+                                super::tool_message(tc.id.clone(), content)
                             })
                             .collect();
-                        if let Some(log) = turn_output_log {
-                            log.push(assistant_msg);
-                            log.extend(placeholders.iter().cloned());
-                        }
-                        messages.extend(placeholders);
                         if let Some(slot) = pending_approval_out {
                             tracing::info!(
                                 tool = %matched_name,
-                                request_id = %draft.request.request_id,
+                                request_id = %request_id,
                                 "suspending turn pending human approval"
                             );
                             *slot = Some(draft);
@@ -3414,45 +3139,43 @@ impl Agent {
                                  host; denying instead of suspending"
                             );
                         }
-                        return Ok(wire_response);
+                        Some(rows)
                     }
-                    Ok(None) => {}
+                    Ok(None) => None,
                     Err(err) => {
-                        // Rule produced an invalid spec (config validation
-                        // should prevent this). Fail the batch visibly
-                        // without suspending.
-                        let placeholders: Vec<Message> = response
-                            .tool_calls
-                            .iter()
-                            .map(|tc| {
-                                let content = if matched_action
-                                    == crate::approval::ApprovalRuleAction::Deny
-                                {
-                                    format!(
-                                        "[APPROVAL DENIED] Tool '{matched_name}' is denied by the \
-                                         configured approval policy: {err}"
-                                    )
-                                } else {
-                                    format!(
-                                        "[APPROVAL POLICY ERROR] Tool '{matched_name}' matched \
-                                         an invalid approval rule: {err}"
-                                    )
-                                };
-                                tool_placeholder(&tc.id, content)
-                            })
-                            .collect();
-                        if let Some(log) = turn_output_log {
-                            log.push(assistant_msg);
-                            log.extend(placeholders.iter().cloned());
-                        }
-                        messages.extend(placeholders);
-                        return Ok(wire_response);
+                        let content = if matched_action == crate::approval::ApprovalRuleAction::Deny
+                        {
+                            format!(
+                                "[APPROVAL DENIED] Tool '{matched_name}' is denied by the \
+                                 configured approval policy: {err}"
+                            )
+                        } else {
+                            format!(
+                                "[APPROVAL POLICY ERROR] Tool '{matched_name}' matched \
+                                 an invalid approval rule: {err}"
+                            )
+                        };
+                        Some(
+                            response
+                                .tool_calls
+                                .iter()
+                                .map(|tc| super::tool_message(tc.id.clone(), content.clone()))
+                                .collect(),
+                        )
                     }
+                };
+                if let Some(placeholders) = placeholders {
+                    if let Some(log) = turn_output_log {
+                        log.push(assistant_msg);
+                        log.extend(placeholders.iter().cloned());
+                    }
+                    messages.extend(placeholders);
+                    return Ok(wire_response);
                 }
             }
         }
 
-        let limited_response = self.effective_tool_response(&wire_response);
+        let limited_response = &response;
         let collect_mutations =
             turn.mutation_progress_enabled() && mutation_response_eligible(&limited_response);
         let tool_batches = split_tool_calls(
@@ -3835,70 +3558,45 @@ fn recover_shell_retry(
         .filter(|content| !is_successful_shell_output(content))
         .count();
 
-    // Every recovery arm below is gated on `failed_shells` because this is a
-    // shell-SPIRAL detector: it only intervenes when the model is stuck
-    // retrying failing shell calls, not when it is deliberately running a
-    // streak of successful commands. DiffLikeSuccess must be gated too —
-    // otherwise a legitimate turn that runs `git diff`/`git show` >= threshold
-    // times (all exit 0) is short-circuited, surfacing the raw diff as the
-    // assistant answer and terminating the turn before the model can reply. A
-    // genuine stuck-on-identical-success loop is caught by the separate
-    // loop-detector, not here. `>= 1` mirrors the UsefulSuccess sibling.
-    (failed_shells >= 1)
-        .then(|| {
-            shell_results
-                .iter()
-                .find(|content| is_diff_like_shell_output(content))
-        })
-        .flatten()
-        .map(|content| ShellRetryRecovery {
-            kind: ShellRetryRecoveryKind::DiffLikeSuccess,
-            content: strip_success_exit_suffix(content),
-        })
-        .or_else(|| {
-            (failed_shells >= 2)
-                .then(|| {
-                    shell_results
-                        .iter()
-                        .find(|content| is_validation_like_shell_output(content))
-                })
-                .flatten()
-                .map(|content| ShellRetryRecovery {
-                    kind: ShellRetryRecoveryKind::ValidationSuccess,
-                    content: strip_success_exit_suffix(content),
-                })
-        })
-        .or_else(|| {
-            (failed_shells >= 1)
-                .then(|| {
-                    shell_results
-                        .iter()
-                        .find(|content| is_recoverable_non_diff_shell_output(content))
-                })
-                .flatten()
-                .map(|content| ShellRetryRecovery {
-                    kind: ShellRetryRecoveryKind::UsefulSuccess,
-                    content: strip_success_exit_suffix(content),
-                })
-        })
-        .or_else(|| {
-            // A retry spiral means the model re-runs the SAME command against
-            // the same failure. Agentic models (kimi k3) legitimately fan out
-            // many DISTINCT commands per turn where several exit non-zero
-            // (grep with no match exits 1) — counting any N failures killed
-            // those turns mid-task, so the failures must also concentrate on
-            // one repeated command (or one repeated failure text) before the
-            // limit fires.
-            (failed_shells >= min_shell_streak.saturating_sub(1)
-                && max_identical_failed_shell_signature(messages, min_shell_streak * 3)
-                    >= min_shell_streak.saturating_sub(1))
-            .then(|| shell_results.first().copied())
+    let find_success = |min_failed: usize, kind: ShellRetryRecoveryKind, pred: fn(&str) -> bool| {
+        (failed_shells >= min_failed)
+            .then(|| shell_results.iter().find(|c| pred(c)))
             .flatten()
             .map(|content| ShellRetryRecovery {
-                kind: ShellRetryRecoveryKind::RetryLimit,
-                content: shell_retry_limit_message(content),
+                kind,
+                content: strip_success_exit_suffix(content),
             })
+    };
+    find_success(
+        1,
+        ShellRetryRecoveryKind::DiffLikeSuccess,
+        is_diff_like_shell_output,
+    )
+    .or_else(|| {
+        find_success(
+            2,
+            ShellRetryRecoveryKind::ValidationSuccess,
+            is_validation_like_shell_output,
+        )
+    })
+    .or_else(|| {
+        find_success(
+            1,
+            ShellRetryRecoveryKind::UsefulSuccess,
+            is_recoverable_non_diff_shell_output,
+        )
+    })
+    .or_else(|| {
+        (failed_shells >= min_shell_streak.saturating_sub(1)
+            && max_identical_failed_shell_signature(messages, min_shell_streak * 3)
+                >= min_shell_streak.saturating_sub(1))
+        .then(|| shell_results.first().copied())
+        .flatten()
+        .map(|content| ShellRetryRecovery {
+            kind: ShellRetryRecoveryKind::RetryLimit,
+            content: shell_retry_limit_message(content),
         })
+    })
 }
 
 /// Strongest "not converging" repeat signal among FAILING shell calls in the
@@ -3948,33 +3646,34 @@ fn max_identical_failed_shell_signature(messages: &[Message], limit: usize) -> u
         .unwrap_or(0)
 }
 
+fn find_assistant_tool_call(
+    messages: &[Message],
+    tool_msg_index: usize,
+) -> Option<&octos_core::ToolCall> {
+    let tool_call_id = messages.get(tool_msg_index)?.tool_call_id.as_deref()?;
+    messages[..tool_msg_index].iter().rev().find_map(|message| {
+        (message.role == MessageRole::Assistant)
+            .then_some(message.tool_calls.as_ref())
+            .flatten()
+            .and_then(|calls| calls.iter().find(|tc| tc.id == tool_call_id))
+    })
+}
+
 /// Identity key for the shell command behind the Tool message at
 /// `tool_msg_index`: the `command` argument with whitespace collapsed, or the
 /// full arguments JSON for non-standard shapes (so identical repeats still
 /// match).
 fn resolve_shell_command_key(messages: &[Message], tool_msg_index: usize) -> Option<String> {
-    let tool_call_id = messages.get(tool_msg_index)?.tool_call_id.as_deref()?;
-    messages[..tool_msg_index].iter().rev().find_map(|message| {
-        if message.role != MessageRole::Assistant {
-            return None;
-        }
-        message.tool_calls.as_ref().and_then(|tool_calls| {
-            tool_calls
-                .iter()
-                .find(|tool_call| tool_call.id == tool_call_id)
-                .map(|tool_call| {
-                    let (_, arguments) = crate::tools::dispatcher::logical_call(
-                        &tool_call.name,
-                        &tool_call.arguments,
-                    );
-                    arguments
-                        .get("command")
-                        .and_then(|value| value.as_str())
-                        .map(|command| command.split_whitespace().collect::<Vec<_>>().join(" "))
-                        .unwrap_or_else(|| arguments.to_string())
-                })
-        })
-    })
+    let tool_call = find_assistant_tool_call(messages, tool_msg_index)?;
+    let (_, arguments) =
+        crate::tools::dispatcher::logical_call(&tool_call.name, &tool_call.arguments);
+    Some(
+        arguments
+            .get("command")
+            .and_then(|value| value.as_str())
+            .map(|command| command.split_whitespace().collect::<Vec<_>>().join(" "))
+            .unwrap_or_else(|| arguments.to_string()),
+    )
 }
 
 /// Failure text of a shell output: the content with any trailing
@@ -4019,21 +3718,8 @@ fn recent_tool_results(messages: &[Message], limit: usize) -> Vec<(String, Strin
 }
 
 fn resolve_tool_name(messages: &[Message], tool_msg_index: usize) -> Option<&str> {
-    let tool_call_id = messages.get(tool_msg_index)?.tool_call_id.as_deref()?;
-
-    messages[..tool_msg_index].iter().rev().find_map(|message| {
-        if message.role != MessageRole::Assistant {
-            return None;
-        }
-        message.tool_calls.as_ref().and_then(|tool_calls| {
-            tool_calls
-                .iter()
-                .find(|tool_call| tool_call.id == tool_call_id)
-                .map(|tool_call| {
-                    crate::tools::dispatcher::logical_call(&tool_call.name, &tool_call.arguments).0
-                })
-        })
-    })
+    let tool_call = find_assistant_tool_call(messages, tool_msg_index)?;
+    Some(crate::tools::dispatcher::logical_call(&tool_call.name, &tool_call.arguments).0)
 }
 
 /// Outcome of `dispatch_shell_retry_recovery`. The caller branches on
