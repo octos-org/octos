@@ -605,6 +605,10 @@ impl ExecCommandTool {
             ForegroundOutput::Exec { max_output_tokens } => max_output_tokens,
             ForegroundOutput::Bash => None,
         };
+        // #28d — deny knob on the CODING bash path: same heuristic judge
+        // and escape hatch as ShellTool (single shared implementation in
+        // `super::shell`), loaded at construction. A refusal happens BEFORE
+        // any spawn or snapshot.
         if let Some(refusal) = check_bash_file_writes_deny(self.bash_file_writes, &command, true) {
             return Ok(refusal);
         }
@@ -613,10 +617,19 @@ impl ExecCommandTool {
         // session workdir. Prevents the false `files_changed: 0` on writes
         // outside the workspace root (outer-loop live verdict).
         let (snapshot_root, receipt_scope) = receipt_scope_root(&cwd, &command);
+        // Fail closed on an unhonorable sandbox config BEFORE spawning
+        // anything: the typed refusal (model-facing Display — operator
+        // remediation stays in the logs) IS the tool result. The wrap-level
+        // refusal command would also fail, but a background command discards
+        // its stderr, and the model deserves the full refusal text, not a
+        // truncated stderr line.
         if let Some(refusal) = self.sandbox.refusal() {
             return Ok(ToolResult::fail(refusal.to_string()));
         }
 
+        // #28c — BEFORE snapshot for the file-change receipt, reusing the
+        // SAME shared 28a module as ShellTool. `None` on non-git/fail-open
+        // omits the receipt.
         let dirty_before =
             super::turn_write::snapshot_command_paths(ctx, self.sandbox.as_ref(), &snapshot_root)
                 .await;
@@ -624,6 +637,12 @@ impl ExecCommandTool {
             super::turn_write::shell_inspection(ctx, self.sandbox.as_ref(), &command, &cwd)
                 .unwrap_or_else(|| self.sandbox.wrap_command(&command, &cwd));
         cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+        // Put the child in its own process group so the timeout path can
+        // signal the WHOLE tree (wrapper shell + grandchildren) with a
+        // negative-PID kill. Without this the
+        // negative-PID kill targets a group the child was never placed in, so
+        // a backgrounded `sleep` survives the timeout and can mutate the
+        // workspace after the tool has reported failure.
         #[cfg(unix)]
         cmd.process_group(0);
         sanitize_command_env(&mut cmd, &EnvAllowlist::empty());
@@ -718,6 +737,10 @@ impl ExecCommandTool {
                 ))
             }
             Err(_) => {
+                // Dropping the wait future does NOT kill a tokio child, so
+                // the wrapper shell and any grandchildren keep running. Kill
+                // the whole process group/tree (SIGTERM → 500ms grace →
+                // SIGKILL on Unix, `taskkill /F /T` on Windows).
                 kill_timed_out_child(child_pid).await;
                 let mut view = capture.view(false);
                 let text = format!(
@@ -1382,6 +1405,16 @@ fn normalize_spawn_agent_args_with_role(
             Value::String(format!("codex-{agent_type}")),
         );
     }
+    // PR #1177 codex round-3 P2 fix: a client that serialises an
+    // unset `role` as `null` or `""` would otherwise leak that blank
+    // value through to the spawn delegate, whose `apply_role_template`
+    // treats blank/None as "no role" and skips the prompt-prefix
+    // injection — even though `SpawnAgentTool::execute_with_context`
+    // resolved a template from `agent_type` and stamped the task with
+    // that role. Drop the blank value here so either the resolved
+    // template below OR the spawn delegate's `apply_role_template`
+    // sees a clean absence; the resolved value is then written back
+    // unconditionally.
     let blank_role = match out.get("role") {
         Some(Value::Null) | None => true,
         Some(Value::String(s)) => s.trim().is_empty(),
@@ -1390,6 +1423,17 @@ fn normalize_spawn_agent_args_with_role(
     if blank_role {
         out.remove("role");
     }
+    // Codex round-3 P2 fix: when the boundary already resolved a
+    // template (either from an explicit `role` arg or from the
+    // `agent_type` alias path), authoritatively write the canonical
+    // template name. This keeps the spawn delegate's view in lock-step
+    // with the BackgroundTask.role stamp even when the caller passed
+    // e.g. `role: " Reviewer "` (whitespace / wrong case) or relied
+    // on the `agent_type` alias.
+    // Codex round-3 P2 fix: when an explicit `role` is absent AND a
+    // recognised `agent_type` alias is set, write the canonical role
+    // name so the spawn delegate's `apply_role_template` resolves the
+    // same template the boundary already stamped on the BackgroundTask.
     if let Some(template) = role.or_else(|| {
         (!out.contains_key("role"))
             .then_some(agent_type)
@@ -1403,7 +1447,44 @@ fn normalize_spawn_agent_args_with_role(
         .get("additional_instructions")
         .and_then(Value::as_str)
         .map(ToOwned::to_owned);
+    // Issue #971 (M14-C): when the caller resolved a role template,
+    // seed the spawn payload's `allowed_tools` with the template's
+    // spawn-compatible budget. The native `SpawnTool::apply_role_template`
+    // is the authoritative layer for role-derived metadata
+    // (prompt-prefix prepending happens there so the path is uniform
+    // for ALL `role`-bearing spawns, not just `spawn_agent`-aliased
+    // ones); but `apply_role_template` falls back to
+    // `RoleTemplate::allowed_tools_vec()` which still carries
+    // `group:*` identifiers. Those raw group entries would then fail
+    // `ensure_subagent_tools_available` (it does exact-name lookup).
+    // Pre-populating the inline `allowed_tools` with
+    // `spawn_compatible_allow()` short-circuits the fallback so the
+    // wire payload only carries names the child's `with_builtins`
+    // registry actually has.
+    //
+    // Codex iter-2 P2 (PR #1171 → PR #1177): the prefix prepending
+    // is INTENTIONALLY NOT done here — `spawn.rs::apply_role_template`
+    // prepends `template.prompt_prefix` to `additional_instructions`
+    // for every native-delegate spawn, so doing it again at this
+    // boundary would double the prefix in the child's system context.
     if let Some(template) = role {
+        // Issue #971 codex P1 fix iteration 2: only treat a NON-EMPTY
+        // `allowed_tools` array as an inline override. An empty array
+        // is interpreted by the native spawn tool as "all builtins",
+        // so without this guard a client that always serialises
+        // `allowed_tools: []` would bypass the role's restricted
+        // budget and silently receive write/shell/browser tools on a
+        // reviewer/explorer/test_worker spawn.
+        //
+        // Issue #971 codex iter-5 P1 fix: when `agent_definition_id`
+        // is set, `SpawnTool::apply_agent_definition` treats any
+        // non-empty `allowed_tools` on the inline Input as a CALLER
+        // override and skips the manifest's `tools` allow-list. Role
+        // defaults are NOT caller overrides — they should defer to
+        // the manifest's allow-list. Skip the role injection when a
+        // manifest reference is present so the manifest's `tools`
+        // gate fires; the role still contributes the prompt prefix
+        // through `spawn.rs::apply_role_template`.
         let manifest_id_present = out
             .get("agent_definition_id")
             .and_then(Value::as_str)
@@ -1413,8 +1494,24 @@ fn normalize_spawn_agent_args_with_role(
             .and_then(Value::as_array)
             .is_some_and(|arr| !arr.is_empty());
         if !inline_allowed_present {
+            // Codex iter-5 P1: ensure we don't pass a stale empty
+            // array through when a manifest is set. Removing the key
+            // entirely lets `apply_agent_definition` install the
+            // manifest's `tools` allow-list unmolested.
+            // Drop any caller-supplied empty array so the role's
+            // budget is the one that ships.
             out.remove("allowed_tools");
             if !manifest_id_present {
+                // Issue #971 codex P1 fix: filter expanded `group:*`
+                // entries to those the child's `with_builtins` registry
+                // actually has. The prior wiring forwarded raw expansions
+                // including `recall_memory` / `synthesize_research` /
+                // `save_memory` / `spawn` — none of which `with_builtins`
+                // registers — so every default role-based spawn failed
+                // `SpawnTool::ensure_subagent_tools_available` before the
+                // child could run. `spawn_compatible_allow` returns
+                // the intersection of the role's expansion with the
+                // builtin set.
                 out.insert(
                     "allowed_tools".to_string(),
                     Value::Array(
@@ -2483,6 +2580,10 @@ impl Tool for DelegateAliasTool {
                 None,
             );
         };
+        // Resolve role through the typed registry. Unknown role names
+        // are rejected at the boundary so drift (`"review"` vs
+        // `"reviewer"`) doesn't silently smuggle an undeclared prompt
+        // prefix through.
         let Some(template) = crate::role_template::RoleTemplate::for_name(role) else {
             let canonical: Vec<&str> = crate::role_template::RoleTemplate::all()
                 .iter()
@@ -2517,6 +2618,27 @@ impl Tool for DelegateAliasTool {
             );
         };
 
+        // Issue #971 codex round-4 P2 (follow-up to PR #1177): the
+        // `delegate` wrapper used to ship raw `template.allowed_tools`
+        // (a slice containing `group:*` identifiers) inside `spawn_args`.
+        // The downstream `spawn_agent` boundary treats any non-empty
+        // `allowed_tools` array as an inline override and SKIPS the
+        // `spawn_compatible_allow()` expansion, so the raw group
+        // entries reached the native `SpawnTool::ensure_subagent_tools_available`
+        // check and every `delegate({"role": <runtime/read-only role>})`
+        // call failed with "required tool not available: group:search".
+        // Pre-expand here so the override path receives the same
+        // spawn-compatible, exact-name list the explicit-role path
+        // gets.
+        //
+        // Issue #971 codex round-5 P2 fix: the prior `delegate`
+        // implementation manually prepended `template.prompt_prefix`
+        // to the task here AND forwarded `role` to `spawn_agent`,
+        // which then prepended the same prefix again through
+        // `spawn.rs::apply_role_template` — the child received the
+        // role's guardrails twice. Forwarding `role` is enough; the
+        // native delegate path is the authoritative single source of
+        // truth for the prefix prepend.
         let spawn_args = json!({
             "task": task,
             "label": format!("delegate-{}", template.name),
@@ -2751,6 +2873,19 @@ fn resolve_media_path<'a>(
             json!({"codex_tool": tool_name, "error_kind": "coding_tool_denied", "path": path}),
         )));
     };
+    // #1151: pass the workspace root so the reader can walk
+    // ancestors and reject any parent symlink — `O_NOFOLLOW`
+    // only catches a symlink AT the final path component, so a
+    // symlinked PARENT directory (`workspace/link -> /outside`)
+    // would otherwise let `view_image` read outside the workspace.
+    //
+    // #1153 codex P2: host-scope (DangerFullAccess) callers
+    // legitimately read paths outside the workspace. The
+    // ancestor walk's workspace stop would never be reached for
+    // e.g. `/tmp/foo.png` on macOS — the walk would refuse `/tmp`
+    // (which is a symlink on macOS). Pass None to skip the walk
+    // for host scope; the Unix `O_NOFOLLOW` leaf guard still
+    // protects the final-component symlink case.
     let ancestor_stop = matches!(filesystem_scope, FilesystemScope::Workspace).then_some(base_dir);
     Ok(Ok((path.to_string(), resolved, ancestor_stop)))
 }
@@ -2836,6 +2971,14 @@ pub(crate) fn inspect_image_file(
     ancestor_stop: Option<&std::path::Path>,
     tool_name: &str,
 ) -> Result<ToolResult> {
+    // #1148 codex P2: open with O_NOFOLLOW (Unix) and read only a
+    // bounded header prefix. `resolve_path_with_scope` returns a
+    // LEXICAL path; the previous `tokio::fs::read` followed
+    // symlinks AND read the entire file, which (a) bypasses
+    // workspace symlink protection and (b) allocates a huge
+    // buffer just to sniff magic bytes. SVG detection needs the
+    // longest prefix (256 bytes); 512 gives headroom. `metadata`
+    // surfaces the true byte length without reading.
     let (bytes, byte_length) = match read_image_header_no_follow(resolved, ancestor_stop) {
         Ok(pair) => pair,
         Err(error) => {
@@ -2853,6 +2996,11 @@ pub(crate) fn inspect_image_file(
             json!({"codex_tool": tool_name, "error_kind": "coding_tool_denied", "reason": "unrecognised_image_format", "path": path}),
         ));
     };
+    // Shown to the model when the provider can take it: a raster format
+    // every vision API accepts, under the smallest common size ceiling,
+    // and with an extension the providers' image detection recognises
+    // (they key on the path, not the bytes). Otherwise the model gets
+    // the metadata and a reason, never a silent nothing.
     let shown = if !VISION_FORMATS.contains(&format) {
         Err(format!(
             "{format} is not a format the model can view; convert it to PNG or JPEG"
@@ -2894,6 +3042,14 @@ pub(crate) fn inspect_image_file(
 }
 
 /// `view_video`: the video counterpart of [`ViewImageTool`].
+///
+/// Same workspace scope and symlink rules, same contract: the tool output is
+/// metadata, and a container the multimodal endpoints take inline (MP4, MOV,
+/// MKV, WebM, under the size ceiling) comes back as `model_media` so the
+/// model that asked gets to watch it. Which endpoints can is decided on the
+/// wire: GLM's coding endpoint and Kimi take a `video_url` part, DeepSeek
+/// refuses one and the provider's retry tells the model it could not watch
+/// the file, Anthropic's protocol has no video at all.
 pub(crate) struct ViewVideoTool {
     base_dir: PathBuf,
     filesystem_scope: FilesystemScope,
@@ -2925,6 +3081,8 @@ fn detect_video_format(bytes: &[u8]) -> Option<(&'static str, &'static str)> {
         });
     }
     if bytes.starts_with(&[0x1A, 0x45, 0xDF, 0xA3]) {
+        // EBML: WebM and Matroska share the header; the DocType string
+        // inside the first bytes tells them apart.
         let head = &bytes[..bytes.len().min(64)];
         return Some(if head.windows(4).any(|w| w == b"webm") {
             ("webm", "video/webm")
@@ -3236,6 +3394,9 @@ impl Tool for ToolSearchTool {
             .limit
             .unwrap_or(DEFAULT_DYNAMIC_DISCOVERY_LIMIT)
             .clamp(1, MAX_DYNAMIC_DISCOVERY_LIMIT);
+        // #1148 codex P2: snapshot the live catalog under the
+        // shared Mutex at execute time so we see post-mutation
+        // visible tools.
         let catalog_snapshot = self.catalog.lock().map(|g| g.clone()).unwrap_or_default();
         let results: Vec<Value> = suggest_catalog(&catalog_snapshot, &query, limit)
             .into_iter()
@@ -3313,6 +3474,9 @@ impl Tool for ToolSuggestTool {
             .limit
             .unwrap_or(DEFAULT_DYNAMIC_DISCOVERY_LIMIT)
             .clamp(1, MAX_DYNAMIC_DISCOVERY_LIMIT);
+        // #1148 codex P2: snapshot the live catalog under the
+        // shared Mutex at execute time so we see post-mutation
+        // visible tools.
         let catalog_snapshot = self.catalog.lock().map(|g| g.clone()).unwrap_or_default();
         let results: Vec<Value> = suggest_catalog(&catalog_snapshot, &task, limit)
             .into_iter()
@@ -3368,6 +3532,10 @@ impl Default for ImageGenerationTool {
 }
 
 impl ImageGenerationTool {
+    /// Construct the stub variant. Always returns `coding_tool_unsupported`
+    /// because no native or skill backend is bound. The constructor is kept
+    /// `pub` so the `with_builtins` path and tests both reach it through one
+    /// entrypoint; a future #1149 follow-up will add `with_backend(...)` here.
     pub fn new() -> Self {
         Self
     }
@@ -3451,7 +3619,8 @@ impl Tool for ImageGenerationTool {
 }
 
 /// Tokenise a query into lowercase words, dropping anything shorter than two
-/// characters. Used by both `tool_search` and `tool_suggest`.
+/// characters. Used by both `tool_search` (fallback when no exact substring
+/// match exists) and `tool_suggest`.
 fn tokenize_query(query: &str) -> Vec<String> {
     query
         .split(|c: char| !c.is_alphanumeric())

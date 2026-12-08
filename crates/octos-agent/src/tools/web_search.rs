@@ -106,6 +106,8 @@ impl WebSearchTool {
         Client::builder()
             .timeout(Duration::from_secs(timeout_secs))
             .connect_timeout(Duration::from_secs(10))
+            // Identifiable, never a disguised desktop browser (ADR 0002),
+            // including for the opt-in DuckDuckGo scrape.
             .user_agent(octos_research::USER_AGENT)
             .build()
             .unwrap_or_else(|_| Client::new())
@@ -652,7 +654,16 @@ impl Tool for WebSearchTool {
             }
         };
 
-        // Keyed providers: Tavily -> Exa -> Brave -> You.com -> Keenable -> Perplexity.
+        // Keyed providers: Tavily first (best quality), Perplexity last.
+        // 1. Tavily (AI-optimized, 1k free/month)
+        // 2. Exa (neural search)
+        // 3. Brave Search (free tier: 2k queries/month)
+        // 4. You.com (API key required)
+        // 5. Keenable
+        // 6. Perplexity Sonar (AI-synthesized, most expensive — fallback only)
+        // Then DuckDuckGo HTML and Bing CDP (see below).
+        //
+        // Tavily (AI-optimized search — best for recent/niche topics)
         if let Some(api_key) = self.provider_key("tavily", "TAVILY_API_KEY")
             && let Some(r) = accept_provider_result(
                 "tavily",
@@ -665,6 +676,7 @@ impl Tool for WebSearchTool {
         {
             return Ok(r);
         }
+        // Exa (neural search — best for niche/recent topics)
         if let Ok(api_key) = std::env::var("EXA_API_KEY")
             && let Some(r) = accept_provider_result(
                 "exa",
@@ -677,6 +689,7 @@ impl Tool for WebSearchTool {
         {
             return Ok(r);
         }
+        // Brave Search
         if let Some(api_key) = self.provider_key("brave", "BRAVE_API_KEY")
             && let Some(r) = accept_provider_result(
                 "brave",
@@ -689,6 +702,7 @@ impl Tool for WebSearchTool {
         {
             return Ok(r);
         }
+        // You.com
         if let Some(api_key) = self.provider_key("you", "YDC_API_KEY")
             && let Some(r) = accept_provider_result(
                 "you.com",
@@ -701,6 +715,9 @@ impl Tool for WebSearchTool {
         {
             return Ok(r);
         }
+        // Keenable
+        // An empty `KEENABLE_API_KEY=` counts as unset. A bare-URL query is skipped: Keenable
+        // would fetch that page instead of searching.
         if let Some(api_key) = self
             .provider_key("keenable", "KEENABLE_API_KEY")
             .filter(|key| !key.trim().is_empty())
@@ -716,6 +733,12 @@ impl Tool for WebSearchTool {
         {
             return Ok(r);
         }
+        // Perplexity Sonar as last resort (AI-synthesized, costs money).
+        // M8.10-B: previously this branch returned UNCONDITIONALLY, so a quota
+        // error from Perplexity surfaced directly to the LLM (issue #575
+        // problem B). Now we mirror the structure of every other provider:
+        // success → return; quota → log + fall through to DDG fallback;
+        // other failure → log + fall through.
         if let Some(api_key) = self.provider_key("perplexity", "PERPLEXITY_API_KEY")
             && let Some(r) = accept_provider_result(
                 "perplexity",
@@ -729,6 +752,10 @@ impl Tool for WebSearchTool {
             return Ok(r);
         }
 
+        // DuckDuckGo HTML results page: general web results, last resort
+        // after every keyed provider (on unless turned off, ADR 0002). Only
+        // without the metasearch: its own DuckDuckGo and Bing engines have
+        // asked already, and one search never asks a results page twice.
         let legacy_serp = serp_scrape && !metasearch_on();
         if legacy_serp
             && let Some(r) = accept_provider_result(
@@ -742,6 +769,11 @@ impl Tool for WebSearchTool {
         {
             return Ok(r);
         }
+        // Headless-Chrome (CDP) Bing, after DuckDuckGo. Drives
+        // Bing through the in-process headless browser. On a box with no
+        // Chrome this is a fast, clean miss (see `browser_cdp_search`).
+        // Bound a touch above the per-action browser default headroom so
+        // launch + Bing nav fit, but a wedged Chrome can't block forever.
         #[cfg(feature = "browser")]
         if legacy_serp
             && let Some(r) = accept_provider_result(
@@ -1709,6 +1741,8 @@ fn accept_provider_result(
             return None;
         }
     };
+    // Match the "no results" line at the start only (`exact_empty_prefix`,
+    // Keenable): a query or snippet can contain the same words.
     let is_empty = if exact_empty_prefix {
         r.output.starts_with("No results found for:")
     } else {
@@ -1746,6 +1780,9 @@ fn format_keenable_results(query: &str, response: KeenableResponse) -> ToolResul
                     r.snippet.trim()
                 };
                 if !text.is_empty() {
+                    // Snippets are multi-line Markdown. Collapse the whitespace first so a line of
+                    // page text that starts with a URL is never read as a result URL (deep-search
+                    // takes any line starting with `http` as one), then truncate.
                     let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
                     let truncated = octos_core::truncated_utf8(&flat, 300, "...");
                     entry.push_str(&format!("   {truncated}\n"));

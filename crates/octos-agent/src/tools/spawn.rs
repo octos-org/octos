@@ -2311,17 +2311,42 @@ struct ChildRegistrySpec<'a> {
     allowed_tools: Vec<String>,
     manifest_disallowed_tools: Vec<String>,
     provider_policy: Option<ToolPolicy>,
-    strict_http_discovery: bool,
 }
 
-async fn build_child_registry(
-    mut spec: ChildRegistrySpec<'_>,
-) -> Result<(ToolRegistry, Result<()>)> {
+/// Result of [`build_child_registry`]. The two checks are returned as
+/// values, never raised, so each caller applies its own contract without a
+/// panic path: the sync subagent hard-fails on either, the background path
+/// warns on `http_discovery` and carries `availability` forward.
+struct ChildRegistryBuild {
+    tools: ToolRegistry,
+    /// SPEC-VENDOR-NODE-V1 HTTP tool discovery outcome (`Ok` when there are
+    /// no plugin dirs).
+    http_discovery: Result<()>,
+    /// Availability preflight for the effective allow-list.
+    availability: Result<()>,
+}
+
+async fn build_child_registry(mut spec: ChildRegistrySpec<'_>) -> ChildRegistryBuild {
+    // #1607 (codex-review follow-up): build the child registry with the
+    // SESSION sandbox, not the hardcoded `NoSandbox` that
+    // `with_builtins` stores. The child's `child_tools_handle` feeds
+    // `run_declared_validators` / `run_project_root_validators` below,
+    // and `build_validator_runner` confines `ValidatorSpec::Command`
+    // validators to `tools.sandbox()`. A `NoSandbox` registry there
+    // would let an untrusted `workspace_policy.toml` command validator
+    // execute directly on the host from a sandboxed session. On hosts
+    // without a real backend `create_sandbox` yields `NoSandbox` and
+    // the validator runs the argv directly (unchanged).
     let mut tools = ToolRegistry::with_builtins_and_permissions(
         spec.working_dir,
         create_sandbox(spec.sandbox_config),
         spec.child_permissions,
     );
+    let mut http_discovery = Ok(());
+    // Load plugin tools so subagents can use fm_tts, etc.
+    // Section B (codex review P1.1): honour the parent's
+    // require_signed policy so unsigned plugins are rejected here
+    // when strict mode is on.
     if !spec.plugin_dirs.is_empty() {
         let _ = crate::plugins::PluginLoader::load_into_with_options(
             &mut tools,
@@ -2333,31 +2358,75 @@ async fn build_child_registry(
                 require_signed: spec.plugin_require_signed,
             },
         );
-        if let Err(e) =
-            crate::plugins::register_http_skills_on_startup(&mut tools, spec.plugin_dirs).await
-        {
-            if spec.strict_http_discovery {
-                return Err(eyre::eyre!("subagent HTTP tool discovery failed: {e}"));
-            }
-            warn!(
-                error = %e,
-                "subagent (background) HTTP tool discovery failed; continuing with static tools only"
-            );
-        }
+        http_discovery =
+            crate::plugins::register_http_skills_on_startup(&mut tools, spec.plugin_dirs).await;
     }
     for factory in spec.child_tool_factories {
         tools.register_arc(factory());
     }
+    // #2055 review round 2 — the child registry above was built from
+    // scratch with the worker permissions, so its private
+    // supervisor has NO observers: nested subagent registrations
+    // were invisible to the goal-ledger recorder. Inherit the
+    // REGISTRATION observer pair (`on_register` + named
+    // `on_change_listeners`) from this delegate's own supervisor —
+    // the session/turn one the runtime wired — while the task map
+    // stays subtree-private (the isolation rationale below is about
+    // task-tracking rows, not observers). Wake callbacks are
+    // deliberately not inherited.
+    // #2055 review round 3 — the DETACHED (background-mode, the
+    // default) branch builds its child registry from scratch exactly
+    // like the sync branch, so it goes through this same inheritance:
+    // without it, a nested spawn under the DEFAULT mode registered its
+    // grandchild invisibly to the goal ledger.
     if let Some(parent_supervisor) = spec.parent_supervisor {
         tools
             .supervisor()
             .inherit_child_observers(parent_supervisor);
     }
+    // Bind the child's OWN native `spawn` delegate. Registering a
+    // tool named "spawn" triggers the `ToolRegistry` swap that binds
+    // `spawn_agent` + `delegate` behind it, so a subagent can nest a
+    // further spawn instead of hitting the delegate-less builtin
+    // ("No native Octos spawn tool is bound…"). `MAX_SPAWN_DEPTH`
+    // (via the child worker's incremented `ctx.spawn_depth`) bounds
+    // the recursion, and the subagent policy still denies DIRECT
+    // `spawn` (deny is exact-match, so `spawn_agent` stays allowed).
+    //
+    // The spawn tool and the registry it lives in MUST share one
+    // supervisor (the top level wires `with_task_supervisor(
+    // tool_registry.supervisor())`). Bind the clone to THIS child
+    // registry's OWN supervisor — the one `ctx.task_supervisor`
+    // exposes — so `SpawnAgentTool`'s exact returned-handle lookup finds
+    // the task the delegate registers; otherwise `spawn_agent` returns
+    // no `agent_id` and `delegate` fails with "did not register a task".
+    //
+    // This keeps each spawned subtree's nested tasks in its OWN
+    // (private, per-child) supervisor rather than the shared session
+    // one — a deliberate isolation choice. Sharing the session
+    // supervisor would give the child's task-control aliases
+    // (wait/close/resume) session-wide reach and leak a child's own `run_pipeline`
+    // node tasks into the persisted session ledger. The trade-off:
+    // grandchildren are not surfaced in the session task/list and the
+    // fan-out cap is per-subtree, not global. The grandchild's RESULT
+    // still flows back via the inherited result sender / inline
+    // output; only its task-tracking row stays subtree-local.
     spec.child_spawn.task_supervisor = Some(tools.supervisor());
     spec.child_spawn.session_key = spec.child_session_key;
     tools.register(spec.child_spawn);
+    // In subagent context, spawn_only tools should be regular tools —
+    // the subagent IS the background, so no need to auto-background again.
     tools.clear_spawn_only();
+    // RFC-1 fixup (codex P1): also clear internal-hidden markers.
+    // In a subagent registry, the mofa_make dispatcher's targets
+    // (mofa_slides, mofa_cards, …) should be directly callable —
+    // the subagent's whole purpose may be to drive that target
+    // tool; routing through a dispatcher adds latency without
+    // value once we are already in a spawned context.
     tools.clear_internal_hidden();
+    // Preflight against the EFFECTIVE (post-deny) allow-list: a tool
+    // the manifest forbids must not gate the spawn on availability,
+    // since the policy below denies it regardless (codex P2).
     let availability = ensure_subagent_tools_available(
         &tools,
         spec.effective_allowed_tools,
@@ -2370,7 +2439,11 @@ async fn build_child_registry(
     if let Some(pp) = spec.provider_policy {
         tools.set_provider_policy(pp);
     }
-    Ok((tools, availability))
+    ChildRegistryBuild {
+        tools,
+        http_discovery,
+        availability,
+    }
 }
 
 struct ChildWorkerSpec<'a> {
@@ -2387,10 +2460,22 @@ struct ChildWorkerSpec<'a> {
 }
 
 fn configure_child_worker(mut worker: Agent, spec: ChildWorkerSpec<'_>) -> Agent {
+    // Phase 2-D of the SessionScope migration: propagate the
+    // parent's scope into the child Agent so the child's tools
+    // (shell, read_file, write_file, edit_file, plugin tool,
+    // pipeline workers) all see the same filesystem contract.
+    // Worktree-isolated children inherit the same root/mode policy
+    // with their workspace rebound to the worker worktree.
     if let Some(scope) = spec.session_scope {
         worker = worker.with_session_scope(scope.clone());
     }
     worker = worker.with_config(spec.config);
+    // Read knowledge belongs to the worker's transcript. A fork can
+    // omit parent tool results, and an independent/worktree worker
+    // may never have seen any of them. Preserve cache capacity, not
+    // read claims; output routing and summaries still share handles.
+    // (Background workers match: each context starts with empty read
+    // knowledge, even when the workspace is shared.)
     if let Some(cache) = spec.file_state_cache {
         worker = worker.with_file_state_cache(Arc::new(cache.empty_for_new_context()));
     }
@@ -2400,9 +2485,18 @@ fn configure_child_worker(mut worker: Agent, spec: ChildWorkerSpec<'_>) -> Agent
     if let Some(summary_gen) = spec.summary_gen {
         worker = worker.with_subagent_summary_generator(summary_gen.clone());
     }
+    // Embed-on-save + recall parity (codex P1): workers save episodes by
+    // default, so without the parent's embedder those episodes are
+    // stored vectorless and worker recall skips entirely — in both the
+    // sync and the DEFAULT background mode.
     if let Some(embedder) = spec.embedder {
         worker = worker.with_embedder(embedder.clone());
     }
+    // Review A F-004: propagate the parent's declarative compaction
+    // policy onto the child Agent so the child honours the same token
+    // budget and preserved-artifact contract the parent committed to.
+    // A detached child would otherwise silently run without preflight
+    // compaction even when the parent's workspace_policy.toml declares one.
     if let Some(policy) = spec.workspace_policy
         && let Some(compaction_policy) = policy.compaction.clone()
     {
@@ -2422,6 +2516,8 @@ fn configure_child_worker(mut worker: Agent, spec: ChildWorkerSpec<'_>) -> Agent
             .with_compaction_runner(Arc::new(runner))
             .with_compaction_workspace(policy.clone());
     }
+    // Base prompt: configured worker prompt, or compiled-in default.
+    // Additional instructions are appended, never replacing the base.
     let base_prompt = spec
         .worker_prompt
         .unwrap_or_else(|| crate::DEFAULT_WORKER_PROMPT.to_string());
@@ -2454,6 +2550,16 @@ async fn run_child_completion_validators(
     {
         return Some((false, reason));
     }
+    // octos #997 (round-2 fix): in addition to the session-scope
+    // validator run above, ALSO run each project-scope policy
+    // at its OWN project root. The session run writes its
+    // outcome to `<session>/.octos/validator_outcomes.jsonl`,
+    // but `inspect_workspace_contract` reads from
+    // `<session>/<kind>/<slug>/.octos/validator_outcomes.jsonl`
+    // — so without this run a real valid deck whose project
+    // policy declares a hard-required validator (octos #997:
+    // `slides.mofa_slides.pptx_magic_bytes`) would surface as
+    // `ready = false` because the persisted outcome is missing.
     let report = crate::workspace_contract::run_project_root_validators(
         child_tools,
         working_dir,
@@ -3036,7 +3142,11 @@ impl Tool for SpawnTool {
 
         if is_sync {
             let sync_child_owner = format!("sync-child:{}", octos_core::TaskId::new());
-            let (tools, availability) = build_child_registry(ChildRegistrySpec {
+            let ChildRegistryBuild {
+                tools,
+                http_discovery,
+                availability,
+            } = build_child_registry(ChildRegistrySpec {
                 working_dir: &child_working_dir,
                 sandbox_config: &child_sandbox_config,
                 child_permissions,
@@ -3052,19 +3162,37 @@ impl Tool for SpawnTool {
                 allowed_tools,
                 manifest_disallowed_tools,
                 provider_policy: self.provider_policy.clone(),
-                strict_http_discovery: true,
             })
-            .await?;
+            .await;
+            // SPEC-VENDOR-NODE-V1 HTTP tool discovery — hard-fail per
+            // @ymote's Finding 2 contract. Subagents need the bridge tools
+            // the parent has; if discovery fails the spawn must error out
+            // rather than silently spawn a tool-blind subagent.
+            http_discovery.map_err(|e| eyre::eyre!("subagent HTTP tool discovery failed: {e}"))?;
             availability?;
             let mut worker = Agent::new(worker_id, sub_llm.clone(), tools, self.memory.clone())
+                // Guard C (issue #607): stamp the child agent's spawn
+                // nesting depth as `parent_depth + 1` so the child's
+                // own spawn tool calls see the higher value and the
+                // [`MAX_SPAWN_DEPTH`] gate fires at the bounded limit.
                 .with_spawn_depth(ctx.spawn_depth.saturating_add(1))
                 .with_parent_session_key(sync_child_owner);
+            // T-0241 (T-0283 P2-4): a SYNCHRONOUS child runs inside the
+            // parent's tool task, so a turn interrupt must cascade into it
+            // — otherwise the parent turn reports stopped while the child
+            // keeps calling tools and the model. A `child_token()` fires
+            // with the parent's token and stops the child's loop at its
+            // next iteration boundary; detached background children are
+            // excluded deliberately (their supervisor token is cancelled by
+            // the T-0222 recursive background graph instead).
             if let Some(token) = ctx.turn_cancel.as_ref() {
                 worker = worker.with_turn_cancel(token.child_token());
             }
             if let Some(guard) = output_claim_guard.as_ref() {
                 worker = worker.with_execution_lifetime_guard(guard.clone());
             }
+            // Keep an Arc handle to the child's tool registry so we can run
+            // declared validators against it after `run_task` returns.
             let child_tools_handle = worker.tool_registry().clone();
             if let Some(factory) = self.child_prompt_context_manager_factory.as_ref()
                 && let Some(manager) = factory(ChildPromptContextRequest {
@@ -3094,13 +3222,24 @@ impl Tool for SpawnTool {
             );
 
             let subtask = build_worker_subtask(task_desc.clone(), child_working_dir.clone());
+            // PR #1250 finding 1: every refusal point is behind us — the
+            // worker starts now. Disarm the prune guard; from here the
+            // worktree's lifecycle is owned by its status marker
+            // (completed/failed) and the `octos clean` sweep.
             let worker_worktree = worker_worktree_guard
                 .take()
                 .map(WorkerWorktreeGuard::disarm);
 
+            // M8.9 recovery so the synchronous spawn path mirrors the
+            // session-actor recovery contract.
             let result = run_task_with_m8_9_recovery(&worker, &subtask, &task_desc).await;
             let tool_result = match result {
                 Ok(r) => {
+                    // Review A F-004: run declared completion-phase validators
+                    // against the child's artifacts before surfacing success.
+                    // Matches the workspace contract's gating for
+                    // spawn-only tools and closes the "vacuous pass" hole in
+                    // `contract_failure_summary` (which only reads the ledger).
                     let mut output = r.output;
                     let mut success = r.success;
                     if success
@@ -3574,7 +3713,11 @@ impl Tool for SpawnTool {
                 };
                 let harness_event_sink_path = harness_event_sink.as_ref().map(|sink| sink.uri());
 
-                let (tools, availability_check) = build_child_registry(ChildRegistrySpec {
+                let ChildRegistryBuild {
+                    tools,
+                    http_discovery,
+                    availability: availability_check,
+                } = build_child_registry(ChildRegistrySpec {
                     working_dir: &working_dir,
                     sandbox_config: &child_sandbox,
                     child_permissions,
@@ -3590,11 +3733,32 @@ impl Tool for SpawnTool {
                     allowed_tools,
                     manifest_disallowed_tools,
                     provider_policy,
-                    strict_http_discovery: false,
                 })
-                .await
-                .expect("non-strict child registry build is infallible");
+                .await;
+                // SPEC-VENDOR-NODE-V1 HTTP tool discovery — this is the
+                // ASYNC spawn-background path (`tokio::spawn(async move
+                // { ... })`); the enclosing block returns `()` so there is
+                // no Err-propagation channel. The contract therefore
+                // diverges from the sync subagent and boot paths: a
+                // failed catalog fetch in a background subagent is logged
+                // and the subagent runs with whatever static tools loaded.
+                // Documented divergence from @ymote's Finding 2 contract;
+                // the sync subagent path still hard-fails.
+                if let Err(e) = http_discovery {
+                    warn!(
+                        error = %e,
+                        "subagent (background) HTTP tool discovery failed; continuing with static tools only"
+                    );
+                }
+                // Review A F-004: clone the child LLM provider before the
+                // Agent takes ownership so it can also back an LLM-iterative
+                // compaction summarizer if the parent policy requests one.
                 let child_llm_for_compaction = llm.clone();
+                // Fix 3 (mini4 re-review): stream the child's transcript into
+                // the parent's router so `read_task_output` is a LIVE window
+                // into the running child. Default was `SilentReporter` — the
+                // child's assistant text and tool activity were dropped, and
+                // the agent view could only ever show status.
                 let child_transcript_reporter: Option<Arc<dyn crate::progress::ProgressReporter>> =
                     match (parent_output_router.as_ref(), tracked_task_id.as_ref()) {
                         (Some(router), Some(task_id)) => Some(SpawnChildTranscriptReporter::new(
@@ -3607,6 +3771,9 @@ impl Tool for SpawnTool {
                         _ => None,
                     };
                 let mut worker = Agent::new(wid.clone(), llm, tools, memory)
+                    // Guard C (issue #607): inherit the parent's spawn
+                    // nesting depth + 1 so the detached child sees the
+                    // higher value when its own spawn calls run.
                     .with_spawn_depth(child_spawn_depth)
                     .with_execution_lifetime_guard(execution_lifetime.clone())
                     .with_steer_buffer(steer_buffer)
@@ -3617,6 +3784,8 @@ impl Tool for SpawnTool {
                 if let Some(reporter) = child_transcript_reporter {
                     worker = worker.with_reporter(reporter);
                 }
+                // Keep an Arc to the child's tool registry for the
+                // post-`run_task` validator invocation below.
                 let child_tools_handle = worker.tool_registry().clone();
                 let mut effective_config = effective_worker_config;
                 effective_config.suppress_auto_send_files = true;
@@ -3634,6 +3803,13 @@ impl Tool for SpawnTool {
                 }) {
                     worker = worker.with_hook_context(ctx);
                 }
+                // Issue #1125: install the pre-spawn-snapshot child
+                // prompt-context manager that we forked synchronously at
+                // dispatch time (see `prebuilt_child_prompt_context_manager`
+                // above). The factory was invoked BEFORE this `tokio::spawn`
+                // entered any await so the fork is pinned to the parent
+                // generation at SpawnTool dispatch — post-spawn user
+                // messages on the parent cannot leak into this child.
                 if let Some(manager) = prebuilt_child_prompt_context_manager {
                     worker = worker.with_prompt_context_manager(manager);
                 }
@@ -3682,6 +3858,13 @@ impl Tool for SpawnTool {
                     Err(error) => Err(error),
                 };
 
+                // Review A F-004: actively run declared completion-phase
+                // validators before the existing ledger-read checks. The
+                // pre-fix path relied on `resolve_background_terminal_files`
+                // + ledger inspection, which trivially passed when the child
+                // never ran validators (the ledger was empty). Running the
+                // validators here guarantees the required rail is exercised
+                // before any downstream gate consults the ledger.
                 let mut contract_failure: Option<String> = None;
                 if let Ok(task_result) = &result
                     && task_result.success
@@ -3859,6 +4042,13 @@ impl Tool for SpawnTool {
                 if let (Some(supervisor), Some(task_id)) =
                     (task_supervisor.as_ref(), tracked_task_id.as_ref())
                 {
+                    // Durably record the child's FULL result on the task record
+                    // before any delivery preview/truncation downstream. This is
+                    // what `read_task_output` falls back to for spawn children
+                    // (whose transcript never flows through the output router) —
+                    // without it, the parent's only copies were a truncated
+                    // announce and an empty router read, and models concluded
+                    // the child's result "was lost" (mini4 re-review forensic).
                     supervisor.record_final_output(task_id, &content);
                     if succeeded {
                         supervisor.mark_completed(task_id, tracked_output_files.clone());
@@ -3970,6 +4160,11 @@ impl Tool for SpawnTool {
                     }
                 }
 
+                // C1 step 3: derive the terminal supervisor status from the
+                // SAME (&result, contract_failure) match the mark_* arms above
+                // used, so the BackgroundResultPayload carries an explicit
+                // outcome the session actor can read instead of inferring
+                // success from the rendered content string.
                 let terminal_status = if succeeded {
                     crate::task_supervisor::TaskStatus::Completed
                 } else {
