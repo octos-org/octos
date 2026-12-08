@@ -238,8 +238,6 @@ fn peer_inbox_key(profile_id: &str, slug: &str) -> String {
 
 // ────────────────────────────────────────────────────────────────────────────
 
-const DEFAULT_CONTEXT_COMPACT_RATIO_NUMERATOR: usize = 7;
-const DEFAULT_CONTEXT_COMPACT_RATIO_DENOMINATOR: usize = 10;
 const DEFAULT_CONTEXT_COMPACT_KEEP_ITEMS: usize = 16;
 
 /// Maximum number of CONSECUTIVE auto-recovery turns the session actor will
@@ -574,9 +572,7 @@ impl SessionActorPromptContextBridge {
             .ok()
             .and_then(|raw| raw.parse::<usize>().ok())
             .unwrap_or_else(|| {
-                (request.context_window as usize * DEFAULT_CONTEXT_COMPACT_RATIO_NUMERATOR
-                    / DEFAULT_CONTEXT_COMPACT_RATIO_DENOMINATOR)
-                    .max(1)
+                octos_llm::context::default_compact_threshold_tokens(request.context_window)
             })
     }
 
@@ -5210,10 +5206,9 @@ impl SessionActor {
                 return value;
             }
         }
-        let window = self.agent.llm_provider().context_window() as usize;
-        (window * DEFAULT_CONTEXT_COMPACT_RATIO_NUMERATOR
-            / DEFAULT_CONTEXT_COMPACT_RATIO_DENOMINATOR)
-            .max(1)
+        octos_llm::context::default_compact_threshold_tokens(
+            self.agent.llm_provider().context_window(),
+        )
     }
 
     fn context_compact_keep_items(&self) -> usize {

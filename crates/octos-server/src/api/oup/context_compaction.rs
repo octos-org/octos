@@ -796,24 +796,13 @@ pub(super) fn publish_appui_context_status(
 pub(super) fn appui_context_compact_threshold_tokens(
     llm_provider: &dyn octos_llm::LlmProvider,
 ) -> usize {
-    appui_compact_threshold_tokens_for(
-        env_usize("OCTOS_CONTEXT_COMPACT_THRESHOLD_TOKENS"),
-        llm_provider.context_window() as usize * APPUI_CONTEXT_COMPACT_RATIO_NUMERATOR
-            / APPUI_CONTEXT_COMPACT_RATIO_DENOMINATOR,
-    )
+    octos_agent::compaction::compact_threshold_tokens(llm_provider.context_window())
 }
 
 pub(super) fn env_usize(name: &str) -> Option<usize> {
     std::env::var(name)
         .ok()
         .and_then(|raw| raw.trim().parse::<usize>().ok())
-}
-
-pub(super) fn appui_compact_threshold_tokens_for(
-    env_override: Option<usize>,
-    derived_threshold: usize,
-) -> usize {
-    env_override.map_or_else(|| derived_threshold.max(1), |requested| requested.max(1))
 }
 
 /// Token budgets shared by every AppUI compaction site for one threshold.
@@ -829,8 +818,12 @@ pub(super) fn appui_compaction_budgets_for(
     target_override: Option<usize>,
 ) -> AppUiCompactionBudgets {
     let threshold_tokens = threshold_tokens.max(1);
-    let derived_target = (threshold_tokens * APPUI_CONTEXT_COMPACT_TARGET_NUMERATOR
-        / APPUI_CONTEXT_COMPACT_TARGET_DENOMINATOR)
+    // Keep about the verbatim tail plus one summary, like the local compactor.
+    let derived_target = (threshold_tokens * 2 / 3)
+        .min(
+            octos_agent::compaction::KEEP_RECENT_TOKENS
+                + octos_agent::compaction::SUMMARY_BUDGET_TOKENS as usize,
+        )
         .max(1);
     let target_after = match target_override {
         Some(requested) if requested >= 1 && requested < threshold_tokens => requested,
@@ -1818,14 +1811,7 @@ impl AppUiPromptContextBridge {
     }
 
     pub(super) fn threshold_tokens(request: &PromptContextRequest) -> usize {
-        std::env::var("OCTOS_CONTEXT_COMPACT_THRESHOLD_TOKENS")
-            .ok()
-            .and_then(|raw| raw.parse::<usize>().ok())
-            .unwrap_or_else(|| {
-                (request.context_window as usize * APPUI_CONTEXT_COMPACT_RATIO_NUMERATOR
-                    / APPUI_CONTEXT_COMPACT_RATIO_DENOMINATOR)
-                    .max(1)
-            })
+        octos_agent::compaction::compact_threshold_tokens(request.context_window)
     }
 
     pub(super) fn prompt_policy(request: &PromptContextRequest) -> PromptBuildPolicy {

@@ -3,7 +3,7 @@ name: skill-store
 description: Browse, install, update, and manage skill packages from the registry.
 version: 1.0.0
 author: octos
-always: true
+always: false
 ---
 
 # Skill Store

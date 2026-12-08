@@ -6,16 +6,7 @@ use tracing::{debug, warn};
 
 use crate::gating::{self, GatingResult};
 use crate::manifest::PluginManifest;
-use crate::types::{DiscoveredPlugin, PluginOrigin, PluginStatus};
-
-/// A directory to scan for plugins, paired with its origin.
-#[derive(Debug, Clone)]
-pub struct PluginSource {
-    /// Absolute path to the directory containing plugin subdirectories.
-    pub path: PathBuf,
-    /// Where this source came from (determines priority).
-    pub origin: PluginOrigin,
-}
+use crate::types::{DiscoveredPlugin, PluginStatus};
 
 /// Discovery output preserving both accepted plugins and rejected manifests.
 #[derive(Debug, Default)]
@@ -37,18 +28,18 @@ pub struct PluginDiscoveryError {
     pub message: String,
 }
 
-/// Discover plugins from a list of sources, retaining manifest rejections
+/// Discover plugins from a list of directories, retaining manifest rejections
 /// for strict callers.
 ///
-/// Sources are listed in priority order (highest first). If the same plugin
-/// `id` appears in multiple sources, the first occurrence wins. Hosts that
+/// Directories are listed in priority order (highest first). If the same plugin
+/// `id` appears in multiple directories, the first occurrence wins. Hosts that
 /// rebuild an already-published runtime can use the `errors` field to reject
 /// a partial replacement rather than silently publishing it.
 ///
 /// `extra_env` contains additional environment variables (e.g. from profile
 /// config) that should be considered when checking `requires.env`.
 pub fn discover_plugins_with_errors(
-    sources: &[PluginSource],
+    dirs: &[PathBuf],
     extra_env: &HashMap<String, String>,
 ) -> PluginDiscoveryResult {
     let mut seen_ids: HashSet<String> = HashSet::new();
@@ -59,8 +50,8 @@ pub fn discover_plugins_with_errors(
     let mut env_vars: HashMap<String, String> = std::env::vars().collect();
     env_vars.extend(extra_env.iter().map(|(k, v)| (k.clone(), v.clone())));
 
-    for source in sources {
-        let (discovered, mut rejected) = scan_directory(&source.path, &source.origin, &env_vars);
+    for dir in dirs {
+        let (discovered, mut rejected) = scan_directory(dir, &env_vars);
         let mut id_counts: HashMap<String, usize> = HashMap::new();
         for plugin in &discovered {
             *id_counts.entry(plugin.manifest.id.clone()).or_default() += 1;
@@ -78,7 +69,7 @@ pub fn discover_plugins_with_errors(
         for id in &duplicate_ids {
             warn!(
                 id = %id,
-                root = %source.path.display(),
+                root = %dir.display(),
                 "rejecting same-root duplicate plugin id"
             );
             // This source has already claimed the precedence slot for the ID,
@@ -103,7 +94,6 @@ pub fn discover_plugins_with_errors(
                 debug!(
                     id = %plugin.manifest.id,
                     path = %plugin.path.display(),
-                    origin = ?plugin.origin,
                     "skipping duplicate plugin (higher-priority copy already loaded)"
                 );
                 continue;
@@ -123,7 +113,6 @@ pub fn discover_plugins_with_errors(
 /// as a plugin.
 fn scan_directory(
     dir: &Path,
-    origin: &PluginOrigin,
     env_vars: &HashMap<String, String>,
 ) -> (Vec<DiscoveredPlugin>, Vec<PluginDiscoveryError>) {
     let mut results = Vec::new();
@@ -160,7 +149,7 @@ fn scan_directory(
             continue;
         }
 
-        match load_plugin_entry(&child_path, &manifest_path, origin, env_vars) {
+        match load_plugin_entry(&child_path, &manifest_path, env_vars) {
             Ok(plugin) if crate::is_retired_slides_skill(&plugin.manifest.id) => continue,
             Ok(plugin) => results.push(plugin),
             Err(err) => {
@@ -203,7 +192,6 @@ fn recover_manifest_id(manifest_path: &Path) -> Option<String> {
 fn load_plugin_entry(
     plugin_dir: &Path,
     manifest_path: &Path,
-    origin: &PluginOrigin,
     env_vars: &HashMap<String, String>,
 ) -> Result<DiscoveredPlugin> {
     let manifest = PluginManifest::from_file(manifest_path)?;
@@ -225,7 +213,6 @@ fn load_plugin_entry(
     Ok(DiscoveredPlugin {
         manifest,
         path: plugin_dir.to_path_buf(),
-        origin: origin.clone(),
         status,
     })
 }

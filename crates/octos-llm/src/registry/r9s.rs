@@ -98,11 +98,7 @@ fn create(p: CreateParams) -> Result<Arc<dyn LlmProvider>> {
     if prefers_anthropic(&model) {
         let mut provider = AnthropicProvider::new(&key, &model)
             .with_provider_label("r9s")
-            .with_base_url(anthropic_root(&url))
-            // Anthropic Messages-compatible by contract: `cache_control`
-            // breakpoints are accepted, so keep caching ON instead of the
-            // official-only default `with_base_url` applies to unknown hosts.
-            .with_prompt_caching(true);
+            .with_base_url(anthropic_root(&url));
         if let Some((t, c)) = http_timeout {
             provider = provider.with_http_timeout(t, c);
         }

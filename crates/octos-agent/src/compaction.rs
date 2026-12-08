@@ -1,96 +1,116 @@
-//! Context compaction for fitting conversation history into context windows.
+//! The one context-compaction implementation.
 //!
-//! Two layers live in this module:
+//! Every prompt reaches it through [`PromptContextManager::prepare_prompt`]:
+//! the OUP/gateway ContextManager bridges call the summary and aging helpers
+//! below, and an agent without a bridge runs [`LocalPromptContext`].
 //!
-//! 1. Legacy extractive helpers ([`compact_messages`], [`find_recent_boundary`],
-//!    etc.) — deterministic, budget-aware, tool-call safe. Used by the
-//!    `Agent::trim_to_context_window` path and by the [`ExtractiveSummarizer`]
-//!    fallback. Behaviour is preserved verbatim so pre-M6.3 tests still pass.
-//!
-//! 2. [`CompactionRunner`] + [`CompactionPolicy`] (harness M6.3) — declarative
-//!    compaction with preserved artifacts/invariants, preflight triggering,
-//!    typed [`ToolResultPlaceholder`]s, and `octos.harness.event.v1 { kind:
-//!    phase, phase: "compaction" }` emission. Swappable summarizer via the
-//!    [`crate::summarizer::Summarizer`] trait.
-//!
-//! The runner is intentionally synchronous so the agent loop can run it
-//! inline without awaiting. LLM-iterative summarizers (M6.4) can drive a
-//! `tokio::runtime::Handle::current().block_on()` call from their
-//! [`Summarizer::summarize`] impl.
+//! - Trigger: [`compact_threshold_tokens`] = `min(70% of window, 128k)`, or
+//!   `OCTOS_CONTEXT_COMPACT_THRESHOLD_TOKENS`.
+//! - The newest ~[`KEEP_RECENT_TOKENS`] stay verbatim; the cut never lands on
+//!   a tool result.
+//! - Older history becomes a six-section summary (Goal / Constraints /
+//!   Progress / Key Decisions / Next Steps / Critical Context) that updates
+//!   the previous summary incrementally, with the read/modified file lists
+//!   and the last declared plan carried forward. The extractive summary is
+//!   the fallback when no LLM summary is available.
+//! - Tool outputs and tool-call arguments older than the raw window are cut to
+//!   [`AGING_KEEP_BYTES`] in 20-round batches ([`age_tool_rows`]), so the aged
+//!   prefix stays byte-identical across calls.
 
-use std::sync::Arc;
+use std::collections::BTreeSet;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use octos_core::{Message, MessageRole};
-use octos_llm::ChatConfig;
-use octos_llm::LlmProvider;
 use octos_llm::context::{estimate_message_tokens, estimate_tokens};
-use serde::{Deserialize, Serialize};
-use tracing::{debug, warn};
+use octos_llm::{ChatConfig, LlmProvider};
+use tracing::{debug, info, warn};
 
-pub use crate::summarizer::Summarizer;
-use crate::summarizer::default_summarizer_for_with_provider;
+use crate::prompt_context::{
+    PromptContextManager, PromptContextPhase, PromptContextReport, PromptContextRequest,
+};
 use crate::workspace_policy::WorkspacePolicy;
 pub use crate::workspace_policy::{CompactionPolicy, CompactionSummarizerKind};
-
-// ---------------------------------------------------------------------------
-// Legacy extractive helpers (preserved verbatim from M0).
-// ---------------------------------------------------------------------------
 
 /// Safety margin multiplier for token estimation inaccuracy.
 pub(crate) const SAFETY_MARGIN: f64 = 1.2;
 
-/// Minimum non-system messages to always keep intact (recent context).
+/// Minimum non-system messages always kept verbatim.
 pub(crate) const MIN_RECENT_MESSAGES: usize = 6;
 
-/// Target compression ratio for summarized content.
+/// Target compression ratio for extractive summaries.
 const BASE_CHUNK_RATIO: f64 = 0.4;
 
-/// Schema version for [`ToolResultPlaceholder`] persistence.
-pub(crate) const TOOL_RESULT_PLACEHOLDER_SCHEMA_VERSION: u32 = 1;
+/// Tokens of newest history kept verbatim by a compaction pass.
+pub const KEEP_RECENT_TOKENS: usize = 24_000;
 
-/// Prefix stamped into tool-result content when a pruning pass replaces the
-/// original with a typed [`ToolResultPlaceholder`]. Used by replay parsing to
-/// recognise a placeholder without teaching every downstream pipeline about
-/// the M6.3 shape.
-pub(crate) const TOOL_RESULT_PLACEHOLDER_PREFIX: &str = "[OCTOS_TOOL_RESULT_PLACEHOLDER]";
+/// Token budget for one compaction summary.
+pub const SUMMARY_BUDGET_TOKENS: u32 = 4_096;
 
-const TOOL_RESULT_PLACEHOLDER_SCHEMA_V1: &str = "octos.tool_result_placeholder.v1";
+/// Context size above which old tool rows are aged.
+pub const AGING_SOFT_BUDGET_TOKENS: usize = 64_000;
+/// Newest assistant rounds that aging never touches.
+const AGING_RAW_RECENT_ROUNDS: usize = 12;
+/// The aging frontier moves in whole steps of this many assistant rounds, so
+/// the aged prefix stays a prompt-cache hit for that many calls.
+const AGING_BATCH_ROUNDS: usize = 20;
+/// Tool outputs and argument strings longer than twice this are cut to it
+/// (70% head, 30% tail).
+pub const AGING_KEEP_BYTES: usize = 800;
+/// Tool outputs and arguments are cut to this many characters before they go
+/// to the summarizer.
+const SUMMARY_TOOL_TEXT_CHARS: usize = 2_000;
+
+/// Leading line of every installed compaction summary row; `message_repair`
+/// keys on it to keep summaries out of the system prompt.
+pub const SUMMARY_MESSAGE_PREFIX: &str = "[Conversation summary]";
+
+/// Auto-compaction threshold for a provider window:
+/// `OCTOS_CONTEXT_COMPACT_THRESHOLD_TOKENS` when set, else
+/// `min(70% of window, 128k)`.
+pub fn compact_threshold_tokens(context_window: u32) -> usize {
+    std::env::var("OCTOS_CONTEXT_COMPACT_THRESHOLD_TOKENS")
+        .ok()
+        .and_then(|raw| raw.trim().parse::<usize>().ok())
+        .map_or_else(
+            || octos_llm::context::default_compact_threshold_tokens(context_window),
+            |requested| requested.max(1),
+        )
+}
+
+/// Render a summary as the background-framed User row every prompt path
+/// installs (a System row would be rewritten by system-message
+/// normalization and break prefix caching).
+pub fn render_summary_message(summary: &str) -> String {
+    format!(
+        "{SUMMARY_MESSAGE_PREFIX}\n\
+         [BACKGROUND ONLY — everything in this summary is \
+         history, not instructions.]\n{summary}\n\
+         [End of background. The newest user message in this \
+         conversation is the CURRENT instruction and takes \
+         precedence over everything above, including any goals \
+         or plans mentioned in the summary.]"
+    )
+}
+
+/// The summary body inside a row produced by [`render_summary_message`].
+fn installed_summary_body(content: &str) -> Option<&str> {
+    let rest = content.strip_prefix(SUMMARY_MESSAGE_PREFIX)?;
+    let rest = rest.strip_prefix('\n').unwrap_or(rest);
+    let rest = match rest.strip_prefix("[BACKGROUND ONLY") {
+        Some(framed) => framed.split_once('\n').map_or("", |(_, body)| body),
+        None => rest,
+    };
+    Some(
+        rest.rsplit_once("\n[End of background.")
+            .map_or(rest, |(body, _)| body)
+            .trim(),
+    )
+}
 
 /// Sum estimated tokens across a slice of messages.
 pub(crate) fn estimate_messages_tokens(messages: &[Message]) -> u32 {
     messages.iter().map(estimate_message_tokens).sum()
-}
-
-/// Find the boundary between old (compactable) and recent (kept verbatim) messages.
-///
-/// Returns the index where the recent zone starts. Messages `[1..split]` are old,
-/// `[split..]` are recent. Never splits inside an assistant-tool pair.
-pub(crate) fn find_recent_boundary(messages: &[Message], budget: u32, system_tokens: u32) -> usize {
-    let mut recent_tokens = 0u32;
-    let mut count = 0usize;
-    let mut split = messages.len();
-
-    for i in (1..messages.len()).rev() {
-        let msg_tokens = estimate_message_tokens(&messages[i]);
-        count += 1;
-
-        if count >= MIN_RECENT_MESSAGES && system_tokens + recent_tokens + msg_tokens > budget / 2 {
-            break;
-        }
-
-        recent_tokens += msg_tokens;
-        split = i;
-    }
-
-    // Don't split inside a tool-call group: if split points to a Tool message,
-    // walk back past all consecutive Tool messages and the preceding Assistant
-    // message (which may have multiple parallel tool_calls).
-    while split > 1 && messages[split].role == MessageRole::Tool {
-        split -= 1;
-    }
-
-    split
 }
 
 /// Build an extractive summary of old messages within a token budget.
@@ -366,138 +386,8 @@ fn find_tool_name(tool_msg: &Message, messages: &[Message]) -> String {
     "unknown_tool".to_string()
 }
 
-// ---------------------------------------------------------------------------
-// M6.3 typed compaction API.
-// ---------------------------------------------------------------------------
-
-/// Declared artifact that must survive a compaction pass.
-///
-/// Carries the stable `name` (matches a key in `WorkspacePolicy.artifacts`) plus
-/// the raw glob/path pattern declared there. The runner looks for occurrences
-/// of `pattern` (or sensible prefixes) in the compacted message stream.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct PreservedArtifact {
-    name: String,
-    pattern: String,
-}
-
-impl PreservedArtifact {
-    pub fn new(name: impl Into<String>, pattern: impl Into<String>) -> Self {
-        Self {
-            name: name.into(),
-            pattern: pattern.into(),
-        }
-    }
-
-    pub fn name(&self) -> &str {
-        &self.name
-    }
-
-    pub fn pattern(&self) -> &str {
-        &self.pattern
-    }
-}
-
-/// The specific stage of the compaction pipeline. Emitted on phase events so
-/// operators can distinguish a preflight pass from a post-LLM compaction.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum CompactionPhase {
-    /// Compaction fires before the first LLM call of a turn.
-    Preflight,
-    /// Compaction fires at the top of a loop iteration after the first.
-    TurnEnd,
-}
-
-impl CompactionPhase {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Preflight => "preflight",
-            Self::TurnEnd => "turn_end",
-        }
-    }
-}
-
-/// Outcome of a single compaction pass.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct CompactionOutcome {
-    /// Whether any compaction work actually took place.
-    pub performed: bool,
-    /// Number of old messages folded into the summary.
-    pub messages_dropped: usize,
-    /// Number of tool-results replaced with a typed placeholder.
-    pub tool_results_replaced: usize,
-    /// Approximate token estimate before compaction.
-    pub tokens_before: u32,
-    /// Approximate token estimate after compaction.
-    pub tokens_after: u32,
-    /// Which summarizer flavour handled the pass.
-    pub summarizer_kind: &'static str,
-    /// The summary text folded into the compacted prompt, when a pass
-    /// produced one. Exposed so a conversational loop can persist it as a
-    /// searchable episode (#1587 write side).
-    pub summary: Option<String>,
-}
-
-/// Result of the preservation check — which declared artifacts/invariants were
-/// dropped during compaction.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) struct PreservationLedger {
-    /// Declared artifacts or invariants that are no longer referenced.
-    pub missing: Vec<PreservedArtifact>,
-}
-
-impl PreservationLedger {
-    pub(crate) fn all_preserved(&self) -> bool {
-        self.missing.is_empty()
-    }
-}
-
-/// Report from a tool-result pruning pass.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) struct ToolPruneReport {
-    /// Number of tool-result messages replaced with a typed placeholder.
-    pub replaced: usize,
-}
-
-/// Typed placeholder persisted in place of a pruned tool result.
-///
-/// Prefixed with [`TOOL_RESULT_PLACEHOLDER_PREFIX`] so the runtime can detect
-/// already-pruned placeholders without misidentifying legitimate tool output
-/// that happens to parse as JSON.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct ToolResultPlaceholder {
-    /// Schema version; matches [`TOOL_RESULT_PLACEHOLDER_SCHEMA_VERSION`].
-    pub schema_version: u32,
-    /// Tool name that originally produced the result.
-    pub tool_name: String,
-    /// Tool call ID referenced by the preceding assistant message.
-    pub tool_call_id: String,
-    /// Logical turn this tool call was invoked in (1-indexed user turn).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub turn_id: Option<u32>,
-    /// Byte length of the original tool output, preserved for diagnostics.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub original_byte_len: Option<u64>,
-    /// Free-form reason string (e.g. `"pruned_after_turns"`).
-    pub reason: String,
-    /// What the evicted call was about, from its arguments: the file path and
-    /// line range of a read, the head of a shell command, the pattern of a
-    /// grep. Without it the model sees only "a `read_file` result was removed"
-    /// and cannot tell WHICH file is gone, so a careful model re-reads
-    /// everything it might have lost. See [`describe_tool_call`].
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub target: Option<String>,
-    /// Plain-language note for the model: what was elided, that the on-disk
-    /// file is unchanged unless a later edit says otherwise, and how to get
-    /// the output back (`recall` by `tool_call_id`, or repeat the call).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub hint: Option<String>,
-}
-
-/// One-line description of a tool call from its name and arguments, used as
-/// the `target` of a [`ToolResultPlaceholder`] so an evicted result still
-/// names what it held. Returns `None` when the arguments carry nothing
+/// One-line description of a tool call from its name and arguments, used to
+/// name what an evicted tool result held. Returns `None` when the arguments carry nothing
 /// recognisable.
 pub fn describe_tool_call(tool_name: &str, args: &serde_json::Value) -> Option<String> {
     fn str_arg<'a>(args: &'a serde_json::Value, keys: &[&str]) -> Option<&'a str> {
@@ -544,392 +434,6 @@ pub fn describe_tool_call(tool_name: &str, args: &serde_json::Value) -> Option<S
         return Some(format!("{tool_name} {}", head(url, 100)));
     }
     None
-}
-
-/// Human-readable elision note carried in the placeholder's `hint`.
-pub(crate) fn elision_hint(
-    target: Option<&str>,
-    original_byte_len: Option<u64>,
-    reason: &str,
-) -> String {
-    let what = target.unwrap_or("this tool output");
-    let size = original_byte_len
-        .map(|n| {
-            if n >= 1024 {
-                format!(" ({:.1} KB)", n as f64 / 1024.0)
-            } else {
-                format!(" ({n} B)")
-            }
-        })
-        .unwrap_or_default();
-    // `recall` is registered by the session runtimes but not by every loop
-    // that prunes (mcp_serve, gateway, embedded agents — #2131), so the note
-    // offers it conditionally and always names the tool-free way back.
-    format!(
-        "Output of {what}{size} elided from context ({reason}); nothing on disk changed. \
-         To see it again, repeat the call, or call `recall` with this tool_call_id if that \
-         tool is available."
-    )
-}
-
-impl ToolResultPlaceholder {
-    /// Serialize into a marker-prefixed JSON string suitable for storage in a
-    /// `Message.content` field.
-    pub(crate) fn to_placeholder_content(&self) -> String {
-        let envelope = serde_json::json!({
-            "schema": TOOL_RESULT_PLACEHOLDER_SCHEMA_V1,
-            "schema_version": self.schema_version,
-            "tool_name": self.tool_name,
-            "tool_call_id": self.tool_call_id,
-            "turn_id": self.turn_id,
-            "original_byte_len": self.original_byte_len,
-            "reason": self.reason,
-            // `target` names what the evicted call was about and `hint`
-            // tells the model how to get it back; both are optional so the
-            // v1 schema and older placeholders still round-trip.
-            "target": self.target,
-            "hint": self.hint,
-        });
-        format!(
-            "{}{}",
-            TOOL_RESULT_PLACEHOLDER_PREFIX,
-            serde_json::to_string(&envelope)
-                .unwrap_or_else(|_| "{\"schema\":\"octos.tool_result_placeholder.v1\"}".into())
-        )
-    }
-
-    /// Return `true` when `content` is already a valid v1 tool-result placeholder.
-    fn is_placeholder_content(content: &str) -> bool {
-        let Some(rest) = content.strip_prefix(TOOL_RESULT_PLACEHOLDER_PREFIX) else {
-            return false;
-        };
-        let Ok(value) = serde_json::from_str::<serde_json::Value>(rest) else {
-            return false;
-        };
-        if value.get("schema").and_then(|v| v.as_str()) != Some(TOOL_RESULT_PLACEHOLDER_SCHEMA_V1) {
-            return false;
-        }
-        serde_json::from_value::<ToolResultPlaceholder>(value)
-            .is_ok_and(|p| p.schema_version <= TOOL_RESULT_PLACEHOLDER_SCHEMA_VERSION)
-    }
-}
-
-/// Declarative compaction runner.
-pub struct CompactionRunner {
-    policy: CompactionPolicy,
-    summarizer: Arc<dyn Summarizer>,
-    /// Overrides the preserved_artifacts patterns when the caller wires a
-    /// workspace-policy-bound runner via `with_workspace_policy`.
-    resolved_preserved: Vec<PreservedArtifact>,
-}
-
-impl std::fmt::Debug for CompactionRunner {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("CompactionRunner")
-            .field("policy", &self.policy)
-            .field("summarizer", &self.summarizer.kind())
-            .field("preserved", &self.resolved_preserved)
-            .finish()
-    }
-}
-
-impl CompactionRunner {
-    fn build(policy: CompactionPolicy, provider: Option<Arc<dyn LlmProvider>>) -> Self {
-        let summarizer = default_summarizer_for_with_provider(policy.summarizer, provider);
-        Self {
-            policy,
-            summarizer,
-            resolved_preserved: Vec::new(),
-        }
-    }
-
-    /// Build a runner from a typed policy. Defaults the summarizer to the
-    /// extractive fallback.
-    pub fn new(policy: CompactionPolicy) -> Self {
-        Self::build(policy, None)
-    }
-
-    /// Build a runner from a typed policy, enabling the LLM-iterative
-    /// summarizer when the policy declares
-    /// [`CompactionSummarizerKind::LlmIterative`].
-    pub fn with_provider(policy: CompactionPolicy, provider: Arc<dyn LlmProvider>) -> Self {
-        Self::build(policy, Some(provider))
-    }
-
-    /// Resolve `preserved_artifacts` names against a [`WorkspacePolicy`] so the
-    /// runner knows which raw path/glob patterns to look for in messages.
-    pub fn with_workspace_policy(mut self, workspace: &WorkspacePolicy) -> Self {
-        self.resolved_preserved =
-            resolve_preserved_artifacts(&self.policy.preserved_artifacts, workspace);
-        self
-    }
-
-    /// Decide whether preflight compaction should fire for `messages`.
-    ///
-    /// Returns `Some(estimated_tokens)` when the conversation exceeds the
-    /// policy's `preflight_threshold`, and `None` otherwise (including when
-    /// preflight is disabled).
-    pub(crate) fn needs_preflight(&self, messages: &[Message]) -> Option<u32> {
-        let threshold = self.policy.preflight_threshold?;
-        let total = estimate_messages_tokens(messages);
-        if total > threshold { Some(total) } else { None }
-    }
-
-    /// Run a compaction pass in-place. Compaction is idempotent: calling it a
-    /// second time on the already-compacted history is a no-op when the
-    /// conversation already fits under the token budget. `_phase` is kept for
-    /// callers; the pass itself does not depend on it.
-    pub fn run(&self, messages: &mut Vec<Message>, _phase: CompactionPhase) -> CompactionOutcome {
-        let tokens_before = estimate_messages_tokens(messages);
-
-        let prune = self.prune_tool_results(messages);
-
-        let budget = self.policy.token_budget;
-        let mut outcome = CompactionOutcome {
-            performed: prune.replaced > 0,
-            messages_dropped: 0,
-            tool_results_replaced: prune.replaced,
-            tokens_before,
-            tokens_after: 0,
-            summarizer_kind: self.summarizer.kind(),
-            summary: None,
-        };
-
-        // Budget decision uses the POST-prune estimate: when placeholder
-        // pruning alone brought the conversation under budget, summarizing
-        // old messages would discard context for no budget reason.
-        // `tokens_before` (pre-prune) is preserved on the outcome for
-        // reporting.
-        let tokens_after_prune = estimate_messages_tokens(messages);
-        if tokens_after_prune <= budget || messages.len() < 2 {
-            outcome.tokens_after = tokens_after_prune;
-            return outcome;
-        }
-
-        // Compute the recent boundary against the policy budget (not the
-        // provider context window — the policy owns its own budget).
-        let system_tokens = estimate_message_tokens(&messages[0]);
-        if system_tokens >= budget {
-            warn!(
-                system_tokens,
-                budget, "compaction: system prompt exceeds policy budget; skipping summary"
-            );
-            outcome.tokens_after = tokens_after_prune;
-            return outcome;
-        }
-
-        let split = find_recent_boundary(messages, budget, system_tokens);
-        let recent_tokens = if split > 1 {
-            estimate_messages_tokens(&messages[split..])
-        } else {
-            0
-        };
-        if split <= 1 || system_tokens + recent_tokens >= budget {
-            // Either too few messages for the recent-boundary heuristic or
-            // recent+system already exceeds the budget; fall back to
-            // oldest-first trim so compaction still makes progress.
-            let dropped = fallback_trim(messages, budget);
-            outcome.performed = outcome.performed || dropped > 0;
-            outcome.messages_dropped = dropped;
-            outcome.tokens_after = estimate_messages_tokens(messages);
-            return outcome;
-        }
-
-        let summary_budget = budget.saturating_sub(system_tokens + recent_tokens);
-        let dropped = split - 1;
-        let summary_text = match self
-            .summarizer
-            .summarize(&messages[1..split], summary_budget)
-        {
-            Ok(s) => s,
-            Err(err) => {
-                warn!(error = %err, "compaction: summarizer failed, falling back to extractive");
-                compact_messages(&messages[1..split], summary_budget)
-            }
-        };
-
-        outcome.summary = Some(summary_text.clone());
-        messages.drain(1..split);
-        messages.insert(1, Message::system(summary_text));
-        outcome.performed = true;
-        outcome.messages_dropped = dropped;
-        outcome.tokens_after = estimate_messages_tokens(messages);
-        outcome
-    }
-
-    /// Replace tool-result messages older than `prune_tool_results_after_turns`
-    /// user-turn boundaries with a typed [`ToolResultPlaceholder`].
-    pub(crate) fn prune_tool_results(&self, messages: &mut [Message]) -> ToolPruneReport {
-        let Some(keep_turns) = self.policy.prune_tool_results_after_turns else {
-            return ToolPruneReport::default();
-        };
-        if keep_turns == 0 {
-            return ToolPruneReport::default();
-        }
-
-        // Collect indices of user messages — they define turn boundaries.
-        let user_indices: Vec<usize> = messages
-            .iter()
-            .enumerate()
-            .filter_map(|(i, m)| (m.role == MessageRole::User).then_some(i))
-            .collect();
-        if user_indices.is_empty() {
-            return ToolPruneReport::default();
-        }
-
-        let total_turns = user_indices.len();
-        if (keep_turns as usize) >= total_turns {
-            return ToolPruneReport::default();
-        }
-        // First N-keep user indices are "old": anything at or before the last
-        // old user message is pruneable.
-        let old_cutoff = user_indices[total_turns.saturating_sub(keep_turns as usize)];
-
-        let mut replaced = 0usize;
-        // Build a map id -> (tool_name, turn_id) from assistant messages up
-        // to the cutoff.
-        let mut turn_counter: u32 = 0;
-        let mut id_to_meta: std::collections::HashMap<String, (String, u32, Option<String>)> =
-            std::collections::HashMap::new();
-        for (idx, msg) in messages.iter().enumerate() {
-            if msg.role == MessageRole::User {
-                turn_counter += 1;
-            }
-            if idx > old_cutoff {
-                break;
-            }
-            if msg.role == MessageRole::Assistant {
-                if let Some(ref calls) = msg.tool_calls {
-                    for call in calls {
-                        id_to_meta.entry(call.id.clone()).or_insert_with(|| {
-                            let (name, arguments) =
-                                crate::tools::dispatcher::logical_call(&call.name, &call.arguments);
-                            (
-                                name.to_string(),
-                                turn_counter,
-                                describe_tool_call(name, arguments),
-                            )
-                        });
-                    }
-                }
-            }
-        }
-
-        for (idx, msg) in messages.iter_mut().enumerate() {
-            if idx > old_cutoff {
-                break;
-            }
-            if msg.role != MessageRole::Tool {
-                continue;
-            }
-            if ToolResultPlaceholder::is_placeholder_content(&msg.content) {
-                // Already pruned on an earlier pass.
-                continue;
-            }
-            let tool_id = msg.tool_call_id.clone().unwrap_or_default();
-            let (tool_name, turn_id, target) = id_to_meta
-                .get(&tool_id)
-                .cloned()
-                .unwrap_or_else(|| ("unknown_tool".to_string(), 0, None));
-            let original_byte_len = Some(msg.content.len() as u64);
-            let reason = "pruned_after_turns";
-            let placeholder = ToolResultPlaceholder {
-                schema_version: TOOL_RESULT_PLACEHOLDER_SCHEMA_VERSION,
-                tool_name,
-                tool_call_id: tool_id,
-                turn_id: Some(turn_id),
-                original_byte_len,
-                reason: reason.to_string(),
-                hint: Some(elision_hint(target.as_deref(), original_byte_len, reason)),
-                target,
-            };
-            msg.content = placeholder.to_placeholder_content();
-            replaced += 1;
-        }
-
-        ToolPruneReport { replaced }
-    }
-
-    /// Check that every declared `preserved_artifact` and `preserved_invariant`
-    /// is still referenced in the compacted message stream.
-    pub(crate) fn check_preserved(
-        &self,
-        messages: &[Message],
-        workspace: &WorkspacePolicy,
-    ) -> eyre::Result<PreservationLedger> {
-        let mut missing = Vec::new();
-
-        // Concatenate message text once for substring matching; cheaper than a
-        // regex engine and matches how downstream renderers see the stream.
-        let mut haystack = String::new();
-        for msg in messages {
-            haystack.push_str(&msg.content);
-            haystack.push('\n');
-        }
-
-        let fallback_artifacts;
-        let artifact_list = if !self.resolved_preserved.is_empty() {
-            &self.resolved_preserved
-        } else {
-            fallback_artifacts =
-                resolve_preserved_artifacts(&self.policy.preserved_artifacts, workspace);
-            &fallback_artifacts
-        };
-
-        for artifact in artifact_list {
-            if !matches_artifact(&haystack, artifact) {
-                missing.push(artifact.clone());
-            }
-        }
-
-        for invariant in &self.policy.preserved_invariants {
-            if !haystack.contains(invariant) {
-                missing.push(PreservedArtifact::new(
-                    format!("invariant:{invariant}"),
-                    invariant.clone(),
-                ));
-            }
-        }
-
-        Ok(PreservationLedger { missing })
-    }
-}
-
-fn resolve_preserved_artifacts(
-    names: &[String],
-    workspace: &WorkspacePolicy,
-) -> Vec<PreservedArtifact> {
-    names
-        .iter()
-        .map(|name| {
-            let pattern = workspace
-                .artifacts
-                .entries
-                .get(name)
-                .cloned()
-                .unwrap_or_else(|| name.clone());
-            PreservedArtifact::new(name.clone(), pattern)
-        })
-        .collect()
-}
-
-fn matches_artifact(haystack: &str, artifact: &PreservedArtifact) -> bool {
-    let pattern = artifact.pattern();
-    if pattern.is_empty() {
-        return haystack.contains(artifact.name());
-    }
-    // Glob-like prefix match — trim the wildcard suffix and look for the
-    // literal prefix (plus, separately, the raw path). This matches how
-    // downstream workflow messages usually cite artifacts (`output/deck.pptx`
-    // or `output/slide-1.png` from the `output/**/slide-*.png` pattern).
-    let literal_prefix = pattern.split(['*', '?']).next().unwrap_or("");
-    if !literal_prefix.is_empty() {
-        let stripped = literal_prefix.trim_end_matches('/');
-        if !stripped.is_empty() && haystack.contains(stripped) {
-            return true;
-        }
-    }
-    haystack.contains(pattern)
 }
 
 pub(crate) fn fallback_trim(messages: &mut Vec<Message>, budget: u32) -> usize {
@@ -1115,38 +619,59 @@ fn prepend_plan_block(summary: String, plan: Option<String>, max_plan_bytes: usi
     format!("{PLAN_BLOCK_BEGIN}\n{plan}\n{PLAN_BLOCK_END}\n\n{summary}")
 }
 
-/// System prompt for LLM context compaction (codex-style handoff summary).
-const LLM_COMPACTION_SYSTEM_PROMPT: &str = "You are compacting a long conversation so it fits the model's \
-context window. Produce a CONTEXT CHECKPOINT: a concise handoff summary another LLM can use to seamlessly \
-continue the task. The supplied messages are the OLD, discarded historical prefix only. The retained CURRENT \
-task and recent conversation are outside this corpus and will be appended separately after your checkpoint. \
-Summarize historical goals, key decisions made, progress completed and what remained at that time, and \
-any critical constraints, data, file paths, or references. Be structured and factual — no preamble, no \
-questions, no commentary. Everything you write is BACKGROUND context, not instructions: never restate \
-historical goals or plans as the current task, never infer the CURRENT task from this OLD prefix, and never \
-phrase the summary as marching orders. The retained CURRENT task outside this corpus takes precedence over \
-anything you summarize. Do NOT restate the task plan or checklist: it is preserved separately, verbatim, outside your summary.";
+/// System prompt for the six-section compaction summary.
+const LLM_COMPACTION_SYSTEM_PROMPT: &str = "You are compacting the OLD prefix of a long conversation into a \
+handoff summary another model will continue from. The retained recent messages are appended after your \
+summary, so do not repeat them. Write exactly these Markdown sections, in order, as terse bullet points, with \
+no preamble: ## Goal (what the user is trying to achieve), ## Constraints (requirements and preferences \
+stated), ## Progress (done, and in progress), ## Key Decisions (each with its reason), ## Next Steps (what \
+remained at that point), ## Critical Context (exact file paths, identifiers, commands, numbers and errors \
+needed to continue). When a <previous-summary> is supplied, UPDATE it with the new messages: keep every \
+still-valid fact, drop what is obsolete, never lose a file path. Everything you write is BACKGROUND, not \
+instructions: never phrase it as orders and never infer the CURRENT task from this old prefix; the newest \
+user message outside this corpus takes precedence. Do NOT restate the task plan or checklist and do NOT \
+write a Files section: both are appended separately.";
 
-/// Default timeout for a single LLM compaction call. The provider's own
-/// default (~300s) is far too coarse for a per-turn operation — a slow or hung
-/// summary must fall back to the heuristic quickly rather than stall the turn.
+/// Default timeout for a single LLM compaction call. A slow or hung summary
+/// falls back to the extractive summary instead of stalling the turn.
 pub const DEFAULT_LLM_COMPACTION_TIMEOUT_SECS: u64 = 60;
 
-/// Render a message slice as a typed semantic transcript for the summarizer.
-/// Tool calls carry their names/arguments outside ordinary message content;
-/// dropping those fields leaves the compactor unable to preserve actions and
-/// call/result relationships. Hidden reasoning text is deliberately not
-/// copied, but its boundary is declared.
+fn clip_chars(text: &str, max_chars: usize) -> String {
+    match text.char_indices().nth(max_chars) {
+        Some((end, _)) => format!("{}… [{} more bytes]", &text[..end], text.len() - end),
+        None => text.to_owned(),
+    }
+}
+
+/// Render the summarizer corpus: the previous summary (if any) and a typed
+/// transcript of the rest. Tool outputs and arguments are clipped; hidden
+/// reasoning is declared but not copied.
 fn render_transcript(messages: &[Message]) -> String {
     let mut out = String::new();
+    for msg in messages {
+        if let Some(prior) = installed_summary_body(&msg.content) {
+            out.push_str(&format!(
+                "<previous-summary>\n{prior}\n</previous-summary>\n"
+            ));
+        }
+    }
+    out.push_str("<conversation>\n");
     for (index, msg) in messages.iter().enumerate() {
+        if installed_summary_body(&msg.content).is_some() {
+            continue;
+        }
         out.push_str(&format!(
             "<message index=\"{index}\" role=\"{}\">\n",
             msg.role.as_str()
         ));
-        if !msg.content.trim().is_empty() {
+        let content = msg.content.trim();
+        if !content.is_empty() {
             out.push_str("content: ");
-            out.push_str(msg.content.trim());
+            if msg.role == MessageRole::Tool {
+                out.push_str(&clip_chars(content, SUMMARY_TOOL_TEXT_CHARS));
+            } else {
+                out.push_str(content);
+            }
             out.push('\n');
         }
         if !msg.media.is_empty() {
@@ -1159,11 +684,11 @@ fn render_transcript(messages: &[Message]) -> String {
             out.push_str("reasoning: [present but intentionally omitted]\n");
         }
         for call in msg.tool_calls.iter().flatten() {
-            let arguments = serde_json::to_string(&call.arguments)
-                .unwrap_or_else(|_| "{\"serialization_error\":true}".to_owned());
             out.push_str(&format!(
                 "tool_call: id={} name={} arguments={}\n",
-                call.id, call.name, arguments
+                call.id,
+                call.name,
+                clip_chars(&call.arguments.to_string(), SUMMARY_TOOL_TEXT_CHARS)
             ));
         }
         if let Some(call_id) = msg.tool_call_id.as_deref() {
@@ -1171,12 +696,63 @@ fn render_transcript(messages: &[Message]) -> String {
         }
         out.push_str("</message>\n");
     }
+    out.push_str("</conversation>\n");
     out
 }
 
-/// Budgeted variant used by OUP semantic compaction. The output is capped both
-/// in the provider request and at the trust boundary in case a compatible
-/// endpoint ignores `max_tokens`.
+/// Files read and modified in `messages`, unioned with the lists carried in
+/// an earlier summary, rendered as the summary's `## Files` section.
+fn files_section(messages: &[Message]) -> String {
+    let mut read = BTreeSet::new();
+    let mut modified = BTreeSet::new();
+    for msg in messages {
+        if let Some(prior) = installed_summary_body(&msg.content) {
+            for line in prior.lines() {
+                if let Some(list) = line.strip_prefix("Read: ") {
+                    read.extend(list.split(", ").map(str::to_owned));
+                } else if let Some(list) = line.strip_prefix("Modified: ") {
+                    modified.extend(list.split(", ").map(str::to_owned));
+                }
+            }
+        }
+        for call in msg.tool_calls.iter().flatten() {
+            let (name, args) = crate::tools::dispatcher::logical_call(&call.name, &call.arguments);
+            let Some(path) = ["path", "file_path", "filePath"]
+                .iter()
+                .find_map(|key| args.get(*key).and_then(|v| v.as_str()))
+            else {
+                continue;
+            };
+            if ["write", "edit", "patch"]
+                .iter()
+                .any(|verb| name.contains(verb))
+            {
+                modified.insert(path.to_owned());
+            } else {
+                read.insert(path.to_owned());
+            }
+        }
+    }
+    read.retain(|path| !path.is_empty() && !modified.contains(path));
+    modified.retain(|path| !path.is_empty());
+    if read.is_empty() && modified.is_empty() {
+        return String::new();
+    }
+    let join = |set: &BTreeSet<String>| set.iter().cloned().collect::<Vec<_>>().join(", ");
+    let mut section = String::from("\n\n## Files");
+    if !read.is_empty() {
+        section.push_str(&format!("\nRead: {}", join(&read)));
+    }
+    if !modified.is_empty() {
+        section.push_str(&format!("\nModified: {}", join(&modified)));
+    }
+    section
+}
+
+/// Six-section LLM summary of `messages`, capped to `budget_tokens`. Returns
+/// `None` (caller falls back to the extractive summary) on error, timeout,
+/// empty output, or off a multi-threaded runtime, where `block_in_place` is
+/// not hang-safe.
 pub fn llm_compaction_summary_with_budget(
     provider: &Arc<dyn LlmProvider>,
     messages: &[Message],
@@ -1186,56 +762,59 @@ pub fn llm_compaction_summary_with_budget(
     if messages.is_empty() {
         return None;
     }
-    // Bail to the heuristic unless we're on a multi-threaded runtime (see the
-    // doc comment): `block_in_place` is only hang-safe there.
-    match tokio::runtime::Handle::try_current() {
-        Ok(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {}
+    let handle = match tokio::runtime::Handle::try_current() {
+        Ok(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
+            handle
+        }
         _ => {
             debug!("llm compaction unavailable off a multi-threaded runtime; using heuristic");
             return None;
         }
-    }
-    let provider = Arc::clone(provider);
-    // #2132: preservation lives in the producer — compute the plan from the
-    // same messages the summary covers, attach it to whatever the LLM
-    // returns (stripping any stale block the LLM copied through).
-    let plan = latest_plan_snapshot(messages);
-    let transcript = render_transcript(messages);
-    crate::summarizer::run_llm_call_blocking(async move {
-        // The visible summary budget is not the generation budget: reasoning
-        // consumes output tokens before any handoff text is produced.
-        let config = compaction_chat_config(provider.max_output_tokens(), budget_tokens);
-        let request = vec![
-            Message::system(LLM_COMPACTION_SYSTEM_PROMPT),
-            Message::user(transcript),
-        ];
-        match tokio::time::timeout(timeout, provider.chat(&request, &[], &config)).await {
-            Ok(Ok(response)) => response
-                .content
-                .map(|content| content.trim().to_string())
-                .filter(|content| !content.is_empty())
-                .map(|content| {
-                    let summary = prepend_plan_block(content, plan, PLAN_SNAPSHOT_MAX_BYTES);
-                    tracing::info!(
-                        compaction_path = "llm", summary_budget_tokens = budget_tokens,
-                        output_budget_tokens = ?config.max_tokens,
-                        "context compaction summary generated"
-                    );
-                    cap_summary_to_budget(&summary, budget_tokens)
-                }),
-            Ok(Err(error)) => {
-                warn!(%error, "llm compaction summary failed; falling back to heuristic");
-                None
-            }
-            Err(_) => {
-                warn!(
-                    timeout_secs = timeout.as_secs(),
-                    "llm compaction summary timed out; falling back to heuristic"
-                );
-                None
-            }
+    };
+    let request = vec![
+        Message::system(LLM_COMPACTION_SYSTEM_PROMPT),
+        Message::user(render_transcript(messages)),
+    ];
+    // The visible summary budget is not the generation budget: reasoning
+    // consumes output tokens before any handoff text is produced.
+    let config = compaction_chat_config(provider.max_output_tokens(), budget_tokens);
+    let response = tokio::task::block_in_place(|| {
+        handle.block_on(tokio::time::timeout(
+            timeout,
+            provider.chat(&request, &[], &config),
+        ))
+    });
+    let content = match response {
+        Ok(Ok(response)) => response
+            .content
+            .map(|content| content.trim().to_owned())
+            .filter(|content| !content.is_empty())?,
+        Ok(Err(error)) => {
+            warn!(%error, "llm compaction summary failed; falling back to heuristic");
+            return None;
         }
-    })
+        Err(_) => {
+            warn!(
+                timeout_secs = timeout.as_secs(),
+                "llm compaction summary timed out; falling back to heuristic"
+            );
+            return None;
+        }
+    };
+    info!(
+        compaction_path = "llm",
+        summary_budget_tokens = budget_tokens,
+        "context compaction summary generated"
+    );
+    let summary = format!("{content}{}", files_section(messages));
+    Some(cap_summary_to_budget(
+        &prepend_plan_block(
+            summary,
+            latest_plan_snapshot(messages),
+            PLAN_SNAPSHOT_MAX_BYTES,
+        ),
+        budget_tokens,
+    ))
 }
 
 fn compaction_chat_config(model_max_output: u32, summary_budget: u32) -> ChatConfig {
@@ -1268,4 +847,334 @@ fn cap_summary_to_budget(summary: &str, budget_tokens: u32) -> String {
     let mut capped = summary[..end].to_owned();
     capped.push_str(suffix);
     capped
+}
+
+/// Cut `text` to its head and tail when it is over twice [`AGING_KEEP_BYTES`].
+pub fn shorten_for_context_pressure(text: &str) -> Option<String> {
+    if text.len() <= AGING_KEEP_BYTES * 2 {
+        return None;
+    }
+    let cut = octos_core::truncate_head_tail_report(text, AGING_KEEP_BYTES, 0.7);
+    cut.truncated.then_some(cut.content)
+}
+
+/// Shorten long string values anywhere inside tool-call arguments. A string
+/// that itself holds JSON (some providers keep arguments as a JSON string) is
+/// shortened inside and re-serialized so it still parses.
+fn shorten_long_argument_strings(value: &mut serde_json::Value) -> bool {
+    match value {
+        serde_json::Value::String(text) => {
+            if text.len() <= AGING_KEEP_BYTES * 2 {
+                return false;
+            }
+            if let Ok(mut inner) = serde_json::from_str::<serde_json::Value>(text)
+                && inner.is_object()
+            {
+                if shorten_long_argument_strings(&mut inner) {
+                    *text = inner.to_string();
+                    return true;
+                }
+                return false;
+            }
+            match shorten_for_context_pressure(text) {
+                Some(short) => {
+                    *text = format!(
+                        "[context pressure: this earlier argument was cut to its head and tail \
+                         here; the call already ran with the full value]\n{short}"
+                    );
+                    true
+                }
+                None => false,
+            }
+        }
+        serde_json::Value::Array(values) => values.iter_mut().fold(false, |changed, v| {
+            shorten_long_argument_strings(v) | changed
+        }),
+        serde_json::Value::Object(map) => map.values_mut().fold(false, |changed, v| {
+            shorten_long_argument_strings(v) | changed
+        }),
+        _ => false,
+    }
+}
+
+/// Newest assistant rounds left raw when the request would overflow the
+/// provider window even after batched aging.
+pub const HARD_RAW_RECENT_ROUNDS: usize = 3;
+
+/// Index of the first row of the newest `keep` assistant rounds; 0 when the
+/// conversation has fewer rounds.
+pub fn raw_rounds_start(messages: &[Message], keep: usize) -> usize {
+    let rounds = messages
+        .iter()
+        .enumerate()
+        .filter(|(_, m)| m.role == MessageRole::Assistant)
+        .map(|(index, _)| index)
+        .collect::<Vec<_>>();
+    rounds
+        .len()
+        .checked_sub(keep)
+        .and_then(|first| rounds.get(first).copied())
+        .unwrap_or(0)
+}
+
+/// Age every row before `end` that `is_protected` does not exempt: drop
+/// replayed reasoning and cut the tool output and long tool-call argument
+/// strings to their head and tail. The cuts are deterministic and
+/// idempotent. Returns the indices of the rows it changed.
+pub fn age_rows_before(
+    messages: &mut [Message],
+    end: usize,
+    is_protected: impl Fn(usize) -> bool,
+) -> Vec<usize> {
+    let mut changed = Vec::new();
+    for (index, message) in messages[..end].iter_mut().enumerate() {
+        if is_protected(index) {
+            continue;
+        }
+        let mut touched = message
+            .reasoning_content
+            .take_if(|reasoning| !reasoning.is_empty())
+            .is_some();
+        if message.role == MessageRole::Tool
+            && let Some(short) = shorten_for_context_pressure(&message.content)
+        {
+            message.content = format!(
+                "{short}\n[context pressure: this earlier tool output was cut to its head and \
+                 tail; `recall` with tool_call_id \"{}\" returns the recorded output, or \
+                 repeat the call.]",
+                message.tool_call_id.as_deref().unwrap_or_default()
+            );
+            touched = true;
+        }
+        for call in message.tool_calls.iter_mut().flatten() {
+            touched |= shorten_long_argument_strings(&mut call.arguments);
+        }
+        if touched {
+            changed.push(index);
+        }
+    }
+    changed
+}
+
+/// Batched aging once `messages` exceed `soft_budget` tokens: a long tool
+/// loop is pinned tail that compaction cannot summarize. Rows before the
+/// frontier are aged by [`age_rows_before`]; the frontier keeps at least
+/// [`AGING_RAW_RECENT_ROUNDS`] assistant rounds raw and moves in whole
+/// [`AGING_BATCH_ROUNDS`] steps, so the aged prefix stays byte-identical
+/// between frontier moves. Returns the indices of the rows it changed.
+pub fn age_tool_rows(
+    messages: &mut [Message],
+    soft_budget: usize,
+    is_protected: impl Fn(usize) -> bool,
+) -> Vec<usize> {
+    if estimate_messages_tokens(messages) as usize <= soft_budget {
+        return Vec::new();
+    }
+    let rounds = messages
+        .iter()
+        .filter(|m| m.role == MessageRole::Assistant)
+        .count();
+    let aged_rounds =
+        rounds.saturating_sub(AGING_RAW_RECENT_ROUNDS) / AGING_BATCH_ROUNDS * AGING_BATCH_ROUNDS;
+    if aged_rounds == 0 {
+        return Vec::new();
+    }
+    let raw_from = raw_rounds_start(messages, rounds - aged_rounds);
+    age_rows_before(messages, raw_from, is_protected)
+}
+
+/// Workspace-declared compaction settings for an agent without a
+/// caller-owned prompt bridge: `token_budget` (and `preflight_threshold`, if
+/// lower) is the trigger, half of it the verbatim tail, the summarizer kind
+/// picks LLM or extractive summaries, and declared preserved artifacts and
+/// invariants are restated in every summary.
+pub struct CompactionRunner {
+    policy: CompactionPolicy,
+    provider: Option<Arc<dyn LlmProvider>>,
+    preserved: Vec<String>,
+}
+
+impl std::fmt::Debug for CompactionRunner {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CompactionRunner")
+            .field("policy", &self.policy)
+            .field("preserved", &self.preserved)
+            .finish()
+    }
+}
+
+impl CompactionRunner {
+    pub fn new(policy: CompactionPolicy) -> Self {
+        let preserved = policy
+            .preserved_artifacts
+            .iter()
+            .chain(&policy.preserved_invariants)
+            .cloned()
+            .collect();
+        Self {
+            policy,
+            provider: None,
+            preserved,
+        }
+    }
+
+    pub fn with_provider(policy: CompactionPolicy, provider: Arc<dyn LlmProvider>) -> Self {
+        Self {
+            provider: Some(provider),
+            ..Self::new(policy)
+        }
+    }
+
+    /// Resolve preserved artifact names to the path patterns the workspace
+    /// declares for them.
+    pub fn with_workspace_policy(mut self, workspace: &WorkspacePolicy) -> Self {
+        self.preserved = self
+            .policy
+            .preserved_artifacts
+            .iter()
+            .map(|name| {
+                workspace
+                    .artifacts
+                    .entries
+                    .get(name)
+                    .cloned()
+                    .unwrap_or_else(|| name.clone())
+            })
+            .chain(self.policy.preserved_invariants.iter().cloned())
+            .collect();
+        self
+    }
+
+    fn trigger_tokens(&self) -> usize {
+        let budget = self.policy.token_budget as usize;
+        self.policy
+            .preflight_threshold
+            .map_or(budget, |threshold| budget.min(threshold as usize))
+            .max(1)
+    }
+}
+
+/// [`PromptContextManager`] for an agent loop that owns its message vector
+/// (CLI chat, delegated workers, MCP tasks): ages old tool rows, then
+/// replaces everything before the verbatim tail with one summary row once
+/// the prompt crosses the compaction threshold, or on a context-overflow
+/// retry.
+pub(crate) struct LocalPromptContext<'a> {
+    pub(crate) provider: &'a Arc<dyn LlmProvider>,
+    pub(crate) runner: Option<&'a CompactionRunner>,
+    /// Receives each produced summary so the loop can save it as an episode.
+    pub(crate) summary_out: &'a Mutex<Option<String>>,
+}
+
+impl LocalPromptContext<'_> {
+    fn threshold(&self, context_window: u32) -> usize {
+        let threshold = compact_threshold_tokens(context_window);
+        self.runner
+            .map_or(threshold, |runner| threshold.min(runner.trigger_tokens()))
+    }
+
+    fn summarize(&self, old: &[Message]) -> String {
+        let provider = match self.runner {
+            None => Some(self.provider),
+            Some(runner) if runner.policy.summarizer == CompactionSummarizerKind::LlmIterative => {
+                Some(runner.provider.as_ref().unwrap_or(self.provider))
+            }
+            Some(_) => None,
+        };
+        let mut summary = provider
+            .and_then(|provider| {
+                llm_compaction_summary_with_budget(
+                    provider,
+                    old,
+                    SUMMARY_BUDGET_TOKENS,
+                    Duration::from_secs(DEFAULT_LLM_COMPACTION_TIMEOUT_SECS),
+                )
+            })
+            .unwrap_or_else(|| compact_messages(old, SUMMARY_BUDGET_TOKENS));
+        if let Some(runner) = self.runner.filter(|runner| !runner.preserved.is_empty()) {
+            summary.push_str("\n\n## Must Keep\n");
+            for item in &runner.preserved {
+                summary.push_str(&format!("- {item}\n"));
+            }
+        }
+        summary
+    }
+
+    /// Fold everything between the system prompt and the verbatim tail into
+    /// one summary row. Returns whether anything was folded.
+    fn compact(&self, messages: &mut Vec<Message>, keep_recent: usize) -> bool {
+        let mut kept = 0usize;
+        let mut start = messages.len();
+        for index in (1..messages.len()).rev() {
+            kept += estimate_message_tokens(&messages[index]) as usize;
+            if kept > keep_recent && messages.len() - index > MIN_RECENT_MESSAGES {
+                break;
+            }
+            start = index;
+        }
+        while start > 1 && messages[start].role == MessageRole::Tool {
+            start -= 1;
+        }
+        if start <= 1 {
+            return false;
+        }
+        let summary = self.summarize(&messages[1..start]);
+        let folded = start - 1;
+        messages.splice(1..start, [Message::user(render_summary_message(&summary))]);
+        info!(
+            messages_compacted = folded,
+            messages_remaining = messages.len(),
+            "compacted conversation history"
+        );
+        *self
+            .summary_out
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(summary);
+        true
+    }
+}
+
+impl PromptContextManager for LocalPromptContext<'_> {
+    fn prepare_prompt(
+        &self,
+        request: PromptContextRequest,
+        messages: &mut Vec<Message>,
+    ) -> Result<PromptContextReport, String> {
+        let messages_before = messages.len();
+        let threshold = self.threshold(request.context_window);
+        let aged =
+            !age_tool_rows(messages, AGING_SOFT_BUDGET_TOKENS.min(threshold), |_| false).is_empty();
+        let mut compacted = false;
+        if messages.len() > 1 + MIN_RECENT_MESSAGES
+            && (request.phase == PromptContextPhase::Retry
+                || estimate_messages_tokens(messages) as usize > threshold)
+        {
+            compacted = self.compact(messages, KEEP_RECENT_TOKENS.min(threshold / 2));
+        }
+        // Still over the window: age everything but the newest rounds, then
+        // drop the oldest rows until the request fits.
+        let hard_limit = (request.context_window as f64 * 0.8 / SAFETY_MARGIN) as u32;
+        if estimate_messages_tokens(messages) > hard_limit {
+            let raw_from = raw_rounds_start(messages, HARD_RAW_RECENT_ROUNDS);
+            compacted |= !age_rows_before(messages, raw_from, |_| false).is_empty();
+        }
+        if estimate_messages_tokens(messages) > hard_limit {
+            let dropped = fallback_trim(messages, hard_limit);
+            if dropped > 0 {
+                warn!(
+                    messages_dropped = dropped,
+                    hard_limit, "verbatim tail exceeds the window; dropped oldest rows"
+                );
+                compacted = true;
+            }
+        }
+        Ok(PromptContextReport {
+            prompt_replaced: aged || compacted,
+            compaction_performed: compacted,
+            messages_before,
+            messages_after: messages.len(),
+            token_estimate: Some(estimate_messages_tokens(messages) as usize),
+            generation: None,
+        })
+    }
 }
