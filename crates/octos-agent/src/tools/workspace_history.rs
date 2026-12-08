@@ -103,8 +103,9 @@ fn run_workspace_git(
 }
 
 macro_rules! workspace_git_tool_struct {
-    ($($name:ident),+ $(,)?) => {
+    ($($(#[$meta:meta])* $name:ident),+ $(,)?) => {
         $(
+            $(#[$meta])*
             pub struct $name {
                 base_dir: PathBuf,
             }
@@ -120,7 +121,14 @@ macro_rules! workspace_git_tool_struct {
     };
 }
 
-workspace_git_tool_struct!(WorkspaceLogTool, WorkspaceShowTool, WorkspaceDiffTool);
+workspace_git_tool_struct!(
+    /// Tool: view git commit history for a workspace project.
+    WorkspaceLogTool,
+    /// Tool: read a file at a specific commit in workspace git history.
+    WorkspaceShowTool,
+    /// Tool: show what changed between two commits for a file.
+    WorkspaceDiffTool,
+);
 
 // ── workspace_log ──────────────────────────────────────────────────
 

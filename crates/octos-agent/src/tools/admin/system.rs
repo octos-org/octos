@@ -426,7 +426,9 @@ impl Tool for ViewSessionsTool {
         let input: ViewSessionsInput = parse_input(args)?;
 
         if let Some(ref key) = input.session_key {
+            // Read specific session
             let max_lines = input.lines.min(100);
+            // Simple percent-encode for query parameter
             let encoded_key: String = key
                 .bytes()
                 .map(|b| {
@@ -471,6 +473,7 @@ impl Tool for ViewSessionsTool {
             }
             Ok(ToolResult::ok(out))
         } else {
+            // List all sessions
             let data = match self
                 .ctx
                 .get(&format!(
@@ -589,6 +592,7 @@ impl Tool for CheckConfigTool {
             json_str(&data, "model", "?")
         );
 
+        // Gateway status
         if let Some(gw) = data.get("gateway_status") {
             if json_bool(gw, "running") {
                 let uptime_str = gw
@@ -615,10 +619,12 @@ impl Tool for CheckConfigTool {
             }
         };
 
+        // Channels
         if let Some(ch_list) = str_list("channels") {
             out.push_str(&format!("  Channels: {}\n", format_list(&ch_list)));
         }
 
+        // Email
         if let Some(email) = data.get("email") {
             if json_bool(email, "configured") {
                 out.push_str("  Email (SMTP): CONFIGURED\n");
@@ -638,6 +644,7 @@ impl Tool for CheckConfigTool {
             }
         }
 
+        // Env vars
         if let Some(var_names) = str_list("env_vars") {
             out.push_str(&format!(
                 "  Env vars: {} set ({})\n",
@@ -646,10 +653,12 @@ impl Tool for CheckConfigTool {
             ));
         }
 
+        // Skills
         if let Some(skill_names) = str_list("installed_skills") {
             out.push_str(&format!("  Skills: {}\n", format_list(&skill_names)));
         }
 
+        // Sessions & cron
         out.push_str(&format!(
             "  Sessions: {} files\n  Cron jobs: {}\n",
             json_u64(&data, "sessions_count"),
