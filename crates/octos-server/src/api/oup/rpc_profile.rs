@@ -2258,21 +2258,38 @@ pub(super) fn raw_catalog_result(
     // be onboarded, so they're skipped.
     #[derive(Deserialize)]
     struct Catalog {
-        models: Vec<CatalogModel>,
+        models: Vec<Value>,
     }
-    #[derive(Deserialize)]
     struct CatalogModel {
-        #[serde(flatten)]
         entry: octos_llm::ModelCatalogEntry,
         endpoints: Option<Value>,
         supports_vision: Option<bool>,
         supports_tools: Option<bool>,
     }
-    let canonical: Catalog = serde_json::from_str(CANONICAL_MODEL_CATALOG)
-        .map_err(|error| RpcError::internal_error(format!("canonical model catalog: {error}")))?;
+    // Rows are decoded from a `Value`, not with `#[serde(flatten)]`: flatten
+    // buffers numbers as maps once `serde_json/arbitrary_precision` is on
+    // (octoscript-schema enables it), and every f64 field then fails.
+    let catalog_error = |error: serde_json::Error| {
+        RpcError::internal_error(format!("canonical model catalog: {error}"))
+    };
+    let canonical: Catalog =
+        serde_json::from_str(CANONICAL_MODEL_CATALOG).map_err(catalog_error)?;
+    let models = canonical
+        .models
+        .into_iter()
+        .map(|row| {
+            Ok(CatalogModel {
+                endpoints: row.get("endpoints").filter(|v| !v.is_null()).cloned(),
+                supports_vision: row.get("supports_vision").and_then(Value::as_bool),
+                supports_tools: row.get("supports_tools").and_then(Value::as_bool),
+                entry: serde_json::from_value(row)?,
+            })
+        })
+        .collect::<Result<Vec<_>, serde_json::Error>>()
+        .map_err(catalog_error)?;
 
     let mut families = serde_json::Map::new();
-    for model in canonical.models {
+    for model in models {
         let entry = model.entry;
         let Some((family_id, model_id)) = entry.provider.split_once('/') else {
             continue;
