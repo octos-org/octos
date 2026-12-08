@@ -183,6 +183,23 @@ pub fn redact_secret_tokens_in_text(text: &str) -> Cow<'_, str> {
     redact_text(scanner)
 }
 
+/// Appended once to user input whose credentials were redacted (N194).
+pub const USER_INPUT_REDACTION_NOTICE: &str = "[octos: credentials detected in this message were redacted. Save them in credential settings before asking the agent to use them.]";
+
+/// User input as the model sees it and every store keeps it: credentials are
+/// redacted with the tool-output rules and [`USER_INPUT_REDACTION_NOTICE`] is
+/// appended. Idempotent, so the model path and the store path can both apply it.
+pub fn redact_user_input(text: &str) -> Cow<'_, str> {
+    match redact_secret_tokens_in_text(text) {
+        Cow::Borrowed(_) => Cow::Borrowed(text),
+        Cow::Owned(mut redacted) => {
+            redacted.push_str("\n\n");
+            redacted.push_str(USER_INPUT_REDACTION_NOTICE);
+            Cow::Owned(redacted)
+        }
+    }
+}
+
 fn redact_text(mut scanner: Scanner<'_>) -> Cow<'_, str> {
     let text = scanner.text;
     let mut output: Option<String> = None;

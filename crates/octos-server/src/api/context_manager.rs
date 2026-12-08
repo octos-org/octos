@@ -2758,14 +2758,17 @@ impl ContextManager {
                 TranscriptItemSource::SessionLog,
                 source_ref.clone(),
             )),
-            MessageRole::User => ids.push(self.record_item_with_source_ref(
-                TranscriptItemKind::UserInput {
-                    content: message.content.clone(),
-                    media: message.media.clone(),
-                },
-                TranscriptItemSource::SessionLog,
-                source_ref.clone(),
-            )),
+            MessageRole::User => ids.push(
+                self.record_item_with_source_ref(
+                    TranscriptItemKind::UserInput {
+                        content: octos_core::secret_redaction::redact_user_input(&message.content)
+                            .into_owned(),
+                        media: message.media.clone(),
+                    },
+                    TranscriptItemSource::SessionLog,
+                    source_ref.clone(),
+                ),
+            ),
             MessageRole::Assistant => {
                 if let Some(reasoning) = message.reasoning_content.as_ref() {
                     ids.push(self.record_item_with_source_ref_and_group(
