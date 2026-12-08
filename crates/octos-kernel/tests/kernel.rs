@@ -413,3 +413,54 @@ async fn the_summary_request_fits_the_budget_for_cjk_text() {
     assert_eq!(spend.0.load(Ordering::SeqCst), 7);
     assert_eq!(out.usage.input_tokens, 7);
 }
+
+/// Answers every batch it is offered and records the calls it was given.
+#[derive(Default)]
+struct Batch(Mutex<Vec<String>>);
+
+#[async_trait]
+impl Hook for Batch {
+    async fn run_tool_batch(
+        &self,
+        calls: &[ToolCall],
+        _: &CancellationToken,
+    ) -> Option<Vec<ToolOutput>> {
+        let mut seen = self.0.lock().unwrap();
+        seen.extend(calls.iter().map(|call| call.name.clone()));
+        Some(calls.iter().map(|_| ToolOutput::ok("batched")).collect())
+    }
+}
+
+#[tokio::test]
+async fn a_hook_runs_the_batch_but_not_the_calls_the_loop_refuses() {
+    let script = Script::new(vec![
+        calls(
+            StopReason::ToolUse,
+            &[
+                ("echo", r#"{"text":"one"}"#),
+                ("missing", "{}"),
+                ("echo", "{"),
+            ],
+        ),
+        text("done"),
+    ]);
+    let runs = Arc::new(AtomicUsize::new(0));
+    let mut agent = agent(&script, &runs, false);
+    let batch = Arc::new(Batch::default());
+    agent.hooks.push(batch.clone());
+    let mut session = Vec::new();
+    let out = agent
+        .run(
+            &mut session,
+            vec![Message::user("hi")],
+            &CancellationToken::new(),
+        )
+        .await;
+
+    assert_eq!(out.end, RunEnd::Done);
+    assert_eq!(*batch.0.lock().unwrap(), ["echo"]);
+    assert_eq!(runs.load(Ordering::SeqCst), 0);
+    assert_eq!(session[2].content, "batched");
+    assert!(session[3].content.contains("not found"));
+    assert!(session[4].content.contains("not valid JSON"));
+}
