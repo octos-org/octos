@@ -1071,14 +1071,14 @@ fn context_event_semantic_content(event_kind: ContextEventKind, content: &str) -
     }
 }
 
-/// Memory snapshot and peer-team index rows replace earlier same-label rows. Never
-/// `peer-results-ready`/`peer-input-rejected`: incremental, a repeat is a new event.
+/// Memory snapshot and peer-team index rows replace earlier same-label rows. The re-nudged
+/// incremental `peer-results-ready`/`peer-input-rejected` never: a repeat is a new event.
 fn is_full_snapshot_event(event_kind: ContextEventKind, label: &str) -> bool {
     event_kind == ContextEventKind::MemoryUpdate
         || (event_kind == ContextEventKind::PeerResultsReady && label == "workspace-peer-team")
 }
 
-/// Full-snapshot rows superseded by a newer row of the same kind and label.
+/// Superseded snapshot rows: they leave at compaction (never on insert), unsummarized.
 fn superseded_snapshot_ids(items: &[TranscriptItem]) -> HashSet<TranscriptItemId> {
     let mut newest_seen = HashSet::new();
     let mut superseded = HashSet::new();
@@ -2165,6 +2165,8 @@ impl ContextManager {
     ) -> Option<TranscriptItemId> {
         let label = label.into();
         let content = content.into();
+        let incremental = event_kind == ContextEventKind::PeerResultsReady
+            && !is_full_snapshot_event(event_kind, &label);
         if let Some((existing_label, existing_content)) = self.items.iter().rev().find_map(|item| {
             let TranscriptItemKind::ContextEvent {
                 event_kind: existing_kind,
@@ -2178,7 +2180,7 @@ impl ContextManager {
                 && (!is_full_snapshot_event(event_kind, &label) || *existing_label == label))
                 .then_some((existing_label.as_str(), existing_content.as_str()))
         }) {
-            if existing_label == label && existing_content == content {
+            if existing_label == label && existing_content == content && !incremental {
                 return None;
             }
         }
@@ -3428,7 +3430,6 @@ impl ContextManager {
         let dropped_item_ids = dropped_item_ids.into_iter().collect::<HashSet<_>>();
         let mut probe = ContextManager::new(self.session_id.clone(), self.thread_id.clone())
             .with_tool_output_policy(self.tool_output_policy.clone());
-        // Stale superseded snapshots are not history (no summary of only them).
         let superseded = superseded_snapshot_ids(&self.items);
         probe.items = self
             .items
@@ -4145,7 +4146,6 @@ impl ContextManager {
             .iter()
             .cloned()
             .collect::<HashSet<_>>();
-        // Superseded snapshots leave here (prefix rebuilt anyway), never on insert.
         let superseded = superseded_snapshot_ids(&self.items);
         retained_ids.retain(|id| !superseded.contains(id));
         let retained = self
