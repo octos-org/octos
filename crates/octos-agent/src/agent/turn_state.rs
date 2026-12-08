@@ -51,12 +51,10 @@ pub(crate) enum LoopRetryReason {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum LoopRepairReason {
-    ContextTrimmed,
     SystemMessagesNormalized,
     MessageOrderRepaired,
     ToolPairsRepaired,
     MissingToolResultsSynthesized,
-    OldToolResultsTruncated,
     ToolCallIdsNormalized,
 }
 

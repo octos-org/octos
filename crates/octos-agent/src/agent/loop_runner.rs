@@ -89,6 +89,15 @@ struct TurnOutputLog {
     provenance: AssistantSegmentProvenance,
 }
 
+/// What a conversation turn has produced besides its transcript.
+#[derive(Default)]
+struct TurnArtifacts {
+    files_modified: Vec<PathBuf>,
+    files_to_send: Vec<PathBuf>,
+    /// Structured tool metadata, keyed by tool call id.
+    tool_results: Vec<(String, serde_json::Value)>,
+}
+
 impl TurnOutputLog {
     fn new(user: Message) -> Self {
         Self {
@@ -114,10 +123,8 @@ impl TurnOutputLog {
         &self,
         turn: &LoopTurnState,
         content: String,
-        files_modified: Vec<std::path::PathBuf>,
-        files_to_send: Vec<std::path::PathBuf>,
+        artifacts: TurnArtifacts,
         streamed: bool,
-        tool_results: &[(String, serde_json::Value)],
     ) -> ConversationResponse {
         ConversationResponse {
             content,
@@ -125,12 +132,12 @@ impl TurnOutputLog {
             provider_metadata: None,
             token_usage: turn.total_usage().clone(),
             estimated_spend_usd: turn.priced_spend(),
-            files_modified,
-            files_to_send,
+            files_modified: artifacts.files_modified,
+            files_to_send: artifacts.files_to_send,
             streamed,
             messages: self.messages.clone(),
             assistant_segments: self.provenance.clone(),
-            tool_results: tool_results.to_vec(),
+            tool_results: artifacts.tool_results,
             synthesized_from_spawn_only: false,
             pending_approval: None,
         }
@@ -149,7 +156,7 @@ fn attach_conversation_progress(
     log: &TurnOutputLog,
 ) -> eyre::Report {
     let message = error.to_string();
-    let partial = log.response(turn, String::new(), Vec::new(), Vec::new(), false, &[]);
+    let partial = log.response(turn, String::new(), TurnArtifacts::default(), false);
     attach_partial_usage(error, turn.total_usage().clone())
         .wrap_err(super::FailedConversationProgress { partial, message })
 }
@@ -166,18 +173,23 @@ fn attach_evidence_progress(
     error: eyre::Report,
     turn: &LoopTurnState,
     log: &TurnOutputLog,
-    files_modified: &[PathBuf],
-    files_to_send: &[PathBuf],
-    metadata: &[(String, serde_json::Value)],
+    artifacts: &TurnArtifacts,
 ) -> eyre::Report {
     let mut error = attach_conversation_progress(error, turn, log);
     if let Some(progress) = error.downcast_mut::<super::FailedConversationProgress>() {
-        progress.partial.files_modified = files_modified.to_vec();
-        progress.partial.files_to_send = files_to_send.to_vec();
-        progress.partial.tool_results = metadata.to_vec();
+        progress.partial.files_modified = artifacts.files_modified.clone();
+        progress.partial.files_to_send = artifacts.files_to_send.clone();
+        progress.partial.tool_results = artifacts.tool_results.clone();
     }
     error
 }
+
+/// Sent as the last user row before a budget-grace call (#1691, #2359).
+const GRACE_FINAL_ITERATION_NOTICE: &str = "[budget notice] This is your FINAL iteration — the run stops \
+     immediately after it, and tools are disabled in this response. \
+     Do NOT start new work; give your final answer NOW: what you \
+     completed and validated, which files you changed, and what \
+     remains.";
 
 /// Prepended to the user content on a live video-call turn so the model treats
 /// the attached image as the user's real-time camera view rather than a file
@@ -571,14 +583,47 @@ impl Agent {
         decision
     }
 
+    /// Shape `messages` for the next model call: repair the transcript, then
+    /// let the prompt context manager (session bridge or the local compactor)
+    /// age and compact it. A summary produced by a local compaction is saved
+    /// as a searchable episode (#1587).
+    ///
+    /// A provider that learns its true context window asynchronously (the
+    /// local probe, #2135) is resolved first, so the prompt is sized against
+    /// the real window.
+    async fn prepare_model_prompt(
+        &self,
+        messages: &mut Vec<Message>,
+        turn: &mut LoopTurnState,
+        iteration: u32,
+        task_mode: bool,
+    ) {
+        self.llm.ensure_ready().await;
+        if task_mode {
+            prepare_task_messages(self, messages, turn);
+        } else {
+            prepare_conversation_messages(self, messages, turn);
+        }
+        let phase = if iteration == 1 {
+            PromptContextPhase::TurnStart
+        } else {
+            PromptContextPhase::Iteration
+        };
+        self.prepare_prompt_with_context_manager(messages, phase, iteration);
+        if let Some(summary) = self.take_compaction_summary() {
+            self.save_conversation_episode(summary).await;
+        }
+    }
+
     /// Run the harness error classifier, dispatch the classified error
     /// through the `LoopRetryState` bucket machine, and return a coarse
     /// [`LoopErrorAction`] the caller can act on with a plain
     /// `match action { Retry => continue, Bail => return Err(e) }`.
     ///
-    /// `CompactAndRetry` is handled in-band: the method calls
-    /// [`Self::maybe_run_turn_compaction`] before returning `Retry` so the
-    /// caller does not have to thread compaction state across error sites.
+    /// `CompactAndRetry` is handled in-band: the method re-prepares the
+    /// prompt in the `Retry` phase (which forces a compaction) before
+    /// returning `Retry`, so the caller does not have to thread compaction
+    /// state across error sites.
     ///
     /// This is the wiring seam added for Review A F-001. Prior to this
     /// patch every error site in `process_message` / `run_task` classified
@@ -612,13 +657,6 @@ impl Agent {
                     iteration,
                     "loop retry: compacting context before retry"
                 );
-                if let Err(error) = self.maybe_run_turn_compaction(messages, iteration) {
-                    tracing::warn!(
-                        error = %error,
-                        "loop retry: compaction preservation failed; bailing"
-                    );
-                    return LoopErrorAction::Bail;
-                }
                 self.prepare_prompt_with_context_manager(
                     messages,
                     PromptContextPhase::Retry,
@@ -1045,14 +1083,12 @@ impl Agent {
                 let mut turn_output_log = TurnOutputLog::new(current_user);
 
                 let config = self.chat_config();
-                let mut files_modified = Vec::new();
-                let mut files_to_send = Vec::new();
-                // Accumulate the structured side-channel metadata that tools
-                // surface during this turn (today: `node_costs` from
-                // `run_pipeline`). Threaded into every `ConversationResponse`
-                // built below so the session actor can plumb it into the SSE
-                // `done` event for the W1.G4 cost panel.
-                let mut tool_structured_metadata: Vec<(String, serde_json::Value)> = Vec::new();
+                // Files and structured tool metadata (today: `node_costs` from
+                // `run_pipeline`) produced during this turn. Threaded into
+                // every `ConversationResponse` built below so the session
+                // actor can plumb the metadata into the SSE `done` event for
+                // the W1.G4 cost panel.
+                let mut artifacts = TurnArtifacts::default();
                 let turn_started_at = Instant::now();
                 let mut turn = LoopTurnState::new_with_budget(turn_started_at, &self.config);
                 // M6.2: per-turn retry-bucket state machine. Lives alongside
@@ -1137,10 +1173,8 @@ impl Agent {
                             return Ok(turn_output_log.response(
                                 &turn,
                                 message,
-                                files_modified,
-                                files_to_send,
+                                artifacts,
                                 false,
-                                &tool_structured_metadata,
                             ));
                         }
                         HookResult::Context(contexts) => {
@@ -1206,10 +1240,8 @@ impl Agent {
                         return Ok(turn_output_log.response(
                             &turn,
                             notice.to_owned(),
-                            files_modified,
-                            files_to_send,
+                            artifacts,
                             false,
-                            &tool_structured_metadata,
                         ));
                     }
                     // #1691 grace: the budget stop is converted into one FINAL
@@ -1231,10 +1263,8 @@ impl Agent {
                             return Ok(turn_output_log.response(
                                 &turn,
                                 stop.message(),
-                                files_modified,
-                                files_to_send,
+                                artifacts,
                                 false,
-                                &tool_structured_metadata,
                             ));
                         }
                         // #1691: grace was granted (we did not return) — this is
@@ -1245,13 +1275,7 @@ impl Agent {
                         // result here could never be summarized, because the
                         // budget is exhausted and the next response would be
                         // the canned budget-stop message.
-                        messages.push(Message::user(
-                            "[budget notice] This is your FINAL iteration — the run stops \
-                             immediately after it, and tools are disabled in this response. \
-                             Do NOT start new work; give your final answer NOW: what you \
-                             completed and validated, which files you changed, and what \
-                             remains.",
-                        ));
+                        messages.push(Message::user(GRACE_FINAL_ITERATION_NOTICE));
                         grace_stop_message = stop.message();
                         grace_iteration = true;
                     }
@@ -1296,53 +1320,9 @@ impl Agent {
                     };
                     // #2359: the grace iteration is the turn's terminal
                     // response, so it runs tools-disabled. A provider that
-                    // ignores the empty slice gets its calls dropped below
-                    // (the same convention as the reflection round above).
-                    // Harness M6.3: run preflight compaction before the first
-                    // LLM call when a compaction policy is wired and the
-                    // context already exceeds the declared threshold.
-                    if iteration == 1 {
-                        if let Some(summary) =
-                            self.maybe_run_preflight_compaction(&mut messages)?
-                        {
-                            // #1587 write side: a conversation large enough to
-                            // compact on entry is worth recalling later. Upserts
-                            // the per-session episode (see save_conversation_episode).
-                            self.save_conversation_episode(summary).await;
-                        }
-                    }
-                    // #2135 review P1: a provider that learns its true
-                    // context window asynchronously (the local probe) must
-                    // resolve BEFORE the trim below reads context_window() —
-                    // otherwise a resumed long transcript is compacted
-                    // against the stale catalog value. No-op (immediate) for
-                    // every other provider and once resolved.
-                    self.llm.ensure_ready().await;
-                    prepare_conversation_messages(self, &mut messages, &mut turn);
-                    // Harness M6.3: post-prep compaction pass so the declarative
-                    // runner sees the final shape of the conversation (after
-                    // tool-pair repair + system-message normalization). This
-                    // also feeds the validator rail on subsequent iterations.
-                    if let Some(summary) =
-                        self.maybe_run_turn_compaction(&mut messages, iteration)?
-                    {
-                        // #1587 write side: a conversation that compacts is
-                        // substantial enough to be worth recalling later.
-                        // Persist the compaction summary as an embedded
-                        // episode so a future conversation's session-start
-                        // recall can surface it. No-op without an embedder
-                        // or when episodes are disabled.
-                        self.save_conversation_episode(summary).await;
-                    }
-                    self.prepare_prompt_with_context_manager(
-                        &mut messages,
-                        if iteration == 1 {
-                            PromptContextPhase::TurnStart
-                        } else {
-                            PromptContextPhase::Iteration
-                        },
-                        iteration,
-                    );
+                    // ignores the empty slice gets its calls dropped below.
+                    self.prepare_model_prompt(&mut messages, &mut turn, iteration, false)
+                        .await;
                     let total_usage = turn.total_usage().clone();
 
                     // Item 8: project a single compact status line through the
@@ -1658,10 +1638,8 @@ impl Agent {
                                 ..turn_output_log.response(
                                     &turn,
                                     content,
-                                    files_modified,
-                                    files_to_send,
+                                    artifacts,
                                     streamed,
-                                    &tool_structured_metadata,
                                 )
                             });
                         }
@@ -1676,9 +1654,7 @@ impl Agent {
                                         eyre::eyre!(reason),
                                         &turn,
                                         &turn_output_log,
-                                        &files_modified,
-                                        &files_to_send,
-                                        &tool_structured_metadata,
+                                        &artifacts,
                                     ));
                                 }
                                 if terminal_tools_for_turn.contains(&tc.name) {
@@ -1690,10 +1666,8 @@ impl Agent {
                                     return Ok(turn_output_log.response(
                                         &turn,
                                         terminal_tool_retry_message(&tc.name),
-                                        files_modified,
-                                        files_to_send,
+                                        artifacts,
                                         streamed,
-                                        &tool_structured_metadata,
                                     ));
                                 }
                             }
@@ -1723,12 +1697,12 @@ impl Agent {
                                 .handle_tool_use(
                                     &response,
                                     &mut messages,
-                                    &mut files_modified,
-                                    Some(&mut files_to_send),
+                                    &mut artifacts.files_modified,
+                                    Some(&mut artifacts.files_to_send),
                                     &mut turn,
                                     &mut retry_state,
                                     tracker,
-                                    Some(&mut tool_structured_metadata),
+                                    Some(&mut artifacts.tool_results),
                                     Some(&mut iter_tool_success),
                                     Some(&mut turn_output_log),
                                     &mut loop_detector,
@@ -1767,10 +1741,8 @@ impl Agent {
                                     ..turn_output_log.response(
                                         &turn,
                                         String::new(),
-                                        files_modified,
-                                        files_to_send,
+                                        artifacts,
                                         streamed,
-                                        &tool_structured_metadata,
                                     )
                                 });
                             }
@@ -1786,9 +1758,7 @@ impl Agent {
                                     eyre::eyre!(reason),
                                     &turn,
                                     &turn_output_log,
-                                    &files_modified,
-                                    &files_to_send,
-                                    &tool_structured_metadata,
+                                    &artifacts,
                                 ));
                             }
                             if let Err(e) = self
@@ -1867,10 +1837,8 @@ impl Agent {
                                     ..turn_output_log.response(
                                         &turn,
                                         terminal_content,
-                                        files_modified,
-                                        files_to_send,
+                                        artifacts,
                                         streamed,
-                                        &tool_structured_metadata,
                                     )
                                 });
                             }
@@ -2046,10 +2014,8 @@ impl Agent {
                                         ..turn_output_log.response(
                                             &turn,
                                             content,
-                                            files_modified,
-                                            files_to_send,
+                                            artifacts,
                                             streamed,
-                                            &tool_structured_metadata,
                                         )
                                     });
                                 }
@@ -2101,10 +2067,8 @@ impl Agent {
                                 ..turn_output_log.response(
                                     &turn,
                                     content,
-                                    files_modified,
-                                    files_to_send,
+                                    artifacts,
                                     streamed,
-                                    &tool_structured_metadata,
                                 )
                             };
                             return Err(attach_partial_usage(
@@ -2126,10 +2090,8 @@ impl Agent {
                                          Please rephrase your request.]"
                                             .to_string()
                                     }),
-                                    files_modified,
-                                    files_to_send,
+                                    artifacts,
                                     streamed,
-                                    &tool_structured_metadata,
                                 )
                             });
                         }
@@ -2271,13 +2233,7 @@ impl Agent {
                     // #1691/#2359: grace was granted — this is the FINAL
                     // iteration, and it runs tools-disabled (see the
                     // conversation loop). Tell the model what the call is for.
-                    messages.push(Message::user(
-                        "[budget notice] This is your FINAL iteration — the run stops \
-                         immediately after it, and tools are disabled in this response. \
-                         Do NOT start new work; give your final answer NOW: what you \
-                         completed and validated, which files you changed, and what \
-                         remains.",
-                    ));
+                    messages.push(Message::user(GRACE_FINAL_ITERATION_NOTICE));
                     grace_stop_message = stop.message();
                     grace_iteration = true;
                 }
@@ -2296,37 +2252,8 @@ impl Agent {
                 };
                 // #2359: the grace iteration is the task's terminal response,
                 // so it runs tools-disabled, like the conversation loop.
-                // Native workers inherit the workspace policy, including a
-                // budget smaller than the provider's context window. Apply it
-                // on entry just as the conversational loop does. A wired
-                // ContextManager remains the sole prompt owner.
-                if iteration == 1 {
-                    if let Some(summary) = self.maybe_run_preflight_compaction(&mut messages)? {
-                        self.save_conversation_episode(summary).await;
-                    }
-                }
-                // #2135 re-review P1: task mode (delegated workers, MCP task
-                // runs) sizes its prompt here too — resolve a lazily-probed
-                // window before the trim reads context_window().
-                self.llm.ensure_ready().await;
-                prepare_task_messages(self, &mut messages, &mut turn);
-                // Tool results can cross the workspace budget long before a
-                // provider overflow. Compact before the next model request.
-                if let Some(summary) = self
-                    .maybe_run_turn_compaction(&mut messages, iteration)
-                    .map_err(|error| attach_partial_usage(error, turn.total_usage().clone()))?
-                {
-                    self.save_conversation_episode(summary).await;
-                }
-                self.prepare_prompt_with_context_manager(
-                    &mut messages,
-                    if iteration == 1 {
-                        PromptContextPhase::TurnStart
-                    } else {
-                        PromptContextPhase::Iteration
-                    },
-                    iteration,
-                );
+                self.prepare_model_prompt(&mut messages, &mut turn, iteration, true)
+                    .await;
                 let total_usage = turn.total_usage().clone();
 
                 let call_config = config.clone();

@@ -44,30 +44,11 @@ impl Agent {
 
     /// The summary of the most recent local compaction, handed out once so
     /// the loop can save it as a searchable episode (#1587).
-    fn take_compaction_summary(&self) -> Option<String> {
+    pub(super) fn take_compaction_summary(&self) -> Option<String> {
         self.compaction_summary
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .take()
-    }
-
-    /// Compaction runs inside [`Self::prepare_prompt_with_context_manager`];
-    /// this only surfaces a summary produced since the last call.
-    pub(super) fn maybe_run_preflight_compaction(
-        &self,
-        _messages: &mut Vec<Message>,
-    ) -> eyre::Result<Option<String>> {
-        Ok(self.take_compaction_summary())
-    }
-
-    /// Compaction runs inside [`Self::prepare_prompt_with_context_manager`];
-    /// this only surfaces a summary produced since the last call.
-    pub(super) fn maybe_run_turn_compaction(
-        &self,
-        _messages: &mut Vec<Message>,
-        _iteration: u32,
-    ) -> eyre::Result<Option<String>> {
-        Ok(self.take_compaction_summary())
     }
 
     /// The single prompt-preparation point before every model call. Session
