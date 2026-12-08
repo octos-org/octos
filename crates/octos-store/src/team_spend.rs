@@ -343,7 +343,8 @@ fn collect_limits(
             let limit = (*lim)?;
             let rem = limit.saturating_sub(*c).saturating_sub(*r);
             let extra = match maximum {
-                Some(m) => Some(m.checked_sub(rem).filter(|v| *v > 0)?),
+                Some(m) if m <= rem => return None,
+                Some(m) => Some(m - rem),
                 None => None,
             };
             Some(TeamBlockedLimit {
@@ -511,7 +512,7 @@ impl TeamStore {
         req: &TeamAttemptSettlement<'_>,
     ) -> Result<TeamSettlementOutcome, TeamAuthError> {
         let (now, tenant, actual_i64) = (now_ms(), self.tenant_id(), to_i64(req.actual_microusd)?);
-        self.tx(|tx| {
+        let outcome = self.tx(|tx| {
             let (member_id, user_id, workspace_id, session_id, job_id, origin_kind, utc_date, max_i64, prev_charged, state, provider, model): (
                 String, String, String, String, Option<String>, String, String, i64, Option<i64>, String, Option<String>, Option<String>,
             ) = tx
@@ -527,12 +528,28 @@ impl TeamStore {
                 .ok_or_else(|| TeamAuthError::NotFound("unknown spend attempt".into()))?;
             if state == "settled" {
                 return if prev_charged == Some(actual_i64) {
-                    Ok(TeamSettlementOutcome::AlreadySettled)
+                    Ok(Some(TeamSettlementOutcome::AlreadySettled))
                 } else {
                     Err(TeamAuthError::Conflict("conflicting settlement amount for attempt".into()))
                 };
             }
             let max_u64 = u64::try_from(max_i64).unwrap_or(0);
+            if req.actual_microusd > max_u64 {
+                insert_audit_tx(
+                    tx,
+                    tenant,
+                    now,
+                    TeamAuditInput::denied(
+                        &user_id,
+                        Some(&member_id),
+                        Some(&workspace_id),
+                        "spend.settlement.bound_exceeded",
+                        Some(req.attempt_id),
+                        "team_spend_actual_exceeds_bound",
+                    ),
+                )?;
+                return Ok(None);
+            }
             for (_, key) in attempt_scopes(tenant, &member_id, &session_id, job_id.as_deref(), &utc_date) {
                 let (c, r, u) = load_balance(tx, &key)?;
                 let next_r = r.checked_sub(max_u64).ok_or_else(|| TeamAuthError::Internal("reserved underflow".into()))?;
@@ -551,7 +568,12 @@ impl TeamStore {
                 };
                 insert_usage_tx(tx, tenant, &utc_date, now, &rec)?;
             }
-            Ok(TeamSettlementOutcome::Settled)
+            Ok(Some(TeamSettlementOutcome::Settled))
+        })?;
+        outcome.ok_or_else(|| {
+            TeamAuthError::InvalidInput(
+                "team_spend_actual_exceeds_bound: actual settlement exceeds reserved bound".into(),
+            )
         })
     }
 }

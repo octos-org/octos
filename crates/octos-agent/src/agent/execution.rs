@@ -801,6 +801,7 @@ impl Agent {
         // matter, and neither regresses a lane-less child.
         let captured_call_policy = octos_llm::current_llm_call_policy();
         let captured_router_ctx = octos_llm::current_router_context();
+        let captured_turn_billing = octos_llm::openai::capture_turn_billing();
 
         tokio::spawn(async move {
             let _execution_lifetime_guard = execution_lifetime_guard;
@@ -1096,6 +1097,7 @@ impl Agent {
                 // The spawn-only result returns before this second future
                 // finishes; retain ownership in the actual tool worker too.
                 let bg_execution_lifetime_guard = _execution_lifetime_guard.clone();
+                let bg_turn_billing = captured_turn_billing.clone();
                 tokio::spawn(async move {
                     let _execution_lifetime_guard = bg_execution_lifetime_guard;
                     let _terminal_guard = terminal_guard;
@@ -1213,9 +1215,12 @@ impl Agent {
                         // of the statement, which the longer-lived `exec`
                         // future would outlive).
                         let exec_ctx = make_ctx();
-                        let exec = TOOL_CTX.scope(
-                            make_ctx(),
-                            bg_tools.execute_with_context(&exec_ctx, &bg_name, &bg_args),
+                        let exec = octos_llm::openai::with_captured_turn_billing(
+                            bg_turn_billing.clone(),
+                            TOOL_CTX.scope(
+                                make_ctx(),
+                                bg_tools.execute_with_context(&exec_ctx, &bg_name, &bg_args),
+                            ),
                         );
                         tokio::select! {
                             biased;
@@ -1295,16 +1300,18 @@ impl Agent {
                             // still abort the worker rather than soldier on.
                             let retry = async {
                                 tokio::time::sleep(std::time::Duration::from_secs(5)).await;
-                                TOOL_CTX
-                                    .scope(
+                                octos_llm::openai::with_captured_turn_billing(
+                                    bg_turn_billing.clone(),
+                                    TOOL_CTX.scope(
                                         make_ctx(),
                                         bg_tools.execute_with_context(
                                             &make_ctx(),
                                             &bg_name,
                                             &bg_args,
                                         ),
-                                    )
-                                    .await
+                                    ),
+                                )
+                                .await
                             };
                             tokio::select! {
                                 biased;
@@ -2141,9 +2148,12 @@ impl Agent {
             // defaults. Lane is intentionally NOT restored here (codex #4 — see
             // the capture comment above). Independent of the approval/question
             // bridges below; wrapped innermost so those still apply.
-            let exec_future = octos_llm::with_router_context(
-                captured_router_ctx,
-                octos_llm::with_llm_call_policy(captured_call_policy, exec_future),
+            let exec_future = octos_llm::openai::with_captured_turn_billing(
+                captured_turn_billing,
+                octos_llm::with_router_context(
+                    captured_router_ctx,
+                    octos_llm::with_llm_call_policy(captured_call_policy, exec_future),
+                ),
             );
             let exec_future = async move {
                 let run_with_approval = async move {

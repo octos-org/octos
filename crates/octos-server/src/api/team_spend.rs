@@ -20,7 +20,7 @@ use tokio::sync::watch;
 use super::AppState;
 use super::router::AuthIdentity;
 use super::team_auth::{TeamAction, TeamRuntime, team_err_to_rpc};
-use super::team_scope::authorize_session_workspace;
+use super::team_scope::{authorize_session_workspace, is_team_session};
 use crate::config::ConfiguredModelPrice;
 
 pub const TEAM_SPEND_FEATURE: &str = "team.spend.v1";
@@ -35,6 +35,25 @@ pub const TEAM_SPEND_METHODS: &[&str] = &[
 pub static TEAM_SPEND_DECISIONS: LazyLock<watch::Sender<()>> =
     LazyLock::new(|| watch::channel(()).0);
 static SETTLED_RUNS: LazyLock<Mutex<VecDeque<String>>> = LazyLock::new(Mutex::default);
+
+tokio::task_local! {
+    /// Server-authoritative `(job_id, owner_profile_id)` for a scheduled cron fire.
+    static CRON_JOB_CTX: (String, String);
+}
+
+pub async fn with_cron_job_context<T>(
+    ctx: Option<(String, String)>,
+    future: impl std::future::Future<Output = T>,
+) -> T {
+    match ctx {
+        Some(pair) => CRON_JOB_CTX.scope(pair, future).await,
+        None => future.await,
+    }
+}
+
+fn current_cron_job_context() -> Option<(String, String)> {
+    CRON_JOB_CTX.try_with(Clone::clone).ok()
+}
 
 pub fn is_method(method: &str) -> bool {
     TEAM_SPEND_METHODS.contains(&method)
@@ -188,14 +207,22 @@ struct TeamPricedAttempt {
     attempt_id: String,
     input_rate: Option<u64>,
     output_rate: Option<u64>,
+    provider: String,
     model: String,
 }
 
-fn encode_attempt(id: String, ir: Option<u64>, or: Option<u64>, model: String) -> Result<String> {
+fn encode_attempt(
+    id: String,
+    ir: Option<u64>,
+    or: Option<u64>,
+    provider: String,
+    model: String,
+) -> Result<String> {
     Ok(serde_json::to_string(&TeamPricedAttempt {
         attempt_id: id,
         input_rate: ir,
         output_rate: or,
+        provider,
         model,
     })?)
 }
@@ -300,7 +327,27 @@ struct TurnMeta {
     workspace_id: String,
     session_id: String,
     run_id: String,
+    job_id: Option<String>,
     origin_kind: String,
+}
+
+struct DeniedTeamSpend {
+    reason: &'static str,
+}
+
+#[async_trait::async_trait]
+impl OpenAiBilling for DeniedTeamSpend {
+    fn is_team_billing(&self) -> bool {
+        true
+    }
+
+    async fn reserve(&self, _endpoint: &reqwest::Url, _body: &[u8]) -> Result<String> {
+        eyre::bail!("{}", self.reason);
+    }
+
+    async fn settle(&self, _attempt: &str, _usage: &Value) -> Result<()> {
+        Ok(())
+    }
 }
 
 pub struct TeamTurnSpend {
@@ -309,21 +356,29 @@ pub struct TeamTurnSpend {
     denied: AtomicBool,
 }
 
+fn user_identity_for_profile(state: &AppState, profile_id: &str) -> Option<AuthIdentity> {
+    let user = state.user_store.as_ref()?.get(profile_id).ok()??;
+    Some(AuthIdentity::User {
+        id: user.id,
+        role: user.role,
+        account_created_at: Some(user.created_at),
+    })
+}
+
 fn resolve_actor_identity(
     state: &AppState,
     identity: Option<&AuthIdentity>,
     profile_hint: &str,
-) -> Option<(AuthIdentity, &'static str)> {
-    if let Some(id) = identity {
-        return Some((id.clone(), "interactive"));
+) -> Option<(AuthIdentity, &'static str, Option<String>)> {
+    if let Some((job_id, owner_profile)) = current_cron_job_context() {
+        let id = user_identity_for_profile(state, &owner_profile)?;
+        return Some((id, "scheduled", Some(job_id)));
     }
-    let user = state.user_store.as_ref()?.get(profile_hint).ok()??;
-    let id = AuthIdentity::User {
-        id: user.id,
-        role: user.role,
-        account_created_at: Some(user.created_at),
-    };
-    Some((id, "scheduled"))
+    if let Some(id) = identity {
+        return Some((id.clone(), "interactive", None));
+    }
+    let id = user_identity_for_profile(state, profile_hint)?;
+    Some((id, "scheduled", None))
 }
 
 pub fn for_interactive_turn(
@@ -334,18 +389,52 @@ pub fn for_interactive_turn(
     turn: &TurnId,
     prices: HashMap<String, ConfiguredModelPrice>,
 ) -> Option<Arc<dyn OpenAiBilling>> {
-    let team = state.team_workspaces.as_ref().map(Arc::clone)?;
-    let (resolved, origin_kind) = resolve_actor_identity(state, identity, profile_hint)?;
-    let grant = authorize_session_workspace(
+    let cron_ctx = current_cron_job_context();
+    let effective_profile = cron_ctx
+        .as_ref()
+        .map(|(_, p)| p.as_str())
+        .unwrap_or(profile_hint);
+    let team_session = is_team_session(state, identity, Some(effective_profile), session);
+    let Some(team) = state.team_workspaces.as_ref().map(Arc::clone) else {
+        return team_session.then(|| {
+            Arc::new(DeniedTeamSpend {
+                reason: "Team workspaces are disabled for this session",
+            }) as Arc<dyn OpenAiBilling>
+        });
+    };
+    let Some((resolved, origin_kind, job_id)) =
+        resolve_actor_identity(state, identity, effective_profile)
+    else {
+        return team_session.then(|| {
+            Arc::new(DeniedTeamSpend {
+                reason: "Team spend billing requires an authenticated member identity",
+            }) as Arc<dyn OpenAiBilling>
+        });
+    };
+    let action = if job_id.is_some() {
+        TeamAction::Schedule
+    } else {
+        TeamAction::Run
+    };
+    let grant = match authorize_session_workspace(
         state,
         Some(&resolved),
-        Some(profile_hint),
+        Some(effective_profile),
         session,
-        TeamAction::Run,
-    )
-    .ok()??;
+        action,
+    ) {
+        Ok(Some(g)) => g,
+        Ok(None) => return None,
+        Err(_) => {
+            return Some(Arc::new(DeniedTeamSpend {
+                reason: "Team workspace authorization denied for this turn",
+            }));
+        }
+    };
     let AuthIdentity::User { id: user_id, .. } = resolved else {
-        return None;
+        return Some(Arc::new(DeniedTeamSpend {
+            reason: "Team spend billing requires a named user identity",
+        }));
     };
     Some(Arc::new(TeamTurnSpend {
         meta: Arc::new(TurnMeta {
@@ -355,6 +444,7 @@ pub fn for_interactive_turn(
             workspace_id: grant.workspace_id,
             session_id: session.0.clone(),
             run_id: turn.0.to_string(),
+            job_id,
             origin_kind: origin_kind.to_owned(),
         }),
         prices,
@@ -368,6 +458,10 @@ impl OpenAiBilling for TeamTurnSpend {
         Some((&self.meta.user_id, &self.meta.session_id))
     }
 
+    fn is_team_billing(&self) -> bool {
+        true
+    }
+
     async fn reserve(&self, endpoint: &reqwest::Url, body: &[u8]) -> Result<String> {
         ensure!(
             !self.denied.load(Ordering::Acquire),
@@ -379,6 +473,12 @@ impl OpenAiBilling for TeamTurnSpend {
             .and_then(Value::as_str)
             .ok_or_else(|| eyre!("Missing request model"))?
             .to_string();
+        let provider = request
+            .get("provider")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("openai")
+            .to_string();
         let attempt_id = uuid::Uuid::new_v4().to_string();
         let (input_rate, output_rate, maximum) =
             estimate_bound(&self.prices, &model, &mut request)?;
@@ -386,9 +486,10 @@ impl OpenAiBilling for TeamTurnSpend {
         let mut decisions = TEAM_SPEND_DECISIONS.subscribe();
         let mut pending: Option<DropGuard> = None;
         loop {
-            let (meta, aid, m, r) = (
+            let (meta, aid, p, m, r) = (
                 Arc::clone(&self.meta),
                 attempt_id.clone(),
+                provider.clone(),
                 model.clone(),
                 route.clone(),
             );
@@ -399,9 +500,9 @@ impl OpenAiBilling for TeamTurnSpend {
                     charged_user_id: &meta.user_id,
                     workspace_id: &meta.workspace_id,
                     session_id: &meta.session_id,
-                    job_id: None,
+                    job_id: meta.job_id.as_deref(),
                     origin_kind: &meta.origin_kind,
-                    provider: Some("openai"),
+                    provider: Some(&p),
                     model: &m,
                     route: &r,
                     maximum_microusd: maximum,
@@ -419,11 +520,11 @@ impl OpenAiBilling for TeamTurnSpend {
                 TeamSpendAdmission::Reserved { .. } => {
                     DropGuard::disarm(&mut pending);
                     DropGuard::disarm(&mut unsent);
-                    return encode_attempt(attempt_id, input_rate, output_rate, model);
+                    return encode_attempt(attempt_id, input_rate, output_rate, provider, model);
                 }
                 TeamSpendAdmission::UnboundedAllowed => {
                     DropGuard::disarm(&mut pending);
-                    return encode_attempt(attempt_id, None, None, model);
+                    return encode_attempt(attempt_id, None, None, provider, model);
                 }
                 TeamSpendAdmission::Denied => {
                     DropGuard::disarm(&mut pending);
@@ -476,9 +577,9 @@ impl OpenAiBilling for TeamTurnSpend {
                     attempt_id: Some(&parsed.attempt_id),
                     charged_member_id: Some(&meta.member_id),
                     charged_user_id: Some(&meta.user_id),
-                    job_id: None,
+                    job_id: meta.job_id.as_deref(),
                     origin_kind: &meta.origin_kind,
-                    provider: Some("openai"),
+                    provider: Some(&parsed.provider),
                     model: Some(&parsed.model),
                     input_tokens: input,
                     output_tokens: output,
@@ -510,7 +611,8 @@ pub fn record_completed_run_if_team(
     let Some(team) = state.team_workspaces.as_ref().map(Arc::clone) else {
         return;
     };
-    let Some((resolved, origin_kind)) = resolve_actor_identity(state, identity, profile_hint)
+    let Some((resolved, origin_kind, job_id)) =
+        resolve_actor_identity(state, identity, profile_hint)
     else {
         return;
     };
@@ -544,7 +646,7 @@ pub fn record_completed_run_if_team(
             attempt_id: Some(&format!("run:{rid}")),
             charged_member_id: Some(&grant.membership_id),
             charged_user_id: user_id.as_deref(),
-            job_id: None,
+            job_id: job_id.as_deref(),
             origin_kind,
             provider: prov.as_deref(),
             model: mdl.as_deref(),
