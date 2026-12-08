@@ -1108,12 +1108,10 @@ Detects repetitive agent behavior (e.g., calling the same tool with same args). 
 
 `create_bus() -> (AgentHandle, BusPublisher)` linked by mpsc channels (capacity 256). AgentHandle receives InboundMessage; BusPublisher dispatches OutboundMessage.
 
-**Queue Modes** (configured via `gateway.queue_mode`, definition in `octos-services/src/config.rs:1772-1796`):
-- `Followup`: FIFO — process queued messages one at a time
-- `Collect` (default): Merge queued messages by session, concatenating content before processing
-- `Latest`: Keep only the latest queued message, discarding older ones (renamed from `Steer`; the `steer` serde alias keeps old configs parsing)
-- `Interrupt`: Cancel the in-flight turn and start a new one
-- `Speculative`: Run a parallel speculative turn while the in-flight one finishes
+**Queue Modes** (configured via `gateway.queue_mode`, definition in `octos-services/src/config.rs`):
+- `Followup` (default): FIFO — process queued messages one at a time
+- `Latest`: Keep only the latest queued message, discarding older ones (the `steer` alias keeps old configs parsing)
+- Retired names still parse: `collect` and `speculative` load as `Followup`, `interrupt` loads as `Latest`
 
 ### Channel Trait
 
@@ -1670,7 +1668,7 @@ Highlights of the current suite:
 - **Unit**: type serde round-trips, tool arg parsing, config validation, provider detection, tool policies, compaction (incl. three-tier), coalescing, BM25 scoring, L2 normalization, SSE parsing
 - **Adaptive routing**: Off/Hedge/Lane modes, circuit breaker, failover, scoring, metrics, provider racing
 - **Responsiveness**: baseline learning, degradation detection, recovery, threshold boundaries
-- **Queue modes**: Followup, Collect, Latest, Interrupt, Speculative — overflow + auto-escalation/deescalation
+- **Queue modes**: Followup, Latest — auto-escalation/deescalation of hedge racing
 - **Session persistence**: JSONL storage, LRU eviction, fork, rewrite, timestamp sort, concurrent access, sticky thread_id binding (`crates/octos-bus/tests/api_channel_property.rs`, #654)
 - **M8 runtime invariants**: `e2e/tests/m8-runtime-invariants-live.spec.ts` — worktree-missing resume refusal
 - **Live recovery and deliverables**: `e2e/tests/session-recovery.spec.ts`, `e2e/tests/live-browser.spec.ts`, `e2e/tests/live-slides-site.spec.ts` — reload recovery and user-facing artifacts

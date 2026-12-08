@@ -1175,16 +1175,15 @@ Sub-agents can use different LLM models via `sub_providers`:
 
 When a user sends messages while the agent is processing:
 
-- **`followup`**: Queued messages are processed one at a time (FIFO)
-- **`collect`** (default): Messages from the same session are concatenated and processed as one
-- **`steer`**: Apply queued messages as a steer/redirect to the in-flight turn
-- **`interrupt`**: Cancel the in-flight turn and start a new one
-- **`speculative`**: Run a parallel speculative turn while the in-flight one finishes; return whichever completes first
+- **`followup`** (default): Queued messages are processed one at a time (FIFO)
+- **`latest`** (also accepted as `steer`): Only the newest queued message is processed; older queued messages are discarded
+
+The retired modes still load from existing configuration: `collect` and `speculative` behave as `followup`, `interrupt` behaves as `latest`.
 
 ```json
 {
   "gateway": {
-    "queue_mode": "collect"
+    "queue_mode": "followup"
   }
 }
 ```
