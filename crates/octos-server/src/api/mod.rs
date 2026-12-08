@@ -50,8 +50,8 @@ pub mod team_auth;
 pub mod team_revocation;
 pub mod team_scope;
 pub mod team_spend;
-mod ui_protocol_alpha2_bridge;
 mod ui_protocol_alpha9_bridge;
+mod ui_protocol_progress_mirror;
 pub(crate) mod workspace_protocol;
 pub mod workspace_registry;
 // Relocated to crate::ui_stores (Phase 3 of goal-in-chat) so `octos chat
