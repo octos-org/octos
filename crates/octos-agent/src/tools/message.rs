@@ -13,7 +13,6 @@ pub struct MessageTool {
     out_tx: mpsc::Sender<OutboundMessage>,
     default_channel: std::sync::Mutex<String>,
     default_chat_id: std::sync::Mutex<String>,
-    allowed_targets: Vec<(String, String)>,
 }
 
 impl MessageTool {
@@ -22,7 +21,6 @@ impl MessageTool {
             out_tx,
             default_channel: std::sync::Mutex::new(String::new()),
             default_chat_id: std::sync::Mutex::new(String::new()),
-            allowed_targets: Vec::new(),
         }
     }
 
@@ -36,14 +34,7 @@ impl MessageTool {
             out_tx,
             default_channel: std::sync::Mutex::new(channel.into()),
             default_chat_id: std::sync::Mutex::new(chat_id.into()),
-            allowed_targets: Vec::new(),
         }
-    }
-
-    /// Explicitly authorize additional `(channel, chat_id)` targets beyond the bound conversation.
-    pub fn with_allowed_targets(mut self, targets: Vec<(String, String)>) -> Self {
-        self.allowed_targets = targets;
-        self
     }
 
     /// Update the default channel/chat_id context (called per inbound message).
@@ -140,35 +131,29 @@ impl Tool for MessageTool {
             return Ok(ToolResult::fail("Error: No target channel/chat specified."));
         }
 
-        let is_explicitly_allowed = self
-            .allowed_targets
-            .iter()
-            .any(|(c, id)| c == &channel && id == &chat_id);
-        if !is_explicitly_allowed {
-            if let Some(ref requested) = explicit_channel
-                && !bound_channel.is_empty()
-                && *requested != bound_channel
-            {
-                return Ok(ToolResult {
-                    output: format!(
-                        "Error: message channel must match the current conversation ({bound_channel}), not {requested}"
-                    ),
-                    success: false,
-                    ..Default::default()
-                });
-            }
-            if let Some(ref requested) = explicit_chat_id
-                && !bound_chat_id.is_empty()
-                && *requested != bound_chat_id
-            {
-                return Ok(ToolResult {
-                    output: format!(
-                        "Error: message chat_id must match the current conversation ({bound_chat_id}), not {requested}"
-                    ),
-                    success: false,
-                    ..Default::default()
-                });
-            }
+        if let Some(ref requested) = explicit_channel
+            && !bound_channel.is_empty()
+            && *requested != bound_channel
+        {
+            return Ok(ToolResult {
+                output: format!(
+                    "Error: message channel must match the current conversation ({bound_channel}), not {requested}"
+                ),
+                success: false,
+                ..Default::default()
+            });
+        }
+        if let Some(ref requested) = explicit_chat_id
+            && !bound_chat_id.is_empty()
+            && *requested != bound_chat_id
+        {
+            return Ok(ToolResult {
+                output: format!(
+                    "Error: message chat_id must match the current conversation ({bound_chat_id}), not {requested}"
+                ),
+                success: false,
+                ..Default::default()
+            });
         }
 
         // Suppress low-value "thinking/processing" acknowledgment messages

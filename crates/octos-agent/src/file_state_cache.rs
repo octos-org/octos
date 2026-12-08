@@ -17,8 +17,6 @@
 //! - `clear` drops every entry and resets `total_size_bytes` to 0.
 //! - A new model context starts with `empty_for_new_context`: another
 //!   context's read records are not evidence that this context saw the body.
-//! - `clone_for_subagent` is a legacy independent snapshot operation; copied
-//!   entries are valid only when the same visible read results are retained.
 //!
 //! The cache is intentionally wrapped in internal mutability (a single
 //! `Mutex`) so tools can consult it through an `Arc<FileStateCache>` without
@@ -134,8 +132,7 @@ impl Inner {
 
 /// LRU cache of file-state entries with mtime-based invalidation.
 ///
-/// Cloning yields a deep snapshot; it does not establish what another model
-/// context has seen. Use [`FileStateCache::empty_for_new_context`] for children.
+/// Use [`FileStateCache::empty_for_new_context`] for independent child contexts.
 #[derive(Debug)]
 pub struct FileStateCache {
     max_entries: usize,
@@ -160,23 +157,6 @@ impl FileStateCache {
         FileStateCacheBuilder::default()
     }
 
-    /// Maximum number of cached entries.
-    pub fn max_entries(&self) -> usize {
-        self.max_entries
-    }
-
-    /// Total bytes currently cached.
-    pub fn total_size_bytes(&self) -> usize {
-        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        inner.total_size_bytes
-    }
-
-    /// Number of cached entries.
-    pub fn len(&self) -> usize {
-        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        inner.entries.len()
-    }
-
     /// Whether the cache currently has no recorded entries.
     pub fn is_empty(&self) -> bool {
         let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -196,16 +176,6 @@ impl FileStateCache {
         let entry = stored.clone();
         inner.bump_to_back(path);
         Some(entry)
-    }
-
-    /// Look up `path` without mtime validation.
-    ///
-    /// Useful for diagnostics and for the "did we ever see this file" check
-    /// an integration test needs. Most callers should prefer [`Self::get`]
-    /// which enforces the mtime invariant.
-    pub fn peek(&self, path: &Path) -> Option<CacheEntry> {
-        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        inner.entries.get(path).cloned()
     }
 
     /// Insert or update an entry, bumping it to the most-recent LRU slot and
@@ -317,26 +287,6 @@ impl FileStateCache {
         }
     }
 
-    /// Return a deep-copied snapshot (legacy method name).
-    ///
-    /// The child's writes/invalidations do not race the parent. The caps are
-    /// copied verbatim. This does NOT make the read claims valid for a new
-    /// transcript. Independent spawned contexts must use
-    /// [`Self::empty_for_new_context`] instead.
-    pub fn clone_for_subagent(&self) -> Self {
-        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let snapshot = Inner {
-            entries: inner.entries.clone(),
-            order: inner.order.clone(),
-            total_size_bytes: inner.total_size_bytes,
-        };
-        Self {
-            max_entries: self.max_entries,
-            max_total_bytes: self.max_total_bytes,
-            inner: Mutex::new(snapshot),
-        }
-    }
-
     /// Cheap 64-bit FNV-1a hash of a byte slice.
     ///
     /// Good enough for cache identity — we're not protecting against
@@ -384,12 +334,6 @@ impl FileStateCache {
                 Self::NON_TEXT_EXTS.iter().any(|&b| b == lower)
             })
             .unwrap_or(false)
-    }
-}
-
-impl Clone for FileStateCache {
-    fn clone(&self) -> Self {
-        self.clone_for_subagent()
     }
 }
 
