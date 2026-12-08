@@ -1232,7 +1232,7 @@ fn profile_checks(profiles: &[DiscoveredProfile]) -> Vec<Check> {
         checks.push(Check::pass(
             CAT_PROFILES,
             "profiles",
-            "none yet — created by octoscode onboarding (or `octos serve` solo mode)",
+            "none yet — created by `octos init` or Web onboarding",
         ));
         return checks;
     }

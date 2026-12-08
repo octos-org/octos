@@ -586,7 +586,13 @@ pub(super) async fn dispatch_ui_command(
     let ledger = opened.as_ref().map(|store| &store.ledger).unwrap_or(ledger);
     match command {
         UiCommand::ProfileLocalCreate(params) => {
-            match create_or_get_local_solo_profile(state, params) {
+            match create_or_get_local_profile_for_connection(
+                state,
+                connection_identity,
+                connection_is_external,
+                ws.session_ingress,
+                params,
+            ) {
                 Ok(result) => {
                     let _ = send_ui_rpc_result(ws, id, UiRpcResult::ProfileLocalCreate(result));
                 }
@@ -1626,6 +1632,11 @@ pub(super) async fn ui_protocol_connection(
         && connection_profile_id.is_none()
         && routed_profile_id.is_none()
         && session_ingress_scope.is_none();
+    let is_direct_admin = !connection_is_external
+        && session_ingress_scope.is_none()
+        && is_authenticated_admin_identity(&state, connection_identity.as_ref());
+    features.admin_llm_operator = is_direct_admin;
+    features.admin_onboarding = is_direct_admin && supports_admin_local_onboarding(&state);
     if connection_is_external {
         features.session_workspace_cwd = false;
     }

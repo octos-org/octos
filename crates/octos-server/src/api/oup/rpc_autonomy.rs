@@ -832,14 +832,21 @@ pub(super) async fn handle_raw_appui_rpc_with_identity(
                 Err(error) => Err(error),
             }
         }
-        APPUI_METHOD_PROFILE_LLM_UPSERT => {
-            raw_profile_llm_upsert(state, request, connection_profile_id).await
-        }
-        APPUI_METHOD_PROFILE_LLM_TEST => {
-            raw_profile_llm_test(state, request, connection_profile_id).await
-        }
-        APPUI_METHOD_PROFILE_LLM_SELECT => {
-            raw_profile_llm_select(state, request, connection_profile_id).await
+        APPUI_METHOD_PROFILE_LLM_UPSERT
+        | APPUI_METHOD_PROFILE_LLM_TEST
+        | APPUI_METHOD_PROFILE_LLM_SELECT
+        | APPUI_METHOD_PROFILE_LLM_DELETE
+        | APPUI_METHOD_PROFILE_LLM_FETCH_MODELS => {
+            dispatch_profile_llm_mutation(
+                state,
+                request,
+                connection_identity,
+                connection_profile_id,
+                ws.is_external(),
+                ws.session_ingress,
+                features.stdio_transport,
+            )
+            .await
         }
         APPUI_METHOD_PROFILE_LIST => {
             raw_profile_list(state, request, connection_identity, connection_profile_id)
@@ -849,12 +856,6 @@ pub(super) async fn handle_raw_appui_rpc_with_identity(
         }
         APPUI_METHOD_PROFILE_DELETE => {
             raw_profile_delete(state, request, connection_identity, connection_profile_id).await
-        }
-        APPUI_METHOD_PROFILE_LLM_DELETE => {
-            raw_profile_llm_delete(state, request, connection_profile_id).await
-        }
-        APPUI_METHOD_PROFILE_LLM_FETCH_MODELS => {
-            raw_profile_llm_fetch_models(state, request, connection_profile_id).await
         }
         APPUI_METHOD_PROFILE_SUB_PROVIDERS_LIST => {
             raw_profile_sub_providers_list(state, request, connection_profile_id)
@@ -1320,7 +1321,13 @@ pub(super) async fn handle_raw_appui_rpc_with_identity(
                     return true;
                 }
             };
-            onboarding_workspace_probe_result(state, &params.path)
+            onboarding_workspace_probe_result(
+                state,
+                connection_identity,
+                ws.is_external(),
+                ws.session_ingress,
+                &params.path,
+            )
         }
         APPUI_METHOD_ONBOARDING_WORKSPACE_LIST => {
             // WEB-WORKSPACE-BROWSER-CONTRACT-5000 §1: params may be omitted
@@ -1333,7 +1340,13 @@ pub(super) async fn handle_raw_appui_rpc_with_identity(
                     return true;
                 }
             };
-            onboarding_workspace_list_result(state, params.path.as_deref())
+            onboarding_workspace_list_result(
+                state,
+                connection_identity,
+                ws.is_external(),
+                ws.session_ingress,
+                params.path.as_deref(),
+            )
         }
         APPUI_METHOD_ONBOARDING_WORKSPACE_CREATE => {
             let params: OnboardingWorkspaceCreateParams = match parse_raw_params(request) {
@@ -1343,7 +1356,14 @@ pub(super) async fn handle_raw_appui_rpc_with_identity(
                     return true;
                 }
             };
-            onboarding_workspace_create_result(state, &params.parent, &params.name)
+            onboarding_workspace_create_result(
+                state,
+                connection_identity,
+                ws.is_external(),
+                ws.session_ingress,
+                &params.parent,
+                &params.name,
+            )
         }
         // Unreachable: the `raw_method_is_dispatched` guard at the top of this
         // function admits exactly the methods handled above. A method reaching
@@ -1439,12 +1459,16 @@ pub(super) fn handle_client_hello_rpc(
     };
     if !params.supported_features.is_empty() {
         let local_model_operator = features.local_model_operator;
+        let admin_onboarding = features.admin_onboarding;
+        let admin_llm_operator = features.admin_llm_operator;
         let job_control_access = features.job_control_access;
         *features = ConnectionUiFeatures::from_requested_feature_tokens(
             params.supported_features.iter().map(String::as_str),
             features.stdio_transport,
         );
         features.local_model_operator = local_model_operator;
+        features.admin_onboarding = admin_onboarding;
+        features.admin_llm_operator = admin_llm_operator;
         features.job_control_access = job_control_access;
     }
     // Codex #1336 round-2 BLOCKER 1: keep the per-connection feature
