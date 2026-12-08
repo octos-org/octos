@@ -1407,19 +1407,6 @@ impl SupervisorStore {
 
     /// Check replayed state and append atomically inside SQLite WAL (`BEGIN IMMEDIATE`).
     /// Completed is final for retry callers, even for a higher offered attempt.
-    /// Whether any durable continuation of `group` satisfies `matches`.
-    pub fn has_continuation(
-        &self,
-        group: &str,
-        matches: impl Fn(&PendingContinuationRecord) -> bool,
-    ) -> io::Result<bool> {
-        Ok(self
-            .load_state()?
-            .continuations
-            .values()
-            .any(|record| record.group_id == group && matches(record)))
-    }
-
     pub fn record_continuation_queued_if_not_completed(
         &self,
         continuation: PendingContinuationRecord,

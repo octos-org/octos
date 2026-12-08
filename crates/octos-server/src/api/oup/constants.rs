@@ -413,7 +413,6 @@ pub(super) const APPUI_FEATURE_PROFILE_LOCAL_CREATE_REQUESTED_ID_V1: &str =
 /// purely additive. Gates the onboarding "Make this your default brain?" prompt.
 pub(super) const APPUI_FEATURE_PROFILE_LOCAL_CREATE_DEFAULT_V1: &str =
     "profile.local_create.default.v1";
-pub(super) const APPUI_FEATURE_PEER_WORKFLOW_DISPATCH_V1: &str = "peer.workflow_dispatch.v1";
 pub(super) const APPUI_FEATURE_PERMISSION_PROFILE_V1: &str = "permission.profile.v1";
 pub(super) const APPUI_FEATURE_RUNTIME_POLICY_STAMP_V1: &str = "runtime.policy_stamp.v1";
 pub(super) const APPUI_FEATURE_CONTEXT_LIFECYCLE_V1: &str = "context.lifecycle.v1";

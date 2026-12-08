@@ -130,7 +130,6 @@ pub struct InProcessAgentOrchestrator {
 /// The shared innards of [`InProcessAgentOrchestrator`] (see its `Clone` note).
 #[derive(Debug, Default)]
 struct OrchestratorShared {
-    ready: std::sync::OnceLock<tokio::sync::broadcast::Sender<(SessionKey, String)>>,
     state: StdMutex<AutonomyRuntimeState>,
     /// #1666 residue — per-project (cwd) scope for the goal/autonomy store,
     /// mirroring the ledger's `scopes` map (`ui_protocol_ledger.rs`).
@@ -287,9 +286,9 @@ struct AutonomyRuntimeState {
     /// revision and a post-restart re-persist always allocates strictly above
     /// the persisted history.
     continuation_revisions: HashMap<String, u64>,
-    // Accepted peer message and checkpoint handoff occurrences remain deduplicated after completion.
+    // Accepted workspace message occurrences remain deduplicated after completion.
     // Seeded from the same durable continuation records on restart.
-    accepted_peer_occurrences: HashSet<String>,
+    workspace_message_occurrences: HashSet<String>,
     /// Durable "already told the master" marks for scatter joins:
     /// the full join key (`scatter_join/{group}/{session}/{profile}/
     /// {cwd_hash}/{epoch}`) → "joined". Seeded from persisted
@@ -785,16 +784,11 @@ impl InProcessAgentOrchestrator {
                 .values()
                 .map(|child| child.child_id.clone()),
         );
-        state.accepted_peer_occurrences.extend(
+        state.workspace_message_occurrences.extend(
             supervisor_state
                 .continuations
                 .values()
-                .filter(|c| {
-                    c.group_id == crate::peers::workspace_team::MESSAGE_KIND
-                        || c.group_id == PEER_CHECKPOINT_HANDOFF_KIND
-                        || c.group_id == PPTX_ASSIGNMENT_GROUP
-                        || c.metadata.contains_key("payload:workflow_activity_v1")
-                })
+                .filter(|c| c.group_id == crate::peers::workspace_team::MESSAGE_KIND)
                 .map(|c| c.continuation_id.clone()),
         );
         restore_runtime_from_supervisor_state(&mut state, &supervisor_state);

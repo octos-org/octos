@@ -102,13 +102,10 @@ pub type PeerSendInputAnswerCallback = Arc<
     dyn Fn(PeerSendInputRequest) -> BoxFuture<'static, Option<PeerSendInputRefusal>> + Send + Sync,
 >;
 
-type PageBatchCallback = Arc<dyn Fn(&str) -> Result<Value, String> + Send + Sync>;
-
 /// `peer_send_input` tool. See the module docs for the cross-session channel.
 pub struct PeerSendInputTool {
     send_input: PeerSendInputCallback,
     assignment: bool,
-    page_batch: Option<PageBatchCallback>,
     await_answer: Option<PeerSendInputAnswerCallback>,
 }
 
@@ -117,7 +114,6 @@ impl PeerSendInputTool {
         Self {
             send_input,
             assignment: false,
-            page_batch: None,
             await_answer: None,
         }
     }
@@ -126,15 +122,6 @@ impl PeerSendInputTool {
     /// the host callback. No new agent lifecycle is introduced.
     pub fn as_assignment(mut self) -> Self {
         self.assignment = true;
-        self
-    }
-
-    /// Install only where the host supports frozen, shared-workspace page peers.
-    pub fn with_page_batch(
-        mut self,
-        deliver: impl Fn(&str) -> Result<Value, String> + Send + Sync + 'static,
-    ) -> Self {
-        self.page_batch = Some(Arc::new(deliver));
         self
     }
 
@@ -188,7 +175,7 @@ impl Tool for PeerSendInputTool {
     }
 
     fn input_schema(&self) -> Value {
-        let mut schema = json!({
+        json!({
             "type": "object",
             "required": ["slug", "message"],
             "properties": {
@@ -205,17 +192,7 @@ impl Tool for PeerSendInputTool {
                 },
                 "inputs": octos_core::task_inputs::declared_inputs_schema()
             }
-        });
-        if self.page_batch.is_some() {
-            schema
-                .as_object_mut()
-                .expect("the schema literal is a JSON object")
-                .remove("required");
-            schema["properties"]["pptx_batch"] = json!({"type":"string","pattern":"^[a-f0-9]{64}$",
-                "description":"Send the prepared page assignments. Pass just the digest returned by pptx_tool(page_assignments). Retrying the same assignment is idempotent."});
-            schema["oneOf"] = json!([{"required":["slug","message"]},{"required":["pptx_batch"]}]);
-        }
-        schema
+        })
     }
 
     async fn execute(&self, args: &Value) -> Result<ToolResult> {
@@ -231,38 +208,6 @@ impl Tool for PeerSendInputTool {
         ctx: &super::ToolContext,
         args: &Value,
     ) -> Result<ToolResult> {
-        if let Some(batch) = args.get("pptx_batch") {
-            let result = (|| {
-                let deliver = self
-                    .page_batch
-                    .as_ref()
-                    .ok_or("PPTX batch delivery is unavailable on this host")?;
-                let digest = batch
-                    .as_str()
-                    .filter(|s| {
-                        s.len() == 64
-                            && s.bytes()
-                                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-                    })
-                    .ok_or("pptx_batch requires the 64-character SHA-256 from page_assignments")?;
-                if args.as_object().is_none_or(|o| o.len() != 1) {
-                    return Err("pptx_batch takes no other arguments".to_string());
-                }
-                deliver(digest)
-            })();
-            return Ok(match result {
-                Ok(receipt) => ToolResult {
-                    success: receipt["failed"].as_u64() == Some(0),
-                    output: receipt.to_string(),
-                    ..Default::default()
-                },
-                Err(error) => ToolResult {
-                    success: false,
-                    output: error,
-                    ..Default::default()
-                },
-            });
-        }
         let input: Input = match serde_json::from_value(args.clone()) {
             Ok(i) => i,
             Err(e) => {

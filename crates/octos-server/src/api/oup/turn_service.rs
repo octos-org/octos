@@ -582,7 +582,6 @@ pub(super) async fn run_standalone_turn(
         .media
         .iter()
         .any(|file_ref| octos_bus::media::is_audio(&file_ref.path));
-    let mut managed_pptx_peer = false;
     let mut tool_registry = session_runtime.tools.snapshot_excluding(&[]);
     tool_registry.set_active_context(normalize_tool_context(params.tool_context.as_deref()));
     // Stamp the per-turn snapshot with this session's key so
@@ -655,7 +654,7 @@ pub(super) async fn run_standalone_turn(
     // step — deferral was removed, so all enabled tools are already visible.
     let is_slides_session = session_id
         .topic()
-        .is_some_and(|topic| topic == "slides" || topic.starts_with("slides "));
+        .is_some_and(|topic| topic.starts_with("slides"));
     if is_slides_session {
         tool_registry.retain(octos_agent::keep_tool_in_slides_session);
     }
@@ -1743,27 +1742,6 @@ pub(super) async fn run_standalone_turn(
         // never hand off recursively. The staged event is sent DURABLE so a
         // briefly-disconnected client still opens the peer on replay.
         if peer_handoff_allowed_for_session(&session_id) {
-            let master = session_id.clone();
-            let profile = session_runtime.profile.profile_id.clone();
-            let workspace = session_runtime.workspace_root.clone();
-            let inbox_runtime = state.server_runtime().clone();
-            tool_registry.register(octos_agent::PeerCheckpointInboxTool::new(
-                move |ids, after| {
-                    if session_workspace_root_for_profile(&inbox_runtime, Some(&profile), &master)
-                        .as_ref()
-                        != Some(&workspace)
-                    {
-                        return Err("Supervisor workspace binding changed".into());
-                    }
-                    default_agent_orchestrator().peer_checkpoint_inbox(
-                        &master,
-                        &profile,
-                        &workspace,
-                        &ids,
-                        after.as_deref(),
-                    )
-                },
-            ));
             let peer_ws = ws.clone();
             let peer_state = state.clone();
             let peer_ledger = ledger.clone();
@@ -1960,75 +1938,11 @@ pub(super) async fn run_standalone_turn(
             let profile = session_runtime.profile.profile_id.clone();
             let caller = session_id.clone();
             let turn = turn_id.clone();
-            let handoff = PeerCheckpointHandoff::capture(
-                &root,
-                &profile,
-                &caller,
-                &session_runtime.workspace_root,
-            );
-            let publish_root = root.clone();
-            let publish_profile = profile.clone();
-            let publish_caller = caller.clone();
-            let turn = turn.0.to_string();
-            let publish_turn = turn.clone();
-            let mut tool = octos_agent::PeerPublishTool::new(Arc::new(move |message| {
-                publish_peer_checkpoint(
-                    &publish_root,
-                    &publish_profile,
-                    &publish_caller,
-                    &publish_turn,
-                    &message,
-                )
-            }));
-            if let Some(binding) = handoff {
-                let router = pptx_dispatch::PublicationRouter {
-                    runtime: state.server_runtime().clone(),
-                    root: root.clone(),
-                    profile: profile.clone(),
-                    caller: caller.clone(),
-                    stage: binding.clone(),
-                    turn: turn.clone(),
-                };
-                managed_pptx_peer = match router.skill_run() {
-                    Ok(run) => run.is_some(),
-                    Err(error) => {
-                        tracing::warn!(%error, "could not read peer workflow ownership");
-                        true // Keep process-launching tools closed on a control-store error.
-                    }
-                };
-                if let Some(plugin) = tool_registry
-                    .get("pptx_tool")
-                    .and_then(|t| {
-                        t.as_any()
-                            .downcast_ref::<octos_agent::plugins::PluginTool>()
-                    })
-                    .filter(|t| t.plugin_name() == "pptx-runtime")
-                {
-                    let receipts = router.receipts_dir();
-                    let mut hooked = plugin.with_result_handler(move |owner, args, result| {
-                        router.observe(default_agent_orchestrator(), owner, args, result)
-                    });
-                    if managed_pptx_peer {
-                        hooked = hooked.with_workflow_receipts_dir(receipts);
-                    }
-                    if let Some(origin) = tool_registry.origin("pptx_tool") {
-                        tool_registry.register_with_origin(hooked, origin);
-                    }
-                }
-                let publish_runtime = state.server_runtime().clone();
-                tool = tool.with_handoff(move |message, id| {
-                    binding.publish(
-                        &publish_runtime,
-                        default_agent_orchestrator(),
-                        &root,
-                        &caller,
-                        &turn,
-                        &message,
-                        &id,
-                    )
-                });
-            }
-            tool_registry.register(tool);
+            tool_registry.register(octos_agent::PeerPublishTool::new(Arc::new(
+                move |message| {
+                    publish_peer_checkpoint(&root, &profile, &caller, &turn.0.to_string(), &message)
+                },
+            )));
         }
 
         // `peer_list` — the compact status INDEX companion to `peer_gather`:
@@ -2180,25 +2094,8 @@ pub(super) async fn run_standalone_turn(
                 turn_id.clone(),
                 crate::peers::host_tools::PEER_INPUT_ANSWER_WAIT,
             );
-            let dispatch_root = session_runtime.profile.data_dir.join("peers");
-            let dispatch_profile = session_runtime.profile.profile_id.clone();
-            let dispatch_workspace = session_runtime.workspace_root.clone();
-            let dispatch_master = session_id.clone();
-            tool_registry.register(
-                octos_agent::PeerSendInputTool::new(send_input)
-                    .with_answer(answer)
-                    .with_page_batch(move |digest| {
-                        pptx_dispatch::deliver(
-                            default_agent_orchestrator(),
-                            &dispatch_workspace,
-                            &dispatch_root,
-                            &dispatch_profile,
-                            &dispatch_master,
-                            digest,
-                        )
-                        .map_err(|e| e.to_string())
-                    }),
-            );
+            tool_registry
+                .register(octos_agent::PeerSendInputTool::new(send_input).with_answer(answer));
 
             // `peer_close` — retire a running peer the caller created (#1842:
             // the close STOPS it — the callback interrupts its in-flight turn).
@@ -2505,74 +2402,6 @@ pub(super) async fn run_standalone_turn(
     if mailbox_turn {
         crate::api::automation_mailbox::restrict_tools(&mut tool_registry);
     }
-    let mut skill_entry_hint = None;
-    if managed_pptx_peer {
-        skill_workflow::confine_page_tools(&mut tool_registry);
-        skill_entry_hint = Some(
-            "Submit your page work with the native pptx_tool. The host receives the result and runs the next workflow step.",
-        );
-    }
-    if !managed_pptx_peer
-        && !ws.is_external()
-        && session_runtime
-            .profile
-            .human_approval_rules
-            .as_ref()
-            .is_none_or(|rules| {
-                ["peer_handoff", "peer_send_input", "run_tool"]
-                    .iter()
-                    .all(|name| {
-                        rules.matching_rule(name).is_none_or(|rule| {
-                            rule.action == octos_agent::approval::ApprovalRuleAction::DefaultAllow
-                        })
-                    })
-            })
-        && [
-            "peer_handoff",
-            "peer_send_input",
-            "pptx_tool",
-            "run_tool",
-            "discover_tools",
-        ]
-        .iter()
-        .all(|name| {
-            tool_registry.is_tool_model_reachable(name)
-                && session_runtime.agent.profile().is_none_or(|p| {
-                    octos_agent::tools::ToolPermissions::from_profile(&p).is_tool_allowed(name)
-                })
-        })
-        && let Some(original) = tool_registry.get("pptx_tool").cloned()
-        && let Some(plugin) = original
-            .as_any()
-            .downcast_ref::<octos_agent::plugins::PluginTool>()
-        && plugin.plugin_name() == "pptx-runtime"
-        && session_id.profile_id() == Some(session_runtime.profile.profile_id.as_str())
-    {
-        let host = skill_workflow::Host {
-            state: state.clone(),
-            ledger: ledger.clone(),
-            contracts: contracts.clone(),
-            connection: ws.connection_id(),
-            features,
-            master: session_id.clone(),
-            profile: session_runtime.profile.profile_id.clone(),
-            data_dir: session_runtime.profile.data_dir.clone(),
-            workspace: session_runtime.workspace_root.clone(),
-        };
-        let native = original.clone();
-        let hint = "For a request to reconstruct existing slide images as an editable PowerPoint, the installed pptx skill has a host-managed entry. Call pptx_tool directly once with action=workflow_start and the complete ordered page list and output filename. Use the supplied workspace-relative filenames directly. The host checks that each input exists and is readable, so named files do not need a preliminary shell listing. The workflow creates makers and independent reviewers. Explanations and inspections use the ordinary read-only route.";
-        skill_entry_hint = Some(hint);
-        let hooked =
-            plugin.with_workflow_entry(hint, skill_workflow::schema(), move |args, ctx| {
-                let host = host.clone();
-                let native = native.clone();
-                async move { host.start(args, ctx, native).await }
-            });
-        if let Some(origin) = tool_registry.origin("pptx_tool") {
-            tool_registry.grant_direct_surface("pptx_tool");
-            tool_registry.register_with_origin(hooked, origin);
-        }
-    }
     let tool_registry = Arc::new(tool_registry);
 
     // C1 fix: `progress_tx` / `progress_dropped` are now created earlier
@@ -2678,10 +2507,6 @@ pub(super) async fn run_standalone_turn(
     }
     stable_system_prompt.push_str("\n\n");
     stable_system_prompt.push_str(OUP_GOAL_LIFECYCLE_INSTRUCTION);
-    if let Some(hint) = skill_entry_hint {
-        stable_system_prompt.push_str("\n\n");
-        stable_system_prompt.push_str(hint);
-    }
     if session_runtime.chat_root.is_some() {
         stable_system_prompt.push_str(
             "\n\nFor a download, honor the requested file format. Use send_file on the finished \

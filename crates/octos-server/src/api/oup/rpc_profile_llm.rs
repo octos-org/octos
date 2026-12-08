@@ -1189,9 +1189,6 @@ pub(super) async fn raw_snapshot_restore(
 
 #[derive(Debug, Deserialize)]
 pub(super) struct RawPeerPrepareParams {
-    /// Host workflow that consumes the peer's completion receipts.
-    #[serde(default)]
-    pub(super) workflow_run: Option<String>,
     #[serde(default)]
     pub(super) inputs: Option<Value>,
     /// The durable task contract for the peer session.

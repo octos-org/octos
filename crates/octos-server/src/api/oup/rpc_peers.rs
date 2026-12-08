@@ -615,27 +615,6 @@ pub(super) async fn raw_peer_prepare(
     request: &RpcRequest<Value>,
     connection_profile_id: Option<&str>,
 ) -> Result<Value, RpcError> {
-    stage_peers_for_prepare(
-        state,
-        Some((ws, ledger, contracts)),
-        request,
-        connection_profile_id,
-    )
-    .await
-}
-
-/// `peer/prepare` without a connection: a host workflow stages its own peers
-/// and opens them itself, so `auto_start` is unavailable here.
-pub(super) async fn stage_peers_for_prepare(
-    state: &Arc<AppState>,
-    auto_start_host: Option<(
-        &WsConnection,
-        &Arc<UiProtocolLedger>,
-        &Arc<UiProtocolContractStores>,
-    )>,
-    request: &RpcRequest<Value>,
-    connection_profile_id: Option<&str>,
-) -> Result<Value, RpcError> {
     let params: RawPeerPrepareParams = parse_raw_params(request)?;
     let inputs = octos_core::task_inputs::parse_declared_inputs(params.inputs.as_ref())
         .map_err(RpcError::invalid_params)?;
@@ -643,16 +622,6 @@ pub(super) async fn stage_peers_for_prepare(
         return Err(RpcError::invalid_params(
             "declared inputs require an ordinary staged peer",
         ));
-    }
-    if let Some(run) = params.workflow_run.as_deref() {
-        if run.is_empty()
-            || run.len() > 128
-            || !run
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
-        {
-            return Err(RpcError::invalid_params("invalid workflow_run identifier"));
-        }
     }
     let brief = params.brief.trim();
     if brief.is_empty() {
@@ -755,41 +724,29 @@ pub(super) async fn stage_peers_for_prepare(
         }
     };
 
-    // Declared inputs and workflow result routing both act for an open owner,
-    // in that owner's own workspace.
-    let input_scope = if inputs.is_empty() && params.workflow_run.is_none() {
-        None
-    } else {
-        if params.memory_namespace.is_some() || params.resume {
-            return Err(RpcError::invalid_params(
-                "workflow_run requires an ordinary staged peer",
-            ));
-        }
-        let owner = params.session_id.as_ref().ok_or_else(|| {
-            RpcError::invalid_params(
-                "declared inputs and workflow_run require an open owning session",
-            )
-        })?;
-        let owner_root = session_workspace_root_for_state(state, owner).ok_or_else(|| {
-            RpcError::invalid_params("open the owning session before staging inputs or a workflow")
-        })?;
-        let owner_root = dunce::canonicalize(owner_root)
-            .map_err(|_| RpcError::invalid_params("owning workspace is unavailable"))?;
-        if dunce::canonicalize(&workspace_root).ok().as_ref() != Some(&owner_root) {
-            return Err(RpcError::invalid_params(
-                "stage inputs and workflow peers in the owning session's workspace",
-            ));
-        }
-        let runtime =
-            session_runtime_with_effective_permissions(state, owner, Some(&profile_id)).await?;
-        let scope = runtime.agent.session_scope().cloned();
-        if !inputs.is_empty() && scope.is_none() {
-            return Err(RpcError::invalid_params(
-                "owning session has no active input scope",
-            ));
-        }
-        scope
-    };
+    let input_scope =
+        if inputs.is_empty() {
+            None
+        } else {
+            let owner = params.session_id.as_ref().ok_or_else(|| {
+                RpcError::invalid_params("declared inputs require an open owning session")
+            })?;
+            let owner_root = session_workspace_root_for_state(state, owner).ok_or_else(|| {
+                RpcError::invalid_params("open the owning session before staging inputs")
+            })?;
+            let owner_root = dunce::canonicalize(owner_root)
+                .map_err(|_| RpcError::invalid_params("owning workspace is unavailable"))?;
+            if dunce::canonicalize(&workspace_root).ok().as_ref() != Some(&owner_root) {
+                return Err(RpcError::invalid_params(
+                    "stage inputs in the owning session's workspace",
+                ));
+            }
+            let runtime =
+                session_runtime_with_effective_permissions(state, owner, Some(&profile_id)).await?;
+            Some(runtime.agent.session_scope().cloned().ok_or_else(|| {
+                RpcError::invalid_params("owning session has no active input scope")
+            })?)
+        };
     let seed = params
         .title
         .as_deref()
@@ -956,7 +913,6 @@ pub(super) async fn stage_peers_for_prepare(
         let member_host_binding = host_binding.clone();
         let member_inputs = inputs.clone();
         let member_scope = input_scope.clone();
-        let workflow_run = params.workflow_run.clone();
         let member = tokio::task::spawn_blocking(move || {
             crate::peers::stage_peer_with_inputs(
                 &member_peers_root,
@@ -977,7 +933,6 @@ pub(super) async fn stage_peers_for_prepare(
                 member_host_binding.as_ref(),
                 &member_inputs,
                 member_scope,
-                workflow_run.as_deref(),
             )
         })
         .await
@@ -1021,10 +976,7 @@ pub(super) async fn stage_peers_for_prepare(
     // member executing against a rolled-back staging directory.
     let mut entries: Vec<Value> = Vec::with_capacity(staged_members.len());
     for (member, model_note, lane) in staged_members {
-        let auto_started_session = if params.auto_start == Some(true)
-            && host_namespace.is_none()
-            && let Some((ws, ledger, contracts)) = auto_start_host
-        {
+        let auto_started_session = if params.auto_start == Some(true) && host_namespace.is_none() {
             let originating = params
                 .session_id
                 .clone()
@@ -1048,7 +1000,7 @@ pub(super) async fn stage_peers_for_prepare(
         } else {
             None
         };
-        let mut entry = json!({
+        entries.push(json!({
             "slug": member.slug,
             "topic": member.topic,
             "brief_path": member.brief_path.to_string_lossy(),
@@ -1069,11 +1021,7 @@ pub(super) async fn stage_peers_for_prepare(
             // Returned ONCE, at creation: the credential for every later
             // control call on this host-owned app peer.
             "host_token": minted_token.as_ref().map(|(token, _)| token.clone()),
-        });
-        if let Some(run) = &params.workflow_run {
-            entry["workflow_run"] = json!(run);
-        }
-        entries.push(entry);
+        }));
     }
 
     // Scalar fields mirror the FIRST peer (the n=1 shape older clients read);
@@ -3762,40 +3710,22 @@ pub(super) fn compose_peer_gather_text_with_truncation(
     let mut sections: Vec<String> = rows
         .iter()
         .map(|row| {
-            let execution = &row.execution_facet;
             let status = if row.closed {
                 "closed"
+            } else if row.result.is_some() {
+                "done"
             } else {
-                match execution.execution {
-                    "running" => "running",
-                    "queued" => "queued",
-                    "idle" if row.result.is_some() => "done",
-                    "idle" => "idle",
-                    "failed" => "failed",
-                    "closed" => "closed",
-                    _ if row.result.is_some() => "result available; execution unknown",
-                    _ => "unknown",
-                }
+                "still running"
             };
             let brief_preview: String = row
                 .brief
                 .chars()
                 .take(PEER_GATHER_TOOL_BRIEF_PREVIEW_CHARS)
                 .collect();
-            let body = match row.result.as_deref() {
-                Some(result) => format!("Latest delivered result (historical):\n{result}"),
-                None => "(no delivered result recorded)".to_owned(),
-            };
-            let prior_result_note = if row.result.is_some()
-                && matches!(execution.execution, "queued" | "running")
-            {
-                format!(
-                    "\nThe current turn is {}; the result below is from an earlier turn.",
-                    execution.execution
-                )
-            } else {
-                String::new()
-            };
+            let body = row
+                .result
+                .as_deref()
+                .unwrap_or("(still running — no result yet)");
             // Address by NAME; annotate the slug when it differs so the model
             // can still pass slugs to a targeted peer_gather.
             let header = if row.name == row.slug {
@@ -3803,10 +3733,7 @@ pub(super) fn compose_peer_gather_text_with_truncation(
             } else {
                 format!("## peer {} [{}] ({status})", row.name, row.slug)
             };
-            format!(
-                "{header}\nCurrent execution: exec={} round={} rounds_delivered={}{prior_result_note}\nBrief: {brief_preview}\n\n{body}\n",
-                execution.execution, execution.round, execution.rounds_delivered
-            )
+            format!("{header}\nBrief: {brief_preview}\n\n{body}\n")
         })
         .collect();
     let joined_len =
@@ -4014,203 +3941,6 @@ pub(super) fn commit_gathered_peer_results(
         ));
     }
     peer_io::write_peer_file_atomic(peers_root, &peer_consumption_leaf(master), &body)
-}
-
-/// OUP-prepared peers need not have a supervised task id. Bind this turn to
-/// the staged directory's durable UUID as well as the peer's recorded owner.
-/// A purge followed by a re-stage under the same slug starts a new lifetime.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub(crate) struct PeerCheckpointHandoff {
-    pub(crate) slug: String,
-    pub(crate) stage_id: uuid::Uuid,
-    pub(crate) task_id: Option<String>,
-    pub(crate) master: SessionKey,
-    pub(crate) workspace: PathBuf,
-}
-
-impl PeerCheckpointHandoff {
-    pub(crate) fn read(
-        dir: &Path,
-        profile: &str,
-        slug: &str,
-        initialize: Option<&std::sync::MutexGuard<'_, ()>>,
-    ) -> Option<Self> {
-        if dir
-            .join(crate::peers::app_binding::HOST_BINDING_LEAF)
-            .symlink_metadata()
-            .is_ok()
-            || peer_io::read_peer_control_file(dir, "closed", peer_io::PEER_FILE_READ_CAP_SMALL)
-                .ok()?
-                .is_some()
-        {
-            return None;
-        }
-        let owner = peer_io::read_peer_file(dir, "originator", peer_io::PEER_FILE_READ_CAP_SMALL)?;
-        let master = SessionKey(owner.trim().to_owned());
-        if master.profile_id() != Some(profile)
-            || master.chat_id().is_empty()
-            || master.0.chars().any(char::is_control)
-            || master.topic().is_some_and(|topic| {
-                topic.starts_with("peer-")
-                    || topic.starts_with(crate::peers::app_binding::PEER_CONTEXT_TOPIC_PREFIX)
-            })
-        {
-            return None;
-        }
-        let task_id = match peer_io::read_peer_identity_file(dir, "lifetime.json") {
-            peer_io::PeerFileRead::Missing => None, // peer/prepare has no supervised task record.
-            peer_io::PeerFileRead::Valid(_) => {
-                Some(crate::peers::trusted_lifetime_projection(dir, profile, slug)?.task_id)
-            }
-            peer_io::PeerFileRead::Invalid(_) => return None,
-        };
-        let workspace = PathBuf::from(peer_io::read_peer_file(
-            dir,
-            "workspace-root",
-            peer_io::PEER_FILE_READ_CAP_SMALL,
-        )?);
-        if !workspace.is_absolute() {
-            return None;
-        }
-        let stage_id = match peer_io::read_peer_control_file(dir, "checkpoint-stage-id", 64).ok()? {
-            Some(id) => uuid::Uuid::parse_str(&id).ok()?,
-            None => {
-                let guard = initialize?;
-                let id = uuid::Uuid::new_v4();
-                peer_io::write_peer_file_durable_locked(
-                    dir,
-                    "checkpoint-stage-id",
-                    &id.to_string(),
-                    guard,
-                )
-                .ok()?;
-                id
-            }
-        };
-        Some(Self {
-            slug: slug.to_owned(),
-            stage_id,
-            task_id,
-            master,
-            workspace,
-        })
-    }
-
-    pub(crate) fn capture(
-        root: &Path,
-        profile: &str,
-        session: &SessionKey,
-        caller_workspace: &Path,
-    ) -> Option<Self> {
-        let (peer_profile, slug) = crate::peers::peer_slug_and_profile(session)?;
-        if peer_profile != profile
-            || crate::peers::peer_trusted_session(profile, slug).as_ref() != Some(session)
-        {
-            return None;
-        }
-        let dir = staged_peer_dir(root, slug)?;
-        let lock = peer_io::mutation_lock(&dir);
-        let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-        let binding = Self::read(&dir, profile, slug, Some(&guard))?;
-        let cwd = match peer_io::read_peer_file(&dir, "workspace-mode", 64)?.as_str() {
-            "shared" => binding.workspace.clone(),
-            "fenced" => dir.join("wt"),
-            _ => return None,
-        };
-        (dunce::canonicalize(cwd).ok()? == dunce::canonicalize(caller_workspace).ok()?)
-            .then_some(binding)
-    }
-
-    pub(crate) fn master_has_staged_workspace(
-        &self,
-        runtime: &ServerRuntime,
-        profile: &str,
-    ) -> bool {
-        // session/open can retain the Windows verbatim prefix while peer/prepare
-        // records the DOS spelling. Both paths already passed admission checks.
-        session_workspace_root_for_profile(runtime, Some(profile), &self.master)
-            .is_some_and(|active| dunce::simplified(&active) == dunce::simplified(&self.workspace))
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn publish(
-        &self,
-        runtime: &ServerRuntime,
-        orchestrator: &InProcessAgentOrchestrator,
-        root: &Path,
-        session: &SessionKey,
-        turn: &str,
-        message: &str,
-        handoff_id: &str,
-    ) -> Result<String, String> {
-        use crate::autonomy::agent_orchestrator::PeerSendInputEnqueueOutcome;
-        if message.trim().is_empty() || message.len() > 8192 {
-            return Err("Checkpoint must contain 1..8192 UTF-8 bytes".into());
-        }
-        let (profile, slug) =
-            crate::peers::peer_slug_and_profile(session).ok_or("Caller is not a staged peer")?;
-        if slug != self.slug {
-            return Err("Caller is not the publishing peer".into());
-        }
-        let dir = staged_peer_dir(root, &self.slug).ok_or("Peer is no longer staged")?;
-        let lock = peer_io::mutation_lock(&dir);
-        let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-        let wire = crate::peers::peer_wire_registry()
-            .by_key
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        if wire.get(&crate::peers::peer_wire_key(profile, &self.slug)) != Some(session)
-            || Self::read(&dir, profile, &self.slug, None).as_ref() != Some(self)
-        {
-            return Err("Staged peer or supervisor binding changed".into());
-        }
-        if self.task_id.is_some()
-            && !crate::peers::trusted_lifetime_projection(&dir, profile, slug).is_some_and(
-                |lifetime| {
-                    lifetime.turn_id.as_deref() == Some(turn)
-                        && matches!(
-                            lifetime.phase,
-                            crate::peers::LifetimePhase::Running
-                                | crate::peers::LifetimePhase::Pending
-                        )
-                },
-            )
-        {
-            return Err("Publishing turn no longer owns the supervised peer".into());
-        }
-        let target = orchestrator.scoped_goal_key(&self.master);
-        if !self.master_has_staged_workspace(runtime, profile) {
-            return Err("Supervisor must open the staged workspace to receive this handoff".into());
-        }
-        let checkpoint = json!({"version":1, "session":session, "turn_id":turn, "message":message,
-            "handoff_id":handoff_id, "is_completion":false});
-        let envelope = json!({"publication":self, "checkpoint":checkpoint});
-        match orchestrator.enqueue_peer_checkpoint_handoff(
-            &target,
-            profile,
-            self.stage_id,
-            handoff_id,
-            envelope.to_string(),
-            || {
-                peer_io::write_peer_file_durable_locked(
-                    &dir,
-                    "checkpoint.json",
-                    &checkpoint.to_string(),
-                    &guard,
-                )
-            },
-        ) {
-            PeerSendInputEnqueueOutcome::Queued => Ok(format!(
-                "Checkpoint published. Supervisor handoff {handoff_id} queued."
-            )),
-            PeerSendInputEnqueueOutcome::Duplicate => Ok(format!(
-                "Supervisor handoff {handoff_id} was already accepted."
-            )),
-            PeerSendInputEnqueueOutcome::PersistFailed => Err(format!(
-                "Could not durably publish supervisor handoff {handoff_id}. Retry the same ID."
-            )),
-        }
-    }
 }
 
 pub(super) fn publish_peer_checkpoint(
@@ -4930,9 +4660,6 @@ pub(super) fn peer_results_ready_note(
         let Some(dir) = staged_peer_dir(peers_root, &slug) else {
             continue;
         };
-        if peer_io::peer_regular_file_exists(&dir, "workflow-run") {
-            continue;
-        }
         // Stat-first (anchored mtime): no result file means nothing to
         // announce, skip before touching any other file.
         let Some(result_mtime) = peer_io::peer_file_mtime(&dir, "result.md")
@@ -5515,11 +5242,8 @@ pub(super) fn read_owned_peer_entry(
     // Route through `staged_peer_dir`: a symlinked / unsafe slug is never
     // followed, and the `.synthesized-*` stamp files (not dirs) are skipped.
     let dir = staged_peer_dir(peers_root, &slug)?;
-    // Retired peer: neither blocks nor keeps the fleet alive. A workflow-owned
-    // peer delivers to its workflow, not to conversational master synthesis.
-    if peer_io::peer_regular_file_exists(&dir, "closed")
-        || peer_io::peer_regular_file_exists(&dir, "workflow-run")
-    {
+    // Retired peer: neither blocks nor keeps the fleet alive.
+    if peer_io::peer_regular_file_exists(&dir, "closed") {
         return None;
     }
     // After the atomic owner-before-brief write in `stage_peer`, a visible

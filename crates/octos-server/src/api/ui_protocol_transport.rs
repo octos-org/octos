@@ -58,8 +58,6 @@ use memory_profile::{auth_or_error, resolve_memory_profile_id, resolve_memory_pr
 pub(super) mod background_run_rpc;
 #[path = "ui_protocol_browser.rs"]
 mod browser_view;
-#[path = "ui_protocol_cover_workflow.rs"]
-mod cover_workflow;
 #[path = "ui_protocol_group_bindings.rs"]
 mod group_bindings;
 #[path = "ui_protocol_mcp_text.rs"]
@@ -68,23 +66,17 @@ mod mcp_text;
 mod memory_requests;
 #[path = "ui_protocol_notifications.rs"]
 mod notification_rpc;
-#[path = "ui_protocol_pptx_dispatch.rs"]
-mod pptx_dispatch;
 #[cfg(unix)]
 #[path = "ui_protocol_session_instructions.rs"]
 mod session_instructions;
 #[path = "ui_protocol_session_turn_service.rs"]
 mod session_turn_service;
-#[path = "ui_protocol_skill_workflow.rs"]
-mod skill_workflow;
 #[path = "ui_protocol_spend.rs"]
 mod spend_rpc;
 #[path = "ui_protocol_turn_connection.rs"]
 mod turn_connection;
 #[path = "ui_protocol_persistence.rs"]
 mod ui_protocol_persistence;
-#[path = "ui_protocol_workflow_activity.rs"]
-mod workflow_activity;
 #[path = "ui_protocol_workspace_team.rs"]
 mod workspace_team_rpc;
 #[path = "ui_protocol_transport/writer.rs"]

@@ -4,7 +4,6 @@ use crate::{
     spec::{Page, Spec, Text},
     string,
 };
-use anyhow::Context as _;
 use anyhow::{Result, ensure};
 use serde_json::{Value, json};
 use std::{
@@ -224,30 +223,6 @@ pub fn create(ctx: &Context, r: &Value) -> Result<Value> {
     );
     let output = ctx.path(string(r, "output")?)?;
     ensure!(!output.exists(), "use a fresh review output directory");
-    if spec.pages.len() > 1
-        && r.get("pages").is_none()
-        && r.get("page_numbers").is_none()
-        && r["all_pages"] != true
-    {
-        let batches: Vec<_> = spec
-            .pages
-            .iter()
-            .enumerate()
-            .map(|(i, page)| {
-                let mut request = r.clone();
-                request["pages"] = json!([page.id]);
-                request["output"] = json!(output.join(format!("page-{:03}", i + 1)));
-                request
-            })
-            .collect();
-        let plan = json!({"algorithm":ALGORITHM,"mode":"page_batches","pack_created":false,
-            "cycle":ctx.binding(&cycle_path)?,"batches":batches,"quality_approved":false,
-            "next":"Dispatch these page requests to the frozen independent review route. Submit each page with review_submit, then combine bound results with review_merge. No crops or observations have been generated."});
-        let path = ctx.write_json(output.join("review-plan.json"), &plan)?;
-        let mut result = plan;
-        result["report"] = ctx.binding(path)?;
-        return Ok(result);
-    }
     let qa = qa_report(ctx, &cycle)?;
     let delta = if let Some((old, _)) = &previous {
         finding_changes(&qa_report(ctx, old)?, &qa)
@@ -455,7 +430,6 @@ pub fn create(ctx: &Context, r: &Value) -> Result<Value> {
         "cycle":ctx.binding(&cycle_path)?,"pages":relations,"quality_approved":false}),
     )?;
     let mut template = crate::object_review::template(ctx, &cycle_path, &object_evidence)?;
-    crate::fidelity::attach(ctx, &mut template, &object_evidence)?;
     crate::object_review::attach_relations(ctx, &mut template, &ctx.binding(&relations_path)?)?;
     let comparisons = r["comparisons"]
         .as_str()
@@ -463,40 +437,9 @@ pub fn create(ctx: &Context, r: &Value) -> Result<Value> {
         .transpose()?
         .or_else(|| cycle.get("comparisons").cloned());
     if let Some(binding) = &comparisons {
-        crate::object_review::attach_comparisons_scoped(
-            ctx,
-            &mut template,
-            &cycle,
-            &spec,
-            binding,
-            Some(&pages),
-        )?;
+        crate::object_review::attach_comparisons(ctx, &mut template, &cycle, &spec, binding)?;
     }
     let template_path = ctx.write_json(output.join("object-review-template.json"), &template)?;
-    let signals: Vec<_> = relations
-        .iter()
-        .flat_map(|p| p["signals"].as_array().into_iter().flatten())
-        .cloned()
-        .collect();
-    let reuse = if let Some(prior) = r["previous_review"].as_str() {
-        crate::review_reuse::collect_scoped(
-            ctx,
-            &cycle_path,
-            string(r, "previous_cycle")?,
-            prior,
-            &signals,
-            Some(&pages),
-        )?
-    } else {
-        json!({})
-    };
-    let reused = |page: &Value, id: &Value| {
-        reuse["object_reviews"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .any(|o| o["page"] == *page && o["object_id"] == *id)
-    };
     // A small reading index prevents dumping the large diagnostic report into
     // model context just to discover which three images to open next.
     let mut groups = reading_groups(&view_batches);
@@ -521,74 +464,21 @@ pub fn create(ctx: &Context, r: &Value) -> Result<Value> {
             .map(|o|json!({"object_id":o["object_id"],"status":o["status"],"ink":o["ink"],"rotation":o["rotation"],
                 "surface_candidate":o["surface"],"reference_candidate":o["reference"],
                 "candidate_is_semantic_owner":false,"reference_center_relations":o["reference_center_relations"]})).collect::<Vec<_>>());
-        group["objects_requiring_review"] = json!(
-            group["objects"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter(|o| !reused(&group["page"], &o["object_id"]))
-                .collect::<Vec<_>>()
-        );
+        group["objects_requiring_review"] = group["objects"].clone();
     }
-    groups.retain(|g| {
-        g["kind"] != "object"
-            || g["objects_requiring_review"]
-                .as_array()
-                .is_some_and(|v| !v.is_empty())
-    });
-    let mut draft = template.clone();
-    draft["object_reviews"] = json!(
-        template["object_reviews"]
-            .as_array()
-            .context("feedback::create: missing required value")?
-            .iter()
-            .filter(|o| !reused(&o["page"], &o["object_id"]))
-            .collect::<Vec<_>>()
-    );
-    draft["relation_reviews"] = json!(
-        template["relation_reviews"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter(|row| !reuse["relation_reviews"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .any(|r| r["id"] == row["id"]))
-            .collect::<Vec<_>>()
-    );
-    let native_candidates = crate::review_routes::candidates(
-        &json!({"findings":selected_findings}),
-        &crate::review_routes::load_plan(ctx)?,
-    );
-    // Keep native-review IDs alongside the other editable observations. Asking
-    // the model to transcribe them from a second report loses rows and wastes
-    // calls; Rust supplies identity, never the visual decision or basis.
-    draft["measurement_reviews"] = native_candidates.clone();
-    // Model authors facts only; submit binds these immutable source receipts
-    // from object-review-template.json. Do not ask it to retranscribe hashes.
-    for row in draft["object_reviews"]
-        .as_array_mut()
-        .context("feedback::create: missing required value")?
-    {
-        if let Some(f) = row["fidelity"].as_object_mut() {
-            f.remove("evidence");
-        }
-    }
-    let draft_path = ctx.write_json(output.join("observations-template.json"), &draft)?;
+    let draft_path = ctx.write_json(output.join("observations-template.json"), &template)?;
     let index_path = ctx.write_json(output.join("view-index.json"), &json!({
         "cycle":ctx.binding(&cycle_path)?,"template":ctx.binding(&template_path)?,"review_id":template["review_id"],
-        "relations":ctx.binding(&relations_path)?,"observations_template":ctx.binding(&draft_path)?,"reused_objects":reuse["object_reviews"].as_array().map_or(0,Vec::len),
-        "native_review_candidates":native_candidates,
-        "batches":groups,"note":"Read overview and sweep views, then only objects_requiring_review. Unchanged local evidence is reused by Rust, not re-authored. Surface/reference candidates are geometric evidence, not owner decisions."}))?;
+        "relations":ctx.binding(&relations_path)?,"observations_template":ctx.binding(&draft_path)?,
+        "batches":groups,"note":"Read overview and sweep views, then objects_requiring_review. Surface/reference candidates are geometric evidence, not owner decisions."}))?;
     let report = json!({"algorithm":ALGORITHM,"cycle":ctx.binding(&cycle_path)?,
         "previous_cycle":r["previous_cycle"].as_str().map(|p|ctx.binding(p)).transpose()?,
-        "selected_pages":pages,"page_map":page_map,"coverage":coverage,"revisions":revisions,"finding_changes":delta,"artifacts":artifacts,
+        "page_map":page_map,"coverage":coverage,"revisions":revisions,"finding_changes":delta,"artifacts":artifacts,
         "finding_changes_scope":"all cycle objects; cropped page selection does not alter measurement comparison",
         "finding_summary":summary,
         "object_evidence":object_evidence,"view_batches":view_batches,"object_review_template":ctx.binding(template_path)?,
         "view_index":ctx.binding(&index_path)?,"relations":ctx.binding(&relations_path)?,"comparisons":comparisons,
-        "reuse":reuse,"observations_template":ctx.binding(draft_path)?,
+        "observations_template":ctx.binding(draft_path)?,
         "quality_approved":false,"source_modified":false,"visual_review_required":true,
         "limitations":["Crops are unresized actual pixels, not evidence the model viewed or understood them.",
             "Normalized comparison regions do not establish registration of design and blank; consult reference_alignment.",
@@ -599,7 +489,7 @@ pub fn create(ctx: &Context, r: &Value) -> Result<Value> {
         json!({"report":ctx.binding(path)?,"page_map":page_map,"pages":coverage.len(),"revision_objects":revisions.len(),"objects":object_evidence.len(),"images":artifacts.len(),
         "object_review_template":report["object_review_template"],"review_id":template["review_id"],"view_batch_count":view_batches.len(),
         "view_index":ctx.binding(index_path)?,
-        "reading_group_count":groups.len(),"reused_objects":reuse["object_reviews"].as_array().map_or(0,Vec::len),"observations_template":report["observations_template"],
+        "reading_group_count":groups.len(),"observations_template":report["observations_template"],
         "finding_summary":summary,"quality_approved":false,"next":"Read actual sweep images for all selected pages, then before/current local images. Evaluate persistent and new findings; record each defect separately. This action performs no visual review."}),
     )
 }

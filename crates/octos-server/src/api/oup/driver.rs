@@ -481,16 +481,6 @@ impl OupConnectionDispatchCtx<'_> {
 }
 
 #[allow(clippy::too_many_arguments)]
-/// Periodic recovery for continuations; ready workflow events are delivered
-/// immediately through the orchestrator's ready channel.
-pub(super) fn appui_recovery_tick() -> tokio::time::Interval {
-    let period = Duration::from_secs(2);
-    let first = tokio::time::Instant::now();
-    let mut timer = tokio::time::interval_at(first, period);
-    timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    timer
-}
-
 pub(super) async fn run_connection_housekeeping_tick(
     ws: &WsConnection,
     state: &Arc<AppState>,
@@ -516,7 +506,6 @@ pub(super) async fn run_connection_housekeeping_tick(
     }
     if drain_continuations {
         drain_appui_due_master_continuations(
-            None,
             ws,
             state,
             ledger,
@@ -1702,12 +1691,12 @@ pub(super) async fn ui_protocol_connection(
     // sends (the Pongs our binary Pings elicit included). The keepalive tick
     // below closes the connection once it goes stale.
     let mut last_inbound = std::time::Instant::now();
-    let mut workflow_ready = default_agent_orchestrator().subscribe_ready();
     let mut team_revocations = state
         .team_workspaces
         .as_ref()
         .map(|t| t.subscribe_revocations());
-    let mut appui_continuation_tick = appui_recovery_tick();
+    let mut appui_continuation_tick = tokio::time::interval(Duration::from_secs(2));
+    appui_continuation_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     // Frames the housekeeping drain lifted off the socket while an inline
     // dispatch was running. They are replayed through the per-frame path
     // below — draining must never swallow one, or its JSON-RPC id is never
@@ -1827,17 +1816,6 @@ pub(super) async fn ui_protocol_connection(
                 Some(Ok(msg)) => msg,
                 Some(Err(_)) | None => break,
             },
-            ready = workflow_ready.recv() => {
-                if let Ok((target, profile)) = ready && !connection_is_external {
-                    let wire = wire_key_from_goal_key(&target);
-                    let open: std::collections::HashSet<SessionKey> = ws.open_wire_ids().contains(&wire).then_some(wire).into_iter().collect();
-                    drain_appui_due_master_continuations(Some((target, profile)), &ws, &state, &ledger,
-                        &contracts, &active_turns, &connection_turns,
-                        connection_profile_id.or(routed_profile_id).or(session_open_profile_id.as_deref()),
-                        &open, false, features).await;
-                }
-                continue;
-            }
             }
         };
         last_inbound = std::time::Instant::now();
@@ -2225,8 +2203,8 @@ where
     let mut connection_profile_id_owned: Option<String> = None;
     let mut last_orchestration: HashMap<SessionKey, SessionOrchestrationEvent> = HashMap::new();
     let mut last_session_keepalive: Option<std::time::Instant> = None;
-    let mut workflow_ready = default_agent_orchestrator().subscribe_ready();
-    let mut appui_continuation_tick = appui_recovery_tick();
+    let mut appui_continuation_tick = tokio::time::interval(Duration::from_secs(2));
+    appui_continuation_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let failed_notify = ws.failed_notify();
     let mut writer_finished = false;
     let mut writer_exit_error: Option<eyre::Report> = None;
@@ -2268,16 +2246,6 @@ where
                         &mut last_orchestration,
                     )
                     .await;
-                    continue;
-                }
-                ready = workflow_ready.recv() => {
-                    if let Ok((target, profile)) = ready && embedded.as_ref().is_none_or(|control| control.continuations_enabled.load(Ordering::Acquire)) {
-                        let wire = wire_key_from_goal_key(&target);
-                        let open: std::collections::HashSet<SessionKey> = ws.open_wire_ids().contains(&wire).then_some(wire).into_iter().collect();
-                        drain_appui_due_master_continuations(Some((target, profile)), &ws, &state, &ledger,
-                            &contracts, &active_turns, &connection_turns, connection_profile_id_owned.as_deref(),
-                            &open, embedded.is_some(), features).await;
-                    }
                     continue;
                 }
                 writer_result = &mut writer_done_rx => {
