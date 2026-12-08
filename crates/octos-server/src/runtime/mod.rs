@@ -66,6 +66,7 @@ pub mod memory_namespace;
 pub mod profile;
 pub mod profile_env;
 pub mod profile_registry;
+pub mod remote_forge;
 pub mod remote_git;
 #[cfg(any(unix, feature = "api"))]
 pub(crate) mod resource_rules;
