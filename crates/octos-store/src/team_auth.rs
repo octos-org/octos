@@ -457,6 +457,11 @@ impl TeamStore {
                     params![email, next_rev, &id],
                 )
                 .map_err(map_sql)?;
+                tx.execute(
+                    "DELETE FROM team_grants WHERE membership_id = ?1",
+                    params![&id],
+                )
+                .map_err(map_sql)?;
                 insert_audit_tx(
                     tx,
                     &self.tenant_id,

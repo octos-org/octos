@@ -173,6 +173,34 @@ impl TeamStore {
         self.tx(|tx| insert_audit_tx(tx, tenant, now, input))
     }
 
+    pub fn record_denied_for_actor(
+        &self,
+        actor: TeamActor<'_>,
+        workspace_id: Option<&str>,
+        action: &str,
+        target_id: Option<&str>,
+        reason_kind: &str,
+    ) -> Result<String, TeamAuthError> {
+        let (now, tenant) = (now_ms(), self.tenant_id());
+        self.tx(|tx| {
+            let mid = Self::active_member(tx, tenant, actor.user_id, actor.created_ms)?
+                .map(|(id, _, _)| id);
+            insert_audit_tx(
+                tx,
+                tenant,
+                now,
+                TeamAuditInput::denied(
+                    actor.user_id,
+                    mid.as_deref(),
+                    workspace_id,
+                    action,
+                    target_id,
+                    reason_kind,
+                ),
+            )
+        })
+    }
+
     pub fn list_audit(
         &self,
         owner: TeamActor<'_>,
