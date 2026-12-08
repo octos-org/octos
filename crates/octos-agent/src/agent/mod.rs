@@ -10,6 +10,7 @@ mod compaction;
 mod detection;
 mod dispatch;
 mod execution;
+mod kernel_tools;
 mod llm_call;
 mod loop_compaction;
 mod loop_runner;
