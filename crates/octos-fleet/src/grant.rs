@@ -319,25 +319,17 @@ pub fn validate_write_path_pattern(pattern: &str) -> Result<(), GrantError> {
     if pattern.starts_with('/') {
         return reject("pattern must be workspace-relative, not absolute");
     }
-    for byte in pattern.bytes() {
-        if byte < 0x20 || byte == 0x7F {
-            return reject("pattern contains control characters");
-        }
+    if pattern.bytes().any(|b| b < 0x20 || b == 0x7F) {
+        return reject("pattern contains control characters");
     }
-    for ch in ['(', ')', '\\', '"'] {
-        if pattern.contains(ch) {
-            return reject("pattern contains sandbox-profile metacharacters ( ) \\ \"");
-        }
+    if pattern.contains(['(', ')', '\\', '"']) {
+        return reject("pattern contains sandbox-profile metacharacters ( ) \\ \"");
     }
     if pattern.contains(':') {
         return reject("pattern must not contain `:` (mount-spec / drive separator)");
     }
-    for ch in ['[', ']', '{', '}'] {
-        if pattern.contains(ch) {
-            return reject(
-                "glob classes/alternations are not supported in fs.write v1 (use * and ?)",
-            );
-        }
+    if pattern.contains(['[', ']', '{', '}']) {
+        return reject("glob classes/alternations are not supported in fs.write v1 (use * and ?)");
     }
     if pattern.contains("**") {
         return reject("recursive `**` globs are not supported in fs.write v1");

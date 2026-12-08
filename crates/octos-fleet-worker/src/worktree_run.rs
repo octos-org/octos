@@ -107,8 +107,9 @@ use octos_fleet::{
 use sha2::{Digest, Sha256};
 
 use crate::worker::{
-    AttemptDisposition, WorktreeContext, populate_worktree, run_sandboxed_git,
-    sandboxed_git_command,
+    AttemptDisposition, WorktreeContext, populate_worktree, rejected_verdict,
+    remove_checkout_async, run_sandboxed_git, sandboxed_git_command, terminated_verdict,
+    wait_with_kill,
 };
 use crate::{AgentFactory, SandboxGrant};
 
@@ -146,22 +147,20 @@ pub(crate) enum Admission {
 }
 
 impl Admission {
-    fn terminated(reason: String) -> Self {
-        let (verdict, error) = terminated(reason);
+    fn settled(pair: (AcceptanceVerdict, Option<String>)) -> Self {
         Self::Settled {
-            verdict,
-            error,
+            verdict: pair.0,
+            error: pair.1,
             output: String::new(),
         }
     }
 
+    fn terminated(reason: String) -> Self {
+        Self::settled(terminated_verdict(reason))
+    }
+
     fn rejected(reason: String) -> Self {
-        let (verdict, error) = rejected(reason);
-        Self::Settled {
-            verdict,
-            error,
-            output: String::new(),
-        }
+        Self::settled(rejected_verdict(reason))
     }
 }
 
@@ -416,13 +415,7 @@ impl<C: Fn() -> u64> WorktreeRun<'_, C> {
     /// repository. From here on that process and this attempt share no working
     /// directory.
     async fn retire(&self, dead: &Path) {
-        let repo_root = self.worktree.repo_root.clone();
-        let work_root = self.worktree.work_root.clone();
-        let retired = dead.to_path_buf();
-        let _ = tokio::task::spawn_blocking(move || {
-            octos_runtime_support::remove_checkout_keep_branch(&repo_root, &work_root, &retired);
-        })
-        .await;
+        self.remove_clean(dead.to_path_buf()).await;
         if dead.exists() {
             // Something is still creating files there. The directory is
             // unregistered (git does not work in it) and nothing reads it
@@ -562,7 +555,7 @@ impl<C: Fn() -> u64> WorktreeRun<'_, C> {
             {
                 Ok(snapshot) => snapshot,
                 Err(err) => {
-                    return Ok(terminated(format!(
+                    return Ok(terminated_verdict(format!(
                         "could not commit the worktree for verification: {err:#}"
                     )));
                 }
@@ -571,19 +564,21 @@ impl<C: Fn() -> u64> WorktreeRun<'_, C> {
 
         for run in 0..=MAX_VERIFICATION_RUNS {
             if budget.is_zero() {
-                return Ok(terminated("acceptance deadline exceeded".to_string()));
+                return Ok(terminated_verdict(
+                    "acceptance deadline exceeded".to_string(),
+                ));
             }
             let started = Instant::now();
             let committed = run_sandboxed_git(self.sandbox, self.checkout, &snapshot, budget).await;
             budget = budget.saturating_sub(started.elapsed());
             if let Err(err) = committed {
-                return Ok(terminated(format!(
+                return Ok(terminated_verdict(format!(
                     "could not commit the worktree for verification: {err}"
                 )));
             }
             let (commit, tree) = match self.head().await {
                 Ok(head) => head,
-                Err(reason) => return Ok(terminated(reason)),
+                Err(reason) => return Ok(terminated_verdict(reason)),
             };
 
             if let Some((tested_tree, evidence)) = &verified {
@@ -600,7 +595,7 @@ impl<C: Fn() -> u64> WorktreeRun<'_, C> {
                 break;
             }
             if tree == base.base_tree {
-                return Ok(rejected(format!(
+                return Ok(rejected_verdict(format!(
                     "no changes relative to base revision {} for task {} — there is no patch to \
                      verify or deliver",
                     base.base_commit, self.task_id
@@ -609,12 +604,12 @@ impl<C: Fn() -> u64> WorktreeRun<'_, C> {
 
             match self.check_criteria(&commit, &tree, &mut budget).await? {
                 Criteria::Passed(evidence) => verified = Some((tree, evidence)),
-                Criteria::Rejected(reason) => return Ok(rejected(reason)),
-                Criteria::Terminated(reason) => return Ok(terminated(reason)),
+                Criteria::Rejected(reason) => return Ok(rejected_verdict(reason)),
+                Criteria::Terminated(reason) => return Ok(terminated_verdict(reason)),
             }
         }
 
-        Ok(rejected(format!(
+        Ok(rejected_verdict(format!(
             "the worktree kept changing while it was being verified; no receipt can be bound to \
              the commit that would be delivered for task {}",
             self.task_id
@@ -892,11 +887,11 @@ impl<C: Fn() -> u64> WorktreeRun<'_, C> {
     /// Remove a clean checkout directory. Best-effort: one that is left behind
     /// is removed when the task is next dispatched.
     async fn remove_clean(&self, dir: PathBuf) {
-        let repo_root = self.worktree.repo_root.clone();
-        let work_root = self.worktree.work_root.clone();
-        let _ = tokio::task::spawn_blocking(move || {
-            octos_runtime_support::remove_checkout_keep_branch(&repo_root, &work_root, &dir);
-        })
+        remove_checkout_async(
+            self.worktree.repo_root.clone(),
+            self.worktree.work_root.clone(),
+            dir,
+        )
         .await;
     }
 
@@ -994,24 +989,6 @@ fn failure(request: &VerificationRequest, receipt: &VerificationRecord) -> Strin
     )
 }
 
-fn rejected(reason: String) -> (AcceptanceVerdict, Option<String>) {
-    (
-        AcceptanceVerdict::Rejected {
-            reason: reason.clone(),
-        },
-        Some(reason),
-    )
-}
-
-fn terminated(reason: String) -> (AcceptanceVerdict, Option<String>) {
-    (
-        AcceptanceVerdict::Terminated {
-            reason: reason.clone(),
-        },
-        Some(reason),
-    )
-}
-
 /// What an acceptance command produced.
 struct CommandOutput {
     /// The exit code; `None` when a signal ended the process.
@@ -1051,7 +1028,7 @@ async fn run_command(
     }
     let quoted = cmd
         .split_whitespace()
-        .map(posix_quote)
+        .map(octos_runtime_support::sh_single_quote)
         .collect::<Vec<_>>()
         .join(" ");
     if quoted.is_empty() {
@@ -1072,18 +1049,13 @@ async fn run_command(
         .spawn()
         .map_err(|err| CommandFailure::CannotRun(format!("failed to spawn: {err}")))?;
     let pid = child.id();
-    match tokio::time::timeout(budget, child.wait_with_output()).await {
-        Ok(Ok(output)) => Ok(CommandOutput {
+    match wait_with_kill(pid, budget, child.wait_with_output()).await {
+        Some(Ok(output)) => Ok(CommandOutput {
             exit_status: output.status.code(),
             sha256: output_digest(&output.stdout, &output.stderr),
         }),
-        Ok(Err(err)) => Err(CommandFailure::CannotRun(format!("wait failed: {err}"))),
-        Err(_elapsed) => {
-            if let Some(pid) = pid {
-                octos_agent::kill_child_process(pid).await;
-            }
-            Err(CommandFailure::TimedOut)
-        }
+        Some(Err(err)) => Err(CommandFailure::CannotRun(format!("wait failed: {err}"))),
+        None => Err(CommandFailure::TimedOut),
     }
 }
 
@@ -1096,20 +1068,4 @@ fn output_digest(stdout: &[u8], stderr: &[u8]) -> String {
     hasher.update(stdout);
     hasher.update(stderr);
     format!("{:x}", hasher.finalize())
-}
-
-/// Single-quote `token` for a POSIX `sh -c` command line, so no character in
-/// it is interpreted by the shell.
-fn posix_quote(token: &str) -> String {
-    let mut out = String::with_capacity(token.len() + 2);
-    out.push('\'');
-    for ch in token.chars() {
-        if ch == '\'' {
-            out.push_str("'\\''");
-        } else {
-            out.push(ch);
-        }
-    }
-    out.push('\'');
-    out
 }
