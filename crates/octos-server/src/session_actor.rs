@@ -6084,16 +6084,14 @@ impl SessionActor {
         // The forwarder owns its own broadcast receiver, debounce state,
         // and a clone of `out_tx`; the actor itself drops out at shutdown
         // and the forwarder follows when its receiver closes.
-        let failover_forwarder = self.adaptive_router.as_ref().map(|router| {
-            tokio::spawn(forward_router_failovers(
-                router.subscribe_failover(),
-                self.out_tx.clone(),
-                self.session_key.clone(),
-                self.channel.clone(),
-                self.chat_id.clone(),
-                self.data_dir.clone(),
-            ))
-        });
+        let failover_forwarder = tokio::spawn(forward_router_failovers(
+            octos_llm::subscribe_failover_events(),
+            self.out_tx.clone(),
+            self.session_key.clone(),
+            self.channel.clone(),
+            self.chat_id.clone(),
+            self.data_dir.clone(),
+        ));
         self.startup_complete.store(true, Ordering::Release);
         let idle_sleep = tokio::time::sleep(self.idle_timeout);
         tokio::pin!(idle_sleep);
@@ -6346,9 +6344,7 @@ impl SessionActor {
         // the actor. The task exits naturally once `out_tx` is dropped
         // (every send returns Err and we break the loop), but we abort
         // proactively to release the broadcast subscription immediately.
-        if let Some(handle) = failover_forwarder {
-            handle.abort();
-        }
+        failover_forwarder.abort();
 
         debug!(session = %self.session_key, "actor exiting");
     }
