@@ -115,7 +115,9 @@ impl Agent {
                 for message in pending.drain(..) {
                     self.append(session, out, message);
                 }
-                let compacted = self.compaction.run(&*self.provider, session, &specs);
+                let compacted = self
+                    .compaction
+                    .run(&*self.provider, session, &specs, cancel);
                 if let Some(compacted) = compacted.await? {
                     add_usage(&mut out.usage, &compacted.usage);
                     self.emit(Event::Compacted {

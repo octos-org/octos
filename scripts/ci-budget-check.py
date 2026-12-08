@@ -47,7 +47,7 @@ for name in os.listdir(".github/workflows"):
 # The kernel stays small, depends on nothing above it and knows no product feature.
 KERNEL = "crates/octos-kernel"
 if os.path.isdir(KERNEL):
-    deps = set(re.findall(r"^(octos-[\w-]+)\s*=", open(f"{KERNEL}/Cargo.toml").read(), re.M))
+    deps = set(re.findall(r"^(?:\[[\w-]*dependencies\.)?(octos-[\w-]+)\]?\s*(?:=|$)", open(f"{KERNEL}/Cargo.toml").read(), re.M))
     if deps - {"octos-core", "octos-llm"}:
         errors.append(f"{KERNEL} may depend on octos-core and octos-llm only; found {sorted(deps)}")
     for below in ("octos-core", "octos-llm"):

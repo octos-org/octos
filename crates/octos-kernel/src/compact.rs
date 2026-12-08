@@ -3,8 +3,10 @@
 
 use eyre::{Result, eyre};
 use octos_core::{Message, MessageRole};
-use octos_llm::context::estimate_message_tokens;
+use octos_llm::context::{estimate_message_tokens, estimate_tokens};
 use octos_llm::{ChatConfig, LlmProvider, TokenUsage, ToolSpec};
+
+use crate::CancellationToken;
 
 const SUMMARY_SYSTEM: &str = "You summarize a conversation between a user and an AI agent so the \
 agent can continue the work without the original messages. Write a structured summary covering: \
@@ -45,11 +47,16 @@ pub(crate) struct Compacted {
 
 impl Compaction {
     /// Compact `session` in place when the next request would exceed the budget.
+    ///
+    /// Nothing is compacted when no cut point exists, for example when the
+    /// newest tool result alone exceeds the budget: bounding tool output is the
+    /// tool's job, and the request that follows may then be too long.
     pub(crate) async fn run(
         &self,
         provider: &dyn LlmProvider,
         session: &mut Vec<Message>,
         tools: &[ToolSpec],
+        cancel: &CancellationToken,
     ) -> Result<Option<Compacted>> {
         let limit = self.context_tokens.saturating_sub(self.reserve_tokens);
         let tokens_before = provider.estimate_request_tokens(session, tools);
@@ -63,13 +70,18 @@ impl Compaction {
         let Some(cut) = self.cut_point(session, head) else {
             return Ok(None);
         };
-        let transcript = transcript(&session[head..cut], limit as usize * 3);
+        // The summary request has to fit the same budget as any other request.
+        let transcript = transcript(&session[head..cut], limit.saturating_sub(1_000));
         let config = ChatConfig {
             max_tokens: Some(self.reserve_tokens),
             ..ChatConfig::default()
         };
         let request = [Message::system(SUMMARY_SYSTEM), Message::user(transcript)];
-        let response = provider.chat(&request, &[], &config).await?;
+        let response = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Ok(None),
+            response = provider.chat(&request, &[], &config) => response?,
+        };
         let summary = response.content.unwrap_or_default();
         if summary.trim().is_empty() {
             return Err(eyre!(
@@ -102,24 +114,26 @@ impl Compaction {
     }
 }
 
-/// Plain-text rendering of `messages` for the summarizer, at most `max_chars`
-/// long; when it is longer the oldest part is dropped.
-fn transcript(messages: &[Message], max_chars: usize) -> String {
-    let mut text = String::new();
-    for message in messages {
-        text.push_str(&format!("[{}]\n", message.role.as_str()));
-        text.push_str(&clip(&message.content));
+/// Plain-text rendering of `messages` for the summarizer, at most
+/// `max_tokens` long; when it is longer the oldest messages are dropped. The
+/// newest message is always kept.
+fn transcript(messages: &[Message], max_tokens: u32) -> String {
+    let mut parts = Vec::with_capacity(messages.len());
+    let mut tokens = 0u32;
+    for message in messages.iter().rev() {
+        let mut part = format!("[{}]\n{}", message.role.as_str(), clip(&message.content));
         for call in message.tool_calls.iter().flatten() {
             let arguments = call.arguments.to_string();
-            text.push_str(&format!("\n-> {}({})", call.name, clip(&arguments)));
+            part.push_str(&format!("\n-> {}({})", call.name, clip(&arguments)));
         }
-        text.push_str("\n\n");
+        tokens = tokens.saturating_add(estimate_tokens(&part));
+        if tokens > max_tokens && !parts.is_empty() {
+            break;
+        }
+        parts.push(part);
     }
-    let total = text.chars().count();
-    if total > max_chars {
-        text = text.chars().skip(total - max_chars).collect();
-    }
-    text
+    parts.reverse();
+    parts.join("\n\n")
 }
 
 fn clip(text: &str) -> String {
