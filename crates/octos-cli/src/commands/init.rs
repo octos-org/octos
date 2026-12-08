@@ -632,6 +632,7 @@ fn write_init_files(
     config: Value,
     api_key_env: String,
     interactive: bool,
+    seed_profile_dir: Option<PathBuf>,
 ) -> Result<()> {
     // Create directory
     std::fs::create_dir_all(&config_dir)
@@ -722,9 +723,163 @@ fn write_init_files(
         }
     }
 
+    if let Some(state_dir) = seed_profile_dir.as_deref() {
+        seed_init_profile(state_dir, &config, &api_key_env)?;
+    }
+
     println!();
     println!("{}", "Ready! Run 'octos chat' to start.".green().bold());
 
+    Ok(())
+}
+
+/// Seed or update the server's default profile in `ProfileStore` + `UserStore`
+/// from the `octos init` config so `octos serve` and Web `launch/resolve`
+/// recognize the server-side setup without requiring a separate onboarding pass
+/// (N190 / T-1249).
+fn seed_init_profile(state_dir: &std::path::Path, config: &Value, api_key_env: &str) -> Result<()> {
+    let Some(provider) = config
+        .get("provider")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return Ok(());
+    };
+    let Some(model) = config
+        .get("model")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return Ok(());
+    };
+    let base_url = config
+        .get("base_url")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let api_type = config
+        .get("api_type")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+
+    let profile_store = crate::profiles::ProfileStore::open_unified(state_dir)
+        .wrap_err("failed to open profile store during octos init")?;
+    let user_store = crate::user_store::UserStore::open(state_dir)
+        .wrap_err("failed to open user store during octos init")?;
+
+    let profile_id = profile_store
+        .default_profile()
+        .filter(|id| {
+            profile_store
+                .get(id)
+                .ok()
+                .flatten()
+                .is_some_and(|p| p.parent_id.is_none())
+        })
+        .unwrap_or_else(|| "default".to_owned());
+
+    let selection = crate::profiles::LlmModelSelectionConfig {
+        family_id: Some(provider.to_owned()),
+        model_id: Some(model.to_owned()),
+        route: Some(crate::profiles::LlmRouteConfig {
+            route_id: Some(provider.to_owned()),
+            label: None,
+            base_url,
+            api_key_env: (!api_key_env.trim().is_empty()).then(|| api_key_env.trim().to_owned()),
+            api_type,
+        }),
+        ..Default::default()
+    };
+
+    let now = chrono::Utc::now();
+    let mut profile = match profile_store.get(&profile_id)? {
+        Some(existing) => existing,
+        None => {
+            let mut profile_config = crate::profiles::ProfileConfig::default();
+            profile_config.sandbox.docker.image = "node:22-bookworm".to_owned();
+            crate::profiles::UserProfile {
+                id: profile_id.clone(),
+                name: "Default".to_owned(),
+                public_subdomain: None,
+                enabled: true,
+                data_dir: None,
+                parent_id: None,
+                config: profile_config,
+                created_at: now,
+                updated_at: now,
+            }
+        }
+    };
+    profile.enabled = true;
+    profile.updated_at = now;
+    let api_key_env_trimmed = api_key_env.trim();
+    if !api_key_env_trimmed.is_empty() {
+        let auth_home = crate::config_context::resolve_config_context(None).auth_home;
+        let resolved_key = std::env::var(api_key_env_trimmed)
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .or_else(|| {
+                crate::auth::AuthStore::at(&auth_home)
+                    .ok()
+                    .and_then(|store| store.get(provider).cloned())
+                    .filter(|cred| !cred.is_expired() && !cred.access_token.trim().is_empty())
+                    .map(|cred| cred.access_token)
+            });
+        if let Some(secret) = resolved_key
+            && crate::auth::keychain::is_available()
+        {
+            let account = crate::auth::keychain::scoped_account(api_key_env_trimmed, &profile_id);
+            crate::auth::keychain::set_secret(&account, secret.trim())
+                .wrap_err("failed to store profile credential during octos init")?;
+            profile.config.env_vars.insert(
+                api_key_env_trimmed.to_owned(),
+                crate::auth::keychain::marker_for(&account),
+            );
+        }
+    }
+    match profile.config.llm.as_mut() {
+        Some(llm) => llm.primary = Some(selection),
+        None => {
+            profile.config.llm = Some(crate::profiles::LlmProfileConfig {
+                primary: Some(selection),
+                fallbacks: Vec::new(),
+            });
+        }
+    }
+    profile_store
+        .save(&profile)
+        .wrap_err("failed to save default profile during octos init")?;
+
+    if user_store.get(&profile_id)?.is_none() {
+        let user = crate::user_store::User {
+            id: profile_id.clone(),
+            email: format!("{profile_id}@solo.local"),
+            name: profile.name.clone(),
+            role: crate::user_store::UserRole::Admin,
+            created_at: now,
+            last_login_at: None,
+        };
+        user_store
+            .save(&user)
+            .wrap_err("failed to save default admin user during octos init")?;
+    }
+    if profile_store.default_profile().is_none() {
+        profile_store
+            .set_default_profile(&profile_id)
+            .wrap_err("failed to set default profile during octos init")?;
+    }
+    println!(
+        "{} profile '{}' ({}/{})",
+        "Configured:".green(),
+        profile_id,
+        provider,
+        model
+    );
     Ok(())
 }
 
@@ -899,11 +1054,11 @@ impl Executable for InitCommand {
         //                    set; the state dir for an explicit OCTOS_HOME /
         //                    --data-dir; else the XDG default for a default
         //                    install).
-        let config_dir = match self.cwd {
-            Some(cwd) => cwd.join(".octos"),
+        let (config_dir, seed_profile_dir) = match self.cwd {
+            Some(cwd) => (cwd.join(".octos"), None),
             None => {
                 let ctx = super::resolve_command_context(None)?;
-                ctx.config_home
+                (ctx.config_home, Some(ctx.data_dir))
             }
         };
         let config_path = config_dir.join("config.json");
@@ -947,6 +1102,7 @@ impl Executable for InitCommand {
                 custom.to_json(),
                 api_key_env,
                 false,
+                seed_profile_dir,
             );
         }
 
@@ -1010,6 +1166,7 @@ impl Executable for InitCommand {
                             custom.to_json(),
                             api_key_env,
                             true,
+                            seed_profile_dir,
                         );
                     }
                     _ => {
@@ -1100,7 +1257,14 @@ impl Executable for InitCommand {
 
         // `--defaults` is documented to skip interactive prompts — the
         // credential-capture offer must not block on a read there.
-        write_init_files(config_dir, config_path, config, api_key_env, !self.defaults)
+        write_init_files(
+            config_dir,
+            config_path,
+            config,
+            api_key_env,
+            !self.defaults,
+            seed_profile_dir,
+        )
     }
 }
 

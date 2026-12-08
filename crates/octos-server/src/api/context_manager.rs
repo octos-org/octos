@@ -279,7 +279,7 @@ pub(crate) struct ContextSourceRecord {
 /// authority. These values are deliberately not rendered into the System
 /// message: a peer/monitor payload is data, while an active-goal snapshot is
 /// user-owned state whose counters can change every turn.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum ContextEventKind {
     GoalSnapshot,
@@ -557,12 +557,13 @@ pub(crate) enum ContextCompactionBudgetOutcome {
 pub(crate) struct CompactContextPolicy {
     pub(crate) policy_id: String,
     pub(crate) trigger: String,
-    /// Legacy item-count retention. Used only when `keep_recent_tokens` is
-    /// absent so old callers/tests and v1 behavior remain load-compatible.
+    /// Legacy item-count retention, kept so stored policies and retry
+    /// candidates still load; retention is by semantic blocks.
     pub(crate) keep_recent_items: usize,
-    /// Semantic compaction target for the raw retained tail. When present,
-    /// selection keeps complete semantic blocks and always preserves the
-    /// newest user turn plus everything after it.
+    /// Token target for the raw retained tail (default
+    /// `octos_agent::compaction::KEEP_RECENT_TOKENS`). Selection keeps
+    /// complete semantic blocks and always preserves the newest user turn
+    /// plus everything after it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) keep_recent_tokens: Option<usize>,
     /// Hard target for the complete installed projection (summary + retained
@@ -1069,6 +1070,30 @@ fn context_event_semantic_content(event_kind: ContextEventKind, content: &str) -
         }
         _ => content.to_owned(),
     }
+}
+
+/// Memory snapshot and peer-team index rows replace earlier same-label rows. The re-nudged
+/// incremental `peer-results-ready`/`peer-input-rejected` never: a repeat is a new event.
+fn is_full_snapshot_event(event_kind: ContextEventKind, label: &str) -> bool {
+    event_kind == ContextEventKind::MemoryUpdate
+        || (event_kind == ContextEventKind::PeerResultsReady && label == "workspace-peer-team")
+}
+
+/// Full-snapshot rows superseded by a newer row of the same kind and label.
+fn superseded_snapshot_ids(items: &[TranscriptItem]) -> HashSet<TranscriptItemId> {
+    let mut newest_seen = HashSet::new();
+    let mut superseded = HashSet::new();
+    for item in items.iter().rev() {
+        if let TranscriptItemKind::ContextEvent {
+            event_kind, label, ..
+        } = &item.kind
+            && is_full_snapshot_event(*event_kind, label)
+            && !newest_seen.insert((*event_kind, label.as_str()))
+        {
+            superseded.insert(item.id.clone());
+        }
+    }
+    superseded
 }
 
 /// Keep the latest revision of semantically unchanged goal state in the
@@ -1698,7 +1723,6 @@ impl ContextManager {
     /// failed or infeasible pass could not. Long tool-heavy turns append
     /// pinned rows on every iteration; that changes the projection hash but
     /// not the compactable prefix.
-    #[cfg(feature = "api")]
     pub(crate) fn should_retry_compaction(&self, policy: &CompactContextPolicy) -> bool {
         let candidate = self.compaction_candidate(policy);
         !self
@@ -2141,6 +2165,8 @@ impl ContextManager {
     ) -> Option<TranscriptItemId> {
         let label = label.into();
         let content = content.into();
+        let incremental = event_kind == ContextEventKind::PeerResultsReady
+            && !is_full_snapshot_event(event_kind, &label);
         if let Some((existing_label, existing_content)) = self.items.iter().rev().find_map(|item| {
             let TranscriptItemKind::ContextEvent {
                 event_kind: existing_kind,
@@ -2150,10 +2176,11 @@ impl ContextManager {
             else {
                 return None;
             };
-            (*existing_kind == event_kind)
+            (*existing_kind == event_kind
+                && (!is_full_snapshot_event(event_kind, &label) || *existing_label == label))
                 .then_some((existing_label.as_str(), existing_content.as_str()))
         }) {
-            if existing_label == label && existing_content == content {
+            if existing_label == label && existing_content == content && !incremental {
                 return None;
             }
         }
@@ -2733,14 +2760,17 @@ impl ContextManager {
                 TranscriptItemSource::SessionLog,
                 source_ref.clone(),
             )),
-            MessageRole::User => ids.push(self.record_item_with_source_ref(
-                TranscriptItemKind::UserInput {
-                    content: message.content.clone(),
-                    media: message.media.clone(),
-                },
-                TranscriptItemSource::SessionLog,
-                source_ref.clone(),
-            )),
+            MessageRole::User => ids.push(
+                self.record_item_with_source_ref(
+                    TranscriptItemKind::UserInput {
+                        content: octos_core::secret_redaction::redact_user_input(&message.content)
+                            .into_owned(),
+                        media: message.media.clone(),
+                    },
+                    TranscriptItemSource::SessionLog,
+                    source_ref.clone(),
+                ),
+            ),
             MessageRole::Assistant => {
                 if let Some(reasoning) = message.reasoning_content.as_ref() {
                     ids.push(self.record_item_with_source_ref_and_group(
@@ -3188,6 +3218,10 @@ impl ContextManager {
         let trigger = policy.trigger.clone();
         let (mut retained, retained_item_ids, dropped_item_ids) =
             self.compaction_replacement_items(&policy);
+        let summary = match self.split_user_index(&dropped_item_ids.iter().cloned().collect()) {
+            Some(_) => format!("{INTRA_TURN_SUMMARY_NOTE}\n\n{summary}"),
+            None => summary,
+        };
         let candidate = compaction_candidate_for(&policy, &dropped_item_ids);
         let summary_item_id = TranscriptItemId::new(format!("ctxitem_{:06}", self.next_item_seq));
         let recorded_at_ms = Utc::now().timestamp_millis();
@@ -3393,7 +3427,40 @@ impl ContextManager {
     /// Build the exact, disjoint message set a compactor is allowed to
     /// summarize under `policy`. The retained tail is excluded before prompt
     /// projection, preventing `summary(A+B) + raw(B)` overlap.
-    #[cfg(feature = "api")]
+    /// One automatic extractive pass (the gateway paths): skip a candidate an
+    /// earlier pass found unworkable, record a failed pass when nothing closed
+    /// is safe to summarize, else summarize only the rows the pass drops.
+    pub(crate) fn auto_compact_extractive(
+        &mut self,
+        policy: CompactContextPolicy,
+        prompt_policy: &PromptBuildPolicy,
+        summary_budget: u32,
+    ) -> Option<ContextCompactionRecord> {
+        if !self.should_retry_compaction(&policy) {
+            return None;
+        }
+        let input = self.compaction_input(&policy, prompt_policy);
+        Some(if input.messages.is_empty() {
+            self.record_failed_compaction(policy, "no closed semantic prefix is safe to compact")
+        } else {
+            let summary = input.compact_summary(summary_budget);
+            self.compact_context(summary, policy)
+        })
+    }
+
+    /// Index of the newest user request when `dropped` holds rows after it:
+    /// a cut inside the newest turn.
+    fn split_user_index(&self, dropped: &HashSet<TranscriptItemId>) -> Option<usize> {
+        self.items
+            .iter()
+            .rposition(|item| matches!(item.kind, TranscriptItemKind::UserInput { .. }))
+            .filter(|user| {
+                self.items[user + 1..]
+                    .iter()
+                    .any(|item| dropped.contains(&item.id))
+            })
+    }
+
     pub(crate) fn compaction_input(
         &self,
         policy: &CompactContextPolicy,
@@ -3403,11 +3470,19 @@ impl ContextManager {
         let dropped_item_ids = dropped_item_ids.into_iter().collect::<HashSet<_>>();
         let mut probe = ContextManager::new(self.session_id.clone(), self.thread_id.clone())
             .with_tool_output_policy(self.tool_output_policy.clone());
+        // Stale superseded snapshots are not history (no summary of only them).
+        let superseded = superseded_snapshot_ids(&self.items);
+        // A mid-turn cut's summary still sees the request (which stays raw).
+        let split_user = self.split_user_index(&dropped_item_ids);
         probe.items = self
             .items
             .iter()
-            .filter(|item| dropped_item_ids.contains(&item.id))
-            .cloned()
+            .enumerate()
+            .filter(|(index, item)| {
+                (dropped_item_ids.contains(&item.id) && !superseded.contains(&item.id))
+                    || Some(*index) == split_user
+            })
+            .map(|(_, item)| item.clone())
             .collect();
         for item in &mut probe.items {
             let TranscriptItemKind::ToolOutput { envelope } = &mut item.kind else {
@@ -3437,7 +3512,6 @@ impl ContextManager {
         probe.for_prompt(prompt_policy)
     }
 
-    #[cfg(feature = "api")]
     pub(crate) fn record_failed_compaction(
         &mut self,
         policy: CompactContextPolicy,
@@ -3947,6 +4021,11 @@ impl ContextManager {
         ))
     }
 
+    /// Retain complete semantic blocks: system instructions (when the policy
+    /// preserves them), the newest user request with everything after it, and
+    /// older closed blocks backwards while they fit in `keep_recent_tokens`
+    /// (default [`octos_agent::compaction::KEEP_RECENT_TOKENS`]). Returns the
+    /// retained items, their ids in projection order, and the dropped ids.
     fn compaction_replacement_items(
         &self,
         policy: &CompactContextPolicy,
@@ -3955,84 +4034,16 @@ impl ContextManager {
         Vec<TranscriptItemId>,
         Vec<TranscriptItemId>,
     ) {
-        if let Some(keep_recent_tokens) = policy.keep_recent_tokens {
-            return self.semantic_compaction_replacement_items(policy, keep_recent_tokens);
-        }
-
-        self.legacy_compaction_replacement_items(policy)
+        self.semantic_compaction_replacement_items(
+            policy,
+            policy
+                .keep_recent_tokens
+                .unwrap_or(octos_agent::compaction::KEEP_RECENT_TOKENS),
+        )
     }
 
-    fn legacy_compaction_replacement_items(
-        &self,
-        policy: &CompactContextPolicy,
-    ) -> (
-        Vec<TranscriptItem>,
-        Vec<TranscriptItemId>,
-        Vec<TranscriptItemId>,
-    ) {
-        let mut retained = Vec::new();
-        let mut retained_ids = HashSet::new();
-        if policy.preserve_system_instructions {
-            for item in self
-                .items
-                .iter()
-                .filter(|item| matches!(item.kind, TranscriptItemKind::SystemInstruction { .. }))
-            {
-                retained_ids.insert(item.id.clone());
-                retained.push(item.clone());
-            }
-        }
-
-        let mut recent_start = self.items.len().saturating_sub(policy.keep_recent_items);
-        if policy.include_reasoning_in_budget {
-            // Legacy item retention must not leave half of an assistant
-            // message behind. Expand the cut to its complete semantic block.
-            let retained_tail: HashSet<_> = self
-                .items
-                .iter()
-                .skip(recent_start)
-                .map(|item| &item.id)
-                .collect();
-            for block in self.semantic_blocks() {
-                if block.item_ids.iter().any(|id| retained_tail.contains(id)) {
-                    if let Some(start) = self
-                        .items
-                        .iter()
-                        .position(|item| block.item_ids.contains(&item.id))
-                    {
-                        recent_start = recent_start.min(start);
-                    }
-                }
-            }
-        }
-        for item in self.items.iter().skip(recent_start) {
-            if retained_ids.insert(item.id.clone()) {
-                retained.push(item.clone());
-            }
-        }
-
-        let retained_item_ids = retained
-            .iter()
-            .map(|item| item.id.clone())
-            .collect::<Vec<_>>();
-        let dropped_item_ids = self
-            .items
-            .iter()
-            .filter(|item| !retained_ids.contains(&item.id))
-            .map(|item| item.id.clone())
-            .collect::<Vec<_>>();
-        (retained, retained_item_ids, dropped_item_ids)
-    }
-
-    fn semantic_compaction_replacement_items(
-        &self,
-        policy: &CompactContextPolicy,
-        keep_recent_tokens: usize,
-    ) -> (
-        Vec<TranscriptItem>,
-        Vec<TranscriptItemId>,
-        Vec<TranscriptItemId>,
-    ) {
+    /// Semantic blocks with reasoning counted when the policy budgets it.
+    fn compaction_blocks(&self, policy: &CompactContextPolicy) -> Vec<SemanticBlock> {
         let mut blocks = self.semantic_blocks();
         if policy.include_reasoning_in_budget {
             let reasoning_tokens: HashMap<_, _> = self
@@ -4048,23 +4059,21 @@ impl ContextManager {
                     .sum::<usize>();
             }
         }
-        let mut retained_block_ids = HashSet::new();
-        let latest_user = blocks
-            .iter()
-            .rposition(|block| block.kind == SemanticBlockKind::UserTurn);
-        let first_open_block = blocks.iter().position(|block| !block.closed);
+        blocks
+    }
 
-        // The newest user request and all work after it remain raw even when
-        // that tail alone exceeds the target. With no user block (e.g. a
-        // synthetic/background context), retain at least the newest block. An
-        // open tool interaction moves the mandatory boundary earlier because
-        // it is never legal summary input.
-        let mandatory_tail_start = match (latest_user, first_open_block) {
-            (Some(user), Some(open)) => user.min(open),
-            (Some(user), None) => user,
-            (None, Some(open)) => open,
-            (None, None) => blocks.len().saturating_sub(1),
-        };
+    fn semantic_compaction_replacement_items(
+        &self,
+        policy: &CompactContextPolicy,
+        keep_recent_tokens: usize,
+    ) -> (
+        Vec<TranscriptItem>,
+        Vec<TranscriptItemId>,
+        Vec<TranscriptItemId>,
+    ) {
+        let blocks = self.compaction_blocks(policy);
+        let mut retained_block_ids = HashSet::new();
+        let (split_user, mandatory_tail_start) = compaction_raw_tail(&blocks, keep_recent_tokens);
         let mut retained_tokens = 0usize;
         if policy.preserve_system_instructions {
             for block in blocks
@@ -4076,7 +4085,11 @@ impl ContextManager {
                 }
             }
         }
-        for block in blocks.iter().skip(mandatory_tail_start) {
+        for block in split_user
+            .map(|user| &blocks[user])
+            .into_iter()
+            .chain(blocks.iter().skip(mandatory_tail_start))
+        {
             if retained_block_ids.insert(block.id.clone()) {
                 retained_tokens = retained_tokens.saturating_add(block.estimated_tokens);
             }
@@ -4086,7 +4099,12 @@ impl ContextManager {
         // does not fit, the cut is fixed there: skipping it to retain an even
         // older block would make the retained history non-contiguous and would
         // not correspond to a surviving prefix boundary.
-        let mut cursor = mandatory_tail_start;
+        // A cut inside the newest turn already summarizes everything older.
+        let mut cursor = if split_user.is_some() {
+            0
+        } else {
+            mandatory_tail_start
+        };
         while cursor > 0 {
             cursor -= 1;
             let block = &blocks[cursor];
@@ -4114,10 +4132,13 @@ impl ContextManager {
             .filter(|block| retained_block_ids.contains(&block.id))
             .flat_map(|block| block.item_ids.iter().cloned())
             .collect::<Vec<_>>();
-        let retained_ids = retained_block_item_ids
+        let mut retained_ids = retained_block_item_ids
             .iter()
             .cloned()
             .collect::<HashSet<_>>();
+        // Superseded snapshots leave here (prefix rebuilt anyway), never on insert.
+        let superseded = superseded_snapshot_ids(&self.items);
+        retained_ids.retain(|id| !superseded.contains(id));
         let retained = self
             .items
             .iter()
@@ -4143,23 +4164,19 @@ impl ContextManager {
         &self,
         policy: &CompactContextPolicy,
     ) -> HashSet<TranscriptItemId> {
-        let blocks = self.semantic_blocks();
-        let latest_user = blocks
-            .iter()
-            .rposition(|block| block.kind == SemanticBlockKind::UserTurn);
-        let first_open_block = blocks.iter().position(|block| !block.closed);
-        let mandatory_tail_start = match (latest_user, first_open_block) {
-            (Some(user), Some(open)) => user.min(open),
-            (Some(user), None) => user,
-            (None, Some(open)) => open,
-            (None, None) => blocks.len().saturating_sub(1),
-        };
-
+        let blocks = self.compaction_blocks(policy);
+        let (split_user, mandatory_tail_start) = compaction_raw_tail(
+            &blocks,
+            policy
+                .keep_recent_tokens
+                .unwrap_or(octos_agent::compaction::KEEP_RECENT_TOKENS),
+        );
         blocks
             .iter()
             .enumerate()
             .filter(|(index, block)| {
                 *index >= mandatory_tail_start
+                    || Some(*index) == split_user
                     || (policy.preserve_system_instructions
                         && block.kind == SemanticBlockKind::StableInstructions)
             })
@@ -4363,12 +4380,14 @@ fn relieve_pinned_tail_context_pressure(
     let mut aged = age_tool_rows(
         &mut messages,
         budget.min(AGING_SOFT_BUDGET_TOKENS),
+        // Gateway and OUP sessions register `recall` over this ledger.
+        true,
         |index| protected[index],
     );
     let mut tail_start = 0;
     if estimate_messages_tokens(&messages) > budget {
         tail_start = raw_rounds_start(&messages, HARD_RAW_RECENT_ROUNDS);
-        aged.extend(age_rows_before(&mut messages, tail_start, |index| {
+        aged.extend(age_rows_before(&mut messages, tail_start, true, |index| {
             protected[index]
         }));
     }
@@ -4915,6 +4934,54 @@ fn rebuild_semantic_tool_groups(items: &mut [TranscriptItem]) {
             }
             _ => {}
         }
+    }
+}
+
+/// Opens a summary that also covers work done for the request after it.
+const INTRA_TURN_SUMMARY_NOTE: &str = "This summary also covers the work already done for the \
+     request that follows it; continue that work from the messages after the request.";
+
+/// The raw tail a compaction keeps, as `(split_user, tail_start)`: blocks from
+/// `tail_start` on stay raw, plus block `split_user` when the newest turn is
+/// cut inside. The newest user request and the work after it stay raw; an
+/// open tool interaction is never summary input, so it and everything after
+/// it stay raw. When the closed work after the newest request outgrows
+/// `keep_recent_tokens` (one long tool loop), the request stays raw, its
+/// oldest closed blocks go to the summary, and only the newest blocks within
+/// `keep_recent_tokens` stay raw. With no user block (a synthetic/background
+/// context), at least the newest block stays raw.
+fn compaction_raw_tail(
+    blocks: &[SemanticBlock],
+    keep_recent_tokens: usize,
+) -> (Option<usize>, usize) {
+    let latest_user = blocks
+        .iter()
+        .rposition(|block| block.kind == SemanticBlockKind::UserTurn);
+    let first_open = blocks.iter().position(|block| !block.closed);
+    let tail_start = match (latest_user, first_open) {
+        (Some(user), Some(open)) => user.min(open),
+        (Some(user), None) => user,
+        (None, Some(open)) => open,
+        (None, None) => return (None, blocks.len().saturating_sub(1)),
+    };
+    let Some(user) = latest_user.filter(|user| *user == tail_start) else {
+        return (None, tail_start);
+    };
+    let must_keep_from = first_open.unwrap_or(blocks.len()).min(blocks.len() - 1);
+    let mut cut = blocks.len();
+    let mut tokens = 0usize;
+    while cut > user + 1 {
+        let next = tokens.saturating_add(blocks[cut - 1].estimated_tokens);
+        if cut <= must_keep_from && next > keep_recent_tokens {
+            break;
+        }
+        tokens = next;
+        cut -= 1;
+    }
+    if cut > user + 1 {
+        (Some(user), cut)
+    } else {
+        (None, user)
     }
 }
 

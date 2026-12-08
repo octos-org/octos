@@ -287,6 +287,13 @@ pub(super) async fn handle_session_open_with_mode(
         outcome.result.opened.work_mode,
         &mut outcome.result.opened.capabilities,
     );
+    session_remote::advertise(
+        ws,
+        state,
+        &outcome.store,
+        outcome.result.opened.work_mode,
+        &mut outcome.result.opened.capabilities,
+    );
     snapshot_toggle::advertise(
         ws,
         state,
@@ -2484,14 +2491,22 @@ pub(super) struct OnboardingWorkspaceProbeParams {
 ///   `root_escape == true`, else `null`.
 pub(super) fn onboarding_workspace_probe_result(
     state: &AppState,
+    connection_identity: Option<&AuthIdentity>,
+    connection_is_external: bool,
+    session_ingress: bool,
     path: &str,
 ) -> Result<Value, RpcError> {
-    if !supports_local_solo_profile_create(state) {
+    if !supports_profile_onboarding_for_connection(
+        state,
+        connection_identity,
+        connection_is_external,
+        session_ingress,
+    ) {
         // #1057 bullet 4: tenant / cloud rejection is typed so TUI clients
         // get the same shape as `profile/local/create`.
         return Err(local_profile_permission_error(
             "profile_local_unsupported",
-            "onboarding/workspace_probe is available only in local solo mode",
+            "onboarding/workspace_probe requires local solo mode or an authenticated admin",
             state,
         ));
     }
@@ -2726,12 +2741,20 @@ pub(super) const ONBOARDING_WORKSPACE_CREATE_ERROR_KINDS: OnboardingWorkspacePat
 /// Local-solo only, refused exactly like `onboarding/workspace_probe`.
 pub(super) fn onboarding_workspace_list_result(
     state: &AppState,
+    connection_identity: Option<&AuthIdentity>,
+    connection_is_external: bool,
+    session_ingress: bool,
     path: Option<&str>,
 ) -> Result<Value, RpcError> {
-    if !supports_local_solo_profile_create(state) {
+    if !supports_profile_onboarding_for_connection(
+        state,
+        connection_identity,
+        connection_is_external,
+        session_ingress,
+    ) {
         return Err(local_profile_permission_error(
             "profile_local_unsupported",
-            "onboarding/workspace_list is available only in local solo mode",
+            "onboarding/workspace_list requires local solo mode or an authenticated admin",
             state,
         ));
     }
@@ -2897,13 +2920,21 @@ pub(super) fn validate_onboarding_workspace_folder_name(name: &str) -> Result<()
 /// Local-solo only, refused exactly like `onboarding/workspace_probe`.
 pub(super) fn onboarding_workspace_create_result(
     state: &AppState,
+    connection_identity: Option<&AuthIdentity>,
+    connection_is_external: bool,
+    session_ingress: bool,
     parent: &str,
     name: &str,
 ) -> Result<Value, RpcError> {
-    if !supports_local_solo_profile_create(state) {
+    if !supports_profile_onboarding_for_connection(
+        state,
+        connection_identity,
+        connection_is_external,
+        session_ingress,
+    ) {
         return Err(local_profile_permission_error(
             "profile_local_unsupported",
-            "onboarding/workspace_create is available only in local solo mode",
+            "onboarding/workspace_create requires local solo mode or an authenticated admin",
             state,
         ));
     }

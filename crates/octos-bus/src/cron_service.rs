@@ -1507,45 +1507,7 @@ pub fn write_cron_json_atomic(store_path: &Path, json: &str) -> Result<()> {
     // that used to make the service start with no jobs and then overwrite the
     // real ones. Mirrors the pattern already used by
     // `octos-cli::autonomy::supervisor_store` and `octos-memory::memory_store`.
-    if let Err(error) = write_and_sync(&tmp_path, json) {
-        let _ = std::fs::remove_file(&tmp_path);
-        return Err(error.wrap_err("failed to write cron store temp"));
-    }
-    if let Err(error) = std::fs::rename(&tmp_path, store_path) {
-        let _ = std::fs::remove_file(&tmp_path);
-        return Err(eyre::Report::new(error).wrap_err("failed to rename cron store"));
-    }
-    if let Some(dir) = store_path.parent() {
-        fsync_dir(dir);
-    }
-    Ok(())
-}
-
-/// Write `json` to `path` and fsync the FILE before it is renamed into place.
-fn write_and_sync(path: &Path, json: &str) -> Result<()> {
-    use std::io::Write as _;
-    let mut file = std::fs::File::create(path)?;
-    file.write_all(json.as_bytes())?;
-    // `flush()` on a std File is a no-op (no userspace buffer) — `sync_all` is
-    // what actually gets the bytes to stable storage.
-    file.sync_all()?;
-    Ok(())
-}
-
-/// fsync a directory so a rename into it is durable. Best-effort: on non-Unix
-/// std cannot open a directory for syncing, so the rename there is only as
-/// durable as the filesystem makes it (it stays atomic either way).
-fn fsync_dir(dir: &Path) {
-    #[cfg(unix)]
-    {
-        if let Ok(handle) = std::fs::File::open(dir) {
-            let _ = handle.sync_all();
-        }
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = dir;
-    }
+    crate::session::write_json_atomic_durable(store_path, &tmp_path, json, "cron store")
 }
 
 fn load_store(path: &Path) -> Option<CronStore> {
@@ -1606,22 +1568,7 @@ fn load_store_or_quarantine(path: &Path) -> CronStore {
 /// Best-effort: if the rename fails we have still logged the corruption, and
 /// leaving the file in place is no worse than the pre-#2005 behaviour.
 fn quarantine_cron_store(path: &Path) {
-    let stamp = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis())
-        .unwrap_or_default();
-    let quarantined = path.with_extension(format!("corrupt-{stamp}"));
-    match std::fs::rename(path, &quarantined) {
-        Ok(()) => tracing::error!(
-            quarantined = %quarantined.display(),
-            "corrupt cron store preserved here — recover job definitions from it",
-        ),
-        Err(error) => tracing::error!(
-            path = %path.display(),
-            %error,
-            "could not quarantine the corrupt cron store",
-        ),
-    }
+    crate::session::quarantine_corrupt_store(path, "cron store", "recover job definitions from it");
 }
 
 /// Generate a short 8-char hex ID.

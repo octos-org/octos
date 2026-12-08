@@ -112,14 +112,8 @@ impl RefreshState {
     }
 
     pub(crate) fn save(&self, path: &Path) -> Result<()> {
-        let parent = path
-            .parent()
-            .ok_or_else(|| eyre::eyre!("state path has no parent"))?;
-        std::fs::create_dir_all(parent)?;
-        let tmp = parent.join(".refresh_state.tmp");
-        std::fs::write(&tmp, serde_json::to_vec_pretty(self)?)?;
-        std::fs::rename(&tmp, path).wrap_err("failed to publish refresh state")?;
-        Ok(())
+        crate::config_context::atomic_write_file(path, &serde_json::to_vec_pretty(self)?, None)
+            .wrap_err("failed to publish refresh state")
     }
 
     /// Reset daily budgets on local-date rollover.
@@ -330,17 +324,11 @@ const LOCK_SETUP_ATTEMPTS: usize = 3;
 const LOCK_SETUP_RETRY_DELAY: Duration = Duration::from_millis(150);
 
 fn acquire_refresh_lock(data_dir: &Path) -> Result<Option<RefreshLock>> {
-    let mut attempt = 1;
-    loop {
+    for attempt in 1..=LOCK_SETUP_ATTEMPTS {
         match acquire_refresh_lock_once(data_dir) {
             Ok(lock) => return Ok(lock),
             Err(e) if attempt < LOCK_SETUP_ATTEMPTS => {
-                tracing::warn!(
-                    error = %e,
-                    attempt,
-                    "memory refresh lock setup failed; retrying"
-                );
-                attempt += 1;
+                tracing::warn!(error = %e, attempt, "memory refresh lock setup failed; retrying");
                 // Failure path only: at most `LOCK_SETUP_ATTEMPTS - 1`
                 // sleeps (~300ms total) block the caller's thread. Every
                 // caller is a cold path — `try_start` at serve/gateway
@@ -351,6 +339,7 @@ fn acquire_refresh_lock(data_dir: &Path) -> Result<Option<RefreshLock>> {
             Err(e) => return Err(e),
         }
     }
+    unreachable!()
 }
 
 fn acquire_refresh_lock_once(data_dir: &Path) -> Result<Option<RefreshLock>> {
@@ -504,16 +493,16 @@ pub(crate) async fn run_extraction_pass(
             continue;
         }
         let snaps = recorded.clone();
-        if let Some(transcript) = manager.export_transcript(&session.key).await {
-            // Pre-read snapshot rule: a turn appended DURING this read
-            // would be stamped consumed without extraction.
-            if snapshots_current(&snaps) {
-                let fp = transcript_prefix_fingerprint(&transcript, transcript.len());
-                state
-                    .extracted_counts
-                    .insert(session.key.0.clone(), (transcript.len(), fp));
-                state.save(&state_path)?;
-            }
+        // Pre-read snapshot rule: a turn appended DURING this read
+        // would be stamped consumed without extraction.
+        if let Some(transcript) = manager.export_transcript(&session.key).await
+            && snapshots_current(&snaps)
+        {
+            let fp = transcript_prefix_fingerprint(&transcript, transcript.len());
+            state
+                .extracted_counts
+                .insert(session.key.0.clone(), (transcript.len(), fp));
+            state.save(&state_path)?;
         }
     }
 
@@ -639,42 +628,38 @@ pub(crate) fn has_priority_note(data_dir: &Path) -> bool {
         let Ok(file) = std::fs::File::open(&path) else {
             continue;
         };
-        use std::io::Read;
         let mut head = String::new();
         // 16KB covers the whole frontmatter even when a parked note's
         // `candidates:` JSON is long (it precedes `expires_at:` in the
         // render order — a short prefix would misread parked notes as
         // fast-lane triggers and spin every debounce).
-        if file.take(16 * 1024).read_to_string(&mut head).is_err() {
+        if std::io::Read::read_to_string(&mut std::io::Read::take(file, 16 * 1024), &mut head)
+            .is_err()
+        {
             continue;
         }
         // Only the fenced FRONTMATTER counts — untrusted note bodies could
         // contain these literals and must not steer the fast lane.
-        let Some(fm) = frontmatter_of(&head) else {
+        // (The fenced frontmatter region of a staging note, when present.)
+        let Some(fm) = head
+            .strip_prefix("---")
+            .and_then(|s| s.strip_prefix("\r\n").or_else(|| s.strip_prefix('\n')))
+            .and_then(|s| s.find("\n---").map(|e| &s[..e]))
+        else {
             continue;
         };
         // Already-parked pending-confirm notes wait on a HUMAN, not on the
         // fast lane — re-running every debounce would only spin.
-        if fm.contains("expires_at:") || fm.contains("candidates:") {
-            continue;
-        }
-        if fm.lines().any(|l| l.trim() == "origin: host")
-            || fm.lines().any(|l| l.trim() == "kind: user_request")
+        if !fm.contains("expires_at:")
+            && !fm.contains("candidates:")
+            && fm
+                .lines()
+                .any(|l| matches!(l.trim(), "origin: host" | "kind: user_request"))
         {
             return true;
         }
     }
     false
-}
-
-/// The fenced frontmatter region of a staging note, when present.
-fn frontmatter_of(content: &str) -> Option<&str> {
-    let after = content.strip_prefix("---")?;
-    let rest = after
-        .strip_prefix("\r\n")
-        .or_else(|| after.strip_prefix('\n'))?;
-    let end = rest.find("\n---")?;
-    Some(&rest[..end])
 }
 
 /// One consolidation pass: budget-gated engine run + quarantine mover +
@@ -704,16 +689,13 @@ pub(crate) async fn run_consolidation_pass(
     // Pre-capture the staging payload size: a successful merge deletes
     // consumed files, so a post-hoc scan would under-charge zero-usage
     // providers for the prompt's staging content.
-    let mut staging_bytes_before: u64 = 0;
-    for dir in ["notes", "extract"] {
-        if let Ok(entries) = std::fs::read_dir(data_dir.join("memory/staging").join(dir)) {
-            for entry in entries.flatten() {
-                if let Ok(meta) = entry.metadata() {
-                    staging_bytes_before += meta.len();
-                }
-            }
-        }
-    }
+    let staging_bytes_before: u64 = ["notes", "extract"]
+        .into_iter()
+        .filter_map(|d| std::fs::read_dir(data_dir.join("memory/staging").join(d)).ok())
+        .flatten()
+        .flatten()
+        .filter_map(|e| e.metadata().ok().map(|m| m.len()))
+        .sum();
 
     let outcome = octos_memory::consolidate::run_consolidation(provider, &params).await?;
 

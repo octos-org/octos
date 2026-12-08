@@ -1898,6 +1898,10 @@ pub(crate) fn apply_sub_account_env_vars(
         rollback_sub_account(store, &sub.id);
         return Err(e);
     }
+    if let Err(e) = crate::profiles::ensure_own_keychain_markers(sub, None) {
+        rollback_sub_account(store, &sub.id);
+        return Err((StatusCode::BAD_REQUEST, e.to_string()));
+    }
     sub.updated_at = Utc::now();
     if let Err(e) = store.save(sub) {
         // Same stranded-id shape: the env-less profile is already on disk,

@@ -768,21 +768,27 @@ pub struct UiCursor {
 /// `TurnId` directly from `ui_protocol`.
 pub use octos_core::TurnId;
 
+macro_rules! impl_uuid_v7_id {
+    ($($ty:ident),+ $(,)?) => {
+        $(
+            impl $ty {
+                pub fn new() -> Self {
+                    Self(Uuid::now_v7())
+                }
+            }
+
+            impl Default for $ty {
+                fn default() -> Self {
+                    Self::new()
+                }
+            }
+        )+
+    };
+}
+
 /// Stable identity for an approval request.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct ApprovalId(pub Uuid);
-
-impl ApprovalId {
-    pub fn new() -> Self {
-        Self(Uuid::now_v7())
-    }
-}
-
-impl Default for ApprovalId {
-    fn default() -> Self {
-        Self::new()
-    }
-}
 
 /// Stable identity for a structured user-question request (UPCR-2026-023).
 ///
@@ -793,33 +799,11 @@ impl Default for ApprovalId {
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct QuestionId(pub Uuid);
 
-impl QuestionId {
-    pub fn new() -> Self {
-        Self(Uuid::now_v7())
-    }
-}
-
-impl Default for QuestionId {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 /// Stable identity for one diff preview proposal.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct PreviewId(pub Uuid);
 
-impl PreviewId {
-    pub fn new() -> Self {
-        Self(Uuid::now_v7())
-    }
-}
-
-impl Default for PreviewId {
-    fn default() -> Self {
-        Self::new()
-    }
-}
+impl_uuid_v7_id!(ApprovalId, QuestionId, PreviewId);
 
 /// Cursor into task output streams.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -3858,7 +3842,7 @@ pub enum LaunchDecisionKind {
     /// The folder holds conversation(s) for other profile(s) but not the
     /// resolved one — offer switch-and-resume or start-fresh.
     CrossProfile,
-    /// No profile exists on the machine — send the user to `octoscode onboard`.
+    /// No profile exists on the machine — onboard via Web setup or `octos init`.
     NoProfile,
 }
 
@@ -5055,342 +5039,126 @@ pub enum UiCommand {
     SmartHomeCameraStreamStop(SmartHomeCameraStreamStopParams),
 }
 
-impl UiCommand {
-    pub fn method(&self) -> &'static str {
-        match self {
-            Self::ProfileLocalCreate(_) => methods::PROFILE_LOCAL_CREATE,
-            Self::SessionOpen(_) => methods::SESSION_OPEN,
-            Self::SessionCreate(_) => methods::SESSION_CREATE,
-            Self::SessionChatCreate(_) => methods::SESSION_CHAT_CREATE,
-            Self::WorkspaceList(_) => methods::WORKSPACE_LIST,
-            Self::WorkspaceRegister(_) => methods::WORKSPACE_REGISTER,
-            Self::WorkspaceGet(_) => methods::WORKSPACE_GET,
-            Self::CatalogBootstrap(_) => methods::CATALOG_BOOTSTRAP,
-            Self::TurnStart(_) => methods::TURN_START,
-            Self::TurnInterrupt(_) => methods::TURN_INTERRUPT,
-            Self::ApprovalRespond(_) => methods::APPROVAL_RESPOND,
-            Self::ApprovalScopesList(_) => methods::APPROVAL_SCOPES_LIST,
-            Self::ApprovalScopesRevoke(_) => methods::APPROVAL_SCOPES_REVOKE,
-            Self::UserQuestionRespond(_) => methods::USER_QUESTION_RESPOND,
-            Self::PermissionProfileList(_) => methods::PERMISSION_PROFILE_LIST,
-            Self::PermissionProfileSet(_) => methods::PERMISSION_PROFILE_SET,
-            Self::DiffPreviewGet(_) => methods::DIFF_PREVIEW_GET,
-            Self::TaskList(_) => methods::TASK_LIST,
-            Self::TaskCancel(_) => methods::TASK_CANCEL,
-            Self::TaskRestartFromNode(_) => methods::TASK_RESTART_FROM_NODE,
-            Self::TaskOutputRead(_) => methods::TASK_OUTPUT_READ,
-            Self::TaskArtifactList(_) => methods::TASK_ARTIFACT_LIST,
-            Self::TaskArtifactRead(_) => methods::TASK_ARTIFACT_READ,
-            Self::SessionHydrate(_) => methods::SESSION_HYDRATE,
-            Self::SessionRollback(_) => methods::SESSION_ROLLBACK,
-            Self::SessionFork(_) => methods::SESSION_FORK,
-            Self::ThreadGraphGet(_) => methods::THREAD_GRAPH_GET,
-            Self::TurnStateGet(_) => methods::TURN_STATE_GET,
-            Self::SessionBtw(_) => methods::SESSION_BTW,
-            Self::SessionAppendMessage(_) => methods::SESSION_APPEND_MESSAGE,
-            Self::SessionList(_) => methods::SESSION_LIST,
-            Self::SessionSnapshot(_) => methods::SESSION_SNAPSHOT,
-            Self::SessionMessagesPage(_) => methods::SESSION_MESSAGES_PAGE,
-            Self::SessionStatusGet(_) => methods::SESSION_STATUS_GET,
-            Self::SessionFilesList(_) => methods::SESSION_FILES_LIST,
-            Self::TurnCommitPrepare(_) => methods::SESSION_TURN_COMMIT_PREPARE,
-            Self::TurnCommitApply(_) => methods::SESSION_TURN_COMMIT_APPLY,
-            Self::SessionFilesRead(_) => methods::SESSION_FILES_READ,
-            Self::SessionExecutionEnvironmentRead(_) => methods::SESSION_EXECUTION_ENVIRONMENT_READ,
-            Self::SessionTasksList(_) => methods::SESSION_TASKS_LIST,
-            Self::SessionWorkspaceGet(_) => methods::SESSION_WORKSPACE_GET,
-            Self::SessionTitleSet(_) => methods::SESSION_TITLE_SET,
-            Self::SessionDelete(_) => methods::SESSION_DELETE,
-            Self::SystemStatusGet(_) => methods::SYSTEM_STATUS_GET,
-            Self::ImStatusGet(_) => methods::IM_STATUS_GET,
-            Self::ContentList(_) => methods::CONTENT_LIST,
-            Self::ContentDelete(_) => methods::CONTENT_DELETE,
-            Self::ContentBulkDelete(_) => methods::CONTENT_BULK_DELETE,
-            Self::MemoryOverview(_) => methods::MEMORY_OVERVIEW,
-            Self::MemoryEntity(_) => methods::MEMORY_ENTITY,
-            Self::MemorySearch(_) => methods::MEMORY_SEARCH,
-            Self::MemoryLoad(_) => methods::MEMORY_LOAD,
-            Self::MemoryIngest(_) => methods::MEMORY_INGEST,
-            Self::MemoryRequest(_) => methods::MEMORY_REQUEST,
-            Self::MemoryPromote(_) => methods::MEMORY_PROMOTE,
-            Self::MemoryEntries(_) => methods::MEMORY_ENTRIES,
-            Self::MemoryEdit(_) => methods::MEMORY_EDIT,
-            Self::MemoryDelete(_) => methods::MEMORY_DELETE,
-            Self::MemoryRecords(_) => methods::MEMORY_RECORDS,
-            Self::MemoryRecordSources(_) => methods::MEMORY_RECORD_SOURCES,
-            Self::MemoryRecordDelete(_) => methods::MEMORY_RECORD_DELETE,
-            Self::CronCreate(_) => methods::CRON_CREATE,
-            Self::CronUpdate(_) => methods::CRON_UPDATE,
-            Self::CronRunNow(_) => methods::CRON_RUN_NOW,
-            Self::CronRuns(_) => methods::CRON_RUNS,
-            Self::CronDelete(_) => methods::CRON_DELETE,
-            Self::CronList(_) => methods::CRON_LIST,
-            Self::CronToggle(_) => methods::CRON_TOGGLE,
-            Self::RouterSetMode(_) => methods::ROUTER_SET_MODE,
-            Self::RouterGetMetrics(_) => methods::ROUTER_GET_METRICS,
-            Self::LaunchResolve(_) => methods::LAUNCH_RESOLVE,
-            Self::SmartHomeStatusGet(_) => methods::SMART_HOME_STATUS_GET,
-            Self::SmartHomeDeviceList(_) => methods::SMART_HOME_DEVICE_LIST,
-            Self::SmartHomeDeviceCommand(_) => methods::SMART_HOME_DEVICE_COMMAND,
-            Self::SmartHomeCameraStreamStart(_) => methods::SMART_HOME_CAMERA_STREAM_START,
-            Self::SmartHomeCameraStreamStop(_) => methods::SMART_HOME_CAMERA_STREAM_STOP,
+macro_rules! impl_ui_commands {
+    ($( $variant:ident => $method:path $(, $opt:ident)? );+ $(;)?) => {
+        impl UiCommand {
+            pub fn method(&self) -> &'static str {
+                match self {
+                    $( Self::$variant(_) => $method, )+
+                }
+            }
+
+            pub fn into_rpc_request(
+                self,
+                id: impl Into<String>,
+            ) -> Result<RpcRequest<Value>, serde_json::Error> {
+                let method = self.method();
+                let params = match self {
+                    $( Self::$variant(params) => serde_json::to_value(params), )+
+                }?;
+                Ok(RpcRequest::new(id, method, params))
+            }
+
+            pub fn from_rpc_request(request: RpcRequest<Value>) -> Result<Self, RpcError> {
+                let RpcRequest {
+                    jsonrpc,
+                    method,
+                    params,
+                    ..
+                } = request;
+                validate_jsonrpc_version(&jsonrpc)?;
+                Self::from_method_and_params(&method, params)
+            }
+
+            pub fn from_method_and_params(method: &str, params: Value) -> Result<Self, RpcError> {
+                match method {
+                    $( $method => Ok(Self::$variant(impl_ui_commands!(@decode method, params $(, $opt)? )?)), )+
+                    _ => Err(RpcError::method_not_found(method)),
+                }
+            }
         }
-    }
+    };
+    (@decode $method:expr, $params:expr) => { decode_params($method, $params) };
+    (@decode $method:expr, $params:expr, optional) => { decode_optional_params($method, $params) };
+}
 
-    pub fn into_rpc_request(
-        self,
-        id: impl Into<String>,
-    ) -> Result<RpcRequest<Value>, serde_json::Error> {
-        let method = self.method();
-        let params = match self {
-            Self::ProfileLocalCreate(params) => serde_json::to_value(params),
-            Self::SessionOpen(params) => serde_json::to_value(params),
-            Self::SessionCreate(params) => serde_json::to_value(params),
-            Self::SessionChatCreate(params) => serde_json::to_value(params),
-            Self::WorkspaceList(params) => serde_json::to_value(params),
-            Self::WorkspaceRegister(params) => serde_json::to_value(params),
-            Self::WorkspaceGet(params) => serde_json::to_value(params),
-            Self::CatalogBootstrap(params) => serde_json::to_value(params),
-            Self::TurnStart(params) => serde_json::to_value(params),
-            Self::TurnInterrupt(params) => serde_json::to_value(params),
-            Self::ApprovalRespond(params) => serde_json::to_value(params),
-            Self::ApprovalScopesList(params) => serde_json::to_value(params),
-            Self::ApprovalScopesRevoke(params) => serde_json::to_value(params),
-            Self::UserQuestionRespond(params) => serde_json::to_value(params),
-            Self::PermissionProfileList(params) => serde_json::to_value(params),
-            Self::PermissionProfileSet(params) => serde_json::to_value(params),
-            Self::DiffPreviewGet(params) => serde_json::to_value(params),
-            Self::TaskList(params) => serde_json::to_value(params),
-            Self::TaskCancel(params) => serde_json::to_value(params),
-            Self::TaskRestartFromNode(params) => serde_json::to_value(params),
-            Self::TaskOutputRead(params) => serde_json::to_value(params),
-            Self::TaskArtifactList(params) => serde_json::to_value(params),
-            Self::TaskArtifactRead(params) => serde_json::to_value(params),
-            Self::SessionHydrate(params) => serde_json::to_value(params),
-            Self::SessionRollback(params) => serde_json::to_value(params),
-            Self::SessionFork(params) => serde_json::to_value(params),
-            Self::ThreadGraphGet(params) => serde_json::to_value(params),
-            Self::TurnStateGet(params) => serde_json::to_value(params),
-            Self::SessionBtw(params) => serde_json::to_value(params),
-            Self::SessionAppendMessage(params) => serde_json::to_value(params),
-            Self::SessionList(params) => serde_json::to_value(params),
-            Self::SessionSnapshot(params) => serde_json::to_value(params),
-            Self::SessionMessagesPage(params) => serde_json::to_value(params),
-            Self::SessionStatusGet(params) => serde_json::to_value(params),
-            Self::SessionFilesList(params) => serde_json::to_value(params),
-            Self::TurnCommitPrepare(params) => serde_json::to_value(params),
-            Self::TurnCommitApply(params) => serde_json::to_value(params),
-            Self::SessionFilesRead(params) => serde_json::to_value(params),
-            Self::SessionExecutionEnvironmentRead(params) => serde_json::to_value(params),
-            Self::SessionTasksList(params) => serde_json::to_value(params),
-            Self::SessionWorkspaceGet(params) => serde_json::to_value(params),
-            Self::SessionTitleSet(params) => serde_json::to_value(params),
-            Self::SessionDelete(params) => serde_json::to_value(params),
-            Self::SystemStatusGet(params) => serde_json::to_value(params),
-            Self::ImStatusGet(params) => serde_json::to_value(params),
-            Self::ContentList(params) => serde_json::to_value(params),
-            Self::ContentDelete(params) => serde_json::to_value(params),
-            Self::ContentBulkDelete(params) => serde_json::to_value(params),
-            Self::MemoryOverview(params) => serde_json::to_value(params),
-            Self::MemoryEntity(params) => serde_json::to_value(params),
-            Self::MemorySearch(params) => serde_json::to_value(params),
-            Self::MemoryLoad(params) => serde_json::to_value(params),
-            Self::MemoryIngest(params) => serde_json::to_value(params),
-            Self::MemoryRequest(params) => serde_json::to_value(params),
-            Self::MemoryPromote(params) => serde_json::to_value(params),
-            Self::MemoryEntries(params) => serde_json::to_value(params),
-            Self::MemoryEdit(params) => serde_json::to_value(params),
-            Self::MemoryDelete(params) => serde_json::to_value(params),
-            Self::MemoryRecords(params) => serde_json::to_value(params),
-            Self::MemoryRecordSources(params) => serde_json::to_value(params),
-            Self::MemoryRecordDelete(params) => serde_json::to_value(params),
-            Self::CronCreate(params) => serde_json::to_value(params),
-            Self::CronUpdate(params) => serde_json::to_value(params),
-            Self::CronRunNow(params) => serde_json::to_value(params),
-            Self::CronRuns(params) => serde_json::to_value(params),
-            Self::CronDelete(params) => serde_json::to_value(params),
-            Self::CronList(params) => serde_json::to_value(params),
-            Self::CronToggle(params) => serde_json::to_value(params),
-            Self::RouterSetMode(params) => serde_json::to_value(params),
-            Self::RouterGetMetrics(params) => serde_json::to_value(params),
-            Self::LaunchResolve(params) => serde_json::to_value(params),
-            Self::SmartHomeStatusGet(params) => serde_json::to_value(params),
-            Self::SmartHomeDeviceList(params) => serde_json::to_value(params),
-            Self::SmartHomeDeviceCommand(params) => serde_json::to_value(params),
-            Self::SmartHomeCameraStreamStart(params) => serde_json::to_value(params),
-            Self::SmartHomeCameraStreamStop(params) => serde_json::to_value(params),
-        }?;
-
-        Ok(RpcRequest::new(id, method, params))
-    }
-
-    pub fn from_rpc_request(request: RpcRequest<Value>) -> Result<Self, RpcError> {
-        let RpcRequest {
-            jsonrpc,
-            method,
-            params,
-            ..
-        } = request;
-
-        validate_jsonrpc_version(&jsonrpc)?;
-        Self::from_method_and_params(&method, params)
-    }
-
-    pub fn from_method_and_params(method: &str, params: Value) -> Result<Self, RpcError> {
-        match method {
-            methods::PROFILE_LOCAL_CREATE => {
-                Ok(Self::ProfileLocalCreate(decode_params(method, params)?))
-            }
-            methods::SESSION_OPEN => Ok(Self::SessionOpen(decode_params(method, params)?)),
-            methods::SESSION_CREATE => Ok(Self::SessionCreate(decode_params(method, params)?)),
-            methods::SESSION_CHAT_CREATE => {
-                Ok(Self::SessionChatCreate(decode_params(method, params)?))
-            }
-            methods::WORKSPACE_LIST => {
-                Ok(Self::WorkspaceList(decode_optional_params(method, params)?))
-            }
-            methods::WORKSPACE_REGISTER => {
-                Ok(Self::WorkspaceRegister(decode_params(method, params)?))
-            }
-            methods::WORKSPACE_GET => Ok(Self::WorkspaceGet(decode_params(method, params)?)),
-            methods::CATALOG_BOOTSTRAP => Ok(Self::CatalogBootstrap(decode_optional_params(
-                method, params,
-            )?)),
-            methods::TURN_START => Ok(Self::TurnStart(decode_params(method, params)?)),
-            methods::TURN_INTERRUPT => Ok(Self::TurnInterrupt(decode_params(method, params)?)),
-            methods::APPROVAL_RESPOND => Ok(Self::ApprovalRespond(decode_params(method, params)?)),
-            methods::APPROVAL_SCOPES_LIST => {
-                Ok(Self::ApprovalScopesList(decode_params(method, params)?))
-            }
-            methods::APPROVAL_SCOPES_REVOKE => {
-                Ok(Self::ApprovalScopesRevoke(decode_params(method, params)?))
-            }
-            methods::USER_QUESTION_RESPOND => {
-                Ok(Self::UserQuestionRespond(decode_params(method, params)?))
-            }
-            methods::PERMISSION_PROFILE_LIST => {
-                Ok(Self::PermissionProfileList(decode_params(method, params)?))
-            }
-            methods::PERMISSION_PROFILE_SET => {
-                Ok(Self::PermissionProfileSet(decode_params(method, params)?))
-            }
-            methods::DIFF_PREVIEW_GET => Ok(Self::DiffPreviewGet(decode_params(method, params)?)),
-            methods::TASK_LIST => Ok(Self::TaskList(decode_params(method, params)?)),
-            methods::TASK_CANCEL => Ok(Self::TaskCancel(decode_params(method, params)?)),
-            methods::TASK_RESTART_FROM_NODE => {
-                Ok(Self::TaskRestartFromNode(decode_params(method, params)?))
-            }
-            methods::TASK_OUTPUT_READ => Ok(Self::TaskOutputRead(decode_params(method, params)?)),
-            methods::TASK_ARTIFACT_LIST => {
-                Ok(Self::TaskArtifactList(decode_params(method, params)?))
-            }
-            methods::TASK_ARTIFACT_READ => {
-                Ok(Self::TaskArtifactRead(decode_params(method, params)?))
-            }
-            methods::SESSION_HYDRATE => Ok(Self::SessionHydrate(decode_params(method, params)?)),
-            methods::SESSION_ROLLBACK => Ok(Self::SessionRollback(decode_params(method, params)?)),
-            methods::SESSION_FORK => Ok(Self::SessionFork(decode_params(method, params)?)),
-            methods::THREAD_GRAPH_GET => Ok(Self::ThreadGraphGet(decode_params(method, params)?)),
-            methods::TURN_STATE_GET => Ok(Self::TurnStateGet(decode_params(method, params)?)),
-            methods::SESSION_BTW => Ok(Self::SessionBtw(decode_params(method, params)?)),
-            methods::SESSION_APPEND_MESSAGE => {
-                Ok(Self::SessionAppendMessage(decode_params(method, params)?))
-            }
-            methods::SESSION_LIST => Ok(Self::SessionList(decode_optional_params(method, params)?)),
-            methods::LAUNCH_RESOLVE => Ok(Self::LaunchResolve(decode_params(method, params)?)),
-            methods::SESSION_SNAPSHOT => Ok(Self::SessionSnapshot(decode_params(method, params)?)),
-            methods::SESSION_MESSAGES_PAGE => {
-                Ok(Self::SessionMessagesPage(decode_params(method, params)?))
-            }
-            methods::SESSION_STATUS_GET => {
-                Ok(Self::SessionStatusGet(decode_params(method, params)?))
-            }
-            methods::SESSION_FILES_LIST => {
-                Ok(Self::SessionFilesList(decode_params(method, params)?))
-            }
-            methods::SESSION_TURN_COMMIT_PREPARE => {
-                Ok(Self::TurnCommitPrepare(decode_params(method, params)?))
-            }
-            methods::SESSION_TURN_COMMIT_APPLY => {
-                Ok(Self::TurnCommitApply(decode_params(method, params)?))
-            }
-            methods::SESSION_FILES_READ => {
-                Ok(Self::SessionFilesRead(decode_params(method, params)?))
-            }
-            methods::SESSION_EXECUTION_ENVIRONMENT_READ => Ok(
-                Self::SessionExecutionEnvironmentRead(decode_params(method, params)?),
-            ),
-            methods::SESSION_TASKS_LIST => {
-                Ok(Self::SessionTasksList(decode_params(method, params)?))
-            }
-            methods::SESSION_WORKSPACE_GET => {
-                Ok(Self::SessionWorkspaceGet(decode_params(method, params)?))
-            }
-            methods::SESSION_TITLE_SET => Ok(Self::SessionTitleSet(decode_params(method, params)?)),
-            methods::SESSION_DELETE => Ok(Self::SessionDelete(decode_params(method, params)?)),
-            methods::SYSTEM_STATUS_GET => Ok(Self::SystemStatusGet(decode_optional_params(
-                method, params,
-            )?)),
-            methods::IM_STATUS_GET => {
-                Ok(Self::ImStatusGet(decode_optional_params(method, params)?))
-            }
-            methods::CONTENT_LIST => Ok(Self::ContentList(decode_optional_params(method, params)?)),
-            methods::CONTENT_DELETE => Ok(Self::ContentDelete(decode_params(method, params)?)),
-            methods::CONTENT_BULK_DELETE => {
-                Ok(Self::ContentBulkDelete(decode_params(method, params)?))
-            }
-            methods::MEMORY_OVERVIEW => Ok(Self::MemoryOverview(decode_optional_params(
-                method, params,
-            )?)),
-            methods::MEMORY_ENTITY => Ok(Self::MemoryEntity(decode_params(method, params)?)),
-            methods::MEMORY_SEARCH => Ok(Self::MemorySearch(decode_params(method, params)?)),
-            methods::MEMORY_LOAD => Ok(Self::MemoryLoad(decode_params(method, params)?)),
-            methods::MEMORY_INGEST => Ok(Self::MemoryIngest(decode_params(method, params)?)),
-            methods::MEMORY_REQUEST => Ok(Self::MemoryRequest(decode_params(method, params)?)),
-            methods::MEMORY_PROMOTE => Ok(Self::MemoryPromote(decode_params(method, params)?)),
-            methods::MEMORY_ENTRIES => {
-                Ok(Self::MemoryEntries(decode_optional_params(method, params)?))
-            }
-            methods::MEMORY_EDIT => Ok(Self::MemoryEdit(decode_params(method, params)?)),
-            methods::MEMORY_DELETE => Ok(Self::MemoryDelete(decode_params(method, params)?)),
-            methods::MEMORY_RECORDS => {
-                Ok(Self::MemoryRecords(decode_optional_params(method, params)?))
-            }
-            methods::MEMORY_RECORD_SOURCES => Ok(Self::MemoryRecordSources(
-                decode_optional_params(method, params)?,
-            )),
-            methods::MEMORY_RECORD_DELETE => {
-                Ok(Self::MemoryRecordDelete(decode_params(method, params)?))
-            }
-            methods::CRON_CREATE => Ok(Self::CronCreate(decode_params(method, params)?)),
-            methods::CRON_UPDATE => Ok(Self::CronUpdate(decode_params(method, params)?)),
-            methods::CRON_RUN_NOW => Ok(Self::CronRunNow(decode_params(method, params)?)),
-            methods::CRON_RUNS => Ok(Self::CronRuns(decode_params(method, params)?)),
-            methods::CRON_DELETE => Ok(Self::CronDelete(decode_params(method, params)?)),
-            methods::CRON_LIST => Ok(Self::CronList(decode_optional_params(method, params)?)),
-            methods::CRON_TOGGLE => Ok(Self::CronToggle(decode_params(method, params)?)),
-            methods::ROUTER_SET_MODE => Ok(Self::RouterSetMode(decode_params(method, params)?)),
-            methods::ROUTER_GET_METRICS => {
-                Ok(Self::RouterGetMetrics(decode_params(method, params)?))
-            }
-            methods::SMART_HOME_STATUS_GET => Ok(Self::SmartHomeStatusGet(decode_optional_params(
-                method, params,
-            )?)),
-            methods::SMART_HOME_DEVICE_LIST => Ok(Self::SmartHomeDeviceList(
-                decode_optional_params(method, params)?,
-            )),
-            methods::SMART_HOME_DEVICE_COMMAND => {
-                Ok(Self::SmartHomeDeviceCommand(decode_params(method, params)?))
-            }
-            methods::SMART_HOME_CAMERA_STREAM_START => Ok(Self::SmartHomeCameraStreamStart(
-                decode_params(method, params)?,
-            )),
-            methods::SMART_HOME_CAMERA_STREAM_STOP => Ok(Self::SmartHomeCameraStreamStop(
-                decode_params(method, params)?,
-            )),
-            _ => Err(RpcError::method_not_found(method)),
-        }
-    }
+impl_ui_commands! {
+    ProfileLocalCreate => methods::PROFILE_LOCAL_CREATE;
+    SessionOpen => methods::SESSION_OPEN;
+    SessionCreate => methods::SESSION_CREATE;
+    SessionChatCreate => methods::SESSION_CHAT_CREATE;
+    WorkspaceList => methods::WORKSPACE_LIST, optional;
+    WorkspaceRegister => methods::WORKSPACE_REGISTER;
+    WorkspaceGet => methods::WORKSPACE_GET;
+    CatalogBootstrap => methods::CATALOG_BOOTSTRAP, optional;
+    TurnStart => methods::TURN_START;
+    TurnInterrupt => methods::TURN_INTERRUPT;
+    ApprovalRespond => methods::APPROVAL_RESPOND;
+    ApprovalScopesList => methods::APPROVAL_SCOPES_LIST;
+    ApprovalScopesRevoke => methods::APPROVAL_SCOPES_REVOKE;
+    UserQuestionRespond => methods::USER_QUESTION_RESPOND;
+    PermissionProfileList => methods::PERMISSION_PROFILE_LIST;
+    PermissionProfileSet => methods::PERMISSION_PROFILE_SET;
+    DiffPreviewGet => methods::DIFF_PREVIEW_GET;
+    TaskList => methods::TASK_LIST;
+    TaskCancel => methods::TASK_CANCEL;
+    TaskRestartFromNode => methods::TASK_RESTART_FROM_NODE;
+    TaskOutputRead => methods::TASK_OUTPUT_READ;
+    TaskArtifactList => methods::TASK_ARTIFACT_LIST;
+    TaskArtifactRead => methods::TASK_ARTIFACT_READ;
+    SessionHydrate => methods::SESSION_HYDRATE;
+    SessionRollback => methods::SESSION_ROLLBACK;
+    SessionFork => methods::SESSION_FORK;
+    ThreadGraphGet => methods::THREAD_GRAPH_GET;
+    TurnStateGet => methods::TURN_STATE_GET;
+    SessionBtw => methods::SESSION_BTW;
+    SessionAppendMessage => methods::SESSION_APPEND_MESSAGE;
+    SessionList => methods::SESSION_LIST, optional;
+    SessionSnapshot => methods::SESSION_SNAPSHOT;
+    SessionMessagesPage => methods::SESSION_MESSAGES_PAGE;
+    SessionStatusGet => methods::SESSION_STATUS_GET;
+    SessionFilesList => methods::SESSION_FILES_LIST;
+    TurnCommitPrepare => methods::SESSION_TURN_COMMIT_PREPARE;
+    TurnCommitApply => methods::SESSION_TURN_COMMIT_APPLY;
+    SessionFilesRead => methods::SESSION_FILES_READ;
+    SessionExecutionEnvironmentRead => methods::SESSION_EXECUTION_ENVIRONMENT_READ;
+    SessionTasksList => methods::SESSION_TASKS_LIST;
+    SessionWorkspaceGet => methods::SESSION_WORKSPACE_GET;
+    SessionTitleSet => methods::SESSION_TITLE_SET;
+    SessionDelete => methods::SESSION_DELETE;
+    SystemStatusGet => methods::SYSTEM_STATUS_GET, optional;
+    ImStatusGet => methods::IM_STATUS_GET, optional;
+    ContentList => methods::CONTENT_LIST, optional;
+    ContentDelete => methods::CONTENT_DELETE;
+    ContentBulkDelete => methods::CONTENT_BULK_DELETE;
+    MemoryOverview => methods::MEMORY_OVERVIEW, optional;
+    MemoryEntity => methods::MEMORY_ENTITY;
+    MemorySearch => methods::MEMORY_SEARCH;
+    MemoryLoad => methods::MEMORY_LOAD;
+    MemoryIngest => methods::MEMORY_INGEST;
+    MemoryRequest => methods::MEMORY_REQUEST;
+    MemoryPromote => methods::MEMORY_PROMOTE;
+    MemoryEntries => methods::MEMORY_ENTRIES, optional;
+    MemoryEdit => methods::MEMORY_EDIT;
+    MemoryDelete => methods::MEMORY_DELETE;
+    MemoryRecords => methods::MEMORY_RECORDS, optional;
+    MemoryRecordSources => methods::MEMORY_RECORD_SOURCES, optional;
+    MemoryRecordDelete => methods::MEMORY_RECORD_DELETE;
+    CronCreate => methods::CRON_CREATE;
+    CronUpdate => methods::CRON_UPDATE;
+    CronRunNow => methods::CRON_RUN_NOW;
+    CronRuns => methods::CRON_RUNS;
+    CronDelete => methods::CRON_DELETE;
+    CronList => methods::CRON_LIST, optional;
+    CronToggle => methods::CRON_TOGGLE;
+    RouterSetMode => methods::ROUTER_SET_MODE;
+    RouterGetMetrics => methods::ROUTER_GET_METRICS;
+    LaunchResolve => methods::LAUNCH_RESOLVE;
+    SmartHomeStatusGet => methods::SMART_HOME_STATUS_GET, optional;
+    SmartHomeDeviceList => methods::SMART_HOME_DEVICE_LIST, optional;
+    SmartHomeDeviceCommand => methods::SMART_HOME_DEVICE_COMMAND;
+    SmartHomeCameraStreamStart => methods::SMART_HOME_CAMERA_STREAM_START;
+    SmartHomeCameraStreamStop => methods::SMART_HOME_CAMERA_STREAM_STOP;
 }
 
 /// Decode params that may be omitted entirely on the wire (i.e. the
@@ -5710,106 +5478,60 @@ pub enum UiRpcResult {
     UnsupportedCapability(UnsupportedCapabilityResult),
 }
 
-impl UiRpcResult {
-    pub fn kind(&self) -> UiResultKind {
-        match self {
-            Self::ProfileLocalCreate(_) => UiResultKind::ProfileLocalCreate,
-            Self::SessionOpen(_) => UiResultKind::SessionOpen,
-            Self::TurnStart(_) => UiResultKind::TurnStart,
-            Self::TurnInterrupt(_) => UiResultKind::TurnInterrupt,
-            Self::ApprovalRespond(_) => UiResultKind::ApprovalRespond,
-            Self::ApprovalScopesList(_) => UiResultKind::ApprovalScopesList,
-            Self::ApprovalScopesRevoke(_) => UiResultKind::ApprovalScopesRevoke,
-            Self::PermissionProfileList(_) => UiResultKind::PermissionProfileList,
-            Self::PermissionProfileSet(_) => UiResultKind::PermissionProfileSet,
-            Self::DiffPreviewGet(_) => UiResultKind::DiffPreviewGet,
-            Self::TaskList(_) => UiResultKind::TaskList,
-            Self::TaskCancel(_) => UiResultKind::TaskCancel,
-            Self::TaskRestartFromNode(_) => UiResultKind::TaskRestartFromNode,
-            Self::TaskOutputRead(_) => UiResultKind::TaskOutputRead,
-            Self::TaskArtifactList(_) => UiResultKind::TaskArtifactList,
-            Self::TaskArtifactRead(_) => UiResultKind::TaskArtifactRead,
-            Self::SessionHydrate(_) => UiResultKind::SessionHydrate,
-            Self::SessionRollback(_) => UiResultKind::SessionRollback,
-            Self::SessionFork(_) => UiResultKind::SessionFork,
-            Self::ThreadGraphGet(_) => UiResultKind::ThreadGraphGet,
-            Self::TurnStateGet(_) => UiResultKind::TurnStateGet,
-            Self::SessionBtw(_) => UiResultKind::SessionBtw,
-            Self::TurnCommitPrepare(_) => UiResultKind::TurnCommitPrepare,
-            Self::TurnCommitApply(_) => UiResultKind::TurnCommitApply,
-            Self::SessionFilesRead(_) => UiResultKind::SessionFilesRead,
-            Self::SessionExecutionEnvironmentRead(_) => {
-                UiResultKind::SessionExecutionEnvironmentRead
+macro_rules! impl_ui_rpc_results {
+    ($( $variant:ident => $method:path );+ $(;)?) => {
+        impl UiRpcResult {
+            pub fn kind(&self) -> UiResultKind {
+                match self {
+                    $( Self::$variant(_) => UiResultKind::$variant, )+
+                    Self::UnsupportedCapability(_) => UiResultKind::UnsupportedCapability,
+                }
             }
-            Self::UnsupportedCapability(_) => UiResultKind::UnsupportedCapability,
-        }
-    }
 
-    pub fn method(&self) -> Option<&str> {
-        match self {
-            Self::ProfileLocalCreate(_) => Some(methods::PROFILE_LOCAL_CREATE),
-            Self::SessionOpen(_) => Some(methods::SESSION_OPEN),
-            Self::TurnStart(_) => Some(methods::TURN_START),
-            Self::TurnInterrupt(_) => Some(methods::TURN_INTERRUPT),
-            Self::ApprovalRespond(_) => Some(methods::APPROVAL_RESPOND),
-            Self::ApprovalScopesList(_) => Some(methods::APPROVAL_SCOPES_LIST),
-            Self::ApprovalScopesRevoke(_) => Some(methods::APPROVAL_SCOPES_REVOKE),
-            Self::PermissionProfileList(_) => Some(methods::PERMISSION_PROFILE_LIST),
-            Self::PermissionProfileSet(_) => Some(methods::PERMISSION_PROFILE_SET),
-            Self::DiffPreviewGet(_) => Some(methods::DIFF_PREVIEW_GET),
-            Self::TaskList(_) => Some(methods::TASK_LIST),
-            Self::TaskCancel(_) => Some(methods::TASK_CANCEL),
-            Self::TaskRestartFromNode(_) => Some(methods::TASK_RESTART_FROM_NODE),
-            Self::TaskOutputRead(_) => Some(methods::TASK_OUTPUT_READ),
-            Self::TaskArtifactList(_) => Some(methods::TASK_ARTIFACT_LIST),
-            Self::TaskArtifactRead(_) => Some(methods::TASK_ARTIFACT_READ),
-            Self::SessionHydrate(_) => Some(methods::SESSION_HYDRATE),
-            Self::SessionRollback(_) => Some(methods::SESSION_ROLLBACK),
-            Self::SessionFork(_) => Some(methods::SESSION_FORK),
-            Self::ThreadGraphGet(_) => Some(methods::THREAD_GRAPH_GET),
-            Self::TurnStateGet(_) => Some(methods::TURN_STATE_GET),
-            Self::SessionBtw(_) => Some(methods::SESSION_BTW),
-            Self::TurnCommitPrepare(_) => Some(methods::SESSION_TURN_COMMIT_PREPARE),
-            Self::TurnCommitApply(_) => Some(methods::SESSION_TURN_COMMIT_APPLY),
-            Self::SessionFilesRead(_) => Some(methods::SESSION_FILES_READ),
-            Self::SessionExecutionEnvironmentRead(_) => {
-                Some(methods::SESSION_EXECUTION_ENVIRONMENT_READ)
+            pub fn method(&self) -> Option<&str> {
+                match self {
+                    $( Self::$variant(_) => Some($method), )+
+                    Self::UnsupportedCapability(result) => Some(result.unsupported.method.as_str()),
+                }
             }
-            Self::UnsupportedCapability(result) => Some(result.unsupported.method.as_str()),
-        }
-    }
 
-    pub fn into_result_value(self) -> Result<Value, serde_json::Error> {
-        match self {
-            Self::ProfileLocalCreate(result) => serde_json::to_value(result),
-            Self::SessionOpen(result) => serde_json::to_value(result),
-            Self::TurnStart(result) => serde_json::to_value(result),
-            Self::TurnInterrupt(result) => serde_json::to_value(result),
-            Self::ApprovalRespond(result) => serde_json::to_value(result),
-            Self::ApprovalScopesList(result) => serde_json::to_value(result),
-            Self::ApprovalScopesRevoke(result) => serde_json::to_value(result),
-            Self::PermissionProfileList(result) => serde_json::to_value(result),
-            Self::PermissionProfileSet(result) => serde_json::to_value(result),
-            Self::DiffPreviewGet(result) => serde_json::to_value(result),
-            Self::TaskList(result) => serde_json::to_value(result),
-            Self::TaskCancel(result) => serde_json::to_value(result),
-            Self::TaskRestartFromNode(result) => serde_json::to_value(result),
-            Self::TaskOutputRead(result) => serde_json::to_value(result),
-            Self::TaskArtifactList(result) => serde_json::to_value(result),
-            Self::TaskArtifactRead(result) => serde_json::to_value(result),
-            Self::SessionHydrate(result) => serde_json::to_value(result),
-            Self::SessionRollback(result) => serde_json::to_value(result),
-            Self::SessionFork(result) => serde_json::to_value(result),
-            Self::ThreadGraphGet(result) => serde_json::to_value(result),
-            Self::TurnStateGet(result) => serde_json::to_value(result),
-            Self::SessionBtw(result) => serde_json::to_value(result),
-            Self::TurnCommitPrepare(result) => serde_json::to_value(result),
-            Self::TurnCommitApply(result) => serde_json::to_value(result),
-            Self::SessionFilesRead(result) => serde_json::to_value(result),
-            Self::SessionExecutionEnvironmentRead(result) => serde_json::to_value(result),
-            Self::UnsupportedCapability(result) => serde_json::to_value(result),
+            pub fn into_result_value(self) -> Result<Value, serde_json::Error> {
+                match self {
+                    $( Self::$variant(result) => serde_json::to_value(result), )+
+                    Self::UnsupportedCapability(result) => serde_json::to_value(result),
+                }
+            }
         }
-    }
+    };
+}
+
+impl_ui_rpc_results! {
+    ProfileLocalCreate => methods::PROFILE_LOCAL_CREATE;
+    SessionOpen => methods::SESSION_OPEN;
+    TurnStart => methods::TURN_START;
+    TurnInterrupt => methods::TURN_INTERRUPT;
+    ApprovalRespond => methods::APPROVAL_RESPOND;
+    ApprovalScopesList => methods::APPROVAL_SCOPES_LIST;
+    ApprovalScopesRevoke => methods::APPROVAL_SCOPES_REVOKE;
+    PermissionProfileList => methods::PERMISSION_PROFILE_LIST;
+    PermissionProfileSet => methods::PERMISSION_PROFILE_SET;
+    DiffPreviewGet => methods::DIFF_PREVIEW_GET;
+    TaskList => methods::TASK_LIST;
+    TaskCancel => methods::TASK_CANCEL;
+    TaskRestartFromNode => methods::TASK_RESTART_FROM_NODE;
+    TaskOutputRead => methods::TASK_OUTPUT_READ;
+    TaskArtifactList => methods::TASK_ARTIFACT_LIST;
+    TaskArtifactRead => methods::TASK_ARTIFACT_READ;
+    SessionHydrate => methods::SESSION_HYDRATE;
+    SessionRollback => methods::SESSION_ROLLBACK;
+    SessionFork => methods::SESSION_FORK;
+    ThreadGraphGet => methods::THREAD_GRAPH_GET;
+    TurnStateGet => methods::TURN_STATE_GET;
+    SessionBtw => methods::SESSION_BTW;
+    TurnCommitPrepare => methods::SESSION_TURN_COMMIT_PREPARE;
+    TurnCommitApply => methods::SESSION_TURN_COMMIT_APPLY;
+    SessionFilesRead => methods::SESSION_FILES_READ;
+    SessionExecutionEnvironmentRead => methods::SESSION_EXECUTION_ENVIRONMENT_READ;
 }
 
 pub mod progress_kinds {
@@ -7883,481 +7605,204 @@ fn set_topic_if_absent(slot: &mut Option<String>, topic: &str) {
     }
 }
 
-impl UiNotification {
-    pub fn method(&self) -> &'static str {
-        match self {
-            Self::SessionOpened(_) => methods::SESSION_OPEN,
-            Self::TurnStarted(_) => methods::TURN_STARTED,
-            Self::MessageDelta(_) => methods::MESSAGE_DELTA,
-            Self::ReasoningDelta(_) => methods::MESSAGE_REASONING_DELTA,
-            Self::VisualGenerating(_) => methods::VISUAL_GENERATING,
-            Self::VisualSucceeded(_) => methods::VISUAL_SUCCEEDED,
-            Self::VisualFailed(_) => methods::VISUAL_FAILED,
-            Self::VoiceExit(_) => methods::VOICE_EXIT,
-            Self::SkillActionJobUpdated(_) => methods::SKILL_ACTION_JOB_UPDATED,
-            Self::ToolStarted(_) => methods::TOOL_STARTED,
-            Self::ToolProgress(_) => methods::TOOL_PROGRESS,
-            Self::ToolCompleted(_) => methods::TOOL_COMPLETED,
-            Self::ApprovalRequested(_) => methods::APPROVAL_REQUESTED,
-            Self::ApprovalAutoResolved(_) => methods::APPROVAL_AUTO_RESOLVED,
-            Self::ApprovalDecided(_) => methods::APPROVAL_DECIDED,
-            Self::ApprovalCancelled(_) => methods::APPROVAL_CANCELLED,
-            Self::UserQuestionCancelled(_) => methods::USER_QUESTION_CANCELLED,
-            Self::UserQuestionRequested(_) => methods::USER_QUESTION_REQUESTED,
-            Self::TaskUpdated(_) => methods::TASK_UPDATED,
-            Self::PlanUpdated(_) => methods::PLAN_UPDATED,
-            Self::TaskOutputDelta(_) => methods::TASK_OUTPUT_DELTA,
-            Self::ProgressUpdated(_) => methods::PROGRESS_UPDATED,
-            Self::Warning(_) => methods::WARNING,
-            Self::TurnCompleted(_) => methods::TURN_COMPLETED,
-            Self::TurnError(_) => methods::TURN_ERROR,
-            Self::TurnSteerDropped(_) => methods::TURN_STEER_DROPPED,
-            Self::ReplayLossy(_) => methods::REPLAY_LOSSY,
-            Self::TurnSpawnComplete(_) => methods::TURN_SPAWN_COMPLETE,
-            Self::FileAttached(_) => methods::FILE_ATTACHED,
-            Self::VoiceAudioChunk(_) => methods::VOICE_AUDIO_CHUNK,
-            Self::SessionEventBridged(_) => methods::SESSION_EVENT,
-            Self::RouterStatus(_) => methods::ROUTER_STATUS,
-            Self::RouterFailover(_) => methods::ROUTER_FAILOVER,
-            Self::QueueState(_) => methods::QUEUE_STATE,
-            Self::AgentUpdated(_) => methods::AGENT_UPDATED,
-            Self::AgentOutputDelta(_) => methods::AGENT_OUTPUT_DELTA,
-            Self::AgentArtifactUpdated(_) => methods::AGENT_ARTIFACT_UPDATED,
-            Self::SessionGoalUpdated(_) => methods::SESSION_GOAL_UPDATED,
-            Self::SessionGoalCleared(_) => methods::SESSION_GOAL_CLEARED,
-            Self::LoopUpdated(_) => methods::LOOP_UPDATED,
-            Self::LoopFired(_) => methods::LOOP_FIRED,
-            Self::MonitorUpdated(_) => methods::MONITOR_UPDATED,
-            Self::MonitorFired(_) => methods::MONITOR_FIRED,
-            Self::MonitorExpired(_) => methods::MONITOR_EXPIRED,
-            Self::ContextCompactionCompleted(_) => methods::CONTEXT_COMPACTION_COMPLETED,
-            Self::ContextCompactionStarted(_) => methods::CONTEXT_COMPACTION_STARTED,
-            Self::ContextNormalizationReported(_) => methods::CONTEXT_NORMALIZATION_REPORTED,
-            Self::ContextStateReported(_) => methods::CONTEXT_STATE_REPORTED,
-            Self::SessionOrchestration(_) => methods::SESSION_ORCHESTRATION,
-            Self::PeerStaged(_) => methods::PEER_STAGED,
-            Self::PeerUpdated(_) => methods::PEER_UPDATED,
-            Self::PeerClosed(_) => methods::PEER_CLOSED,
-            Self::BackgroundActivity(_) => methods::BACKGROUND_ACTIVITY,
-            Self::PeerTeamMessageReceived(_) => methods::PEER_TEAM_MESSAGE_RECEIVED,
-            Self::EnvelopeV2(_) => methods::PROJECTION_ENVELOPE,
+macro_rules! impl_ui_notifications {
+    (
+        topic: [ $( $tvar:ident => $tmethod:path );+ $(;)? ],
+        plain: [ $( $pvar:ident => $pmethod:path );+ $(;)? ],
+    ) => {
+        impl UiNotification {
+            pub fn method(&self) -> &'static str {
+                match self {
+                    $( Self::$tvar(_) => $tmethod, )+
+                    $( Self::$pvar(_) => $pmethod, )+
+                    Self::EnvelopeV2(_) => methods::PROJECTION_ENVELOPE,
+                }
+            }
+
+            pub fn session_id(&self) -> &SessionKey {
+                match self {
+                    $( Self::$tvar(event) => &event.session_id, )+
+                    $( Self::$pvar(event) => &event.session_id, )+
+                    Self::EnvelopeV2(event) => &event.session_id,
+                }
+            }
+
+            pub fn topic(&self) -> Option<&str> {
+                match self {
+                    $( Self::$tvar(event) => event.topic.as_deref().or_else(|| event.session_id.topic()), )+
+                    Self::EnvelopeV2(event) => event.topic.as_deref().or_else(|| event.session_id.topic()),
+                    _ => self.session_id().topic(),
+                }
+            }
+
+            pub fn stamp_topic_from_session(&mut self) {
+                let Some(topic) = self.session_id().topic().map(ToOwned::to_owned) else {
+                    return;
+                };
+                match self {
+                    $( Self::$tvar(event) => set_topic_if_absent(&mut event.topic, &topic), )+
+                    Self::EnvelopeV2(event) => set_topic_if_absent(&mut event.topic, &topic),
+                    _ => {}
+                }
+            }
+
+            pub fn into_rpc_notification(mut self) -> Result<RpcNotification<Value>, serde_json::Error> {
+                self.stamp_topic_from_session();
+                let method = self.method();
+                let params = match self {
+                    $( Self::$tvar(params) => serde_json::to_value(params), )+
+                    $( Self::$pvar(params) => serde_json::to_value(params), )+
+                    // UPCR-2026-014 (M9-γ) + feat(envelope-wire-routing): the wire
+                    // shape per spec § 14.1 is the bare `Envelope` fields FLATTENED
+                    // with the routing keys `session_id` (the bare base key) +
+                    // optional `topic`, i.e. `{ thread_id, seq, client_message_id?,
+                    // payload, session_id, topic? }`. A multi-session client routes
+                    // on `session_id`; a topic-scoped pane routes on `topic`.
+                    //
+                    // The flatten keeps the bare Envelope keys at the TOP level so
+                    // an older/tolerant client (e.g. the octos-web bridge) that
+                    // reads `thread_id`/`seq`/`payload` top-level and ignores
+                    // unknown keys decodes it unchanged. The matching decoder in
+                    // `from_method_and_params` accepts an OLD frame lacking
+                    // `session_id` (defaults to empty / `None`).
+                    //
+                    // Codex #1336 round-2 BLOCKER 4 required that the DURABLE
+                    // LEDGER preserve routing on disk: that invariant is unchanged
+                    // — the disk path uses the derive-based `Serialize` on
+                    // `EnvelopeNotification` (nested `{ session_id, topic,
+                    // envelope }`), which this wire DTO does NOT touch. Only the
+                    // WIRE is un-stripped here.
+                    //
+                    // codex BLOCKER (feat(envelope-wire-routing)): on a TOPIC
+                    // turn, `turn/start` folds the topic into `session_id` as
+                    // `"base#topic"` and that composite key is carried forward
+                    // into the emitted `EnvelopeNotification.session_id`. A client
+                    // only knows the bare base key, so a `"base#topic"` wire key
+                    // misroutes the message and defeats orphan-chip self-heal —
+                    // and it contradicts the spec text above (wire = bare base key
+                    // + separate topic). Normalize the wire `session_id` to the
+                    // base key here (wire boundary ONLY; the disk derive keeps
+                    // `"base#topic"`), and keep the topic — recovering it from the
+                    // suffix when the explicit `topic` field is empty so it is
+                    // never lost.
+                    // The canonical projection envelope flattens its routing keys and
+                    // bare envelope fields at the top level; `turn_id` is always
+                    // present, which the decoder uses to recognize the shape.
+                    Self::EnvelopeV2(params) => serde_json::to_value(&EnvelopeWireV2 {
+                        session_id: SessionKey(params.session_id.base_key().to_owned()),
+                        topic: params
+                            .topic
+                            .clone()
+                            .or_else(|| params.session_id.topic().map(str::to_owned)),
+                        envelope: params.envelope,
+                    }),
+                }?;
+                Ok(RpcNotification::new(method, params))
+            }
+
+            pub fn from_rpc_notification(notification: RpcNotification<Value>) -> Result<Self, RpcError> {
+                let RpcNotification {
+                    jsonrpc,
+                    method,
+                    params,
+                } = notification;
+                validate_jsonrpc_version(&jsonrpc)?;
+                Self::from_method_and_params(&method, params)
+            }
+
+            pub fn from_method_and_params(method: &str, params: Value) -> Result<Self, RpcError> {
+                match method {
+                    $( $tmethod => Ok(Self::$tvar(decode_params(method, params)?)), )+
+                    $( $pmethod => Ok(Self::$pvar(decode_params(method, params)?)), )+
+                    // UPCR-2026-014 (M9-γ) + feat(envelope-wire-routing): decode
+                    // the FLATTENED wire frame — bare Envelope keys plus the
+                    // routing keys `session_id` + `topic`. Backward-compatible:
+                    // an OLD bare-envelope frame that omits `session_id` /
+                    // `topic` decodes with `session_id` defaulting to the empty
+                    // `SessionKey` and `topic` to `None` (the `#[serde(default)]`
+                    // on `EnvelopeWire`), so a legacy producer never errors here.
+                    // A multi-session consumer routes on the recovered
+                    // `session_id`; for a legacy empty key it falls back to its
+                    // ambient connection context.
+                    methods::PROJECTION_ENVELOPE => {
+                        let wire: EnvelopeWireV2 = decode_params(method, params)?;
+                        Ok(Self::EnvelopeV2(EnvelopeV2Notification {
+                            session_id: wire.session_id,
+                            topic: wire.topic,
+                            envelope: wire.envelope,
+                        }))
+                    }
+                    _ => Err(RpcError::method_not_found(method)),
+                }
+            }
         }
-    }
+    };
+}
 
-    pub fn session_id(&self) -> &SessionKey {
-        match self {
-            Self::SessionOpened(event) => &event.session_id,
-            Self::TurnStarted(event) => &event.session_id,
-            Self::MessageDelta(event) => &event.session_id,
-            Self::ReasoningDelta(event) => &event.session_id,
-            Self::VisualGenerating(event) => &event.session_id,
-            Self::VisualSucceeded(event) => &event.session_id,
-            Self::VisualFailed(event) => &event.session_id,
-            Self::VoiceExit(event) => &event.session_id,
-            Self::SkillActionJobUpdated(event) => &event.session_id,
-            Self::ToolStarted(event) => &event.session_id,
-            Self::ToolProgress(event) => &event.session_id,
-            Self::ToolCompleted(event) => &event.session_id,
-            Self::ApprovalRequested(event) => &event.session_id,
-            Self::ApprovalAutoResolved(event) => &event.session_id,
-            Self::ApprovalDecided(event) => &event.session_id,
-            Self::ApprovalCancelled(event) => &event.session_id,
-            Self::UserQuestionCancelled(event) => &event.session_id,
-            Self::UserQuestionRequested(event) => &event.session_id,
-            Self::TaskUpdated(event) => &event.session_id,
-            Self::PlanUpdated(event) => &event.session_id,
-            Self::TaskOutputDelta(event) => &event.session_id,
-            Self::ProgressUpdated(event) => &event.session_id,
-            Self::Warning(event) => &event.session_id,
-            Self::TurnCompleted(event) => &event.session_id,
-            Self::TurnError(event) => &event.session_id,
-            Self::TurnSteerDropped(event) => &event.session_id,
-            Self::ReplayLossy(event) => &event.session_id,
-            Self::TurnSpawnComplete(event) => &event.session_id,
-            Self::FileAttached(event) => &event.session_id,
-            Self::VoiceAudioChunk(event) => &event.session_id,
-            Self::SessionEventBridged(event) => &event.session_id,
-            Self::RouterStatus(event) => &event.session_id,
-            Self::RouterFailover(event) => &event.session_id,
-            Self::QueueState(event) => &event.session_id,
-            Self::AgentUpdated(event) => &event.session_id,
-            Self::AgentOutputDelta(event) => &event.session_id,
-            Self::AgentArtifactUpdated(event) => &event.session_id,
-            Self::SessionGoalUpdated(event) => &event.session_id,
-            Self::SessionGoalCleared(event) => &event.session_id,
-            Self::LoopUpdated(event) => &event.session_id,
-            Self::LoopFired(event) => &event.session_id,
-            Self::MonitorUpdated(event) => &event.session_id,
-            Self::MonitorFired(event) => &event.session_id,
-            Self::MonitorExpired(event) => &event.session_id,
-            Self::ContextCompactionCompleted(event) => &event.session_id,
-            Self::ContextCompactionStarted(event) => &event.session_id,
-            Self::ContextNormalizationReported(event) => &event.session_id,
-            Self::ContextStateReported(event) => &event.session_id,
-            Self::SessionOrchestration(event) => &event.session_id,
-            Self::PeerStaged(event) => &event.session_id,
-            Self::PeerUpdated(event) => &event.session_id,
-            Self::PeerClosed(event) => &event.session_id,
-            Self::BackgroundActivity(event) => &event.session_id,
-            Self::PeerTeamMessageReceived(event) => &event.session_id,
-            Self::EnvelopeV2(event) => &event.session_id,
-        }
-    }
-
-    pub fn topic(&self) -> Option<&str> {
-        match self {
-            Self::TurnStarted(event) => event.topic.as_deref().or_else(|| event.session_id.topic()),
-            Self::MessageDelta(event) => {
-                event.topic.as_deref().or_else(|| event.session_id.topic())
-            }
-            Self::ReasoningDelta(event) => {
-                event.topic.as_deref().or_else(|| event.session_id.topic())
-            }
-            Self::VisualGenerating(event) => {
-                event.topic.as_deref().or_else(|| event.session_id.topic())
-            }
-            Self::VisualSucceeded(event) => {
-                event.topic.as_deref().or_else(|| event.session_id.topic())
-            }
-            Self::VoiceExit(event) => event.topic.as_deref().or_else(|| event.session_id.topic()),
-            Self::VisualFailed(event) => {
-                event.topic.as_deref().or_else(|| event.session_id.topic())
-            }
-            Self::ToolStarted(event) => event.topic.as_deref().or_else(|| event.session_id.topic()),
-            Self::ToolProgress(event) => {
-                event.topic.as_deref().or_else(|| event.session_id.topic())
-            }
-            Self::ToolCompleted(event) => {
-                event.topic.as_deref().or_else(|| event.session_id.topic())
-            }
-            Self::ApprovalRequested(event) => {
-                event.topic.as_deref().or_else(|| event.session_id.topic())
-            }
-            Self::ApprovalAutoResolved(event) => {
-                event.topic.as_deref().or_else(|| event.session_id.topic())
-            }
-            Self::ApprovalDecided(event) => {
-                event.topic.as_deref().or_else(|| event.session_id.topic())
-            }
-            Self::ApprovalCancelled(event) => {
-                event.topic.as_deref().or_else(|| event.session_id.topic())
-            }
-            Self::UserQuestionCancelled(event) => {
-                event.topic.as_deref().or_else(|| event.session_id.topic())
-            }
-            Self::UserQuestionRequested(event) => {
-                event.topic.as_deref().or_else(|| event.session_id.topic())
-            }
-            Self::TaskUpdated(event) => event.topic.as_deref().or_else(|| event.session_id.topic()),
-            Self::PlanUpdated(event) => event.topic.as_deref().or_else(|| event.session_id.topic()),
-            Self::TaskOutputDelta(event) => {
-                event.topic.as_deref().or_else(|| event.session_id.topic())
-            }
-            Self::TurnCompleted(event) => {
-                event.topic.as_deref().or_else(|| event.session_id.topic())
-            }
-            Self::TurnError(event) => event.topic.as_deref().or_else(|| event.session_id.topic()),
-            Self::TurnSteerDropped(event) => {
-                event.topic.as_deref().or_else(|| event.session_id.topic())
-            }
-            Self::TurnSpawnComplete(event) => {
-                event.topic.as_deref().or_else(|| event.session_id.topic())
-            }
-            Self::FileAttached(event) => {
-                event.topic.as_deref().or_else(|| event.session_id.topic())
-            }
-            Self::VoiceAudioChunk(event) => {
-                event.topic.as_deref().or_else(|| event.session_id.topic())
-            }
-            Self::SessionEventBridged(event) => {
-                event.topic.as_deref().or_else(|| event.session_id.topic())
-            }
-            Self::EnvelopeV2(event) => event.topic.as_deref().or_else(|| event.session_id.topic()),
-            Self::PeerTeamMessageReceived(event) => {
-                event.topic.as_deref().or_else(|| event.session_id.topic())
-            }
-            _ => self.session_id().topic(),
-        }
-    }
-
-    pub fn stamp_topic_from_session(&mut self) {
-        let Some(topic) = self.session_id().topic().map(ToOwned::to_owned) else {
-            return;
-        };
-        match self {
-            Self::TurnStarted(event) => set_topic_if_absent(&mut event.topic, &topic),
-            Self::MessageDelta(event) => set_topic_if_absent(&mut event.topic, &topic),
-            Self::ReasoningDelta(event) => set_topic_if_absent(&mut event.topic, &topic),
-            Self::VisualGenerating(event) => set_topic_if_absent(&mut event.topic, &topic),
-            Self::VisualSucceeded(event) => set_topic_if_absent(&mut event.topic, &topic),
-            Self::VisualFailed(event) => set_topic_if_absent(&mut event.topic, &topic),
-            Self::VoiceExit(event) => set_topic_if_absent(&mut event.topic, &topic),
-            Self::ToolStarted(event) => set_topic_if_absent(&mut event.topic, &topic),
-            Self::ToolProgress(event) => set_topic_if_absent(&mut event.topic, &topic),
-            Self::ToolCompleted(event) => set_topic_if_absent(&mut event.topic, &topic),
-            Self::ApprovalRequested(event) => set_topic_if_absent(&mut event.topic, &topic),
-            Self::ApprovalAutoResolved(event) => set_topic_if_absent(&mut event.topic, &topic),
-            Self::ApprovalDecided(event) => set_topic_if_absent(&mut event.topic, &topic),
-            Self::ApprovalCancelled(event) => set_topic_if_absent(&mut event.topic, &topic),
-            Self::UserQuestionCancelled(event) => set_topic_if_absent(&mut event.topic, &topic),
-            Self::UserQuestionRequested(event) => set_topic_if_absent(&mut event.topic, &topic),
-            Self::TaskUpdated(event) => set_topic_if_absent(&mut event.topic, &topic),
-            Self::PlanUpdated(event) => set_topic_if_absent(&mut event.topic, &topic),
-            Self::TaskOutputDelta(event) => set_topic_if_absent(&mut event.topic, &topic),
-            Self::TurnCompleted(event) => set_topic_if_absent(&mut event.topic, &topic),
-            Self::TurnError(event) => set_topic_if_absent(&mut event.topic, &topic),
-            Self::TurnSteerDropped(event) => set_topic_if_absent(&mut event.topic, &topic),
-            Self::TurnSpawnComplete(event) => set_topic_if_absent(&mut event.topic, &topic),
-            Self::FileAttached(event) => set_topic_if_absent(&mut event.topic, &topic),
-            Self::VoiceAudioChunk(event) => set_topic_if_absent(&mut event.topic, &topic),
-            Self::SessionEventBridged(event) => set_topic_if_absent(&mut event.topic, &topic),
-            Self::EnvelopeV2(event) => set_topic_if_absent(&mut event.topic, &topic),
-            Self::PeerTeamMessageReceived(event) => set_topic_if_absent(&mut event.topic, &topic),
-            _ => {}
-        }
-    }
-
-    pub fn into_rpc_notification(mut self) -> Result<RpcNotification<Value>, serde_json::Error> {
-        self.stamp_topic_from_session();
-        let method = self.method();
-        let params = match self {
-            Self::UserQuestionCancelled(params) => serde_json::to_value(params),
-            Self::SessionOpened(params) => serde_json::to_value(params),
-            Self::TurnStarted(params) => serde_json::to_value(params),
-            Self::MessageDelta(params) => serde_json::to_value(params),
-            Self::ReasoningDelta(params) => serde_json::to_value(params),
-            Self::VisualGenerating(params) => serde_json::to_value(params),
-            Self::VisualSucceeded(params) => serde_json::to_value(params),
-            Self::VisualFailed(params) => serde_json::to_value(params),
-            Self::VoiceExit(params) => serde_json::to_value(params),
-            Self::SkillActionJobUpdated(params) => serde_json::to_value(params),
-            Self::ToolStarted(params) => serde_json::to_value(params),
-            Self::ToolProgress(params) => serde_json::to_value(params),
-            Self::ToolCompleted(params) => serde_json::to_value(params),
-            Self::ApprovalRequested(params) => serde_json::to_value(params),
-            Self::ApprovalAutoResolved(params) => serde_json::to_value(params),
-            Self::ApprovalDecided(params) => serde_json::to_value(params),
-            Self::ApprovalCancelled(params) => serde_json::to_value(params),
-            Self::UserQuestionRequested(params) => serde_json::to_value(params),
-            Self::TaskUpdated(params) => serde_json::to_value(params),
-            Self::PlanUpdated(params) => serde_json::to_value(params),
-            Self::TaskOutputDelta(params) => serde_json::to_value(params),
-            Self::ProgressUpdated(params) => serde_json::to_value(params),
-            Self::Warning(params) => serde_json::to_value(params),
-            Self::TurnCompleted(params) => serde_json::to_value(params),
-            Self::TurnError(params) => serde_json::to_value(params),
-            Self::TurnSteerDropped(params) => serde_json::to_value(params),
-            Self::ReplayLossy(params) => serde_json::to_value(params),
-            Self::TurnSpawnComplete(params) => serde_json::to_value(params),
-            Self::FileAttached(params) => serde_json::to_value(params),
-            Self::VoiceAudioChunk(params) => serde_json::to_value(params),
-            Self::SessionEventBridged(params) => serde_json::to_value(params),
-            Self::RouterStatus(params) => serde_json::to_value(params),
-            Self::RouterFailover(params) => serde_json::to_value(params),
-            Self::QueueState(params) => serde_json::to_value(params),
-            Self::AgentUpdated(params) => serde_json::to_value(params),
-            Self::AgentOutputDelta(params) => serde_json::to_value(params),
-            Self::AgentArtifactUpdated(params) => serde_json::to_value(params),
-            Self::SessionGoalUpdated(params) => serde_json::to_value(params),
-            Self::SessionGoalCleared(params) => serde_json::to_value(params),
-            Self::LoopUpdated(params) => serde_json::to_value(params),
-            Self::LoopFired(params) => serde_json::to_value(params),
-            Self::MonitorUpdated(params) => serde_json::to_value(params),
-            Self::MonitorFired(params) => serde_json::to_value(params),
-            Self::MonitorExpired(params) => serde_json::to_value(params),
-            Self::ContextCompactionCompleted(params) => serde_json::to_value(params),
-            Self::ContextCompactionStarted(params) => serde_json::to_value(params),
-            Self::ContextNormalizationReported(params) => serde_json::to_value(params),
-            Self::ContextStateReported(params) => serde_json::to_value(params),
-            Self::SessionOrchestration(params) => serde_json::to_value(params),
-            // #1801 v3: `topic` on the payload is the staged PEER's topic
-            // (`peer-<slug>`), NOT this notification's routing topic — the
-            // `stamp_topic_from_session` catch-all above leaves it alone,
-            // and routing keys off `session_id` (the originating session).
-            Self::PeerStaged(params) => serde_json::to_value(params),
-            Self::PeerUpdated(params) => serde_json::to_value(params),
-            Self::PeerClosed(params) => serde_json::to_value(params),
-            // #2019: routing keys off `session_id` like every other
-            // session-scoped notification; the origin fields are payload.
-            Self::BackgroundActivity(params) => serde_json::to_value(params),
-            Self::PeerTeamMessageReceived(params) => serde_json::to_value(params),
-            // UPCR-2026-014 (M9-γ) + feat(envelope-wire-routing): the wire
-            // shape per spec § 14.1 is the bare `Envelope` fields FLATTENED
-            // with the routing keys `session_id` (the bare base key) +
-            // optional `topic`, i.e. `{ thread_id, seq, client_message_id?,
-            // payload, session_id, topic? }`. A multi-session client routes
-            // on `session_id`; a topic-scoped pane routes on `topic`.
-            //
-            // The flatten keeps the bare Envelope keys at the TOP level so
-            // an older/tolerant client (e.g. the octos-web bridge) that
-            // reads `thread_id`/`seq`/`payload` top-level and ignores
-            // unknown keys decodes it unchanged. The matching decoder in
-            // `from_method_and_params` accepts an OLD frame lacking
-            // `session_id` (defaults to empty / `None`).
-            //
-            // Codex #1336 round-2 BLOCKER 4 required that the DURABLE
-            // LEDGER preserve routing on disk: that invariant is unchanged
-            // — the disk path uses the derive-based `Serialize` on
-            // `EnvelopeNotification` (nested `{ session_id, topic,
-            // envelope }`), which this wire DTO does NOT touch. Only the
-            // WIRE is un-stripped here.
-            //
-            // codex BLOCKER (feat(envelope-wire-routing)): on a TOPIC
-            // turn, `turn/start` folds the topic into `session_id` as
-            // `"base#topic"` and that composite key is carried forward
-            // into the emitted `EnvelopeNotification.session_id`. A client
-            // only knows the bare base key, so a `"base#topic"` wire key
-            // misroutes the message and defeats orphan-chip self-heal —
-            // and it contradicts the spec text above (wire = bare base key
-            // + separate topic). Normalize the wire `session_id` to the
-            // base key here (wire boundary ONLY; the disk derive keeps
-            // `"base#topic"`), and keep the topic — recovering it from the
-            // suffix when the explicit `topic` field is empty so it is
-            // never lost.
-            // The canonical projection envelope flattens its routing keys and
-            // bare envelope fields at the top level; `turn_id` is always
-            // present, which the decoder uses to recognize the shape.
-            Self::EnvelopeV2(params) => serde_json::to_value(&EnvelopeWireV2 {
-                session_id: SessionKey(params.session_id.base_key().to_owned()),
-                topic: params
-                    .topic
-                    .clone()
-                    .or_else(|| params.session_id.topic().map(str::to_owned)),
-                envelope: params.envelope,
-            }),
-        }?;
-
-        Ok(RpcNotification::new(method, params))
-    }
-
-    pub fn from_rpc_notification(notification: RpcNotification<Value>) -> Result<Self, RpcError> {
-        let RpcNotification {
-            jsonrpc,
-            method,
-            params,
-        } = notification;
-
-        validate_jsonrpc_version(&jsonrpc)?;
-        Self::from_method_and_params(&method, params)
-    }
-
-    pub fn from_method_and_params(method: &str, params: Value) -> Result<Self, RpcError> {
-        match method {
-            methods::SESSION_OPEN => Ok(Self::SessionOpened(decode_params(method, params)?)),
-            methods::TURN_STARTED => Ok(Self::TurnStarted(decode_params(method, params)?)),
-            methods::MESSAGE_DELTA => Ok(Self::MessageDelta(decode_params(method, params)?)),
-            methods::MESSAGE_REASONING_DELTA => {
-                Ok(Self::ReasoningDelta(decode_params(method, params)?))
-            }
-            methods::VISUAL_GENERATING => {
-                Ok(Self::VisualGenerating(decode_params(method, params)?))
-            }
-            methods::VISUAL_SUCCEEDED => Ok(Self::VisualSucceeded(decode_params(method, params)?)),
-            methods::VISUAL_FAILED => Ok(Self::VisualFailed(decode_params(method, params)?)),
-            methods::VOICE_EXIT => Ok(Self::VoiceExit(decode_params(method, params)?)),
-            methods::SKILL_ACTION_JOB_UPDATED => {
-                Ok(Self::SkillActionJobUpdated(decode_params(method, params)?))
-            }
-            methods::TOOL_STARTED => Ok(Self::ToolStarted(decode_params(method, params)?)),
-            methods::TOOL_PROGRESS => Ok(Self::ToolProgress(decode_params(method, params)?)),
-            methods::TOOL_COMPLETED => Ok(Self::ToolCompleted(decode_params(method, params)?)),
-            methods::APPROVAL_REQUESTED => {
-                Ok(Self::ApprovalRequested(decode_params(method, params)?))
-            }
-            methods::APPROVAL_AUTO_RESOLVED => {
-                Ok(Self::ApprovalAutoResolved(decode_params(method, params)?))
-            }
-            methods::APPROVAL_DECIDED => Ok(Self::ApprovalDecided(decode_params(method, params)?)),
-            methods::APPROVAL_CANCELLED => {
-                Ok(Self::ApprovalCancelled(decode_params(method, params)?))
-            }
-            methods::USER_QUESTION_CANCELLED => {
-                Ok(Self::UserQuestionCancelled(decode_params(method, params)?))
-            }
-            methods::USER_QUESTION_REQUESTED => {
-                Ok(Self::UserQuestionRequested(decode_params(method, params)?))
-            }
-            methods::TASK_UPDATED => Ok(Self::TaskUpdated(decode_params(method, params)?)),
-            methods::PLAN_UPDATED => Ok(Self::PlanUpdated(decode_params(method, params)?)),
-            methods::TASK_OUTPUT_DELTA => Ok(Self::TaskOutputDelta(decode_params(method, params)?)),
-            methods::PROGRESS_UPDATED => Ok(Self::ProgressUpdated(decode_params(method, params)?)),
-            methods::WARNING => Ok(Self::Warning(decode_params(method, params)?)),
-            methods::TURN_COMPLETED => Ok(Self::TurnCompleted(decode_params(method, params)?)),
-            methods::TURN_ERROR => Ok(Self::TurnError(decode_params(method, params)?)),
-            methods::TURN_STEER_DROPPED => {
-                Ok(Self::TurnSteerDropped(decode_params(method, params)?))
-            }
-            methods::REPLAY_LOSSY => Ok(Self::ReplayLossy(decode_params(method, params)?)),
-            methods::TURN_SPAWN_COMPLETE => {
-                Ok(Self::TurnSpawnComplete(decode_params(method, params)?))
-            }
-            methods::FILE_ATTACHED => Ok(Self::FileAttached(decode_params(method, params)?)),
-            methods::VOICE_AUDIO_CHUNK => Ok(Self::VoiceAudioChunk(decode_params(method, params)?)),
-            methods::SESSION_EVENT => Ok(Self::SessionEventBridged(decode_params(method, params)?)),
-            methods::ROUTER_STATUS => Ok(Self::RouterStatus(decode_params(method, params)?)),
-            methods::ROUTER_FAILOVER => Ok(Self::RouterFailover(decode_params(method, params)?)),
-            methods::QUEUE_STATE => Ok(Self::QueueState(decode_params(method, params)?)),
-            methods::AGENT_UPDATED => Ok(Self::AgentUpdated(decode_params(method, params)?)),
-            methods::AGENT_OUTPUT_DELTA => {
-                Ok(Self::AgentOutputDelta(decode_params(method, params)?))
-            }
-            methods::AGENT_ARTIFACT_UPDATED => {
-                Ok(Self::AgentArtifactUpdated(decode_params(method, params)?))
-            }
-            methods::SESSION_GOAL_UPDATED => {
-                Ok(Self::SessionGoalUpdated(decode_params(method, params)?))
-            }
-            methods::SESSION_GOAL_CLEARED => {
-                Ok(Self::SessionGoalCleared(decode_params(method, params)?))
-            }
-            methods::LOOP_UPDATED => Ok(Self::LoopUpdated(decode_params(method, params)?)),
-            methods::LOOP_FIRED => Ok(Self::LoopFired(decode_params(method, params)?)),
-            methods::MONITOR_UPDATED => Ok(Self::MonitorUpdated(decode_params(method, params)?)),
-            methods::MONITOR_FIRED => Ok(Self::MonitorFired(decode_params(method, params)?)),
-            methods::MONITOR_EXPIRED => Ok(Self::MonitorExpired(decode_params(method, params)?)),
-            methods::CONTEXT_COMPACTION_STARTED => Ok(Self::ContextCompactionStarted(
-                decode_params(method, params)?,
-            )),
-            methods::CONTEXT_COMPACTION_COMPLETED => Ok(Self::ContextCompactionCompleted(
-                decode_params(method, params)?,
-            )),
-            methods::CONTEXT_NORMALIZATION_REPORTED => Ok(Self::ContextNormalizationReported(
-                decode_params(method, params)?,
-            )),
-            methods::CONTEXT_STATE_REPORTED => {
-                Ok(Self::ContextStateReported(decode_params(method, params)?))
-            }
-            methods::SESSION_ORCHESTRATION => {
-                Ok(Self::SessionOrchestration(decode_params(method, params)?))
-            }
-            methods::PEER_STAGED => Ok(Self::PeerStaged(decode_params(method, params)?)),
-            methods::PEER_UPDATED => Ok(Self::PeerUpdated(decode_params(method, params)?)),
-            methods::PEER_CLOSED => Ok(Self::PeerClosed(decode_params(method, params)?)),
-            methods::BACKGROUND_ACTIVITY => {
-                Ok(Self::BackgroundActivity(decode_params(method, params)?))
-            }
-            methods::PEER_TEAM_MESSAGE_RECEIVED => Ok(Self::PeerTeamMessageReceived(
-                decode_params(method, params)?,
-            )),
-            // UPCR-2026-014 (M9-γ) + feat(envelope-wire-routing): decode
-            // the FLATTENED wire frame — bare Envelope keys plus the
-            // routing keys `session_id` + `topic`. Backward-compatible:
-            // an OLD bare-envelope frame that omits `session_id` /
-            // `topic` decodes with `session_id` defaulting to the empty
-            // `SessionKey` and `topic` to `None` (the `#[serde(default)]`
-            // on `EnvelopeWire`), so a legacy producer never errors here.
-            // A multi-session consumer routes on the recovered
-            // `session_id`; for a legacy empty key it falls back to its
-            // ambient connection context.
-            methods::PROJECTION_ENVELOPE => {
-                let wire: EnvelopeWireV2 = decode_params(method, params)?;
-                Ok(Self::EnvelopeV2(EnvelopeV2Notification {
-                    session_id: wire.session_id,
-                    topic: wire.topic,
-                    envelope: wire.envelope,
-                }))
-            }
-            _ => Err(RpcError::method_not_found(method)),
-        }
-    }
+impl_ui_notifications! {
+    topic: [
+        TurnStarted => methods::TURN_STARTED;
+        MessageDelta => methods::MESSAGE_DELTA;
+        ReasoningDelta => methods::MESSAGE_REASONING_DELTA;
+        VisualGenerating => methods::VISUAL_GENERATING;
+        VisualSucceeded => methods::VISUAL_SUCCEEDED;
+        VisualFailed => methods::VISUAL_FAILED;
+        VoiceExit => methods::VOICE_EXIT;
+        ToolStarted => methods::TOOL_STARTED;
+        ToolProgress => methods::TOOL_PROGRESS;
+        ToolCompleted => methods::TOOL_COMPLETED;
+        ApprovalRequested => methods::APPROVAL_REQUESTED;
+        ApprovalAutoResolved => methods::APPROVAL_AUTO_RESOLVED;
+        ApprovalDecided => methods::APPROVAL_DECIDED;
+        ApprovalCancelled => methods::APPROVAL_CANCELLED;
+        UserQuestionCancelled => methods::USER_QUESTION_CANCELLED;
+        UserQuestionRequested => methods::USER_QUESTION_REQUESTED;
+        TaskUpdated => methods::TASK_UPDATED;
+        PlanUpdated => methods::PLAN_UPDATED;
+        TaskOutputDelta => methods::TASK_OUTPUT_DELTA;
+        TurnCompleted => methods::TURN_COMPLETED;
+        TurnError => methods::TURN_ERROR;
+        TurnSteerDropped => methods::TURN_STEER_DROPPED;
+        TurnSpawnComplete => methods::TURN_SPAWN_COMPLETE;
+        FileAttached => methods::FILE_ATTACHED;
+        VoiceAudioChunk => methods::VOICE_AUDIO_CHUNK;
+        SessionEventBridged => methods::SESSION_EVENT;
+        PeerTeamMessageReceived => methods::PEER_TEAM_MESSAGE_RECEIVED;
+    ],
+    plain: [
+        SessionOpened => methods::SESSION_OPEN;
+        SkillActionJobUpdated => methods::SKILL_ACTION_JOB_UPDATED;
+        ProgressUpdated => methods::PROGRESS_UPDATED;
+        Warning => methods::WARNING;
+        ReplayLossy => methods::REPLAY_LOSSY;
+        RouterStatus => methods::ROUTER_STATUS;
+        RouterFailover => methods::ROUTER_FAILOVER;
+        QueueState => methods::QUEUE_STATE;
+        AgentUpdated => methods::AGENT_UPDATED;
+        AgentOutputDelta => methods::AGENT_OUTPUT_DELTA;
+        AgentArtifactUpdated => methods::AGENT_ARTIFACT_UPDATED;
+        SessionGoalUpdated => methods::SESSION_GOAL_UPDATED;
+        SessionGoalCleared => methods::SESSION_GOAL_CLEARED;
+        LoopUpdated => methods::LOOP_UPDATED;
+        LoopFired => methods::LOOP_FIRED;
+        MonitorUpdated => methods::MONITOR_UPDATED;
+        MonitorFired => methods::MONITOR_FIRED;
+        MonitorExpired => methods::MONITOR_EXPIRED;
+        ContextCompactionCompleted => methods::CONTEXT_COMPACTION_COMPLETED;
+        ContextCompactionStarted => methods::CONTEXT_COMPACTION_STARTED;
+        ContextNormalizationReported => methods::CONTEXT_NORMALIZATION_REPORTED;
+        ContextStateReported => methods::CONTEXT_STATE_REPORTED;
+        SessionOrchestration => methods::SESSION_ORCHESTRATION;
+        // #1801 v3: `topic` on the payload is the staged PEER's topic
+        // (`peer-<slug>`), NOT this notification's routing topic — the
+        // `stamp_topic_from_session` catch-all above leaves it alone,
+        // and routing keys off `session_id` (the originating session).
+        // This is why PeerStaged stays in `plain:`, not `topic:`.
+        PeerStaged => methods::PEER_STAGED;
+        PeerUpdated => methods::PEER_UPDATED;
+        PeerClosed => methods::PEER_CLOSED;
+        // #2019: routing keys off `session_id` like every other
+        // session-scoped notification; the origin fields are payload.
+        BackgroundActivity => methods::BACKGROUND_ACTIVITY;
+    ],
 }

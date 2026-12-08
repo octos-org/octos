@@ -7,38 +7,20 @@ async fn make_m11e_profile_with_llm(
     llm: Arc<dyn octos_llm::LlmProvider>,
 ) -> Arc<crate::runtime::ProfileRuntime> {
     std::fs::create_dir_all(data_dir).expect("profile data dir");
-    // These fixtures model profiles that existed at server startup, so they
-    // keep the pre-upgrade per-profile chat root. Registration now requires
-    // real pre-upgrade data (T-0670), so plant the entry an upgraded profile
-    // would actually have left behind.
     let legacy_root = data_dir.join("chats");
     std::fs::create_dir_all(&legacy_root).expect("legacy chats root");
     std::fs::write(legacy_root.join(".pre-upgrade"), b"").expect("pre-upgrade evidence");
-    crate::runtime::chat_workspace::register_existing_profile(data_dir)
-        .expect("existing-profile chat root");
-    let memory = Arc::new(
-        octos_memory::EpisodeStore::open(data_dir)
-            .await
-            .expect("episode store"),
-    );
-    let memory_store = Arc::new(
-        octos_memory::MemoryStore::open(data_dir)
-            .await
-            .expect("memory store"),
-    );
-    let tool_config = Arc::new(
-        octos_agent::ToolConfigStore::open(data_dir)
-            .await
-            .expect("tool config store"),
-    );
+    crate::runtime::chat_workspace::register_existing_profile(data_dir).expect("chat root");
+    let memory = Arc::new(octos_memory::EpisodeStore::open(data_dir).await.unwrap());
+    let memory_store = Arc::new(octos_memory::MemoryStore::open(data_dir).await.unwrap());
+    let tool_config = Arc::new(octos_agent::ToolConfigStore::open(data_dir).await.unwrap());
     let sandbox = octos_agent::SandboxConfig::default();
     let base_tools = Arc::new(octos_agent::ToolRegistry::with_builtins_and_sandbox(
         data_dir,
         octos_agent::create_sandbox(&sandbox),
     ));
     let recall = Arc::new(
-        octos_memory::RecallStore::open(data_dir, octos_memory::RecallConfig::default())
-            .expect("recall store"),
+        octos_memory::RecallStore::open(data_dir, octos_memory::RecallConfig::default()).unwrap(),
     );
     Arc::new(crate::runtime::ProfileRuntime {
         profile_id: profile_id.to_string(),
@@ -72,21 +54,7 @@ async fn make_m11e_profile_with_llm(
         plugin_tool_names: Vec::new(),
         skill_actions: Vec::new(),
         mcp_client: None,
-        plugin_reload: Some(Arc::new(
-            crate::runtime::profile::ProfilePluginReloadConfig {
-                base_tools: Arc::clone(&base_tools),
-                plugin_dirs: vec![data_dir.join("skills")],
-                plugin_env: Vec::new(),
-                work_dir: data_dir.to_path_buf(),
-                synthesis_config: None,
-                require_signed: false,
-                tool_policy: None,
-                context_filter: Vec::new(),
-                host_hooks: Vec::new(),
-                gateway_system_prompt: None,
-                skill_filter: None,
-            },
-        )),
+        plugin_reload: None,
         plugin_dirs: vec![data_dir.join("skills")],
         plugin_prompt_fragments: Vec::new(),
         plugin_hooks: Vec::new(),
@@ -152,10 +120,6 @@ pub(crate) async fn delete_session_as_admin(
     .status()
 }
 
-/// Bootstrapping a profile runtime registers its chats root in the
-/// process-global hidden-folder set. The returned cleanup handle removes
-/// those registrations when it drops — bind it (e.g. `_hidden`) so it
-/// outlives the test's tempdir usage but not the tempdir itself (T-0700).
 pub(crate) async fn state_with_profile_llm(
     data_dir: &std::path::Path,
     profile_id: &str,
@@ -167,49 +131,30 @@ pub(crate) async fn state_with_profile_llm(
 ) {
     std::fs::create_dir_all(data_dir).expect("data dir");
     let cleanup = crate::runtime::chat_workspace::hidden_fixture_cleanup(data_dir);
-
     let sessions = Arc::new(tokio::sync::Mutex::new(
         octos_bus::SessionManager::open(data_dir).expect("session manager"),
     ));
-
-    let profile_data_dir = data_dir.join("profiles").join(profile_id).join("data");
-    let profile_runtime = make_m11e_profile_with_llm(profile_id, &profile_data_dir, llm).await;
-
-    let mut profiles = HashMap::new();
-    profiles.insert(profile_id.to_string(), profile_runtime.clone());
-
+    let profile_runtime = make_m11e_profile_with_llm(
+        profile_id,
+        &data_dir.join("profiles").join(profile_id).join("data"),
+        llm,
+    )
+    .await;
+    let profiles = HashMap::from([(profile_id.to_string(), profile_runtime.clone())]);
     let state = Arc::new(AppState {
         profiles: crate::runtime::ProfileRuntimeRegistry::from_startup(profiles),
         sessions: Some(sessions),
         ..AppState::empty_for_tests()
     });
-
     (state, profile_runtime, cleanup)
 }
 
-// T-0636: the two runs of a `SessionTurnService` twin test, one through the
-// WebSocket handler and one through the service with no socket.
-
-// ---------------------------------------------------------------------------
-// OctoSense ADR 0004 G1 (kernel half): an external client's approvals go only
-// to that client (UPCR-2026-036).
-// ---------------------------------------------------------------------------
-
-/// A stub model's reply: run `tool_calls`, or else end the turn with
-/// `content`.
-pub(crate) fn stub_reply(
-    content: Option<&str>,
-    tool_calls: Vec<octos_core::ToolCall>,
-) -> octos_llm::ChatResponse {
+pub(crate) fn stub_reply(content: Option<&str>) -> octos_llm::ChatResponse {
     octos_llm::ChatResponse {
         content: content.map(str::to_owned),
         reasoning_content: None,
-        stop_reason: if tool_calls.is_empty() {
-            octos_llm::StopReason::EndTurn
-        } else {
-            octos_llm::StopReason::ToolUse
-        },
-        tool_calls,
+        stop_reason: octos_llm::StopReason::EndTurn,
+        tool_calls: Vec::new(),
         usage: octos_llm::TokenUsage {
             input_tokens: 1,
             output_tokens: 1,
@@ -219,4 +164,108 @@ pub(crate) fn stub_reply(
     }
 }
 
-// ---- T-0752: shared ledger-event constructors for hydrate tests ----
+#[test]
+fn admin_onboarding_and_solo_boundary_are_enforced() {
+    use crate::config::DeploymentMode;
+    use crate::user_store::{User, UserRole, UserStore};
+    use octos_ui_protocol::ui_protocol::ProfileLocalCreateParams as Params;
+    let dir = tempfile::tempdir().unwrap();
+    let (profiles, users) = (
+        Arc::new(crate::profiles::ProfileStore::open_unified(dir.path()).unwrap()),
+        Arc::new(UserStore::open(dir.path()).unwrap()),
+    );
+    for (id, role) in [
+        ("demoted", UserRole::User),
+        ("alice", UserRole::User),
+        ("boss", UserRole::Admin),
+    ] {
+        users
+            .save(&User {
+                id: id.into(),
+                email: format!("{id}@t.local"),
+                name: id.into(),
+                role,
+                created_at: Utc::now(),
+                last_login_at: None,
+            })
+            .unwrap();
+    }
+    let st = AppState {
+        deployment_mode: DeploymentMode::Local,
+        solo_login_enabled: false,
+        profile_store: Some(profiles),
+        user_store: Some(users),
+        ..AppState::empty_for_tests()
+    };
+    let mk = |r: &str| Params {
+        requested_id: Some(r.into()),
+        name: r.into(),
+        username: String::new(),
+        email: String::new(),
+        make_default: Some(true),
+    };
+    let u = |id: &str, role| AuthIdentity::User {
+        id: id.into(),
+        role,
+        account_created_at: None,
+    };
+    let (boss, demoted, alice, p, m) = (
+        u("boss", UserRole::Admin),
+        u("demoted", UserRole::Admin),
+        u("alice", UserRole::User),
+        dir.path().to_str().unwrap(),
+        APPUI_METHOD_PROFILE_LLM_UPSERT,
+    );
+    let r = create_or_get_local_profile_for_connection(
+        &st,
+        Some(&AuthIdentity::Admin),
+        false,
+        false,
+        mk("coding"),
+    )
+    .unwrap();
+    assert_eq!(
+        (r.profile_id.as_str(), r.runtime_mode.as_str()),
+        ("coding", "local")
+    );
+    assert!(onboarding_workspace_probe_result(&st, Some(&boss), false, false, p).is_ok());
+    assert_eq!(
+        authorize_profile_llm_mutation(&st, m, Some(&boss), Some("boss"), false, false, false)
+            .unwrap(),
+        None
+    );
+    assert!(create_or_get_local_solo_profile(&st, mk("solo-x")).is_err());
+    for (id, e, i) in [
+        (None, false, false),
+        (Some(&alice), false, false),
+        (Some(&demoted), false, false),
+        (Some(&AuthIdentity::Admin), true, false),
+        (Some(&AuthIdentity::Admin), false, true),
+    ] {
+        assert!(create_or_get_local_profile_for_connection(&st, id, e, i, mk("x")).is_err());
+        assert!(onboarding_workspace_probe_result(&st, id, e, i, p).is_err());
+        assert!(authorize_profile_llm_mutation(&st, m, id, Some("alice"), e, i, false).is_err());
+    }
+    let tenant = AppState {
+        deployment_mode: DeploymentMode::Tenant,
+        ..st
+    };
+    assert!(
+        create_or_get_local_profile_for_connection(
+            &tenant,
+            Some(&AuthIdentity::Admin),
+            false,
+            false,
+            mk("t")
+        )
+        .is_err()
+    );
+    let caps = ConnectionUiFeatures::from_headers_and_query(&HeaderMap::new(), None)
+        .advertised_capabilities(&tenant);
+    assert!(
+        !caps
+            .supported_methods
+            .iter()
+            .any(|x| x == APPUI_METHOD_PROFILE_LOCAL_CREATE || x == m)
+    );
+}

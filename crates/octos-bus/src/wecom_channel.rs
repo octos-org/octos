@@ -231,27 +231,16 @@ impl WeComChannel {
             "text" => {
                 content = xml_extract(xml, "Content").unwrap_or_default();
             }
-            "image" => {
+            "image" | "voice" | "video" => {
+                let ext = match msg_type.as_str() {
+                    "image" => ".png",
+                    "voice" => ".amr",
+                    _ => ".mp4",
+                };
                 if let Some(media_id) = xml_extract(xml, "MediaId") {
-                    match self.download_media_file(&media_id, ".png").await {
+                    match self.download_media_file(&media_id, ext).await {
                         Ok(path) => media.push(path.display().to_string()),
-                        Err(e) => warn!("failed to download WeCom image: {e}"),
-                    }
-                }
-            }
-            "voice" => {
-                if let Some(media_id) = xml_extract(xml, "MediaId") {
-                    match self.download_media_file(&media_id, ".amr").await {
-                        Ok(path) => media.push(path.display().to_string()),
-                        Err(e) => warn!("failed to download WeCom voice: {e}"),
-                    }
-                }
-            }
-            "video" => {
-                if let Some(media_id) = xml_extract(xml, "MediaId") {
-                    match self.download_media_file(&media_id, ".mp4").await {
-                        Ok(path) => media.push(path.display().to_string()),
-                        Err(e) => warn!("failed to download WeCom video: {e}"),
+                        Err(e) => warn!("failed to download WeCom {msg_type}: {e}"),
                     }
                 }
             }
@@ -328,6 +317,13 @@ impl WeComChannel {
             nonce: String,
         }
 
+        fn plain_resp(status: u16, body: impl Into<String>) -> axum::http::Response<String> {
+            axum::http::Response::builder()
+                .status(status)
+                .body(body.into())
+                .unwrap()
+        }
+
         // GET handler for URL verification
         async fn handle_verify(
             State(state): State<WebhookState>,
@@ -341,26 +337,17 @@ impl WeComChannel {
             );
             if !octos_core::constant_time_eq(computed.as_bytes(), params.msg_signature.as_bytes()) {
                 warn!("WeCom verify: signature mismatch");
-                return axum::http::Response::builder()
-                    .status(403)
-                    .body("signature mismatch".to_string())
-                    .unwrap();
+                return plain_resp(403, "signature mismatch");
             }
 
             match decrypt_wecom_message(&state.aes_key, &params.echostr) {
                 Ok((echostr, _corp_id)) => {
                     info!("WeCom: URL verification succeeded");
-                    axum::http::Response::builder()
-                        .status(200)
-                        .body(echostr)
-                        .unwrap()
+                    plain_resp(200, echostr)
                 }
                 Err(e) => {
                     warn!("WeCom verify: decryption failed: {e}");
-                    axum::http::Response::builder()
-                        .status(400)
-                        .body("decryption failed".to_string())
-                        .unwrap()
+                    plain_resp(400, "decryption failed")
                 }
             }
         }
@@ -372,15 +359,9 @@ impl WeComChannel {
             body: String,
         ) -> impl IntoResponse {
             // Extract Encrypt field from outer XML
-            let encrypt_msg = match xml_extract(&body, "Encrypt") {
-                Some(e) => e,
-                None => {
-                    warn!("WeCom callback: no <Encrypt> in body");
-                    return axum::http::Response::builder()
-                        .status(400)
-                        .body("no Encrypt field".to_string())
-                        .unwrap();
-                }
+            let Some(encrypt_msg) = xml_extract(&body, "Encrypt") else {
+                warn!("WeCom callback: no <Encrypt> in body");
+                return plain_resp(400, "no Encrypt field");
             };
 
             // Verify signature
@@ -392,34 +373,22 @@ impl WeComChannel {
             );
             if !octos_core::constant_time_eq(computed.as_bytes(), params.msg_signature.as_bytes()) {
                 warn!("WeCom callback: signature mismatch");
-                return axum::http::Response::builder()
-                    .status(403)
-                    .body("signature mismatch".to_string())
-                    .unwrap();
+                return plain_resp(403, "signature mismatch");
             }
 
             // Decrypt
             match decrypt_wecom_message(&state.aes_key, &encrypt_msg) {
                 Ok((xml_content, ref received_corp_id)) if *received_corp_id == state.corp_id => {
                     let _ = state.inbound_tx.send(xml_content).await;
-                    axum::http::Response::builder()
-                        .status(200)
-                        .body("success".to_string())
-                        .unwrap()
+                    plain_resp(200, "success")
                 }
                 Ok((_, corp_id)) => {
                     warn!(corp_id, "WeCom callback: corp_id mismatch");
-                    axum::http::Response::builder()
-                        .status(403)
-                        .body("corp_id mismatch".to_string())
-                        .unwrap()
+                    plain_resp(403, "corp_id mismatch")
                 }
                 Err(e) => {
                     warn!("WeCom callback: decryption failed: {e}");
-                    axum::http::Response::builder()
-                        .status(400)
-                        .body("decryption failed".to_string())
-                        .unwrap()
+                    plain_resp(400, "decryption failed")
                 }
             }
         }

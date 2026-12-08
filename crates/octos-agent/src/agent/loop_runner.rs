@@ -214,6 +214,7 @@ fn compose_turn_user_content(
     is_video_call: bool,
     prompt_summary: Option<&str>,
 ) -> String {
+    let user_content = &*octos_core::secret_redaction::redact_user_input(user_content);
     let base_content = if user_content.is_empty() {
         if is_video_call {
             VIDEO_CALL_NOTE.to_string()
@@ -516,6 +517,7 @@ impl Agent {
         turn: &mut LoopTurnState,
         iteration: u32,
         task_mode: bool,
+        tracker: Option<&TokenTracker>,
     ) {
         self.llm.ensure_ready().await;
         if task_mode {
@@ -529,7 +531,32 @@ impl Agent {
             PromptContextPhase::Iteration
         };
         self.prepare_prompt_with_context_manager(messages, phase, iteration);
-        if let Some(summary) = self.take_compaction_summary() {
+        let output = self.take_compaction_output();
+        let u = &output.usage;
+        // Most iterations compact nothing; a zero record must not mark the turn priced.
+        let spent =
+            u.input_tokens + u.output_tokens + u.cache_read_tokens + u.cache_write_tokens > 0;
+        let usage = octos_core::TokenUsage {
+            input_tokens: output.usage.input_tokens,
+            output_tokens: output.usage.output_tokens,
+            reasoning_tokens: output.usage.reasoning_tokens,
+            cache_read_tokens: output.usage.cache_read_tokens,
+            cache_write_tokens: output.usage.cache_write_tokens,
+        };
+        if spent {
+            turn.record_usage(
+                &usage,
+                tracker,
+                self.response_usage_cost(
+                    usage.input_tokens,
+                    usage.output_tokens,
+                    usage.cache_read_tokens,
+                    usage.cache_write_tokens,
+                    None,
+                ),
+            );
+        }
+        if let Some(summary) = output.summary {
             self.save_conversation_episode(summary).await;
         }
     }
@@ -900,9 +927,12 @@ impl Agent {
 
                 // Build the system prompt via the shared helper in
                 // execution.rs so conversation + task loops compose the same
-                // prompt. This is where realtime sensor summary gets appended
-                // once per turn (bounded by `sensor_budget_tokens`).
-                let mut messages = vec![Message::system(super::execution::compose_system_prompt(self))];
+                // prompt. Providers with per-turn volatile content (e.g.
+                // refreshed memory) keep stable instructions in System and
+                // project volatile data as tail messages so the prompt-cache
+                // prefix stays intact across turns (#2389).
+                let (system_prompt, volatile_tail) = self.compose_turn_system_prompt(history);
+                let mut messages = vec![Message::system(system_prompt)];
 
                 // #1587: session-start conversational episodic recall.
                 // Recall on an EMPTY-history turn — normally the first turn
@@ -978,6 +1008,7 @@ impl Agent {
                     participant: None,
                 };
                 messages.push(current_user.clone());
+                messages.extend(volatile_tail);
 
                 // NEW-16 (codex design): append-only per-turn output log.
                 //
@@ -1240,7 +1271,7 @@ impl Agent {
                     // #2359: the grace iteration is the turn's terminal
                     // response, so it runs tools-disabled. A provider that
                     // ignores the empty slice gets its calls dropped below.
-                    self.prepare_model_prompt(&mut messages, &mut turn, iteration, false)
+                    self.prepare_model_prompt(&mut messages, &mut turn, iteration, false, tracker)
                         .await;
                     let total_usage = turn.total_usage().clone();
 
@@ -2110,7 +2141,7 @@ impl Agent {
                 };
                 // #2359: the grace iteration is the task's terminal response,
                 // so it runs tools-disabled, like the conversation loop.
-                self.prepare_model_prompt(&mut messages, &mut turn, iteration, true)
+                self.prepare_model_prompt(&mut messages, &mut turn, iteration, true, tracker)
                     .await;
                 let total_usage = turn.total_usage().clone();
 

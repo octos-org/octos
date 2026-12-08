@@ -55,8 +55,8 @@ pub enum LaunchDecision {
         launching_profile: String,
         existing_profiles: Vec<String>,
     },
-    /// No profile exists on the machine at all — the client must send the
-    /// user to `octoscode onboard`.
+    /// No profile exists on the machine at all — the client must onboard
+    /// via Web setup or `octos init`.
     NoProfile,
 }
 

@@ -3965,6 +3965,13 @@ pub(crate) fn redact_ui_notification_secrets(notification: &mut UiNotification) 
             redact_opt_in_place(&mut decided.scope);
         }
         UiNotification::EnvelopeV2(envelope) => match &mut envelope.envelope.payload {
+            PayloadV2::UserMessage { text, .. } | PayloadV2::AssistantPersisted { text, .. } => {
+                if let std::borrow::Cow::Owned(redacted) =
+                    octos_core::secret_redaction::redact_secret_tokens_in_text(text)
+                {
+                    *text = redacted;
+                }
+            }
             PayloadV2::ToolStart {
                 arguments_preview,
                 write_path,

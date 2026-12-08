@@ -131,14 +131,19 @@ pub(super) async fn list(
     let limit = params.limit.unwrap_or(100).clamp(1, 200);
     let rows = tokio::task::spawn_blocking(move || {
         let mut rows = Vec::new();
+        let mut seen_rows = std::collections::HashMap::new();
         for (profile, root, workspace, peers) in stores {
             if !root.join("sessions").is_dir() && !root.join("users").is_dir() {
                 continue;
             }
-            for mut row in crate::api::handlers::list_profile_sessions(&root, &busy, &profile) {
+            let profile_arc: Arc<str> = Arc::from(profile.as_str());
+            let workspace_arc: Option<Arc<str>> = workspace
+                .as_deref()
+                .map(|p| Arc::from(p.to_string_lossy().as_ref()));
+            for mut info in crate::api::handlers::list_profile_sessions(&root, &busy, &profile) {
                 // History rows do not negotiate `session.work_mode.v1`.
-                row.work_mode = None;
-                let id = history_session_id(&profile, &row.id);
+                info.work_mode = None;
+                let id = history_session_id(&profile, &info.id);
                 // Host-owned peer/context history is not a general account catalog.
                 if crate::peers::app_binding::resolve_session_app_binding(
                     &peers,
@@ -148,34 +153,27 @@ pub(super) async fn list(
                 {
                     continue;
                 }
-                if let Ok(mut value) = serde_json::to_value(row) {
-                    value["id"] = json!(id);
-                    value["profile_id"] = json!(profile);
-                    value["workspace_root"] = json!(workspace);
-                    rows.push(value);
+                let candidate = HistoryRow {
+                    id: id.clone(),
+                    profile_id: Arc::clone(&profile_arc),
+                    workspace_root: workspace_arc.clone(),
+                    info,
+                };
+                match seen_rows.entry((Arc::clone(&profile_arc), workspace_arc.clone(), id)) {
+                    std::collections::hash_map::Entry::Vacant(slot) => {
+                        slot.insert(rows.len());
+                        rows.push(candidate);
+                    }
+                    std::collections::hash_map::Entry::Occupied(slot) => {
+                        let existing = &mut rows[*slot.get()];
+                        if cmp_history_row(&candidate, existing).is_lt() {
+                            *existing = candidate;
+                        }
+                    }
                 }
             }
         }
-        rows.sort_by(|a, b| {
-            b["updated_at"]
-                .as_str()
-                .cmp(&a["updated_at"].as_str())
-                .then_with(|| a["profile_id"].as_str().cmp(&b["profile_id"].as_str()))
-                .then_with(|| {
-                    a["workspace_root"]
-                        .as_str()
-                        .cmp(&b["workspace_root"].as_str())
-                })
-                .then_with(|| a["id"].as_str().cmp(&b["id"].as_str()))
-        });
-        rows.dedup_by(|a, b| {
-            a["id"] == b["id"]
-                && a["profile_id"] == b["profile_id"]
-                && a["workspace_root"] == b["workspace_root"]
-        });
-        let total = rows.len();
-        let page: Vec<_> = rows.into_iter().skip(offset).take(limit).collect();
-        (total, page)
+        paginate_history_rows(rows, offset, limit)
     })
     .await
     .map_err(|e| RpcError::internal_error(e.to_string()))?;
@@ -194,8 +192,65 @@ pub(super) async fn list(
     )
 }
 
+struct HistoryRow {
+    id: String,
+    profile_id: Arc<str>,
+    workspace_root: Option<Arc<str>>,
+    info: crate::api::handlers::SessionInfo,
+}
+
+fn cmp_history_row(a: &HistoryRow, b: &HistoryRow) -> std::cmp::Ordering {
+    b.info
+        .updated_at
+        .as_deref()
+        .cmp(&a.info.updated_at.as_deref())
+        .then_with(|| a.profile_id.cmp(&b.profile_id))
+        .then_with(|| {
+            a.workspace_root
+                .as_deref()
+                .cmp(&b.workspace_root.as_deref())
+        })
+        .then_with(|| a.id.cmp(&b.id))
+}
+
+fn serialize_history_row(row: HistoryRow) -> Option<Value> {
+    let mut value = serde_json::to_value(row.info).ok()?;
+    value["id"] = json!(row.id);
+    value["profile_id"] = json!(row.profile_id.as_ref());
+    value["workspace_root"] = json!(row.workspace_root.as_deref());
+    Some(value)
+}
+
+fn paginate_history_rows(
+    mut rows: Vec<HistoryRow>,
+    offset: usize,
+    limit: usize,
+) -> (usize, Vec<Value>) {
+    let total = rows.len();
+    if offset >= total || limit == 0 {
+        return (total, Vec::new());
+    }
+    let end = offset.saturating_add(limit).min(total);
+    if end < total {
+        rows.select_nth_unstable_by(end, cmp_history_row);
+        rows.truncate(end);
+    }
+    if offset > 0 {
+        rows.select_nth_unstable_by(offset, cmp_history_row);
+    }
+    rows[offset..end].sort_unstable_by(cmp_history_row);
+    let page = rows
+        .drain(offset..end)
+        .filter_map(serialize_history_row)
+        .collect();
+    (total, page)
+}
+
 fn history_session_id(profile: &str, id: &str) -> String {
-    if id.starts_with(&format!("{profile}:")) {
+    if id
+        .strip_prefix(profile)
+        .is_some_and(|rest| rest.starts_with(':'))
+    {
         id.to_owned()
     } else if id == "main" {
         format!("{profile}:main")

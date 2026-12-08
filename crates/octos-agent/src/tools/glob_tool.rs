@@ -293,84 +293,79 @@ fn split_glob_prefix(pattern: &str) -> (String, String) {
 ///    are NOT traversed during descent. The walker still surfaces the
 ///    symlink ENTRY itself; canonicalize+classify drops it if the
 ///    target escapes scope.
-fn run_glob_scoped(scope: &SessionScope, pattern: String, limit: usize) -> Result<Vec<String>> {
+fn run_glob_walk(
+    anchor_dir: &std::path::Path,
+    allow_absolute: bool,
+    scope: Option<&SessionScope>,
+    pattern: String,
+    limit: usize,
+) -> Result<Vec<String>> {
     // Step 1 + 2: compute prefix and anchor walker root.
     let pattern_path = PathBuf::from(&pattern);
     let (prefix, remainder) = split_glob_prefix(&pattern);
-    let (root, glob_pattern): (PathBuf, String) = if pattern_path.is_absolute() {
+    let root = if allow_absolute && pattern_path.is_absolute() {
         // Absolute pattern. Prefix is the absolute prefix; remainder is
         // matched relative to that prefix.
-        let prefix_path = if prefix.is_empty() {
+        if prefix.is_empty() {
             // Degenerate case: pattern starts with `/*` etc. Use `/`
             // as the walker root; classification will refuse it.
             PathBuf::from("/")
         } else {
             PathBuf::from(&prefix)
-        };
-        (prefix_path, remainder)
-    } else {
-        // Relative pattern. Resolve `<workspace>/<prefix>` as the root;
+        }
+    } else if prefix.is_empty() {
+        // Relative pattern. Resolve `<anchor>/<prefix>` as the root;
         // the remainder is the globset pattern matched against
         // entry-relative-to-root.
-        let root = if prefix.is_empty() {
-            scope.workspace().to_path_buf()
-        } else {
-            scope.workspace().join(&prefix)
-        };
-        (root, remainder)
+        anchor_dir.to_path_buf()
+    } else {
+        anchor_dir.join(&prefix)
     };
 
     // Step 3: canonicalize + classify the walker root before descent.
     // Refuses any pattern whose non-glob prefix already escapes scope —
     // we never start a walk in out-of-scope territory.
-    if matches!(
-        scope.classify_canonical_path(&root),
-        PathClassification::OutOfScope
-    ) {
+    let in_scope = |p: &std::path::Path| {
+        scope
+            .is_none_or(|s| !matches!(s.classify_canonical_path(p), PathClassification::OutOfScope))
+    };
+    if !in_scope(&root) {
         // Refusing here is semantically the same as "no matches" from
         // the LLM's perspective; the canonical-classify guard would
         // also drop every entry anyway. We choose the cheap exit.
         return Ok(Vec::new());
     }
 
-    // Step 4: compile globset from the remainder pattern. When
-    // `glob_pattern` is empty, the pattern was a pure literal path; we
-    // treat the root itself as a single match if it exists and is a
-    // file.
-    let glob_set = if glob_pattern.is_empty() {
-        None
-    } else {
-        Some(build_glob_set(&glob_pattern)?)
+    // Display path: relative to the anchor (`scope.workspace()` or
+    // `base_dir`) when possible.
+    let display_rel = |p: &std::path::Path| {
+        p.strip_prefix(anchor_dir)
+            .unwrap_or(p)
+            .display()
+            .to_string()
     };
 
-    let mut files: Vec<String> = Vec::new();
-
+    // Step 4: compile globset from the remainder pattern. When the
+    // remainder is empty, the pattern was a pure literal path; we
+    // treat the root itself as a single match if it exists and is a
+    // file, mirroring `glob::glob` (which returns the literal path when
+    // it exists).
+    let mut files = Vec::new();
     // Literal-only pattern fast path: no walking needed.
-    if glob_set.is_none() {
-        if root.is_file()
-            && !matches!(
-                scope.classify_canonical_path(&root),
-                PathClassification::OutOfScope
-            )
-        {
-            let display = root
-                .strip_prefix(scope.workspace())
-                .map(|p| p.to_path_buf())
-                .unwrap_or_else(|_| root.clone());
-            files.push(display.display().to_string());
+    if remainder.is_empty() {
+        if root.is_file() && in_scope(&root) {
+            files.push(display_rel(&root));
         }
         return Ok(files);
     }
-    let glob_set = glob_set.expect("checked above");
 
+    let glob_set = build_glob_set(&remainder)?;
     // Step 5: walk with follow_links(false) so symlinks aren't traversed.
     // FIX 2: prune well-known noisy/system trees (`Library`, `.git`,
     // `node_modules`, `target`) during DESCENT via `filter_entry` so a broad
     // glob stays fast. The walker root is never pruned (anchoring AT such a
     // dir still enumerates it).
-    let walker = pruned_walker(&root);
-
-    for entry in walker {
+    for entry in pruned_walker(&root) {
         if files.len() >= limit {
             // FIX 2: log ONCE on truncation (no silent unbounded scans).
             tracing::info!(limit, "glob result truncated at limit");
@@ -387,55 +382,36 @@ fn run_glob_scoped(scope: &SessionScope, pattern: String, limit: usize) -> Resul
             }
         };
         let path = entry.path();
-
         // Skip the walker root itself (matches the prior `glob::glob`
         // behaviour, which never returned the literal anchor as a
-        // result).
-        if path == root {
-            continue;
-        }
-
-        // Skip directories — glob matches files only.
-        if path.is_dir() {
-            continue;
-        }
-
-        // Per-entry canonicalize+classify. Closes the symlink-leaf
-        // hole: a symlink under `root` pointing at `/etc/passwd` would
-        // surface as `<root>/escape`; canonicalize resolves to
-        // `/etc/passwd`, which classifies `OutOfScope`. The PRIMARY
-        // containment guarantee comes from `follow_links(false)`
+        // result), and skip directories — glob matches files only.
+        //
+        // Per-entry canonicalize+classify (`in_scope`, scoped path only).
+        // Closes the symlink-leaf hole: a symlink under `root` pointing at
+        // `/etc/passwd` would surface as `<root>/escape`; canonicalize
+        // resolves to `/etc/passwd`, which classifies `OutOfScope`. The
+        // PRIMARY containment guarantee comes from `follow_links(false)`
         // pruning subtree descent; this is the defence-in-depth check
         // for individual entries.
-        if matches!(
-            scope.classify_canonical_path(path),
-            PathClassification::OutOfScope
-        ) {
+        if path == root || path.is_dir() || !in_scope(path) {
             continue;
         }
-
         // Match the entry against the globset using the
         // entry-relative-to-root path. Both `**/*.rs` and `*.rs`
         // patterns should match files at any depth (when `**` is
         // present) or only at the root depth (otherwise).
-        let rel = match path.strip_prefix(&root) {
-            Ok(p) => p,
-            Err(_) => continue,
-        };
-
-        if !glob_set.is_match(rel) {
+        let Ok(rel) = path.strip_prefix(&root) else {
             continue;
+        };
+        if glob_set.is_match(rel) {
+            files.push(display_rel(path));
         }
-
-        // Display path: relative to `scope.workspace()` when possible.
-        let display_path = path
-            .strip_prefix(scope.workspace())
-            .map(|p| p.to_path_buf())
-            .unwrap_or_else(|_| path.to_path_buf());
-        files.push(display_path.display().to_string());
     }
-
     Ok(files)
+}
+
+fn run_glob_scoped(scope: &SessionScope, pattern: String, limit: usize) -> Result<Vec<String>> {
+    run_glob_walk(scope.workspace(), true, Some(scope), pattern, limit)
 }
 
 /// Legacy `base_dir + FilesystemScope` glob execution (pre-PR-B).
@@ -443,7 +419,9 @@ fn run_glob_scoped(scope: &SessionScope, pattern: String, limit: usize) -> Resul
 /// Used by callers without a `SessionScope` (`octos chat`, and the
 /// unscoped `serve` factory path). The containment guarantee is the
 /// lexical `..` / absolute rejection at the input boundary plus the
-/// `base_dir` anchor — that's still in force.
+/// `base_dir` anchor — that's still in force. Host-absolute patterns
+/// anchor at the absolute non-glob prefix; everything else anchors
+/// under `base_dir`.
 ///
 /// FIX 2 (mini5 soak): this path previously used `glob::glob`, which (a)
 /// recursed into `~/Library/...` when the cwd was an unscoped home dir,
@@ -461,84 +439,5 @@ fn run_glob_legacy(
     pattern: String,
     limit: usize,
 ) -> Result<Vec<String>> {
-    let pattern_path = PathBuf::from(&pattern);
-    let host_absolute = filesystem_scope.is_host() && pattern_path.is_absolute();
-
-    // Compute the walk root and the remaining glob pattern. Host-absolute
-    // patterns anchor at the absolute non-glob prefix; everything else
-    // anchors under `base_dir`.
-    let (prefix, remainder) = split_glob_prefix(&pattern);
-    let (root, glob_pattern): (PathBuf, String) = if host_absolute {
-        let prefix_path = if prefix.is_empty() {
-            PathBuf::from("/")
-        } else {
-            PathBuf::from(&prefix)
-        };
-        (prefix_path, remainder)
-    } else if prefix.is_empty() {
-        (base_dir.clone(), remainder)
-    } else {
-        (base_dir.join(&prefix), remainder)
-    };
-
-    let mut files: Vec<String> = Vec::new();
-
-    // Literal-only pattern (no metachars): treat the root as a single match
-    // if it is an existing file, mirroring `glob::glob` (which returns the
-    // literal path when it exists).
-    if glob_pattern.is_empty() {
-        if root.is_file() {
-            let display = root
-                .strip_prefix(&base_dir)
-                .map(|p| p.to_path_buf())
-                .unwrap_or_else(|_| root.clone());
-            files.push(display.display().to_string());
-        }
-        return Ok(files);
-    }
-
-    let glob_set = build_glob_set(&glob_pattern)?;
-
-    let walker = pruned_walker(&root);
-
-    for entry in walker {
-        if files.len() >= limit {
-            // FIX 2: log ONCE on truncation (no silent unbounded scans).
-            tracing::info!(limit, "glob result truncated at limit");
-            break;
-        }
-        let entry = match entry {
-            Ok(e) => e,
-            Err(e) => {
-                // FIX 2: unreadable/permission-denied subtree — debug, never
-                // a per-entry WARN (the mini5 flood).
-                tracing::debug!(error = %e, "glob entry skipped (unreadable)");
-                continue;
-            }
-        };
-        let path = entry.path();
-
-        if path == root {
-            continue;
-        }
-        if path.is_dir() {
-            continue;
-        }
-
-        let rel = match path.strip_prefix(&root) {
-            Ok(p) => p,
-            Err(_) => continue,
-        };
-        if !glob_set.is_match(rel) {
-            continue;
-        }
-
-        let display_path = path
-            .strip_prefix(&base_dir)
-            .map(|p| p.to_path_buf())
-            .unwrap_or_else(|_| path.to_path_buf());
-        files.push(display_path.display().to_string());
-    }
-
-    Ok(files)
+    run_glob_walk(&base_dir, filesystem_scope.is_host(), None, pattern, limit)
 }

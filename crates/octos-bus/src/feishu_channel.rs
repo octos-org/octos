@@ -76,7 +76,7 @@ struct FrameHeader {
 ///   4: method (varint), 5: headers (length-delimited, repeated),
 ///   6: payload_encoding (length-delimited), 7: payload_type (length-delimited),
 ///   8: payload (length-delimited), 9: LogIDNew (length-delimited)
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 struct Frame {
     method: i32,
     headers: Vec<FrameHeader>,
@@ -103,84 +103,39 @@ impl Frame {
 
     /// Decode a Frame from protobuf2 wire format.
     fn decode(buf: &[u8]) -> Result<Self> {
-        let mut frame = Frame {
-            method: 0,
-            headers: Vec::new(),
-            payload: Vec::new(),
-            service: 0,
-            seq_id: 0,
-            log_id: 0,
-            log_id_new: String::new(),
-        };
+        let mut frame = Frame::default();
         let mut pos = 0;
         while pos < buf.len() {
-            let (tag, new_pos) = decode_varint(buf, pos)?;
-            pos = new_pos;
+            let tag = decode_varint(buf, &mut pos)?;
             let field_number = (tag >> 3) as u32;
             let wire_type = (tag & 0x7) as u8;
             match (field_number, wire_type) {
-                (1, 0) => {
-                    // SeqID: varint
-                    let (v, p) = decode_varint(buf, pos)?;
-                    frame.seq_id = v;
-                    pos = p;
-                }
-                (2, 0) => {
-                    // LogID: varint
-                    let (v, p) = decode_varint(buf, pos)?;
-                    frame.log_id = v;
-                    pos = p;
-                }
-                (3, 0) => {
-                    // service: varint
-                    let (v, p) = decode_varint(buf, pos)?;
-                    frame.service = v as i32;
-                    pos = p;
-                }
-                (4, 0) => {
-                    // method: varint
-                    let (v, p) = decode_varint(buf, pos)?;
-                    frame.method = v as i32;
-                    pos = p;
-                }
-                (5, 2) => {
-                    // headers: length-delimited (embedded Header message)
-                    let (data, p) = decode_bytes(buf, pos)?;
-                    pos = p;
-                    let header = decode_header(data)?;
-                    frame.headers.push(header);
-                }
-                (6, 2) => {
-                    // payload_encoding: length-delimited string (skip)
-                    let (_, p) = decode_bytes(buf, pos)?;
-                    pos = p;
-                }
-                (7, 2) => {
-                    // payload_type: length-delimited string (skip)
-                    let (_, p) = decode_bytes(buf, pos)?;
-                    pos = p;
-                }
-                (8, 2) => {
-                    // payload: length-delimited bytes
-                    let (data, p) = decode_bytes(buf, pos)?;
-                    frame.payload = data.to_vec();
-                    pos = p;
-                }
+                // SeqID: varint
+                (1, 0) => frame.seq_id = decode_varint(buf, &mut pos)?,
+                // LogID: varint
+                (2, 0) => frame.log_id = decode_varint(buf, &mut pos)?,
+                // service: varint
+                (3, 0) => frame.service = decode_varint(buf, &mut pos)? as i32,
+                // method: varint
+                (4, 0) => frame.method = decode_varint(buf, &mut pos)? as i32,
+                // headers: length-delimited (embedded Header message)
+                (5, 2) => frame
+                    .headers
+                    .push(decode_header(decode_bytes(buf, &mut pos)?)?),
+                // payload: length-delimited bytes
+                (8, 2) => frame.payload = decode_bytes(buf, &mut pos)?.to_vec(),
                 (9, 2) => {
                     // LogIDNew: length-delimited string
-                    let (data, p) = decode_bytes(buf, pos)?;
-                    frame.log_id_new = String::from_utf8(data.to_vec()).unwrap_or_default();
-                    pos = p;
-                }
-                (_, 0) => {
-                    // Unknown varint — skip
-                    let (_, p) = decode_varint(buf, pos)?;
-                    pos = p;
+                    frame.log_id_new = String::from_utf8(decode_bytes(buf, &mut pos)?.to_vec())
+                        .unwrap_or_default();
                 }
                 (_, 2) => {
                     // Unknown length-delimited — skip
-                    let (_, p) = decode_bytes(buf, pos)?;
-                    pos = p;
+                    decode_bytes(buf, &mut pos)?;
+                }
+                (_, 0) => {
+                    // Unknown varint — skip
+                    decode_varint(buf, &mut pos)?;
                 }
                 _ => {
                     return Err(eyre::eyre!(
@@ -219,19 +174,18 @@ impl Frame {
     }
 }
 
-fn decode_varint(buf: &[u8], start: usize) -> Result<(u64, usize)> {
+fn decode_varint(buf: &[u8], pos: &mut usize) -> Result<u64> {
     let mut result: u64 = 0;
     let mut shift = 0u32;
-    let mut pos = start;
     loop {
-        if pos >= buf.len() {
+        if *pos >= buf.len() {
             return Err(eyre::eyre!("unexpected end of varint"));
         }
-        let b = buf[pos];
-        pos += 1;
+        let b = buf[*pos];
+        *pos += 1;
         result |= ((b & 0x7F) as u64) << shift;
         if b & 0x80 == 0 {
-            return Ok((result, pos));
+            return Ok(result);
         }
         shift += 7;
         if shift >= 64 {
@@ -240,13 +194,14 @@ fn decode_varint(buf: &[u8], start: usize) -> Result<(u64, usize)> {
     }
 }
 
-fn decode_bytes(buf: &[u8], start: usize) -> Result<(&[u8], usize)> {
-    let (len, pos) = decode_varint(buf, start)?;
-    let len = len as usize;
-    if pos + len > buf.len() {
+fn decode_bytes<'a>(buf: &'a [u8], pos: &mut usize) -> Result<&'a [u8]> {
+    let len = decode_varint(buf, pos)? as usize;
+    if *pos + len > buf.len() {
         return Err(eyre::eyre!("length-delimited field exceeds buffer"));
     }
-    Ok((&buf[pos..pos + len], pos + len))
+    let slice = &buf[*pos..*pos + len];
+    *pos += len;
+    Ok(slice)
 }
 
 fn decode_header(buf: &[u8]) -> Result<FrameHeader> {
@@ -254,18 +209,14 @@ fn decode_header(buf: &[u8]) -> Result<FrameHeader> {
     let mut value = String::new();
     let mut pos = 0;
     while pos < buf.len() {
-        let (tag, new_pos) = decode_varint(buf, pos)?;
-        pos = new_pos;
+        let tag = decode_varint(buf, &mut pos)?;
         let field_number = (tag >> 3) as u32;
-        let wire_type = (tag & 0x7) as u8;
-        if wire_type != 2 {
+        if (tag & 0x7) as u8 != 2 {
             // skip unknown varint
-            let (_, p) = decode_varint(buf, pos)?;
-            pos = p;
+            decode_varint(buf, &mut pos)?;
             continue;
         }
-        let (data, p) = decode_bytes(buf, pos)?;
-        pos = p;
+        let data = decode_bytes(buf, &mut pos)?;
         match field_number {
             1 => key = String::from_utf8(data.to_vec()).unwrap_or_default(),
             2 => value = String::from_utf8(data.to_vec()).unwrap_or_default(),
@@ -313,10 +264,7 @@ fn new_ping_frame(service_id: i32) -> Frame {
             key: HEADER_TYPE.to_string(),
             value: MSG_TYPE_PING.to_string(),
         }],
-        payload: Vec::new(),
-        seq_id: 0,
-        log_id: 0,
-        log_id_new: String::new(),
+        ..Frame::default()
     }
 }
 
@@ -372,46 +320,28 @@ fn sha256(data: &[u8]) -> [u8; 32] {
     hasher.finalize().into()
 }
 
-/// Minimal base64 decode (standard alphabet with padding).
+/// Standard base64 decode, tolerating surrounding whitespace and line breaks.
+///
+/// Non-zero trailing bits in the last symbol are accepted, matching the
+/// previous hand-written decoder. WeCom's 43-char `EncodingAESKey` is random,
+/// so with the appended `=` its last char usually carries non-zero spare bits;
+/// the strict `STANDARD` engine would reject ~3 in 4 real keys.
 fn base64_decode(input: &str) -> Result<Vec<u8>> {
-    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-
-    fn val(c: u8) -> Result<u8> {
-        if c == b'=' {
-            return Ok(0);
-        }
-        TABLE
-            .iter()
-            .position(|&x| x == c)
-            .map(|p| p as u8)
-            .ok_or_else(|| eyre::eyre!("invalid base64 character"))
-    }
-
-    let input = input.trim();
-    let bytes: Vec<u8> = input
+    use base64::Engine;
+    use base64::alphabet;
+    use base64::engine::{GeneralPurpose, GeneralPurposeConfig};
+    const LENIENT: GeneralPurpose = GeneralPurpose::new(
+        &alphabet::STANDARD,
+        GeneralPurposeConfig::new().with_decode_allow_trailing_bits(true),
+    );
+    let cleaned: Vec<u8> = input
+        .trim()
         .bytes()
         .filter(|&b| b != b'\n' && b != b'\r')
         .collect();
-    if bytes.len() % 4 != 0 {
-        return Err(eyre::eyre!("invalid base64 length"));
-    }
-
-    let mut out = Vec::with_capacity(bytes.len() * 3 / 4);
-    for chunk in bytes.chunks(4) {
-        let a = val(chunk[0])?;
-        let b = val(chunk[1])?;
-        let c = val(chunk[2])?;
-        let d = val(chunk[3])?;
-
-        out.push((a << 2) | (b >> 4));
-        if chunk[2] != b'=' {
-            out.push((b << 4) | (c >> 2));
-        }
-        if chunk[3] != b'=' {
-            out.push((c << 6) | d);
-        }
-    }
-    Ok(out)
+    LENIENT
+        .decode(&cleaned)
+        .map_err(|e| eyre::eyre!("invalid base64: {e}"))
 }
 
 /// AES-256-CBC decrypt in place (PKCS7 padding NOT removed).
@@ -987,35 +917,26 @@ impl FeishuChannel {
         .await
     }
 
-    /// Upload an image and return the image_key.
-    async fn upload_image(&self, file_path: &str) -> Result<String> {
+    async fn upload_multipart(
+        &self,
+        endpoint: &str,
+        form: reqwest::multipart::Form,
+        key_field: &str,
+        kind: &str,
+    ) -> Result<String> {
         let token = self.get_token().await?;
-        let data = std::fs::read(file_path).wrap_err("failed to read image file")?;
-        let filename = std::path::Path::new(file_path)
-            .file_name()
-            .map(|f| f.to_string_lossy().to_string())
-            .unwrap_or_else(|| "image.png".to_string());
-
-        let part = reqwest::multipart::Part::bytes(data)
-            .file_name(filename)
-            .mime_str("application/octet-stream")?;
-        let form = reqwest::multipart::Form::new()
-            .text("image_type", "message")
-            .part("image", part);
-
         let resp: serde_json::Value = self
             .http
-            .post(format!("{}/im/v1/images", self.base_url))
+            .post(format!("{}{endpoint}", self.base_url))
             .header("Authorization", format!("Bearer {token}"))
             .multipart(form)
             .send()
             .await
-            .wrap_err("failed to upload image to Feishu")?
+            .wrap_err_with(|| format!("failed to upload {kind} to Feishu"))?
             .json()
             .await?;
-
         resp.get("data")
-            .and_then(|d| d.get("image_key"))
+            .and_then(|d| d.get(key_field))
             .and_then(|v| v.as_str())
             .map(String::from)
             .ok_or_else(|| {
@@ -1023,19 +944,34 @@ impl FeishuChannel {
                     .get("msg")
                     .and_then(|v| v.as_str())
                     .unwrap_or("unknown");
-                eyre::eyre!("Feishu image upload error: {msg}")
+                eyre::eyre!("Feishu {kind} upload error: {msg}")
             })
+    }
+
+    /// Upload an image and return the image_key.
+    async fn upload_image(&self, file_path: &str) -> Result<String> {
+        let data = std::fs::read(file_path).wrap_err("failed to read image file")?;
+        let filename = std::path::Path::new(file_path)
+            .file_name()
+            .map(|f| f.to_string_lossy().to_string())
+            .unwrap_or_else(|| "image.png".to_string());
+        let part = reqwest::multipart::Part::bytes(data)
+            .file_name(filename)
+            .mime_str("application/octet-stream")?;
+        let form = reqwest::multipart::Form::new()
+            .text("image_type", "message")
+            .part("image", part);
+        self.upload_multipart("/im/v1/images", form, "image_key", "image")
+            .await
     }
 
     /// Upload a file and return the file_key.
     async fn upload_file(&self, file_path: &str) -> Result<String> {
-        let token = self.get_token().await?;
         let data = std::fs::read(file_path).wrap_err("failed to read file")?;
         let filename = std::path::Path::new(file_path)
             .file_name()
             .map(|f| f.to_string_lossy().to_string())
             .unwrap_or_else(|| "file".to_string());
-
         let part = reqwest::multipart::Part::bytes(data)
             .file_name(filename.clone())
             .mime_str("application/octet-stream")?;
@@ -1043,29 +979,30 @@ impl FeishuChannel {
             .text("file_type", "stream")
             .text("file_name", filename)
             .part("file", part);
-
-        let resp: serde_json::Value = self
-            .http
-            .post(format!("{}/im/v1/files", self.base_url))
-            .header("Authorization", format!("Bearer {token}"))
-            .multipart(form)
-            .send()
+        self.upload_multipart("/im/v1/files", form, "file_key", "file")
             .await
-            .wrap_err("failed to upload file to Feishu")?
-            .json()
-            .await?;
+    }
 
-        resp.get("data")
-            .and_then(|d| d.get("file_key"))
-            .and_then(|v| v.as_str())
-            .map(String::from)
-            .ok_or_else(|| {
-                let msg = resp
-                    .get("msg")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("unknown");
-                eyre::eyre!("Feishu file upload error: {msg}")
-            })
+    fn check_feishu_ok(resp: &serde_json::Value, action: &str) -> bool {
+        if resp.get("code").and_then(|v| v.as_i64()).unwrap_or(-1) != 0 {
+            let err_msg = resp
+                .get("msg")
+                .and_then(|v| v.as_str())
+                .unwrap_or("unknown");
+            warn!("Feishu {action} error: {err_msg}");
+            return false;
+        }
+        true
+    }
+
+    fn extract_message_id(resp: &serde_json::Value, action: &str) -> Option<String> {
+        Self::check_feishu_ok(resp, action).then(|| {
+            // Extract message_id from response: { "data": { "message_id": "om_..." } }
+            resp.get("data")
+                .and_then(|d| d.get("message_id"))
+                .and_then(|v| v.as_str())
+                .map(String::from)
+        })?
     }
 
     async fn post_message(
@@ -1116,24 +1053,7 @@ impl FeishuChannel {
         content: &str,
     ) -> Result<Option<String>> {
         let resp = self.post_message(chat_id, msg_type, content).await?;
-        let code = resp.get("code").and_then(|v| v.as_i64()).unwrap_or(-1);
-        if code != 0 {
-            let err_msg = resp
-                .get("msg")
-                .and_then(|v| v.as_str())
-                .unwrap_or("unknown");
-            warn!("Feishu send error: {err_msg}");
-            return Ok(None);
-        }
-
-        // Extract message_id from response: { "data": { "message_id": "om_..." } }
-        let message_id = resp
-            .get("data")
-            .and_then(|d| d.get("message_id"))
-            .and_then(|v| v.as_str())
-            .map(|s| s.to_string());
-
-        Ok(message_id)
+        Ok(Self::extract_message_id(&resp, "send"))
     }
 
     /// Reply to a specific message via Feishu's reply API.
@@ -1182,23 +1102,7 @@ impl FeishuChannel {
             .json()
             .await?;
 
-        let code = resp.get("code").and_then(|v| v.as_i64()).unwrap_or(-1);
-        if code != 0 {
-            let err_msg = resp
-                .get("msg")
-                .and_then(|v| v.as_str())
-                .unwrap_or("unknown");
-            warn!("Feishu reply error: {err_msg}");
-            return Ok(None);
-        }
-
-        let message_id = resp
-            .get("data")
-            .and_then(|d| d.get("message_id"))
-            .and_then(|v| v.as_str())
-            .map(|s| s.to_string());
-
-        Ok(message_id)
+        Ok(Self::extract_message_id(&resp, "reply"))
     }
 
     /// Determine receive_id_type from chat_id prefix.
@@ -1269,102 +1173,42 @@ impl FeishuChannel {
         let mut content = String::new();
         let mut media = Vec::new();
 
-        match msg_type {
+        let json_str = |field: &str| {
+            content_json
+                .as_ref()
+                .and_then(|v| v.get(field))
+                .and_then(|v| v.as_str())
+        };
+        let media_spec: Option<(&str, &str, String, &str)> = match msg_type {
             "text" => {
-                content = content_json
-                    .as_ref()
-                    .and_then(|v| v.get("text"))
-                    .and_then(|t| t.as_str())
-                    .unwrap_or("")
-                    .to_string();
+                content = json_str("text").unwrap_or("").to_string();
+                None
             }
-            "image" => {
-                if let Some(key) = content_json
-                    .as_ref()
-                    .and_then(|v| v.get("image_key"))
-                    .and_then(|v| v.as_str())
-                {
-                    match self
-                        .download_feishu_media(message_id, key, "image", ".png")
-                        .await
-                    {
-                        Ok(path) => media.push(path.display().to_string()),
-                        Err(e) => warn!("failed to download Feishu image: {e}"),
-                    }
-                }
-            }
+            "image" => Some(("image_key", "image", ".png".into(), "image")),
             "file" => {
-                let file_key = content_json
-                    .as_ref()
-                    .and_then(|v| v.get("file_key"))
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("");
-                let file_name = content_json
-                    .as_ref()
-                    .and_then(|v| v.get("file_name"))
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("");
-                if !file_key.is_empty() {
-                    let ext = std::path::Path::new(file_name)
-                        .extension()
-                        .map(|e| format!(".{}", e.to_string_lossy()))
-                        .unwrap_or_default();
-                    match self
-                        .download_feishu_media(message_id, file_key, "file", &ext)
-                        .await
-                    {
-                        Ok(path) => media.push(path.display().to_string()),
-                        Err(e) => warn!("failed to download Feishu file: {e}"),
-                    }
-                }
+                let ext = std::path::Path::new(json_str("file_name").unwrap_or(""))
+                    .extension()
+                    .map(|e| format!(".{}", e.to_string_lossy()))
+                    .unwrap_or_default();
+                Some(("file_key", "file", ext, "file"))
             }
-            "audio" => {
-                if let Some(key) = content_json
-                    .as_ref()
-                    .and_then(|v| v.get("file_key"))
-                    .and_then(|v| v.as_str())
-                {
-                    match self
-                        .download_feishu_media(message_id, key, "file", ".ogg")
-                        .await
-                    {
-                        Ok(path) => media.push(path.display().to_string()),
-                        Err(e) => warn!("failed to download Feishu audio: {e}"),
-                    }
-                }
-            }
-            "media" => {
-                if let Some(key) = content_json
-                    .as_ref()
-                    .and_then(|v| v.get("file_key"))
-                    .and_then(|v| v.as_str())
-                {
-                    match self
-                        .download_feishu_media(message_id, key, "file", ".mp4")
-                        .await
-                    {
-                        Ok(path) => media.push(path.display().to_string()),
-                        Err(e) => warn!("failed to download Feishu video: {e}"),
-                    }
-                }
-            }
-            "sticker" => {
-                if let Some(key) = content_json
-                    .as_ref()
-                    .and_then(|v| v.get("file_key"))
-                    .and_then(|v| v.as_str())
-                {
-                    match self
-                        .download_feishu_media(message_id, key, "file", ".png")
-                        .await
-                    {
-                        Ok(path) => media.push(path.display().to_string()),
-                        Err(e) => warn!("failed to download Feishu sticker: {e}"),
-                    }
-                }
-            }
+            "audio" => Some(("file_key", "file", ".ogg".into(), "audio")),
+            "media" => Some(("file_key", "file", ".mp4".into(), "video")),
+            "sticker" => Some(("file_key", "file", ".png".into(), "sticker")),
             _ => {
                 content = format!("[{msg_type} message]");
+                None
+            }
+        };
+        if let Some((key_field, res_type, ext, label)) = media_spec {
+            if let Some(key) = json_str(key_field).filter(|k| !k.is_empty()) {
+                match self
+                    .download_feishu_media(message_id, key, res_type, &ext)
+                    .await
+                {
+                    Ok(path) => media.push(path.display().to_string()),
+                    Err(e) => warn!("failed to download Feishu {label}: {e}"),
+                }
             }
         }
 
@@ -1801,14 +1645,7 @@ impl Channel for FeishuChannel {
             .json()
             .await?;
 
-        let code = resp.get("code").and_then(|v| v.as_i64()).unwrap_or(-1);
-        if code != 0 {
-            let err_msg = resp
-                .get("msg")
-                .and_then(|v| v.as_str())
-                .unwrap_or("unknown");
-            warn!("Feishu edit error: {err_msg}");
-        }
+        Self::check_feishu_ok(&resp, "edit");
         Ok(())
     }
 
@@ -1825,14 +1662,7 @@ impl Channel for FeishuChannel {
             .json()
             .await?;
 
-        let code = resp.get("code").and_then(|v| v.as_i64()).unwrap_or(-1);
-        if code != 0 {
-            let err_msg = resp
-                .get("msg")
-                .and_then(|v| v.as_str())
-                .unwrap_or("unknown");
-            warn!("Feishu delete error: {err_msg}");
-        }
+        Self::check_feishu_ok(&resp, "delete");
         Ok(())
     }
 }
