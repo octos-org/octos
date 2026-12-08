@@ -16,6 +16,7 @@ octos-ui-protocol = { workspace = true }
 octos-runtime-support = { workspace = true }
 octos-diagnostics = { workspace = true, features = ["github"] }
 octos-agent = { workspace = true }
+octos-ext-peers = { workspace = true }
 octos-memory = { workspace = true }
 octos-llm = { workspace = true }
 octos-sandbox = { path = "../octos-sandbox" }

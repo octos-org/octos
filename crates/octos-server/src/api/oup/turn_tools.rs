@@ -853,7 +853,7 @@ pub(super) async fn wire_turn_tools(
         let profile = session_runtime.profile.profile_id.clone();
         let workspace = session_runtime.workspace_root.clone();
         let inbox_runtime = state.server_runtime().clone();
-        tool_registry.register(octos_agent::PeerCheckpointInboxTool::new(
+        tool_registry.register(octos_ext_peers::PeerCheckpointInboxTool::new(
             move |ids, after| {
                 if session_workspace_root_for_profile(&inbox_runtime, Some(&profile), &master)
                     .as_ref()
