@@ -1644,6 +1644,9 @@ pub(super) fn route_rpc_command(
         octos_ui_protocol::ui_protocol::methods::SESSION_FILES_READ => {
             Some(features.session_files_read_v1)
         }
+        octos_ui_protocol::ui_protocol::methods::SESSION_PENDING_LIST => {
+            Some(features.session_pending_v1)
+        }
         octos_ui_protocol::ui_protocol::methods::SESSION_EXECUTION_ENVIRONMENT_READ => {
             Some(features.session_execution_environment_v1)
         }
@@ -1857,6 +1860,7 @@ pub(super) fn session_ingress_callable_method(method: &str) -> bool {
             | octos_ui_protocol::ui_protocol::methods::SESSION_TURN_COMMIT_PREPARE
             | octos_ui_protocol::ui_protocol::methods::SESSION_TURN_COMMIT_APPLY
             | octos_ui_protocol::ui_protocol::methods::SESSION_LIST
+            | octos_ui_protocol::ui_protocol::methods::SESSION_PENDING_LIST
             | octos_ui_protocol::ui_protocol::methods::SYSTEM_STATUS_GET
             | octos_ui_protocol::ui_protocol::methods::IM_STATUS_GET
             | octos_ui_protocol::ui_protocol::methods::CONTENT_LIST
@@ -1895,6 +1899,7 @@ pub(super) fn session_ingress_callable_method(method: &str) -> bool {
 pub(super) fn filter_capabilities_for_session_ingress(capabilities: &mut UiProtocolCapabilities) {
     capabilities.supported_features.retain(|feature| {
         feature != octos_ui_protocol::ui_protocol::UI_PROTOCOL_FEATURE_SESSION_TURN_COMMIT_V1
+            && feature != octos_ui_protocol::ui_protocol::UI_PROTOCOL_FEATURE_SESSION_PENDING_V1
     });
     capabilities
         .supported_methods
@@ -1923,6 +1928,7 @@ pub(super) fn filter_capabilities_for_host_managed_external(
 ) {
     capabilities.supported_features.retain(|feature| {
         feature != octos_ui_protocol::ui_protocol::UI_PROTOCOL_FEATURE_SESSION_TURN_COMMIT_V1
+            && feature != octos_ui_protocol::ui_protocol::UI_PROTOCOL_FEATURE_SESSION_PENDING_V1
     });
     capabilities.supported_methods.retain(|method| {
         crate::api::host_managed::EXTERNAL_ALLOWED_METHODS.contains(&method.as_str())
@@ -1969,6 +1975,7 @@ pub(super) fn validate_session_ingress_command_scope(
         | UiCommand::CatalogBootstrap(_)
         | UiCommand::LaunchResolve(_)
         | UiCommand::SessionList(_)
+        | UiCommand::SessionPendingList(_)
         | UiCommand::SystemStatusGet(_)
         | UiCommand::ImStatusGet(_)
         | UiCommand::ContentList(_)

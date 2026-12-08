@@ -467,6 +467,8 @@ enum RegisteredScope {
 
 pub(crate) struct SharedLedger {
     pub(super) notifications: Arc<super::notification_events::NotificationEvents>,
+    /// N192 cross-session inbox: failures, delivered files, change log.
+    pub(crate) pending: super::session_pending::PendingIndex,
     groups: tokio::sync::OnceCell<octos_store::im_group_bindings::GroupBindings>,
     pub(super) group_admission: Arc<tokio::sync::Mutex<()>>,
     config: LedgerConfig,
@@ -778,6 +780,7 @@ impl UiProtocolLedger {
             shared: Arc::new(SharedLedger {
                 config,
                 notifications: Default::default(),
+                pending: Default::default(),
                 groups: Default::default(),
                 group_admission: Default::default(),
                 inner: Mutex::new(LedgerInner::new()),
@@ -2816,6 +2819,9 @@ impl UiProtocolLedger {
     fn publish_live(&self, session_id: &SessionKey, event: &LedgeredUiProtocolEvent) {
         if let Err(error) = self.notifications.observe(event) {
             tracing::error!(%error, "could not record a runtime notification");
+        }
+        if let UiProtocolLedgerEvent::Notification(notification) = &event.event {
+            self.pending.observe(notification);
         }
         // Clone the sender, then release the lock before `send` so a slow
         // broadcast subscriber (which is bounded but still does work in

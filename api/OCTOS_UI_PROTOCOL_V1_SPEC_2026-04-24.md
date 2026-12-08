@@ -680,6 +680,10 @@ M12 Phase-D auxiliary REST→WS surface (all gated `auxiliary.rest_to_ws.v1`):
   negotiate `session.delivered_text.html.v1` can open and save HTML source with
   the same conditions ([HTML extension](../docs/OCTOS_UI_PROTOCOL_CHANGE_REQUEST_UPCR_2026_R7A4DF6A5_DELIVERED_HTML_SOURCE.md)). See the
   [edit contract](../docs/OCTOS_UI_PROTOCOL_CHANGE_REQUEST_UPCR_2026_R36BA863C_DELIVERED_TEXT_EDIT.md).
+- `session/pending/list` and the `session/pending/updated` notification (gate
+  `session.pending.v1`): one cross-session inbox of pending approvals,
+  questions, failed turns and delivered files. See the
+  [inbox UPCR](../docs/OCTOS_UI_PROTOCOL_CHANGE_REQUEST_UPCR_2026_R4F86D414_SESSION_PENDING_INBOX.md).
 - `session/turn_commit/prepare`, `session/turn_commit/apply` (gate `session.turn_commit.v1`, UPCR-2026-RF89F478A)
 - `session/files/read` (gate `session.files.read.v1`, accepted `UPCR-2026-057`)
 - `workspace/list`, `workspace/register`, `workspace/get`, `session/create` (gate `workspace.session_refs.v1`, accepted `UPCR-2026-060`)

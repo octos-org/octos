@@ -438,6 +438,7 @@ pub(super) async fn handle_session_open_with_mode(
     // previous forwarder was already retired BEFORE the replay baseline
     // was computed (W6.1, top of this function); the in-spawn retire is an
     // idempotent second line of defense for direct callers.
+    ledger.pending.mark_seen(&session_id);
     spawn_live_forwarder(
         ws.clone(),
         ledger_for_forwarder,

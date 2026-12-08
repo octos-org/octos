@@ -877,6 +877,7 @@ pub(super) async fn dispatch_ui_command(
                 .await;
         }
         UiCommand::UserQuestionRespond(params) => {
+            let session = params.session_id.clone();
             handle_user_question_respond(
                 ws,
                 state,
@@ -887,6 +888,7 @@ pub(super) async fn dispatch_ui_command(
                 params,
             )
             .await;
+            ledger.pending.touch(&session);
         }
         UiCommand::DiffPreviewGet(params) => {
             let store = diff_preview_store(state, contracts.as_ref()).await;
@@ -1085,6 +1087,17 @@ pub(super) async fn dispatch_ui_command(
                 params,
             )
             .await;
+        }
+        UiCommand::SessionPendingList(params) => {
+            handle_session_pending_list(
+                ws,
+                state,
+                ledger,
+                contracts,
+                connection_profile_id,
+                id,
+                params,
+            );
         }
         UiCommand::SessionStatusGet(params) => {
             handle_session_status_get(
@@ -1783,6 +1796,7 @@ pub(super) async fn ui_protocol_connection(
             }
             _ = appui_continuation_tick.tick() => {
                 workspace_team_rpc::emit_updates(&ws, &state).await;
+                emit_pending_updates(&ws, &state, &ledger);
                 // The select is `biased`: this housekeeping arm is polled
                 // before the read arm, so frames that queued behind a slow
                 // inline dispatch would sit in the kernel buffer while the
@@ -2279,6 +2293,7 @@ where
                 }
                 _ = appui_continuation_tick.tick() => {
                     workspace_team_rpc::emit_updates(&ws, &state).await;
+                    emit_pending_updates(&ws, &state, &ledger);
                     if embedded.as_ref().is_some_and(|control| !control.continuations_enabled.load(Ordering::Acquire)) {
                         continue;
                     }
