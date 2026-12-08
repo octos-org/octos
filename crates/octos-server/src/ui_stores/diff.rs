@@ -1199,5 +1199,6 @@ fn diff_preview_not_found_error(params: &DiffPreviewGetParams) -> RpcError {
         "method": methods::DIFF_PREVIEW_GET,
         "session_id": params.session_id,
         "preview_id": params.preview_id,
+        "legacy_kind": "diff_preview_not_found",
     }))
 }

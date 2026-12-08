@@ -8,7 +8,7 @@ use super::*;
 pub(crate) struct RawClientHelloParams {
     #[serde(default)]
     pub(crate) transport: Option<String>,
-    #[serde(default, alias = "features")]
+    #[serde(default, alias = "features", alias = "requested_features")]
     pub(crate) supported_features: Vec<String>,
     #[serde(default)]
     pub(crate) client: Option<Value>,
@@ -94,7 +94,7 @@ pub(crate) struct RawSkillActionJobReadParams {
 pub(crate) struct RawProfileSkillsRegistrySearchParams {
     #[serde(default)]
     pub(crate) profile_id: Option<String>,
-    #[serde(default)]
+    #[serde(default, alias = "query")]
     pub(crate) q: Option<String>,
 }
 

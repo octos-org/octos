@@ -535,6 +535,7 @@ fn approval_not_found_error(params: &ApprovalRespondParams) -> RpcError {
         "method": methods::APPROVAL_RESPOND,
         "session_id": params.session_id,
         "approval_id": params.approval_id,
+        "legacy_kind": "approval_not_found",
     }))
 }
 
