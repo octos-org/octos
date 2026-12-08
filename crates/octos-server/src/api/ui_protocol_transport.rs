@@ -60,6 +60,8 @@ pub(super) mod background_run_rpc;
 mod browser_view;
 #[path = "ui_protocol_cover_workflow.rs"]
 mod cover_workflow;
+#[path = "ui_protocol_doctor.rs"]
+mod doctor_rpc;
 #[path = "ui_protocol_group_bindings.rs"]
 mod group_bindings;
 #[path = "ui_protocol_mcp_text.rs"]

@@ -746,6 +746,7 @@ pub(super) async fn handle_raw_appui_rpc_with_identity(
         spend_rpc::GET | spend_rpc::SET => {
             spend_rpc::settings(ws, state, connection_headers, opened_profile, request).await
         }
+        doctor_rpc::RUN => doctor_rpc::run(state, features).await,
         #[cfg(unix)]
         INSTRUCTIONS_READ | INSTRUCTIONS_UPDATE => {
             session_instructions::rpc(
@@ -1724,6 +1725,7 @@ pub(super) fn raw_method_is_dispatched(method: &str, stdio_transport: bool) -> b
             method,
             spend_rpc::GET
                 | spend_rpc::SET
+                | doctor_rpc::RUN
                 | SAMPLE_PREPARE
                 | workspace_diff::METHOD
                 | APPUI_METHOD_SKILL_ACTION_JOB_DISMISS
