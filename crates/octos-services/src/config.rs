@@ -6,6 +6,25 @@ use std::time::Duration;
 use eyre::{Result, WrapErr};
 use serde::{Deserialize, Serialize};
 
+/// Minimum canonical config schema version when deserializing `config.json`.
+const DEFAULT_CONFIG_VERSION: u32 = 1;
+
+fn default_config_version() -> Option<u32> {
+    Some(DEFAULT_CONFIG_VERSION)
+}
+
+fn deserialize_config_version<'de, D>(deserializer: D) -> std::result::Result<Option<u32>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let version = Option::<u32>::deserialize(deserializer)?;
+    Ok(Some(
+        version
+            .filter(|&v| v >= DEFAULT_CONFIG_VERSION)
+            .unwrap_or(DEFAULT_CONFIG_VERSION),
+    ))
+}
+
 /// Deployment mode determines how octos serve behaves.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
@@ -222,8 +241,11 @@ pub struct Config {
     /// Runtime binding for providers serving this profile, including detached calls.
     #[serde(skip)]
     pub spend_profile: Option<(String, std::path::PathBuf)>,
-    /// Config version for migration.
-    #[serde(default)]
+    /// Config version (missing, `null`, or `0` normalizes to `Some(1)`).
+    #[serde(
+        default = "default_config_version",
+        deserialize_with = "deserialize_config_version"
+    )]
     pub version: Option<u32>,
 
     /// LLM provider: "anthropic", "openai", or "gemini".
