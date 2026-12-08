@@ -6,6 +6,7 @@ use std::time::Instant;
 
 use chrono::{DateTime, Utc};
 use eyre::Result;
+use octos_store::team_audit::{TeamAuditInput, TeamAuditQuery};
 use octos_store::team_auth::{EffectiveGrant, TeamAuthError, TeamSeat, TeamStore};
 use octos_store::team_auth_ops::TeamActor;
 use octos_ui_protocol::ui_protocol::{RpcError, RpcRequest, UiProtocolCapabilities};
@@ -23,9 +24,16 @@ pub const TEAM_FEATURE: &str = "team.workspaces.v1";
 /// roster invitations carry `state` (pending/expired/revoked) and
 /// `team/invitation/resend` re-issues a selected invitation.
 pub const TEAM_CONDITIONAL_WRITES: &str = "team.conditional-writes.v1";
+pub const TEAM_OWNERSHIP_TRANSFER_FEATURE: &str = "team.ownership-transfer.v1";
+pub const TEAM_AUDIT_FEATURE: &str = "team.audit.v1";
 pub const TEAM_GRANT_REVOKED: &str = "team/grant/revoked";
 pub const TEAM_METHODS: &[&str] = &[
     "team/owner/set",
+    "team/owner/transfer/create",
+    "team/owner/transfer/get",
+    "team/owner/transfer/accept",
+    "team/owner/transfer/cancel",
+    "team/audit/list",
     "team/workspace/create",
     "team/workspace/list",
     "team/invitation/create",
@@ -55,6 +63,18 @@ impl TeamAction {
             self,
             Self::Write | Self::Run | Self::Approve | Self::Schedule
         )
+    }
+
+    pub fn audit_name(self) -> &'static str {
+        match self {
+            Self::Read => "workspace.read",
+            Self::Preview => "workspace.preview",
+            Self::Download => "workspace.download",
+            Self::Write => "workspace.write",
+            Self::Run => "workspace.run",
+            Self::Approve => "workspace.approve",
+            Self::Schedule => "workspace.schedule",
+        }
     }
 }
 
@@ -142,7 +162,12 @@ pub fn available(
 }
 
 pub fn advertise(capabilities: &mut UiProtocolCapabilities) {
-    for feature in [TEAM_FEATURE, TEAM_CONDITIONAL_WRITES] {
+    for feature in [
+        TEAM_FEATURE,
+        TEAM_CONDITIONAL_WRITES,
+        TEAM_OWNERSHIP_TRANSFER_FEATURE,
+        TEAM_AUDIT_FEATURE,
+    ] {
         if !capabilities.supported_features.iter().any(|f| f == feature) {
             capabilities.supported_features.push(feature.to_owned());
         }
@@ -192,6 +217,12 @@ impl TeamRuntime {
 
     pub fn store(&self) -> &TeamStore {
         &self.store
+    }
+
+    pub fn audit(&self, input: TeamAuditInput<'_>) {
+        if let Err(error) = self.store.record_audit(input) {
+            tracing::warn!(%error, action = input.action, "failed to record team audit entry");
+        }
     }
 
     pub fn subscribe_revocations(&self) -> broadcast::Receiver<TeamRevocationEvent> {
@@ -258,16 +289,44 @@ impl TeamRuntime {
             .resolve_grant(&user.id, created_ms, workspace_id)
             .map_err(team_err_to_rpc)?
         else {
+            self.audit(TeamAuditInput::denied(
+                &user.id,
+                None,
+                Some(workspace_id),
+                action.audit_name(),
+                Some(workspace_id),
+                "team_access_revoked",
+            ));
             return Err(
                 RpcError::permission_denied("no active team workspace grant")
                     .with_data(json!({ "kind": "team_access_revoked" })),
             );
         };
         if action.requires_write() && !grant.seat.can_write() {
+            self.audit(TeamAuditInput::denied(
+                &user.id,
+                Some(&grant.membership_id),
+                Some(workspace_id),
+                action.audit_name(),
+                Some(workspace_id),
+                "team_seat_read_only",
+            ));
             return Err(RpcError::permission_denied(
                 "read-only reviewer seat cannot run, write, approve, or schedule",
             )
             .with_data(json!({ "kind": "team_seat_read_only", "seat": grant.seat.as_str() })));
+        }
+        if matches!(
+            action,
+            TeamAction::Run | TeamAction::Approve | TeamAction::Schedule
+        ) {
+            self.audit(TeamAuditInput::allowed(
+                &user.id,
+                Some(&grant.membership_id),
+                Some(workspace_id),
+                action.audit_name(),
+                Some(workspace_id),
+            ));
         }
         Ok(grant)
     }
@@ -379,6 +438,7 @@ pub async fn delete_user_and_revoke(
 pub fn team_err_to_rpc(err: TeamAuthError) -> RpcError {
     let kind = match &err {
         TeamAuthError::NotOwner => Some("team_owner_required"),
+        TeamAuthError::CannotRemoveOwner => Some("team_cannot_remove_owner"),
         TeamAuthError::WrongAccount => Some("team_wrong_account"),
         TeamAuthError::Expired => Some("team_invitation_expired"),
         TeamAuthError::Revoked => Some("team_invitation_revoked"),
@@ -389,6 +449,7 @@ pub fn team_err_to_rpc(err: TeamAuthError) -> RpcError {
     };
     let rpc = match err {
         TeamAuthError::NotOwner
+        | TeamAuthError::CannotRemoveOwner
         | TeamAuthError::WrongAccount
         | TeamAuthError::Expired
         | TeamAuthError::Revoked => RpcError::permission_denied(err.to_string()),
@@ -397,6 +458,73 @@ pub fn team_err_to_rpc(err: TeamAuthError) -> RpcError {
         other => RpcError::invalid_request(other.to_string()),
     };
     kind.map_or(rpc.clone(), |k| rpc.with_data(json!({ "kind": k })))
+}
+
+fn audit_rpc_err(
+    team: &TeamRuntime,
+    user_id: &str,
+    workspace_id: Option<&str>,
+    action: &str,
+    target_id: Option<&str>,
+    err: TeamAuthError,
+    is_transfer: bool,
+) -> RpcError {
+    let reason = match &err {
+        TeamAuthError::NotOwner => Some("team_owner_required"),
+        TeamAuthError::CannotRemoveOwner => Some("team_cannot_remove_owner"),
+        TeamAuthError::WrongAccount => Some("team_wrong_account"),
+        TeamAuthError::Expired => Some(if is_transfer {
+            "team_transfer_expired"
+        } else {
+            "team_invitation_expired"
+        }),
+        TeamAuthError::Revoked => Some(if is_transfer {
+            "team_transfer_cancelled"
+        } else {
+            "team_invitation_revoked"
+        }),
+        TeamAuthError::AlreadyAccepted => Some(if is_transfer {
+            "team_transfer_already_accepted"
+        } else {
+            "team_invitation_already_accepted"
+        }),
+        TeamAuthError::Conflict(_) => Some("team_revision_conflict"),
+        _ => None,
+    };
+    if let Some(kind) = reason {
+        team.audit(TeamAuditInput::denied(
+            user_id,
+            None,
+            workspace_id,
+            action,
+            target_id,
+            kind,
+        ));
+    }
+    let rpc = team_err_to_rpc(err);
+    match (is_transfer, reason) {
+        (true, Some(k)) => rpc.with_data(json!({ "kind": k })),
+        _ => rpc,
+    }
+}
+
+fn parse_ts_ms(raw: &str, end_of_day: bool) -> Result<i64, RpcError> {
+    let s = raw.trim();
+    if let Ok(dt) = DateTime::parse_from_rfc3339(s) {
+        return Ok(dt.timestamp_millis());
+    }
+    if let Ok(date) = chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d") {
+        let dt = if end_of_day {
+            date.and_hms_milli_opt(23, 59, 59, 999)
+        } else {
+            date.and_hms_milli_opt(0, 0, 0, 0)
+        }
+        .ok_or_else(|| RpcError::invalid_params("invalid date"))?;
+        return Ok(dt.and_utc().timestamp_millis());
+    }
+    Err(RpcError::invalid_params(
+        "timestamp must be RFC 3339 or YYYY-MM-DD",
+    ))
 }
 
 fn to_json<T: Serialize>(value: T) -> Result<Value, RpcError> {
@@ -429,6 +557,26 @@ struct TeamRpcParams {
     member_revision: Option<i64>,
     #[serde(default)]
     grant_revision: Option<i64>,
+    #[serde(default)]
+    target_membership_id: Option<String>,
+    #[serde(default)]
+    owner_member_revision: Option<i64>,
+    #[serde(default)]
+    transfer_id: Option<String>,
+    #[serde(default)]
+    actor: Option<String>,
+    #[serde(default)]
+    action: Option<String>,
+    #[serde(default)]
+    outcome: Option<String>,
+    #[serde(default)]
+    from: Option<String>,
+    #[serde(default)]
+    to: Option<String>,
+    #[serde(default)]
+    limit: Option<usize>,
+    #[serde(default)]
+    offset: Option<usize>,
 }
 
 fn req_field<T>(opt: Option<T>, name: &str) -> Result<T, RpcError> {
@@ -473,12 +621,145 @@ pub async fn rpc(
                 json!({ "membership_id": mid, "user_id": user.id, "email": user.email, "revision": rev }),
             )
         }
+        "team/owner/transfer/create" => {
+            let (u, ms) = TeamRuntime::resolve_named_user(state, identity)?;
+            let target = req_field(p.target_membership_id, "target_membership_id")?;
+            let tr = team
+                .store
+                .create_ownership_transfer(
+                    TeamActor {
+                        user_id: &u.id,
+                        created_ms: ms,
+                    },
+                    &target,
+                    p.owner_member_revision,
+                    p.expires_in_secs,
+                )
+                .map_err(|e| {
+                    audit_rpc_err(
+                        team,
+                        &u.id,
+                        None,
+                        "ownership.transfer.create",
+                        Some(&target),
+                        e,
+                        true,
+                    )
+                })?;
+            to_json(tr)
+        }
+        "team/owner/transfer/get" => {
+            let (u, ms) = TeamRuntime::resolve_named_user(state, identity)?;
+            let tr = team
+                .store
+                .get_pending_transfer(TeamActor {
+                    user_id: &u.id,
+                    created_ms: ms,
+                })
+                .map_err(team_err_to_rpc)?;
+            Ok(json!({ "transfer": tr }))
+        }
+        "team/owner/transfer/accept" => {
+            let (u, ms) = TeamRuntime::resolve_named_user(state, identity)?;
+            let tid = req_field(p.transfer_id, "transfer_id")?;
+            let out = team
+                .store
+                .accept_ownership_transfer(
+                    TeamActor {
+                        user_id: &u.id,
+                        created_ms: ms,
+                    },
+                    &tid,
+                )
+                .map_err(|e| {
+                    audit_rpc_err(
+                        team,
+                        &u.id,
+                        None,
+                        "ownership.transfer.accept",
+                        Some(&tid),
+                        e,
+                        true,
+                    )
+                })?;
+            team.notify_revocation(TeamRevocationEvent {
+                membership_id: out.previous_owner_member_id.clone(),
+                user_id: out.previous_owner_user_id.clone(),
+                workspace_id: None,
+                new_seat: Some("editor".into()),
+                member_revision: out.previous_owner_revision,
+                grant_revision: 0,
+                reason: "ownership_transferred".into(),
+            });
+            to_json(out)
+        }
+        "team/owner/transfer/cancel" => {
+            let (u, ms) = TeamRuntime::resolve_named_user(state, identity)?;
+            let tid = req_field(p.transfer_id, "transfer_id")?;
+            team.store
+                .cancel_ownership_transfer(
+                    TeamActor {
+                        user_id: &u.id,
+                        created_ms: ms,
+                    },
+                    &tid,
+                )
+                .map_err(|e| {
+                    audit_rpc_err(
+                        team,
+                        &u.id,
+                        None,
+                        "ownership.transfer.cancel",
+                        Some(&tid),
+                        e,
+                        true,
+                    )
+                })?;
+            Ok(json!({ "transfer_id": tid, "state": "cancelled" }))
+        }
+        "team/audit/list" => {
+            let (u, ms) = TeamRuntime::resolve_named_user(state, identity)?;
+            let from_ms = p
+                .from
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .map(|s| parse_ts_ms(s, false))
+                .transpose()?;
+            let to_ms =
+                p.to.as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .map(|s| parse_ts_ms(s, true))
+                    .transpose()?;
+            let query = TeamAuditQuery {
+                actor: p.actor,
+                action: p.action,
+                workspace_id: p.workspace_id,
+                outcome: p.outcome,
+                from_ms,
+                to_ms,
+                limit: p.limit,
+                offset: p.offset,
+            };
+            let page = team
+                .store
+                .list_audit(
+                    TeamActor {
+                        user_id: &u.id,
+                        created_ms: ms,
+                    },
+                    &query,
+                )
+                .map_err(|e| audit_rpc_err(team, &u.id, None, "audit.list", None, e, false))?;
+            to_json(page)
+        }
         "team/workspace/create" => {
             let (u, ms) = TeamRuntime::resolve_named_user(state, identity)?;
             let ws = team
                 .store
                 .create_workspace(&u.id, ms, &req_field(p.label, "label")?)
-                .map_err(team_err_to_rpc)?;
+                .map_err(|e| {
+                    audit_rpc_err(team, &u.id, None, "workspace.create", None, e, false)
+                })?;
             to_json(ws)
         }
         "team/workspace/list" => {
@@ -542,7 +823,9 @@ pub async fn rpc(
                     },
                     &u.email,
                 )
-                .map_err(team_err_to_rpc)?;
+                .map_err(|e| {
+                    audit_rpc_err(team, &u.id, None, "invitation.accept", None, e, false)
+                })?;
             to_json(acc)
         }
         "team/invitation/revoke" => {
@@ -634,6 +917,7 @@ pub async fn rpc(
         }
         "team/member/remove" => {
             let (u, ms) = TeamRuntime::resolve_named_user(state, identity)?;
+            let mid = req_field(p.membership_id, "membership_id")?;
             let out = team
                 .store
                 .remove_member(
@@ -641,10 +925,12 @@ pub async fn rpc(
                         user_id: &u.id,
                         created_ms: ms,
                     },
-                    &req_field(p.membership_id, "membership_id")?,
+                    &mid,
                     p.member_revision,
                 )
-                .map_err(team_err_to_rpc)?;
+                .map_err(|e| {
+                    audit_rpc_err(team, &u.id, None, "member.remove", Some(&mid), e, false)
+                })?;
             let event = TeamRevocationEvent {
                 membership_id: out.membership_id.clone(),
                 user_id: out.user_id.clone(),

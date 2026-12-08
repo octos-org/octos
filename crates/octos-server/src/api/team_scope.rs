@@ -10,6 +10,7 @@ use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use chrono::{TimeDelta, Utc};
 use octos_core::{MAIN_PROFILE_ID, SessionKey};
+use octos_store::team_audit::TeamAuditInput;
 use octos_store::team_auth::EffectiveGrant;
 use octos_store::team_auth_ops::TeamActor;
 use octos_ui_protocol::ui_protocol::{RpcError, RpcRequest};
@@ -466,6 +467,7 @@ pub async fn rpc(
         "team/workspace/file/read" => {
             let ws_id = req(p.workspace_id, "workspace_id")?;
             let rel = safe_relative_path(&req(p.path, "path")?, false)?;
+            let (user, _) = TeamRuntime::resolve_named_user(state, identity)?;
             let grant = team.authorize_workspace(state, identity, &ws_id, TeamAction::Read)?;
             let bytes = serve_preview_no_follow_blocking(
                 &grant.workspace_root,
@@ -477,7 +479,15 @@ pub async fn rpc(
             }
             let content = String::from_utf8(bytes)
                 .map_err(|_| RpcError::invalid_request("file is not UTF-8; use download"))?;
-            Ok(json!({ "workspace_id": ws_id, "path": rel.to_string_lossy(), "content": content }))
+            let rel_str = rel.to_string_lossy().into_owned();
+            team.audit(TeamAuditInput::allowed(
+                &user.id,
+                Some(&grant.membership_id),
+                Some(&ws_id),
+                "file.read",
+                Some(&rel_str),
+            ));
+            Ok(json!({ "workspace_id": ws_id, "path": rel_str, "content": content }))
         }
         "team/workspace/file/write" => {
             let ws_id = req(p.workspace_id, "workspace_id")?;
@@ -517,6 +527,14 @@ pub async fn rpc(
                     .is_some();
             if !still_valid {
                 let _ = std::fs::remove_file(&tmp);
+                team.audit(TeamAuditInput::denied(
+                    &user.id,
+                    Some(&grant.membership_id),
+                    Some(&ws_id),
+                    "file.write",
+                    Some(&rel.to_string_lossy()),
+                    "team_access_revoked",
+                ));
                 return Err(
                     RpcError::permission_denied("team write grant revoked before commit")
                         .with_data(json!({ "kind": "team_access_revoked" })),
@@ -526,9 +544,15 @@ pub async fn rpc(
                 let _ = std::fs::remove_file(&tmp);
                 RpcError::internal_error(e.to_string())
             })?;
-            Ok(
-                json!({ "workspace_id": ws_id, "path": rel.to_string_lossy(), "bytes": content.len() }),
-            )
+            let rel_str = rel.to_string_lossy().into_owned();
+            team.audit(TeamAuditInput::allowed(
+                &user.id,
+                Some(&grant.membership_id),
+                Some(&ws_id),
+                "file.write",
+                Some(&rel_str),
+            ));
+            Ok(json!({ "workspace_id": ws_id, "path": rel_str, "bytes": content.len() }))
         }
         "team/workspace/preview/sign" => {
             let ws_id = req(p.workspace_id, "workspace_id")?;
@@ -562,21 +586,29 @@ pub async fn rpc(
                     "too many active team preview tokens",
                 ));
             }
+            let rel_str = rel.to_string_lossy().into_owned();
             map.insert(
                 token.clone(),
                 TeamFileToken {
                     issuer_bearer: bearer,
-                    user_id: user.id,
+                    user_id: user.id.clone(),
                     account_created_ms: created_ms,
-                    membership_id: grant.membership_id,
+                    membership_id: grant.membership_id.clone(),
                     member_revision: grant.member_revision,
-                    workspace_id: ws_id,
+                    workspace_id: ws_id.clone(),
                     grant_revision: grant.grant_revision,
-                    rel_path: rel.to_string_lossy().to_string(),
+                    rel_path: rel_str.clone(),
                     expires_at: now + FILE_TOKEN_TTL,
                     expires_at_utc: exp_utc,
                 },
             );
+            team.audit(TeamAuditInput::allowed(
+                &user.id,
+                Some(&grant.membership_id),
+                Some(&ws_id),
+                "preview.sign",
+                Some(&rel_str),
+            ));
             Ok(json!({
                 "token": token,
                 "preview_url": format!("/api/team/preview/{token}"),
@@ -628,6 +660,11 @@ async fn serve_team_file(state: Arc<AppState>, token: String, attachment: bool) 
     if user.id != entry.user_id || created_ms != entry.account_created_ms {
         return StatusCode::FORBIDDEN.into_response();
     }
+    let action_name = if attachment {
+        "file.download"
+    } else {
+        "file.preview"
+    };
     let Some(grant) = team
         .store()
         .check_grant_revision(
@@ -647,11 +684,26 @@ async fn serve_team_file(state: Arc<AppState>, token: String, attachment: bool) 
         if let Ok(mut map) = team.file_tokens.lock() {
             map.remove(&token);
         }
+        team.audit(TeamAuditInput::denied(
+            &user.id,
+            Some(&entry.membership_id),
+            Some(&entry.workspace_id),
+            action_name,
+            Some(&entry.rel_path),
+            "team_access_revoked",
+        ));
         return StatusCode::FORBIDDEN.into_response();
     };
     let Ok(rel) = safe_relative_path(&entry.rel_path, false) else {
         return StatusCode::NOT_FOUND.into_response();
     };
+    team.audit(TeamAuditInput::allowed(
+        &user.id,
+        Some(&grant.membership_id),
+        Some(&entry.workspace_id),
+        action_name,
+        Some(&entry.rel_path),
+    ));
     if !attachment {
         let mut resp = super::handlers::serve_preview_file(
             &grant.workspace_root,
