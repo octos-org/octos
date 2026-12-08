@@ -2865,27 +2865,49 @@ pub(super) fn refuse_foreign_host_peer_session_call(
         .flatten()
         .and_then(|id| default_agent_orchestrator().monitor_session(id));
     // Issue #3494: a SessionRef resolves the same way the open handler does.
-    let ref_session = params
-        .get("session_ref")
-        .and_then(Value::as_str)
-        .and_then(|reference| {
-            crate::api::workspace_registry::resolve_session_ref(
-                state,
-                connection_profile_id,
-                reference,
-            )
-            .ok()
-            .map(|record| record.session_id)
-        });
+    // Issue #3494: a SessionRef call is authorized by the ref RECORD's own
+    // canonical identity — never re-looked-up under a different profile and
+    // reinterpreted as "not a peer" (None is not non-peer).
+    if let Some(reference) = params.get("session_ref").and_then(Value::as_str) {
+        let record = match crate::api::workspace_registry::resolve_session_ref(
+            state,
+            connection_profile_id,
+            reference,
+        ) {
+            Ok(record) => record,
+            Err(_) => {
+                return Some(
+                    RpcError::invalid_params(format!("unknown session_ref '{reference}'"))
+                        .with_data(json!({ "kind": "unknown_session_ref" })),
+                );
+            }
+        };
+        if let Some(explicit) = params.get("profile_id").and_then(Value::as_str)
+            && explicit != record.profile_id
+        {
+            return Some(
+                RpcError::invalid_params(format!(
+                    "profile_id '{explicit}' does not match the session_ref's profile '{}'",
+                    record.profile_id
+                ))
+                .with_data(json!({ "kind": "profile_ref_mismatch" })),
+            );
+        }
+        let session = match monitor_session {
+            Some(session) => session,
+            None => SessionKey(record.session_id.clone()),
+        };
+        let controller =
+            persisted_host_session_controller(state, &session, Some(&record.profile_id))?;
+        return (controller != Some(ws.connection_id().0))
+            .then(|| host_connection_only_error(method));
+    }
     let session = match monitor_session {
         Some(session) => session,
-        None => match ref_session {
-            Some(resolved) => SessionKey(resolved),
-            None => session_key_with_optional_topic(
-                &SessionKey(params.get("session_id")?.as_str()?.to_owned()),
-                params.get("topic").and_then(Value::as_str),
-            ),
-        },
+        None => session_key_with_optional_topic(
+            &SessionKey(params.get("session_id")?.as_str()?.to_owned()),
+            params.get("topic").and_then(Value::as_str),
+        ),
     };
     // An explicit `profile_id` binds; the routed profile is the fallback —
     // never a silent _main default.
