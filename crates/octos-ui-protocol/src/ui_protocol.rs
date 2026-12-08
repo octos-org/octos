@@ -3327,6 +3327,10 @@ pub struct SessionHydrateResult {
     /// the connection negotiated `session.work_mode.v1`, whatever `include` asks.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub work_mode: Option<WorkMode>,
+    /// Retained `router/failover` events through `cursor`, oldest first, so a
+    /// reload can show which turn switched models. Present with `messages`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub router_failovers: Option<Vec<RouterFailoverEvent>>,
 }
 
 /// Params for `session/rollback` — conversation-only rewind. Drops the last
@@ -7287,13 +7291,17 @@ pub struct RouterStatusEvent {
 /// [`RouterStatusEvent::lane_scores`]. `reason` is free-text from the
 /// router (e.g. "circuit_breaker_open", "score_drop"). `elapsed_ms` is
 /// the wall time from initial provider attempt to failover decision.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+/// `turn_id` is the turn whose model call switched lanes; absent when the
+/// switch happened outside a turn.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RouterFailoverEvent {
     pub session_id: SessionKey,
     pub from_provider: String,
     pub to_provider: String,
     pub reason: String,
     pub elapsed_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_id: Option<TurnId>,
 }
 
 /// Wave4-A — current send-queue depth observed by the client/server

@@ -2249,6 +2249,11 @@ pub(super) fn spawn_router_failover_forwarder(
                             to_provider: event.to_provider,
                             reason: event.reason,
                             elapsed_ms: event.elapsed_ms,
+                            turn_id: event
+                                .originating_turn_id
+                                .as_deref()
+                                .and_then(|id| uuid::Uuid::parse_str(id).ok())
+                                .map(octos_ui_protocol::ui_protocol::TurnId),
                         },
                     );
                     // Best-effort durable — failover events ledger for
