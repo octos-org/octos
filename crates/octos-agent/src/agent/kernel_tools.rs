@@ -37,7 +37,8 @@ impl Agent {
         tracker: Option<&TokenTracker>,
     ) -> Result<ConversationResponse> {
         let provider = self.llm_provider();
-        let mut kernel = octos_kernel::Agent::new(provider.clone());
+        let mut kernel =
+            octos_kernel::Agent::new(Arc::new(octos_kernel::LlmModel(provider.clone())));
         kernel.chat = self.chat_config();
         kernel.compaction.context_tokens = kernel
             .compaction

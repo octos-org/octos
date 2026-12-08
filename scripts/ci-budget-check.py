@@ -47,9 +47,13 @@ for name in os.listdir(".github/workflows"):
 # The kernel stays small, depends on nothing above it and knows no product feature.
 KERNEL = "crates/octos-kernel"
 if os.path.isdir(KERNEL):
-    deps = set(re.findall(r"^(?:\[[\w-]*dependencies\.)?(octos-[\w-]+)\]?\s*(?:=|$)", open(f"{KERNEL}/Cargo.toml").read(), re.M))
-    if deps - {"octos-core", "octos-llm"}:
-        errors.append(f"{KERNEL} may depend on octos-core and octos-llm only; found {sorted(deps)}")
+    manifest = open(f"{KERNEL}/Cargo.toml").read()
+    deps = dict(re.findall(r"^(?:\[[\w-]*dependencies\.)?(octos-[\w-]+)\]?\s*(=.*|$)", manifest, re.M))
+    required = {name for name, spec in deps.items() if "optional = true" not in spec}
+    if set(deps) - {"octos-core", "octos-llm"} or required - {"octos-core"}:
+        errors.append(f"{KERNEL} needs octos-core only and may make octos-llm optional; found {sorted(deps)}, required {sorted(required)}")
+    if re.search(r"^default\s*=\s*\[\s*[^\]\s]", manifest, re.M):
+        errors.append(f"{KERNEL} must have no default features")
     for below in ("octos-core", "octos-llm"):
         if "octos-kernel" in open(f"crates/{below}/Cargo.toml").read():
             errors.append(f"crates/{below} is below the kernel and may not depend on it")

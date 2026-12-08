@@ -6,11 +6,17 @@ rust-version.workspace = true
 license.workspace = true
 description = "Minimal agent loop for octos: stream the model, run tools, keep one linear session, compact explicitly"
 
-# Dependency rule: this crate may depend on octos-core and octos-llm only.
-# Every other octos crate depends on it, never the reverse.
+# Dependency rule: this crate needs octos-core only. octos-llm is optional,
+# behind the `llm` feature. Every other octos crate depends on this one, never
+# the reverse.
+[features]
+default = []
+# Run the loop on any `octos_llm::LlmProvider`.
+llm = ["dep:octos-llm"]
+
 [dependencies]
 octos-core = { workspace = true }
-octos-llm = { workspace = true }
+octos-llm = { workspace = true, optional = true }
 async-trait = { workspace = true }
 eyre = { workspace = true }
 futures = { workspace = true }

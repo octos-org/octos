@@ -7,60 +7,57 @@
 //! transports, product features) lives outside and reaches the loop through
 //! [`Tool`], [`Hook`] and [`Extension`].
 //!
-//! # Embedding
-//!
-//! Everything a caller needs is re-exported here, so one dependency is enough.
-//! A program without an async runtime drives a run with a current-thread one:
-//!
-//! ```no_run
-//! use octos_kernel::{Agent, CancellationToken, Event, Hook, Message, OpenAIProvider};
-//! use octos_kernel::{Tool, ToolCall, ToolOutput, ToolSpec, async_trait};
-//! use std::sync::Arc;
-//!
-//! struct Clock;
-//! #[async_trait]
-//! impl Tool for Clock {
-//!     fn spec(&self) -> ToolSpec {
-//!         let input_schema = serde_json::json!({"type": "object"});
-//!         ToolSpec { name: "clock".into(), description: "Unix time".into(), input_schema }
-//!     }
-//!     async fn execute(&self, _call: &ToolCall, _cancel: &CancellationToken) -> ToolOutput {
-//!         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
-//!         ToolOutput::ok(now.map(|t| t.as_secs()).unwrap_or(0).to_string())
-//!     }
-//! }
-//!
-//! struct Print;
-//! impl Hook for Print {
-//!     fn on_event(&self, event: &Event) {
-//!         if let Event::TextDelta(text) = event { print!("{text}") }
-//!     }
-//! }
-//!
-//! let provider = OpenAIProvider::new("key", "model").with_base_url("https://example.com/v1");
-//! let mut agent = Agent::new(Arc::new(provider));
-//! agent.tools.push(Arc::new(Clock));
-//! agent.hooks.push(Arc::new(Print));
-//! let mut session = vec![Message::system("Answer briefly.")];
-//! let cancel = CancellationToken::new();
-//! let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
-//! let out = runtime.block_on(agent.run(&mut session, vec![Message::user("What time is it?")], &cancel));
-//! println!("{:?}: {} in, {} cached, {} out", out.end, out.usage.input_tokens, out.usage.cache_read_tokens, out.usage.output_tokens);
-//! ```
+//! The loop talks to the model through [`Model`]. With the `llm` feature,
+//! [`LlmModel`] runs it on any `octos_llm` provider; without it the crate
+//! depends on `octos-core` only and the caller implements [`Model`].
 
 mod agent;
 mod compact;
+#[cfg(feature = "llm")]
+mod llm;
 
 use std::sync::Arc;
 
 pub use agent::{Agent, RunEnd, RunOutcome};
 pub use async_trait::async_trait;
 pub use compact::Compaction;
+#[cfg(feature = "llm")]
+pub use llm::{AnthropicProvider, LlmModel, LlmProvider, OpenAIProvider};
+pub use octos_core::chat_config::ChatConfig;
+pub use octos_core::llm_types::{StopReason, StreamEvent, TokenUsage, ToolSpec};
 pub use octos_core::{Message, MessageRole, ToolCall};
-pub use octos_llm::anthropic::AnthropicProvider;
-pub use octos_llm::openai::OpenAIProvider;
-pub use octos_llm::{ChatConfig, LlmProvider, StopReason, TokenUsage, ToolSpec};
 pub use tokio_util::sync::CancellationToken;
+
+/// The events of one streamed assistant message.
+pub type ModelStream = std::pin::Pin<Box<dyn futures::Stream<Item = StreamEvent> + Send>>;
+
+/// The model the loop runs on.
+#[async_trait]
+pub trait Model: Send + Sync {
+    /// Start streaming one assistant message for this request.
+    async fn stream(
+        &self,
+        messages: &[Message],
+        tools: &[ToolSpec],
+        config: &ChatConfig,
+    ) -> eyre::Result<ModelStream>;
+
+    /// Rough size of a request in tokens, used to decide when to compact.
+    /// The default counts one token per three bytes, which errs high.
+    fn estimate_tokens(&self, messages: &[Message], tools: &[ToolSpec]) -> u32 {
+        let mut bytes = 0;
+        for message in messages {
+            bytes += message.content.len() + 12;
+            for call in message.tool_calls.iter().flatten() {
+                bytes += call.name.len() + call.arguments.to_string().len();
+            }
+        }
+        for tool in tools {
+            bytes += tool.name.len() + tool.description.len() + tool.input_schema.to_string().len();
+        }
+        u32::try_from(bytes / 3).unwrap_or(u32::MAX)
+    }
+}
 
 /// What a tool hands back to the model.
 #[derive(Debug, Clone, Default)]

@@ -5,17 +5,19 @@ use std::sync::Arc;
 
 use eyre::{Result, eyre};
 use futures::StreamExt;
+use octos_core::chat_config::ChatConfig;
+use octos_core::llm_types::{StopReason, StreamEvent, TokenUsage, ToolSpec};
 use octos_core::{Message, MessageRole, ToolCall};
-use octos_llm::{ChatConfig, LlmProvider, StopReason, StreamEvent, TokenUsage, ToolSpec};
 
 use crate::{
-    CancellationToken, Compaction, Event, Extension, Hook, Tool, ToolOutput, Turn, TurnDecision,
+    CancellationToken, Compaction, Event, Extension, Hook, Model, Tool, ToolOutput, Turn,
+    TurnDecision,
 };
 
 /// A model, the tools it may call and the hooks around the loop.
 /// Tools and hooks may borrow from the caller for `'a`.
 pub struct Agent<'a> {
-    pub provider: Arc<dyn LlmProvider>,
+    pub model: Arc<dyn Model + 'a>,
     pub tools: Vec<Arc<dyn Tool + 'a>>,
     pub hooks: Vec<Arc<dyn Hook + 'a>>,
     pub chat: ChatConfig,
@@ -57,9 +59,9 @@ struct Streamed {
 }
 
 impl<'a> Agent<'a> {
-    pub fn new(provider: Arc<dyn LlmProvider>) -> Self {
+    pub fn new(model: Arc<dyn Model + 'a>) -> Self {
         Self {
-            provider,
+            model,
             tools: Vec::new(),
             hooks: Vec::new(),
             chat: ChatConfig::default(),
@@ -120,9 +122,7 @@ impl<'a> Agent<'a> {
                 for message in pending.drain(..) {
                     self.append(session, out, message);
                 }
-                let compacted = self
-                    .compaction
-                    .run(&*self.provider, session, &specs, cancel);
+                let compacted = self.compaction.run(&*self.model, session, &specs, cancel);
                 // The summary call is part of this turn's spend.
                 let mut turn_usage = TokenUsage::default();
                 if let Some(compacted) = compacted.await? {
@@ -251,7 +251,7 @@ impl<'a> Agent<'a> {
         let mut stream = tokio::select! {
             biased;
             _ = cancel.cancelled() => return Ok(Streamed::cancelled(String::new())),
-            stream = self.provider.chat_stream(&request, specs, &self.chat) => stream?,
+            stream = self.model.stream(&request, specs, &self.chat) => stream?,
         };
 
         let mut text = String::new();

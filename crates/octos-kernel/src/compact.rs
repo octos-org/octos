@@ -2,11 +2,12 @@
 //! the session is replaced by a model-written summary.
 
 use eyre::{Result, eyre};
+use futures::StreamExt;
+use octos_core::chat_config::ChatConfig;
+use octos_core::llm_types::{StreamEvent, TokenUsage, ToolSpec};
 use octos_core::{Message, MessageRole};
-use octos_llm::context::{estimate_message_tokens, estimate_tokens};
-use octos_llm::{ChatConfig, LlmProvider, TokenUsage, ToolSpec};
 
-use crate::CancellationToken;
+use crate::{CancellationToken, Model};
 
 const SUMMARY_SYSTEM: &str = "You summarize a conversation between a user and an AI agent so the \
 agent can continue the work without the original messages. Write a structured summary covering: \
@@ -53,13 +54,13 @@ impl Compaction {
     /// tool's job, and the request that follows may then be too long.
     pub(crate) async fn run(
         &self,
-        provider: &dyn LlmProvider,
+        model: &dyn Model,
         session: &mut Vec<Message>,
         tools: &[ToolSpec],
         cancel: &CancellationToken,
     ) -> Result<Option<Compacted>> {
         let limit = self.context_tokens.saturating_sub(self.reserve_tokens);
-        let tokens_before = provider.estimate_request_tokens(session, tools);
+        let tokens_before = model.estimate_tokens(session, tools);
         if tokens_before <= limit {
             return Ok(None);
         }
@@ -67,22 +68,37 @@ impl Compaction {
             .iter()
             .take_while(|m| m.role == MessageRole::System)
             .count();
-        let Some(cut) = self.cut_point(session, head) else {
+        let Some(cut) = self.cut_point(model, session, head) else {
             return Ok(None);
         };
         // The summary request has to fit the same budget as any other request.
-        let transcript = transcript(&session[head..cut], limit.saturating_sub(1_000));
+        let transcript = transcript(model, &session[head..cut], limit.saturating_sub(1_000));
         let config = ChatConfig {
             max_tokens: Some(self.reserve_tokens),
             ..ChatConfig::default()
         };
         let request = [Message::system(SUMMARY_SYSTEM), Message::user(transcript)];
-        let response = tokio::select! {
+        let mut stream = tokio::select! {
             biased;
             _ = cancel.cancelled() => return Ok(None),
-            response = provider.chat(&request, &[], &config) => response?,
+            stream = model.stream(&request, &[], &config) => stream?,
         };
-        let summary = response.content.unwrap_or_default();
+        let mut summary = String::new();
+        let mut usage = TokenUsage::default();
+        loop {
+            let event = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return Ok(None),
+                event = stream.next() => event,
+            };
+            match event {
+                None => break,
+                Some(StreamEvent::TextDelta(delta)) => summary.push_str(&delta),
+                Some(StreamEvent::Usage(total)) => usage = total,
+                Some(StreamEvent::Error(error)) => return Err(eyre!("compaction failed: {error}")),
+                Some(_) => {}
+            }
+        }
         if summary.trim().is_empty() {
             return Err(eyre!(
                 "compaction failed: the model returned an empty summary"
@@ -94,18 +110,18 @@ impl Compaction {
         );
         Ok(Some(Compacted {
             tokens_before,
-            tokens_after: provider.estimate_request_tokens(session, tools),
-            usage: response.usage,
+            tokens_after: model.estimate_tokens(session, tools),
+            usage,
         }))
     }
 
     /// First index of the part that is kept. The cut may fall inside a turn,
     /// but never on a tool result, so results stay with the assistant message
     /// that asked for them.
-    fn cut_point(&self, session: &[Message], head: usize) -> Option<usize> {
+    fn cut_point(&self, model: &dyn Model, session: &[Message], head: usize) -> Option<usize> {
         let mut kept = 0u32;
         for index in (head..session.len()).rev() {
-            kept = kept.saturating_add(estimate_message_tokens(&session[index]));
+            kept = kept.saturating_add(model.estimate_tokens(&session[index..=index], &[]));
             if kept >= self.keep_recent_tokens && session[index].role != MessageRole::Tool {
                 return (index > head).then_some(index);
             }
@@ -117,7 +133,7 @@ impl Compaction {
 /// Plain-text rendering of `messages` for the summarizer, at most
 /// `max_tokens` long; when it is longer the oldest messages are dropped. The
 /// newest message is always kept.
-fn transcript(messages: &[Message], max_tokens: u32) -> String {
+fn transcript(model: &dyn Model, messages: &[Message], max_tokens: u32) -> String {
     let mut parts = Vec::with_capacity(messages.len());
     let mut tokens = 0u32;
     for message in messages.iter().rev() {
@@ -126,11 +142,13 @@ fn transcript(messages: &[Message], max_tokens: u32) -> String {
             let arguments = call.arguments.to_string();
             part.push_str(&format!("\n-> {}({})", call.name, clip(&arguments)));
         }
-        tokens = tokens.saturating_add(estimate_tokens(&part));
+        let part = [Message::user(part)];
+        tokens = tokens.saturating_add(model.estimate_tokens(&part, &[]));
         if tokens > max_tokens && !parts.is_empty() {
             break;
         }
-        parts.push(part);
+        let [part] = part;
+        parts.push(part.content);
     }
     parts.reverse();
     parts.join("\n\n")
