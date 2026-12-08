@@ -23,6 +23,7 @@ use serde::Deserialize;
 use serde_json::Value;
 use serde_json::json;
 
+use super::peer_list::parse_peer_args;
 use super::{Tool, ToolResult};
 
 /// Host callback that forks a peer. Arguments: the trimmed identifier (name
@@ -94,14 +95,13 @@ impl Tool for PeerForkTool {
     }
 
     async fn execute(&self, args: &Value) -> Result<ToolResult> {
-        let input: Input = match serde_json::from_value(args.clone()) {
+        let input: Input = match parse_peer_args(
+            args,
+            "peer_fork",
+            "Required: {\"slug\": string, \"name\"?: string}",
+        ) {
             Ok(i) => i,
-            Err(e) => {
-                return Ok(ToolResult::fail(format!(
-                    "invalid peer_fork arguments: {e}. \
-                         Required: {{\"slug\": string, \"name\"?: string}}"
-                )));
-            }
+            Err(err) => return Ok(err),
         };
         let ident = input.slug.trim();
         if ident.is_empty() {
@@ -109,11 +109,9 @@ impl Tool for PeerForkTool {
                 "peer_fork requires a non-empty source peer name or slug",
             ));
         }
-        match (self.fork)(ident.to_owned(), input.name) {
-            Ok((new_slug, message)) => Ok(ToolResult::ok(format!(
-                "{message}\nnew peer slug: {new_slug}"
-            ))),
-            Err(message) => Ok(ToolResult::fail(message)),
-        }
+        Ok((self.fork)(ident.to_owned(), input.name)
+            .map_or_else(ToolResult::fail, |(new_slug, message)| {
+                ToolResult::ok(format!("{message}\nnew peer slug: {new_slug}"))
+            }))
     }
 }

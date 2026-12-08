@@ -6,7 +6,7 @@ use crate::gemini::GeminiProvider;
 use crate::provider::LlmProvider;
 use crate::vertex_auth::ServiceAccount;
 
-use super::{CreateParams, ProviderEntry};
+use super::{CreateParams, ProviderEntry, resolve_model};
 
 /// Vertex AI (Gemini) provider — authenticates with a Google service-account
 /// JSON instead of an API key. The GCP project is read from the JSON's
@@ -45,15 +45,7 @@ fn create(p: CreateParams) -> Result<Arc<dyn LlmProvider>> {
     })?;
     let sa = ServiceAccount::from_json(&json)
         .wrap_err("failed to parse Vertex service-account JSON credential")?;
-    let model = p
-        .model
-        .or_else(|| ENTRY.default_model().map(str::to_string))
-        .ok_or_else(|| {
-            eyre::eyre!(
-                "{}: no model given and the catalog declares no default for this family",
-                ENTRY.name
-            )
-        })?;
+    let model = resolve_model(ENTRY.name, p.model)?;
     // Thread the timeout into both the chat client (`with_http_timeout`) and the
     // OAuth token-exchange client (the `_with_timeout` constructor).
     let mut provider =

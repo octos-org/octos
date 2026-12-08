@@ -845,6 +845,48 @@ struct OutputTokensDetails {
     reasoning_tokens: u32,
 }
 
+fn responses_stop_reason(has_tool_calls: bool, status: &str) -> StopReason {
+    if has_tool_calls {
+        StopReason::ToolUse
+    } else if status == "incomplete" {
+        StopReason::MaxTokens
+    } else {
+        StopReason::EndTurn
+    }
+}
+
+impl ResponsesUsage {
+    // The Responses API reports cached tokens INSIDE input_tokens; the
+    // TokenUsage contract is disjoint (Anthropic-style: total prompt =
+    // input + cache_read), so subtract at the boundary — the same
+    // normalization the chat-completions parser applies.
+    fn into_token_usage(self) -> TokenUsage {
+        let cached = self
+            .input_tokens_details
+            .as_ref()
+            .map_or(0, |d| d.cached_tokens);
+        let written = self
+            .input_tokens_details
+            .as_ref()
+            .map_or(0, |d| d.cache_write_tokens);
+        let reasoning_tokens = self
+            .output_tokens_details
+            .as_ref()
+            .map_or(0, |d| d.reasoning_tokens);
+        TokenUsage {
+            input_tokens: self
+                .input_tokens
+                .saturating_sub(cached)
+                .saturating_sub(written),
+            cache_write_tokens: written,
+            output_tokens: self.output_tokens,
+            reasoning_tokens,
+            cache_read_tokens: cached,
+            semantic_checkpoint: self.semantic_checkpoint,
+        }
+    }
+}
+
 fn parse_responses_api(
     resp: ResponsesApiResponse,
     provider_label: &str,
@@ -907,56 +949,13 @@ fn parse_responses_api(
         }
     }
 
-    let stop_reason = if !tool_calls.is_empty() {
-        StopReason::ToolUse
-    } else {
-        match resp.status.as_str() {
-            "completed" => StopReason::EndTurn,
-            "incomplete" => StopReason::MaxTokens,
-            _ => StopReason::EndTurn,
-        }
-    };
-
-    // The Responses API reports cached tokens INSIDE input_tokens; the
-    // TokenUsage contract is disjoint (Anthropic-style: total prompt =
-    // input + cache_read), so subtract at the boundary — the same
-    // normalization the chat-completions parser applies.
-    let cached = resp
-        .usage
-        .input_tokens_details
-        .as_ref()
-        .map(|d| d.cached_tokens)
-        .unwrap_or(0);
-    let written = resp
-        .usage
-        .input_tokens_details
-        .as_ref()
-        .map(|d| d.cache_write_tokens)
-        .unwrap_or(0);
-    let reasoning_tokens = resp
-        .usage
-        .output_tokens_details
-        .as_ref()
-        .map(|d| d.reasoning_tokens)
-        .unwrap_or(0);
-
+    let stop_reason = responses_stop_reason(!tool_calls.is_empty(), &resp.status);
     Ok(ChatResponse {
         content,
         reasoning_content,
         tool_calls,
         stop_reason,
-        usage: TokenUsage {
-            input_tokens: resp
-                .usage
-                .input_tokens
-                .saturating_sub(cached)
-                .saturating_sub(written),
-            cache_write_tokens: written,
-            output_tokens: resp.usage.output_tokens,
-            reasoning_tokens,
-            cache_read_tokens: cached,
-            semantic_checkpoint: resp.usage.semantic_checkpoint,
-        },
+        usage: resp.usage.into_token_usage(),
         provider_index: None,
     })
 }
@@ -1110,18 +1109,8 @@ fn map_responses_value(
                 .get("semantic_checkpoint")
                 .filter(|v| !v.is_null())
                 .and_then(|v| serde_json::from_value(v.clone()).ok());
-            let has_tool_calls = !state.tool_calls.is_empty();
             let status = data["response"]["status"].as_str().unwrap_or("completed");
-            let stop_reason = if has_tool_calls {
-                StopReason::ToolUse
-            } else {
-                match status {
-                    "completed" => StopReason::EndTurn,
-                    "incomplete" => StopReason::MaxTokens,
-                    _ => StopReason::EndTurn,
-                }
-            };
-
+            let stop_reason = responses_stop_reason(!state.tool_calls.is_empty(), status);
             vec![
                 StreamEvent::Usage(TokenUsage {
                     input_tokens: input.saturating_sub(cached).saturating_sub(written),

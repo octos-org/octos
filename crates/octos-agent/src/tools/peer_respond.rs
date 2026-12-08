@@ -55,6 +55,7 @@ use serde::Deserialize;
 use serde_json::Value;
 use serde_json::json;
 
+use super::peer_list::{parse_peer_args, trim_non_empty};
 use super::{Tool, ToolResult};
 
 /// Hard cap on a single free-text answer payload (bytes) — an answer is a short
@@ -135,10 +136,6 @@ struct Input {
     answers: Option<Vec<AnswerArg>>,
 }
 
-fn fail(output: impl Into<String>) -> ToolResult {
-    ToolResult::fail(output)
-}
-
 #[async_trait]
 impl Tool for PeerRespondTool {
     fn name(&self) -> &str {
@@ -216,36 +213,23 @@ impl Tool for PeerRespondTool {
     }
 
     async fn execute(&self, args: &Value) -> Result<ToolResult> {
-        let input: Input = match serde_json::from_value(args.clone()) {
+        let input: Input = match parse_peer_args(
+            args,
+            "peer_respond",
+            "Required: {\"slug\": string} plus EXACTLY ONE of {\"decision\": \"approve\"|\"deny\"} or {\"answer\": string} / {\"answers\": [...]}",
+        ) {
             Ok(i) => i,
-            Err(e) => {
-                return Ok(fail(format!(
-                    "invalid peer_respond arguments: {e}. Required: {{\"slug\": string}} plus \
-                     EXACTLY ONE of {{\"decision\": \"approve\"|\"deny\"}} or \
-                     {{\"answer\": string}} / {{\"answers\": [...]}}"
-                )));
-            }
+            Err(err) => return Ok(err),
         };
 
         let slug = input.slug.trim();
         if slug.is_empty() {
-            return Ok(fail("peer_respond requires a non-empty slug"));
+            return Ok(ToolResult::fail("peer_respond requires a non-empty slug"));
         }
 
-        let id = input
-            .id
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned);
-
+        let id = trim_non_empty(input.id.as_deref());
         // Normalize: an empty-string decision counts as absent.
-        let decision = input
-            .decision
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned);
+        let decision = trim_non_empty(input.decision.as_deref());
 
         // Build the structured answers: explicit `answers` wins; otherwise the
         // ergonomic single `answer` string becomes one free-text entry.
@@ -257,10 +241,12 @@ impl Tool for PeerRespondTool {
                         AnswerArg::Text(text) => {
                             let text = text.trim();
                             if text.is_empty() {
-                                return Ok(fail("peer_respond answers entries must be non-empty"));
+                                return Ok(ToolResult::fail(
+                                    "peer_respond answers entries must be non-empty",
+                                ));
                             }
                             if text.len() > PEER_RESPOND_ANSWER_MAX_BYTES {
-                                return Ok(fail(format!(
+                                return Ok(ToolResult::fail(format!(
                                     "an answer exceeds {PEER_RESPOND_ANSWER_MAX_BYTES} bytes — keep it concise"
                                 )));
                             }
@@ -275,13 +261,11 @@ impl Tool for PeerRespondTool {
                                 .map(|l| l.trim().to_owned())
                                 .filter(|l| !l.is_empty())
                                 .collect();
-                            let text = text
-                                .as_deref()
-                                .map(str::trim)
-                                .filter(|s| !s.is_empty())
-                                .map(str::to_owned);
+                            let text = trim_non_empty(text.as_deref());
                             if labels.is_empty() && text.is_none() {
-                                return Ok(fail("each answers entry needs a label or free text"));
+                                return Ok(ToolResult::fail(
+                                    "each answers entry needs a label or free text",
+                                ));
                             }
                             PeerRespondAnswer {
                                 selected_labels: labels,
@@ -292,33 +276,28 @@ impl Tool for PeerRespondTool {
                     out.push(ans);
                 }
                 if out.is_empty() {
-                    return Ok(fail("peer_respond answers must not be empty"));
+                    return Ok(ToolResult::fail("peer_respond answers must not be empty"));
                 }
                 Some(out)
             }
-            None => input
-                .answer
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(|answer| {
-                    vec![PeerRespondAnswer {
-                        selected_labels: Vec::new(),
-                        free_text: Some(answer.to_owned()),
-                    }]
-                }),
+            None => trim_non_empty(input.answer.as_deref()).map(|answer| {
+                vec![PeerRespondAnswer {
+                    selected_labels: Vec::new(),
+                    free_text: Some(answer),
+                }]
+            }),
         };
 
         // Exactly one of decision / answers.
         match (&decision, &answers) {
             (Some(_), Some(_)) => {
-                return Ok(fail(
+                return Ok(ToolResult::fail(
                     "peer_respond takes EXACTLY ONE of decision or answer/answers, not both — \
                      use decision for a pending approval, answer(s) for a pending question",
                 ));
             }
             (None, None) => {
-                return Ok(fail(
+                return Ok(ToolResult::fail(
                     "peer_respond needs one of decision (\"approve\"/\"deny\", for a pending \
                      approval) or answer/answers (for a pending question)",
                 ));
@@ -326,12 +305,13 @@ impl Tool for PeerRespondTool {
             _ => {}
         }
 
-        if let Some(d) = &decision {
-            if d != "approve" && d != "deny" {
-                return Ok(fail(format!(
-                    "invalid decision '{d}' — use \"approve\" or \"deny\""
-                )));
-            }
+        if let Some(d) = &decision
+            && d != "approve"
+            && d != "deny"
+        {
+            return Ok(ToolResult::fail(format!(
+                "invalid decision '{d}' — use \"approve\" or \"deny\""
+            )));
         }
 
         let request = PeerRespondRequest {
@@ -341,17 +321,17 @@ impl Tool for PeerRespondTool {
             answers,
         };
 
-        match (self.respond)(request) {
-            Ok(()) => {
-                let what = match &decision {
-                    Some(d) => format!("approval {d}d"),
-                    None => "answer delivered".to_string(),
-                };
-                Ok(ToolResult::ok(format!(
+        Ok((self.respond)(request).map_or_else(
+            |e| ToolResult::fail(format!("failed to respond to peer {slug}: {e}")),
+            |()| {
+                let what = decision.as_deref().map_or_else(
+                    || "answer delivered".to_string(),
+                    |d| format!("approval {d}d"),
+                );
+                ToolResult::ok(format!(
                     "peer {slug} unblocked — {what}; it will resume its turn"
-                )))
-            }
-            Err(e) => Ok(fail(format!("failed to respond to peer {slug}: {e}"))),
-        }
+                ))
+            },
+        ))
     }
 }

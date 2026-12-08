@@ -137,6 +137,7 @@ impl ProviderChain {
         Fut: Future<Output = Result<T>>,
     {
         let start = self.pick_start();
+        let started = std::time::Instant::now();
         let mut failures: Vec<LaneFailure> = Vec::new();
         let mut last_error = None;
 
@@ -176,6 +177,20 @@ impl ProviderChain {
                 }
                 Ok(Some(value)) => {
                     self.record_success(idx);
+                    // A lane failed in this call and a later one answered:
+                    // tell the session it now runs on the fallback.
+                    if let Some(first) = failures.first() {
+                        crate::adaptive::publish_failover_event(
+                            &first.lane,
+                            &crate::provider::lane_label(
+                                slot.provider.provider_name(),
+                                slot.provider.model_id(),
+                                slot.provider.api_style(),
+                            ),
+                            &first.error,
+                            started.elapsed().as_millis() as u64,
+                        );
+                    }
                     return Ok((idx, value));
                 }
                 Err(e) => {

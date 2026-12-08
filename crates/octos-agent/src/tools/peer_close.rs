@@ -29,8 +29,8 @@ use eyre::Result;
 use futures::future::BoxFuture;
 use serde::Deserialize;
 use serde_json::Value;
-use serde_json::json;
 
+use super::peer_list::{parse_peer_args, slug_only_schema};
 use super::{Tool, ToolResult};
 
 /// Host callback that closes (retires) a staged peer. The argument is the
@@ -88,47 +88,28 @@ impl Tool for PeerCloseTool {
     }
 
     fn input_schema(&self) -> Value {
-        json!({
-            "type": "object",
-            "required": ["slug"],
-            "properties": {
-                "slug": {
-                    "type": "string",
-                    "minLength": 1,
-                    "description": "Peer NAME (or slug) to close, as reported by peer_handoff or peer_list."
-                }
-            }
-        })
+        slug_only_schema("Peer NAME (or slug) to close, as reported by peer_handoff or peer_list.")
     }
 
     async fn execute(&self, args: &Value) -> Result<ToolResult> {
-        let input: Input = match serde_json::from_value(args.clone()) {
+        let input: Input = match parse_peer_args(args, "peer_close", "Required: {\"slug\": string}")
+        {
             Ok(i) => i,
-            Err(e) => {
-                return Ok(ToolResult::fail(format!(
-                    "invalid peer_close arguments: {e}. \
-                         Required: {{\"slug\": string}}"
-                )));
-            }
+            Err(err) => return Ok(err),
         };
-
         // The arg is an IDENTIFIER (peer name or slug) — a name may legitimately
         // contain characters a slug cannot (e.g. "/"), so this only rejects an
         // empty identifier; the host callback resolves it to a real slug and
         // validates THAT (`peer_slug_is_safe`) before any path / wire op.
         let ident = input.slug.trim();
-
         if ident.is_empty() {
             return Ok(ToolResult::fail(
                 "peer_close requires a non-empty peer name (or slug)",
             ));
         }
-
-        match (self.close)(ident.to_string()).await {
-            Ok(text) => Ok(ToolResult::ok(text)),
-            Err(e) => Ok(ToolResult::fail(format!(
-                "failed to close peer {ident}: {e}"
-            ))),
-        }
+        Ok((self.close)(ident.to_string()).await.map_or_else(
+            |e| ToolResult::fail(format!("failed to close peer {ident}: {e}")),
+            ToolResult::ok,
+        ))
     }
 }

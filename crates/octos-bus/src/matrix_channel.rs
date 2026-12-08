@@ -171,6 +171,38 @@ impl BotRouter {
             .await
     }
 
+    async fn mutate_routes(
+        &self,
+        mutate: impl FnOnce(&mut HashMap<String, BotEntry>),
+    ) -> Result<()> {
+        let _guard = self.update_lock.lock().await;
+        let mut next = self.routes.read().await.clone();
+        mutate(&mut next);
+        if let Some(ref path) = self.persist_path {
+            write_json_atomic(path, &next, "bot routes")?;
+        }
+        *self.routes.write().await = next;
+        Ok(())
+    }
+
+    /// Apply `mutate` to the room-bot mappings and persist them to disk.
+    async fn mutate_room_bots(
+        &self,
+        mutate: impl FnOnce(&mut HashMap<String, HashSet<String>>),
+    ) -> Result<()> {
+        let _guard = self.update_lock.lock().await;
+        let mut next = self.room_bots.read().await.clone();
+        mutate(&mut next);
+        if let Some(ref path) = self.room_persist_path {
+            // Serialize HashSet as Vec for JSON compatibility.
+            let serializable: HashMap<&String, Vec<&String>> =
+                next.iter().map(|(k, v)| (k, v.iter().collect())).collect();
+            write_json_atomic(path, &serializable, "room-bot map")?;
+        }
+        *self.room_bots.write().await = next;
+        Ok(())
+    }
+
     pub(crate) async fn register_entry(
         &self,
         matrix_user_id: &str,
@@ -178,32 +210,26 @@ impl BotRouter {
         owner: &str,
         visibility: BotVisibility,
     ) -> Result<()> {
-        let _guard = self.update_lock.lock().await;
-        let mut next_routes = self.routes.read().await.clone();
-        next_routes.insert(
-            matrix_user_id.to_string(),
-            BotEntry {
-                profile_id: profile_id.to_string(),
-                owner: owner.to_string(),
-                visibility,
-            },
-        );
-        self.persist(&next_routes)?;
-        let mut routes = self.routes.write().await;
-        *routes = next_routes;
-        Ok(())
+        self.mutate_routes(|routes| {
+            routes.insert(
+                matrix_user_id.to_string(),
+                BotEntry {
+                    profile_id: profile_id.to_string(),
+                    owner: owner.to_string(),
+                    visibility,
+                },
+            );
+        })
+        .await
     }
 
     /// Remove the mapping for a Matrix user ID.
     /// Persists the updated mapping to disk if a persist path is configured.
     pub async fn unregister(&self, matrix_user_id: &str) -> Result<()> {
-        let _guard = self.update_lock.lock().await;
-        let mut next_routes = self.routes.read().await.clone();
-        next_routes.remove(matrix_user_id);
-        self.persist(&next_routes)?;
-        let mut routes = self.routes.write().await;
-        *routes = next_routes;
-        Ok(())
+        self.mutate_routes(|routes| {
+            routes.remove(matrix_user_id);
+        })
+        .await
     }
 
     /// Look up the profile ID for a given Matrix user ID.
@@ -325,15 +351,13 @@ impl BotRouter {
     /// Record that a bot (by profile_id) is in a room.
     /// Called when a bot virtual user is invited to and joins a room.
     pub(crate) async fn add_room_bot(&self, room_id: &str, profile_id: &str) -> Result<()> {
-        let _guard = self.update_lock.lock().await;
-        let mut next = self.room_bots.read().await.clone();
-        next.entry(room_id.to_string())
-            .or_default()
-            .insert(profile_id.to_string());
-        self.persist_rooms(&next)?;
-        let mut room_bots = self.room_bots.write().await;
-        *room_bots = next;
-        Ok(())
+        self.mutate_room_bots(|room_bots| {
+            room_bots
+                .entry(room_id.to_string())
+                .or_default()
+                .insert(profile_id.to_string());
+        })
+        .await
     }
 
     /// Whether the given profile (child bot) is bound to the given room.
@@ -360,16 +384,13 @@ impl BotRouter {
 
     /// Remove a bot from all rooms. Called when a bot is unregistered.
     pub(crate) async fn remove_bot_from_rooms(&self, profile_id: &str) -> Result<()> {
-        let _guard = self.update_lock.lock().await;
-        let mut next = self.room_bots.read().await.clone();
-        next.values_mut().for_each(|set| {
-            set.remove(profile_id);
-        });
-        next.retain(|_, set| !set.is_empty());
-        self.persist_rooms(&next)?;
-        let mut room_bots = self.room_bots.write().await;
-        *room_bots = next;
-        Ok(())
+        self.mutate_room_bots(|room_bots| {
+            room_bots.values_mut().for_each(|set| {
+                set.remove(profile_id);
+            });
+            room_bots.retain(|_, set| !set.is_empty());
+        })
+        .await
     }
 
     /// Reload routes and room-bot mappings from disk, replacing in-memory state.
@@ -408,60 +429,6 @@ impl BotRouter {
         routes.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
     }
 
-    /// Atomically persist routes to disk (write to temp file, then rename).
-    /// Serializes under lock, then releases before file I/O.
-    fn persist(&self, routes: &HashMap<String, BotEntry>) -> Result<()> {
-        let Some(ref path) = self.persist_path else {
-            return Ok(());
-        };
-        let data =
-            serde_json::to_string_pretty(routes).wrap_err("failed to serialize bot routes")?;
-        let tmp_path = path.with_extension("json.tmp");
-        std::fs::write(&tmp_path, &data).wrap_err_with(|| {
-            format!(
-                "failed to write bot routes temp file '{}'",
-                tmp_path.display()
-            )
-        })?;
-        std::fs::rename(&tmp_path, path).wrap_err_with(|| {
-            format!(
-                "failed to rename bot routes temp file '{}' to '{}'",
-                tmp_path.display(),
-                path.display()
-            )
-        })?;
-        Ok(())
-    }
-
-    /// Persist room-bot mappings to disk.
-    fn persist_rooms(&self, room_bots: &HashMap<String, HashSet<String>>) -> Result<()> {
-        let Some(ref path) = self.room_persist_path else {
-            return Ok(());
-        };
-        // Serialize HashSet as Vec for JSON compatibility.
-        let serializable: HashMap<&String, Vec<&String>> = room_bots
-            .iter()
-            .map(|(k, v)| (k, v.iter().collect()))
-            .collect();
-        let data = serde_json::to_string_pretty(&serializable)
-            .wrap_err("failed to serialize room-bot map")?;
-        let tmp_path = path.with_extension("json.tmp");
-        std::fs::write(&tmp_path, &data).wrap_err_with(|| {
-            format!(
-                "failed to write room-bot map temp file '{}'",
-                tmp_path.display()
-            )
-        })?;
-        std::fs::rename(&tmp_path, path).wrap_err_with(|| {
-            format!(
-                "failed to rename room-bot map temp file '{}' to '{}'",
-                tmp_path.display(),
-                path.display()
-            )
-        })?;
-        Ok(())
-    }
-
     /// Load room-bot mappings from a JSON file.
     /// Load the room map from disk. The boolean is the "poisoned" flag: a
     /// missing file is a legitimate first run (empty map, not poisoned), but
@@ -491,6 +458,22 @@ impl BotRouter {
     }
 }
 
+/// Atomically persist `value` to disk (write to temp file, then rename).
+fn write_json_atomic<T: Serialize>(path: &std::path::Path, value: &T, label: &str) -> Result<()> {
+    let data = serde_json::to_string_pretty(value)
+        .wrap_err_with(|| format!("failed to serialize {label}"))?;
+    let tmp_path = path.with_extension("json.tmp");
+    std::fs::write(&tmp_path, &data)
+        .wrap_err_with(|| format!("failed to write {label} temp file '{}'", tmp_path.display()))?;
+    std::fs::rename(&tmp_path, path).wrap_err_with(|| {
+        format!(
+            "failed to rename {label} temp file '{}' to '{}'",
+            tmp_path.display(),
+            path.display()
+        )
+    })
+}
+
 // `/` is deliberately NOT a user-id char: it is not valid in an MXID, and in a
 // standard matrix.to pill (`https://matrix.to/#/@bot:server`) the MXID is
 // immediately preceded by `/` — treating `/` as part of a user ID would make
@@ -499,7 +482,7 @@ fn is_matrix_user_id_char(c: char) -> bool {
     c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '=' | '-' | ':' | '@')
 }
 
-fn contains_exact_matrix_user_id_mention(text: &str, user_id: &str) -> bool {
+pub(crate) fn contains_exact_matrix_user_id_mention(text: &str, user_id: &str) -> bool {
     for (idx, _) in text.match_indices(user_id) {
         let start_ok = text[..idx]
             .chars()
@@ -869,6 +852,12 @@ struct AppserviceState {
     admin_allowed_senders: HashSet<String>,
 }
 
+const PRIVATE_BOT_REJECTION: &str = "This is a private bot. Only its owner can chat with it.";
+
+fn json_str<'a>(v: &'a Value, key: &str) -> &'a str {
+    v.get(key).and_then(Value::as_str).unwrap_or("")
+}
+
 fn error_json_response(
     status: StatusCode,
     message: impl std::fmt::Display,
@@ -892,13 +881,28 @@ fn room_send_path(room_id: &str, sender: &str) -> String {
 }
 
 /// `m.text` content with an HTML rendering of the markdown body.
-fn text_content(text: &str) -> Value {
+pub(crate) fn text_content(text: &str) -> Value {
     json!({
         "msgtype": MSGTYPE_TEXT,
         "body": text,
         "format": HTML_FORMAT,
         "formatted_body": markdown_to_matrix_html(text),
     })
+}
+
+async fn put_matrix_json(
+    http: &reqwest::Client,
+    url: &str,
+    token: &str,
+    body: &Value,
+    err_ctx: &str,
+) -> Result<reqwest::Response> {
+    http.put(url)
+        .bearer_auth(token)
+        .json(body)
+        .send()
+        .await
+        .wrap_err_with(|| err_ctx.to_string())
 }
 
 /// Parse a Matrix JSON response; non-2xx statuses become an error carrying
@@ -910,25 +914,17 @@ async fn matrix_json(resp: reqwest::Response, parse_what: &str, fail_what: &str)
         .await
         .wrap_err_with(|| format!("failed to parse Matrix {parse_what} response"))?;
     if !status.is_success() {
-        let field = |k: &str| {
-            body.get(k)
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string()
-        };
-        let (errcode, error) = (field("errcode"), field("error"));
         return Err(eyre::eyre!(
-            "Matrix {fail_what} failed: status={status} errcode={errcode} error={error}"
+            "Matrix {fail_what} failed: status={status} errcode={} error={}",
+            json_str(&body, "errcode"),
+            json_str(&body, "error"),
         ));
     }
     Ok(body)
 }
 
 fn event_id_of(body: &Value) -> String {
-    body.get("event_id")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .to_string()
+    json_str(body, "event_id").to_string()
 }
 
 /// Query parameters for Matrix Appservice endpoints. The `access_token`
@@ -978,19 +974,23 @@ pub struct MatrixChannel {
     dm_member_cache_generation: Arc<std::sync::atomic::AtomicU64>,
 }
 
-/// HTTP client for appservice-to-homeserver requests. Redirects are not
-/// followed: a 30x must surface as a failed request instead of silently
-/// re-issuing it at another origin, mirroring the user-channel client
-/// (`matrix_http_client` in `matrix_user_channel.rs`).
-fn appservice_http_client() -> reqwest::Client {
+pub(crate) fn matrix_http_client_with_read_timeout(read_timeout: Duration) -> reqwest::Client {
     use crate::http_client as hc;
     reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(hc::CHANNEL_HTTP_CONNECT_TIMEOUT)
-        .read_timeout(hc::CHANNEL_HTTP_READ_TIMEOUT)
+        .read_timeout(read_timeout)
         .timeout(hc::CHANNEL_HTTP_TOTAL_TIMEOUT)
         .build()
-        .expect("failed to build Matrix appservice HTTP client")
+        .expect("failed to build Matrix HTTP client")
+}
+
+/// HTTP client for appservice-to-homeserver requests. Redirects are not
+/// followed: a 30x must surface as a failed request instead of silently
+/// re-issuing it at another origin, mirroring the user-channel client
+/// (`matrix_http_client` in `matrix_user_channel.rs`).
+pub(crate) fn appservice_http_client() -> reqwest::Client {
+    matrix_http_client_with_read_timeout(crate::http_client::CHANNEL_HTTP_READ_TIMEOUT)
 }
 
 impl MatrixChannel {
@@ -1389,6 +1389,27 @@ async fn register_user_via_appservice(
     }
 }
 
+async fn post_room_membership(
+    http: &reqwest::Client,
+    homeserver: &str,
+    as_token: &str,
+    room_id: &str,
+    user_id: &str,
+    action: &str,
+) -> Result<reqwest::Response> {
+    let url = format!(
+        "{homeserver}/_matrix/client/v3/rooms/{}/{action}?user_id={}",
+        percent_encode_path(room_id),
+        percent_encode_path(user_id),
+    );
+    http.post(&url)
+        .bearer_auth(as_token)
+        .json(&json!({}))
+        .send()
+        .await
+        .wrap_err_with(|| format!("failed to send {action} request to homeserver"))
+}
+
 async fn join_room_via_appservice(
     http: &reqwest::Client,
     homeserver: &str,
@@ -1396,23 +1417,10 @@ async fn join_room_via_appservice(
     room_id: &str,
     user_id: &str,
 ) -> Result<()> {
-    let url = format!(
-        "{homeserver}/_matrix/client/v3/rooms/{}/join?user_id={}",
-        percent_encode_path(room_id),
-        percent_encode_path(user_id),
-    );
-    let resp = http
-        .post(&url)
-        .bearer_auth(as_token)
-        .json(&json!({}))
-        .send()
-        .await
-        .wrap_err("failed to send join request to homeserver")?;
-
+    let resp = post_room_membership(http, homeserver, as_token, room_id, user_id, "join").await?;
     if resp.status().is_success() {
         return Ok(());
     }
-
     let status = resp.status();
     let body = resp.text().await.unwrap_or_default();
     Err(eyre::eyre!(
@@ -1427,29 +1435,14 @@ async fn leave_room_via_appservice(
     room_id: &str,
     user_id: &str,
 ) -> Result<()> {
-    let url = format!(
-        "{homeserver}/_matrix/client/v3/rooms/{}/leave?user_id={}",
-        percent_encode_path(room_id),
-        percent_encode_path(user_id),
-    );
-    let resp = match http
-        .post(&url)
-        .bearer_auth(as_token)
-        .json(&json!({}))
-        .send()
-        .await
-    {
-        Ok(r) => r,
-        Err(e) => {
-            warn!(room_id, user_id, error = %e, "leave room request failed (non-fatal)");
-            return Ok(());
+    match post_room_membership(http, homeserver, as_token, room_id, user_id, "leave").await {
+        Ok(resp) if !resp.status().is_success() => {
+            let status = resp.status();
+            let body = resp.text().await.unwrap_or_default();
+            warn!(room_id, user_id, %status, "leave room failed (non-fatal): {body}");
         }
-    };
-
-    if !resp.status().is_success() {
-        let status = resp.status();
-        let body = resp.text().await.unwrap_or_default();
-        warn!(room_id, user_id, %status, "leave room failed (non-fatal): {body}");
+        Ok(_) => {}
+        Err(e) => warn!(room_id, user_id, error = %e, "leave room request failed (non-fatal)"),
     }
     Ok(())
 }
@@ -1541,111 +1534,50 @@ async fn handle_transaction(
     let server_suffix = format!(":{}", state.server_name);
 
     for event in events {
-        let event_type = event.get("type").and_then(|v| v.as_str()).unwrap_or("");
+        let event_type = json_str(event, "type");
+        let room_id = json_str(event, "room_id");
 
         // Handle m.room.member invite events — auto-join rooms we're invited to
         if event_type == EVENT_ROOM_MEMBER {
-            let member_room_id = event.get("room_id").and_then(|v| v.as_str()).unwrap_or("");
-            invalidate_room_member_cache(&state, member_room_id).await;
+            invalidate_room_member_cache(&state, room_id).await;
 
-            if let Some(membership) = event
-                .get("content")
-                .and_then(|c| c.get("membership"))
-                .and_then(|v| v.as_str())
+            if event.pointer("/content/membership").and_then(Value::as_str)
+                == Some(MEMBERSHIP_INVITE)
             {
-                if membership == MEMBERSHIP_INVITE {
-                    let state_key = event
-                        .get("state_key")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("");
-                    let is_our_user = is_managed_user(
-                        state_key,
-                        &state.bot_user_id,
-                        &server_suffix,
-                        &state.user_prefix,
+                let state_key = json_str(event, "state_key");
+                if is_managed_user(
+                    state_key,
+                    &state.bot_user_id,
+                    &server_suffix,
+                    &state.user_prefix,
+                ) {
+                    debug!(
+                        txn_id,
+                        room_id,
+                        invited_user = state_key,
+                        "received invite for managed user"
                     );
-                    if is_our_user {
-                        let room_id = event.get("room_id").and_then(|v| v.as_str()).unwrap_or("");
-                        debug!(
+                    if room_id.is_empty() {
+                        warn!(
                             txn_id,
-                            room_id,
                             invited_user = state_key,
-                            "received invite for managed user"
+                            "invite event missing room_id"
                         );
-                        if room_id.is_empty() {
-                            warn!(
-                                txn_id,
-                                invited_user = state_key,
-                                "invite event missing room_id"
-                            );
-                            continue;
-                        }
-                        let Some(localpart) = managed_localpart(state_key, &state.server_name)
-                        else {
-                            warn!(
-                                txn_id,
-                                invited_user = state_key,
-                                "failed to derive localpart for invite"
-                            );
-                            continue;
-                        };
-                        let inviter = event.get("sender").and_then(|v| v.as_str()).unwrap_or("");
-                        if let Some(entry) = state.bot_router.get_entry(state_key).await {
-                            if entry.visibility == BotVisibility::Private && inviter != entry.owner
-                            {
-                                if let Err(e) = join_room_via_appservice(
-                                    &state.http,
-                                    &state.homeserver,
-                                    &state.as_token,
-                                    room_id,
-                                    state_key,
-                                )
-                                .await
-                                {
-                                    warn!(txn_id, room_id, invited_user = state_key, error = %e, "failed to join room for private bot rejection");
-                                } else {
-                                    if let Err(e) = send_text_to_room_as(
-                                        &state,
-                                        room_id,
-                                        "This is a private bot. Only its owner can chat with it.",
-                                        state_key,
-                                    )
-                                    .await
-                                    {
-                                        warn!(txn_id, room_id, invited_user = state_key, error = %e, "failed to send private bot rejection");
-                                    }
-                                    let _ = leave_room_via_appservice(
-                                        &state.http,
-                                        &state.homeserver,
-                                        &state.as_token,
-                                        room_id,
-                                        state_key,
-                                    )
-                                    .await;
-                                }
-                                continue;
-                            }
-                        }
-                        match register_user_via_appservice(
-                            &state.http,
-                            &state.homeserver,
-                            &state.as_token,
-                            localpart,
-                        )
-                        .await
-                        {
-                            Ok(()) => {
-                                state
-                                    .registered_users
-                                    .write()
-                                    .await
-                                    .insert(state_key.to_string());
-                            }
-                            Err(e) => {
-                                warn!(txn_id, invited_user = state_key, error = %e, "failed to register invited managed user");
-                                continue;
-                            }
-                        }
+                        continue;
+                    }
+                    let Some(localpart) = managed_localpart(state_key, &state.server_name) else {
+                        warn!(
+                            txn_id,
+                            invited_user = state_key,
+                            "failed to derive localpart for invite"
+                        );
+                        continue;
+                    };
+                    let inviter = json_str(event, "sender");
+                    if let Some(entry) = state.bot_router.get_entry(state_key).await
+                        && entry.visibility == BotVisibility::Private
+                        && inviter != entry.owner
+                    {
                         if let Err(e) = join_room_via_appservice(
                             &state.http,
                             &state.homeserver,
@@ -1655,21 +1587,68 @@ async fn handle_transaction(
                         )
                         .await
                         {
-                            warn!(txn_id, room_id, invited_user = state_key, error = %e, "failed to join invited room");
+                            warn!(txn_id, room_id, invited_user = state_key, error = %e, "failed to join room for private bot rejection");
                         } else {
-                            // Record room → bot mapping for routing.
-                            // When only one bot is in a room, messages route to
-                            // that bot without requiring @mention (DM and
-                            // single-bot group rooms). When multiple bots are in
-                            // the same room, @mention is required to disambiguate.
-                            if let Some(profile_id) = state.bot_router.route(state_key).await {
-                                if let Err(e) =
-                                    state.bot_router.add_room_bot(room_id, &profile_id).await
-                                {
-                                    warn!(txn_id, room_id, error = %e, "failed to record room-bot mapping");
-                                }
+                            if let Err(e) = send_text_to_room_as(
+                                &state,
+                                room_id,
+                                PRIVATE_BOT_REJECTION,
+                                state_key,
+                            )
+                            .await
+                            {
+                                warn!(txn_id, room_id, invited_user = state_key, error = %e, "failed to send private bot rejection");
                             }
+                            let _ = leave_room_via_appservice(
+                                &state.http,
+                                &state.homeserver,
+                                &state.as_token,
+                                room_id,
+                                state_key,
+                            )
+                            .await;
                         }
+                        continue;
+                    }
+                    match register_user_via_appservice(
+                        &state.http,
+                        &state.homeserver,
+                        &state.as_token,
+                        localpart,
+                    )
+                    .await
+                    {
+                        Ok(()) => {
+                            state
+                                .registered_users
+                                .write()
+                                .await
+                                .insert(state_key.to_string());
+                        }
+                        Err(e) => {
+                            warn!(txn_id, invited_user = state_key, error = %e, "failed to register invited managed user");
+                            continue;
+                        }
+                    }
+                    if let Err(e) = join_room_via_appservice(
+                        &state.http,
+                        &state.homeserver,
+                        &state.as_token,
+                        room_id,
+                        state_key,
+                    )
+                    .await
+                    {
+                        warn!(txn_id, room_id, invited_user = state_key, error = %e, "failed to join invited room");
+                    } else if let Some(profile_id) = state.bot_router.route(state_key).await
+                        // Record room → bot mapping for routing.
+                        // When only one bot is in a room, messages route to
+                        // that bot without requiring @mention (DM and
+                        // single-bot group rooms). When multiple bots are in
+                        // the same room, @mention is required to disambiguate.
+                        && let Err(e) = state.bot_router.add_room_bot(room_id, &profile_id).await
+                    {
+                        warn!(txn_id, room_id, error = %e, "failed to record room-bot mapping");
                     }
                 }
             }
@@ -1680,7 +1659,7 @@ async fn handle_transaction(
             continue;
         }
 
-        let sender = event.get("sender").and_then(|v| v.as_str()).unwrap_or("");
+        let sender = json_str(event, "sender");
 
         // Ignore messages from our own bot or virtual users
         if is_managed_user(
@@ -1699,16 +1678,11 @@ async fn handle_transaction(
             continue;
         }
 
-        let room_id = event.get("room_id").and_then(|v| v.as_str()).unwrap_or("");
-        let content = match event.get("content") {
-            Some(c) => c,
-            None => continue,
+        let Some(content) = event.get("content") else {
+            continue;
         };
 
-        let msgtype = content
-            .get("msgtype")
-            .and_then(|v| v.as_str())
-            .unwrap_or("");
+        let msgtype = json_str(content, "msgtype");
 
         // Accept text and media message types; skip everything else
         // (e.g. m.location, m.notice from other bots).
@@ -1720,7 +1694,7 @@ async fn handle_transaction(
             continue;
         }
 
-        let body_text = content.get("body").and_then(|v| v.as_str()).unwrap_or("");
+        let body_text = json_str(content, "body");
 
         // For media messages, download the file from the mxc:// URL so the
         // agent can use it for vision/tool input. Download failure degrades
@@ -1835,37 +1809,32 @@ async fn handle_transaction(
 
         if let Some(target_user_id) = metadata
             .get(METADATA_TARGET_MATRIX_USER_ID)
-            .and_then(|value| value.as_str())
+            .and_then(Value::as_str)
+            && let Some(entry) = state.bot_router.get_entry(target_user_id).await
+            && entry.visibility == BotVisibility::Private
+            && sender != entry.owner
         {
-            if let Some(entry) = state.bot_router.get_entry(target_user_id).await {
-                if entry.visibility == BotVisibility::Private && sender != entry.owner {
-                    // Only reply with the rejection when the sender explicitly
-                    // addressed the bot. Room-mapping routing alone can target
-                    // a private bot with any unaddressed group chatter, and
-                    // answering that would both spam the room and reveal the
-                    // private bot's existence — exactly the unmentioned noise
-                    // the mention gate suppresses. Unaddressed messages are
-                    // dropped silently either way.
-                    if addressed {
-                        if let Err(e) = send_text_to_room_as(
-                            &state,
-                            room_id,
-                            "This is a private bot. Only its owner can chat with it.",
-                            target_user_id,
-                        )
+            // Only reply with the rejection when the sender explicitly
+            // addressed the bot. Room-mapping routing alone can target
+            // a private bot with any unaddressed group chatter, and
+            // answering that would both spam the room and reveal the
+            // private bot's existence — exactly the unmentioned noise
+            // the mention gate suppresses. Unaddressed messages are
+            // dropped silently either way.
+            if addressed {
+                if let Err(e) =
+                    send_text_to_room_as(&state, room_id, PRIVATE_BOT_REJECTION, target_user_id)
                         .await
-                        {
-                            warn!(error = %e, room_id, target_user_id, "failed to send private bot message rejection");
-                        }
-                    } else {
-                        debug!(
-                            room_id,
-                            sender, target_user_id, "unaddressed message to private bot ignored"
-                        );
-                    }
-                    continue;
+                {
+                    warn!(error = %e, room_id, target_user_id, "failed to send private bot message rejection");
                 }
+            } else {
+                debug!(
+                    room_id,
+                    sender, target_user_id, "unaddressed message to private bot ignored"
+                );
             }
+            continue;
         }
 
         // Intercept slash commands before routing to the agent. Runs AFTER
@@ -2007,10 +1976,25 @@ async fn handle_slash_command(
     let command = parts.next().unwrap_or("");
     let args_str = parts.next().unwrap_or("").trim();
 
+    let mgr = bot_manager.as_ref();
     match command {
-        "/createbot" => Some(dispatch_createbot(bot_manager.as_ref(), args_str, sender).await),
-        "/deletebot" => Some(dispatch_deletebot(bot_manager.as_ref(), args_str, sender).await),
-        "/listbots" | "/listbot" => Some(dispatch_listbots(bot_manager.as_ref(), sender).await),
+        "/createbot" => Some(dispatch_createbot(mgr, args_str, sender).await),
+        "/deletebot" => Some(if args_str.is_empty() {
+            "Please provide the Matrix user ID to delete.\n\n\
+             Usage: `/deletebot <matrix_user_id>`\n\n\
+             Example: `/deletebot @bot_weather:localhost`"
+                .to_string()
+        } else {
+            let matrix_user_id = args_str.split_whitespace().next().unwrap_or(args_str);
+            mgr.delete_bot(matrix_user_id, sender)
+                .await
+                .unwrap_or_else(|e| format!("Could not delete bot: {e}"))
+        }),
+        "/listbots" | "/listbot" => Some(
+            mgr.list_bots(sender)
+                .await
+                .unwrap_or_else(|e| format!("Could not list bots: {e}")),
+        ),
         "/schedule" | "/schedules" | "/unschedule" => {
             // Cron jobs later run model turns in this room's context. Gate on
             // the configured operator MXIDs (the channel's `allowed_senders`);
@@ -2023,20 +2007,30 @@ async fn handle_slash_command(
                 );
             }
             Some(match command {
-                "/schedule" => {
-                    dispatch_schedule(bot_manager.as_ref(), args_str, sender, room_id).await
+                "/schedule" if args_str.is_empty() => {
+                    "Usage: `/schedule <natural-language task>`".to_string()
                 }
-                "/schedules" => dispatch_schedules(bot_manager.as_ref(), sender, room_id).await,
-                _ => dispatch_unschedule(bot_manager.as_ref(), args_str, sender, room_id).await,
+                "/schedule" => mgr
+                    .schedule_bot_task(args_str, sender, room_id)
+                    .await
+                    .unwrap_or_else(|e| format!("Failed to create schedule: {e}")),
+                "/schedules" => mgr
+                    .list_schedules(sender, room_id)
+                    .await
+                    .unwrap_or_else(|e| format!("Failed to list schedules: {e}")),
+                _ if args_str.is_empty() => "Usage: `/unschedule <job-id>`".to_string(),
+                _ => mgr
+                    .unschedule_bot_task(args_str, sender, room_id)
+                    .await
+                    .unwrap_or_else(|e| format!("Failed to remove schedule: {e}")),
             })
         }
-        "/allbots" => {
-            match dispatch_allbots(state, sender, room_id, args_str, content, source_event_id).await
-            {
-                Ok(()) => Some(String::new()),
-                Err(error) => Some(error),
-            }
-        }
+        "/allbots" => Some(
+            dispatch_allbots(state, sender, room_id, args_str, content, source_event_id)
+                .await
+                .err()
+                .unwrap_or_default(),
+        ),
         "/bothelp" => Some(SLASH_HELP.to_string()),
         _ => None,
     }
@@ -2192,43 +2186,6 @@ async fn dispatch_allbots(
     Ok(())
 }
 
-async fn dispatch_schedule(
-    bot_manager: &dyn BotManager,
-    request: &str,
-    sender: &str,
-    room_id: &str,
-) -> String {
-    if request.trim().is_empty() {
-        return "Usage: `/schedule <natural-language task>`".to_string();
-    }
-    bot_manager
-        .schedule_bot_task(request.trim(), sender, room_id)
-        .await
-        .unwrap_or_else(|e| format!("Failed to create schedule: {e}"))
-}
-
-async fn dispatch_schedules(bot_manager: &dyn BotManager, sender: &str, room_id: &str) -> String {
-    bot_manager
-        .list_schedules(sender, room_id)
-        .await
-        .unwrap_or_else(|e| format!("Failed to list schedules: {e}"))
-}
-
-async fn dispatch_unschedule(
-    bot_manager: &dyn BotManager,
-    job_id: &str,
-    sender: &str,
-    room_id: &str,
-) -> String {
-    if job_id.trim().is_empty() {
-        return "Usage: `/unschedule <job-id>`".to_string();
-    }
-    bot_manager
-        .unschedule_bot_task(job_id.trim(), sender, room_id)
-        .await
-        .unwrap_or_else(|e| format!("Failed to remove schedule: {e}"))
-}
-
 async fn dispatch_createbot(mgr: &dyn BotManager, args: &str, sender: &str) -> String {
     if args.is_empty() {
         return "Please provide at least a username.\n\nUsage: `/createbot <username> <display_name> [--public|--private] [--prompt \"system prompt\"]`\n\nExample: `/createbot weather Weather Bot --public --prompt \"You are a weather assistant\"`"
@@ -2242,46 +2199,17 @@ async fn dispatch_createbot(mgr: &dyn BotManager, args: &str, sender: &str) -> S
         return "Please provide a username.".to_string();
     };
     let name: String = tokens.collect::<Vec<_>>().join(" ");
-    let name = if name.is_empty() {
-        username.to_string()
-    } else {
-        name
-    };
+    let name = if name.is_empty() { username } else { &name };
 
-    match mgr
-        .create_bot(
-            username,
-            &name,
-            system_prompt.as_deref(),
-            sender,
-            visibility.unwrap_or(BotVisibility::Private),
-        )
-        .await
-    {
-        Ok(msg) => msg,
-        Err(e) => format!("Could not create bot: {e}"),
-    }
-}
-
-async fn dispatch_deletebot(mgr: &dyn BotManager, args: &str, sender: &str) -> String {
-    if args.is_empty() {
-        return "Please provide the Matrix user ID to delete.\n\n\
-                Usage: `/deletebot <matrix_user_id>`\n\n\
-                Example: `/deletebot @bot_weather:localhost`"
-            .to_string();
-    }
-    let matrix_user_id = args.split_whitespace().next().unwrap_or(args);
-    match mgr.delete_bot(matrix_user_id, sender).await {
-        Ok(msg) => msg,
-        Err(e) => format!("Could not delete bot: {e}"),
-    }
-}
-
-async fn dispatch_listbots(mgr: &dyn BotManager, sender: &str) -> String {
-    match mgr.list_bots(sender).await {
-        Ok(msg) => msg,
-        Err(e) => format!("Could not list bots: {e}"),
-    }
+    mgr.create_bot(
+        username,
+        name,
+        system_prompt.as_deref(),
+        sender,
+        visibility.unwrap_or(BotVisibility::Private),
+    )
+    .await
+    .unwrap_or_else(|e| format!("Could not create bot: {e}"))
 }
 
 fn extract_visibility_flag(args: &str) -> (String, Option<BotVisibility>) {
@@ -2290,14 +2218,13 @@ fn extract_visibility_flag(args: &str) -> (String, Option<BotVisibility>) {
         ("--private", BotVisibility::Private),
     ] {
         if let Some(idx) = args.find(flag) {
-            let before = args[..idx].trim();
-            let after = args[idx + flag.len()..].trim();
-            return match (before.is_empty(), after.is_empty()) {
-                (true, true) => (String::new(), Some(visibility)),
-                (true, false) => (after.to_string(), Some(visibility)),
-                (false, true) => (before.to_string(), Some(visibility)),
-                (false, false) => (format!("{before} {after}"), Some(visibility)),
-            };
+            let parts = [args[..idx].trim(), args[idx + flag.len()..].trim()];
+            let rest = parts
+                .into_iter()
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+                .join(" ");
+            return (rest, Some(visibility));
         }
     }
     (args.trim().to_string(), None)
@@ -2313,24 +2240,14 @@ fn extract_prompt_flag(args: &str) -> (String, Option<String>) {
 
     let before = args[..idx].trim().to_string();
     let after = args[idx + prompt_marker.len()..].trim();
-
     let prompt = if let Some(stripped) = after.strip_prefix('"') {
-        // Find closing quote
-        if let Some(end) = stripped.find('"') {
-            Some(stripped[..end].to_string())
-        } else {
-            // No closing quote — take everything after the opening quote
-            Some(stripped.to_string())
-        }
+        // Up to the closing quote; with no closing quote, take everything
+        // after the opening quote.
+        Some(stripped.split('"').next().unwrap_or(stripped).to_string())
     } else {
         // No quotes — take everything as prompt
-        if after.is_empty() {
-            None
-        } else {
-            Some(after.to_string())
-        }
+        (!after.is_empty()).then(|| after.to_string())
     };
-
     (before, prompt)
 }
 
@@ -2346,17 +2263,14 @@ async fn send_text_to_room_as(
     user_id: &str,
 ) -> Result<()> {
     let url = format!("{}{}", state.homeserver, room_send_path(room_id, user_id));
-    let body = text_content(text);
-
-    let resp = state
-        .http
-        .put(&url)
-        .bearer_auth(&state.as_token)
-        .json(&body)
-        .send()
-        .await
-        .wrap_err("failed to send slash command response")?;
-
+    let resp = put_matrix_json(
+        &state.http,
+        &url,
+        &state.as_token,
+        &text_content(text),
+        "failed to send slash command response",
+    )
+    .await?;
     if !resp.status().is_success() {
         let status = resp.status();
         let err_body = resp.text().await.unwrap_or_default();
@@ -2617,14 +2531,7 @@ impl Channel for MatrixChannel {
             // Remember which sender sent this event so edit_message can use
             // the same identity.
             if let (Some(uid), Some(event_id)) = (sender_user_id, &last_event_id) {
-                let mut event_senders = self.event_senders.write().await;
-                if let Some(pos) = event_senders.iter().position(|(id, _)| id == event_id) {
-                    event_senders.remove(pos);
-                }
-                event_senders.push_back((event_id.clone(), uid.to_string()));
-                while event_senders.len() > MAX_EVENT_SENDER_CACHE {
-                    event_senders.pop_front();
-                }
+                self.remember_event_sender(event_id, uid).await;
             }
 
             return Ok(last_event_id);
@@ -2647,14 +2554,7 @@ impl Channel for MatrixChannel {
 
         // Remember which sender sent this event so edit_message can use the same identity.
         if let Some(uid) = sender_user_id {
-            let mut event_senders = self.event_senders.write().await;
-            if let Some(pos) = event_senders.iter().position(|(id, _)| id == &event_id) {
-                event_senders.remove(pos);
-            }
-            event_senders.push_back((event_id.clone(), uid.to_string()));
-            while event_senders.len() > MAX_EVENT_SENDER_CACHE {
-                event_senders.pop_front();
-            }
+            self.remember_event_sender(&event_id, uid).await;
         }
 
         Ok(Some(event_id))
@@ -2698,6 +2598,17 @@ impl Channel for MatrixChannel {
 }
 
 impl MatrixChannel {
+    async fn remember_event_sender(&self, event_id: &str, uid: &str) {
+        let mut event_senders = self.event_senders.write().await;
+        if let Some(pos) = event_senders.iter().position(|(id, _)| id == event_id) {
+            event_senders.remove(pos);
+        }
+        event_senders.push_back((event_id.to_string(), uid.to_string()));
+        while event_senders.len() > MAX_EVENT_SENDER_CACHE {
+            event_senders.pop_front();
+        }
+    }
+
     async fn set_typing(
         &self,
         chat_id: &str,
@@ -2713,32 +2624,24 @@ impl MatrixChannel {
         ));
 
         let body = if typing {
-            json!({
-                "typing": true,
-                "timeout": 30000,
-            })
+            json!({ "typing": true, "timeout": 30000 })
         } else {
-            json!({
-                "typing": false,
-            })
+            json!({ "typing": false })
         };
-
-        let resp = self
-            .http
-            .put(&url)
-            .bearer_auth(&self.as_token)
-            .json(&body)
-            .send()
-            .await
-            .wrap_err("failed to send typing indicator to Matrix")?;
-
+        let resp = put_matrix_json(
+            &self.http,
+            &url,
+            &self.as_token,
+            &body,
+            "failed to send typing indicator to Matrix",
+        )
+        .await?;
         if !resp.status().is_success() {
             debug!(
                 status = resp.status().as_u16(),
                 typing, "typing indicator request returned non-success"
             );
         }
-
         Ok(())
     }
 
@@ -2776,14 +2679,14 @@ impl MatrixChannel {
             }
         }
 
-        let resp = self
-            .http
-            .put(&url)
-            .bearer_auth(&self.as_token)
-            .json(&body)
-            .send()
-            .await
-            .wrap_err("failed to send message to Matrix")?;
+        let resp = put_matrix_json(
+            &self.http,
+            &url,
+            &self.as_token,
+            &body,
+            "failed to send message to Matrix",
+        )
+        .await?;
         Ok(event_id_of(&matrix_json(resp, "send", "send").await?))
     }
 
@@ -2872,14 +2775,14 @@ impl MatrixChannel {
             },
         });
 
-        let resp = self
-            .http
-            .put(&url)
-            .bearer_auth(&self.as_token)
-            .json(&body)
-            .send()
-            .await
-            .wrap_err("failed to send media message to Matrix")?;
+        let resp = put_matrix_json(
+            &self.http,
+            &url,
+            &self.as_token,
+            &body,
+            "failed to send media message to Matrix",
+        )
+        .await?;
         Ok(event_id_of(&matrix_json(resp, "send", "media send").await?))
     }
 
@@ -2926,14 +2829,14 @@ impl MatrixChannel {
             body["m.new_content"][LIVE_MARKER] = json!({});
         }
 
-        let resp = self
-            .http
-            .put(&url)
-            .bearer_auth(&self.as_token)
-            .json(&body)
-            .send()
-            .await
-            .wrap_err("failed to send edit event to Matrix")?;
+        let resp = put_matrix_json(
+            &self.http,
+            &url,
+            &self.as_token,
+            &body,
+            "failed to send edit event to Matrix",
+        )
+        .await?;
 
         if !resp.status().is_success() {
             let status = resp.status();

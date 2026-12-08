@@ -70,27 +70,25 @@ pub(crate) fn keyring_key(url: &str) -> String {
     format!("{normalized}|{short}")
 }
 
+fn keyring_entry(key: &str) -> Result<keyring::Entry> {
+    keyring::Entry::new(KEYRING_SERVICE, key).map_err(|e| eyre::eyre!("open keyring entry: {e}"))
+}
+
 /// Persist tokens for a server into the OS keyring.
 pub(crate) fn save_tokens(url: &str, tokens: &StoredTokens) -> Result<()> {
-    let entry = keyring::Entry::new(KEYRING_SERVICE, &keyring_key(url))
-        .map_err(|e| eyre::eyre!("open keyring entry: {e}"))?;
+    let entry = keyring_entry(&keyring_key(url))?;
     let json = serde_json::to_string(tokens).map_err(|e| eyre::eyre!("serialize tokens: {e}"))?;
     entry
         .set_password(&json)
-        .map_err(|e| eyre::eyre!("write tokens to keyring: {e}"))?;
-    Ok(())
+        .map_err(|e| eyre::eyre!("write tokens to keyring: {e}"))
 }
 
 /// Load tokens for a server from the OS keyring, if present.
 pub(crate) fn load_tokens(url: &str) -> Result<Option<StoredTokens>> {
-    let entry = keyring::Entry::new(KEYRING_SERVICE, &keyring_key(url))
-        .map_err(|e| eyre::eyre!("open keyring entry: {e}"))?;
-    match entry.get_password() {
-        Ok(json) => {
-            let tokens: StoredTokens =
-                serde_json::from_str(&json).map_err(|e| eyre::eyre!("parse stored tokens: {e}"))?;
-            Ok(Some(tokens))
-        }
+    match keyring_entry(&keyring_key(url))?.get_password() {
+        Ok(json) => Ok(Some(
+            serde_json::from_str(&json).map_err(|e| eyre::eyre!("parse stored tokens: {e}"))?,
+        )),
         Err(keyring::Error::NoEntry) => Ok(None),
         Err(e) => Err(eyre::eyre!("read tokens from keyring: {e}")),
     }
@@ -98,9 +96,7 @@ pub(crate) fn load_tokens(url: &str) -> Result<Option<StoredTokens>> {
 
 /// Delete stored tokens for a server (used by `octos mcp logout`).
 pub fn delete_tokens(url: &str) -> Result<bool> {
-    let entry = keyring::Entry::new(KEYRING_SERVICE, &keyring_key(url))
-        .map_err(|e| eyre::eyre!("open keyring entry: {e}"))?;
-    match entry.delete_credential() {
+    match keyring_entry(&keyring_key(url))?.delete_credential() {
         Ok(()) => Ok(true),
         Err(keyring::Error::NoEntry) => Ok(false),
         Err(e) => Err(eyre::eyre!("delete tokens from keyring: {e}")),
@@ -235,8 +231,7 @@ pub fn save_tokens_scoped(
     url: &str,
     tokens: &StoredTokens,
 ) -> Result<TokenStorageKind> {
-    let entry = keyring::Entry::new(KEYRING_SERVICE, &scoped_keyring_key(profile_id, url))
-        .map_err(|error| eyre::eyre!("open keyring entry: {error}"))?;
+    let entry = keyring_entry(&scoped_keyring_key(profile_id, url))?;
     let json = serde_json::to_string(tokens)?;
     match entry.set_password(&json) {
         Ok(()) => Ok(TokenStorageKind::Keyring),
@@ -254,15 +249,12 @@ pub(crate) fn load_tokens_scoped(
     data_dir: &Path,
     url: &str,
 ) -> Result<Option<(StoredTokens, TokenStorageKind)>> {
-    let entry = keyring::Entry::new(KEYRING_SERVICE, &scoped_keyring_key(profile_id, url))
-        .map_err(|error| eyre::eyre!("open keyring entry: {error}"))?;
+    let entry = keyring_entry(&scoped_keyring_key(profile_id, url))?;
     match entry.get_password() {
         Ok(json) => Ok(Some((
             serde_json::from_str(&json)?,
             TokenStorageKind::Keyring,
         ))),
-        Err(keyring::Error::NoEntry) => Ok(load_encrypted_tokens(data_dir, url)?
-            .map(|tokens| (tokens, TokenStorageKind::EncryptedFile))),
         Err(_) => Ok(load_encrypted_tokens(data_dir, url)?
             .map(|tokens| (tokens, TokenStorageKind::EncryptedFile))),
     }
@@ -275,9 +267,9 @@ pub fn delete_tokens_scoped(
     data_dir: &Path,
     url: &str,
 ) -> Result<TokenStorageKind> {
-    let entry = keyring::Entry::new(KEYRING_SERVICE, &scoped_keyring_key(profile_id, url))
-        .map_err(|error| eyre::eyre!("open keyring entry: {error}"))?;
-    let keyring_ok = entry.delete_credential().is_ok();
+    let keyring_ok = keyring_entry(&scoped_keyring_key(profile_id, url))?
+        .delete_credential()
+        .is_ok();
     let path = encrypted_token_path(data_dir, url);
     match std::fs::remove_file(path) {
         Ok(()) => {}
@@ -313,6 +305,28 @@ pub(crate) async fn connect_oauth_scoped(
     connect_oauth_inner(config, url, client_info, Some(profile_id), Some(data_dir)).await
 }
 
+async fn init_oauth_state(url: &str) -> Result<OAuthState> {
+    // OAuth sends bearer tokens; require TLS and refuse a literal
+    // private/loopback host up front (the DNS resolver is skipped for literals).
+    require_https(url)?;
+    crate::mcp::reject_private_url_host(url)?;
+    // OAuth operations (discovery/registration/token/refresh) run through
+    // SsrfOAuthHttpClient, which SSRF-validates EVERY endpoint URL (incl.
+    // literal-IP ones the DNS resolver skips) and carries no resource-server
+    // headers/secret — those requests can target a *different*
+    // authorization-server host. Route metadata discovery / dynamic
+    // registration / token exchange through it so none of those endpoints
+    // can be pointed at private/metadata addresses.
+    let oauth_http = new_oauth_http_client()?;
+    timeout(
+        HANDSHAKE_TIMEOUT,
+        OAuthState::new_with_oauth_http_client(url.to_string(), oauth_http),
+    )
+    .await
+    .map_err(|_| eyre::eyre!("oauth metadata discovery for '{url}' timed out"))?
+    .map_err(|e| eyre::eyre!("oauth init for '{url}': {e}"))
+}
+
 async fn connect_oauth_inner(
     config: &McpServerConfig,
     url: &str,
@@ -335,27 +349,10 @@ async fn connect_oauth_inner(
     let token: OAuthTokenResponse = serde_json::from_value(stored.token_response.clone())
         .map_err(|e| eyre::eyre!("parse stored oauth token: {e}"))?;
 
-    // OAuth sends bearer tokens; require TLS and refuse a literal
-    // private/loopback host up front (the DNS resolver is skipped for literals).
-    require_https(url)?;
-    crate::mcp::reject_private_url_host(url)?;
-
-    // Transport client keeps the configured headers. OAuth operations
-    // (discovery/registration/token/refresh) run through SsrfOAuthHttpClient,
-    // which SSRF-validates EVERY endpoint URL (incl. literal-IP ones the DNS
-    // resolver skips) and carries no resource-server headers/secret — those
-    // requests can target a *different* authorization-server host.
+    let mut oauth_state = init_oauth_state(url).await?;
+    // Transport client keeps the configured headers (the OAuth client in
+    // `init_oauth_state` deliberately does not).
     let transport_client = crate::mcp::build_ssrf_http_client(&config.headers)?;
-    let oauth_http = std::sync::Arc::new(crate::mcp::SsrfOAuthHttpClient::new()?)
-        as std::sync::Arc<dyn rmcp::transport::auth::OAuthHttpClient>;
-
-    let mut oauth_state = timeout(
-        HANDSHAKE_TIMEOUT,
-        OAuthState::new_with_oauth_http_client(url.to_string(), oauth_http),
-    )
-    .await
-    .map_err(|_| eyre::eyre!("oauth metadata discovery for '{url}' timed out"))?
-    .map_err(|e| eyre::eyre!("oauth init for '{url}': {e}"))?;
     oauth_state
         .set_credentials(&stored.client_id, token)
         .await
@@ -412,21 +409,7 @@ pub fn new_oauth_http_client() -> Result<Arc<dyn rmcp::transport::auth::OAuthHtt
 /// redirect on an ephemeral localhost port.
 pub async fn login(url: &str, scopes: &[String]) -> Result<()> {
     let scope_refs: Vec<&str> = scopes.iter().map(String::as_str).collect();
-
-    require_https(url)?;
-    crate::mcp::reject_private_url_host(url)?;
-    // Route metadata discovery / dynamic registration / token exchange through
-    // the SSRF-validating OAuth client so none of those endpoints can be pointed
-    // at private/metadata addresses (incl. literal IPs the resolver skips).
-    let oauth_http = std::sync::Arc::new(crate::mcp::SsrfOAuthHttpClient::new()?)
-        as std::sync::Arc<dyn rmcp::transport::auth::OAuthHttpClient>;
-    let mut oauth_state = timeout(
-        HANDSHAKE_TIMEOUT,
-        OAuthState::new_with_oauth_http_client(url.to_string(), oauth_http),
-    )
-    .await
-    .map_err(|_| eyre::eyre!("oauth metadata discovery for '{url}' timed out"))?
-    .map_err(|e| eyre::eyre!("oauth init for '{url}': {e}"))?;
+    let mut oauth_state = init_oauth_state(url).await?;
 
     // Loopback catcher on an ephemeral localhost port.
     let server = tiny_http::Server::http("127.0.0.1:0")
@@ -643,41 +626,20 @@ where
 {
     let attempt_id = next_refresh_attempt_id();
     let _ = data_dir;
+    let record = |op, persisted, err| {
+        record_refresh_persistence(attempt_id, url, profile_id, op, persisted, err)
+    };
     let (client_id, creds) = match manager.get_credentials().await {
         Ok((client_id, Some(creds))) => (client_id, creds),
-        Ok((_client_id, None)) => {
-            return record_refresh_persistence(
-                attempt_id,
-                url,
-                profile_id,
-                "missing_credentials",
-                false,
-                Some("credentials_missing"),
-            );
-        }
-        Err(_error) => {
-            return record_refresh_persistence(
-                attempt_id,
-                url,
-                profile_id,
-                "get_credentials",
-                false,
-                Some("credential_read_failed"),
-            );
-        }
+        Ok((_, None)) => return record("missing_credentials", false, Some("credentials_missing")),
+        Err(_) => return record("get_credentials", false, Some("credential_read_failed")),
     };
-    let value = match serialize(&creds) {
-        Ok(value) => value,
-        Err(_error) => {
-            return record_refresh_persistence(
-                attempt_id,
-                url,
-                profile_id,
-                "serialize_credentials",
-                false,
-                Some("credential_serialize_failed"),
-            );
-        }
+    let Ok(value) = serialize(&creds) else {
+        return record(
+            "serialize_credentials",
+            false,
+            Some("credential_serialize_failed"),
+        );
     };
     let stored = StoredTokens {
         url: url.to_string(),
@@ -686,17 +648,8 @@ where
         expires_at_ms: expires_at_ms(&creds),
     };
     match save(&stored) {
-        Ok(()) => {
-            record_refresh_persistence(attempt_id, url, profile_id, "save_credentials", true, None)
-        }
-        Err(_error) => record_refresh_persistence(
-            attempt_id,
-            url,
-            profile_id,
-            "save_credentials",
-            false,
-            Some("credential_save_failed"),
-        ),
+        Ok(()) => record("save_credentials", true, None),
+        Err(_) => record("save_credentials", false, Some("credential_save_failed")),
     }
 }
 

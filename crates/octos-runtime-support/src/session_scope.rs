@@ -121,7 +121,12 @@
 //! only in diagnostics (debug status endpoints); the type is not part
 //! of the JSON-RPC public surface.
 
-use std::path::{Path, PathBuf};
+use std::borrow::Cow;
+use std::path::{Component, Path, PathBuf};
+
+fn has_parent_dir(path: &Path) -> bool {
+    path.components().any(|c| matches!(c, Component::ParentDir))
+}
 
 use serde::Serialize;
 
@@ -475,10 +480,7 @@ impl HiddenFolders {
     /// Hide `folder` (absolute and free of `..`) from every scope sharing
     /// this list.
     pub fn add(&self, folder: PathBuf) -> Result<(), SessionScopeError> {
-        let has_parent = folder
-            .components()
-            .any(|c| matches!(c, std::path::Component::ParentDir));
-        if !folder.is_absolute() || has_parent {
+        if !folder.is_absolute() || has_parent_dir(&folder) {
             return Err(SessionScopeError::HiddenFolderInvalid(folder));
         }
         let mut folders = self.folders.write().unwrap_or_else(|e| e.into_inner());
@@ -602,22 +604,16 @@ impl ReadOnlyView {
         &self.excluded
     }
 
-    /// Whether the canonical `path` is inside the view (and in no excluded
-    /// folder). Both sides are canonicalised.
-    fn contains_canonical(&self, canon: &Path) -> bool {
-        canon.starts_with(canonical_root_lossy(&self.root))
+    fn contains_with(
+        &self,
+        path: &Path,
+        map_root: impl for<'a> Fn(&'a Path) -> Cow<'a, Path>,
+    ) -> bool {
+        path.starts_with(map_root(&self.root).as_ref())
             && !self
                 .excluded
                 .iter()
-                .any(|excluded| canon.starts_with(canonical_root_lossy(excluded)))
-    }
-
-    fn contains_lexical(&self, normalised: &Path) -> bool {
-        normalised.starts_with(&self.root)
-            && !self
-                .excluded
-                .iter()
-                .any(|excluded| normalised.starts_with(excluded))
+                .any(|excluded| path.starts_with(map_root(excluded).as_ref()))
     }
 }
 
@@ -646,15 +642,13 @@ impl SessionScope {
     /// (the WS turn handler or session opener) are responsible for
     /// `std::fs::create_dir_all(scope.workspace())` before spawning
     /// workers.
-    pub fn multi_tenant(
+    fn build_multi_tenant(
         profile_data_dir: PathBuf,
+        workspace: PathBuf,
         tenant_id: String,
         session_id: String,
         shared_zones: Vec<PathBuf>,
     ) -> Result<Self, SessionScopeError> {
-        if !profile_data_dir.is_absolute() {
-            return Err(SessionScopeError::RootNotAbsolute(profile_data_dir));
-        }
         if tenant_id.is_empty() {
             return Err(SessionScopeError::EmptyTenantId);
         }
@@ -683,10 +677,6 @@ impl SessionScope {
                 });
             }
         }
-        let workspace = profile_data_dir
-            .join(MULTI_TENANT_USERS_DIR_NAME)
-            .join(&session_id)
-            .join(MULTI_TENANT_WORKSPACE_DIR_NAME);
         Ok(Self {
             workspace,
             root: profile_data_dir,
@@ -700,6 +690,28 @@ impl SessionScope {
             pinned_workspace: None,
             hidden: HiddenFolders::default(),
         })
+    }
+
+    pub fn multi_tenant(
+        profile_data_dir: PathBuf,
+        tenant_id: String,
+        session_id: String,
+        shared_zones: Vec<PathBuf>,
+    ) -> Result<Self, SessionScopeError> {
+        if !profile_data_dir.is_absolute() {
+            return Err(SessionScopeError::RootNotAbsolute(profile_data_dir));
+        }
+        let workspace = profile_data_dir
+            .join(MULTI_TENANT_USERS_DIR_NAME)
+            .join(&session_id)
+            .join(MULTI_TENANT_WORKSPACE_DIR_NAME);
+        Self::build_multi_tenant(
+            profile_data_dir,
+            workspace,
+            tenant_id,
+            session_id,
+            shared_zones,
+        )
     }
 
     /// Convenience constructor that derives shared zones from
@@ -762,12 +774,12 @@ impl SessionScope {
         if !profile_data_dir.is_absolute() {
             return Err(SessionScopeError::RootNotAbsolute(profile_data_dir));
         }
+        // An absolute workspace is required for the same reason as an
+        // absolute root: so the scope cannot be reinterpreted against
+        // a different CWD. Reuse `RootNotAbsolute` — there is no
+        // separate workspace-absoluteness variant and the message is
+        // accurate (workspace is the scope's effective root here).
         if !workspace.is_absolute() {
-            // An absolute workspace is required for the same reason as an
-            // absolute root: so the scope cannot be reinterpreted against
-            // a different CWD. Reuse `RootNotAbsolute` — there is no
-            // separate workspace-absoluteness variant and the message is
-            // accurate (workspace is the scope's effective root here).
             return Err(SessionScopeError::RootNotAbsolute(workspace));
         }
         // Reject `..` components BEFORE the lexical containment check
@@ -780,58 +792,34 @@ impl SessionScope {
         // never contain `..`, so rejecting is a safe degrade (the bootstrap
         // caller falls back to an unscoped session). Check `root` too —
         // a `..` in the root would make the containment compare meaningless.
-        if workspace
-            .components()
-            .any(|c| matches!(c, std::path::Component::ParentDir))
-            || profile_data_dir
-                .components()
-                .any(|c| matches!(c, std::path::Component::ParentDir))
+        if has_parent_dir(&workspace)
+            || has_parent_dir(&profile_data_dir)
+            || !workspace.starts_with(&profile_data_dir)
         {
             return Err(SessionScopeError::WorkspaceEscapesRoot {
                 root: profile_data_dir,
                 workspace,
             });
         }
-        if !workspace.starts_with(&profile_data_dir) {
-            return Err(SessionScopeError::WorkspaceEscapesRoot {
-                root: profile_data_dir,
-                workspace,
-            });
-        }
-        if tenant_id.is_empty() {
-            return Err(SessionScopeError::EmptyTenantId);
-        }
-        if !is_safe_session_id(&session_id) {
-            return Err(SessionScopeError::UnsafeSessionId(session_id));
-        }
-        let users_subtree = profile_data_dir.join(MULTI_TENANT_USERS_DIR_NAME);
-        for zone in &shared_zones {
-            if zone == &profile_data_dir || !zone.starts_with(&profile_data_dir) {
-                return Err(SessionScopeError::SharedZoneNotStrictSubdir {
-                    root: profile_data_dir.clone(),
-                    zone: zone.clone(),
-                });
-            }
-            if zone == &users_subtree || zone.starts_with(&users_subtree) {
-                return Err(SessionScopeError::SharedZoneOverlapsUsersSubtree {
-                    users_subtree: users_subtree.clone(),
-                    zone: zone.clone(),
-                });
-            }
-        }
-        Ok(Self {
+        Self::build_multi_tenant(
+            profile_data_dir,
             workspace,
-            root: profile_data_dir,
-            mode: ScopeMode::MultiTenant {
-                tenant_id,
-                session_id,
-                shared_zones,
-            },
-            skill_read_zones: Vec::new(),
-            read_only_view: None,
-            pinned_workspace: None,
-            hidden: HiddenFolders::default(),
-        })
+            tenant_id,
+            session_id,
+            shared_zones,
+        )
+    }
+
+    fn check_all_absolute(
+        dirs: &[PathBuf],
+        err: fn(usize, PathBuf) -> SessionScopeError,
+    ) -> Result<(), SessionScopeError> {
+        for (idx, dir) in dirs.iter().enumerate() {
+            if !dir.is_absolute() {
+                return Err(err(idx, dir.clone()));
+            }
+        }
+        Ok(())
     }
 
     /// Construct a solo scope from the user's CWD. Workspace == root
@@ -845,11 +833,7 @@ impl SessionScope {
         if !cwd.is_absolute() {
             return Err(SessionScopeError::RootNotAbsolute(cwd));
         }
-        for (idx, dir) in granted_dirs.iter().enumerate() {
-            if !dir.is_absolute() {
-                return Err(SessionScopeError::GrantedDirNotAbsolute(idx, dir.clone()));
-            }
-        }
+        Self::check_all_absolute(&granted_dirs, SessionScopeError::GrantedDirNotAbsolute)?;
         Ok(Self {
             workspace: cwd.clone(),
             root: cwd,
@@ -884,10 +868,7 @@ impl SessionScope {
         // `<root>/../escape` passes it while resolving outside the root — and
         // `canonicalize` can't catch that when the leaf doesn't exist yet (it
         // falls back to the unresolved path).
-        if workspace
-            .components()
-            .any(|component| matches!(component, std::path::Component::ParentDir))
-        {
+        if has_parent_dir(&workspace) {
             return Err(SessionScopeError::WorkspaceEscapesRoot {
                 root: self.root.clone(),
                 workspace,
@@ -966,14 +947,7 @@ impl SessionScope {
     /// when paths overlap (e.g. a skill_dir nested inside the
     /// workspace would classify as `InWorkspace`, not `InSkillDir`).
     pub fn with_skill_read_zones(mut self, dirs: Vec<PathBuf>) -> Result<Self, SessionScopeError> {
-        for (idx, dir) in dirs.iter().enumerate() {
-            if !dir.is_absolute() {
-                return Err(SessionScopeError::SkillReadZoneNotAbsolute(
-                    idx,
-                    dir.clone(),
-                ));
-            }
-        }
+        Self::check_all_absolute(&dirs, SessionScopeError::SkillReadZoneNotAbsolute)?;
         self.skill_read_zones = dirs;
         Ok(self)
     }
@@ -1004,15 +978,14 @@ impl SessionScope {
         root: PathBuf,
         excluded: Vec<PathBuf>,
     ) -> Result<Self, SessionScopeError> {
-        let has_parent = |path: &Path| {
-            path.components()
-                .any(|c| matches!(c, std::path::Component::ParentDir))
-        };
-        if !root.is_absolute() || has_parent(&root) {
+        if !root.is_absolute() || has_parent_dir(&root) {
             return Err(SessionScopeError::ReadOnlyViewInvalid(root));
         }
         for path in &excluded {
-            if !path.is_absolute() || has_parent(path) || path == &root || !path.starts_with(&root)
+            if !path.is_absolute()
+                || has_parent_dir(path)
+                || path == &root
+                || !path.starts_with(&root)
             {
                 return Err(SessionScopeError::ReadOnlyViewInvalid(path.clone()));
             }
@@ -1040,6 +1013,73 @@ impl SessionScope {
         self.hidden = hidden;
         self
     }
+    fn classify_with<F>(&self, candidate: &Path, check_pin: bool, map_root: F) -> PathClassification
+    where
+        F: Fn(&Path) -> Cow<'_, Path>,
+    {
+        if self
+            .hidden
+            .any(|folder| candidate.starts_with(map_root(folder).as_ref()))
+        {
+            return PathClassification::OutOfScope;
+        }
+        let ws = map_root(&self.workspace);
+        let pin_holds = !check_pin
+            || self
+                .pinned_workspace
+                .as_ref()
+                .is_none_or(|pinned| pinned.as_path() == ws.as_ref());
+        // Workspace is most specific — check first.
+        if pin_holds && candidate.starts_with(ws.as_ref()) {
+            return PathClassification::InWorkspace;
+        }
+        // Per-mode high-trust zones come next. For solo this is
+        // `granted_dirs` (user-approved); for multi-tenant we
+        // intentionally defer `shared_zones` until AFTER
+        // `skill_read_zones` per the PR-A classification order
+        // (workspace > granted_dirs > skill_read_zones > shared_zones).
+        if let ScopeMode::Solo { granted_dirs } = &self.mode {
+            for granted in granted_dirs {
+                if candidate.starts_with(map_root(granted).as_ref()) {
+                    return PathClassification::InGrantedDir {
+                        granted_dir: granted.clone(),
+                    };
+                }
+            }
+        }
+        // Read-only plugin skill directories. Consulted AFTER
+        // workspace and granted_dirs so the higher-priority zones
+        // still classify a path inside both (degenerate case where a
+        // skill_dir is nested inside the workspace) as `InWorkspace`,
+        // not `InSkillDir`. Consulted BEFORE shared_zones because
+        // skill dirs are plugin-installed read material, not the
+        // declared cross-session "research/skills" zones; treating
+        // them the same would let plugin paths inherit
+        // `InSharedZone` semantics by accident.
+        for skill_dir in &self.skill_read_zones {
+            if candidate.starts_with(map_root(skill_dir).as_ref()) {
+                return PathClassification::InSkillDir {
+                    skill_dir: skill_dir.clone(),
+                };
+            }
+        }
+        if let Some(view) = &self.read_only_view
+            && view.contains_with(candidate, &map_root)
+        {
+            return PathClassification::InReadOnlyView {
+                root: view.root.clone(),
+            };
+        }
+        if let ScopeMode::MultiTenant { shared_zones, .. } = &self.mode {
+            for zone in shared_zones {
+                if candidate.starts_with(map_root(zone).as_ref()) {
+                    return PathClassification::InSharedZone { zone: zone.clone() };
+                }
+            }
+        }
+        PathClassification::OutOfScope
+    }
+
     /// Classify `path` against this scope using pure-lexical rules.
     /// The single validator that every component must use; bespoke
     /// equivalents in the codebase should migrate to this and be
@@ -1061,62 +1101,10 @@ impl SessionScope {
         // caller's input validator (see #1186); by the time a path
         // reaches `classify_lexical_path`, callers are expected to
         // have already refused traversal sequences.
-        let normalised = match lexical_normalise(path) {
-            Some(p) => p,
-            None => return PathClassification::OutOfScope,
-        };
-        if self.hidden.any(|folder| normalised.starts_with(folder)) {
+        let Some(normalised) = lexical_normalise(path) else {
             return PathClassification::OutOfScope;
-        }
-        // Workspace is most specific — check first.
-        if normalised.starts_with(&self.workspace) {
-            return PathClassification::InWorkspace;
-        }
-        // Per-mode high-trust zones come next. For solo this is
-        // `granted_dirs` (user-approved); for multi-tenant we
-        // intentionally defer `shared_zones` until AFTER
-        // `skill_read_zones` per the PR-A classification order
-        // (workspace > granted_dirs > skill_read_zones > shared_zones).
-        if let ScopeMode::Solo { granted_dirs } = &self.mode {
-            for granted in granted_dirs {
-                if normalised.starts_with(granted) {
-                    return PathClassification::InGrantedDir {
-                        granted_dir: granted.clone(),
-                    };
-                }
-            }
-        }
-        // Read-only plugin skill directories. Consulted AFTER
-        // workspace and granted_dirs so the higher-priority zones
-        // still classify a path inside both (degenerate case where a
-        // skill_dir is nested inside the workspace) as `InWorkspace`,
-        // not `InSkillDir`. Consulted BEFORE shared_zones because
-        // skill dirs are plugin-installed read material, not the
-        // declared cross-session "research/skills" zones; treating
-        // them the same would let plugin paths inherit
-        // `InSharedZone` semantics by accident.
-        for skill_dir in &self.skill_read_zones {
-            if normalised.starts_with(skill_dir) {
-                return PathClassification::InSkillDir {
-                    skill_dir: skill_dir.clone(),
-                };
-            }
-        }
-        if let Some(view) = &self.read_only_view {
-            if view.contains_lexical(&normalised) {
-                return PathClassification::InReadOnlyView {
-                    root: view.root.clone(),
-                };
-            }
-        }
-        if let ScopeMode::MultiTenant { shared_zones, .. } = &self.mode {
-            for zone in shared_zones {
-                if normalised.starts_with(zone) {
-                    return PathClassification::InSharedZone { zone: zone.clone() };
-                }
-            }
-        }
-        PathClassification::OutOfScope
+        };
+        self.classify_with(&normalised, false, |p| Cow::Borrowed(p))
     }
 
     /// Whether `path`, resolved, lies in a folder this scope hides
@@ -1155,52 +1143,7 @@ impl SessionScope {
     /// fully-virtual paths.
     pub fn classify_canonical_path(&self, path: &Path) -> PathClassification {
         let canon = canonicalize_lossy(path);
-        let hidden = |folder: &PathBuf| canon.starts_with(canonical_root_lossy(folder));
-        if self.hidden.any(hidden) {
-            return PathClassification::OutOfScope;
-        }
-        let canon_ws = canonical_root_lossy(&self.workspace);
-        let pin_holds = self
-            .pinned_workspace
-            .as_ref()
-            .is_none_or(|pinned| *pinned == canon_ws);
-        if pin_holds && canon.starts_with(&canon_ws) {
-            return PathClassification::InWorkspace;
-        }
-        if let ScopeMode::Solo { granted_dirs } = &self.mode {
-            for granted in granted_dirs {
-                let canon_grant = canonical_root_lossy(granted);
-                if canon.starts_with(&canon_grant) {
-                    return PathClassification::InGrantedDir {
-                        granted_dir: granted.clone(),
-                    };
-                }
-            }
-        }
-        for skill_dir in &self.skill_read_zones {
-            let canon_skill = canonical_root_lossy(skill_dir);
-            if canon.starts_with(&canon_skill) {
-                return PathClassification::InSkillDir {
-                    skill_dir: skill_dir.clone(),
-                };
-            }
-        }
-        if let Some(view) = &self.read_only_view {
-            if view.contains_canonical(&canon) {
-                return PathClassification::InReadOnlyView {
-                    root: view.root.clone(),
-                };
-            }
-        }
-        if let ScopeMode::MultiTenant { shared_zones, .. } = &self.mode {
-            for zone in shared_zones {
-                let canon_zone = canonical_root_lossy(zone);
-                if canon.starts_with(&canon_zone) {
-                    return PathClassification::InSharedZone { zone: zone.clone() };
-                }
-            }
-        }
-        PathClassification::OutOfScope
+        self.classify_with(&canon, true, |p| Cow::Owned(canonical_root_lossy(p)))
     }
 }
 

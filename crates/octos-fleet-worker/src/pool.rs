@@ -164,17 +164,29 @@ impl FleetWorkerPool {
         }
     }
 
-    /// Get-or-create the per-(fleet, task) preflight lock, pruning dead entries.
-    async fn preflight_lock(&self, fleet_id: &str, task_id: &str) -> Arc<Mutex<()>> {
-        let mut guard = self.preflight_locks.lock().await;
+    async fn get_or_insert_weak<K: Eq + std::hash::Hash, V>(
+        map: &Mutex<HashMap<K, Weak<V>>>,
+        key: K,
+        make: impl FnOnce() -> V,
+    ) -> Arc<V> {
+        let mut guard = map.lock().await;
         guard.retain(|_, weak| weak.strong_count() > 0);
-        let key = (fleet_id.to_string(), task_id.to_string());
         if let Some(existing) = guard.get(&key).and_then(Weak::upgrade) {
             return existing;
         }
-        let lock = Arc::new(Mutex::new(()));
-        guard.insert(key, Arc::downgrade(&lock));
-        lock
+        let val = Arc::new(make());
+        guard.insert(key, Arc::downgrade(&val));
+        val
+    }
+
+    /// Get-or-create the per-(fleet, task) preflight lock, pruning dead entries.
+    async fn preflight_lock(&self, fleet_id: &str, task_id: &str) -> Arc<Mutex<()>> {
+        Self::get_or_insert_weak(
+            &self.preflight_locks,
+            (fleet_id.to_string(), task_id.to_string()),
+            || Mutex::new(()),
+        )
+        .await
     }
 
     /// Roll back a checkout prepared by THIS dispatch when the launch did NOT
@@ -183,14 +195,7 @@ impl FleetWorkerPool {
     /// the branch (resumable / the deliverable).
     async fn rollback_prepared_checkout(cleanup: Option<WorktreeCleanup>) {
         if let Some(wt) = cleanup {
-            let _ = tokio::task::spawn_blocking(move || {
-                octos_runtime_support::remove_checkout_keep_branch(
-                    &wt.repo_root,
-                    &wt.work_root,
-                    &wt.checkout,
-                );
-            })
-            .await;
+            crate::worker::remove_checkout_async(wt.repo_root, wt.work_root, wt.checkout).await;
         }
     }
 
@@ -216,14 +221,10 @@ impl FleetWorkerPool {
         fleet_id: &str,
         per_fleet_concurrency: usize,
     ) -> Arc<Semaphore> {
-        let mut guard = map.lock().await;
-        guard.retain(|_, weak| weak.strong_count() > 0);
-        if let Some(existing) = guard.get(fleet_id).and_then(Weak::upgrade) {
-            return existing;
-        }
-        let sem = Arc::new(Semaphore::new(per_fleet_concurrency.max(1)));
-        guard.insert(fleet_id.to_string(), Arc::downgrade(&sem));
-        sem
+        Self::get_or_insert_weak(map, fleet_id.to_string(), || {
+            Semaphore::new(per_fleet_concurrency.max(1))
+        })
+        .await
     }
 
     /// Launch a ready task and, on success, spawn its permit-bounded run.

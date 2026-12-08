@@ -21,17 +21,17 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 
-use bincode::Options;
 use chrono::{DateTime, Utc};
 use eyre::{Context, Result};
 use redb::{Database, ReadableTable, ReadableTableMetadata, TableDefinition};
 use serde::{Deserialize, Serialize};
 
-use crate::hybrid_search::{Bm25Snapshot, HybridIndex};
+use crate::hybrid_search::HybridIndex;
 use crate::quant::{QuantizedVector, mrl_truncate};
 use crate::record::{Record, RecordKind, Trust, heat_from_parts};
 
 mod management;
+mod snapshot;
 pub use management::RecordDeleteOutcome;
 
 const RECORDS_TABLE: TableDefinition<&str, &str> = TableDefinition::new("records");
@@ -41,8 +41,6 @@ const INDEX_DIR: &str = "recall-index";
 const GRAPH_BASENAME: &str = "recall";
 const MANIFEST_FILE: &str = "manifest.json";
 const SNAPSHOT_FILE: &str = "snapshot.bin";
-const SNAPSHOT_MAGIC: [u8; 8] = *b"OCTRCL01";
-const SNAPSHOT_VERSION: u32 = 1;
 /// Tombstones tolerated in the graph before a compaction rebuild.
 const COMPACT_MIN_TOMBSTONES: usize = 1_000;
 
@@ -112,98 +110,6 @@ impl Meta {
             half_life_days,
         )
     }
-
-    fn to_wire(&self, source_idx: u32) -> MetaWire {
-        let kind = match self.kind {
-            RecordKind::Episode => 0,
-            RecordKind::Document => 1,
-            RecordKind::Knowledge => 2,
-        };
-        MetaWire {
-            kind,
-            source_idx,
-            ts_secs: self.timestamp.timestamp(),
-            ts_nsecs: self.timestamp.timestamp_subsec_nanos(),
-            size_bytes: self.size_bytes as u64,
-            stored_vector: self.stored_vector,
-            resident: self.resident,
-            visits: self.visits,
-            last_visit: self
-                .last_visit
-                .map(|t| (t.timestamp(), t.timestamp_subsec_nanos())),
-            promoted: self.promoted,
-        }
-    }
-
-    fn from_wire(w: MetaWire, sources: &[String]) -> Result<Self> {
-        let kind = match w.kind {
-            0 => RecordKind::Episode,
-            1 => RecordKind::Document,
-            2 => RecordKind::Knowledge,
-            other => {
-                return Err(eyre::eyre!(
-                    "invalid record kind in recall snapshot: {other}"
-                ));
-            }
-        };
-        let source = sources
-            .get(w.source_idx as usize)
-            .ok_or_else(|| eyre::eyre!("invalid source index in recall snapshot"))?
-            .clone();
-        let timestamp = DateTime::from_timestamp(w.ts_secs, w.ts_nsecs)
-            .ok_or_else(|| eyre::eyre!("invalid timestamp in recall snapshot"))?;
-        let last_visit = match w.last_visit {
-            Some((secs, nsecs)) => Some(
-                DateTime::from_timestamp(secs, nsecs)
-                    .ok_or_else(|| eyre::eyre!("invalid last_visit in recall snapshot"))?,
-            ),
-            None => None,
-        };
-        Ok(Self {
-            kind,
-            source,
-            timestamp,
-            size_bytes: usize::try_from(w.size_bytes)
-                .map_err(|_| eyre::eyre!("size_bytes overflow in recall snapshot"))?,
-            stored_vector: w.stored_vector,
-            resident: w.resident,
-            visits: w.visits,
-            last_visit,
-            promoted: w.promoted,
-        })
-    }
-}
-
-#[derive(Serialize, Deserialize)]
-struct MetaWire {
-    kind: u8,
-    source_idx: u32,
-    ts_secs: i64,
-    ts_nsecs: u32,
-    size_bytes: u64,
-    stored_vector: bool,
-    resident: bool,
-    visits: u32,
-    last_visit: Option<(i64, u32)>,
-    promoted: bool,
-}
-
-#[derive(Serialize, Deserialize)]
-struct SnapshotHeader {
-    magic: [u8; 8],
-    version: u32,
-    embedder_id: String,
-    dimension: usize,
-    generation: u64,
-    state_rev: u64,
-    has_hnsw: bool,
-}
-
-#[derive(Serialize, Deserialize)]
-struct SnapshotBody {
-    sources: Vec<String>,
-    meta: Vec<MetaWire>,
-    bm25: Bm25Snapshot,
 }
 
 /// Coherent in-memory index, metadata, and generation state under a single lock.
@@ -506,130 +412,6 @@ impl RecallStore {
             is_resident.push(vec.is_some());
         }
         (index, is_resident)
-    }
-
-    fn encode_snapshot(
-        embedder_id: String,
-        dimension: usize,
-        st: &RecallState,
-        has_hnsw: bool,
-    ) -> Result<Option<Vec<u8>>> {
-        let Some(bm25) = st.index.snapshot_bm25() else {
-            return Ok(None);
-        };
-        let mut sources = Vec::new();
-        let mut source_to_idx: HashMap<&str, u32> = HashMap::new();
-        let mut meta = Vec::with_capacity(st.meta.len());
-        for id in st.index.live_ids() {
-            let Some(m) = st.meta.get(id) else {
-                return Ok(None);
-            };
-            let idx = if let Some(&i) = source_to_idx.get(m.source.as_str()) {
-                i
-            } else {
-                let Ok(i) = u32::try_from(sources.len()) else {
-                    return Ok(None);
-                };
-                sources.push(m.source.clone());
-                source_to_idx.insert(m.source.as_str(), i);
-                i
-            };
-            meta.push(m.to_wire(idx));
-        }
-        if meta.len() != st.meta.len() {
-            return Ok(None);
-        }
-        let header = SnapshotHeader {
-            magic: SNAPSHOT_MAGIC,
-            version: SNAPSHOT_VERSION,
-            embedder_id,
-            dimension,
-            generation: st.generation,
-            state_rev: st.state_rev,
-            has_hnsw,
-        };
-        let body = SnapshotBody {
-            sources,
-            meta,
-            bm25,
-        };
-        let opts = bincode::DefaultOptions::new().with_fixint_encoding();
-        let mut bytes = opts.serialize(&header)?;
-        opts.serialize_into(&mut bytes, &body)?;
-        Ok(Some(bytes))
-    }
-
-    fn try_load_snapshot(
-        &self,
-        embedder_cfg: &str,
-        generation: u64,
-        state_rev: u64,
-    ) -> Result<Option<RecallState>> {
-        let dir = self.index_dir();
-        let path = dir.join(SNAPSHOT_FILE);
-        let bytes = match std::fs::read(&path) {
-            Ok(b) => b,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(e) => return Err(e.into()),
-        };
-        let mut cursor = bytes.as_slice();
-        let header: SnapshotHeader = bincode::DefaultOptions::new()
-            .with_fixint_encoding()
-            .allow_trailing_bytes()
-            .with_limit(cursor.len() as u64)
-            .deserialize_from(&mut cursor)?;
-        if header.magic != SNAPSHOT_MAGIC
-            || header.version != SNAPSHOT_VERSION
-            || header.embedder_id != embedder_cfg
-            || header.dimension != self.config.dimension
-            || header.generation != generation
-            || header.state_rev != state_rev
-        {
-            return Ok(None);
-        }
-        let body_bytes = cursor;
-        let decode_body = || -> Result<(HybridIndex, HashMap<String, Meta>)> {
-            let body: SnapshotBody = bincode::DefaultOptions::new()
-                .with_fixint_encoding()
-                .reject_trailing_bytes()
-                .with_limit(body_bytes.len() as u64)
-                .deserialize(body_bytes)?;
-            let index = HybridIndex::from_snapshot(self.config.dimension, body.bm25, None)?;
-            if body.meta.len() != index.live_docs() {
-                eyre::bail!("recall snapshot meta count mismatch");
-            }
-            let mut meta = HashMap::with_capacity(body.meta.len());
-            for (id, wire) in index.live_ids().zip(body.meta) {
-                meta.insert(id.to_owned(), Meta::from_wire(wire, &body.sources)?);
-            }
-            Ok((index, meta))
-        };
-        let (index, meta) = if header.has_hnsw {
-            let (hnsw_res, body_res) = std::thread::scope(|s| {
-                let hnsw_handle = s.spawn(|| HybridIndex::load_hnsw(&dir, GRAPH_BASENAME));
-                let body_res = decode_body();
-                let hnsw_res = hnsw_handle
-                    .join()
-                    .unwrap_or_else(|_| Err(eyre::eyre!("hnsw reload thread panicked")));
-                (hnsw_res, body_res)
-            });
-            let (mut index, meta) = body_res?;
-            index.set_hnsw(hnsw_res?);
-            (index, meta)
-        } else {
-            let (index, meta) = decode_body()?;
-            if index.has_live_embeddings() {
-                eyre::bail!("recall snapshot has live embeddings without HNSW graph");
-            }
-            (index, meta)
-        };
-        Ok(Some(RecallState {
-            index,
-            meta,
-            generation,
-            state_rev,
-            graph_persisted: header.has_hnsw,
-        }))
     }
 
     fn load(&mut self) -> Result<()> {

@@ -13,6 +13,7 @@ use tower_http::trace::TraceLayer;
 use url::Url;
 
 use super::AppState;
+use super::activity_audit;
 use super::admin;
 use super::admin_audit;
 use super::admin_setup;
@@ -21,6 +22,7 @@ use super::events_harness;
 use super::frps_plugin;
 use super::handlers;
 use super::host_managed;
+use super::member_export;
 use super::metrics;
 use super::pairing;
 use super::private_asr;
@@ -560,11 +562,19 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .layer(DefaultBodyLimit::max(1024 * 1024))
         .route("/api/admin/overview", get(admin::overview))
         .route("/api/admin/audit", get(admin_audit::list_audit))
+        .route(
+            "/api/admin/audit/activity",
+            get(activity_audit::list_activity_audit),
+        )
         .route("/api/admin/profiles", get(admin::list_profiles))
         .route("/api/admin/profiles", post(admin::create_profile))
         .route("/api/admin/profiles/{id}", get(admin::get_profile))
         .route("/api/admin/profiles/{id}", put(admin::update_profile))
         .route("/api/admin/profiles/{id}", delete(admin::delete_profile))
+        .route(
+            "/api/admin/profiles/{id}/export",
+            get(member_export::export_profile_handler),
+        )
         .route(
             "/api/admin/profiles/{id}/purge",
             post(purge::purge_profile_handler),

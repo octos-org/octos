@@ -225,8 +225,24 @@ fn hydrate_message_chunk(
     {
         return Err(hydrate_budget_error());
     }
-    let remaining = row
-        .content
+    // Project BEFORE slicing (#3498): a >64KiB media JSON row sliced raw
+    // would no longer parse and would leak the model-routing fields. The
+    // shared positional resolver names the row from the full transcript, so
+    // every chunk — first and continuations — carries projected content,
+    // and chunk cursors stay coherent because they always address the
+    // projected bytes.
+    let names = octos_core::transcript_projection::resolve_tool_names_positionally(rows);
+    let projected;
+    let content: &str = if row.role == octos_core::MessageRole::Tool {
+        projected = octos_core::transcript_projection::strip_model_internal_media_fields(
+            names[cursor.seq],
+            &row.content,
+        );
+        &projected
+    } else {
+        &row.content
+    };
+    let remaining = content
         .get(cursor.offset..)
         .ok_or_else(|| RpcError::invalid_params("Invalid message byte offset"))?;
     // At most 6 JSON bytes per input byte, even for control-heavy output.

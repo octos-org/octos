@@ -746,6 +746,7 @@ pub(super) async fn handle_raw_appui_rpc_with_identity(
         spend_rpc::GET | spend_rpc::SET => {
             spend_rpc::settings(ws, state, connection_headers, opened_profile, request).await
         }
+        doctor_rpc::RUN => doctor_rpc::run(state, features).await,
         #[cfg(unix)]
         INSTRUCTIONS_READ | INSTRUCTIONS_UPDATE => {
             session_instructions::rpc(
@@ -1644,6 +1645,9 @@ pub(super) fn route_rpc_command(
         octos_ui_protocol::ui_protocol::methods::SESSION_FILES_READ => {
             Some(features.session_files_read_v1)
         }
+        octos_ui_protocol::ui_protocol::methods::SESSION_PENDING_LIST => {
+            Some(features.session_pending_v1)
+        }
         octos_ui_protocol::ui_protocol::methods::SESSION_EXECUTION_ENVIRONMENT_READ => {
             Some(features.session_execution_environment_v1)
         }
@@ -1724,6 +1728,7 @@ pub(super) fn raw_method_is_dispatched(method: &str, stdio_transport: bool) -> b
             method,
             spend_rpc::GET
                 | spend_rpc::SET
+                | doctor_rpc::RUN
                 | SAMPLE_PREPARE
                 | workspace_diff::METHOD
                 | APPUI_METHOD_SKILL_ACTION_JOB_DISMISS
@@ -1785,6 +1790,7 @@ pub(super) fn raw_method_is_dispatched(method: &str, stdio_transport: bool) -> b
             | APPUI_METHOD_SESSION_TOOL_LIST_GET
             | APPUI_METHOD_PEER_PURGE
             | APPUI_METHOD_PEER_TOOLS_UNREGISTER
+            | rpc_peer_auth_rotate::APPUI_METHOD_PEER_HOST_ROTATE
             | APPUI_METHOD_PROFILE_SKILLS_LIST
             | APPUI_METHOD_PROFILE_SKILLS_REGISTRY_SEARCH
             | APPUI_METHOD_PROFILE_SKILLS_INSTALL
@@ -1857,6 +1863,7 @@ pub(super) fn session_ingress_callable_method(method: &str) -> bool {
             | octos_ui_protocol::ui_protocol::methods::SESSION_TURN_COMMIT_PREPARE
             | octos_ui_protocol::ui_protocol::methods::SESSION_TURN_COMMIT_APPLY
             | octos_ui_protocol::ui_protocol::methods::SESSION_LIST
+            | octos_ui_protocol::ui_protocol::methods::SESSION_PENDING_LIST
             | octos_ui_protocol::ui_protocol::methods::SYSTEM_STATUS_GET
             | octos_ui_protocol::ui_protocol::methods::IM_STATUS_GET
             | octos_ui_protocol::ui_protocol::methods::CONTENT_LIST
@@ -1895,6 +1902,7 @@ pub(super) fn session_ingress_callable_method(method: &str) -> bool {
 pub(super) fn filter_capabilities_for_session_ingress(capabilities: &mut UiProtocolCapabilities) {
     capabilities.supported_features.retain(|feature| {
         feature != octos_ui_protocol::ui_protocol::UI_PROTOCOL_FEATURE_SESSION_TURN_COMMIT_V1
+            && feature != octos_ui_protocol::ui_protocol::UI_PROTOCOL_FEATURE_SESSION_PENDING_V1
     });
     capabilities
         .supported_methods
@@ -1923,6 +1931,7 @@ pub(super) fn filter_capabilities_for_host_managed_external(
 ) {
     capabilities.supported_features.retain(|feature| {
         feature != octos_ui_protocol::ui_protocol::UI_PROTOCOL_FEATURE_SESSION_TURN_COMMIT_V1
+            && feature != octos_ui_protocol::ui_protocol::UI_PROTOCOL_FEATURE_SESSION_PENDING_V1
     });
     capabilities.supported_methods.retain(|method| {
         crate::api::host_managed::EXTERNAL_ALLOWED_METHODS.contains(&method.as_str())
@@ -1969,6 +1978,7 @@ pub(super) fn validate_session_ingress_command_scope(
         | UiCommand::CatalogBootstrap(_)
         | UiCommand::LaunchResolve(_)
         | UiCommand::SessionList(_)
+        | UiCommand::SessionPendingList(_)
         | UiCommand::SystemStatusGet(_)
         | UiCommand::ImStatusGet(_)
         | UiCommand::ContentList(_)

@@ -1,5 +1,6 @@
 //! Explicit mid-turn checkpoint on the caller's own peer blackboard.
 //! This does not finish the turn, send sibling instructions, or imply approval.
+use super::peer_list::parse_peer_args;
 use super::{Tool, ToolResult};
 use async_trait::async_trait;
 use eyre::Result;
@@ -67,13 +68,9 @@ impl Tool for PeerPublishTool {
         schema
     }
     async fn execute(&self, args: &Value) -> Result<ToolResult> {
-        let input = match serde_json::from_value::<Input>(args.clone()) {
+        let input: Input = match parse_peer_args(args, "peer_publish", "") {
             Ok(v) => v,
-            Err(e) => {
-                return Ok(ToolResult::fail(format!(
-                    "invalid peer_publish arguments: {e}"
-                )));
-            }
+            Err(err) => return Ok(err),
         };
         if input.message.trim().is_empty() || input.message.len() > 8192 {
             return Ok(ToolResult::fail("message must contain 1..8192 UTF-8 bytes"));
@@ -86,18 +83,7 @@ impl Tool for PeerPublishTool {
                 None => Err("Supervisor handoff is unavailable for this peer".into()),
             }
         };
-        Ok(match result {
-            Ok(output) => ToolResult {
-                output,
-                success: true,
-                ..Default::default()
-            },
-            Err(output) => ToolResult {
-                output,
-                success: false,
-                ..Default::default()
-            },
-        })
+        Ok(result.map_or_else(ToolResult::fail, ToolResult::ok))
     }
 }
 

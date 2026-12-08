@@ -19,8 +19,8 @@ use tracing::warn;
 use super::{
     ActiveFileStamp, CURRENT_SESSION_SCHEMA, Session, SessionMeta, SessionTimelineItem,
     active_meta_records_sealed_segments, committed_watermark_for, fold_session_timeline,
-    fold_session_timeline_tracking_spill, fsync_dir, parse_timeline_row, read_session_meta,
-    replay_session_timeline, rewrite_tmp_path, segment_path, segments_dir,
+    fold_session_timeline_tracking_spill, fsync_dir, lifecycle, parse_timeline_row,
+    read_session_meta, replay_session_timeline, segment_path, segments_dir,
 };
 
 /// Counter emitted when a frozen legacy session state is observed, recovered,
@@ -126,14 +126,11 @@ pub(super) fn recover_for_append(active: &Path, key: &SessionKey) -> Result<Opti
     let count = match inspect_segments_dir(&dir) {
         Ok(None) => return Ok(None),
         Ok(Some(count)) => count,
-        Err(reason) => return Err(refuse_append(key, reason)),
+        Err(reason) => return Err(refuse_frozen("append", key, reason)),
     };
-    let (sealed, candidate) = match check_sealed_chain(&dir, count, key)
+    let (sealed, candidate) = check_sealed_chain(&dir, count, key)
         .and_then(|sealed| verify_active_disjoint(active, key, &sealed).map(|act| (sealed, act)))
-    {
-        Ok(pair) => pair,
-        Err(reason) => return Err(refuse_append(key, reason)),
-    };
+        .map_err(|reason| refuse_frozen("append", key, reason))?;
     let repaired = SessionMeta {
         schema_version: CURRENT_SESSION_SCHEMA,
         sealed_segments: count,
@@ -165,28 +162,31 @@ pub(super) fn reconcile_for_rewrite(
         let count = match inspect_segments_dir(&dir) {
             Ok(None) => return Ok(false),
             Ok(Some(count)) => count,
-            Err(reason) => return Err(refuse_rewrite(&session.key, reason)),
+            Err(reason) => return Err(refuse_frozen("rewrite", &session.key, reason)),
         };
         if session.sealed_segments != 0 || session.loaded_sealed != 0 || session.base_seq != 0 {
-            return Err(refuse_rewrite(&session.key, "inconsistent_session_window"));
-        }
-        let sealed = match check_sealed_chain(&dir, count, &session.key).and_then(|sealed| {
-            let candidate = verify_active_disjoint(active, &session.key, &sealed)?;
-            verify_messages_disjoint(&session.messages, &sealed)?;
-            let disk_folded = fold_session_timeline(candidate.timeline);
-            if !messages_equal_exact(&disk_folded, &session.messages) {
-                return Err("stale_active_timeline");
-            }
-            verify_watermark_not_ahead(
-                active,
+            return Err(refuse_frozen(
+                "rewrite",
                 &session.key,
-                sealed.visible_len + session.messages.len(),
-            )?;
-            Ok(sealed)
-        }) {
-            Ok(sealed) => sealed,
-            Err(reason) => return Err(refuse_rewrite(&session.key, reason)),
-        };
+                "inconsistent_session_window",
+            ));
+        }
+        let sealed = check_sealed_chain(&dir, count, &session.key)
+            .and_then(|sealed| {
+                let candidate = verify_active_disjoint(active, &session.key, &sealed)?;
+                verify_messages_disjoint(&session.messages, &sealed)?;
+                let disk_folded = fold_session_timeline(candidate.timeline);
+                if !messages_equal_exact(&disk_folded, &session.messages) {
+                    return Err("stale_active_timeline");
+                }
+                verify_watermark_not_ahead(
+                    active,
+                    &session.key,
+                    sealed.visible_len + session.messages.len(),
+                )?;
+                Ok(sealed)
+            })
+            .map_err(|reason| refuse_frozen("rewrite", &session.key, reason))?;
         *remaining_sealed = count;
         *base_seq = sealed.visible_len;
         return Ok(true);
@@ -234,32 +234,34 @@ pub(super) fn reconcile_for_rewrite(
     Ok(false)
 }
 
-fn refuse_append(key: &SessionKey, reason: &'static str) -> eyre::Report {
-    warn!(
-        key = %key,
-        reason,
-        "refusing legacy frozen session recovery on append"
-    );
-    record_frozen_state("append", "refused");
+fn refuse_frozen(path: &'static str, key: &SessionKey, reason: &'static str) -> eyre::Report {
+    if path == "rewrite" {
+        warn!(
+            key = %key,
+            reason,
+            "refusing to rewrite: the active meta does not name its sealed count while sealed segments are on disk"
+        );
+    } else {
+        warn!(
+            key = %key,
+            reason,
+            "refusing legacy frozen session recovery on append"
+        );
+    }
+    record_frozen_state(path, "refused");
     eyre::Report::new(LegacyFrozenSessionError {
         session_key: key.0.clone(),
-        path: "append",
+        path,
         reason,
     })
 }
 
-fn refuse_rewrite(key: &SessionKey, reason: &'static str) -> eyre::Report {
-    warn!(
-        key = %key,
-        reason,
-        "refusing to rewrite: the active meta does not name its sealed count while sealed segments are on disk"
-    );
-    record_frozen_state("rewrite", "refused");
-    eyre::Report::new(LegacyFrozenSessionError {
-        session_key: key.0.clone(),
-        path: "rewrite",
-        reason,
-    })
+fn read_active_regular_bytes(active: &Path) -> std::result::Result<Vec<u8>, &'static str> {
+    let file_meta = std::fs::symlink_metadata(active).map_err(|_| "missing_active_file")?;
+    if !file_meta.file_type().is_file() {
+        return Err("active_not_regular_file");
+    }
+    std::fs::read(active).map_err(|_| "active_unreadable")
 }
 
 fn verify_watermark_not_ahead(
@@ -284,11 +286,7 @@ fn verify_current_active_matches_window(
     sealed: &SealedSummary,
     messages: &[Message],
 ) -> std::result::Result<(), &'static str> {
-    let file_meta = std::fs::symlink_metadata(active).map_err(|_| "missing_active_file")?;
-    if !file_meta.file_type().is_file() {
-        return Err("active_not_regular_file");
-    }
-    let bytes = std::fs::read(active).map_err(|_| "active_unreadable")?;
+    let bytes = read_active_regular_bytes(active)?;
     let text = std::str::from_utf8(&bytes).map_err(|_| "active_invalid_utf8")?;
     let (_, header, timeline) = parse_strict_jsonl(text)?;
     let meta: SessionMeta = serde_json::from_str(header).map_err(|_| "invalid_active_meta")?;
@@ -348,21 +346,15 @@ fn inspect_segments_dir(dir: &Path) -> std::result::Result<Option<u32>, &'static
             return Err("non_regular_segment_entry");
         }
         let name = entry.file_name();
-        let Some(name_str) = name.to_str() else {
+        let Some(index) = name
+            .to_str()
+            .and_then(|s| s.strip_suffix(".jsonl"))
+            .filter(|stem| stem.len() == 6 && stem.bytes().all(|b| b.is_ascii_digit()))
+            .and_then(|stem| stem.parse::<u32>().ok())
+            .filter(|&idx| idx > 0)
+        else {
             return Err("unexpected_segment_entry");
         };
-        let Some(stem) = name_str.strip_suffix(".jsonl") else {
-            return Err("unexpected_segment_entry");
-        };
-        if stem.len() != 6 || !stem.bytes().all(|b| b.is_ascii_digit()) {
-            return Err("unexpected_segment_entry");
-        }
-        let Ok(index) = stem.parse::<u32>() else {
-            return Err("unexpected_segment_entry");
-        };
-        if index == 0 || name_str != format!("{index:06}.jsonl") {
-            return Err("unexpected_segment_entry");
-        }
         indices.push(index);
     }
     if indices.is_empty() {
@@ -426,30 +418,23 @@ impl SealedRowIndex {
 
     fn overlaps_message(&self, msg: &Message) -> bool {
         let role = role_tag(&msg.role);
-        if self
-            .messages
+        self.messages
             .contains(&(role, msg.content.clone(), msg.timestamp))
-        {
-            return true;
-        }
-        if let Some(cmid) = msg.client_message_id.as_deref().filter(|s| !s.is_empty())
-            && self.client_message_ids.contains(cmid)
-        {
-            return true;
-        }
-        if let Some(tcid) = msg.tool_call_id.as_deref().filter(|s| !s.is_empty())
-            && self.tool_call_ids.contains(&(role, tcid.to_owned()))
-        {
-            return true;
-        }
-        if let Some(calls) = &msg.tool_calls
-            && calls.iter().any(|call| {
-                !call.id.is_empty() && self.tool_call_ids.contains(&(role, call.id.clone()))
+            || msg
+                .client_message_id
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .is_some_and(|cmid| self.client_message_ids.contains(cmid))
+            || msg
+                .tool_call_id
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .is_some_and(|tcid| self.tool_call_ids.contains(&(role, tcid.to_owned())))
+            || msg.tool_calls.as_ref().is_some_and(|calls| {
+                calls.iter().any(|call| {
+                    !call.id.is_empty() && self.tool_call_ids.contains(&(role, call.id.clone()))
+                })
             })
-        {
-            return true;
-        }
-        false
     }
 }
 
@@ -521,11 +506,7 @@ fn verify_active_disjoint(
     key: &SessionKey,
     sealed: &SealedSummary,
 ) -> std::result::Result<ActiveCandidate, &'static str> {
-    let file_meta = std::fs::symlink_metadata(active).map_err(|_| "missing_active_file")?;
-    if !file_meta.file_type().is_file() {
-        return Err("active_not_regular_file");
-    }
-    let bytes = std::fs::read(active).map_err(|_| "active_unreadable")?;
+    let bytes = read_active_regular_bytes(active)?;
     let text = std::str::from_utf8(&bytes).map_err(|_| "active_invalid_utf8")?;
     let (rows_start, header, timeline) = parse_strict_jsonl(text)?;
     let raw: serde_json::Map<String, serde_json::Value> =
@@ -536,10 +517,11 @@ fn verify_active_disjoint(
     if raw.contains_key("base_seq") {
         return Err("partial_meta_fields");
     }
-    match raw.get("schema_version") {
-        None => {}
-        Some(v) if v.as_u64() == Some(1) => {}
-        _ => return Err("non_legacy_schema"),
+    if !raw
+        .get("schema_version")
+        .is_none_or(|v| v.as_u64() == Some(1))
+    {
+        return Err("non_legacy_schema");
     }
     let meta: SessionMeta = serde_json::from_str(header).map_err(|_| "invalid_active_meta")?;
     if meta.session_key != key.0 {
@@ -556,10 +538,8 @@ fn verify_active_disjoint(
         return Err("spilling_rollback");
     }
     check_timeline_monotonic(&timeline, Some(sealed.max_ts))?;
-    for item in &timeline {
-        if sealed.rows.overlaps_item(item) {
-            return Err("overlapping_rows");
-        }
+    if timeline.iter().any(|item| sealed.rows.overlaps_item(item)) {
+        return Err("overlapping_rows");
     }
     Ok(ActiveCandidate {
         meta,
@@ -572,46 +552,34 @@ fn verify_messages_disjoint(
     messages: &[Message],
     sealed: &SealedSummary,
 ) -> std::result::Result<(), &'static str> {
-    check_messages_monotonic(messages, sealed.max_ts)?;
-    for msg in messages {
-        if sealed.rows.overlaps_message(msg) {
-            return Err("overlapping_rows");
-        }
+    check_monotonic_timestamps(messages.iter().map(|m| m.timestamp), Some(sealed.max_ts))?;
+    if messages.iter().any(|msg| sealed.rows.overlaps_message(msg)) {
+        return Err("overlapping_rows");
     }
     Ok(())
+}
+
+fn check_monotonic_timestamps(
+    timestamps: impl IntoIterator<Item = DateTime<Utc>>,
+    mut prev: Option<DateTime<Utc>>,
+) -> std::result::Result<Option<DateTime<Utc>>, &'static str> {
+    let mut last = None;
+    for ts in timestamps {
+        if prev.is_some_and(|prev_ts| ts < prev_ts) {
+            return Err("non_monotonic_timestamps");
+        }
+        prev = Some(ts);
+        last = Some(ts);
+    }
+    Ok(last)
 }
 
 fn check_timeline_monotonic(
     timeline: &[SessionTimelineItem],
     min_allowed: Option<DateTime<Utc>>,
 ) -> std::result::Result<DateTime<Utc>, &'static str> {
-    let mut prev = min_allowed;
-    let mut last = None;
-    for item in timeline {
-        let ts = timeline_item_ts(item);
-        if let Some(prev_ts) = prev
-            && ts < prev_ts
-        {
-            return Err("non_monotonic_timestamps");
-        }
-        prev = Some(ts);
-        last = Some(ts);
-    }
-    last.ok_or("empty_sealed_segment")
-}
-
-fn check_messages_monotonic(
-    messages: &[Message],
-    min_allowed: DateTime<Utc>,
-) -> std::result::Result<(), &'static str> {
-    let mut prev = min_allowed;
-    for msg in messages {
-        if msg.timestamp < prev {
-            return Err("non_monotonic_timestamps");
-        }
-        prev = msg.timestamp;
-    }
-    Ok(())
+    check_monotonic_timestamps(timeline.iter().map(timeline_item_ts), min_allowed)?
+        .ok_or("empty_sealed_segment")
 }
 
 fn parse_strict_jsonl(
@@ -654,25 +622,17 @@ fn role_tag(role: &MessageRole) -> u8 {
 
 fn write_repaired_active_meta(active: &Path, meta: &SessionMeta, body: &[u8]) -> Result<()> {
     let header = serde_json::to_string(meta)?;
-    let tmp = rewrite_tmp_path(active);
-    let result = (|| -> std::io::Result<()> {
-        let mut file = std::fs::File::create(&tmp)?;
+    lifecycle::atomic_write_file(active, |file| {
         file.write_all(header.as_bytes())?;
         file.write_all(b"\n")?;
         file.write_all(body)?;
         if !body.is_empty() && !body.ends_with(b"\n") {
             file.write_all(b"\n")?;
         }
-        file.sync_all()?;
-        std::fs::rename(&tmp, active)?;
-        if let Some(parent) = active.parent() {
-            fsync_dir(parent);
-        }
         Ok(())
-    })();
-    if let Err(error) = result {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(error.into());
+    })?;
+    if let Some(parent) = active.parent() {
+        fsync_dir(parent);
     }
     Ok(())
 }

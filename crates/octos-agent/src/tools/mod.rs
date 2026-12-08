@@ -1554,88 +1554,83 @@ pub(crate) fn is_symlink_error(e: &std::io::Error) -> bool {
     }
 }
 
+/// Open a file, atomically rejecting symlinks (O_NOFOLLOW on Unix).
+///
+/// SECURITY: every no-follow read AND write MUST open through this helper so
+/// the `O_NOFOLLOW` flag (and the non-Unix symlink rejection) can never drift
+/// between [`read_no_follow`] and the armed/checked paths.
+fn open_no_follow(
+    path: &Path,
+    configure: impl FnOnce(&mut std::fs::OpenOptions),
+) -> std::io::Result<std::fs::File> {
+    let mut opts = std::fs::OpenOptions::new();
+    configure(&mut opts);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    #[cfg(not(unix))]
+    {
+        if path.symlink_metadata().is_ok_and(|m| m.is_symlink()) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "symlink rejected",
+            ));
+        }
+    }
+    opts.open(path)
+}
+
+fn read_fd_text_or_pdf(file: &mut std::fs::File) -> std::io::Result<(String, bool)> {
+    use std::io::{Read, Seek, SeekFrom};
+    // Peek the first 5 bytes to detect a PDF (`%PDF-`). PDF content is
+    // binary so `read_to_string` would fail with a UTF-8 error — for
+    // those we route through `pdf-extract` to recover plain text. Pinned
+    // by the mini5 invoice upload regression (2026-05-12).
+    //
+    // Both branches read the REST from the SAME O_NOFOLLOW file
+    // descriptor (seek back to 0), never by re-opening the path. The
+    // previous PDF branch did `std::fs::read(&path)`, which follows
+    // symlinks and does no symlink re-check — a leaf swapped between the
+    // O_NOFOLLOW open (time-of-check) and that read (time-of-use) was
+    // followed, so an attacker could redirect the read to `/etc/passwd`
+    // or any file and feed its contents to the LLM. Reading from the
+    // held fd binds every byte to the inode we already validated.
+    let mut magic = [0u8; 5];
+    let n = file.read(&mut magic)?;
+    file.seek(SeekFrom::Start(0))?;
+    if n >= 5 && &magic == b"%PDF-" {
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)?;
+        pdf_extract::extract_text_from_mem(&bytes)
+            .map(|text| (text, true))
+            .map_err(|err| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("pdf extraction failed: {err}"),
+                )
+            })
+    } else {
+        let mut content = String::with_capacity(n);
+        file.read_to_string(&mut content)?;
+        Ok((content, false))
+    }
+}
+
 /// Read file contents, atomically rejecting symlinks via O_NOFOLLOW on Unix.
 ///
 /// Eliminates the TOCTOU race between `reject_symlink` and `tokio::fs::read_to_string`.
 pub async fn read_no_follow(path: &Path) -> std::io::Result<String> {
     let path = path.to_owned();
     tokio::task::spawn_blocking(move || {
-        use std::io::{Read, Seek, SeekFrom};
-        let mut opts = std::fs::OpenOptions::new();
-        opts.read(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.custom_flags(libc::O_NOFOLLOW);
-        }
-        #[cfg(not(unix))]
-        {
-            if path.symlink_metadata().is_ok_and(|m| m.is_symlink()) {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::PermissionDenied,
-                    "symlink rejected",
-                ));
-            }
-        }
-        let mut file = opts.open(&path)?;
-
-        // Peek the first 5 bytes to detect a PDF (`%PDF-`). PDF content is
-        // binary so `read_to_string` would fail with a UTF-8 error — for
-        // those we route through `pdf-extract` to recover plain text. Pinned
-        // by the mini5 invoice upload regression (2026-05-12).
-        //
-        // Both branches read the REST from the SAME O_NOFOLLOW file
-        // descriptor (seek back to 0), never by re-opening the path. The
-        // previous PDF branch did `std::fs::read(&path)`, which follows
-        // symlinks and does no symlink re-check — a leaf swapped between the
-        // O_NOFOLLOW open (time-of-check) and that read (time-of-use) was
-        // followed, so an attacker could redirect the read to `/etc/passwd`
-        // or any file and feed its contents to the LLM. Reading from the
-        // held fd binds every byte to the inode we already validated.
-        let mut magic = [0u8; 5];
-        let n = file.read(&mut magic)?;
-        file.seek(SeekFrom::Start(0))?;
-        if n >= 5 && &magic == b"%PDF-" {
-            let mut bytes = Vec::new();
-            file.read_to_end(&mut bytes)?;
-            match pdf_extract::extract_text_from_mem(&bytes) {
-                Ok(text) => Ok(text),
-                Err(err) => Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    format!("pdf extraction failed: {err}"),
-                )),
-            }
-        } else {
-            let mut content = String::with_capacity(n);
-            file.read_to_string(&mut content)?;
-            Ok(content)
-        }
+        let mut file = open_no_follow(&path, |o| {
+            o.read(true);
+        })?;
+        read_fd_text_or_pdf(&mut file).map(|(text, _)| text)
     })
     .await
     .unwrap_or_else(|e| Err(std::io::Error::other(e)))
-}
-
-/// Open a file read-only, atomically rejecting symlinks (O_NOFOLLOW on Unix).
-///
-/// SECURITY: the flags here MUST match [`read_no_follow`]'s open exactly.
-#[cfg(unix)]
-fn open_no_follow_ro(path: &Path) -> std::io::Result<std::fs::File> {
-    use std::os::unix::fs::OpenOptionsExt;
-    std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(path)
-}
-
-#[cfg(not(unix))]
-fn open_no_follow_ro(path: &Path) -> std::io::Result<std::fs::File> {
-    if path.symlink_metadata().is_ok_and(|m| m.is_symlink()) {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::PermissionDenied,
-            "symlink rejected",
-        ));
-    }
-    std::fs::OpenOptions::new().read(true).open(path)
 }
 
 /// The descriptor-derived facts an armed windowed read needs beyond the bytes.
@@ -1678,7 +1673,6 @@ async fn read_with_meta(path: &Path, root: Option<&Path>) -> std::io::Result<(St
         .try_with(std::sync::Arc::clone)
         .ok();
     tokio::task::spawn_blocking(move || {
-        use std::io::{Read, Seek, SeekFrom};
         let mut file = if let Some(root) = &root {
             let relative = path.strip_prefix(root).map_err(|_| {
                 std::io::Error::new(std::io::ErrorKind::PermissionDenied, "outside workspace")
@@ -1702,7 +1696,9 @@ async fn read_with_meta(path: &Path, root: Option<&Path>) -> std::io::Result<(St
             let file = ordinary()?;
             file
         } else {
-            open_no_follow_ro(&path)?
+            open_no_follow(&path, |o| {
+                o.read(true);
+            })?
         };
         if root.is_some() && file.metadata()?.len() > 10_000_000 {
             return Err(std::io::Error::new(
@@ -1716,38 +1712,8 @@ async fn read_with_meta(path: &Path, root: Option<&Path>) -> std::io::Result<(St
             .metadata()
             .ok()
             .and_then(|m| crate::tools::read_window::ViewEpoch::from_metadata(&m));
-        // Same PDF handling as read_no_follow, reading the rest from the SAME
-        // O_NOFOLLOW descriptor (seek back to 0), never by re-opening the path.
-        let mut magic = [0u8; 5];
-        let n = file.read(&mut magic)?;
-        file.seek(SeekFrom::Start(0))?;
-        if n >= 5 && &magic == b"%PDF-" {
-            let mut bytes = Vec::new();
-            file.read_to_end(&mut bytes)?;
-            match pdf_extract::extract_text_from_mem(&bytes) {
-                Ok(text) => Ok((
-                    text,
-                    ReadMeta {
-                        epoch,
-                        transformed: true,
-                    },
-                )),
-                Err(err) => Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    format!("pdf extraction failed: {err}"),
-                )),
-            }
-        } else {
-            let mut content = String::with_capacity(n);
-            file.read_to_string(&mut content)?;
-            Ok((
-                content,
-                ReadMeta {
-                    epoch,
-                    transformed: false,
-                },
-            ))
-        }
+        let (content, transformed) = read_fd_text_or_pdf(&mut file)?;
+        Ok((content, ReadMeta { epoch, transformed }))
     })
     .await
     .unwrap_or_else(|e| Err(std::io::Error::other(e)))
@@ -1770,39 +1736,24 @@ pub fn spawn_file_write<T: Send + 'static>(
     })
 }
 
+fn check_not_git_internal(path: &Path) -> std::io::Result<()> {
+    refuse_git_internal_path(path)
+        .map_err(|reason| std::io::Error::new(std::io::ErrorKind::PermissionDenied, reason))
+}
+
 /// Write content to a file, atomically rejecting symlinks via O_NOFOLLOW on Unix.
 ///
 /// Eliminates the TOCTOU race between `reject_symlink` and `tokio::fs::write`.
 pub async fn write_no_follow(path: &Path, content: &[u8]) -> std::io::Result<()> {
-    if let Err(reason) = refuse_git_internal_path(path) {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::PermissionDenied,
-            reason,
-        ));
-    }
+    check_not_git_internal(path)?;
     let path = path.to_owned();
     let content = content.to_owned();
     spawn_file_write(move || {
         use std::io::Write;
-        let mut opts = std::fs::OpenOptions::new();
-        opts.write(true).create(true).truncate(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.custom_flags(libc::O_NOFOLLOW);
-        }
-        #[cfg(not(unix))]
-        {
-            if path.symlink_metadata().is_ok_and(|m| m.is_symlink()) {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::PermissionDenied,
-                    "symlink rejected",
-                ));
-            }
-        }
-        let mut file = opts.open(&path)?;
-        file.write_all(&content)?;
-        Ok(())
+        let mut file = open_no_follow(&path, |o| {
+            o.write(true).create(true).truncate(true);
+        })?;
+        file.write_all(&content)
     })
     .await
     .unwrap_or_else(|e| Err(std::io::Error::other(e)))
@@ -1839,35 +1790,16 @@ pub(crate) async fn write_no_follow_checked(
     content: &[u8],
     expected: crate::tools::read_window::ViewEpoch,
 ) -> std::io::Result<CheckedWrite> {
-    if let Err(reason) = refuse_git_internal_path(path) {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::PermissionDenied,
-            reason,
-        ));
-    }
+    check_not_git_internal(path)?;
     let path = path.to_owned();
     let content = content.to_owned();
     spawn_file_write(move || {
         use std::io::Write;
-        let mut opts = std::fs::OpenOptions::new();
-        // No create, no truncate — we must inspect the descriptor before
-        // destroying its contents.
-        opts.write(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.custom_flags(libc::O_NOFOLLOW);
-        }
-        #[cfg(not(unix))]
-        {
-            if path.symlink_metadata().is_ok_and(|m| m.is_symlink()) {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::PermissionDenied,
-                    "symlink rejected",
-                ));
-            }
-        }
-        let mut file = opts.open(&path)?;
+        let mut file = open_no_follow(&path, |o| {
+            // No create, no truncate — we must inspect the descriptor before
+            // destroying its contents.
+            o.write(true);
+        })?;
         // fstat the DESCRIPTOR itself (not a re-resolution of the path). The
         // epoch binds mtime/size/ctime/inode, so a same-size replacement that
         // forged mtime is caught by the ctime (or inode) mismatch.

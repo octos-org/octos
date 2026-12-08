@@ -76,12 +76,7 @@ impl PendingContinuation {
         // Zero-RTT KV residency hint: when the turn ended with tool calls, tell
         // the OASP engine this context will be resumed after tool execution.
         if !tool_calls.is_empty() {
-            let _ = self.client.ctx_hint_notify(CtxHintParams {
-                ctx_id: output_ctx_id.to_string(),
-                state: CtxHintState::ToolWait,
-                eta_ms: Some(15_000),
-                target_tier: Some(oasp_sdk::KvTier::L1),
-            });
+            send_tool_wait_hint(&self.client, output_ctx_id, 15_000);
         }
     }
 }
@@ -189,12 +184,7 @@ impl OaspProvider {
     /// context handle so the OASP engine keeps KV warm while tools execute.
     pub async fn hint_tool_wait(&self, ctx_id: &str, eta_ms: u64) {
         if let Ok(client) = self.client().await {
-            let _ = client.ctx_hint_notify(CtxHintParams {
-                ctx_id: ctx_id.to_string(),
-                state: CtxHintState::ToolWait,
-                eta_ms: Some(eta_ms),
-                target_tier: Some(oasp_sdk::KvTier::L1),
-            });
+            send_tool_wait_hint(&client, ctx_id, eta_ms);
         }
     }
 
@@ -510,15 +500,11 @@ impl LlmProvider for OaspProvider {
 
         let mut tool_calls = parse_output_tool_calls(done.output.as_deref());
         if tool_calls.is_empty() {
-            tool_calls = tool_calls_map
-                .into_iter()
-                .map(|(_, id, name, raw_args)| ToolCall {
-                    id,
-                    name,
-                    arguments: serde_json::from_str(&raw_args).unwrap_or_else(|_| json!({})),
-                    metadata: None,
-                })
-                .collect();
+            tool_calls = materialize_tool_calls(
+                tool_calls_map
+                    .into_iter()
+                    .map(|(_, id, name, args)| (id, name, args)),
+            );
         }
 
         if let Some(out_ctx) = done.output_ctx_id.as_deref() {
@@ -711,18 +697,10 @@ fn async_stream_from_task(
                         }
                         fallback
                     };
-                    let final_calls: Vec<ToolCall> = if !output_calls.is_empty() {
+                    let final_calls = if !output_calls.is_empty() {
                         output_calls
                     } else {
-                        emitted_tools
-                            .iter()
-                            .map(|(id, name, args)| ToolCall {
-                                id: id.clone(),
-                                name: name.clone(),
-                                arguments: serde_json::from_str(args).unwrap_or_else(|_| json!({})),
-                                metadata: None,
-                            })
-                            .collect()
+                        materialize_tool_calls(emitted_tools.into_iter())
                     };
                     if let Some(out_ctx) = ev.output_ctx_id.as_deref() {
                         pending.record(out_ctx, &final_text, &final_calls).await;
@@ -751,29 +729,44 @@ fn async_stream_from_task(
     tokio_stream_from_rx(rx)
 }
 
+fn send_tool_wait_hint(client: &OaspClient, ctx_id: &str, eta_ms: u64) {
+    let _ = client.ctx_hint_notify(CtxHintParams {
+        ctx_id: ctx_id.to_string(),
+        state: CtxHintState::ToolWait,
+        eta_ms: Some(eta_ms),
+        target_tier: Some(oasp_sdk::KvTier::L1),
+    });
+}
+
+fn materialize_tool_calls(items: impl Iterator<Item = (String, String, String)>) -> Vec<ToolCall> {
+    items
+        .map(|(id, name, raw_args)| ToolCall {
+            id,
+            name,
+            arguments: serde_json::from_str(&raw_args).unwrap_or_else(|_| json!({})),
+            metadata: None,
+        })
+        .collect()
+}
+
+fn str_field<'a>(item: &'a Value, key: &str) -> &'a str {
+    item.get(key).and_then(Value::as_str).unwrap_or("")
+}
+
 fn parse_function_call_start(item: &Value) -> Option<(String, String, String, String)> {
-    (item.get("type").and_then(Value::as_str) == Some("function_call")).then(|| {
-        let item_id = item
-            .get("id")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string();
+    (str_field(item, "type") == "function_call").then(|| {
+        let item_id = str_field(item, "id").to_string();
         let call_id = item
             .get("call_id")
             .and_then(Value::as_str)
             .unwrap_or(&item_id)
             .to_string();
-        let name = item
-            .get("name")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string();
-        let args = item
-            .get("arguments")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string();
-        (item_id, call_id, name, args)
+        (
+            item_id,
+            call_id,
+            str_field(item, "name").to_string(),
+            str_field(item, "arguments").to_string(),
+        )
     })
 }
 
@@ -840,39 +833,34 @@ fn map_usage(usage: Option<&oasp_sdk::TaskUsage>) -> TokenUsage {
 }
 
 fn parse_output_tool_calls(output: Option<&[Value]>) -> Vec<ToolCall> {
-    let Some(items) = output else {
-        return Vec::new();
-    };
-    let mut out = Vec::new();
-    for item in items {
-        if item.get("type").and_then(Value::as_str) == Some("function_call") {
+    output
+        .unwrap_or_default()
+        .iter()
+        .filter(|item| str_field(item, "type") == "function_call")
+        .filter_map(|item| {
+            let name = str_field(item, "name");
+            if name.is_empty() {
+                return None;
+            }
             let id = item
                 .get("call_id")
                 .or_else(|| item.get("id"))
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .to_string();
-            let name = item
-                .get("name")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_string();
-            let args = match item.get("arguments") {
+            let arguments = match item.get("arguments") {
                 Some(Value::String(s)) => serde_json::from_str(s).unwrap_or_else(|_| json!({})),
                 Some(v) if v.is_object() => v.clone(),
                 _ => json!({}),
             };
-            if !name.is_empty() {
-                out.push(ToolCall {
-                    id,
-                    name,
-                    arguments: args,
-                    metadata: None,
-                });
-            }
-        }
-    }
-    out
+            Some(ToolCall {
+                id,
+                name: name.to_string(),
+                arguments,
+                metadata: None,
+            })
+        })
+        .collect()
 }
 
 fn extract_instructions(messages: &[Message]) -> Option<String> {

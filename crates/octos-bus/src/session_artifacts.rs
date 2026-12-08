@@ -125,6 +125,31 @@ pub enum DeliveredDownloadOpen {
     Evicted,
 }
 
+fn invalid_data(msg: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::InvalidData, msg)
+}
+
+fn ignore_not_found(res: std::io::Result<()>) -> std::io::Result<()> {
+    match res {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
+#[cfg(windows)]
+fn reject_reparse_point(metadata: &std::fs::Metadata, label: &str) -> std::io::Result<()> {
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+    if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!("{label} is a reparse point"),
+        ));
+    }
+    Ok(())
+}
+
 fn manifest_dir(data_dir: &Path) -> PathBuf {
     data_dir.join(".delivered-artifacts")
 }
@@ -133,22 +158,15 @@ fn manifest_path(data_dir: &Path) -> PathBuf {
     manifest_dir(data_dir).join("manifest.json")
 }
 
-fn lock_path(data_dir: &Path) -> PathBuf {
-    manifest_dir(data_dir).join("retention.lock")
-}
-
-fn initialized_path(data_dir: &Path) -> PathBuf {
-    manifest_dir(data_dir).join("initialized")
-}
-
 fn lock_profile(data_dir: &Path) -> std::io::Result<std::fs::File> {
-    std::fs::create_dir_all(manifest_dir(data_dir))?;
+    let dir = manifest_dir(data_dir);
+    std::fs::create_dir_all(&dir)?;
     let file = std::fs::OpenOptions::new()
         .read(true)
         .write(true)
         .create(true)
         .truncate(false)
-        .open(lock_path(data_dir))?;
+        .open(dir.join("retention.lock"))?;
     file.lock_exclusive()?;
     Ok(file)
 }
@@ -156,36 +174,31 @@ fn lock_profile(data_dir: &Path) -> std::io::Result<std::fs::File> {
 fn load_manifest(data_dir: &Path) -> std::io::Result<DeliveredManifest> {
     let path = manifest_path(data_dir);
     if !path.exists() {
-        if initialized_path(data_dir).exists() {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
+        if manifest_dir(data_dir).join("initialized").exists() {
+            return Err(invalid_data(
                 "initialized delivered-artifact manifest is missing; refusing legacy re-adoption",
             ));
         }
         return Ok(DeliveredManifest::default());
     }
     let bytes = std::fs::read(path)?;
-    let manifest: DeliveredManifest = serde_json::from_slice(&bytes)
-        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
+    let manifest: DeliveredManifest = serde_json::from_slice(&bytes).map_err(invalid_data)?;
     if manifest.schema_version != 1 || manifest.next_seq == 0 {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "unsupported delivered-artifact manifest",
-        ));
+        return Err(invalid_data("unsupported delivered-artifact manifest"));
     }
     Ok(manifest)
 }
 
 fn save_manifest(data_dir: &Path, manifest: &DeliveredManifest) -> std::io::Result<()> {
-    std::fs::create_dir_all(manifest_dir(data_dir))?;
+    let dir = manifest_dir(data_dir);
+    std::fs::create_dir_all(&dir)?;
     let destination = manifest_path(data_dir);
-    let temporary = manifest_dir(data_dir).join(format!(".partial-{}", uuid::Uuid::now_v7()));
+    let temporary = dir.join(format!(".partial-{}", uuid::Uuid::now_v7()));
     let mut file = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .open(&temporary)?;
-    let bytes = serde_json::to_vec(manifest)
-        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
+    let bytes = serde_json::to_vec(manifest).map_err(invalid_data)?;
     let result = (|| {
         file.write_all(&bytes)?;
         file.sync_all()?;
@@ -201,17 +214,14 @@ fn save_manifest(data_dir: &Path, manifest: &DeliveredManifest) -> std::io::Resu
         .write(true)
         .create(true)
         .truncate(true)
-        .open(initialized_path(data_dir))?;
+        .open(dir.join("initialized"))?;
     marker.sync_all()
 }
 
 fn manifest_key(data_dir: &Path, path: &Path) -> std::io::Result<String> {
-    let relative = path.strip_prefix(data_dir).map_err(|_| {
-        std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "artifact key escapes profile root",
-        )
-    })?;
+    let relative = path
+        .strip_prefix(data_dir)
+        .map_err(|_| invalid_data("artifact key escapes profile root"))?;
     Ok(relative
         .components()
         .map(|component| component.as_os_str().to_string_lossy())
@@ -236,15 +246,13 @@ fn delivered_key_parts(key: &str) -> std::io::Result<(Vec<String>, String)> {
         && parts[6] != ".."
         && parts.iter().all(|part| !part.contains(['\\', '\0']));
     if !valid {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
+        return Err(invalid_data(
             "manifest key is not a confined delivered-artifact path",
         ));
     }
-    let leaf = parts[6].to_string();
     Ok((
         parts[..6].iter().map(|part| (*part).to_string()).collect(),
-        leaf,
+        parts[6].to_string(),
     ))
 }
 
@@ -301,16 +309,7 @@ fn open_child_directory(
     let next = cap_primitives::fs::open_dir_nofollow(directory, path)?;
     let metadata = next.metadata()?;
     #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-        if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::PermissionDenied,
-                "delivered-artifact parent is a reparse point",
-            ));
-        }
-    }
+    reject_reparse_point(&metadata, "delivered-artifact parent")?;
     if !metadata.is_dir() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::NotADirectory,
@@ -344,10 +343,7 @@ fn retained_file_metadata(data_dir: &Path, key: &str) -> std::io::Result<(u64, u
         cap_primitives::fs::FollowSymlinks::No,
     )?;
     if !metadata.is_file() {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "delivered artifact is not a regular file",
-        ));
+        return Err(invalid_data("delivered artifact is not a regular file"));
     }
     Ok((
         metadata.len(),
@@ -360,22 +356,10 @@ fn open_delivered_file(data_dir: &Path, key: &str) -> std::io::Result<std::fs::F
     let file = cap_primitives::fs::open(&parent, Path::new(&leaf), &artifact_open_options())?;
     let metadata = file.metadata()?;
     if !metadata.is_file() {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "delivered artifact is not a regular file",
-        ));
+        return Err(invalid_data("delivered artifact is not a regular file"));
     }
     #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-        if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::PermissionDenied,
-                "delivered artifact is a reparse point",
-            ));
-        }
-    }
+    reject_reparse_point(&metadata, "delivered artifact")?;
     Ok(file)
 }
 
@@ -419,11 +403,7 @@ fn cleanup_stale_temporary_files(data_dir: &Path) -> std::io::Result<()> {
             .and_then(|name| name.strip_prefix(".partial-"))
             .is_some_and(|suffix| uuid::Uuid::parse_str(suffix).is_ok());
         if is_manifest_partial {
-            match entry.remove_file() {
-                Ok(()) => {}
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => return Err(error),
-            }
+            ignore_not_found(entry.remove_file())?;
         }
     }
 
@@ -433,21 +413,17 @@ fn cleanup_stale_temporary_files(data_dir: &Path) -> std::io::Result<()> {
         Err(error) => return Err(error),
     };
     for entry in cap_primitives::fs::read_base_dir(&pending)? {
-        let entry = entry?;
-        match entry.remove_file() {
-            Ok(()) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error),
-        }
+        ignore_not_found(entry?.remove_file())?;
     }
     Ok(())
 }
 
 fn next_seq(manifest: &mut DeliveredManifest) -> std::io::Result<u64> {
     let seq = manifest.next_seq;
-    manifest.next_seq = manifest.next_seq.checked_add(1).ok_or_else(|| {
-        std::io::Error::new(std::io::ErrorKind::InvalidData, "LRU sequence exhausted")
-    })?;
+    manifest.next_seq = manifest
+        .next_seq
+        .checked_add(1)
+        .ok_or_else(|| invalid_data("LRU sequence exhausted"))?;
     Ok(seq)
 }
 
@@ -486,11 +462,9 @@ fn reconcile_manifest(data_dir: &Path, manifest: &mut DeliveredManifest) -> std:
                     changed = true;
                 }
             }
-            (DeliveredState::Evicted, Some(_)) => match remove_delivered_file(data_dir, &key) {
-                Ok(()) => {}
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => return Err(error),
-            },
+            (DeliveredState::Evicted, Some(_)) => {
+                ignore_not_found(remove_delivered_file(data_dir, &key))?;
+            }
             (DeliveredState::Evicted, None) => {}
         }
     }
@@ -527,11 +501,7 @@ fn enforce_limits(
         // Persist the cleaned state BEFORE unlinking. A crash can never turn
         // the entry back into an ordinary 404 or expose stale bytes as present.
         save_manifest(data_dir, manifest)?;
-        match remove_delivered_file(data_dir, &key) {
-            Ok(()) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error),
-        }
+        ignore_not_found(remove_delivered_file(data_dir, &key))?;
         total_bytes = total_bytes.saturating_sub(size_bytes);
         live_count = live_count.saturating_sub(1);
         index += 1;
@@ -616,6 +586,30 @@ fn open_delivered(
     })
 }
 
+fn finalize_retained_entry(
+    root: &Path,
+    manifest: &mut DeliveredManifest,
+    key: String,
+    message_id: Option<Uuid>,
+    policy: ArtifactRetentionPolicy,
+) -> std::io::Result<()> {
+    let (size_bytes, modified_unix_ms) = retained_file_metadata(root, &key)?;
+    let last_used_seq = next_seq(manifest)?;
+    manifest.entries.insert(
+        key,
+        DeliveredEntry {
+            state: DeliveredState::Present,
+            size_bytes,
+            last_used_seq,
+            message_id,
+            modified_unix_ms,
+            write_in_progress: false,
+        },
+    );
+    save_manifest(root, manifest)?;
+    enforce_limits(root, manifest, policy)
+}
+
 /// Retain a producer output, adopting bytes committed before its retention row.
 /// Retries never replace an existing copy or resurrect its tombstone.
 pub fn retain_background_output(
@@ -638,21 +632,7 @@ pub fn retain_background_output(
             }
             Err(error) => return Err(error),
         }
-        let (size_bytes, modified_unix_ms) = retained_file_metadata(root, &key)?;
-        let last_used_seq = next_seq(manifest)?;
-        manifest.entries.insert(
-            key,
-            DeliveredEntry {
-                state: DeliveredState::Present,
-                size_bytes,
-                last_used_seq,
-                message_id: None,
-                modified_unix_ms,
-                write_in_progress: false,
-            },
-        );
-        save_manifest(root, manifest)?;
-        enforce_limits(root, manifest, policy)
+        finalize_retained_entry(root, manifest, key, None, policy)
     })
 }
 
@@ -709,21 +689,7 @@ pub fn store_delivered_copies_for_message(
                 save_manifest(root, manifest)?;
             }
             copy_delivered_replacing(root, &key_string, || std::fs::File::open(&source))?;
-            let (size_bytes, modified_unix_ms) = retained_file_metadata(root, &key_string)?;
-            let last_used_seq = next_seq(manifest)?;
-            manifest.entries.insert(
-                key_string,
-                DeliveredEntry {
-                    state: DeliveredState::Present,
-                    size_bytes,
-                    last_used_seq,
-                    message_id,
-                    modified_unix_ms,
-                    write_in_progress: false,
-                },
-            );
-            save_manifest(root, manifest)?;
-            enforce_limits(root, manifest, policy)
+            finalize_retained_entry(root, manifest, key_string, message_id, policy)
         });
         if let Err(error) = result {
             warn!(

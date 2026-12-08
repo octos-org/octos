@@ -1,19 +1,21 @@
 //! Durable SQLite store for opt-in team workspaces, memberships, and workspace grants (N175).
 //! All mutations execute inside SQLite `IMMEDIATE` transactions; memberships are bound to
 //! `(tenant_id, user_id, account_created_ms)` so recreated accounts never inherit prior grants.
-use std::fs::OpenOptions;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use eyre::{Result, WrapErr, ensure};
 use rusqlite::{
-    Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior, params,
+    Connection, OpenFlags, OptionalExtension, Params, Row, Transaction, TransactionBehavior, params,
 };
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::private_file::{
+    ensure_private_dir, open_private_sqlite, prepare_private_sqlite_file,
+    verify_private_regular_file,
+};
 use crate::team_audit::{
     TeamAuditInput, configured_audit_retention_days, insert_audit_tx, prune_expired_audit_tx,
 };
@@ -98,12 +100,13 @@ impl std::fmt::Display for TeamAuthError {
             Self::NotOwner => write!(f, "team owner authority required"),
             Self::OwnerAlreadySet => write!(f, "a team owner is already designated"),
             Self::CannotRemoveOwner => write!(f, "cannot remove the team owner"),
-            Self::InvalidInput(m) | Self::NotFound(m) | Self::Internal(m) => f.write_str(m),
+            Self::InvalidInput(m) | Self::NotFound(m) | Self::Conflict(m) | Self::Internal(m) => {
+                f.write_str(m)
+            }
             Self::WrongAccount => write!(f, "invitation belongs to a different account"),
             Self::Expired => write!(f, "invitation has expired"),
             Self::Revoked => write!(f, "invitation was revoked"),
             Self::AlreadyAccepted => write!(f, "invitation has already been accepted"),
-            Self::Conflict(m) => f.write_str(m),
         }
     }
 }
@@ -143,52 +146,55 @@ pub fn map_sql(err: rusqlite::Error) -> TeamAuthError {
     TeamAuthError::Internal(err.to_string())
 }
 
-fn ensure_private_dir(dir: &Path) -> Result<()> {
-    std::fs::create_dir_all(dir).wrap_err_with(|| format!("create team dir {}", dir.display()))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
-    }
-    Ok(())
+pub(crate) fn tx_exec<P: Params>(
+    tx: &Transaction<'_>,
+    sql: &str,
+    p: P,
+) -> Result<usize, TeamAuthError> {
+    tx.execute(sql, p).map_err(map_sql)
+}
+
+pub(crate) fn tx_query_opt<T, P: Params>(
+    tx: &Transaction<'_>,
+    sql: &str,
+    p: P,
+    f: impl FnOnce(&Row<'_>) -> rusqlite::Result<T>,
+) -> Result<Option<T>, TeamAuthError> {
+    tx.query_row(sql, p, f).optional().map_err(map_sql)
+}
+
+pub(crate) fn tx_query_all<T, P: Params>(
+    tx: &Transaction<'_>,
+    sql: &str,
+    p: P,
+    f: impl FnMut(&Row<'_>) -> rusqlite::Result<T>,
+) -> Result<Vec<T>, TeamAuthError> {
+    let mut stmt = tx.prepare(sql).map_err(map_sql)?;
+    let out = stmt
+        .query_map(p, f)
+        .map_err(map_sql)?
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(map_sql)?;
+    Ok(out)
+}
+
+fn open_team_db(db_path: &Path) -> Result<Connection> {
+    let db = open_private_sqlite(db_path, OpenFlags::SQLITE_OPEN_READ_WRITE, 5)?;
+    ensure!(
+        !db.is_readonly(rusqlite::MAIN_DB)?,
+        "team database is read-only"
+    );
+    Ok(db)
 }
 
 impl TeamStore {
     pub fn open(team_dir: &Path, tenant_id: impl Into<String>) -> Result<Self> {
-        ensure_private_dir(team_dir)?;
+        ensure_private_dir(team_dir, "team")?;
         let roots_dir = team_dir.join("roots");
-        ensure_private_dir(&roots_dir)?;
+        ensure_private_dir(&roots_dir, "team")?;
         let db_path = team_dir.join("team.sqlite");
-        let mut opts = OpenOptions::new();
-        opts.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-        if let Err(err) = opts.open(&db_path)
-            && err.kind() != std::io::ErrorKind::AlreadyExists
-        {
-            return Err(err).wrap_err("prepare team sqlite database");
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let meta = db_path.symlink_metadata()?;
-            ensure!(
-                meta.is_file() && meta.permissions().mode() & 0o077 == 0,
-                "team database must be a private regular file"
-            );
-        }
-        let mut db = Connection::open_with_flags(
-            &db_path,
-            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
-        )?;
-        ensure!(
-            !db.is_readonly(rusqlite::MAIN_DB)?,
-            "team database is read-only"
-        );
-        db.busy_timeout(Duration::from_secs(5))?;
+        prepare_private_sqlite_file(&db_path, false, "team database")?;
+        let mut db = open_team_db(&db_path)?;
         db.execute_batch(
             "PRAGMA foreign_keys=ON; PRAGMA secure_delete=ON;
              CREATE TABLE IF NOT EXISTS team_members (
@@ -278,32 +284,15 @@ impl TeamStore {
     /// errors so disabled deployments never silently skip team revocation.
     pub fn open_existing(team_dir: &Path, tenant_id: impl Into<String>) -> Result<Option<Self>> {
         let db_path = team_dir.join("team.sqlite");
-        let meta = match db_path.symlink_metadata() {
-            Ok(meta) => meta,
+        match db_path.symlink_metadata() {
+            Ok(_) => {}
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(err) => {
                 return Err(err).wrap_err_with(|| format!("stat team db {}", db_path.display()));
             }
-        };
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            ensure!(
-                meta.is_file() && meta.permissions().mode() & 0o077 == 0,
-                "team database must be a private regular file"
-            );
         }
-        #[cfg(not(unix))]
-        ensure!(meta.is_file(), "team database must be a regular file");
-        let db = Connection::open_with_flags(
-            &db_path,
-            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
-        )?;
-        ensure!(
-            !db.is_readonly(rusqlite::MAIN_DB)?,
-            "team database is read-only"
-        );
-        db.busy_timeout(Duration::from_secs(5))?;
+        verify_private_regular_file(&db_path, false, "team database")?;
+        let db = open_team_db(&db_path)?;
         db.execute_batch("PRAGMA foreign_keys=ON; PRAGMA secure_delete=ON;")?;
         let roots_dir = team_dir.join("roots");
         let roots_dir = std::fs::canonicalize(&roots_dir).unwrap_or(roots_dir);
@@ -385,36 +374,32 @@ impl TeamStore {
         tx: &Transaction<'_>,
         membership_id: &str,
     ) -> Result<Vec<RosterGrant>, TeamAuthError> {
-        let mut stmt = tx
-            .prepare(
-                "SELECT g.workspace_id, w.label, g.seat, g.revision
-                 FROM team_grants g JOIN team_workspaces w ON w.id = g.workspace_id
-                 WHERE g.membership_id = ?1 ORDER BY w.created_ms ASC",
-            )
-            .map_err(map_sql)?;
-        let rows = stmt
-            .query_map(params![membership_id], |r| {
+        let rows = tx_query_all(
+            tx,
+            "SELECT g.workspace_id, w.label, g.seat, g.revision
+             FROM team_grants g JOIN team_workspaces w ON w.id = g.workspace_id
+             WHERE g.membership_id = ?1 ORDER BY w.created_ms ASC",
+            params![membership_id],
+            |r| {
                 Ok((
                     r.get::<_, String>(0)?,
                     r.get::<_, String>(1)?,
                     r.get::<_, String>(2)?,
                     r.get::<_, i64>(3)?,
                 ))
-            })
-            .map_err(map_sql)?;
-        let mut out = Vec::new();
-        for row in rows {
-            let (workspace_id, workspace_label, seat_raw, revision) = row.map_err(map_sql)?;
-            if let Some(seat) = TeamSeat::parse_grant(&seat_raw) {
-                out.push(RosterGrant {
+            },
+        )?;
+        Ok(rows
+            .into_iter()
+            .filter_map(|(workspace_id, workspace_label, seat_raw, revision)| {
+                Some(RosterGrant {
                     workspace_id,
                     workspace_label,
-                    seat,
+                    seat: TeamSeat::parse_grant(&seat_raw)?,
                     revision,
-                });
-            }
-        }
-        Ok(out)
+                })
+            })
+            .collect())
     }
 
     pub fn designate_owner(
@@ -449,43 +434,35 @@ impl TeamStore {
                     Err(TeamAuthError::OwnerAlreadySet)
                 };
             }
-            if let Some((id, _, rev)) =
+            let (id, rev) = if let Some((id, _, rev)) =
                 Self::active_member(tx, &self.tenant_id, user_id, account_created_ms)?
             {
                 let next_rev = rev + 1;
-                tx.execute(
+                tx_exec(
+                    tx,
                     "UPDATE team_members SET is_owner = 1, email = ?1, revision = ?2 WHERE id = ?3",
                     params![email, next_rev, &id],
-                )
-                .map_err(map_sql)?;
-                tx.execute(
-                    "DELETE FROM team_grants WHERE membership_id = ?1",
-                    params![&id],
-                )
-                .map_err(map_sql)?;
-                insert_audit_tx(
-                    tx,
-                    &self.tenant_id,
-                    now,
-                    TeamAuditInput::allowed(user_id, Some(&id), None, "owner.set", Some(&id)),
                 )?;
-                return Ok((id, next_rev));
-            }
-            let id = format!("mem_{}", Uuid::new_v4().simple());
-            tx.execute(
-                "INSERT INTO team_members
-                 (id, tenant_id, user_id, account_created_ms, email, is_owner, status, revision, created_ms)
-                 VALUES (?1, ?2, ?3, ?4, ?5, 1, 'active', 1, ?6)",
-                params![&id, &self.tenant_id, user_id, account_created_ms, email, now],
-            )
-            .map_err(map_sql)?;
+                tx_exec(tx, "DELETE FROM team_grants WHERE membership_id = ?1", params![&id])?;
+                (id, next_rev)
+            } else {
+                let id = format!("mem_{}", Uuid::new_v4().simple());
+                tx_exec(
+                    tx,
+                    "INSERT INTO team_members
+                     (id, tenant_id, user_id, account_created_ms, email, is_owner, status, revision, created_ms)
+                     VALUES (?1, ?2, ?3, ?4, ?5, 1, 'active', 1, ?6)",
+                    params![&id, &self.tenant_id, user_id, account_created_ms, email, now],
+                )?;
+                (id, 1)
+            };
             insert_audit_tx(
                 tx,
                 &self.tenant_id,
                 now,
                 TeamAuditInput::allowed(user_id, Some(&id), None, "owner.set", Some(&id)),
             )?;
-            Ok((id, 1))
+            Ok((id, rev))
         })
     }
 
@@ -507,7 +484,7 @@ impl TeamStore {
         self.tx(|tx| {
             let owner_id =
                 Self::require_owner(tx, &self.tenant_id, owner_user_id, owner_created_ms)?;
-            ensure_private_dir(&root).map_err(|e| TeamAuthError::Internal(e.to_string()))?;
+            ensure_private_dir(&root, "team").map_err(|e| TeamAuthError::Internal(e.to_string()))?;
             tx.execute(
                 "INSERT INTO team_workspaces (id, tenant_id, label, created_by_member_id, created_ms)
                  VALUES (?1, ?2, ?3, ?4, ?5)",
@@ -560,6 +537,29 @@ impl TeamStore {
             .filter(|p| p.starts_with(&self.roots_dir))
     }
 
+    fn build_effective_grant(
+        &self,
+        membership_id: String,
+        member_revision: i64,
+        workspace_id: String,
+        workspace_label: String,
+        seat: TeamSeat,
+        grant_revision: i64,
+    ) -> EffectiveGrant {
+        let workspace_root = self
+            .workspace_root(&workspace_id)
+            .unwrap_or_else(|| self.roots_dir.join(&workspace_id));
+        EffectiveGrant {
+            membership_id,
+            member_revision,
+            workspace_id,
+            workspace_label,
+            workspace_root,
+            seat,
+            grant_revision,
+        }
+    }
+
     pub fn resolve_grant(
         &self,
         user_id: &str,
@@ -572,51 +572,40 @@ impl TeamStore {
             else {
                 return Ok(None);
             };
-            let Some(label) = tx
-                .query_row(
-                    "SELECT label FROM team_workspaces WHERE id = ?1 AND tenant_id = ?2",
-                    params![workspace_id, &self.tenant_id],
-                    |r| r.get::<_, String>(0),
-                )
-                .optional()
-                .map_err(map_sql)?
+            let Some(label) = tx_query_opt(
+                tx,
+                "SELECT label FROM team_workspaces WHERE id = ?1 AND tenant_id = ?2",
+                params![workspace_id, &self.tenant_id],
+                |r| r.get::<_, String>(0),
+            )?
             else {
                 return Ok(None);
             };
-            let workspace_root = self
-                .workspace_root(workspace_id)
-                .unwrap_or_else(|| self.roots_dir.join(workspace_id));
-            if is_owner {
-                return Ok(Some(EffectiveGrant {
-                    membership_id: member_id,
-                    member_revision: member_rev,
-                    workspace_id: workspace_id.to_owned(),
-                    workspace_label: label,
-                    workspace_root,
-                    seat: TeamSeat::Owner,
-                    grant_revision: member_rev,
-                }));
-            }
-            let Some((seat_raw, grant_rev)) = tx
-                .query_row(
+            let (seat, grant_rev) = if is_owner {
+                (TeamSeat::Owner, member_rev)
+            } else {
+                let Some((seat_raw, grant_rev)) = tx_query_opt(
+                    tx,
                     "SELECT seat, revision FROM team_grants WHERE membership_id = ?1 AND workspace_id = ?2",
                     params![&member_id, workspace_id],
                     |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)),
-                )
-                .optional()
-                .map_err(map_sql)?
-            else {
-                return Ok(None);
+                )?
+                else {
+                    return Ok(None);
+                };
+                let Some(seat) = TeamSeat::parse_grant(&seat_raw) else {
+                    return Ok(None);
+                };
+                (seat, grant_rev)
             };
-            Ok(TeamSeat::parse_grant(&seat_raw).map(|seat| EffectiveGrant {
-                membership_id: member_id,
-                member_revision: member_rev,
-                workspace_id: workspace_id.to_owned(),
-                workspace_label: label,
-                workspace_root,
+            Ok(Some(self.build_effective_grant(
+                member_id,
+                member_rev,
+                workspace_id.to_owned(),
+                label,
                 seat,
-                grant_revision: grant_rev,
-            }))
+                grant_rev,
+            )))
         })
     }
 
@@ -672,46 +661,37 @@ impl TeamStore {
                 return Ok(Vec::new());
             };
             if is_owner {
-                let mut stmt = tx
-                    .prepare(
-                        "SELECT id, label FROM team_workspaces WHERE tenant_id = ?1 ORDER BY created_ms ASC",
-                    )
-                    .map_err(map_sql)?;
-                let rows = stmt
-                    .query_map(params![&self.tenant_id], |r| {
-                        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                let rows = tx_query_all(
+                    tx,
+                    "SELECT id, label FROM team_workspaces WHERE tenant_id = ?1 ORDER BY created_ms ASC",
+                    params![&self.tenant_id],
+                    |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+                )?;
+                return Ok(rows
+                    .into_iter()
+                    .map(|(ws_id, label)| {
+                        self.build_effective_grant(
+                            member_id.clone(),
+                            member_rev,
+                            ws_id,
+                            label,
+                            TeamSeat::Owner,
+                            member_rev,
+                        )
                     })
-                    .map_err(map_sql)?;
-                return rows
-                    .map(|row| {
-                        let (ws_id, label) = row.map_err(map_sql)?;
-                        let workspace_root = self
-                            .workspace_root(&ws_id)
-                            .unwrap_or_else(|| self.roots_dir.join(&ws_id));
-                        Ok(EffectiveGrant {
-                            membership_id: member_id.clone(),
-                            member_revision: member_rev,
-                            workspace_id: ws_id,
-                            workspace_label: label,
-                            workspace_root,
-                            seat: TeamSeat::Owner,
-                            grant_revision: member_rev,
-                        })
-                    })
-                    .collect();
+                    .collect());
             }
             Ok(Self::member_grants(tx, &member_id)?
                 .into_iter()
-                .map(|g| EffectiveGrant {
-                    membership_id: member_id.clone(),
-                    member_revision: member_rev,
-                    workspace_root: self
-                        .workspace_root(&g.workspace_id)
-                        .unwrap_or_else(|| self.roots_dir.join(&g.workspace_id)),
-                    workspace_id: g.workspace_id,
-                    workspace_label: g.workspace_label,
-                    seat: g.seat,
-                    grant_revision: g.revision,
+                .map(|g| {
+                    self.build_effective_grant(
+                        member_id.clone(),
+                        member_rev,
+                        g.workspace_id,
+                        g.workspace_label,
+                        g.seat,
+                        g.revision,
+                    )
                 })
                 .collect())
         })

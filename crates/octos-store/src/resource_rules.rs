@@ -6,10 +6,13 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, pa
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
-    fs::OpenOptions,
     path::{Path, PathBuf},
 };
 use uuid::Uuid;
+
+use crate::private_file::{
+    open_private_sqlite, prepare_private_sqlite_file, verify_private_regular_file,
+};
 
 pub const FILE: &str = "resource-rules.sqlite";
 pub struct Rules(PathBuf);
@@ -184,19 +187,8 @@ impl Rules {
     pub fn existing(private_dir: &Path) -> Result<Option<Self>> {
         let path = private_dir.join(FILE);
         match path.symlink_metadata() {
-            Ok(meta) => {
-                ensure!(meta.is_file(), "expected regular approval database");
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    let parent = private_dir.symlink_metadata()?;
-                    ensure!(
-                        parent.is_dir()
-                            && (parent.permissions().mode() | meta.permissions().mode()) & 0o077
-                                == 0,
-                        "approval storage must be private"
-                    );
-                }
+            Ok(_) => {
+                verify_private_regular_file(&path, true, "approval storage")?;
                 Ok(Some(Self(path)))
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
@@ -205,34 +197,15 @@ impl Rules {
     }
 
     fn connect(&self, access: OpenFlags) -> Result<Connection> {
-        let db = Connection::open_with_flags(&self.0, access | OpenFlags::SQLITE_OPEN_NOFOLLOW)?;
-        db.busy_timeout(std::time::Duration::from_secs(3))?;
-        Ok(db)
+        open_private_sqlite(&self.0, access, 3)
     }
 
     /// Only mode activation initializes the server-owned database. Independent
     /// gateway and Web processes serialize changes via SQLite's writer lock.
     pub fn open(private_dir: &Path) -> Result<Self> {
         let path = private_dir.join(FILE);
-        let mut options = OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-            let meta = private_dir.symlink_metadata()?;
-            ensure!(
-                meta.is_dir() && meta.permissions().mode() & 0o077 == 0,
-                "approval directory must be private"
-            );
-            options.mode(0o600);
-        }
-        if let Err(e) = options.open(&path)
-            && e.kind() != std::io::ErrorKind::AlreadyExists
-        {
-            return Err(e.into());
-        }
-        let store = Self::existing(private_dir)?
-            .ok_or_else(|| eyre::eyre!("approval storage disappeared"))?;
+        prepare_private_sqlite_file(&path, true, "approval storage")?;
+        let store = Self(path);
         store
             .connect(OpenFlags::SQLITE_OPEN_READ_WRITE)?
             .execute_batch(

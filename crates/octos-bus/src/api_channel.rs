@@ -2340,11 +2340,16 @@ async fn handle_session_messages(
             let total_messages = session.messages.len();
             let history = session.get_history(fetch_count).to_vec();
             let base_seq = total_messages.saturating_sub(history.len());
-            let tool_names =
-                octos_core::transcript_projection::resolve_tool_names_positionally(&history);
+            // Resolve identities over the FULL session: the owning assistant
+            // tool_call may sit before the page window (#3498); a
+            // window-blind resolution would leave its tool rows raw.
+            let names_all = octos_core::transcript_projection::resolve_tool_names_positionally(
+                &session.messages,
+            );
+            let tool_names = &names_all[base_seq..];
             let messages: Vec<MessageInfo> = history
                 .iter()
-                .zip(&tool_names)
+                .zip(tool_names)
                 .enumerate()
                 .filter(|(seq, (_, _))| {
                     let absolute_seq = base_seq + *seq;

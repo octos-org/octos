@@ -101,22 +101,84 @@ pub struct WebSearchTool {
     serp_scrape: Option<bool>,
 }
 
-impl WebSearchTool {
-    fn build_client(timeout_secs: u64) -> Client {
-        Client::builder()
-            .timeout(Duration::from_secs(timeout_secs))
-            .connect_timeout(Duration::from_secs(10))
-            // Identifiable, never a disguised desktop browser (ADR 0002),
-            // including for the opt-in DuckDuckGo scrape.
-            .user_agent(octos_research::USER_AGENT)
-            .build()
-            .unwrap_or_else(|_| Client::new())
+fn accept_or_log_keyed(
+    provider: &str,
+    query: &str,
+    result: Result<ToolResult>,
+    prefix_empty_check: bool,
+    log_err: bool,
+) -> Option<Result<ToolResult>> {
+    match result {
+        Err(err) => {
+            if log_err {
+                warn!(provider, fallback_reason = "error", error = %err, "web_search rotation");
+            }
+            None
+        }
+        Ok(r) => {
+            let is_empty = if prefix_empty_check {
+                // Match the "no results" line at the start only: a query or snippet can
+                // contain the same words.
+                r.output.starts_with("No results found for:")
+            } else {
+                r.output.contains("No results found")
+            };
+            if r.success && !is_empty {
+                info!(provider, used_provider = provider, query = %query, "web_search");
+                return Some(Ok(r));
+            }
+            if is_quota_or_rate_limit_error(&r) {
+                let snippet = octos_core::truncated_utf8(&r.output, 120, "...");
+                warn!(provider, fallback_reason = "quota", error = %snippet, "web_search rotation");
+            } else if !r.success {
+                let snippet = octos_core::truncated_utf8(&r.output, 120, "...");
+                warn!(provider, fallback_reason = "error", error = %snippet, "web_search rotation");
+            } else {
+                info!(provider, fallback_reason = "empty", "web_search rotation");
+            }
+            None
+        }
     }
+}
 
+fn accept_or_log_serp(
+    provider: &str,
+    query: &str,
+    result: Result<ToolResult>,
+    fail_reason: &str,
+) -> Option<Result<ToolResult>> {
+    let Ok(r) = result else { return None };
+    if r.success && !r.output.contains("No results found") {
+        info!(provider, used_provider = provider, query = %query, "web_search");
+        return Some(Ok(r));
+    }
+    let snippet = octos_core::truncated_utf8(&r.output, 120, "...");
+    warn!(
+        provider,
+        fallback_reason = if r.success { "empty" } else { fail_reason },
+        error = %snippet,
+        "web_search rotation"
+    );
+    None
+}
+
+impl WebSearchTool {
     pub fn new() -> Self {
         Self {
-            client: Self::build_client(30),
-            research_client: Self::build_client(20),
+            client: Client::builder()
+                .timeout(Duration::from_secs(30))
+                .connect_timeout(Duration::from_secs(10))
+                // Identifiable, never a disguised desktop browser (ADR 0002),
+                // including for the opt-in DuckDuckGo scrape.
+                .user_agent(octos_research::USER_AGENT)
+                .build()
+                .unwrap_or_else(|_| Client::new()),
+            research_client: Client::builder()
+                .timeout(Duration::from_secs(20))
+                .connect_timeout(Duration::from_secs(10))
+                .user_agent(octos_research::USER_AGENT)
+                .build()
+                .unwrap_or_else(|_| Client::new()),
             config: None,
             provider_keys: HashMap::new(),
             metasearch: Arc::default(),
@@ -661,59 +723,34 @@ impl Tool for WebSearchTool {
         // 4. You.com (API key required)
         // 5. Keenable
         // 6. Perplexity Sonar (AI-synthesized, most expensive — fallback only)
-        // Then DuckDuckGo HTML and Bing CDP (see below).
-        //
+        // Then, only with OCTOS_ALLOW_SERP_SCRAPE=1: DuckDuckGo HTML, Bing CDP.
         // Tavily (AI-optimized search — best for recent/niche topics)
-        if let Some(api_key) = self.provider_key("tavily", "TAVILY_API_KEY")
-            && let Some(r) = accept_provider_result(
-                "tavily",
-                &input.query,
-                self.tavily_search(&input.query, count, &api_key).await,
-                false,
-                false,
-                "error",
-            )
-        {
-            return Ok(r);
+        if let Some(api_key) = self.provider_key("tavily", "TAVILY_API_KEY") {
+            let result = self.tavily_search(&input.query, count, &api_key).await;
+            if let Some(ok) = accept_or_log_keyed("tavily", &input.query, result, false, false) {
+                return ok;
+            }
         }
         // Exa (neural search — best for niche/recent topics)
-        if let Ok(api_key) = std::env::var("EXA_API_KEY")
-            && let Some(r) = accept_provider_result(
-                "exa",
-                &input.query,
-                self.exa_search(&input.query, count, &api_key).await,
-                false,
-                false,
-                "error",
-            )
-        {
-            return Ok(r);
+        if let Ok(api_key) = std::env::var("EXA_API_KEY") {
+            let result = self.exa_search(&input.query, count, &api_key).await;
+            if let Some(ok) = accept_or_log_keyed("exa", &input.query, result, false, false) {
+                return ok;
+            }
         }
         // Brave Search
-        if let Some(api_key) = self.provider_key("brave", "BRAVE_API_KEY")
-            && let Some(r) = accept_provider_result(
-                "brave",
-                &input.query,
-                self.brave_search(&input.query, count, &api_key).await,
-                false,
-                false,
-                "error",
-            )
-        {
-            return Ok(r);
+        if let Some(api_key) = self.provider_key("brave", "BRAVE_API_KEY") {
+            let result = self.brave_search(&input.query, count, &api_key).await;
+            if let Some(ok) = accept_or_log_keyed("brave", &input.query, result, false, false) {
+                return ok;
+            }
         }
         // You.com
-        if let Some(api_key) = self.provider_key("you", "YDC_API_KEY")
-            && let Some(r) = accept_provider_result(
-                "you.com",
-                &input.query,
-                self.you_search(&input.query, count, &api_key).await,
-                false,
-                false,
-                "error",
-            )
-        {
-            return Ok(r);
+        if let Some(api_key) = self.provider_key("you", "YDC_API_KEY") {
+            let result = self.you_search(&input.query, count, &api_key).await;
+            if let Some(ok) = accept_or_log_keyed("you.com", &input.query, result, false, false) {
+                return ok;
+            }
         }
         // Keenable
         // An empty `KEENABLE_API_KEY=` counts as unset. A bare-URL query is skipped: Keenable
@@ -722,16 +759,11 @@ impl Tool for WebSearchTool {
             .provider_key("keenable", "KEENABLE_API_KEY")
             .filter(|key| !key.trim().is_empty())
             .filter(|_| !octos_research::serp::is_bare_url_query(&input.query))
-            && let Some(r) = accept_provider_result(
-                "keenable",
-                &input.query,
-                self.keenable_search(&input.query, count, &api_key).await,
-                true,
-                true,
-                "error",
-            )
         {
-            return Ok(r);
+            let result = self.keenable_search(&input.query, count, &api_key).await;
+            if let Some(ok) = accept_or_log_keyed("keenable", &input.query, result, true, true) {
+                return ok;
+            }
         }
         // Perplexity Sonar as last resort (AI-synthesized, costs money).
         // M8.10-B: previously this branch returned UNCONDITIONALLY, so a quota
@@ -739,17 +771,12 @@ impl Tool for WebSearchTool {
         // problem B). Now we mirror the structure of every other provider:
         // success → return; quota → log + fall through to DDG fallback;
         // other failure → log + fall through.
-        if let Some(api_key) = self.provider_key("perplexity", "PERPLEXITY_API_KEY")
-            && let Some(r) = accept_provider_result(
-                "perplexity",
-                &input.query,
-                self.perplexity_search(&input.query, &api_key).await,
-                false,
-                false,
-                "error",
-            )
-        {
-            return Ok(r);
+        if let Some(api_key) = self.provider_key("perplexity", "PERPLEXITY_API_KEY") {
+            let result = self.perplexity_search(&input.query, &api_key).await;
+            if let Some(ok) = accept_or_log_keyed("perplexity", &input.query, result, false, false)
+            {
+                return ok;
+            }
         }
 
         // DuckDuckGo HTML results page: general web results, last resort
@@ -757,36 +784,26 @@ impl Tool for WebSearchTool {
         // without the metasearch: its own DuckDuckGo and Bing engines have
         // asked already, and one search never asks a results page twice.
         let legacy_serp = serp_scrape && !metasearch_on();
-        if legacy_serp
-            && let Some(r) = accept_provider_result(
-                "duckduckgo",
-                &input.query,
-                self.ddg_search(&input.query, count).await,
-                false,
-                false,
-                "error",
-            )
-        {
-            return Ok(r);
+        if legacy_serp {
+            let ddg_result = self.ddg_search(&input.query, count).await;
+            if let Some(ok) = accept_or_log_serp("duckduckgo", &input.query, ddg_result, "error") {
+                return ok;
+            }
         }
+
         // Headless-Chrome (CDP) Bing, after DuckDuckGo. Drives
         // Bing through the in-process headless browser. On a box with no
         // Chrome this is a fast, clean miss (see `browser_cdp_search`).
-        // Bound a touch above the per-action browser default headroom so
-        // launch + Bing nav fit, but a wedged Chrome can't block forever.
         #[cfg(feature = "browser")]
-        if legacy_serp
-            && let Some(r) = accept_provider_result(
-                "bing_cdp",
-                &input.query,
-                self.browser_cdp_search(&input.query, count, Duration::from_secs(45))
-                    .await,
-                false,
-                false,
-                "miss",
-            )
-        {
-            return Ok(r);
+        if legacy_serp {
+            // Bound a touch above the per-action browser default headroom so
+            // launch + Bing nav fit, but a wedged Chrome can't block forever.
+            let cdp = self
+                .browser_cdp_search(&input.query, count, Duration::from_secs(45))
+                .await;
+            if let Some(ok) = accept_or_log_serp("bing_cdp", &input.query, cdp, "miss") {
+                return ok;
+            }
         }
 
         // Every allowed provider was exhausted. Return an empty result that
@@ -1722,45 +1739,6 @@ fn results_output(query: &str, entries: impl Iterator<Item = String>) -> ToolRes
         return ToolResult::ok(format!("No results found for: {query}"));
     }
     ToolResult::ok(output)
-}
-
-fn accept_provider_result(
-    provider: &str,
-    query: &str,
-    result: Result<ToolResult>,
-    exact_empty_prefix: bool,
-    log_transport_err: bool,
-    fail_reason: &str,
-) -> Option<ToolResult> {
-    let r = match result {
-        Ok(r) => r,
-        Err(err) => {
-            if log_transport_err {
-                warn!(provider, fallback_reason = "error", error = %err, "web_search rotation");
-            }
-            return None;
-        }
-    };
-    // Match the "no results" line at the start only (`exact_empty_prefix`,
-    // Keenable): a query or snippet can contain the same words.
-    let is_empty = if exact_empty_prefix {
-        r.output.starts_with("No results found for:")
-    } else {
-        r.output.contains("No results found")
-    };
-    if r.success && !is_empty {
-        info!(provider, used_provider = provider, query = %query, "web_search");
-        return Some(r);
-    }
-    let snippet = octos_core::truncated_utf8(&r.output, 120, "...");
-    if is_quota_or_rate_limit_error(&r) {
-        warn!(provider, fallback_reason = "quota", error = %snippet, "web_search rotation");
-    } else if !r.success {
-        warn!(provider, fallback_reason = fail_reason, error = %snippet, "web_search rotation");
-    } else {
-        info!(provider, fallback_reason = "empty", "web_search rotation");
-    }
-    None
 }
 
 /// Formats Keenable hits like the other keyed providers. `description` is

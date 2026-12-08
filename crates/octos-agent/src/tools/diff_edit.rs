@@ -5,7 +5,6 @@ use std::path::PathBuf;
 use async_trait::async_trait;
 use eyre::{Result, WrapErr};
 use serde::Deserialize;
-use tracing::warn;
 
 use super::turn_write::{Source, TurnWriter};
 use super::{ConcurrencyClass, Tool, ToolContext, ToolResult};
@@ -178,30 +177,16 @@ impl Tool for DiffEditTool {
             return Ok(super::file_io_error(e, &input.path));
         }
 
-        // #1774: opt-in post-edit formatting. Runs BEFORE cache invalidation
-        // and the git snapshot so both observe the final on-disk content.
-        // Best-effort by contract — a formatter failure never fails the edit.
-        let format_note = if ctx.format_after_edit {
-            crate::format::post_edit_format_note(&path, &new_content).await
-        } else {
-            None
-        };
-
-        // M8.4: invalidate any stale cache entry — the file's contents and
-        // mtime just changed.
-        if let Some(cache) = ctx.file_state_cache.as_ref() {
-            cache.invalidate(&path);
-        }
-
-        if let Err(error) =
-            crate::workspace_git::snapshot_workspace_change(&self.base_dir, &path, "diff_edit")
-        {
-            warn!(
-                path = %input.path,
-                error = %error,
-                "workspace git snapshot failed after diff_edit"
-            );
-        }
+        let format_note = super::turn_write::finalize_file_write(
+            ctx,
+            &self.base_dir,
+            &path,
+            &input.path,
+            &new_content,
+            "diff_edit",
+            false,
+        )
+        .await;
 
         Ok(ToolResult {
             output: format!(

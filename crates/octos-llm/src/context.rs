@@ -36,6 +36,57 @@ pub(crate) fn provider_prefix(key: &str) -> &str {
     key.split_once('/').map(|(prefix, _)| prefix).unwrap_or(key)
 }
 
+pub(crate) fn claim_bare_alias(
+    bare_owner: &mut HashMap<String, (usize, String)>,
+    bare: &str,
+    key: &str,
+) -> bool {
+    let segments = key.matches('/').count();
+    // Lowercased only for the deterministic tie-break comparison; callers
+    // insert the full key itself into their map in whatever case they keep.
+    let key_lower = key.to_lowercase();
+    let take = match bare_owner.get(bare) {
+        None => true,
+        Some((owned_seg, owner_key)) => {
+            segments < *owned_seg
+                || (segments == *owned_seg
+                    && (provider_prefix(&key_lower), key_lower.as_str())
+                        < (provider_prefix(owner_key), owner_key.as_str()))
+        }
+    };
+    if take {
+        bare_owner.insert(bare.to_string(), (segments, key_lower));
+    }
+    take
+}
+
+pub(crate) fn lookup_catalog_entry<'a, V>(
+    map: &'a HashMap<String, V>,
+    model_id: &str,
+) -> Option<&'a V> {
+    let m = model_id.to_lowercase();
+    // Try exact match first, then substring match.
+    if let Some(entry) = map.get(&m) {
+        return Some(entry);
+    }
+    // Deterministic substring match, mirroring pricing.rs so both agree:
+    //   1. Among keys the model id CONTAINS (families the id extends), the
+    //      LONGEST (most specific) wins.
+    //   2. Otherwise, among keys that CONTAIN the model id, the SHORTEST is the
+    //      closest match.
+    // Ties break lexicographically so equal-length keys stay stable. Returning
+    // the first HashMap hit (as before) was nondeterministic across processes.
+    map.iter()
+        .filter(|(key, _)| m.contains(key.as_str()))
+        .max_by(|(a, _), (b, _)| a.len().cmp(&b.len()).then_with(|| b.cmp(a)))
+        .or_else(|| {
+            map.iter()
+                .filter(|(key, _)| key.contains(&m))
+                .min_by(|(a, _), (b, _)| a.len().cmp(&b.len()).then_with(|| a.cmp(b)))
+        })
+        .map(|(_, entry)| entry)
+}
+
 /// Build the runtime catalog lookup map from `(provider/model, ctx, max_out)`
 /// entries. Pure (touches no global state) so the alias-selection rules below
 /// are unit-testable without racing the shared `CATALOG`.
@@ -56,9 +107,8 @@ fn build_catalog_map(entries: &[(String, u64, u64)]) -> HashMap<String, CatalogM
     let mut bare_owner: HashMap<String, (usize, String)> = HashMap::new();
     for (key, ctx, max_out) in entries {
         // Store by full key ("dashscope/qwen3.5-plus") and by model name alone ("qwen3.5-plus")
-        let key_lower = key.to_lowercase();
         map.insert(
-            key_lower.clone(),
+            key.to_lowercase(),
             CatalogModel {
                 context_window: *ctx,
                 max_output: *max_out,
@@ -66,25 +116,14 @@ fn build_catalog_map(entries: &[(String, u64, u64)]) -> HashMap<String, CatalogM
         );
         if let Some(model) = key.split('/').next_back() {
             let bare = model.to_lowercase();
-            let segments = key.matches('/').count();
-            let take = match bare_owner.get(&bare) {
-                None => true,
-                Some((owned_seg, owner_key)) => {
-                    segments < *owned_seg
-                        || (segments == *owned_seg
-                            && (provider_prefix(&key_lower), key_lower.as_str())
-                                < (provider_prefix(owner_key), owner_key.as_str()))
-                }
-            };
-            if take {
+            if claim_bare_alias(&mut bare_owner, &bare, key) {
                 map.insert(
-                    bare.clone(),
+                    bare,
                     CatalogModel {
                         context_window: *ctx,
                         max_output: *max_out,
                     },
                 );
-                bare_owner.insert(bare, (segments, key_lower));
             }
         }
     }
@@ -101,29 +140,7 @@ fn catalog_lookup(model_id: &str) -> Option<(u64, u64)> {
 /// Pure catalog matcher over a supplied map (no global state), so the matching
 /// rules are unit-testable without racing the shared `CATALOG`.
 fn catalog_lookup_in(map: &HashMap<String, CatalogModel>, model_id: &str) -> Option<(u64, u64)> {
-    let m = model_id.to_lowercase();
-    // Try exact match first, then substring match.
-    if let Some(entry) = map.get(&m) {
-        return Some((entry.context_window, entry.max_output));
-    }
-    // Deterministic substring match, mirroring pricing.rs so both agree:
-    //   1. Among keys the model id CONTAINS (families the id extends), the
-    //      LONGEST (most specific) wins.
-    //   2. Otherwise, among keys that CONTAIN the model id, the SHORTEST is the
-    //      closest match.
-    // Ties break lexicographically so equal-length keys stay stable. Returning
-    // the first HashMap hit (as before) was nondeterministic across processes.
-    if let Some((_, entry)) = map
-        .iter()
-        .filter(|(key, _)| m.contains(key.as_str()))
-        .max_by(|(a, _), (b, _)| a.len().cmp(&b.len()).then_with(|| b.cmp(a)))
-    {
-        return Some((entry.context_window, entry.max_output));
-    }
-    map.iter()
-        .filter(|(key, _)| key.contains(&m))
-        .min_by(|(a, _), (b, _)| a.len().cmp(&b.len()).then_with(|| a.cmp(b)))
-        .map(|(_, entry)| (entry.context_window, entry.max_output))
+    lookup_catalog_entry(map, model_id).map(|entry| (entry.context_window, entry.max_output))
 }
 
 // ── Public API ────────────────────────────────────────────────

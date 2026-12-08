@@ -118,17 +118,18 @@ pub(crate) fn build_fleet_worker_registry(
     // allowlist. A pattern the fleet-side `validate()` already accepted must
     // compile here too; a mismatch fails the build (fail closed) rather than
     // silently dropping the fence.
-    let write_fence: Option<WritePathGrant> = match &grant.write_paths {
-        Some(paths) => {
+    let write_fence = grant
+        .write_paths
+        .as_ref()
+        .map(|paths| {
             let mut fence = WritePathGrant::new(paths, grant.create_only)
                 .map_err(|e| eyre!("fleet worker: invalid write grant: {e}"))?;
             if let Some(sink) = violation_sink.clone() {
                 fence = fence.with_violation_sink(sink);
             }
-            Some(fence)
-        }
-        None => None,
-    };
+            Ok::<_, eyre::Report>(fence)
+        })
+        .transpose()?;
 
     // P1-3-enforce (document, don't type-enforce): the API cannot police
     // sandbox quality, but a no-op sandbox leaves the shell's network reach and
@@ -202,13 +203,13 @@ pub(crate) fn build_fleet_worker_registry(
             "grep" => r.register(GrepTool::new(cwd).with_filesystem_scope(scope)),
             "list_dir" => r.register(ListDirTool::new(cwd).with_filesystem_scope(scope)),
             "cargo_fetch" => {
-                let mut tool = match grant.network.web_allowlist() {
-                    Some(hosts) => CargoFetchTool::new(cwd).with_host_allowlist(hosts.to_vec()),
-                    None => CargoFetchTool::new(cwd),
+                let mut tool = CargoFetchTool::new(cwd)
+                    .with_filesystem_scope(scope)
+                    .with_file_access(access)
+                    .with_registry_credentials(grant.cargo_registry_credentials);
+                if let Some(hosts) = grant.network.web_allowlist() {
+                    tool = tool.with_host_allowlist(hosts.to_vec());
                 }
-                .with_filesystem_scope(scope)
-                .with_file_access(access)
-                .with_registry_credentials(grant.cargo_registry_credentials);
                 if let Some(fence) = &write_fence {
                     tool = tool.with_write_grant(fence.clone());
                 }
@@ -220,10 +221,10 @@ pub(crate) fn build_fleet_worker_registry(
             // private-IP block still applies). These tools are the ONLY network
             // paths under `Hosts` (the shell has no raw egress there).
             "web_fetch" => {
-                let tool = match grant.network.web_allowlist() {
-                    Some(hosts) => WebFetchTool::new().with_host_allowlist(hosts.to_vec()),
-                    None => WebFetchTool::new(),
-                };
+                let mut tool = WebFetchTool::new();
+                if let Some(hosts) = grant.network.web_allowlist() {
+                    tool = tool.with_host_allowlist(hosts.to_vec());
+                }
                 r.register(tool);
             }
             // `web_search` targets fixed search-PROVIDER endpoints (not arbitrary

@@ -348,19 +348,13 @@ impl ProviderMetrics {
     }
 
     fn snapshot(&self) -> MetricsSnapshot {
-        let s = self.success_count.load(Ordering::Relaxed);
-        let f = self.failure_count.load(Ordering::Relaxed);
         MetricsSnapshot {
             latency_ema_ms: self.latency_ema_us.load(Ordering::Relaxed) as f64 / 1000.0,
             p95_latency_ms: self.p95_latency_us.load(Ordering::Relaxed) as f64 / 1000.0,
-            success_count: s,
-            failure_count: f,
+            success_count: self.success_count.load(Ordering::Relaxed),
+            failure_count: self.failure_count.load(Ordering::Relaxed),
             consecutive_failures: self.consecutive_failures.load(Ordering::Relaxed),
-            error_rate: if s + f == 0 {
-                0.0
-            } else {
-                f as f64 / (s + f) as f64
-            },
+            error_rate: self.error_rate(),
         }
     }
 }
@@ -646,6 +640,24 @@ struct AdaptiveSlot {
     max_output: AtomicU64,
 }
 
+impl AdaptiveSlot {
+    fn key(&self) -> String {
+        format!(
+            "{}/{}",
+            self.provider.provider_name(),
+            self.provider.model_id()
+        )
+    }
+
+    fn effective_cost(&self) -> f64 {
+        if self.cost_per_m > 0.0 {
+            self.cost_per_m
+        } else {
+            f64::from_bits(self.cost_in.load(Ordering::Relaxed))
+        }
+    }
+}
+
 /// Adaptive routing mode — mutually exclusive strategies.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -725,7 +737,7 @@ pub struct FailoverEvent {
 }
 
 /// Wave4-A: per-task context the API layer pushes BEFORE calling
-/// `provider.chat()`. Read inside `AdaptiveRouter::publish_failover` to
+/// `provider.chat()`. Read inside [`publish_failover_event`] to
 /// stamp the originating session onto every emitted `FailoverEvent`.
 ///
 /// Subscribers filter on this so a session B subscriber doesn't surface
@@ -741,6 +753,37 @@ tokio::task_local! {
     /// Wave4-A: see [`RouterContext`]. Default `RouterContext::default()`
     /// when no scope wraps the chat() call (test paths, CLI smoke).
     pub static ROUTER_CONTEXT: RouterContext;
+}
+
+/// Process-wide failover bus: every lane switch — `AdaptiveRouter` or the
+/// static `ProviderChain` — is published here, stamped with the originating
+/// session from [`ROUTER_CONTEXT`]; subscribers keep only their own session.
+static FAILOVER_BUS: std::sync::LazyLock<tokio::sync::broadcast::Sender<FailoverEvent>> =
+    std::sync::LazyLock::new(|| tokio::sync::broadcast::channel(256).0);
+
+/// Subscribe to every lane switch in this process (see [`FAILOVER_BUS`]).
+pub fn subscribe_failover_events() -> tokio::sync::broadcast::Receiver<FailoverEvent> {
+    FAILOVER_BUS.subscribe()
+}
+
+/// Publish a lane switch; no subscribers is not an error.
+pub(crate) fn publish_failover_event(
+    from_provider: &str,
+    to_provider: &str,
+    reason: &str,
+    elapsed_ms: u64,
+) {
+    let (originating_session_id, originating_turn_id) = ROUTER_CONTEXT
+        .try_with(|ctx| (ctx.session_id.clone(), ctx.turn_id.clone()))
+        .unwrap_or_default();
+    let _ = FAILOVER_BUS.send(FailoverEvent {
+        from_provider: from_provider.to_string(),
+        to_provider: to_provider.to_string(),
+        reason: reason.to_string(),
+        elapsed_ms,
+        originating_session_id,
+        originating_turn_id,
+    });
 }
 
 /// #2143 turn-pinning: ONE provider selection carried through a whole turn.
@@ -878,14 +921,6 @@ pub struct AdaptiveRouter {
     /// Id of the credential currently in use per slot. Updated at acquire
     /// time so failure notifications can identify the right credential.
     current_credential_ids: Mutex<Vec<Option<String>>>,
-    /// Wave4-A: lock-free broadcast channel for failover events. Senders
-    /// publish into it from the `chat()` / `chat_stream()` failover loops;
-    /// API-layer subscribers consume in a separate tokio task. The channel
-    /// drops the oldest event under back-pressure (per
-    /// `tokio::sync::broadcast` semantics) so a slow subscriber can NEVER
-    /// stall the router's hot path. A capacity of 64 absorbs short bursts
-    /// without forcing immediate drops.
-    failover_tx: tokio::sync::broadcast::Sender<FailoverEvent>,
     /// Tuning for the latency-driven auto-escalation state machine. Cloned
     /// per-`record_turn_latency` call so threshold tweaks at runtime are
     /// rare — the cost is one Mutex acquire we'd already have to take.
@@ -942,7 +977,6 @@ impl AdaptiveRouter {
         // dropping the oldest event. Slow subscribers fall behind and
         // observe a `RecvError::Lagged` — they MUST NOT stall the
         // router's hot path.
-        let (failover_tx, _) = tokio::sync::broadcast::channel(64);
         Self {
             slots,
             config,
@@ -961,21 +995,10 @@ impl AdaptiveRouter {
             qos_history: RwLock::new(None),
             credential_pools: RwLock::new(vec![None; slot_count]),
             current_credential_ids: Mutex::new(vec![None; slot_count]),
-            failover_tx,
             auto_escalation_config: RwLock::new(AutoEscalationConfig::default()),
             auto_escalation_state: Mutex::new(HashMap::new()),
             auto_escalation_callback: RwLock::new(None),
         }
-    }
-
-    /// Wave4-A: subscribe to failover events. The subscriber receives a
-    /// `FailoverEvent` each time the router crosses a lane in
-    /// `chat()` / `chat_stream()`. The channel is `broadcast`-based, so
-    /// every active subscriber gets every event; slow consumers may
-    /// observe `RecvError::Lagged(n)` and MUST handle it (skip to head
-    /// of channel; consider re-reading `adaptive_status()` to recover).
-    pub fn subscribe_failover(&self) -> tokio::sync::broadcast::Receiver<FailoverEvent> {
-        self.failover_tx.subscribe()
     }
 
     pub fn set_qos_history_recorder(&self, recorder: Arc<dyn QosHistoryRecorder>) {
@@ -1008,35 +1031,6 @@ impl AdaptiveRouter {
         });
     }
 
-    /// Wave4-A: publish a `FailoverEvent` (internal). `send` returns
-    /// `Ok(receiver_count)` or `Err` when there are zero active
-    /// subscribers — both outcomes are non-fatal for the router, so we
-    /// ignore the result entirely.
-    ///
-    /// Reads [`ROUTER_CONTEXT`] (Codex P1): if the caller's task-local
-    /// scope provides a `RouterContext`, stamps its `session_id` /
-    /// `turn_id` onto the event so subscribers can filter to the
-    /// originating session. Falls back to `None` outside such scopes
-    /// (test paths / CLI smoke).
-    fn publish_failover(
-        &self,
-        from_provider: &str,
-        to_provider: &str,
-        reason: &str,
-        elapsed_ms: u64,
-    ) {
-        let (originating_session_id, originating_turn_id) = ROUTER_CONTEXT
-            .try_with(|ctx| (ctx.session_id.clone(), ctx.turn_id.clone()))
-            .unwrap_or_default();
-        let _ = self.failover_tx.send(FailoverEvent {
-            from_provider: from_provider.to_string(),
-            to_provider: to_provider.to_string(),
-            reason: reason.to_string(),
-            elapsed_ms,
-            originating_session_id,
-            originating_turn_id,
-        });
-    }
     /// Wave4-A: snapshot per-lane scores keyed by
     /// `"<provider_name>/<model_id>"`. Returned as a `BTreeMap` so the
     /// caller can hand it straight to the UI protocol layer without
@@ -1044,12 +1038,7 @@ impl AdaptiveRouter {
     pub fn lane_scores(&self) -> std::collections::BTreeMap<String, f64> {
         self.slots
             .iter()
-            .map(|s| {
-                (
-                    format!("{}/{}", s.provider.provider_name(), s.provider.model_id()),
-                    self.score(s),
-                )
-            })
+            .map(|s| (s.key(), self.score(s)))
             .collect()
     }
 
@@ -1065,13 +1054,12 @@ impl AdaptiveRouter {
         self.slots
             .iter()
             .map(|s| {
-                let key = format!("{}/{}", s.provider.provider_name(), s.provider.model_id());
                 let state = if s.metrics.is_circuit_open(self.config.failure_threshold) {
                     "open"
                 } else {
                     "closed"
                 };
-                (key, state.to_string())
+                (s.key(), state.to_string())
             })
             .collect()
     }
@@ -1082,14 +1070,10 @@ impl AdaptiveRouter {
     /// when `last_selected` is out of range (cold-start race).
     pub fn current_lane_key(&self) -> String {
         let idx = self.last_selected.load(Ordering::Relaxed) as usize;
-        match self.slots.get(idx) {
-            Some(slot) => format!(
-                "{}/{}",
-                slot.provider.provider_name(),
-                slot.provider.model_id()
-            ),
-            None => "unknown".to_string(),
-        }
+        self.slots
+            .get(idx)
+            .map(AdaptiveSlot::key)
+            .unwrap_or_else(|| "unknown".to_string())
     }
 
     /// Attach a credential pool to slot `idx`. The router forwards 429 and
@@ -1536,71 +1520,54 @@ impl AdaptiveRouter {
                 // This prevents runtime metrics from zeroing out seeded baselines.
                 let weight = (total as f64 / 20.0).min(0.5);
 
+                let live_or = |live: f64, base: f64| if live > 0.0 { live } else { base };
                 let live_stab = if total > 0 {
                     snap.success_count as f64 / total as f64
                 } else {
                     baseline_stab // no observations → preserve baseline unchanged
                 };
-                let live_avg = if snap.latency_ema_ms > 0.0 {
-                    snap.latency_ema_ms
-                } else {
-                    baseline_avg
+                let blend = |base: f64, live: f64| base * (1.0 - weight) + live * weight;
+                let nz_f64 = |a: f64, b: &AtomicU64| {
+                    if a > 0.0 {
+                        a
+                    } else {
+                        f64::from_bits(b.load(Ordering::Relaxed))
+                    }
                 };
-                let live_p95 = if snap.p95_latency_ms > 0.0 {
-                    snap.p95_latency_ms
-                } else {
-                    baseline_p95
+                let nz_u64 = |a: &AtomicU64, fallback: u64| {
+                    let v = a.load(Ordering::Relaxed);
+                    if v > 0 { v } else { fallback }
                 };
 
                 // Blend: baseline anchors the score, runtime nudges it
-                let stability = baseline_stab * (1.0 - weight) + live_stab * weight;
-                let tool_avg_ms = (baseline_avg * (1.0 - weight) + live_avg * weight) as u64;
-                let p95_ms = (baseline_p95 * (1.0 - weight) + live_p95 * weight) as u64;
-
                 ModelCatalogEntry {
-                    provider: format!("{}/{}", s.provider.provider_name(), s.provider.model_id()),
+                    provider: s.key(),
                     model_type: ModelType::from_u8(s.model_type.load(Ordering::Relaxed)),
                     // A live QoS row describes observed behaviour, never which
                     // model a family defaults to — that fact belongs only to
                     // the canonical catalog.
                     is_family_default: false,
-                    stability,
-                    tool_avg_ms,
-                    p95_ms,
+                    stability: blend(baseline_stab, live_stab),
+                    tool_avg_ms: blend(baseline_avg, live_or(snap.latency_ema_ms, baseline_avg))
+                        as u64,
+                    p95_ms: blend(baseline_p95, live_or(snap.p95_latency_ms, baseline_p95)) as u64,
                     score: self.score(s),
-                    cost_in: {
-                        let runtime = f64::from_bits(s.cost_in.load(Ordering::Relaxed));
-                        let seeded = f64::from_bits(s.seeded_cost_in.load(Ordering::Relaxed));
-                        if runtime > 0.0 { runtime } else { seeded }
-                    },
-                    cost_out: {
-                        let runtime = s.cost_per_m;
-                        let seeded = f64::from_bits(s.seeded_cost_out.load(Ordering::Relaxed));
-                        if runtime > 0.0 { runtime } else { seeded }
-                    },
-                    ds_output: {
-                        let runtime = s.ds_output.load(Ordering::Relaxed);
-                        let seeded = s.seeded_ds_output.load(Ordering::Relaxed);
-                        if runtime > 0 { runtime } else { seeded }
-                    },
-                    context_window: {
-                        let v = s.context_window.load(Ordering::Relaxed);
-                        if v > 0 {
-                            v
-                        } else {
-                            u64::from(s.provider.context_window())
-                        }
-                    },
-                    max_output: {
-                        let v = s.max_output.load(Ordering::Relaxed);
-                        if v > 0 {
-                            v
-                        } else {
-                            s.provider
-                                .resolved_output_limits()
-                                .map_or(0, |(_, output)| u64::from(output))
-                        }
-                    },
+                    cost_in: nz_f64(
+                        f64::from_bits(s.cost_in.load(Ordering::Relaxed)),
+                        &s.seeded_cost_in,
+                    ),
+                    cost_out: nz_f64(s.cost_per_m, &s.seeded_cost_out),
+                    ds_output: nz_u64(&s.ds_output, s.seeded_ds_output.load(Ordering::Relaxed)),
+                    context_window: nz_u64(
+                        &s.context_window,
+                        u64::from(s.provider.context_window()),
+                    ),
+                    max_output: nz_u64(
+                        &s.max_output,
+                        s.provider
+                            .resolved_output_limits()
+                            .map_or(0, |(_, output)| u64::from(output)),
+                    ),
                 }
             })
             .collect();
@@ -1649,24 +1616,14 @@ impl AdaptiveRouter {
             return 0.0;
         }
         // Use cost_per_m if set, otherwise fall back to catalog cost_in
-        let slot_cost = if slot.cost_per_m > 0.0 {
-            slot.cost_per_m
-        } else {
-            f64::from_bits(slot.cost_in.load(Ordering::Relaxed))
-        };
+        let slot_cost = slot.effective_cost();
         if slot_cost <= 0.0 {
             return 0.5; // unknown cost — neutral score
         }
         let max_cost = self
             .slots
             .iter()
-            .map(|s| {
-                if s.cost_per_m > 0.0 {
-                    s.cost_per_m
-                } else {
-                    f64::from_bits(s.cost_in.load(Ordering::Relaxed))
-                }
-            })
+            .map(AdaptiveSlot::effective_cost)
             .fold(0.0_f64, f64::max);
         if max_cost > 0.0 {
             slot_cost / max_cost
@@ -1837,6 +1794,73 @@ impl AdaptiveRouter {
         Some(matched)
     }
 
+    /// Build the score-ordered candidate list, skipping `exclude` (the
+    /// primary slot that already errored, on failover) and circuit-broken
+    /// slots. RFC-3 (#1292) preference: when `lane_eligible` is `Some(_)`,
+    /// only slots in that set are considered. If that lane-filtered set is
+    /// empty (every candidate was either the primary or circuit-broken),
+    /// the function silently falls back to the full slot list so the
+    /// router doesn't starve on transient lane outages.
+    ///
+    /// Shared between `chat()` and `chat_stream()` (through
+    /// `dispatch_with_failover`) and the deterministic selector, so all
+    /// code paths retain consistent failover behavior under lane filtering.
+    fn scored_candidates(
+        &self,
+        exclude: Option<usize>,
+        lane_eligible: Option<&[usize]>,
+    ) -> Vec<(usize, f64)> {
+        let collect = |filter_lane: Option<&[usize]>| -> Vec<(usize, f64)> {
+            self.slots
+                .iter()
+                .enumerate()
+                .filter(|(i, s)| {
+                    exclude != Some(*i)
+                        && !s.metrics.is_circuit_open(self.config.failure_threshold)
+                        && filter_lane.is_none_or(|eligible| eligible.contains(i))
+                })
+                .map(|(i, s)| (i, self.score(s)))
+                .collect()
+        };
+        let mut scored = collect(lane_eligible);
+        // RFC-3 fall-through: if the lane filter excluded every
+        // remaining slot, redo without the lane filter so the router
+        // doesn't starve under transient lane outages.
+        // On failover the starting slot has already errored, so the
+        // surviving candidates come from outside the lane.
+        if scored.is_empty() && lane_eligible.is_some() {
+            scored = collect(None);
+        }
+        scored.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
+        scored
+    }
+
+    fn pick_first_healthy(
+        &self,
+        indices: impl IntoIterator<Item = usize>,
+        reason: &str,
+    ) -> Option<usize> {
+        for i in indices {
+            let slot = &self.slots[i];
+            if !slot.metrics.is_circuit_open(self.config.failure_threshold) {
+                let prev = self.last_selected.swap(i as u32, Ordering::Relaxed);
+                if prev != i as u32 {
+                    info!(
+                        from = self
+                            .slots
+                            .get(prev as usize)
+                            .map(|s| s.provider.provider_name())
+                            .unwrap_or("?"),
+                        to = slot.provider.provider_name(),
+                        "{reason}"
+                    );
+                }
+                return Some(i);
+            }
+        }
+        None
+    }
+
     /// The DETERMINISTIC selection — everything `select_provider` does
     /// except the stochastic probe redirect (#2135 round-7 P1: the
     /// identity/readiness accessors need the same mode/lane rules and the
@@ -1867,44 +1891,21 @@ impl AdaptiveRouter {
             // priority order. The first non-circuit-broken match
             // wins. Falls through to the full slot list if every
             // lane candidate has a circuit-open breaker.
-            if let Some(ref eligible) = lane_eligible {
-                for &i in eligible {
-                    let slot = &self.slots[i];
-                    if !slot.metrics.is_circuit_open(self.config.failure_threshold) {
-                        let prev = self.last_selected.swap(i as u32, Ordering::Relaxed);
-                        if prev != i as u32 {
-                            info!(
-                                from = self
-                                    .slots
-                                    .get(prev as usize)
-                                    .map(|s| s.provider.provider_name())
-                                    .unwrap_or("?"),
-                                to = slot.provider.provider_name(),
-                                "provider failover (lane filter, lane changing disabled)"
-                            );
-                        }
-                        return i;
-                    }
-                }
-                // All lane candidates circuit-broken → fall through
-                // to the wider priority walk below.
+            if let Some(ref eligible) = lane_eligible
+                && let Some(i) = self.pick_first_healthy(
+                    eligible.iter().copied(),
+                    "provider failover (lane filter, lane changing disabled)",
+                )
+            {
+                return i;
             }
-            for (i, slot) in self.slots.iter().enumerate() {
-                if !slot.metrics.is_circuit_open(self.config.failure_threshold) {
-                    let prev = self.last_selected.swap(i as u32, Ordering::Relaxed);
-                    if prev != i as u32 {
-                        info!(
-                            from = self
-                                .slots
-                                .get(prev as usize)
-                                .map(|s| s.provider.provider_name())
-                                .unwrap_or("?"),
-                            to = slot.provider.provider_name(),
-                            "provider failover (circuit breaker, lane changing disabled)"
-                        );
-                    }
-                    return i;
-                }
+            // All lane candidates circuit-broken → fall through
+            // to the wider priority walk below.
+            if let Some(i) = self.pick_first_healthy(
+                0..self.slots.len(),
+                "provider failover (circuit breaker, lane changing disabled)",
+            ) {
+                return i;
             }
             // All circuit-broken — fall through to least-failed logic below
         }
@@ -1913,34 +1914,7 @@ impl AdaptiveRouter {
         // filter is active and at least one matching slot is up, the
         // scoring set is restricted to those slots. When the filter
         // produces zero usable slots we fall back to the full chain.
-        let mut scored: Vec<(usize, f64)> = self
-            .slots
-            .iter()
-            .enumerate()
-            .filter(|(i, s)| {
-                if !s.metrics.is_circuit_open(self.config.failure_threshold) {
-                    match lane_eligible {
-                        Some(ref eligible) => eligible.contains(i),
-                        None => true,
-                    }
-                } else {
-                    false
-                }
-            })
-            .map(|(i, s)| (i, self.score(s)))
-            .collect();
-        // RFC-3 fall-through: if the lane filter excluded every
-        // remaining slot, redo without the lane filter so the router
-        // doesn't starve under transient lane outages.
-        if scored.is_empty() && lane_eligible.is_some() {
-            scored = self
-                .slots
-                .iter()
-                .enumerate()
-                .filter(|(_, s)| !s.metrics.is_circuit_open(self.config.failure_threshold))
-                .map(|(i, s)| (i, self.score(s)))
-                .collect();
-        }
+        let scored = self.scored_candidates(None, lane_eligible.as_deref());
 
         // If all circuit-broken, pick least-failed
         if scored.is_empty() {
@@ -1959,7 +1933,6 @@ impl AdaptiveRouter {
             return best;
         }
 
-        scored.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
         let best_idx = scored[0].0;
 
         // Detect lane change. (This now runs before any probe redirect in
@@ -2248,15 +2221,12 @@ impl AdaptiveRouter {
         }
     }
 
-    /// Try a request on a specific provider, returning result and latency.
-    async fn try_chat(
+    async fn prepare_route_messages<'a>(
         &self,
         idx: usize,
-        messages: &[Message],
+        messages: &'a [Message],
         tools: &[ToolSpec],
-        config: &ChatConfig,
-        kind: QosAttemptKind,
-    ) -> Result<ChatResponse> {
+    ) -> Result<std::borrow::Cow<'a, [Message]>> {
         // #2135 round-8 P1: every adaptive dispatch — primary selection,
         // stochastic probe, hedge racer, failover candidate — funnels
         // through here, so this is the ONE place the route-fit guard
@@ -2266,14 +2236,12 @@ impl AdaptiveRouter {
         // other error and moves to a lane that fits.
         // #2143 part 2: fit-or-refit-or-skip. When the request doesn't fit this
         // route, try a per-route re-compaction before giving up on the lane.
-        let decision =
-            crate::context::decide_route(&self.slots[idx].provider, messages, tools).await;
-        let send_messages: &[Message] = match &decision {
-            crate::context::RouteDecision::Fits => messages,
-            crate::context::RouteDecision::Refit(refit) => refit,
+        match crate::context::decide_route(&self.slots[idx].provider, messages, tools).await {
+            crate::context::RouteDecision::Fits => Ok(std::borrow::Cow::Borrowed(messages)),
+            crate::context::RouteDecision::Refit(refit) => Ok(std::borrow::Cow::Owned(refit)),
             crate::context::RouteDecision::Skip => {
                 let limit = self.slots[idx].provider.context_window();
-                return Err(LlmError::new(
+                Err(LlmError::new(
                     LlmErrorKind::ContextOverflow {
                         limit: Some(limit),
                         used: None,
@@ -2283,25 +2251,41 @@ impl AdaptiveRouter {
                         self.slots[idx].provider.provider_name(),
                     ),
                 )
-                .into());
+                .into())
             }
-        };
+        }
+    }
+
+    fn record_slot_success(&self, idx: usize, elapsed_us: u64) {
+        self.last_selected.store(idx as u32, Ordering::Relaxed);
+        if let Some(pin) = current_turn_pin() {
+            pin.set_served(idx);
+        }
+        self.slots[idx]
+            .metrics
+            .record_success_with_alpha(elapsed_us, self.config.ema_alpha);
+    }
+
+    /// Try a request on a specific provider, returning result and latency.
+    async fn try_chat(
+        &self,
+        idx: usize,
+        messages: &[Message],
+        tools: &[ToolSpec],
+        config: &ChatConfig,
+        kind: QosAttemptKind,
+    ) -> Result<ChatResponse> {
+        let send_messages = self.prepare_route_messages(idx, messages, tools).await?;
         let start = Instant::now();
         let result = self.slots[idx]
             .provider
-            .chat(send_messages, tools, config)
+            .chat(&send_messages, tools, config)
             .await;
         let elapsed_us = start.elapsed().as_micros() as u64;
 
         match &result {
             Ok(resp) => {
-                self.last_selected.store(idx as u32, Ordering::Relaxed);
-                if let Some(pin) = current_turn_pin() {
-                    pin.set_served(idx);
-                }
-                self.slots[idx]
-                    .metrics
-                    .record_success_with_alpha(elapsed_us, self.config.ema_alpha);
+                self.record_slot_success(idx, elapsed_us);
                 self.slots[idx].metrics.record_throughput(
                     resp.usage.output_tokens,
                     elapsed_us,
@@ -2358,11 +2342,8 @@ impl AdaptiveRouter {
             || text.contains("authentication")
             || text.contains("unauthorized");
         let is_rate_limit = text.contains("429") || text.contains("rate limit");
-        if is_auth {
-            self.notify_credential_failure(idx, true, None, ErrorId::fresh())
-                .await;
-        } else if is_rate_limit {
-            self.notify_credential_failure(idx, false, None, ErrorId::fresh())
+        if is_auth || is_rate_limit {
+            self.notify_credential_failure(idx, is_auth, None, ErrorId::fresh())
                 .await;
         }
     }
@@ -2376,51 +2357,20 @@ impl AdaptiveRouter {
         config: &ChatConfig,
         kind: QosAttemptKind,
     ) -> Result<ChatStream> {
-        // #2135 round-8 P1: every adaptive dispatch — primary selection,
-        // stochastic probe, hedge racer, failover candidate — funnels
-        // through here, so this is the ONE place the route-fit guard
-        // covers them all. An unfit route errors WITHOUT touching the
-        // slot's metrics (not the provider's fault; the circuit breaker
-        // must not open over prompt size) — failover treats it like any
-        // other error and moves to a lane that fits.
-        // #2143 part 2: fit-or-refit-or-skip (see try_chat).
-        let decision =
-            crate::context::decide_route(&self.slots[idx].provider, messages, tools).await;
-        let send_messages: &[Message] = match &decision {
-            crate::context::RouteDecision::Fits => messages,
-            crate::context::RouteDecision::Refit(refit) => refit,
-            crate::context::RouteDecision::Skip => {
-                let limit = self.slots[idx].provider.context_window();
-                return Err(LlmError::new(
-                    LlmErrorKind::ContextOverflow {
-                        limit: Some(limit),
-                        used: None,
-                    },
-                    format!(
-                        "route {} skipped: request does not fit its context window ({limit} tokens)",
-                        self.slots[idx].provider.provider_name(),
-                    ),
-                )
-                .into());
-            }
-        };
+        // #2135 round-8 P1 / #2143 part 2: the same route-fit guard
+        // (fit-or-refit-or-skip) as try_chat — see prepare_route_messages.
+        let send_messages = self.prepare_route_messages(idx, messages, tools).await?;
         let start = Instant::now();
         let result = self.slots[idx]
             .provider
-            .chat_stream(send_messages, tools, config)
+            .chat_stream(&send_messages, tools, config)
             .await;
         let elapsed_us = start.elapsed().as_micros() as u64;
 
         match &result {
             Ok(_) => {
-                self.last_selected.store(idx as u32, Ordering::Relaxed);
-                if let Some(pin) = current_turn_pin() {
-                    pin.set_served(idx);
-                }
                 // For streaming, we only measure time-to-first-byte (stream init)
-                self.slots[idx]
-                    .metrics
-                    .record_success_with_alpha(elapsed_us, self.config.ema_alpha);
+                self.record_slot_success(idx, elapsed_us);
             }
             Err(e) => {
                 self.slots[idx].metrics.record_failure();
@@ -2430,6 +2380,117 @@ impl AdaptiveRouter {
 
         self.record_qos_attempt(idx, kind, elapsed_us, result.is_ok());
         result.map(|stream| self.stream_with_provider_index(idx, stream))
+    }
+
+    async fn dispatch_with_failover<T, F, Fut>(
+        &self,
+        start_idx: usize,
+        fail_fast: bool,
+        reason_prefix: &str,
+        failover_log: &str,
+        mut attempt: F,
+    ) -> Result<T>
+    where
+        F: FnMut(usize, QosAttemptKind) -> Fut,
+        Fut: std::future::Future<Output = Result<T>>,
+    {
+        // Wave4-A: track wall time from the first attempt so the failover
+        // event's `elapsed_ms` reflects the user-visible latency before
+        // the lane change, not just the time spent in the failover loop.
+        let failover_started = Instant::now();
+        let err = match attempt(start_idx, QosAttemptKind::Initial).await {
+            Ok(value) => return Ok(value),
+            Err(e) => e,
+        };
+        let mut failures = vec![LaneFailure::capture(
+            self.slots[start_idx].provider.as_ref(),
+            &err,
+        )];
+        let failover_worthy = RetryProvider::should_failover(&err);
+        if self.slots.len() == 1 || fail_fast || !failover_worthy {
+            let outcome = if fail_fast {
+                LANE_FAILED_FAIL_FAST
+            } else if !failover_worthy {
+                LANE_FAILED_NOT_FAILOVER_WORTHY
+            } else {
+                LANES_EXHAUSTED
+            };
+            return Err(attribute_lane_failures(err, outcome, &failures));
+        }
+
+        warn!(
+            provider = self.slots[start_idx].provider.provider_name(),
+            error = %err,
+            "{failover_log}"
+        );
+
+        // Failover: try remaining providers in score order.
+        // RFC-3 (#1292): when a lane filter is active, prefer
+        // the lane's remaining candidates. If every lane
+        // candidate is exhausted or excluded, fall back to the
+        // full unfiltered set so the router never starves.
+        let lane_eligible = self.lane_filtered_slot_indices();
+        let scored = self.scored_candidates(Some(start_idx), lane_eligible.as_deref());
+        let from_key = self.slots[start_idx].key();
+
+        let mut last_error = err;
+        for (idx, _) in scored {
+            self.emit_status(format!(
+                "Switching to {}...",
+                self.slots[idx].provider.provider_name()
+            ));
+            // Wave4-A: publish per-attempt failover events. We
+            // emit BEFORE the retry so a client can render the
+            // transition even if the retry never succeeds.
+            let to_key = self.slots[idx].key();
+            publish_failover_event(
+                &from_key,
+                &to_key,
+                &format!("{reason_prefix}: {last_error}"),
+                failover_started
+                    .elapsed()
+                    .as_millis()
+                    .min(u128::from(u64::MAX)) as u64,
+            );
+            match attempt(idx, QosAttemptKind::Retry).await {
+                Ok(value) => return Ok(value),
+                Err(e) => {
+                    warn!(
+                        provider = self.slots[idx].provider.provider_name(),
+                        error = %e,
+                        "adaptive router failover also failed"
+                    );
+                    failures.push(LaneFailure::capture(self.slots[idx].provider.as_ref(), &e));
+                    if !RetryProvider::should_failover(&e) {
+                        return Err(attribute_lane_failures(
+                            e,
+                            LANE_FAILED_NOT_FAILOVER_WORTHY,
+                            &failures,
+                        ));
+                    }
+                    last_error = e;
+                }
+            }
+        }
+        Err(attribute_lane_failures(
+            last_error,
+            LANES_EXHAUSTED,
+            &failures,
+        ))
+    }
+
+    fn served_or_last_slot(&self) -> usize {
+        current_turn_pin()
+            .and_then(|pin| pin.served())
+            .filter(|&i| i < self.slots.len())
+            .unwrap_or_else(|| {
+                let last = self.last_selected.load(Ordering::Relaxed) as usize;
+                if last < self.slots.len() {
+                    last
+                } else {
+                    self.pinned_slot().0
+                }
+            })
     }
 
     fn stream_with_provider_index(&self, idx: usize, stream: ChatStream) -> ChatStream {
@@ -2489,105 +2550,14 @@ impl LlmProvider for AdaptiveRouter {
         }
 
         // ── Single-provider path (Off / Lane / fallthrough) ────────────
-        // Wave4-A: track wall time from the first attempt so the failover
-        // event's `elapsed_ms` reflects the user-visible latency before
-        // the lane change, not just the time spent in the failover loop.
-        let failover_started = Instant::now();
-        match self
-            .try_chat(start_idx, messages, tools, config, QosAttemptKind::Initial)
-            .await
-        {
-            Ok(resp) => Ok(resp),
-            Err(e) => {
-                let mut failures = vec![LaneFailure::capture(
-                    self.slots[start_idx].provider.as_ref(),
-                    &e,
-                )];
-                let failover_worthy = RetryProvider::should_failover(&e);
-                if self.slots.len() == 1 || fail_fast || !failover_worthy {
-                    let outcome = if fail_fast {
-                        LANE_FAILED_FAIL_FAST
-                    } else if !failover_worthy {
-                        LANE_FAILED_NOT_FAILOVER_WORTHY
-                    } else {
-                        LANES_EXHAUSTED
-                    };
-                    return Err(attribute_lane_failures(e, outcome, &failures));
-                }
-
-                warn!(
-                    provider = self.slots[start_idx].provider.provider_name(),
-                    error = %e,
-                    "adaptive router failing over"
-                );
-
-                // Failover: try remaining providers in score order.
-                // RFC-3 (#1292): when a lane filter is active, prefer
-                // the lane's remaining candidates. If every lane
-                // candidate is exhausted or excluded, fall back to the
-                // full unfiltered set so the router never starves.
-                let lane_eligible = self.lane_filtered_slot_indices();
-                let scored = build_failover_candidates(self, start_idx, lane_eligible.as_ref());
-
-                let mut last_error = e;
-                for (idx, _) in scored {
-                    self.emit_status(format!(
-                        "Switching to {}...",
-                        self.slots[idx].provider.provider_name()
-                    ));
-                    // Wave4-A: publish per-attempt failover events. We
-                    // emit BEFORE the retry so a client can render the
-                    // transition even if the retry never succeeds.
-                    let from_key = format!(
-                        "{}/{}",
-                        self.slots[start_idx].provider.provider_name(),
-                        self.slots[start_idx].provider.model_id()
-                    );
-                    let to_key = format!(
-                        "{}/{}",
-                        self.slots[idx].provider.provider_name(),
-                        self.slots[idx].provider.model_id()
-                    );
-                    self.publish_failover(
-                        &from_key,
-                        &to_key,
-                        &format!("chat_error: {last_error}"),
-                        failover_started
-                            .elapsed()
-                            .as_millis()
-                            .min(u128::from(u64::MAX)) as u64,
-                    );
-                    match self
-                        .try_chat(idx, messages, tools, config, QosAttemptKind::Retry)
-                        .await
-                    {
-                        Ok(resp) => return Ok(resp),
-                        Err(e) => {
-                            warn!(
-                                provider = self.slots[idx].provider.provider_name(),
-                                error = %e,
-                                "adaptive router failover also failed"
-                            );
-                            failures
-                                .push(LaneFailure::capture(self.slots[idx].provider.as_ref(), &e));
-                            if !RetryProvider::should_failover(&e) {
-                                return Err(attribute_lane_failures(
-                                    e,
-                                    LANE_FAILED_NOT_FAILOVER_WORTHY,
-                                    &failures,
-                                ));
-                            }
-                            last_error = e;
-                        }
-                    }
-                }
-                Err(attribute_lane_failures(
-                    last_error,
-                    LANES_EXHAUSTED,
-                    &failures,
-                ))
-            }
-        }
+        self.dispatch_with_failover(
+            start_idx,
+            fail_fast,
+            "chat_error",
+            "adaptive router failing over",
+            |idx, kind| self.try_chat(idx, messages, tools, config, kind),
+        )
+        .await
     }
 
     async fn chat_stream(
@@ -2601,97 +2571,14 @@ impl LlmProvider for AdaptiveRouter {
         let (start_idx, _is_probe) = self.pinned_slot();
         let fail_fast = crate::current_llm_call_policy() == crate::LlmCallPolicy::FailFast;
 
-        // Wave4-A: failover elapsed-time anchor — see equivalent comment
-        // in `chat()` above.
-        let failover_started = Instant::now();
-        match self
-            .try_chat_stream(start_idx, messages, tools, config, QosAttemptKind::Initial)
-            .await
-        {
-            Ok(stream) => Ok(stream),
-            Err(e) => {
-                let mut failures = vec![LaneFailure::capture(
-                    self.slots[start_idx].provider.as_ref(),
-                    &e,
-                )];
-                let failover_worthy = RetryProvider::should_failover(&e);
-                if self.slots.len() == 1 || fail_fast || !failover_worthy {
-                    let outcome = if fail_fast {
-                        LANE_FAILED_FAIL_FAST
-                    } else if !failover_worthy {
-                        LANE_FAILED_NOT_FAILOVER_WORTHY
-                    } else {
-                        LANES_EXHAUSTED
-                    };
-                    return Err(attribute_lane_failures(e, outcome, &failures));
-                }
-
-                warn!(
-                    provider = self.slots[start_idx].provider.provider_name(),
-                    error = %e,
-                    "adaptive router failing over stream"
-                );
-
-                // RFC-3 (#1292): same lane-aware failover as chat() above.
-                let lane_eligible = self.lane_filtered_slot_indices();
-                let scored = build_failover_candidates(self, start_idx, lane_eligible.as_ref());
-
-                let mut last_error = e;
-                for (idx, _) in scored {
-                    self.emit_status(format!(
-                        "Switching to {}...",
-                        self.slots[idx].provider.provider_name()
-                    ));
-                    let from_key = format!(
-                        "{}/{}",
-                        self.slots[start_idx].provider.provider_name(),
-                        self.slots[start_idx].provider.model_id()
-                    );
-                    let to_key = format!(
-                        "{}/{}",
-                        self.slots[idx].provider.provider_name(),
-                        self.slots[idx].provider.model_id()
-                    );
-                    self.publish_failover(
-                        &from_key,
-                        &to_key,
-                        &format!("stream_error: {last_error}"),
-                        failover_started
-                            .elapsed()
-                            .as_millis()
-                            .min(u128::from(u64::MAX)) as u64,
-                    );
-                    match self
-                        .try_chat_stream(idx, messages, tools, config, QosAttemptKind::Retry)
-                        .await
-                    {
-                        Ok(stream) => return Ok(stream),
-                        Err(e) => {
-                            warn!(
-                                provider = self.slots[idx].provider.provider_name(),
-                                error = %e,
-                                "adaptive router failover also failed"
-                            );
-                            failures
-                                .push(LaneFailure::capture(self.slots[idx].provider.as_ref(), &e));
-                            if !RetryProvider::should_failover(&e) {
-                                return Err(attribute_lane_failures(
-                                    e,
-                                    LANE_FAILED_NOT_FAILOVER_WORTHY,
-                                    &failures,
-                                ));
-                            }
-                            last_error = e;
-                        }
-                    }
-                }
-                Err(attribute_lane_failures(
-                    last_error,
-                    LANES_EXHAUSTED,
-                    &failures,
-                ))
-            }
-        }
+        self.dispatch_with_failover(
+            start_idx,
+            fail_fast,
+            "stream_error",
+            "adaptive router failing over stream",
+            |idx, kind| self.try_chat_stream(idx, messages, tools, config, kind),
+        )
+        .await
     }
 
     // #2143: INSIDE a turn (a [`TURN_PIN`] scope) the sizing/readiness/identity
@@ -2803,22 +2690,12 @@ impl LlmProvider for AdaptiveRouter {
     }
 
     fn report_late_failure(&self) {
-        let idx = current_turn_pin()
-            .and_then(|pin| pin.served())
-            .filter(|&i| i < self.slots.len())
-            .unwrap_or_else(|| {
-                let last = self.last_selected.load(Ordering::Relaxed) as usize;
-                if last < self.slots.len() {
-                    last
-                } else {
-                    self.pinned_slot().0
-                }
-            });
+        let idx = self.served_or_last_slot();
         self.slots[idx].metrics.record_failure();
         let consec = self.slots[idx]
             .metrics
             .consecutive_failures
-            .load(std::sync::atomic::Ordering::Relaxed);
+            .load(Ordering::Relaxed);
         if consec >= self.config.failure_threshold {
             warn!(
                 provider = self.slots[idx].provider.provider_name(),
@@ -2829,22 +2706,9 @@ impl LlmProvider for AdaptiveRouter {
     }
 
     fn report_stream_metrics(&self, output_tokens: u32, stream_duration_us: u64) {
-        let idx = current_turn_pin()
-            .and_then(|pin| pin.served())
-            .filter(|&i| i < self.slots.len())
-            .unwrap_or_else(|| {
-                let last = self.last_selected.load(Ordering::Relaxed) as usize;
-                if last < self.slots.len() {
-                    last
-                } else {
-                    self.pinned_slot().0
-                }
-            });
-        self.slots[idx].metrics.record_throughput(
-            output_tokens,
-            stream_duration_us,
-            self.config.ema_alpha,
-        );
+        self.slots[self.served_or_last_slot()]
+            .metrics
+            .record_throughput(output_tokens, stream_duration_us, self.config.ema_alpha);
     }
 }
 
@@ -2864,54 +2728,6 @@ impl LlmProvider for AdaptiveRouter {
 /// name and pass through unchanged.
 fn normalized_provider_name(name: &str) -> &str {
     name.split_once('@').map(|(p, _)| p).unwrap_or(name)
-}
-
-/// Build the score-ordered failover candidate list for a router after
-/// the primary slot has errored. RFC-3 (#1292) preference: when
-/// `lane_eligible` is `Some(_)`, only slots in that set are
-/// considered. If that lane-filtered set is empty (every candidate
-/// was either the primary or circuit-broken), the function silently
-/// falls back to the full slot list so the router doesn't starve on
-/// transient lane outages.
-///
-/// Shared between `chat()` and `chat_stream()` so both code paths
-/// retain consistent failover behavior under lane filtering.
-fn build_failover_candidates(
-    router: &AdaptiveRouter,
-    start_idx: usize,
-    lane_eligible: Option<&Vec<usize>>,
-) -> Vec<(usize, f64)> {
-    let circuit_threshold = router.config.failure_threshold;
-    let mut scored: Vec<(usize, f64)> = router
-        .slots
-        .iter()
-        .enumerate()
-        .filter(|(i, s)| {
-            if *i == start_idx || s.metrics.is_circuit_open(circuit_threshold) {
-                return false;
-            }
-            match lane_eligible {
-                Some(eligible) => eligible.contains(i),
-                None => true,
-            }
-        })
-        .map(|(i, s)| (i, router.score(s)))
-        .collect();
-    if scored.is_empty() && lane_eligible.is_some() {
-        // RFC-3 fall-through: lane filter excluded every remaining
-        // slot; widen to the full set so failover still has somewhere
-        // to go. The starting slot has already errored, so the
-        // surviving candidates come from outside the lane.
-        scored = router
-            .slots
-            .iter()
-            .enumerate()
-            .filter(|(i, s)| *i != start_idx && !s.metrics.is_circuit_open(circuit_threshold))
-            .map(|(i, s)| (i, router.score(s)))
-            .collect();
-    }
-    scored.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
-    scored
 }
 
 fn now_epoch_us() -> u64 {

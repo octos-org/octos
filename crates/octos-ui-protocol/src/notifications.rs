@@ -4,6 +4,10 @@ use std::collections::BTreeSet;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
+/// Additive capability: `EventKind` includes remote push, PR creation, and
+/// terminal PR check outcomes (`UPCR-2026-N191`).
+pub const REMOTE_PR_EVENTS_FEATURE: &str = "notifications.remote_pr.v1";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum EventKind {
@@ -12,6 +16,10 @@ pub enum EventKind {
     TurnFailed,
     CronCompleted,
     CronFailed,
+    RemotePushed,
+    PullRequestCreated,
+    PullRequestChecksPassed,
+    PullRequestChecksFailed,
 }
 
 impl EventKind {
@@ -23,6 +31,10 @@ impl EventKind {
             Self::TurnFailed => "Turn failed",
             Self::CronCompleted => "Scheduled run completed",
             Self::CronFailed => "Scheduled run failed",
+            Self::RemotePushed => "Branch pushed",
+            Self::PullRequestCreated => "Pull request created",
+            Self::PullRequestChecksPassed => "Pull request checks passed",
+            Self::PullRequestChecksFailed => "Pull request checks failed",
         }
     }
 }
@@ -43,7 +55,12 @@ impl Source {
     pub fn permits(&self, event: EventKind) -> bool {
         match event {
             EventKind::ApprovalRequested => true,
-            EventKind::TurnCompleted | EventKind::TurnFailed => matches!(self, Self::Session(_)),
+            EventKind::TurnCompleted
+            | EventKind::TurnFailed
+            | EventKind::RemotePushed
+            | EventKind::PullRequestCreated
+            | EventKind::PullRequestChecksPassed
+            | EventKind::PullRequestChecksFailed => matches!(self, Self::Session(_)),
             EventKind::CronCompleted | EventKind::CronFailed => matches!(self, Self::Cron(_)),
         }
     }

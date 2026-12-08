@@ -83,7 +83,8 @@ const LIVE_BROADCAST_CAPACITY: usize = 256;
 #[path = "ui_protocol_retained_references.rs"]
 mod retained_references;
 pub(crate) use retained_references::{
-    file_mutation, hydrate_references_error, tool_completed_outcome, tool_start_reference,
+    file_mutation, hydrate_references_error, router_failover, tool_completed_outcome,
+    tool_start_reference,
 };
 
 // ---------- Public configuration ----------
@@ -467,6 +468,8 @@ enum RegisteredScope {
 
 pub(crate) struct SharedLedger {
     pub(super) notifications: Arc<super::notification_events::NotificationEvents>,
+    /// N192 cross-session inbox: failures, delivered files, change log.
+    pub(crate) pending: super::session_pending::PendingIndex,
     groups: tokio::sync::OnceCell<octos_store::im_group_bindings::GroupBindings>,
     pub(super) group_admission: Arc<tokio::sync::Mutex<()>>,
     config: LedgerConfig,
@@ -778,6 +781,7 @@ impl UiProtocolLedger {
             shared: Arc::new(SharedLedger {
                 config,
                 notifications: Default::default(),
+                pending: Default::default(),
                 groups: Default::default(),
                 group_admission: Default::default(),
                 inner: Mutex::new(LedgerInner::new()),
@@ -2817,6 +2821,9 @@ impl UiProtocolLedger {
         if let Err(error) = self.notifications.observe(event) {
             tracing::error!(%error, "could not record a runtime notification");
         }
+        if let UiProtocolLedgerEvent::Notification(notification) = &event.event {
+            self.pending.observe(notification);
+        }
         // Clone the sender, then release the lock before `send` so a slow
         // broadcast subscriber (which is bounded but still does work in
         // `send`) can never block the next `append`.
@@ -3965,7 +3972,10 @@ pub(crate) fn redact_ui_notification_secrets(notification: &mut UiNotification) 
             redact_opt_in_place(&mut decided.scope);
         }
         UiNotification::EnvelopeV2(envelope) => match &mut envelope.envelope.payload {
-            PayloadV2::UserMessage { text, .. } | PayloadV2::AssistantPersisted { text, .. } => {
+            PayloadV2::UserMessage { text, .. }
+            | PayloadV2::AssistantPersisted { text, .. }
+            | PayloadV2::AssistantDelta { text, .. }
+            | PayloadV2::ReasoningDelta { text } => {
                 if let std::borrow::Cow::Owned(redacted) =
                     octos_core::secret_redaction::redact_secret_tokens_in_text(text)
                 {

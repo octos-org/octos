@@ -208,6 +208,9 @@ pub const UI_PROTOCOL_FEATURE_MEMORY_SESSION_SCOPE_V1: &str = "memory.session_sc
 /// Review and publish one completed Code turn as a local Git commit.
 pub const UI_PROTOCOL_FEATURE_SESSION_TURN_COMMIT_V1: &str = "session.turn_commit.v1";
 
+/// Cross-session inbox: `session/pending/list` + `session/pending/updated` (N192).
+pub const UI_PROTOCOL_FEATURE_SESSION_PENDING_V1: &str = "session.pending.v1";
+
 /// Always-on secret redaction of UI notifications — live and replay alike
 /// (issue #3494, UPCR-2026-070); a client-visible guarantee, never a switch.
 pub const UI_PROTOCOL_FEATURE_NOTIFICATIONS_SECRET_REDACTION_V1: &str =
@@ -419,6 +422,7 @@ pub const UI_PROTOCOL_KNOWN_FEATURES: &[&str] = &[
     UI_PROTOCOL_FEATURE_AUXILIARY_REST_TO_WS_V1,
     UI_PROTOCOL_FEATURE_MEMORY_SESSION_SCOPE_V1,
     UI_PROTOCOL_FEATURE_SESSION_TURN_COMMIT_V1,
+    UI_PROTOCOL_FEATURE_SESSION_PENDING_V1,
     UI_PROTOCOL_FEATURE_NOTIFICATIONS_SECRET_REDACTION_V1,
     UI_PROTOCOL_FEATURE_SESSION_FILES_READ_V1,
     UI_PROTOCOL_FEATURE_SESSION_EXECUTION_ENVIRONMENT_V1,
@@ -477,6 +481,9 @@ fn method_capability_gate(method: &str) -> Option<&'static str> {
         methods::LAUNCH_RESOLVE => Some(UI_PROTOCOL_FEATURE_SESSION_WORKSPACE_CWD_V1),
         methods::SESSION_TURN_COMMIT_PREPARE => Some(UI_PROTOCOL_FEATURE_SESSION_TURN_COMMIT_V1),
         methods::SESSION_TURN_COMMIT_APPLY => Some(UI_PROTOCOL_FEATURE_SESSION_TURN_COMMIT_V1),
+        methods::SESSION_PENDING_LIST | methods::SESSION_PENDING_UPDATED => {
+            Some(UI_PROTOCOL_FEATURE_SESSION_PENDING_V1)
+        }
         methods::SESSION_FILES_READ => Some(UI_PROTOCOL_FEATURE_SESSION_FILES_READ_V1),
         methods::SESSION_EXECUTION_ENVIRONMENT_READ => {
             Some(UI_PROTOCOL_FEATURE_SESSION_EXECUTION_ENVIRONMENT_V1)
@@ -1306,6 +1313,10 @@ pub mod methods {
     pub const SESSION_MESSAGES_PAGE: &str = "session/messages_page";
     /// Replaces `GET /api/sessions/{id}/status` — status-pill poller.
     pub const SESSION_STATUS_GET: &str = "session/status.get";
+    /// Cross-session pending inbox: approvals/questions/failed/artifacts.
+    pub const SESSION_PENDING_LIST: &str = "session/pending/list";
+    /// Notification name for inbox changes.
+    pub const SESSION_PENDING_UPDATED: &str = "session/pending/updated";
     /// Replaces `GET /api/sessions/{id}/files` — files panel listing.
     pub const SESSION_FILES_LIST: &str = "session/files.list";
     /// Reads a byte range from one session file as base64 content.
@@ -1569,6 +1580,7 @@ pub const UI_PROTOCOL_NOTIFICATION_METHODS: &[&str] = &[
     methods::SESSION_ORCHESTRATION,
     methods::PEER_STAGED,
     methods::PEER_UPDATED,
+    methods::SESSION_PENDING_UPDATED,
     methods::PEER_CLOSED,
     methods::BACKGROUND_ACTIVITY,
     methods::PEER_TEAM_MESSAGE_RECEIVED,
@@ -1635,6 +1647,7 @@ pub const UI_PROTOCOL_FIRST_SERVER_METHODS: &[&str] = &[
     methods::SESSION_SNAPSHOT,
     methods::SESSION_MESSAGES_PAGE,
     methods::SESSION_STATUS_GET,
+    methods::SESSION_PENDING_LIST,
     methods::SESSION_FILES_LIST,
     methods::SESSION_TURN_COMMIT_PREPARE,
     methods::SESSION_TURN_COMMIT_APPLY,
@@ -1757,11 +1770,12 @@ impl UiProtocolCapabilities {
                 // Adds `work_mode` to open/hydrate/list replies; opt-in only.
                 .filter(|feature| *feature != UI_PROTOCOL_FEATURE_SESSION_WORK_MODE_V1)
                 .filter(|feature| *feature != UI_PROTOCOL_FEATURE_SESSION_CHAT_WORKSPACE_V1)
-                .filter(|feature| *feature != UI_PROTOCOL_FEATURE_CATALOG_BOOTSTRAP_V1),
+                .filter(|feature| *feature != UI_PROTOCOL_FEATURE_CATALOG_BOOTSTRAP_V1)
+                .filter(|feature| *feature != UI_PROTOCOL_FEATURE_SESSION_PENDING_V1),
         );
-        capabilities
-            .supported_methods
-            .retain(|method| method != methods::CATALOG_BOOTSTRAP);
+        capabilities.supported_methods.retain(|method| {
+            method != methods::CATALOG_BOOTSTRAP && method != methods::SESSION_PENDING_LIST
+        });
         capabilities
     }
 
@@ -3313,6 +3327,10 @@ pub struct SessionHydrateResult {
     /// the connection negotiated `session.work_mode.v1`, whatever `include` asks.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub work_mode: Option<WorkMode>,
+    /// Retained `router/failover` events through `cursor`, oldest first, so a
+    /// reload can show which turn switched models. Present with `messages`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub router_failovers: Option<Vec<RouterFailoverEvent>>,
 }
 
 /// Params for `session/rollback` — conversation-only rewind. Drops the last
@@ -3867,6 +3885,17 @@ pub struct SessionSnapshotParams {
     pub session_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub topic: Option<String>,
+}
+
+/// Params for `session/pending/list` (cross-session inbox; N192).
+/// `since_cursor` bounds the artifact rows to ones recorded after a previous
+/// reply's `next_cursor`; approvals, questions and failures are always listed.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionPendingListParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub since_cursor: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<usize>,
 }
 
 /// Params for `session/messages_page` — paginated history fetch.
@@ -4989,6 +5018,7 @@ pub enum UiCommand {
     SessionAppendMessage(SessionAppendMessageParams),
     // ---- M12 Phase D-1 auxiliary REST → WS frames ----
     SessionList(SessionListParams),
+    SessionPendingList(SessionPendingListParams),
     SessionSnapshot(SessionSnapshotParams),
     SessionMessagesPage(SessionMessagesPageParams),
     SessionStatusGet(SessionStatusGetParams),
@@ -5114,6 +5144,7 @@ impl_ui_commands! {
     SessionBtw => methods::SESSION_BTW;
     SessionAppendMessage => methods::SESSION_APPEND_MESSAGE;
     SessionList => methods::SESSION_LIST, optional;
+    SessionPendingList => methods::SESSION_PENDING_LIST, optional;
     SessionSnapshot => methods::SESSION_SNAPSHOT;
     SessionMessagesPage => methods::SESSION_MESSAGES_PAGE;
     SessionStatusGet => methods::SESSION_STATUS_GET;
@@ -7260,13 +7291,17 @@ pub struct RouterStatusEvent {
 /// [`RouterStatusEvent::lane_scores`]. `reason` is free-text from the
 /// router (e.g. "circuit_breaker_open", "score_drop"). `elapsed_ms` is
 /// the wall time from initial provider attempt to failover decision.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+/// `turn_id` is the turn whose model call switched lanes; absent when the
+/// switch happened outside a turn.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RouterFailoverEvent {
     pub session_id: SessionKey,
     pub from_provider: String,
     pub to_provider: String,
     pub reason: String,
     pub elapsed_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_id: Option<TurnId>,
 }
 
 /// Wave4-A — current send-queue depth observed by the client/server

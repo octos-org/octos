@@ -3,10 +3,9 @@ use std::sync::Arc;
 use eyre::Result;
 
 use crate::anthropic::AnthropicProvider;
-use crate::openai::OpenAIProvider;
 use crate::provider::LlmProvider;
 
-use super::{CreateParams, ProviderEntry};
+use super::{CreateParams, ProviderEntry, build_openai_provider, require_key, resolve_model};
 
 /// The default OpenAI-compatible API root. ONE const behind the ENTRY
 /// declaration and both fallbacks (`create` + discovery) so serving and
@@ -79,18 +78,8 @@ pub const ENTRY: ProviderEntry = ProviderEntry {
 
 fn create(p: CreateParams) -> Result<Arc<dyn LlmProvider>> {
     let http_timeout = p.http_timeout();
-    let key = p
-        .api_key
-        .ok_or_else(|| eyre::eyre!("R9S_API_KEY not set"))?;
-    let model = p
-        .model
-        .or_else(|| ENTRY.default_model().map(str::to_string))
-        .ok_or_else(|| {
-            eyre::eyre!(
-                "{}: no model given and the catalog declares no default for this family",
-                ENTRY.name
-            )
-        })?;
+    let key = require_key(p.api_key, "R9S_API_KEY not set")?;
+    let model = resolve_model(ENTRY.name, p.model)?;
     let url = p.base_url.unwrap_or_else(|| DEFAULT_BASE_URL.into());
 
     // Auto-detect protocol: Anthropic Messages API for claude-* models,
@@ -104,15 +93,13 @@ fn create(p: CreateParams) -> Result<Arc<dyn LlmProvider>> {
         }
         Ok(Arc::new(provider))
     } else {
-        let mut provider = OpenAIProvider::new(&key, &model)
-            .with_provider_label("r9s")
-            .with_base_url(&url);
-        if let Some(hints) = p.model_hints {
-            provider = provider.with_hints(hints);
-        }
-        if let Some((t, c)) = http_timeout {
-            provider = provider.with_http_timeout(t, c);
-        }
-        Ok(Arc::new(provider))
+        Ok(Arc::new(build_openai_provider(
+            Some("r9s"),
+            &key,
+            &model,
+            Some(&url),
+            p.model_hints,
+            http_timeout,
+        )))
     }
 }

@@ -38,7 +38,7 @@ pub(super) fn host_peer_error(kind: &str, message: String) -> RpcError {
 
 /// The scoped profile id and its `peers/` root for a host call made on
 /// behalf of `session_id`.
-fn session_peers_root(
+pub(super) fn session_peers_root(
     state: &Arc<AppState>,
     profile_id: Option<String>,
     session_id: &SessionKey,

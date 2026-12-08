@@ -332,6 +332,13 @@ impl HarnessError {
         if let Some(llm) = report.downcast_ref::<LlmError>() {
             return Self::from_llm_error(llm);
         }
+        if let Some(stream_err) = report
+            .chain()
+            .find_map(|cause| cause.downcast_ref::<octos_llm::StreamError>())
+            && matches!(stream_err, octos_llm::StreamError::IdleTimeout { .. })
+        {
+            return Self::from_llm_error(&LlmError::timeout(stream_err.to_string()));
+        }
         // Request construction can fail before a stream exists. Preserve the
         // typed reqwest cause instead of classifying a read/connect deadline
         // hidden by `wrap_err("failed to send streaming request")` as a bug.
@@ -342,12 +349,12 @@ impl HarnessError {
             {
                 let message = truncate(&report.to_string(), MAX_HARNESS_ERROR_MESSAGE_BYTES);
                 if network.is_timeout() {
-                    return HarnessError::Timeout { message };
+                    return Self::from_llm_error(&LlmError::timeout(message));
                 }
                 if network.status().is_none()
                     && (network.is_connect() || network.is_request() || network.is_body())
                 {
-                    return HarnessError::Network { message };
+                    return Self::from_llm_error(&LlmError::network(message));
                 }
             }
         }
@@ -414,8 +421,16 @@ impl HarnessError {
                 status: Some(*status),
                 message: format!("{lane} temporarily unavailable ({raw})"),
             },
-            LlmErrorKind::Network => HarnessError::Network { message: raw },
-            LlmErrorKind::Timeout => HarnessError::Timeout { message: raw },
+            LlmErrorKind::Network => HarnessError::Network {
+                message: format!(
+                    "Network error reaching {lane} ({raw}) — check connectivity, base_url, or proxy settings"
+                ),
+            },
+            LlmErrorKind::Timeout => HarnessError::Timeout {
+                message: format!(
+                    "{lane} request timed out ({raw}) — check network/proxy, increase timeout, or switch to a backup model"
+                ),
+            },
             LlmErrorKind::InvalidRequest { detail } => HarnessError::InvalidRequest {
                 detail: truncate(detail, MAX_HARNESS_ERROR_MESSAGE_BYTES),
                 message: format!(
@@ -476,49 +491,55 @@ impl HarnessError {
 
     fn details(&self) -> HashMap<String, Value> {
         let mut out = HashMap::new();
+        let mut ins = |k: &str, v: Value| {
+            out.insert(k.into(), v);
+        };
         match self {
             HarnessError::RateLimited {
                 retry_after_secs, ..
             } => {
-                if let Some(secs) = retry_after_secs {
-                    out.insert("retry_after_secs".into(), Value::from(*secs));
+                if let Some(s) = retry_after_secs {
+                    ins("retry_after_secs", Value::from(*s));
                 }
             }
             HarnessError::ContextOverflow { limit, used, .. } => {
-                if let Some(limit) = limit {
-                    out.insert("limit".into(), Value::from(*limit));
+                if let Some(v) = limit {
+                    ins("limit", Value::from(*v));
                 }
-                if let Some(used) = used {
-                    out.insert("used".into(), Value::from(*used));
+                if let Some(v) = used {
+                    ins("used", Value::from(*v));
                 }
             }
             HarnessError::ProviderUnavailable { status, .. } => {
-                if let Some(status) = status {
-                    out.insert("status".into(), Value::from(*status));
+                if let Some(s) = status {
+                    ins("status", Value::from(*s));
                 }
             }
             HarnessError::InvalidRequest { detail, .. } => {
-                out.insert("detail".into(), Value::from(detail.clone()));
+                ins("detail", Value::from(detail.clone()))
             }
             HarnessError::ToolExecution { tool_name, .. } => {
-                out.insert("tool_name".into(), Value::from(tool_name.clone()));
+                ins("tool_name", Value::from(tool_name.clone()))
             }
             HarnessError::PluginSpawn { plugin_name, .. }
             | HarnessError::PluginProtocol { plugin_name, .. } => {
-                out.insert("plugin_name".into(), Value::from(plugin_name.clone()));
+                ins("plugin_name", Value::from(plugin_name.clone()))
             }
             HarnessError::PluginTimeout {
                 plugin_name,
                 timeout_secs,
                 ..
             } => {
-                out.insert("plugin_name".into(), Value::from(plugin_name.clone()));
-                out.insert("timeout_secs".into(), Value::from(*timeout_secs));
+                ins("plugin_name", Value::from(plugin_name.clone()));
+                ins("timeout_secs", Value::from(*timeout_secs));
             }
             HarnessError::DelegateDepthExceeded { depth, limit, .. } => {
-                out.insert("depth".into(), Value::from(*depth));
-                out.insert("limit".into(), Value::from(*limit));
+                ins("depth", Value::from(*depth));
+                ins("limit", Value::from(*limit));
             }
+            // Exhaustive on purpose (no `_` arm): a new variant with fields
+            // must fail to compile here rather than silently lose its
+            // detail keys.
             HarnessError::Authentication { .. }
             | HarnessError::Quota { .. }
             | HarnessError::ContentFiltered { .. }

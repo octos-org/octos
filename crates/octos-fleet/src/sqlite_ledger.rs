@@ -420,6 +420,15 @@ impl GoalLedger {
             &goal.time_used_seconds,
         ]
     }
+    fn exec_goals_insert(&self, goal: &Goal, tail: &str) -> Result<bool> {
+        let conn = self.conn.lock().unwrap();
+        let changed = conn.execute(
+            &format!("{}{tail}", Self::GOALS_INSERT_HEAD),
+            Self::goals_insert_params(goal).as_slice(),
+        )?;
+        Ok(changed > 0)
+    }
+
     /// Upsert a goal snapshot whose token/time values are a STABLE counter
     /// base, excluding every delta owned by [`Self::charge_goal_counters`].
     /// Unlike [`Self::upsert_goal`], this writer MAX-merges both cost columns
@@ -444,12 +453,7 @@ impl GoalLedger {
              WHERE excluded.updated_at_ms >= goals.updated_at_ms
                AND NOT (goals.status = 'complete' AND excluded.status <> 'complete')
                AND NOT (goals.status = 'cleared' AND excluded.status <> 'cleared')";
-        let conn = self.conn.lock().unwrap();
-        let admitted = conn.execute(
-            &format!("{}{TAIL}", Self::GOALS_INSERT_HEAD),
-            Self::goals_insert_params(goal).as_slice(),
-        )?;
-        Ok(admitted > 0)
+        self.exec_goals_insert(goal, TAIL)
     }
 
     /// Settle one charge against the same stable counter base used by
@@ -511,13 +515,7 @@ impl GoalLedger {
     /// preserved byte-for-byte. Returns `Ok(true)` when a row was inserted,
     /// `Ok(false)` for the preserve-existing no-op.
     pub fn create_goal_if_absent(&self, goal: &Goal) -> Result<bool> {
-        const TAIL: &str = "\n             ON CONFLICT(goal_id) DO NOTHING";
-        let conn = self.conn.lock().unwrap();
-        let inserted = conn.execute(
-            &format!("{}{TAIL}", Self::GOALS_INSERT_HEAD),
-            Self::goals_insert_params(goal).as_slice(),
-        )?;
-        Ok(inserted > 0)
+        self.exec_goals_insert(goal, "\n             ON CONFLICT(goal_id) DO NOTHING")
     }
 
     /// #1973 fix-round 3/4 — targeted STATUS compare-and-swap for an
@@ -665,25 +663,89 @@ impl GoalLedger {
         Ok(inserted > 0)
     }
 
+    fn task_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Task> {
+        Ok(Task {
+            task_id: row.get(0)?,
+            goal_id: row.get(1)?,
+            title: row.get(2)?,
+            detail: row.get(3)?,
+            status: row.get(4)?,
+            assigned_peer: row.get(5)?,
+            created_at_ms: row.get(6)?,
+            updated_at_ms: row.get(7)?,
+        })
+    }
+
+    fn validate_task_belongs_to_goal(
+        tx: &rusqlite::Transaction,
+        task_id: Option<&str>,
+        goal_id: &str,
+    ) -> Result<()> {
+        let Some(task_id) = task_id else {
+            return Ok(());
+        };
+        let task_goal: Option<String> = tx
+            .query_row(
+                "SELECT goal_id FROM tasks WHERE task_id = ?1",
+                params![task_id],
+                |row| row.get(0),
+            )
+            .ok();
+        match task_goal {
+            None => Err(eyre::eyre!("task {} not found", task_id)),
+            Some(tg) if tg != goal_id => Err(eyre::eyre!(
+                "cross-goal FK violation: task {} belongs to goal {}, not goal {}",
+                task_id,
+                tg,
+                goal_id
+            )),
+            _ => Ok(()),
+        }
+    }
+
+    fn query_all<T, P: rusqlite::Params>(
+        &self,
+        sql: &str,
+        params: P,
+        map: impl FnMut(&rusqlite::Row<'_>) -> rusqlite::Result<T>,
+    ) -> Result<Vec<T>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(sql)?;
+        Ok(stmt
+            .query_map(params, map)?
+            .collect::<Result<Vec<_>, _>>()?)
+    }
+
+    fn insert_in_goal_tx(
+        &self,
+        task_id: Option<&str>,
+        goal_id: &str,
+        op: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<()>,
+    ) -> Result<i64> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        Self::validate_task_belongs_to_goal(&tx, task_id, goal_id)?;
+        op(&tx)?;
+        let rowid = tx.last_insert_rowid();
+        tx.commit()?;
+        Ok(rowid)
+    }
+
+    fn group_count_by(&self, sql: &str, goal_id: &str) -> Result<Vec<(String, u64)>> {
+        self.query_all(sql, params![goal_id], |row| {
+            let n: i64 = row.get(1)?;
+            Ok((row.get(0)?, u64::try_from(n).unwrap_or(0)))
+        })
+    }
+
     /// Get a task by ID.
     pub fn get_task(&self, task_id: &str) -> Result<Option<Task>> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
             "SELECT task_id, goal_id, title, detail, status, assigned_peer, created_at_ms, updated_at_ms
-             FROM tasks WHERE task_id = ?1"
+             FROM tasks WHERE task_id = ?1",
         )?;
-        let mut rows = stmt.query_map(params![task_id], |row| {
-            Ok(Task {
-                task_id: row.get(0)?,
-                goal_id: row.get(1)?,
-                title: row.get(2)?,
-                detail: row.get(3)?,
-                status: row.get(4)?,
-                assigned_peer: row.get(5)?,
-                created_at_ms: row.get(6)?,
-                updated_at_ms: row.get(7)?,
-            })
-        })?;
+        let mut rows = stmt.query_map(params![task_id], Self::task_from_row)?;
         Ok(rows.next().transpose()?)
     }
 
@@ -755,34 +817,12 @@ impl GoalLedger {
     /// Requires the migrated schema (the `authority` column), i.e. a
     /// connection from [`Self::open_with_busy_retry`].
     pub fn tasks_open_to_correction(&self, goal_id: &str) -> Result<Vec<(Task, i64)>> {
-        let conn = self.conn.lock().unwrap();
-        let mut stmt = conn.prepare(
+        self.query_all(
             "SELECT task_id, goal_id, title, detail, status, assigned_peer, created_at_ms, updated_at_ms, authority
              FROM tasks WHERE goal_id = ?1 AND authority < ?2 ORDER BY created_at_ms, task_id",
-        )?;
-        let rows = stmt.query_map(
             params![goal_id, TaskSettleAuthority::Completion.rank()],
-            |row| {
-                Ok((
-                    Task {
-                        task_id: row.get(0)?,
-                        goal_id: row.get(1)?,
-                        title: row.get(2)?,
-                        detail: row.get(3)?,
-                        status: row.get(4)?,
-                        assigned_peer: row.get(5)?,
-                        created_at_ms: row.get(6)?,
-                        updated_at_ms: row.get(7)?,
-                    },
-                    row.get(8)?,
-                ))
-            },
-        )?;
-        let mut tasks = Vec::new();
-        for task in rows {
-            tasks.push(task?);
-        }
-        Ok(tasks)
+            |row| Ok((Self::task_from_row(row)?, row.get(8)?)),
+        )
     }
 
     /// #20b (main-tree sovereignty) — the ledger key under which the
@@ -873,30 +913,7 @@ impl GoalLedger {
         let next_seq = max_seq.unwrap_or(0) + 1;
 
         // Step 1.5: Validate task belongs to this goal (prevent cross-goal FK confusion)
-        if let Some(ref task_id) = finding.task_id {
-            let task_goal: Option<String> = tx
-                .query_row(
-                    "SELECT goal_id FROM tasks WHERE task_id = ?1",
-                    params![task_id],
-                    |row| row.get(0),
-                )
-                .ok();
-
-            match task_goal {
-                None => {
-                    return Err(eyre::eyre!("task {} not found", task_id));
-                }
-                Some(tg) if tg != goal_id => {
-                    return Err(eyre::eyre!(
-                        "cross-goal FK violation: task {} belongs to goal {}, not goal {}",
-                        task_id,
-                        tg,
-                        goal_id
-                    ));
-                }
-                _ => {}
-            }
-        }
+        Self::validate_task_belongs_to_goal(tx, finding.task_id.as_deref(), goal_id)?;
 
         // Step 2: Validate supersedes edges
         if !finding.supersedes.is_empty() {
@@ -946,70 +963,37 @@ impl GoalLedger {
     }
 
     pub fn append_finding(&self, finding: &Finding) -> Result<i64> {
-        let mut conn = self.conn.lock().unwrap();
-        let tx = conn.transaction()?;
-
-        Self::insert_finding_validated(&tx, finding, &finding.goal_id)?;
-
-        let rowid = tx.last_insert_rowid();
-        tx.commit()?;
-        Ok(rowid)
+        // `insert_finding_validated` validates the task FK itself (Step 1.5),
+        // so skip the duplicate pre-check here.
+        self.insert_in_goal_tx(None, &finding.goal_id, |tx| {
+            Self::insert_finding_validated(tx, finding, &finding.goal_id)
+        })
     }
 
     /// Append an escalation to the ledger.
     pub fn append_escalation(&self, escalation: &Escalation) -> Result<i64> {
-        let mut conn = self.conn.lock().unwrap();
-        let tx = conn.transaction()?;
-
-        // Validate task belongs to this goal (prevent cross-goal FK confusion)
-        if let Some(ref task_id) = escalation.task_id {
-            let task_goal: Option<String> = tx
-                .query_row(
-                    "SELECT goal_id FROM tasks WHERE task_id = ?1",
-                    params![task_id],
-                    |row| row.get(0),
-                )
-                .ok();
-
-            match task_goal {
-                None => {
-                    return Err(eyre::eyre!("task {} not found", task_id));
-                }
-                Some(tg) if tg != escalation.goal_id => {
-                    return Err(eyre::eyre!(
-                        "cross-goal FK violation: task {} belongs to goal {}, not goal {}",
-                        task_id,
-                        tg,
-                        escalation.goal_id
-                    ));
-                }
-                _ => {}
-            }
-        }
-
-        tx.execute(
-            "INSERT INTO escalations (escalation_id, goal_id, task_id, peer_id, question, context, status, default_action, default_after_secs, created_at_ms, resolved_at_ms, resolved_by, resolution)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
-            params![
-                escalation.escalation_id,
-                escalation.goal_id,
-                escalation.task_id,
-                escalation.peer_id,
-                escalation.question,
-                escalation.context,
-                escalation.status,
-                escalation.default_action,
-                escalation.default_after_secs,
-                escalation.created_at_ms,
-                escalation.resolved_at_ms,
-                escalation.resolved_by,
-                escalation.resolution,
-            ],
-        )?;
-
-        let rowid = tx.last_insert_rowid();
-        tx.commit()?;
-        Ok(rowid)
+        self.insert_in_goal_tx(escalation.task_id.as_deref(), &escalation.goal_id, |tx| {
+            tx.execute(
+                "INSERT INTO escalations (escalation_id, goal_id, task_id, peer_id, question, context, status, default_action, default_after_secs, created_at_ms, resolved_at_ms, resolved_by, resolution)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+                params![
+                    escalation.escalation_id,
+                    escalation.goal_id,
+                    escalation.task_id,
+                    escalation.peer_id,
+                    escalation.question,
+                    escalation.context,
+                    escalation.status,
+                    escalation.default_action,
+                    escalation.default_after_secs,
+                    escalation.created_at_ms,
+                    escalation.resolved_at_ms,
+                    escalation.resolved_by,
+                    escalation.resolution,
+                ],
+            )?;
+            Ok(())
+        })
     }
 
     /// #1961 — mark this peer's OPEN escalation resolved. `append_escalation`
@@ -1067,69 +1051,38 @@ impl GoalLedger {
     /// via `model_goal_ledger_open_escalations`; oldest first so the master
     /// answers in park order.
     pub fn list_open_escalations(&self, goal_id: &str) -> Result<Vec<Escalation>> {
-        let conn = self.conn.lock().unwrap();
-        let mut stmt = conn.prepare(&format!(
-            "SELECT {ESCALATION_SELECT_COLUMNS} FROM escalations
-             WHERE goal_id = ?1 AND status = 'open'
-             ORDER BY created_at_ms ASC"
-        ))?;
-        let rows = stmt
-            .query_map(params![goal_id], Self::escalation_from_row)?
-            .collect::<Result<Vec<_>, _>>()?;
-        Ok(rows)
+        self.query_all(
+            &format!(
+                "SELECT {ESCALATION_SELECT_COLUMNS} FROM escalations
+                 WHERE goal_id = ?1 AND status = 'open'
+                 ORDER BY created_at_ms ASC"
+            ),
+            params![goal_id],
+            Self::escalation_from_row,
+        )
     }
     /// Append a decision to the ledger.
     pub fn append_decision(&self, decision: &Decision) -> Result<i64> {
-        let mut conn = self.conn.lock().unwrap();
-        let tx = conn.transaction()?;
-
-        // Validate task belongs to this goal (prevent cross-goal FK confusion)
-        if let Some(ref task_id) = decision.task_id {
-            let task_goal: Option<String> = tx
-                .query_row(
-                    "SELECT goal_id FROM tasks WHERE task_id = ?1",
-                    params![task_id],
-                    |row| row.get(0),
-                )
-                .ok();
-
-            match task_goal {
-                None => {
-                    return Err(eyre::eyre!("task {} not found", task_id));
-                }
-                Some(tg) if tg != decision.goal_id => {
-                    return Err(eyre::eyre!(
-                        "cross-goal FK violation: task {} belongs to goal {}, not goal {}",
-                        task_id,
-                        tg,
-                        decision.goal_id
-                    ));
-                }
-                _ => {}
-            }
-        }
-
-        tx.execute(
-            "INSERT INTO decisions (decision_id, goal_id, task_id, question, options_considered, choice, rationale, based_on_findings, based_on_rev, decided_at_ms, decided_by)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
-            params![
-                decision.decision_id,
-                decision.goal_id,
-                decision.task_id,
-                decision.question,
-                decision.options_considered,
-                decision.choice,
-                decision.rationale,
-                decision.based_on_findings,
-                decision.based_on_rev,
-                decision.decided_at_ms,
-                decision.decided_by,
-            ],
-        )?;
-
-        let rowid = tx.last_insert_rowid();
-        tx.commit()?;
-        Ok(rowid)
+        self.insert_in_goal_tx(decision.task_id.as_deref(), &decision.goal_id, |tx| {
+            tx.execute(
+                "INSERT INTO decisions (decision_id, goal_id, task_id, question, options_considered, choice, rationale, based_on_findings, based_on_rev, decided_at_ms, decided_by)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                params![
+                    decision.decision_id,
+                    decision.goal_id,
+                    decision.task_id,
+                    decision.question,
+                    decision.options_considered,
+                    decision.choice,
+                    decision.rationale,
+                    decision.based_on_findings,
+                    decision.based_on_rev,
+                    decision.decided_at_ms,
+                    decision.decided_by,
+                ],
+            )?;
+            Ok(())
+        })
     }
 
     /// #1964 — all decisions recorded for `goal_id`, ordered by
@@ -1138,14 +1091,12 @@ impl GoalLedger {
     /// audit decision (#1865 eager convergence / deny), and their tests assert
     /// exactly-one-per-transition through this.
     pub fn list_decisions(&self, goal_id: &str) -> Result<Vec<Decision>> {
-        let conn = self.conn.lock().unwrap();
-        let mut stmt = conn.prepare(
+        self.query_all(
             "SELECT decision_id, goal_id, task_id, question, options_considered, choice, \
              rationale, based_on_findings, based_on_rev, decided_at_ms, decided_by \
              FROM decisions WHERE goal_id = ?1 ORDER BY decided_at_ms ASC, rowid ASC",
-        )?;
-        let rows = stmt
-            .query_map(params![goal_id], |row| {
+            params![goal_id],
+            |row| {
                 Ok(Decision {
                     decision_id: row.get(0)?,
                     goal_id: row.get(1)?,
@@ -1159,9 +1110,8 @@ impl GoalLedger {
                     decided_at_ms: row.get(9)?,
                     decided_by: row.get(10)?,
                 })
-            })?
-            .collect::<Result<Vec<_>, _>>()?;
-        Ok(rows)
+            },
+        )
     }
 
     /// #2066 round 3 (codex fix 1) — the CLEAR STAMP: per-column MAX-merge on
@@ -1228,19 +1178,15 @@ impl GoalLedger {
     ///
     /// Uses SQLite's rowid (monotonic per insert) as the cursor, NOT created_at_ms.
     pub fn list_findings_since(&self, goal_id: &str, since_rowid: i64) -> Result<Vec<Finding>> {
-        let conn = self.conn.lock().unwrap();
-        let mut stmt = conn.prepare(
+        self.query_all(
             "SELECT rowid, finding_id, seq, task_id, goal_id, kind, lifecycle, confidence, review_state, assertion, evidence, config_version, derived_from, supersedes, cost_tokens, created_at_ms, created_by
-             FROM findings WHERE goal_id = ?1 AND rowid > ?2 ORDER BY rowid ASC"
-        )?;
-        let findings = stmt
-            .query_map(params![goal_id, since_rowid], |row| {
-                let supersedes_json: Option<String> = row.get(13)?;
-                let supersedes: Vec<String> = if let Some(json) = supersedes_json {
-                    serde_json::from_str(&json).unwrap_or_default()
-                } else {
-                    Vec::new()
-                };
+             FROM findings WHERE goal_id = ?1 AND rowid > ?2 ORDER BY rowid ASC",
+            params![goal_id, since_rowid],
+            |row| {
+                let supersedes = row
+                    .get::<_, Option<String>>(13)?
+                    .and_then(|json| serde_json::from_str(&json).ok())
+                    .unwrap_or_default();
                 Ok(Finding {
                     rowid: Some(row.get(0)?),
                     finding_id: row.get(1)?,
@@ -1260,9 +1206,8 @@ impl GoalLedger {
                     created_at_ms: row.get(15)?,
                     created_by: row.get(16)?,
                 })
-            })?
-            .collect::<Result<Vec<_>, _>>()?;
-        Ok(findings)
+            },
+        )
     }
 
     /// #1945 — count this goal's tasks per status (pending/running/complete/
@@ -1274,14 +1219,10 @@ impl GoalLedger {
     /// rows and never updates them — so production counts read
     /// `{"running": N}` until a real task-status writer lands.
     pub fn task_status_counts(&self, goal_id: &str) -> Result<Vec<(String, u64)>> {
-        let conn = self.conn.lock().unwrap();
-        let mut stmt = conn.prepare(
+        self.group_count_by(
             "SELECT status, COUNT(*) FROM tasks WHERE goal_id = ?1 GROUP BY status ORDER BY status",
-        )?;
-        let counts = stmt
-            .query_map(params![goal_id], |row| Ok((row.get(0)?, row.get(1)?)))?
-            .collect::<Result<Vec<_>, _>>()?;
-        Ok(counts)
+            goal_id,
+        )
     }
 
     /// #1945 codex round — count this goal's findings per raw `lifecycle`
@@ -1290,36 +1231,22 @@ impl GoalLedger {
     /// per-path roll-up skips and which are exactly what ordinary peers write
     /// (peer_handoff stages no fleet task).
     pub fn findings_count_by_lifecycle(&self, goal_id: &str) -> Result<Vec<(String, u64)>> {
-        let conn = self.conn.lock().unwrap();
-        let mut stmt = conn.prepare(
+        self.group_count_by(
             "SELECT lifecycle, COUNT(*) FROM findings WHERE goal_id = ?1 \
              GROUP BY lifecycle ORDER BY lifecycle",
-        )?;
-        let counts = stmt
-            .query_map(params![goal_id], |row| {
-                let n: i64 = row.get(1)?;
-                Ok((row.get(0)?, u64::try_from(n).unwrap_or(0)))
-            })?
-            .collect::<Result<Vec<_>, _>>()?;
-        Ok(counts)
+            goal_id,
+        )
     }
 
     /// #1945 codex round — count this goal's findings per `kind`
     /// (observation/hypothesis/…), sorted by kind. Same ALL-rows semantics as
     /// [`Self::findings_count_by_lifecycle`].
     pub fn findings_count_by_kind(&self, goal_id: &str) -> Result<Vec<(String, u64)>> {
-        let conn = self.conn.lock().unwrap();
-        let mut stmt = conn.prepare(
+        self.group_count_by(
             "SELECT kind, COUNT(*) FROM findings WHERE goal_id = ?1 \
              GROUP BY kind ORDER BY kind",
-        )?;
-        let counts = stmt
-            .query_map(params![goal_id], |row| {
-                let n: i64 = row.get(1)?;
-                Ok((row.get(0)?, u64::try_from(n).unwrap_or(0)))
-            })?
-            .collect::<Result<Vec<_>, _>>()?;
-        Ok(counts)
+            goal_id,
+        )
     }
 
     /// #1945 codex round — the goal's total learning cost:

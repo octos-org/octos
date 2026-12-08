@@ -284,6 +284,16 @@ impl PendingQuestionStore {
             .map(|entry| entry.owner_connection)
     }
 
+    /// N192: every pending question across sessions.
+    pub(crate) fn pending_all(&self) -> Vec<UserQuestionRequestedEvent> {
+        let entries = self.entries.read().unwrap_or_else(|p| p.into_inner());
+        entries
+            .values()
+            .filter(|entry| matches!(&entry.state, QuestionEntryState::Pending))
+            .map(|entry| entry.request.clone())
+            .collect()
+    }
+
     pub(crate) fn pending_for_session(
         &self,
         session_id: &SessionKey,

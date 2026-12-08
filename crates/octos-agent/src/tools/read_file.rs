@@ -449,12 +449,7 @@ impl ReadFileTool {
         // #2131 refusal (a byte read is bounded by construction).
         if let Some(requested_offset) = input.byte_offset {
             use super::read_window::WINDOW_MAX_BYTES;
-            let read = if let Some(root) = confined_root {
-                super::read_confined_with_meta(root, &path).await
-            } else {
-                super::read_no_follow_with_meta(&path).await
-            };
-            let (content, read_meta) = match read {
+            let (content, read_meta) = match read_text_file(confined_root, &path).await {
                 Ok(cm) => cm,
                 Err(e) => return Ok(super::file_io_error(e, &input.path)),
             };
@@ -467,18 +462,12 @@ impl ReadFileTool {
             // Snap the start BACK to a UTF-8 boundary (re-serving at most 3
             // bytes; never leaving a gap), the end back likewise, and
             // guarantee at least one whole character of progress.
-            let mut start_b = requested_offset;
-            while start_b > 0 && !content.is_char_boundary(start_b) {
-                start_b -= 1;
-            }
+            let start_b = floor_char_boundary(&content, requested_offset);
             let want = input
                 .byte_limit
                 .unwrap_or(WINDOW_MAX_BYTES)
                 .min(WINDOW_MAX_BYTES);
-            let mut end_b = start_b.saturating_add(want).min(total);
-            while end_b > start_b && !content.is_char_boundary(end_b) {
-                end_b -= 1;
-            }
+            let mut end_b = floor_char_boundary(&content, start_b.saturating_add(want).min(total));
             if end_b <= start_b {
                 end_b = start_b + 1;
                 while end_b < total && !content.is_char_boundary(end_b) {
@@ -499,22 +488,7 @@ impl ReadFileTool {
             // backstop that keeps the loop's blind head/tail cut from ever
             // mangling the footer in a release build.
             output = clamp_armed_return(output);
-            let session = ctx.parent_session_key.clone().unwrap_or_default();
-            // T-0380: mirror the loop's routing — a file-content tool only
-            // gets the credentials scrub, so `tainted` keeps meaning "the
-            // model did not receive these exact bytes" (a 64-hex lockfile
-            // checksum is verbatim, not taint).
-            let tainted = crate::sanitize::sanitize_credentials(&output) != output;
-            super::read_window::record_view(
-                &session,
-                &path,
-                read_meta.epoch,
-                start_b,
-                end_b,
-                total,
-                tainted,
-                read_meta.transformed,
-            );
+            record_armed_view(ctx, &path, read_meta, start_b, end_b, total, &output);
             return Ok(ToolResult::ok(output));
         }
 
@@ -540,12 +514,7 @@ impl ReadFileTool {
         }
 
         // Read file (O_NOFOLLOW atomically rejects symlinks, no TOCTOU race)
-        let read = if let Some(root) = confined_root {
-            super::read_confined_with_meta(root, &path).await
-        } else {
-            super::read_no_follow_with_meta(&path).await
-        };
-        let (content, read_meta) = match read {
+        let (content, read_meta) = match read_text_file(confined_root, &path).await {
             Ok(cm) => cm,
             Err(e) => return Ok(super::file_io_error(e, &input.path)),
         };
@@ -722,13 +691,10 @@ impl ReadFileTool {
         // partial with no honest line range, so it must not be cached.
         let mut skip_cache_put = false;
         if unarmed_cut {
+            let budget = floor_char_boundary(&output, cut_budget);
             // Every formatted content line ends in '\n' and content lines
             // never contain one, so the last newline inside the budget is a
             // whole-line boundary.
-            let mut budget = cut_budget;
-            while budget > 0 && !output.is_char_boundary(budget) {
-                budget -= 1;
-            }
             match output[..budget].rfind('\n') {
                 Some(nl) => {
                     output.truncate(nl + 1);
@@ -804,32 +770,71 @@ impl ReadFileTool {
         // whole-file rewrite from them would substitute redaction
         // placeholders for real content.
         if window_armed {
-            let session = ctx.parent_session_key.clone().unwrap_or_default();
             let byte_start = line_start_byte_offset(&content, start + 1);
             let byte_end = if included_end >= total_lines {
                 content.len()
             } else {
                 line_start_byte_offset(&content, included_end + 1)
             };
-            // T-0380: mirror the loop's routing — a file-content tool only
-            // gets the credentials scrub, so `tainted` keeps meaning "the
-            // model did not receive these exact bytes" (a 64-hex lockfile
-            // checksum is verbatim, not taint).
-            let tainted = crate::sanitize::sanitize_credentials(&output) != output;
-            super::read_window::record_view(
-                &session,
+            record_armed_view(
+                ctx,
                 &path,
-                read_meta.epoch,
+                read_meta,
                 byte_start,
                 byte_end,
                 content.len(),
-                tainted,
-                read_meta.transformed,
+                &output,
             );
         }
 
         Ok(ToolResult::ok(output))
     }
+}
+
+async fn read_text_file(
+    confined_root: Option<&std::path::Path>,
+    path: &std::path::Path,
+) -> std::io::Result<(String, super::ReadMeta)> {
+    if let Some(root) = confined_root {
+        super::read_confined_with_meta(root, path).await
+    } else {
+        super::read_no_follow_with_meta(path).await
+    }
+}
+
+fn floor_char_boundary(s: &str, mut idx: usize) -> usize {
+    idx = idx.min(s.len());
+    while idx > 0 && !s.is_char_boundary(idx) {
+        idx -= 1;
+    }
+    idx
+}
+
+fn record_armed_view(
+    ctx: &ToolContext,
+    path: &std::path::Path,
+    read_meta: super::ReadMeta,
+    start: usize,
+    end: usize,
+    total: usize,
+    output: &str,
+) {
+    let session = ctx.parent_session_key.as_deref().unwrap_or_default();
+    // T-0380: mirror the loop's routing — a file-content tool only
+    // gets the credentials scrub, so `tainted` keeps meaning "the
+    // model did not receive these exact bytes" (a 64-hex lockfile
+    // checksum is verbatim, not taint).
+    let tainted = crate::sanitize::sanitize_credentials(output) != output;
+    super::read_window::record_view(
+        session,
+        path,
+        read_meta.epoch,
+        start,
+        end,
+        total,
+        tainted,
+        read_meta.transformed,
+    );
 }
 
 /// R5: clamp an ARMED `read_file` return as a real runtime operation. Every
@@ -878,14 +883,9 @@ fn user_range(start: Option<usize>, end: Option<usize>) -> Option<(u64, u64)> {
 /// re-reading the file. A full-file cache satisfies any request. A partial
 /// cache satisfies a request only if the ranges agree exactly.
 fn cache_matches_request(entry: &CacheEntry, requested_range: Option<(u64, u64)>) -> bool {
-    match (entry.view_range, requested_range) {
-        // Full-file cache covers a full-file request.
-        (None, None) => true,
-        // A full-file read cannot satisfy a partial request without knowing
-        // the file's line count. Be conservative.
-        (None, Some(_)) => false,
-        // A partial cache cannot satisfy a full request.
-        (Some(_), None) => false,
-        (Some(cached), Some(requested)) => cached == requested,
-    }
+    // Full-file cache covers a full-file request (`None == None`). A
+    // full-file read cannot satisfy a partial request without knowing the
+    // file's line count — be conservative — and a partial cache cannot
+    // satisfy a full request; so only an exact range match hits.
+    entry.view_range == requested_range
 }

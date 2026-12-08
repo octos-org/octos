@@ -634,6 +634,51 @@ pub(crate) async fn run_attempt(
     }
 }
 
+pub(crate) fn rejected_verdict(reason: String) -> (AcceptanceVerdict, Option<String>) {
+    (
+        AcceptanceVerdict::Rejected {
+            reason: reason.clone(),
+        },
+        Some(reason),
+    )
+}
+
+pub(crate) fn terminated_verdict(reason: String) -> (AcceptanceVerdict, Option<String>) {
+    (
+        AcceptanceVerdict::Terminated {
+            reason: reason.clone(),
+        },
+        Some(reason),
+    )
+}
+
+pub(crate) async fn remove_checkout_async(
+    repo_root: PathBuf,
+    work_root: PathBuf,
+    checkout: PathBuf,
+) {
+    let _ = tokio::task::spawn_blocking(move || {
+        octos_runtime_support::remove_checkout_keep_branch(&repo_root, &work_root, &checkout);
+    })
+    .await;
+}
+
+pub(crate) async fn wait_with_kill<T>(
+    pid: Option<u32>,
+    budget: Duration,
+    fut: impl std::future::Future<Output = std::io::Result<T>>,
+) -> Option<std::io::Result<T>> {
+    match tokio::time::timeout(budget, fut).await {
+        Ok(res) => Some(res),
+        Err(_elapsed) => {
+            if let Some(pid) = pid {
+                octos_agent::kill_child_process(pid).await;
+            }
+            None
+        }
+    }
+}
+
 /// The verdict plus the fields fed into the [`ChildResultSnapshot`].
 struct Computed {
     verdict: AcceptanceVerdict,
@@ -911,12 +956,7 @@ async fn run_acceptance(
             %reason,
             "fleet worker: acceptance gate fails closed on unsupported/failed criteria",
         );
-        return (
-            AcceptanceVerdict::Rejected {
-                reason: reason.clone(),
-            },
-            Some(reason),
-        );
+        return rejected_verdict(reason);
     }
 
     // No `CommandExit` validators — any `FileExists` criteria already passed
@@ -950,13 +990,7 @@ async fn run_acceptance(
     ) {
         Ok(registry) => registry,
         Err(err) => {
-            let reason = format!("invalid worker grant for acceptance: {err}");
-            return (
-                AcceptanceVerdict::Terminated {
-                    reason: reason.clone(),
-                },
-                Some(reason),
-            );
+            return terminated_verdict(format!("invalid worker grant for acceptance: {err}"));
         }
     };
     let runner = ValidatorRunner::new(Arc::new(registry), workspace_root.to_path_buf())
@@ -967,15 +1001,7 @@ async fn run_acceptance(
         "fleet-worker".to_string(),
     );
 
-    let deadline_terminated = || {
-        let reason = "acceptance deadline exceeded".to_string();
-        (
-            AcceptanceVerdict::Terminated {
-                reason: reason.clone(),
-            },
-            Some(reason),
-        )
-    };
+    let deadline_terminated = || terminated_verdict("acceptance deadline exceeded".to_string());
 
     let mut outcomes: Vec<ValidatorOutcome> = Vec::with_capacity(command_validators.len());
     for mut validator in command_validators {
@@ -1046,12 +1072,7 @@ async fn run_acceptance(
             .map(|o| format!("{}: {}", o.validator_id, o.reason))
             .collect();
         let reason = format!("acceptance failed — {}", failed.join("; "));
-        (
-            AcceptanceVerdict::Rejected {
-                reason: reason.clone(),
-            },
-            Some(reason),
-        )
+        rejected_verdict(reason)
     }
 }
 
@@ -1121,19 +1142,14 @@ pub(crate) async fn run_sandboxed_git(
         .spawn()
         .map_err(|e| format!("failed to spawn sandboxed git op: {e}"))?;
     let pid = child.id();
-    match tokio::time::timeout(bounded, child.wait()).await {
-        Ok(Ok(status)) if status.success() => Ok(()),
-        Ok(Ok(status)) => Err(format!("sandboxed git op exited with {status}")),
-        Ok(Err(e)) => Err(format!("sandboxed git op wait failed: {e}")),
-        Err(_elapsed) => {
-            if let Some(pid) = pid {
-                octos_agent::kill_child_process(pid).await;
-            }
-            Err(format!(
-                "sandboxed git op timed out after {}s (killed)",
-                bounded.as_secs()
-            ))
-        }
+    match wait_with_kill(pid, bounded, child.wait()).await {
+        Some(Ok(status)) if status.success() => Ok(()),
+        Some(Ok(status)) => Err(format!("sandboxed git op exited with {status}")),
+        Some(Err(e)) => Err(format!("sandboxed git op wait failed: {e}")),
+        None => Err(format!(
+            "sandboxed git op timed out after {}s (killed)",
+            bounded.as_secs()
+        )),
     }
 }
 

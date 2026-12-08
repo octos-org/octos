@@ -6,7 +6,9 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::team_audit::{TeamAuditInput, insert_audit_tx, table_exists};
-use crate::team_auth::{TeamAuthError, TeamStore, map_sql, now_ms, ts_to_utc};
+use crate::team_auth::{
+    TeamAuthError, TeamStore, map_sql, now_ms, ts_to_utc, tx_exec, tx_query_opt,
+};
 
 pub const MAX_TEAM_SPEND_MICROUSD: u64 = (1_u64 << 53) - 1;
 
@@ -124,6 +126,7 @@ pub(crate) struct RawPolicy {
     pub per_session: Option<u64>,
     pub lifetime: Option<u64>,
     pub revision: i64,
+    pub updated_ms: Option<i64>,
 }
 
 pub(crate) const OVERRIDE_SELECT: &str = "SELECT o.id, o.attempt_id, o.charged_member_id, o.charged_user_id, o.workspace_id, o.session_id, o.job_id, o.origin_kind, o.reason_kind, o.model, o.route, o.estimated_max_microusd, o.affected_json, o.policy_revision, o.status, o.approved_max_microusd, o.decided_by_member_id, o.created_ms, o.decided_ms, m.email FROM team_spend_overrides o LEFT JOIN team_members m ON m.id = o.charged_member_id";
@@ -152,20 +155,18 @@ pub(crate) fn load_policy(
     tenant: &str,
     key: &str,
 ) -> Result<RawPolicy, TeamAuthError> {
-    let row = tx
-        .query_row(
-            "SELECT daily_microusd, per_session_microusd, lifetime_microusd, revision FROM team_spend_policies WHERE tenant_id = ?1 AND target_key = ?2",
-            params![tenant, key],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-        )
-        .optional()
-        .map_err(map_sql)?;
-    match row {
-        Some((d, s, l, rev)) => Ok(RawPolicy {
+    match tx_query_opt(
+        tx,
+        "SELECT daily_microusd, per_session_microusd, lifetime_microusd, revision, updated_ms FROM team_spend_policies WHERE tenant_id = ?1 AND target_key = ?2",
+        params![tenant, key],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+    )? {
+        Some((d, s, l, rev, updated_ms)) => Ok(RawPolicy {
             daily: opt_u64(d)?,
             per_session: opt_u64(s)?,
             lifetime: opt_u64(l)?,
             revision: rev,
+            updated_ms: Some(updated_ms),
         }),
         None => Ok(RawPolicy::default()),
     }
@@ -175,14 +176,18 @@ pub(crate) fn load_balance(
     tx: &Transaction<'_>,
     key: &str,
 ) -> Result<(u64, u64, u64), TeamAuthError> {
-    let row = tx
-        .query_row(
-            "SELECT charged_microusd, reserved_microusd, unknown_count FROM team_spend_balances WHERE scope_key = ?1",
-            params![key],
-            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?)),
-        )
-        .optional()
-        .map_err(map_sql)?;
+    let row = tx_query_opt(
+        tx,
+        "SELECT charged_microusd, reserved_microusd, unknown_count FROM team_spend_balances WHERE scope_key = ?1",
+        params![key],
+        |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, i64>(2)?,
+            ))
+        },
+    )?;
     Ok(row.map_or((0, 0, 0), |(c, r, u)| {
         (c.max(0) as u64, r.max(0) as u64, u.max(0) as u64)
     }))
@@ -196,13 +201,13 @@ fn save_balance(
     unknown: u64,
     now: i64,
 ) -> Result<(), TeamAuthError> {
-    tx.execute(
+    tx_exec(
+        tx,
         "INSERT INTO team_spend_balances (scope_key, charged_microusd, reserved_microusd, unknown_count, updated_ms)
          VALUES (?1, ?2, ?3, ?4, ?5)
          ON CONFLICT(scope_key) DO UPDATE SET charged_microusd = excluded.charged_microusd, reserved_microusd = excluded.reserved_microusd, unknown_count = excluded.unknown_count, updated_ms = excluded.updated_ms",
         params![key, to_i64(charged)?, to_i64(reserved)?, i64::try_from(unknown).unwrap_or(i64::MAX), now],
-    )
-    .map_err(map_sql)?;
+    )?;
     Ok(())
 }
 

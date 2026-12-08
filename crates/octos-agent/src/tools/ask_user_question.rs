@@ -65,6 +65,18 @@ impl AskUserQuestionTool {
     }
 }
 
+fn req_trimmed_str<'a>(
+    obj: &'a serde_json::Map<String, Value>,
+    key: &str,
+    ctx: &str,
+) -> Result<&'a str> {
+    obj.get(key)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| eyre!("ask_user_question: {ctx} requires a non-empty `{key}`"))
+}
+
 /// Parse + validate the LLM-supplied `questions` array against the spec
 /// bounds. Returns a typed input error so the model sees the failure and can
 /// retry with corrected arguments. The server forces `allow_free_text = true`
@@ -77,7 +89,7 @@ fn parse_questions(args: &Value) -> Result<Vec<UserQuestion>> {
         .as_array()
         .ok_or_else(|| eyre!("ask_user_question: `questions` must be an array"))?;
 
-    if raw.len() < MIN_QUESTIONS || raw.len() > MAX_QUESTIONS {
+    if !(MIN_QUESTIONS..=MAX_QUESTIONS).contains(&raw.len()) {
         return Err(eyre!(
             "ask_user_question: expected {MIN_QUESTIONS}..={MAX_QUESTIONS} questions, got {}",
             raw.len()
@@ -86,18 +98,11 @@ fn parse_questions(args: &Value) -> Result<Vec<UserQuestion>> {
 
     let mut questions = Vec::with_capacity(raw.len());
     for (idx, entry) in raw.iter().enumerate() {
+        let qctx = format!("question {idx}");
         let entry = entry
             .as_object()
-            .ok_or_else(|| eyre!("ask_user_question: question {idx} must be an object"))?;
+            .ok_or_else(|| eyre!("ask_user_question: {qctx} must be an object"))?;
 
-        let header_raw = entry
-            .get("header")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|h| !h.is_empty())
-            .ok_or_else(|| {
-                eyre!("ask_user_question: question {idx} requires a non-empty `header`")
-            })?;
         // Header length is a COSMETIC ceiling (the picker renders a short tab
         // label). Real LLMs routinely send a longer descriptive header
         // ("Favorite Color") — hard-failing there made the whole call fail and
@@ -106,47 +111,27 @@ fn parse_questions(args: &Value) -> Result<Vec<UserQuestion>> {
         // it char-boundary-safe instead of rejecting so the request stays
         // answerable. The truncation marker keeps the label readable when it
         // overflows.
-        let header = clamp_header(header_raw);
-
-        let question = entry
-            .get("question")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|q| !q.is_empty())
-            .ok_or_else(|| {
-                eyre!("ask_user_question: question {idx} requires a non-empty `question`")
-            })?
-            .to_owned();
+        let header = clamp_header(req_trimmed_str(entry, "header", &qctx)?);
+        let question = req_trimmed_str(entry, "question", &qctx)?.to_owned();
 
         let raw_options = entry
             .get("options")
             .and_then(Value::as_array)
-            .ok_or_else(|| {
-                eyre!("ask_user_question: question {idx} requires an `options` array")
-            })?;
-        if raw_options.len() < MIN_OPTIONS || raw_options.len() > MAX_OPTIONS {
+            .ok_or_else(|| eyre!("ask_user_question: {qctx} requires an `options` array"))?;
+        if !(MIN_OPTIONS..=MAX_OPTIONS).contains(&raw_options.len()) {
             return Err(eyre!(
-                "ask_user_question: question {idx} expected {MIN_OPTIONS}..={MAX_OPTIONS} options, got {}",
+                "ask_user_question: {qctx} expected {MIN_OPTIONS}..={MAX_OPTIONS} options, got {}",
                 raw_options.len()
             ));
         }
 
         let mut options = Vec::with_capacity(raw_options.len());
         for (opt_idx, opt) in raw_options.iter().enumerate() {
-            let opt = opt.as_object().ok_or_else(|| {
-                eyre!("ask_user_question: question {idx} option {opt_idx} must be an object")
-            })?;
-            let label = opt
-                .get("label")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|l| !l.is_empty())
-                .ok_or_else(|| {
-                    eyre!(
-                        "ask_user_question: question {idx} option {opt_idx} requires a non-empty `label`"
-                    )
-                })?
-                .to_owned();
+            let octx = format!("{qctx} option {opt_idx}");
+            let opt = opt
+                .as_object()
+                .ok_or_else(|| eyre!("ask_user_question: {octx} must be an object"))?;
+            let label = req_trimmed_str(opt, "label", &octx)?.to_owned();
             // `description` is optional-friendly: default to empty so a terse
             // model call still validates.
             let description = opt
@@ -361,7 +346,7 @@ impl Tool for AskUserQuestionTool {
                     structured_metadata: Some(json!({
                         "codex_tool": "ask_user_question",
                         "host_response_channel": "attached",
-                        "answers": serde_json::to_value(&answers).unwrap_or(Value::Null),
+                        "answers": answers_value,
                     })),
                     ..Default::default()
                 })

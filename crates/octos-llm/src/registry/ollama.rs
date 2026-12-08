@@ -3,10 +3,9 @@ use std::sync::Arc;
 use eyre::Result;
 
 use crate::local_context_probe::LocalContextProbe;
-use crate::openai::OpenAIProvider;
 use crate::provider::LlmProvider;
 
-use super::{CreateParams, ProviderEntry};
+use super::{CreateParams, ProviderEntry, build_openai_provider, resolve_model};
 
 pub const ENTRY: ProviderEntry = ProviderEntry {
     name: "ollama",
@@ -26,27 +25,18 @@ pub const ENTRY: ProviderEntry = ProviderEntry {
 
 fn create(p: CreateParams) -> Result<Arc<dyn LlmProvider>> {
     let http_timeout = p.http_timeout();
-    let model = p
-        .model
-        .or_else(|| ENTRY.default_model().map(str::to_string))
-        .ok_or_else(|| {
-            eyre::eyre!(
-                "{}: no model given and the catalog declares no default for this family",
-                ENTRY.name
-            )
-        })?;
+    let model = resolve_model(ENTRY.name, p.model)?;
     let url = p
         .base_url
         .unwrap_or_else(|| "http://localhost:11434/v1".into());
-    let mut provider = OpenAIProvider::new("ollama", &model)
-        .with_provider_label("ollama")
-        .with_base_url(&url);
-    if let Some(hints) = p.model_hints {
-        provider = provider.with_hints(hints);
-    }
-    if let Some((t, c)) = http_timeout {
-        provider = provider.with_http_timeout(t, c);
-    }
+    let provider = build_openai_provider(
+        Some("ollama"),
+        "ollama",
+        &model,
+        Some(&url),
+        p.model_hints,
+        http_timeout,
+    );
     // Same class of local server as the `local` family: the catalog's
     // context_window is a guess, the running server knows. Ollama serves
     // neither /props nor context metadata on /v1/models — its allocated

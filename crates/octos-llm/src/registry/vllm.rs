@@ -3,10 +3,9 @@ use std::sync::Arc;
 use eyre::Result;
 
 use crate::local_context_probe::LocalContextProbe;
-use crate::openai::OpenAIProvider;
 use crate::provider::LlmProvider;
 
-use super::{CreateParams, ProviderEntry};
+use super::{CreateParams, ProviderEntry, build_openai_provider};
 
 pub const ENTRY: ProviderEntry = ProviderEntry {
     name: "vllm",
@@ -36,15 +35,14 @@ fn create(p: CreateParams) -> Result<Arc<dyn LlmProvider>> {
     let url = p
         .base_url
         .ok_or_else(|| eyre::eyre!("vllm provider requires --base-url to be specified"))?;
-    let mut provider = OpenAIProvider::new(&key, &model)
-        .with_provider_label("vllm")
-        .with_base_url(&url);
-    if let Some(hints) = p.model_hints {
-        provider = provider.with_hints(hints);
-    }
-    if let Some((t, c)) = http_timeout {
-        provider = provider.with_http_timeout(t, c);
-    }
+    let provider = build_openai_provider(
+        Some("vllm"),
+        &key,
+        &model,
+        Some(&url),
+        p.model_hints,
+        http_timeout,
+    );
     // Same class of local server as the `local` family: the catalog's
     // context_window is a guess, the running server knows (vLLM reports
     // max_model_len on /v1/models) — probe it (see `local_context_probe`).

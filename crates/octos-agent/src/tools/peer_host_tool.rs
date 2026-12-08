@@ -278,6 +278,28 @@ impl HostRoutedTool {
         &self.decl
     }
 
+    fn record_audit(
+        &self,
+        ctx: &ToolContext,
+        started: Instant,
+        args_bytes: usize,
+        decision: &'static str,
+        outcome: String,
+        result_bytes: usize,
+    ) {
+        self.router.record(HostToolAudit {
+            tool: self.decl.name.clone(),
+            app: self.decl.owner_app().to_owned(),
+            tool_call_id: ctx.tool_id.clone(),
+            risk: self.decl.risk.as_str(),
+            decision,
+            outcome,
+            duration_ms: started.elapsed().as_millis() as u64,
+            args_bytes,
+            result_bytes,
+        });
+    }
+
     fn refuse(
         &self,
         ctx: &ToolContext,
@@ -286,17 +308,7 @@ impl HostRoutedTool {
         decision: &'static str,
         message: String,
     ) -> ToolResult {
-        self.router.record(HostToolAudit {
-            tool: self.decl.name.clone(),
-            app: self.decl.owner_app().to_owned(),
-            tool_call_id: ctx.tool_id.clone(),
-            risk: self.decl.risk.as_str(),
-            decision,
-            outcome: "not_called".into(),
-            duration_ms: started.elapsed().as_millis() as u64,
-            args_bytes,
-            result_bytes: 0,
-        });
+        self.record_audit(ctx, started, args_bytes, decision, "not_called".into(), 0);
         ToolResult {
             output: message,
             success: false,
@@ -607,17 +619,14 @@ impl Tool for HostRoutedTool {
                 message.len(),
             ),
         };
-        self.router.record(HostToolAudit {
-            tool: self.decl.name.clone(),
-            app: self.decl.owner_app().to_owned(),
-            tool_call_id: ctx.tool_id.clone(),
-            risk: self.decl.risk.as_str(),
-            decision,
-            outcome: outcome_label,
-            duration_ms: started.elapsed().as_millis() as u64,
+        self.record_audit(
+            ctx,
+            started,
             args_bytes,
+            decision,
+            outcome_label,
             result_bytes,
-        });
+        );
         Ok(result)
     }
 }

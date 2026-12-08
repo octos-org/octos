@@ -384,48 +384,44 @@ impl Fleet {
             });
         }
 
-        // Retitle: spec-only, must not interrupt children / bump generation.
-        if let PlanEdit::Retitle {
-            task_id,
-            title,
-            detail,
-        } = &edit
-        {
-            if !plan.tasks.iter().any(|t| &t.task_id == task_id) {
-                return Err(PlanGraphError::UnknownTask(task_id.clone()).into());
+        // Retitle / SetGrant: targeted, spec-only edits that never bump generation.
+        match &edit {
+            // Retitle: spec-only, must not interrupt children / bump generation.
+            PlanEdit::Retitle {
+                task_id,
+                title,
+                detail,
+            } => {
+                require_task_exists(&plan.tasks, task_id)?;
+                return self
+                    .store
+                    .retitle_task(
+                        &self.fleet_id,
+                        expected_revision,
+                        task_id,
+                        title,
+                        detail,
+                        now_ms,
+                    )
+                    .await;
             }
-            let outcome = self
-                .store
-                .retitle_task(
-                    &self.fleet_id,
-                    expected_revision,
-                    task_id,
-                    title,
-                    detail,
-                    now_ms,
-                )
-                .await?;
-            return Ok(outcome);
-        }
-
-        // PR B — SetGrant: targeted grant-widen + Blocked→Ready resume. Like
-        // Retitle it must NOT interrupt other children or bump generation, so it
-        // routes to the dedicated `set_task_grant` store op, never `replan`.
-        if let PlanEdit::SetGrant { task_id, grant } = &edit {
-            if !plan.tasks.iter().any(|t| &t.task_id == task_id) {
-                return Err(PlanGraphError::UnknownTask(task_id.clone()).into());
+            // PR B — SetGrant: targeted grant-widen + Blocked→Ready resume. Like
+            // Retitle it must NOT interrupt other children or bump generation, so it
+            // routes to the dedicated `set_task_grant` store op, never `replan`.
+            PlanEdit::SetGrant { task_id, grant } => {
+                require_task_exists(&plan.tasks, task_id)?;
+                return self
+                    .store
+                    .set_task_grant(
+                        &self.fleet_id,
+                        expected_revision,
+                        task_id,
+                        grant.clone(),
+                        now_ms,
+                    )
+                    .await;
             }
-            let outcome = self
-                .store
-                .set_task_grant(
-                    &self.fleet_id,
-                    expected_revision,
-                    task_id,
-                    grant.clone(),
-                    now_ms,
-                )
-                .await?;
-            return Ok(outcome);
+            _ => {}
         }
 
         // P2-d: a terminal task's spec is frozen — reject retargeting its
@@ -631,6 +627,27 @@ impl std::fmt::Display for PlanGraphError {
 
 impl std::error::Error for PlanGraphError {}
 
+fn require_task_exists(
+    tasks: &[PlanTask],
+    task_id: &str,
+) -> std::result::Result<(), PlanGraphError> {
+    if tasks.iter().any(|t| t.task_id == task_id) {
+        Ok(())
+    } else {
+        Err(PlanGraphError::UnknownTask(task_id.to_string()))
+    }
+}
+
+fn find_task_mut<'a>(
+    tasks: &'a mut [PlanTask],
+    task_id: &str,
+) -> std::result::Result<&'a mut PlanTask, PlanGraphError> {
+    tasks
+        .iter_mut()
+        .find(|t| t.task_id == task_id)
+        .ok_or_else(|| PlanGraphError::UnknownTask(task_id.to_string()))
+}
+
 /// Apply `edit` to `tasks` in place, returning a decision-log note. Only
 /// structural checks that need the edit's own shape live here (dup add,
 /// unknown target, empty split, `SplitTask` id reuse); the whole-graph
@@ -660,31 +677,20 @@ fn apply_edit_to_tasks(
             title,
             detail,
         } => {
-            let t = tasks
-                .iter_mut()
-                .find(|t| t.task_id == task_id)
-                .ok_or_else(|| PlanGraphError::UnknownTask(task_id.clone()))?;
+            let t = find_task_mut(tasks, &task_id)?;
             t.title = title;
             t.detail = detail;
             Ok(())
         }
         PlanEdit::RetargetDeps { task_id, deps } => {
-            let t = tasks
-                .iter_mut()
-                .find(|t| t.task_id == task_id)
-                .ok_or_else(|| PlanGraphError::UnknownTask(task_id.clone()))?;
-            t.deps = deps;
+            find_task_mut(tasks, &task_id)?.deps = deps;
             Ok(())
         }
         // PR B: SetGrant is spec-only (like Retitle) and is early-returned by
         // `apply_edit` to `set_task_grant`, so it never reaches this structural
         // path. The arm exists for exhaustiveness and does the pure spec change.
         PlanEdit::SetGrant { task_id, grant } => {
-            let t = tasks
-                .iter_mut()
-                .find(|t| t.task_id == task_id)
-                .ok_or_else(|| PlanGraphError::UnknownTask(task_id.clone()))?;
-            t.grant = grant;
+            find_task_mut(tasks, &task_id)?.grant = grant;
             Ok(())
         }
         PlanEdit::SplitTask { task_id, into } => {

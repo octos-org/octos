@@ -85,25 +85,18 @@ impl MutationFile {
     fn set_title(mut self, title: &str) -> Result<()> {
         self.meta.insert("title".into(), title.into());
         self.meta.insert("title_manual".into(), true.into());
-        let tmp = rewrite_tmp_path(&self.path);
-        let result = (|| -> Result<()> {
-            let mut file = std::fs::File::create(&tmp)?;
-            serde_json::to_writer(&mut file, &self.meta)?;
+        lifecycle::atomic_write_file(&self.path, |file| {
+            serde_json::to_writer(&mut *file, &self.meta)?;
             file.write_all(b"\n")?;
             // Preserve every message/control row byte for byte, and never
             // collapse, copy, or delete sealed segments while renaming.
             file.write_all(&self.content[self.rows_start..])?;
-            file.sync_all()?;
-            std::fs::rename(&tmp, &self.path)?;
-            if let Some(parent) = self.path.parent() {
-                fsync_dir(parent);
-            }
             Ok(())
-        })();
-        if result.is_err() {
-            let _ = std::fs::remove_file(tmp);
+        })?;
+        if let Some(parent) = self.path.parent() {
+            fsync_dir(parent);
         }
-        result
+        Ok(())
     }
 }
 

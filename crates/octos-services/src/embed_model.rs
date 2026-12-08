@@ -249,9 +249,14 @@ fn download_and_verify(
         .enable_all()
         .build()
         .wrap_err("failed to build the download runtime")?;
+    let budget = total;
     runtime.block_on(async move {
+        let deadline = tokio::time::Instant::now() + budget;
+        let on_timeout = || {
+            let _ = std::fs::remove_file(&part);
+            eyre::eyre!("model download timed out after {}ms", budget.as_millis())
+        };
         let client = reqwest::Client::builder()
-            .timeout(total)
             .read_timeout(read_timeout)
             .user_agent(concat!("octos/", env!("CARGO_PKG_VERSION")))
             .build()
@@ -268,9 +273,9 @@ fn download_and_verify(
             );
             request = request.header(reqwest::header::RANGE, format!("bytes={prefix_bytes}-"));
         }
-        let mut response = request
-            .send()
+        let mut response = tokio::time::timeout_at(deadline, request.send())
             .await
+            .map_err(|_| on_timeout())?
             .wrap_err("model download request failed")?
             .error_for_status()
             .wrap_err("model download refused")?;
@@ -302,10 +307,13 @@ fn download_and_verify(
                 tracing::warn!(
                     "unexpected Content-Range on resume — fetching the full file instead"
                 );
-                response = client
-                    .get(source.url)
-                    .send()
+                drop(response);
+                if tokio::time::Instant::now() >= deadline {
+                    return Err(on_timeout());
+                }
+                response = tokio::time::timeout_at(deadline, client.get(source.url).send())
                     .await
+                    .map_err(|_| on_timeout())?
                     .wrap_err("model download request failed")?
                     .error_for_status()
                     .wrap_err("model download refused")?;
@@ -337,11 +345,13 @@ fn download_and_verify(
             std::io::copy(&mut prefix_file, &mut hasher).wrap_err("prefix hash read failed")?;
             total = prefix_bytes;
         }
-        while let Some(chunk) = response
-            .chunk()
-            .await
-            .wrap_err("model download read failed")?
-        {
+        while let Some(chunk) = match tokio::time::timeout_at(deadline, response.chunk()).await {
+            Ok(res) => res.wrap_err("model download read failed")?,
+            Err(_) => {
+                drop(file);
+                return Err(on_timeout());
+            }
+        } {
             hasher.update(&chunk);
             file.write_all(&chunk)
                 .wrap_err("model download write failed")?;

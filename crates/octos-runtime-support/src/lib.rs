@@ -20,8 +20,8 @@ pub use git_worktree::{
     clean_checkout_path, clear_worktree_admin_entry, commit_has_regular_file,
     deliverable_commit_command, git_ref_exists, inspect_recorded_checkout, is_git_repo,
     is_work_checkout, new_work_checkout, prepare_clean_checkout_dir, prepare_fleet_worktree,
-    probe_git_repo, recovery_snapshot_command, remove_checkout_keep_branch, sweep_task_checkouts,
-    worktree_populate_command,
+    probe_git_repo, recovery_snapshot_command, remove_checkout_keep_branch, sh_single_quote,
+    sweep_task_checkouts, worktree_populate_command,
 };
 pub use session_scope::{
     DEFAULT_MULTI_TENANT_SHARED_ZONE_NAMES, HiddenFolders, MULTI_TENANT_USERS_DIR_NAME,

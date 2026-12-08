@@ -63,27 +63,10 @@ pub fn seed_pricing_catalog(entries: &[(String, f64, f64)]) {
             map.insert(key.clone(), pricing);
             if let Some(model) = key.split('/').next_back() {
                 let bare = model.to_lowercase();
-                let segments = key.matches('/').count();
                 // Lowercased only for the deterministic tie-break comparison; the
                 // full key itself is inserted above in its original case.
-                let key_lower = key.to_lowercase();
-                let take = match bare_owner.get(&bare) {
-                    None => true,
-                    Some((owned_seg, owner_key)) => {
-                        segments < *owned_seg
-                            || (segments == *owned_seg
-                                && (
-                                    crate::context::provider_prefix(&key_lower),
-                                    key_lower.as_str(),
-                                ) < (
-                                    crate::context::provider_prefix(owner_key),
-                                    owner_key.as_str(),
-                                ))
-                    }
-                };
-                if take {
-                    map.insert(bare.clone(), pricing);
-                    bare_owner.insert(bare, (segments, key_lower));
+                if crate::context::claim_bare_alias(&mut bare_owner, &bare, key) {
+                    map.insert(bare, pricing);
                 }
             }
         }
@@ -93,11 +76,6 @@ pub fn seed_pricing_catalog(entries: &[(String, f64, f64)]) {
 
 fn catalog_pricing(model_id: &str) -> Option<ModelPricing> {
     let guard = PRICING_CATALOG.read().ok()?;
-    let map = guard.as_ref()?;
-    let m = model_id.to_lowercase();
-    if let Some(p) = map.get(&m) {
-        return Some(*p);
-    }
     // The substring fallback used to return the FIRST HashMap hit, which
     // made pricing nondeterministic whenever a model id matched several
     // keys ("gpt-5.2-codex" matches both "gpt-5.2" and "gpt-5" — which
@@ -107,17 +85,7 @@ fn catalog_pricing(model_id: &str) -> Option<ModelPricing> {
     //   2. Otherwise, among keys that contain the model id, the SHORTEST
     //      is the closest match.
     // Ties break lexicographically so equal-length keys are stable too.
-    let family = map
-        .iter()
-        .filter(|(key, _)| m.contains(key.as_str()))
-        .max_by(|(a, _), (b, _)| a.len().cmp(&b.len()).then_with(|| b.cmp(a)));
-    if let Some((_, p)) = family {
-        return Some(*p);
-    }
-    map.iter()
-        .filter(|(key, _)| key.contains(&m))
-        .min_by(|(a, _), (b, _)| a.len().cmp(&b.len()).then_with(|| a.cmp(b)))
-        .map(|(_, p)| *p)
+    crate::context::lookup_catalog_entry(guard.as_ref()?, model_id).copied()
 }
 
 /// Prompt-cache read multiplier on the input rate (Anthropic bills cache
@@ -326,67 +294,38 @@ pub fn model_pricing(model_id: &str) -> Option<ModelPricing> {
     }
     // Fallback to hardcoded defaults for models not in catalog
     let m = model_id.to_lowercase();
-
-    // Anthropic
-    if m.contains("claude-opus-4") || m.contains("claude-4-opus") {
-        return Some(ModelPricing {
-            input_per_million: 15.0,
-            output_per_million: 75.0,
-        });
-    }
-    if m.contains("claude-sonnet-4") || m.contains("claude-4-sonnet") {
-        return Some(ModelPricing {
-            input_per_million: 3.0,
-            output_per_million: 15.0,
-        });
-    }
-    if m.contains("claude-3-5-sonnet") {
-        return Some(ModelPricing {
-            input_per_million: 3.0,
-            output_per_million: 15.0,
-        });
-    }
-    if m.contains("claude-3-5-haiku") || m.contains("claude-haiku") {
-        return Some(ModelPricing {
-            input_per_million: 0.80,
-            output_per_million: 4.0,
-        });
-    }
-
-    // OpenAI — NOTE: gpt-4o-mini MUST be checked before gpt-4o (substring match)
-    if m.contains("gpt-4o-mini") {
-        return Some(ModelPricing {
-            input_per_million: 0.15,
-            output_per_million: 0.60,
-        });
-    }
-    if m.contains("gpt-4o") {
-        return Some(ModelPricing {
-            input_per_million: 2.50,
-            output_per_million: 10.0,
-        });
+    let p = |input_per_million, output_per_million| {
+        Some(ModelPricing {
+            input_per_million,
+            output_per_million,
+        })
+    };
+    // Special prefix/exact/negation rules checked in original priority order.
+    const BEFORE_O_SERIES: &[(&[&str], f64, f64)] = &[
+        // Anthropic
+        (&["claude-opus-4", "claude-4-opus"], 15.0, 75.0),
+        (&["claude-sonnet-4", "claude-4-sonnet"], 3.0, 15.0),
+        (&["claude-3-5-sonnet"], 3.0, 15.0),
+        (&["claude-3-5-haiku", "claude-haiku"], 0.80, 4.0),
+        // OpenAI — NOTE: gpt-4o-mini MUST be checked before gpt-4o (substring match)
+        (&["gpt-4o-mini"], 0.15, 0.60),
+        (&["gpt-4o"], 2.50, 10.0),
+    ];
+    for &(patterns, inp, out) in BEFORE_O_SERIES {
+        if patterns.iter().any(|pat| m.contains(pat)) {
+            return p(inp, out);
+        }
     }
     if m.starts_with("o3") || m.starts_with("o4") {
-        return Some(ModelPricing {
-            input_per_million: 10.0,
-            output_per_million: 40.0,
-        });
+        return p(10.0, 40.0);
     }
-
     // Gemini
     if m.contains("gemini-2") || m.contains("gemini-1.5") {
-        return Some(ModelPricing {
-            input_per_million: 0.075,
-            output_per_million: 0.30,
-        });
+        return p(0.075, 0.30);
     }
-
     // DeepSeek
     if m.contains("deepseek-r1") {
-        return Some(ModelPricing {
-            input_per_million: 0.55,
-            output_per_million: 2.19,
-        });
+        return p(0.55, 2.19);
     }
     // `deepseek-flash` (V4.1 Flash, the official API's only Flash id): $0.15
     // in / $0.60 out per MTok off-peak per DeepSeek's pricing page (peak hours
@@ -394,148 +333,57 @@ pub fn model_pricing(model_id: &str) -> Option<ModelPricing> {
     // only matters when the catalog is not seeded; it must precede the generic
     // `deepseek` arm, whose $0.27 / $1.10 would otherwise win.
     if m == "deepseek-flash" || m.ends_with("/deepseek-flash") {
-        return Some(ModelPricing {
-            input_per_million: 0.15,
-            output_per_million: 0.60,
-        });
+        return p(0.15, 0.60);
     }
-    if m.contains("deepseek") {
-        return Some(ModelPricing {
-            input_per_million: 0.27,
-            output_per_million: 1.10,
-        });
-    }
-
-    // Qwen
-    if m.contains("qwen3-coder") || m.contains("qwen3-235b") || m.contains("qwen3.5") {
-        return Some(ModelPricing {
-            input_per_million: 0.30,
-            output_per_million: 1.20,
-        });
-    }
-    if m.contains("qwen") {
-        return Some(ModelPricing {
-            input_per_million: 0.15,
-            output_per_million: 0.60,
-        });
-    }
-
-    // Llama (via NVIDIA NIM / Groq — pricing varies by host, using NVIDIA NIM rates)
-    if m.contains("llama-3.1-405b") || m.contains("llama-3.1-nemotron-ultra") {
-        return Some(ModelPricing {
-            input_per_million: 5.00,
-            output_per_million: 15.0,
-        });
-    }
-    if m.contains("llama-3.3-70b") || m.contains("llama-3.1-70b") || m.contains("llama-4-maverick")
-    {
-        return Some(ModelPricing {
-            input_per_million: 0.40,
-            output_per_million: 1.60,
-        });
-    }
-    if m.contains("llama-4-scout") || m.contains("llama3-70b") {
-        return Some(ModelPricing {
-            input_per_million: 0.30,
-            output_per_million: 1.20,
-        });
+    const AFTER_DEEPSEEK_FLASH: &[(&[&str], f64, f64)] = &[
+        (&["deepseek"], 0.27, 1.10),
+        // Qwen
+        (&["qwen3-coder", "qwen3-235b", "qwen3.5"], 0.30, 1.20),
+        (&["qwen"], 0.15, 0.60),
+        // Llama (via NVIDIA NIM / Groq — pricing varies by host, using NVIDIA NIM rates)
+        (&["llama-3.1-405b", "llama-3.1-nemotron-ultra"], 5.00, 15.0),
+        (
+            &["llama-3.3-70b", "llama-3.1-70b", "llama-4-maverick"],
+            0.40,
+            1.60,
+        ),
+        (&["llama-4-scout", "llama3-70b"], 0.30, 1.20),
+    ];
+    for &(patterns, inp, out) in AFTER_DEEPSEEK_FLASH {
+        if patterns.iter().any(|pat| m.contains(pat)) {
+            return p(inp, out);
+        }
     }
     // Match "llama" but not "ollama" (local runner, no pricing)
     if (m.contains("llama") && !m.contains("ollama")) || m.contains("meta/llama") {
-        return Some(ModelPricing {
-            input_per_million: 0.10,
-            output_per_million: 0.40,
-        });
+        return p(0.10, 0.40);
     }
-
-    // Mistral
-    if m.contains("mistral-large") {
-        return Some(ModelPricing {
-            input_per_million: 2.00,
-            output_per_million: 6.00,
-        });
-    }
-    if m.contains("mistral") || m.contains("mixtral") {
-        return Some(ModelPricing {
-            input_per_million: 0.20,
-            output_per_million: 0.60,
-        });
-    }
-
-    // Kimi / Moonshot — NOTE: kimi-k3.1 MUST be checked before kimi-k3, and
-    // both before the generic kimi-k2/moonshot branch: the full provider key
-    // ("moonshot/kimi-k3.1-pro") contains all three substrings.
-    if m.contains("kimi-k3.1") {
-        return Some(ModelPricing {
-            input_per_million: 2.00,
-            output_per_million: 10.0,
-        });
-    }
-    if m.contains("kimi-k3") {
-        return Some(ModelPricing {
-            input_per_million: 3.00,
-            output_per_million: 15.0,
-        });
-    }
-    if m.contains("kimi-k2") || m.contains("moonshot") {
-        return Some(ModelPricing {
-            input_per_million: 0.60,
-            output_per_million: 2.40,
-        });
-    }
-    if m.contains("kimi") {
-        return Some(ModelPricing {
-            input_per_million: 0.30,
-            output_per_million: 1.20,
-        });
-    }
-
-    // MiniMax
-    if m.contains("minimax-m4") {
-        return Some(ModelPricing {
-            input_per_million: 0.80,
-            output_per_million: 3.10,
-        });
-    }
-    if m.contains("minimax-m1") || m.contains("minimax-m2") {
-        return Some(ModelPricing {
-            input_per_million: 0.50,
-            output_per_million: 2.00,
-        });
-    }
-    if m.contains("minimax") {
-        return Some(ModelPricing {
-            input_per_million: 0.20,
-            output_per_million: 1.10,
-        });
-    }
-
-    // Zhipu GLM
-    if m.contains("glm-5") || m.contains("glm5") {
-        return Some(ModelPricing {
-            input_per_million: 0.50,
-            output_per_million: 2.00,
-        });
-    }
-    if m.contains("glm-4") || m.contains("glm4") {
-        return Some(ModelPricing {
-            input_per_million: 0.30,
-            output_per_million: 1.20,
-        });
-    }
-
-    // NVIDIA Nemotron
-    if m.contains("nemotron-super") || m.contains("nemotron-ultra") {
-        return Some(ModelPricing {
-            input_per_million: 1.50,
-            output_per_million: 5.00,
-        });
-    }
-    if m.contains("nemotron") {
-        return Some(ModelPricing {
-            input_per_million: 0.20,
-            output_per_million: 0.80,
-        });
+    const TAIL: &[(&[&str], f64, f64)] = &[
+        // Mistral
+        (&["mistral-large"], 2.00, 6.00),
+        (&["mistral", "mixtral"], 0.20, 0.60),
+        // Kimi / Moonshot — NOTE: kimi-k3.1 MUST be checked before kimi-k3, and
+        // both before the generic kimi-k2/moonshot branch: the full provider key
+        // ("moonshot/kimi-k3.1-pro") contains all three substrings.
+        (&["kimi-k3.1"], 2.00, 10.0),
+        (&["kimi-k3"], 3.00, 15.0),
+        (&["kimi-k2", "moonshot"], 0.60, 2.40),
+        (&["kimi"], 0.30, 1.20),
+        // MiniMax
+        (&["minimax-m4"], 0.80, 3.10),
+        (&["minimax-m1", "minimax-m2"], 0.50, 2.00),
+        (&["minimax"], 0.20, 1.10),
+        // Zhipu GLM
+        (&["glm-5", "glm5"], 0.50, 2.00),
+        (&["glm-4", "glm4"], 0.30, 1.20),
+        // NVIDIA Nemotron
+        (&["nemotron-super", "nemotron-ultra"], 1.50, 5.00),
+        (&["nemotron"], 0.20, 0.80),
+    ];
+    for &(patterns, inp, out) in TAIL {
+        if patterns.iter().any(|pat| m.contains(pat)) {
+            return p(inp, out);
+        }
     }
 
     None

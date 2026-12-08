@@ -284,13 +284,7 @@ pub struct PreparedWorktree {
 ///
 /// The branch is NEVER deleted here — it is the deliverable. Every git op runs
 /// hooks-disabled (module SECURITY note).
-pub fn prepare_fleet_worktree(
-    repo_root: &Path,
-    work_root: &Path,
-    branch: &str,
-    checkout: &Path,
-) -> Result<PreparedWorktree> {
-    validate_fleet_branch(branch)?;
+fn resolve_controller_repo(repo_root: &Path) -> Result<(PathBuf, PathBuf)> {
     if !is_git_repo(repo_root) {
         return Err(eyre!(
             "controller workspace {} is not a git repository",
@@ -300,6 +294,17 @@ pub fn prepare_fleet_worktree(
     let canonical_root = std::fs::canonicalize(repo_root)
         .wrap_err_with(|| format!("failed to canonicalize repo root {}", repo_root.display()))?;
     let git_dir = git_common_dir(&canonical_root)?;
+    Ok((canonical_root, git_dir))
+}
+
+pub fn prepare_fleet_worktree(
+    repo_root: &Path,
+    work_root: &Path,
+    branch: &str,
+    checkout: &Path,
+) -> Result<PreparedWorktree> {
+    validate_fleet_branch(branch)?;
+    let (canonical_root, git_dir) = resolve_controller_repo(repo_root)?;
 
     // HIGH #2: prove the checkout is safely contained in `fleet-work` with NO
     // symlinked component in its parent chain, BEFORE any create/remove. This
@@ -448,6 +453,10 @@ pub fn inspect_recorded_checkout(
     work_root: &Path,
     checkout: &Path,
 ) -> Result<RecordedCheckout> {
+    // Only the cheap repo check runs before the `Gone` checks: a missing or
+    // empty checkout must report `Ok(Gone)` without canonicalizing the root or
+    // running `git rev-parse --git-common-dir`, so a git failure there cannot
+    // turn `Gone` into an `Err`.
     if !is_git_repo(repo_root) {
         return Err(eyre!(
             "controller workspace {} is not a git repository",
@@ -871,7 +880,7 @@ pub fn worktree_populate_command() -> String {
 /// commit MESSAGE, which runs inside the WORKER's own sandbox — this is
 /// correctness (a message with a quote must not break the command), not a trust
 /// boundary.
-fn sh_single_quote(s: &str) -> String {
+pub fn sh_single_quote(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
     out.push('\'');
     for ch in s.chars() {

@@ -29,6 +29,15 @@ pub(crate) fn file_mutation(event: &UiProtocolLedgerEvent) -> Option<&UiFileMuta
     }
 }
 
+pub(crate) fn router_failover(
+    event: &UiProtocolLedgerEvent,
+) -> Option<&octos_ui_protocol::ui_protocol::RouterFailoverEvent> {
+    match event {
+        UiProtocolLedgerEvent::Notification(UiNotification::RouterFailover(event)) => Some(event),
+        _ => None,
+    }
+}
+
 /// A tool-start envelope row: the call→thread linkage a hydrate file
 /// mutation resolves through (T-0752 r2). Kept by the same retained scan
 /// so a rolled-back start inside the cursor window maps exactly like the
@@ -82,6 +91,7 @@ impl UiProtocolLedger {
     ) -> Result<Vec<LedgeredUiProtocolEvent>, RpcError> {
         self.retained_references(session_id, through, |event| {
             file_mutation(event).is_some()
+                || router_failover(event).is_some()
                 || tool_start_reference(event).is_some()
                 || (identities && identity_reference(event))
                 || tool_completed_outcome(event).is_some()

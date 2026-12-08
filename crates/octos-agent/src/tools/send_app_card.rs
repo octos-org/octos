@@ -37,6 +37,7 @@ use octos_core::OutboundMessage;
 use serde::Deserialize;
 use tokio::sync::mpsc;
 
+use super::message::ChannelContext;
 use super::{Tool, ToolResult};
 
 const APP_REPLY_TAGS: &[&str] = &["gateway", "app_reply"];
@@ -47,16 +48,14 @@ const MISSION_ROOM_TYPE: &str = "mission_room";
 /// Tool for delivering structured mini-app payloads to the current channel.
 pub struct SendAppCardTool {
     out_tx: mpsc::Sender<OutboundMessage>,
-    default_channel: std::sync::Mutex<String>,
-    default_chat_id: std::sync::Mutex<String>,
+    ctx: ChannelContext,
 }
 
 impl SendAppCardTool {
     pub fn new(out_tx: mpsc::Sender<OutboundMessage>) -> Self {
         Self {
             out_tx,
-            default_channel: std::sync::Mutex::new(String::new()),
-            default_chat_id: std::sync::Mutex::new(String::new()),
+            ctx: ChannelContext::new(),
         }
     }
 
@@ -69,8 +68,7 @@ impl SendAppCardTool {
     ) -> Self {
         Self {
             out_tx,
-            default_channel: std::sync::Mutex::new(channel.into()),
-            default_chat_id: std::sync::Mutex::new(chat_id.into()),
+            ctx: ChannelContext::with_context(channel, chat_id),
         }
     }
 
@@ -78,14 +76,7 @@ impl SendAppCardTool {
     /// Same concurrency caveat as `MessageTool::set_context`: prefer
     /// `with_context` for per-session tool instances.
     pub fn set_context(&self, channel: &str, chat_id: &str) {
-        *self
-            .default_channel
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = channel.to_string();
-        *self
-            .default_chat_id
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = chat_id.to_string();
+        self.ctx.set(channel, chat_id);
     }
 }
 
@@ -260,18 +251,9 @@ impl Tool for SendAppCardTool {
         let input: Input =
             serde_json::from_value(args.clone()).wrap_err("invalid send_app_card tool input")?;
 
-        let channel = input.channel.unwrap_or_else(|| {
-            self.default_channel
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .clone()
-        });
-        let chat_id = input.chat_id.unwrap_or_else(|| {
-            self.default_chat_id
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .clone()
-        });
+        let (bound_channel, bound_chat_id) = self.ctx.snapshot();
+        let channel = input.channel.unwrap_or(bound_channel);
+        let chat_id = input.chat_id.unwrap_or(bound_chat_id);
 
         if channel.is_empty() || chat_id.is_empty() {
             return Ok(ToolResult::fail("Error: No target channel/chat specified."));

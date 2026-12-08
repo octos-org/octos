@@ -118,18 +118,15 @@ impl WeComBotChannel {
 
     /// Parse an `aibot_msg_callback` body into an InboundMessage.
     fn parse_callback(&self, body: &Value, req_id: &str) -> Option<InboundMessage> {
-        let msg_type = body.get("msgtype").and_then(|v| v.as_str())?;
-        let from_user = body
-            .get("from")
-            .and_then(|f| f.get("userid"))
-            .and_then(|v| v.as_str())?;
+        let msg_type = body.get("msgtype").and_then(Value::as_str)?;
+        let from_user = body.pointer("/from/userid").and_then(Value::as_str)?;
         let msg_id = body
             .get("msgid")
-            .and_then(|v| v.as_str())
+            .and_then(Value::as_str)
             .unwrap_or_default();
         let chat_id = body
             .get("chatid")
-            .and_then(|v| v.as_str())
+            .and_then(Value::as_str)
             .unwrap_or(from_user);
 
         // Store req_id for streaming replies before any filtering.
@@ -149,49 +146,44 @@ impl WeComBotChannel {
 
         let content = match msg_type {
             "text" => body
-                .get("text")
-                .and_then(|t| t.get("content"))
-                .and_then(|v| v.as_str())
+                .pointer("/text/content")
+                .and_then(Value::as_str)
                 .unwrap_or_default()
                 .trim()
                 .to_string(),
-            "mixed" => {
-                // Extract text parts from mixed message items
-                let items = body
-                    .get("mixed")
-                    .and_then(|m| m.get("msg_item"))
-                    .and_then(|v| v.as_array());
-                match items {
-                    Some(arr) => arr
-                        .iter()
-                        .filter_map(|item| {
-                            let t = item.get("msgtype").and_then(|v| v.as_str())?;
-                            if t == "text" {
-                                item.get("text")
-                                    .and_then(|t| t.get("content"))
-                                    .and_then(|v| v.as_str())
-                                    .map(|s| s.to_string())
-                            } else {
-                                Some(format!("[{t}]"))
-                            }
-                        })
-                        .collect::<Vec<_>>()
-                        .join(" "),
-                    None => "[mixed message]".to_string(),
-                }
-            }
+            // Extract text parts from mixed message items
+            "mixed" => body
+                .pointer("/mixed/msg_item")
+                .and_then(Value::as_array)
+                .map_or_else(
+                    || "[mixed message]".to_string(),
+                    |arr| {
+                        arr.iter()
+                            .filter_map(|item| {
+                                let t = item.get("msgtype").and_then(Value::as_str)?;
+                                if t == "text" {
+                                    item.pointer("/text/content")
+                                        .and_then(Value::as_str)
+                                        .map(str::to_string)
+                                } else {
+                                    Some(format!("[{t}]"))
+                                }
+                            })
+                            .collect::<Vec<_>>()
+                            .join(" ")
+                    },
+                ),
             "image" => "[image]".to_string(),
             "voice" => body
-                .get("voice")
-                .and_then(|v| v.get("content"))
-                .and_then(|v| v.as_str())
+                .pointer("/voice/content")
+                .and_then(Value::as_str)
                 .unwrap_or("[voice]")
                 .to_string(),
             "file" => "[file]".to_string(),
             "event" => {
                 let event = body
                     .get("event")
-                    .and_then(|v| v.as_str())
+                    .and_then(Value::as_str)
                     .unwrap_or("unknown");
                 debug!(event, "WeComBot: received event");
                 return None;
@@ -332,20 +324,35 @@ impl WeComBotChannel {
         .to_string()
     }
 
+    async fn send_stream_update(
+        &self,
+        chat_id: &str,
+        message_id: &str,
+        content: &str,
+        finish: bool,
+        action: &str,
+    ) -> Result<()> {
+        let Some(req_id) = self.get_req_id(chat_id) else {
+            warn!(chat_id, action, "WeComBot: no req_id for stream update");
+            return Ok(());
+        };
+        let frame = Self::stream_frame(&req_id, message_id, content, finish);
+        self.send_ws_frame(&frame).await?;
+        if finish {
+            debug!(chat_id, stream_id = message_id, "WeComBot: finished stream");
+        }
+        Ok(())
+    }
+
     /// Send a stream frame over the WebSocket.
     async fn send_ws_frame(&self, frame: &str) -> Result<()> {
         let mut ws = self.ws_sink.lock().await;
-        match *ws {
-            Some(ref mut sink) => {
-                sink.send(WsMessage::Text(frame.into()))
-                    .await
-                    .wrap_err("WeComBot: failed to send frame")?;
-                Ok(())
-            }
-            None => {
-                bail!("WeComBot: WebSocket not connected");
-            }
-        }
+        let Some(ref mut sink) = *ws else {
+            bail!("WeComBot: WebSocket not connected");
+        };
+        sink.send(WsMessage::Text(frame.into()))
+            .await
+            .wrap_err("WeComBot: failed to send frame")
     }
 
     /// Connect, subscribe, and process messages. Returns on disconnect/error.
@@ -677,16 +684,8 @@ impl Channel for WeComBotChannel {
     }
 
     async fn edit_message(&self, chat_id: &str, message_id: &str, new_content: &str) -> Result<()> {
-        let req_id = match self.get_req_id(chat_id) {
-            Some(id) => id,
-            None => {
-                warn!(chat_id, "WeComBot: no req_id for stream edit");
-                return Ok(());
-            }
-        };
-
-        let frame = Self::stream_frame(&req_id, message_id, new_content, false);
-        self.send_ws_frame(&frame).await
+        self.send_stream_update(chat_id, message_id, new_content, false, "edit")
+            .await
     }
 
     async fn finish_stream(
@@ -695,20 +694,8 @@ impl Channel for WeComBotChannel {
         message_id: &str,
         final_content: &str,
     ) -> Result<()> {
-        let req_id = match self.get_req_id(chat_id) {
-            Some(id) => id,
-            None => {
-                warn!(chat_id, "WeComBot: no req_id for stream finish");
-                return Ok(());
-            }
-        };
-
-        let frame = Self::stream_frame(&req_id, message_id, final_content, true);
-        self.send_ws_frame(&frame).await?;
-
-        debug!(chat_id, stream_id = message_id, "WeComBot: finished stream");
-
-        Ok(())
+        self.send_stream_update(chat_id, message_id, final_content, true, "finish")
+            .await
     }
 
     fn is_allowed(&self, sender_id: &str) -> bool {

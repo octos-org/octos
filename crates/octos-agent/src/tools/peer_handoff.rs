@@ -21,6 +21,7 @@ use octos_core::task_inputs::DeclaredInput;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use super::peer_list::{parse_peer_args, trim_non_empty};
 use super::{Tool, ToolResult};
 
 /// Hard cap on the brief payload (bytes). Mirrors the server-side
@@ -139,10 +140,6 @@ struct Input {
     inputs: Option<Value>,
 }
 
-fn failure(output: impl Into<String>) -> ToolResult {
-    ToolResult::fail(output)
-}
-
 #[async_trait]
 impl Tool for PeerHandoffTool {
     fn name(&self) -> &str {
@@ -207,61 +204,58 @@ impl Tool for PeerHandoffTool {
     }
 
     async fn execute(&self, args: &Value) -> Result<ToolResult> {
-        let input: Input = match serde_json::from_value(args.clone()) {
+        let input: Input = match parse_peer_args(
+            args,
+            "peer_handoff",
+            "Required: {\"name\": string, \"brief\": string}; optional: \"worktree\" (boolean).",
+        ) {
             Ok(input) => input,
-            Err(err) => {
-                return Ok(failure(format!(
-                    "invalid peer_handoff arguments: {err}. Required: \
-                     {{\"name\": string, \"brief\": string}}; optional: \"worktree\" (boolean)."
-                )));
-            }
+            Err(err) => return Ok(err),
         };
         let name = input.name.trim();
         if name.is_empty() {
-            return Ok(failure(
+            return Ok(ToolResult::fail(
                 "name is required — a short, unique, human-readable handle for the peer \
                  (e.g. \"Edison\"); it is how you address the peer later.",
             ));
         }
         if name.chars().count() > PEER_HANDOFF_NAME_MAX_CHARS {
-            return Ok(failure(format!(
+            return Ok(ToolResult::fail(format!(
                 "name exceeds {PEER_HANDOFF_NAME_MAX_CHARS} characters — keep it a short handle."
             )));
         }
         let brief = input.brief.trim();
         if brief.is_empty() {
-            return Ok(failure(
+            return Ok(ToolResult::fail(
                 "brief is required — a complete task contract for the peer (it cannot \
                  see this conversation).",
             ));
         }
         if brief.len() > PEER_HANDOFF_BRIEF_MAX_BYTES {
-            return Ok(failure(format!(
+            return Ok(ToolResult::fail(format!(
                 "brief exceeds {PEER_HANDOFF_BRIEF_MAX_BYTES} bytes — a brief is a task \
                  contract; keep the payload in the workspace and declare it in `inputs` \
                  (or reference it by path)."
             )));
         }
         if input.token_budget == Some(0) {
-            return Ok(failure("token_budget must be a positive integer"));
+            return Ok(ToolResult::fail("token_budget must be a positive integer"));
         }
         let inputs = match octos_core::task_inputs::parse_declared_inputs(input.inputs.as_ref()) {
             Ok(inputs) => inputs,
-            Err(err) => return Ok(failure(format!("invalid peer_handoff arguments: {err}"))),
+            Err(err) => {
+                return Ok(ToolResult::fail(format!(
+                    "invalid peer_handoff arguments: {err}"
+                )));
+            }
         };
-        // Normalize the optional model lane: trim and drop an empty/whitespace
-        // value to `None` so the host only ever sees a real lane key.
-        let model = input
-            .model
-            .as_deref()
-            .map(str::trim)
-            .filter(|lane| !lane.is_empty())
-            .map(str::to_owned);
         let request = PeerHandoffRequest {
             brief: brief.to_owned(),
             name: name.to_owned(),
             worktree: input.worktree,
-            model,
+            // Normalize the optional model lane: trim and drop an empty/whitespace
+            // value to `None` so the host only ever sees a real lane key.
+            model: trim_non_empty(input.model.as_deref()),
             goal_id: input.goal_id,
             task_id: input.task_id,
             token_budget: input.token_budget,
@@ -271,7 +265,9 @@ impl Tool for PeerHandoffTool {
         let staged = match tokio::task::spawn_blocking(move || stage(request)).await {
             Ok(outcome) => outcome,
             Err(err) => {
-                return Ok(failure(format!("peer_handoff staging task failed: {err}")));
+                return Ok(ToolResult::fail(format!(
+                    "peer_handoff staging task failed: {err}"
+                )));
             }
         };
         match staged {
@@ -310,7 +306,7 @@ impl Tool for PeerHandoffTool {
                 }
                 Ok(ToolResult::ok(output))
             }
-            Err(err) => Ok(failure(err)),
+            Err(err) => Ok(ToolResult::fail(err)),
         }
     }
 }
