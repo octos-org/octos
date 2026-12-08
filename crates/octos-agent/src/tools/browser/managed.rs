@@ -304,6 +304,50 @@ impl SessionBrowser {
         guard.1 = 0;
     }
 
+    pub(super) fn consume_agent_step(
+        &self,
+        scope: &str,
+    ) -> std::result::Result<(u32, u32), (u32, u32)> {
+        let max = self.config.max_agent_actions_per_turn;
+        let mut guard = self.step_tracker.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.0 != scope {
+            guard.0.clear();
+            guard.0.push_str(scope);
+            guard.1 = 0;
+        }
+        if guard.1 >= max {
+            return Err((guard.1, max));
+        }
+        guard.1 += 1;
+        Ok((guard.1, max))
+    }
+
+    pub(super) fn pause_for_step_limit(&self, kind: &str, used: u32, max: u32) {
+        let seq = self.action_seq.fetch_add(1, Ordering::Relaxed) + 1;
+        let now = chrono::Utc::now();
+        let detail = format!("Step limit reached ({used}/{max}); paused for owner review");
+        self.state.send_modify(|s| {
+            if s.control.mode == ControlMode::Agent {
+                s.control.mode = ControlMode::Paused;
+            }
+            if !s.control.private {
+                s.agent_action = AgentActionSnapshot {
+                    sequence: seq,
+                    kind: Some(kind.to_owned()),
+                    x: None,
+                    y: None,
+                    label: None,
+                    status: "paused".to_owned(),
+                    detail: Some(detail.clone()),
+                    at: Some(now),
+                    steps_used: used,
+                    max_steps: max,
+                };
+            }
+            s.updated_at = now;
+        });
+    }
+
     pub(super) fn record_agent_action(
         &self,
         kind: &str,
@@ -405,27 +449,21 @@ impl SessionBrowser {
         let running = live
             .as_ref()
             .ok_or_else(|| eyre::eyre!("Session browser is not running"))?;
-        let will_begin = running
-            .chrome
-            .browser
-            .event_listener::<EventDownloadWillBegin>()
-            .await?;
-        let progress = running
-            .chrome
-            .browser
-            .event_listener::<EventDownloadProgress>()
-            .await?;
-        set_download_behavior_allow(&running.chrome.browser, staging_dir).await?;
+        let browser = running.chrome.browser.read().await;
+        let will_begin = browser.event_listener::<EventDownloadWillBegin>().await?;
+        let progress = browser.event_listener::<EventDownloadProgress>().await?;
+        set_download_behavior_allow(&browser, staging_dir).await?;
         Ok((will_begin, progress))
     }
 
     pub async fn finish_cdp_download(&self, cancel_guid: Option<&str>) {
         let live = self.live.lock().await;
         if let Some(running) = live.as_ref() {
+            let browser = running.chrome.browser.read().await;
             if let Some(guid) = cancel_guid {
-                cancel_cdp_download(&running.chrome.browser, guid).await;
+                cancel_cdp_download(&browser, guid).await;
             }
-            let _ = set_download_behavior_deny(&running.chrome.browser).await;
+            let _ = set_download_behavior_deny(&browser).await;
         }
     }
 
@@ -555,7 +593,7 @@ impl SessionBrowser {
             eyre::eyre!("Session browser limit reached")
         })?;
         let persisted = self.active_profile_for_bound_owner();
-        let mut chrome = BrowserSession::launch(
+        let chrome = BrowserSession::launch(
             Some(&self.config.limits),
             persisted.as_ref().map(|(_, p)| p.chrome_dir.clone()),
             Some(ManagedFilterContext {
@@ -592,6 +630,8 @@ impl SessionBrowser {
         }
         let pid = chrome
             .browser
+            .write()
+            .await
             .get_mut_child()
             .and_then(|child| child.inner.id())
             .ok_or_else(|| eyre::eyre!("Session browser exited during launch"))?;

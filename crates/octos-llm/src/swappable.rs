@@ -113,55 +113,13 @@ impl LlmProvider for SwappableProvider {
         provider.chat_stream(messages, tools, config).await
     }
 
-    fn context_window(&self) -> u32 {
-        self.state
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .provider
-            .context_window()
-    }
-
-    fn probed_model_limits(&self) -> (Option<u32>, Option<u32>) {
-        self.state
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .provider
-            .probed_model_limits()
-    }
-
-    fn max_output_tokens(&self) -> u32 {
-        self.state
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .provider
-            .max_output_tokens()
-    }
-
     async fn ensure_ready(&self) {
         // Clone out of the guard: the await must not hold the lock.
         let provider = self.current();
         provider.ensure_ready().await;
     }
 
-    fn accepts_image_input(&self) -> bool {
-        self.state
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .provider
-            .accepts_image_input()
-    }
-
-    fn estimate_request_tokens(&self, messages: &[Message], tools: &[ToolSpec]) -> u32 {
-        self.state
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .provider
-            .estimate_request_tokens(messages, tools)
-    }
-
     fn model_id(&self) -> &str {
-        // &'static str is Copy — reading it from the guard yields a value
-        // that doesn't depend on the guard's lifetime.
         self.state
             .read()
             .unwrap_or_else(|e| e.into_inner())
@@ -175,72 +133,11 @@ impl LlmProvider for SwappableProvider {
             .provider_name
     }
 
-    fn provider_metadata(&self) -> crate::ProviderMetadata {
-        // #2194 R4: delegate to the currently-swapped provider so its cache
-        // lane reaches pricing (not the default Residual).
-        self.state
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .provider
-            .provider_metadata()
-    }
-
-    fn provider_metadata_for_index(
-        &self,
-        provider_index: Option<usize>,
-    ) -> crate::ProviderMetadata {
-        self.state
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .provider
-            .provider_metadata_for_index(provider_index)
-    }
-
-    fn provider_lane_count(&self) -> usize {
-        self.state
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .provider
-            .provider_lane_count()
-    }
-
-    fn api_style(&self) -> Option<crate::provider::ApiStyle> {
-        self.state
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .provider
-            .api_style()
-    }
-
-    fn supports_semantic_checkpoint_hints(&self) -> bool {
-        self.state
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .provider
-            .supports_semantic_checkpoint_hints()
-    }
-
-    fn export_metrics(&self) -> Option<serde_json::Value> {
-        self.state
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .provider
-            .export_metrics()
-    }
-
-    fn report_late_failure(&self) {
-        self.state
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .provider
-            .report_late_failure();
-    }
-
-    fn report_stream_metrics(&self, output_tokens: u32, stream_duration_us: u64) {
-        self.state
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .provider
-            .report_stream_metrics(output_tokens, stream_duration_us);
-    }
+    crate::provider::delegate_llm_methods!(
+        self => self.state.read().unwrap_or_else(|e| e.into_inner()).provider;
+        context_window, probed_model_limits, max_output_tokens, accepts_image_input,
+        estimate_request_tokens, provider_metadata, provider_metadata_for_index,
+        provider_lane_count, api_style, supports_semantic_checkpoint_hints,
+        export_metrics, report_late_failure, report_stream_metrics
+    );
 }

@@ -602,7 +602,7 @@ impl ReadFileTool {
                     // byte budget: line offsets cannot page within a line,
                     // so hand the model the IN-TOOL byte-mode continuation.
                     // Never a shell fallback — shell output is capped at
-                    // 30,000 bytes (tool_output_limit("shell")) and the loop
+                    // 16,000 bytes (tool_output_limit("shell")) and the loop
                     // sanitizer redacts exactly what giant lines are made
                     // of, so shell advice is self-defeating end to end.
                     // Nothing is recorded in the view ledger here (the model

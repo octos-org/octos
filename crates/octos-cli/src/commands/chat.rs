@@ -61,8 +61,7 @@ pub struct ChatCommand {
     pub api_type: Option<String>,
 
     /// Maximum LLM-loop iterations per message. 0 (default) means unlimited;
-    /// cancellation, idle detection, tool timeouts and convergence checkpoints
-    /// remain active.
+    /// cancellation, idle detection and tool timeouts remain active.
     #[arg(long, default_value = "0")]
     pub max_iterations: u32,
 

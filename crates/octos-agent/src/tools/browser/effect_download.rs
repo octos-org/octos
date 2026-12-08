@@ -17,7 +17,8 @@ use super::effect_submit::{
     handle_not_approved, verify_pre_dispatch,
 };
 use super::effects::{
-    BrowserEffectOutcome, ClickEffectKind, classify_click_target, inspect_download_target,
+    BrowserEffectOutcome, ClickEffectKind, classify_click_target, execute_download_click,
+    inspect_download_target,
 };
 use super::managed::SessionBrowser;
 use crate::tools::{BROWSER_EFFECT_CTX, ToolResult};
@@ -220,10 +221,7 @@ pub(super) async fn run_managed_download(
         e.download_total_bytes = target.advertised_bytes;
     });
     let trigger_res = if let Some(sel) = selector {
-        match snap.page.find_element(sel).await {
-            Ok(el) => el.click().await.map(|_| ()).map_err(|e| eyre::eyre!("{e}")),
-            Err(e) => Err(eyre::eyre!("download element missing: {e}")),
-        }
+        execute_download_click(&snap.page, sel).await
     } else {
         let url_json = serde_json::to_string(&target.download_url)?;
         snap.page

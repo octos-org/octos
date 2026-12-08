@@ -2105,6 +2105,7 @@ pub(super) async fn handle_session_messages_page(
     state: &Arc<AppState>,
     headers: &HeaderMap,
     identity: Option<&AuthIdentity>,
+    connection_profile_id: Option<&str>,
     id: String,
     params: SessionMessagesPageParams,
 ) {
@@ -2125,6 +2126,35 @@ pub(super) async fn handle_session_messages_page(
         topic: params.topic.clone(),
     };
     let session_id_str = params.session_id.clone();
+    // Issue #3494: the owner's OPENED workspace store is the row hydrate serves.
+    let wire = octos_core::SessionKey(params.session_id.clone());
+    if let Ok(Some(store)) = ws.resolve_open_store(state, connection_profile_id, &wire, None) {
+        let (storage_dir, _) =
+            super::rpc_skills::resolve_profile_data_dir(state, Some(&store.profile))
+                .map(|(_, dir)| (dir, ()))
+                .unwrap_or_default();
+        let topic = params.topic.as_deref().unwrap_or_default();
+        if !storage_dir.as_os_str().is_empty()
+            && let Some(messages) = super::super::handlers::read_profile_session_messages(
+                &storage_dir,
+                &params.session_id,
+                Some(topic),
+                limit,
+                offset,
+            )
+            .await
+        {
+            let len = messages.len();
+            send_aux_rpc_result(
+                ws,
+                id,
+                method,
+                json!({"messages": serde_json::to_value(&messages).unwrap_or_else(|_| json!([])),
+                    "has_more": len == limit, "next_offset": offset.saturating_add(len)}),
+            );
+            return;
+        }
+    }
     let result = crate::api::handlers::SessionQueryService::new(state.clone())
         .messages(headers, identity, &params.session_id, pagination)
         .await;

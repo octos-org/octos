@@ -449,7 +449,7 @@ pub fn session_ref_catalog(
     records.retain(|record| {
         let session = SessionKey(record.session_id.clone());
         match super::ui_protocol_transport::rpc_turn::persisted_host_session_controller(
-            state, &session,
+            state, &session, None,
         ) {
             Some(Some(host)) => host == caller_connection,
             _ => true,

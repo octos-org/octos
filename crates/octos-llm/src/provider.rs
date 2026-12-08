@@ -540,6 +540,162 @@ pub(crate) fn slot_for_lane_index(lane_counts: &[usize], index: usize) -> Option
 /// translate any `ProviderIndex` event a nested composite emits later into
 /// the same flat space (`offset + inner`), so the consumer's "last index
 /// wins" rule resolves the leaf lane through any composition depth.
+pub(crate) fn build_http_clients(
+    timeout_secs: u64,
+    connect_timeout_secs: u64,
+) -> (reqwest::Client, reqwest::Client) {
+    (
+        build_http_client(timeout_secs, connect_timeout_secs),
+        build_streaming_http_client(connect_timeout_secs),
+    )
+}
+
+pub(crate) fn default_http_clients() -> (reqwest::Client, reqwest::Client) {
+    build_http_clients(DEFAULT_LLM_TIMEOUT_SECS, DEFAULT_LLM_CONNECT_TIMEOUT_SECS)
+}
+
+pub(crate) async fn response_http_error(
+    response: reqwest::Response,
+    provider: &str,
+    model: &str,
+    api_style: ApiStyle,
+) -> eyre::Report {
+    let status = response.status();
+    let retry_after = crate::error::LlmError::parse_retry_after_secs(response.headers());
+    let text = response.text().await.unwrap_or_default();
+    let body = truncate_error_body(&text);
+    crate::error::LlmError::from_status_with_label(
+        status.as_u16(),
+        &body,
+        format!("{provider}/{model}"),
+    )
+    .with_retry_after(retry_after)
+    .with_api_style(api_style)
+    .into()
+}
+
+pub(crate) fn parse_tool_arguments(
+    arguments: &str,
+    truncated: bool,
+    call_id: &str,
+    name: &str,
+    provider: &str,
+    model: &str,
+    api_style: ApiStyle,
+) -> Result<serde_json::Value> {
+    serde_json::from_str(arguments).map_err(|error| {
+        let detail = format!(
+            "{} malformed tool arguments: {error}",
+            operational_error_message(OperationalStage::ParseResponse, provider, model, api_style)
+        );
+        if truncated {
+            eyre::Report::new(crate::error::StreamError::TruncatedToolCall {
+                tool_id: call_id.to_owned(),
+                tool_name: name.to_owned(),
+                error: detail,
+            })
+        } else {
+            eyre::Report::new(crate::error::StreamError::MalformedArgs {
+                tool_id: call_id.to_owned(),
+                tool_name: name.to_owned(),
+                error: detail,
+            })
+        }
+    })
+}
+
+pub(crate) fn parse_sse_json_or_error(
+    event: &crate::sse::SseEvent,
+    label: &str,
+) -> std::result::Result<serde_json::Value, StreamEvent> {
+    if event.event.as_deref() == Some("error") {
+        let msg = serde_json::from_str::<serde_json::Value>(&event.data)
+            .ok()
+            .and_then(|v| {
+                v["error"]["message"]
+                    .as_str()
+                    .or_else(|| v["error"].as_str())
+                    .map(String::from)
+            })
+            .unwrap_or_else(|| event.data.clone());
+        return Err(StreamEvent::Error(msg));
+    }
+    let data: serde_json::Value = serde_json::from_str(&event.data)
+        .map_err(|e| StreamEvent::Error(format!("invalid {label} SSE JSON: {e}")))?;
+    if let Some(err) = data.get("error") {
+        let msg = err["message"]
+            .as_str()
+            .or_else(|| err.as_str())
+            .unwrap_or("unknown error");
+        return Err(StreamEvent::Error(msg.to_string()));
+    }
+    Ok(data)
+}
+
+/// Delegate sync [`LlmProvider`] methods to `$inner`. Kept sync-only so it
+/// composes cleanly inside `#[async_trait]` blocks.
+macro_rules! delegate_llm_method {
+    ($self:ident => $inner:expr; probed_model_limits) => {
+        fn probed_model_limits(&$self) -> (Option<u32>, Option<u32>) { ($inner).probed_model_limits() }
+    };
+    ($self:ident => $inner:expr; context_window) => {
+        fn context_window(&$self) -> u32 { ($inner).context_window() }
+    };
+    ($self:ident => $inner:expr; max_output_tokens) => {
+        fn max_output_tokens(&$self) -> u32 { ($inner).max_output_tokens() }
+    };
+    ($self:ident => $inner:expr; estimate_request_tokens) => {
+        fn estimate_request_tokens(&$self, m: &[octos_core::Message], t: &[crate::types::ToolSpec]) -> u32 {
+            ($inner).estimate_request_tokens(m, t)
+        }
+    };
+    ($self:ident => $inner:expr; accepts_image_input) => {
+        fn accepts_image_input(&$self) -> bool { ($inner).accepts_image_input() }
+    };
+    ($self:ident => $inner:expr; model_id) => {
+        fn model_id(&$self) -> &str { ($inner).model_id() }
+    };
+    ($self:ident => $inner:expr; provider_name) => {
+        fn provider_name(&$self) -> &str { ($inner).provider_name() }
+    };
+    ($self:ident => $inner:expr; provider_metadata) => {
+        fn provider_metadata(&$self) -> crate::types::ProviderMetadata { ($inner).provider_metadata() }
+    };
+    ($self:ident => $inner:expr; provider_metadata_for_index) => {
+        fn provider_metadata_for_index(&$self, i: Option<usize>) -> crate::types::ProviderMetadata {
+            ($inner).provider_metadata_for_index(i)
+        }
+    };
+    ($self:ident => $inner:expr; provider_lane_count) => {
+        fn provider_lane_count(&$self) -> usize { ($inner).provider_lane_count() }
+    };
+    ($self:ident => $inner:expr; api_style) => {
+        fn api_style(&$self) -> Option<crate::provider::ApiStyle> { ($inner).api_style() }
+    };
+    ($self:ident => $inner:expr; supports_semantic_checkpoint_hints) => {
+        fn supports_semantic_checkpoint_hints(&$self) -> bool {
+            ($inner).supports_semantic_checkpoint_hints()
+        }
+    };
+    ($self:ident => $inner:expr; export_metrics) => {
+        fn export_metrics(&$self) -> Option<serde_json::Value> { ($inner).export_metrics() }
+    };
+    ($self:ident => $inner:expr; report_late_failure) => {
+        fn report_late_failure(&$self) { ($inner).report_late_failure(); }
+    };
+    ($self:ident => $inner:expr; report_stream_metrics) => {
+        fn report_stream_metrics(&$self, o: u32, d: u64) { ($inner).report_stream_metrics(o, d); }
+    };
+}
+
+macro_rules! delegate_llm_methods {
+    ($self:ident => $inner:expr; $($m:ident),* $(,)?) => {
+        $( crate::provider::delegate_llm_method!($self => $inner; $m); )*
+    };
+}
+
+pub(crate) use {delegate_llm_method, delegate_llm_methods};
+
 pub(crate) fn stream_with_lane_offset(
     offset: usize,
     stream: crate::types::ChatStream,

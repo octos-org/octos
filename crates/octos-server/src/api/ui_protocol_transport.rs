@@ -291,7 +291,7 @@ mod rpc_profile_llm;
 #[path = "oup/rpc_session.rs"]
 mod rpc_session;
 #[path = "oup/rpc_skills.rs"]
-mod rpc_skills;
+pub(crate) mod rpc_skills;
 #[path = "oup/rpc_turn.rs"]
 pub(crate) mod rpc_turn;
 #[path = "oup/turn_helpers.rs"]

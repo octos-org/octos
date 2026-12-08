@@ -1074,6 +1074,7 @@ pub(super) async fn dispatch_ui_command(
                 state,
                 connection_headers,
                 connection_identity,
+                connection_profile_id,
                 id,
                 params,
             )
@@ -1578,6 +1579,7 @@ pub(super) async fn ui_protocol_connection(
     features.browser_view &= browser_authenticated;
     features.browser_handoff &= browser_authenticated && features.browser_view;
     features.browser_effects &= browser_authenticated && features.browser_handoff;
+    features.browser_agent_input &= browser_authenticated && features.browser_handoff;
     let mut browser_connection = browser_view::BrowserConnection::new(
         browser_credential.filter(|_| browser_authenticated),
         routed_profile_id
@@ -1960,9 +1962,13 @@ pub(super) async fn ui_protocol_connection(
         }
         // UPCR-2026-035 (#2571): the turns of a registered host peer's
         // session are driven by its host connection only.
-        if let Some(error) =
-            refuse_foreign_host_peer_session_call(&state, &ws, &request.method, &request.params)
-        {
+        if let Some(error) = refuse_foreign_host_peer_session_call(
+            &state,
+            &ws,
+            &request.method,
+            &request.params,
+            connection_profile_id,
+        ) {
             let _ = send_rpc_error(&ws, Some(id), error);
             continue;
         }
@@ -1974,8 +1980,9 @@ pub(super) async fn ui_protocol_connection(
             let bv = features.browser_view && features.workspace_session_refs_v1;
             let bh = features.browser_handoff && bv;
             let be = features.browser_effects && bh;
+            let ba = features.browser_agent_input && bh;
             browser_connection
-                .request(&ws, &state, &request, bv, bh, be)
+                .request(&ws, &state, &request, bv, bh, be, ba)
                 .await;
             continue;
         }
@@ -2344,9 +2351,13 @@ where
             let connection_profile_id = connection_profile_id_owned.as_deref();
             // UPCR-2026-035 (#2571): the same host-peer confinement as the WS
             // loop, from the persisted tool set (so it holds after a restart).
-            if let Some(error) =
-                refuse_foreign_host_peer_session_call(&state, &ws, &request.method, &request.params)
-            {
+            if let Some(error) = refuse_foreign_host_peer_session_call(
+                &state,
+                &ws,
+                &request.method,
+                &request.params,
+                connection_profile_id,
+            ) {
                 let _ = send_rpc_error(&ws, Some(id), error);
                 continue;
             }
