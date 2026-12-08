@@ -107,34 +107,12 @@ pub(super) fn has_decision(tx: &WriteTransaction, profile: &str, attempt_id: &st
 }
 
 impl PersistentUsageLedger {
+    /// Persist the originating turn alongside its first pending decision.
+    /// Host-only decisions remain private to their host on reopen.
     /// The runtime must obtain a current provider quote for this exact send on
     /// every invocation, including when resuming a previously approved attempt.
     /// Recheck the recorded principal's spending authority under the writer
     /// before consuming any grant that would exceed a ceiling.
-    pub fn admit_or_request_spend(
-        &self,
-        profile: &str,
-        session: &str,
-        job: Option<&str>,
-        attempt_id: &str,
-        quote: SpendQuote,
-        still_authorized: impl FnOnce(&str) -> Result<bool>,
-    ) -> Result<SpendAdmission> {
-        self.admit_attributed_spend(
-            SpendOrigin {
-                profile,
-                session,
-                job,
-                turn_id: None,
-            },
-            attempt_id,
-            quote,
-            still_authorized,
-        )
-    }
-
-    /// Persist the originating turn alongside its first pending decision.
-    /// Host-only decisions remain private to their host on reopen.
     pub fn admit_attributed_spend(
         &self,
         origin: SpendOrigin<'_>,
@@ -226,26 +204,10 @@ impl PersistentUsageLedger {
         Ok(SpendAdmission::Pending(Box::new(approval)))
     }
 
-    /// Record exactly one owner's answer. This does not release a provider send.
-    /// Only admit_or_request_spend can consume it and reserve all affected axes.
-    pub fn decide_spend(
-        &self,
-        profile: &str,
-        session: &str,
-        id: &ApprovalId,
-        answer: SpendDecision,
-    ) -> Result<()> {
-        let checked = self.decide_spend_if(profile, session, id, |_| {
-            Ok::<_, std::convert::Infallible>(answer)
-        })?;
-        match checked {
-            Ok(()) => Ok(()),
-            Err(never) => match never {},
-        }
-    }
-
     /// Check caller authority and any notification deadline against the
     /// exact approval under the same writer that records the answer.
+    /// This does not release a provider send; only `admit_attributed_spend`
+    /// can consume it and reserve all affected axes.
     pub fn decide_spend_if<E>(
         &self,
         profile: &str,

@@ -1800,22 +1800,34 @@ fn merge_env_plugin_policy(config: &mut Config) {
 }
 
 /// Message queue mode for handling messages arriving during active agent runs.
+///
+/// The retired modes `collect`, `speculative` and `interrupt` still load from
+/// stored configuration: `collect` and `speculative` become `followup`,
+/// `interrupt` becomes `latest`.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum QueueMode {
     /// Process queued messages one at a time (FIFO).
-    Followup,
-    /// Concatenate queued messages from the same session into one before processing.
     #[default]
-    Collect,
+    #[serde(alias = "collect", alias = "speculative", alias = "spec")]
+    Followup,
     /// Keep only the latest message, discard older queued messages.
+    // `steer` is the old spelling of `latest`; the canonical name avoids
+    // colliding with `turn/steer`, which injects into the running turn.
+    #[serde(alias = "steer", alias = "interrupt")]
     Latest,
-    /// Cancel the current run and process the new message immediately.
-    Interrupt,
-    /// If the current LLM call exceeds the patience threshold and a new message
-    /// arrives, spawn a full agent task for the new message concurrently.
-    /// Both results are delivered to the user.
-    Speculative,
+}
+
+impl QueueMode {
+    /// Parse a mode name as typed by a user or stored in configuration,
+    /// mapping retired names to the nearest kept mode.
+    pub fn parse(name: &str) -> Option<Self> {
+        match name {
+            "followup" | "collect" | "spec" | "speculative" => Some(Self::Followup),
+            "latest" | "steer" | "interrupt" => Some(Self::Latest),
+            _ => None,
+        }
+    }
 }
 
 /// Gateway mode configuration.
@@ -1825,7 +1837,7 @@ pub struct GatewayConfig {
     #[serde(default)]
     pub channels: Vec<ChannelEntry>,
 
-    /// Maximum conversation history messages to include.
+    /// Accepted for compatibility with stored configuration; no longer read.
     #[serde(default = "default_usize::<50>")]
     pub max_history: usize,
 

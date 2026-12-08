@@ -1,0 +1,404 @@
+//! The loop: stream an assistant message, run its tool calls, repeat.
+
+use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
+
+use eyre::{Result, eyre};
+use futures::StreamExt;
+use octos_core::{Message, MessageRole, ToolCall};
+use octos_llm::{ChatConfig, LlmProvider, StopReason, StreamEvent, TokenUsage, ToolSpec};
+
+use crate::{CancellationToken, Event, Extension, Hook, Tool, ToolOutput, Turn, TurnDecision};
+
+/// A model, the tools it may call and the hooks around the loop.
+pub struct Agent {
+    pub provider: Arc<dyn LlmProvider>,
+    pub tools: Vec<Arc<dyn Tool>>,
+    pub hooks: Vec<Arc<dyn Hook>>,
+    pub chat: ChatConfig,
+}
+
+/// Why a run returned.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RunEnd {
+    /// The model stopped asking for tools and nothing was queued.
+    Done,
+    /// A hook ended the run, or every call of a tool batch asked to terminate.
+    Stopped,
+    Cancelled,
+}
+
+#[derive(Debug)]
+pub struct RunOutcome {
+    pub end: RunEnd,
+    /// Tokens used by every model call of the run.
+    pub usage: TokenUsage,
+    /// Messages the run appended, in order.
+    pub messages: Vec<Message>,
+}
+
+/// One streamed assistant message.
+struct Streamed {
+    message: Message,
+    stop: StopReason,
+    /// Tool call id -> why its arguments could not be parsed.
+    bad_arguments: HashMap<String, String>,
+    cancelled: bool,
+}
+
+impl Agent {
+    pub fn new(provider: Arc<dyn LlmProvider>) -> Self {
+        Self {
+            provider,
+            tools: Vec::new(),
+            hooks: Vec::new(),
+            chat: ChatConfig::default(),
+        }
+    }
+
+    pub fn with_extension(mut self, extension: &dyn Extension) -> Self {
+        self.tools.extend(extension.tools());
+        self.hooks.extend(extension.hook());
+        self
+    }
+
+    /// Append `prompts` to `session` and run until the model stops asking for
+    /// tools. `session` is the single source of truth: it is only appended to.
+    pub async fn run(
+        &self,
+        session: &mut Vec<Message>,
+        prompts: Vec<Message>,
+        cancel: &CancellationToken,
+    ) -> Result<RunOutcome> {
+        let specs: Vec<ToolSpec> = self.tools.iter().map(|tool| tool.spec()).collect();
+        let mut out = RunOutcome {
+            end: RunEnd::Done,
+            usage: TokenUsage::default(),
+            messages: Vec::new(),
+        };
+        let mut pending = prompts;
+        pending.extend(self.steering().await);
+        loop {
+            let mut more_tools = true;
+            let mut continue_once = false;
+            while more_tools || !pending.is_empty() {
+                self.emit(Event::TurnStart);
+                for message in pending.drain(..) {
+                    self.append(session, &mut out, message);
+                }
+                let streamed = self.stream(session, &specs, cancel, &mut out.usage).await?;
+                if streamed.cancelled {
+                    if !streamed.message.content.is_empty() {
+                        self.append(session, &mut out, streamed.message);
+                    }
+                    out.end = RunEnd::Cancelled;
+                    return Ok(out);
+                }
+                let assistant = streamed.message;
+                let calls = assistant.tool_calls.clone().unwrap_or_default();
+                self.append(session, &mut out, assistant.clone());
+
+                let outputs = if streamed.stop == StopReason::MaxTokens {
+                    // The reply was cut off, so the arguments may be truncated.
+                    calls
+                        .iter()
+                        .map(|call| self.refuse_truncated(call))
+                        .collect()
+                } else {
+                    self.run_tools(&calls, &streamed.bad_arguments, cancel)
+                        .await
+                };
+                more_tools = !calls.is_empty() && !outputs.iter().all(|o| o.terminate);
+                let stopped_by_tools = !calls.is_empty() && !more_tools;
+                let mut results = Vec::with_capacity(calls.len());
+                for (call, output) in calls.iter().zip(outputs) {
+                    let result = Message {
+                        role: MessageRole::Tool,
+                        tool_call_id: Some(call.id.clone()),
+                        media: output.media,
+                        ..Message::user(output.content)
+                    };
+                    results.push(result.clone());
+                    self.append(session, &mut out, result);
+                }
+
+                let turn = Turn {
+                    assistant: &assistant,
+                    stop: streamed.stop,
+                    tool_results: &results,
+                    session,
+                };
+                let decision = self.after_turn(&turn).await;
+                self.emit(Event::TurnEnd);
+                if cancel.is_cancelled() {
+                    out.end = RunEnd::Cancelled;
+                    return Ok(out);
+                }
+                if decision == TurnDecision::End || stopped_by_tools {
+                    out.end = RunEnd::Stopped;
+                    return Ok(out);
+                }
+                pending = self.steering().await;
+                continue_once =
+                    decision == TurnDecision::Continue && !more_tools && pending.is_empty();
+            }
+            pending = self.follow_up().await;
+            if pending.is_empty() && !continue_once {
+                return Ok(out);
+            }
+        }
+    }
+
+    fn append(&self, session: &mut Vec<Message>, out: &mut RunOutcome, message: Message) {
+        self.emit(Event::Message(message.clone()));
+        out.messages.push(message.clone());
+        session.push(message);
+    }
+
+    fn emit(&self, event: Event) {
+        for hook in &self.hooks {
+            hook.on_event(&event);
+        }
+    }
+
+    async fn steering(&self) -> Vec<Message> {
+        let mut messages = Vec::new();
+        for hook in &self.hooks {
+            messages.extend(hook.steering().await);
+        }
+        messages
+    }
+
+    async fn follow_up(&self) -> Vec<Message> {
+        let mut messages = Vec::new();
+        for hook in &self.hooks {
+            messages.extend(hook.follow_up().await);
+        }
+        messages
+    }
+
+    /// The first hook that does not answer `Natural` decides.
+    async fn after_turn(&self, turn: &Turn<'_>) -> TurnDecision {
+        let mut decision = TurnDecision::Natural;
+        for hook in &self.hooks {
+            let answer = hook.after_turn(turn).await;
+            if decision == TurnDecision::Natural {
+                decision = answer;
+            }
+        }
+        decision
+    }
+
+    /// Stream one assistant message. Deltas are emitted as they arrive.
+    async fn stream(
+        &self,
+        session: &[Message],
+        specs: &[ToolSpec],
+        cancel: &CancellationToken,
+        usage: &mut TokenUsage,
+    ) -> Result<Streamed> {
+        let mut request = std::borrow::Cow::Borrowed(session);
+        for hook in &self.hooks {
+            request = hook.before_request(request.into_owned()).await.into();
+        }
+        let mut stream = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Ok(Streamed::cancelled(String::new())),
+            stream = self.provider.chat_stream(&request, specs, &self.chat) => stream?,
+        };
+
+        let mut text = String::new();
+        let mut reasoning = String::new();
+        // index -> (id, name, arguments as JSON text, provider metadata)
+        let mut partial: BTreeMap<usize, (String, String, String, Option<serde_json::Value>)> =
+            BTreeMap::new();
+        let mut stop = StopReason::EndTurn;
+        loop {
+            let event = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return Ok(Streamed::cancelled(text)),
+                event = stream.next() => event,
+            };
+            match event {
+                None => break,
+                Some(StreamEvent::TextDelta(delta)) => {
+                    text.push_str(&delta);
+                    self.emit(Event::TextDelta(delta));
+                }
+                Some(StreamEvent::ReasoningDelta(delta)) => {
+                    reasoning.push_str(&delta);
+                    self.emit(Event::ReasoningDelta(delta));
+                }
+                Some(StreamEvent::ToolCallDelta {
+                    index,
+                    id,
+                    name,
+                    arguments_delta,
+                }) => {
+                    let call = partial.entry(index).or_default();
+                    if let Some(id) = id {
+                        call.0 = id;
+                    }
+                    if let Some(name) = name {
+                        call.1 = name;
+                    }
+                    call.2.push_str(&arguments_delta);
+                }
+                Some(StreamEvent::ToolCallMetadata { index, metadata }) => {
+                    partial.entry(index).or_default().3 = Some(metadata);
+                }
+                Some(StreamEvent::Usage(delta)) => add_usage(usage, &delta),
+                Some(StreamEvent::Done(reason)) => stop = reason,
+                Some(StreamEvent::Error(error)) => return Err(eyre!(error)),
+                Some(StreamEvent::ProviderIndex(_)) => {}
+            }
+        }
+
+        let mut bad_arguments = HashMap::new();
+        let mut calls = Vec::with_capacity(partial.len());
+        for (index, (id, name, arguments, metadata)) in partial {
+            let id = if id.is_empty() {
+                format!("call_{index}")
+            } else {
+                id
+            };
+            let arguments = if arguments.trim().is_empty() {
+                serde_json::json!({})
+            } else {
+                serde_json::from_str(&arguments).unwrap_or_else(|error| {
+                    bad_arguments.insert(id.clone(), error.to_string());
+                    serde_json::json!({})
+                })
+            };
+            calls.push(ToolCall {
+                id,
+                name,
+                arguments,
+                metadata,
+            });
+        }
+        if text.is_empty() && calls.is_empty() {
+            return Err(eyre!("the model returned an empty response"));
+        }
+        Ok(Streamed {
+            message: Message {
+                tool_calls: (!calls.is_empty()).then_some(calls),
+                reasoning_content: (!reasoning.is_empty()).then_some(reasoning),
+                ..Message::assistant(text)
+            },
+            stop,
+            bad_arguments,
+            cancelled: false,
+        })
+    }
+
+    /// Run a batch of tool calls; outputs come back in call order.
+    async fn run_tools(
+        &self,
+        calls: &[ToolCall],
+        bad_arguments: &HashMap<String, String>,
+        cancel: &CancellationToken,
+    ) -> Vec<ToolOutput> {
+        let sequential = calls
+            .iter()
+            .any(|call| self.tool(&call.name).is_some_and(|tool| tool.sequential()));
+        if sequential {
+            let mut outputs = Vec::with_capacity(calls.len());
+            for call in calls {
+                outputs.push(self.run_tool(call, bad_arguments, cancel).await);
+            }
+            outputs
+        } else {
+            let runs = calls
+                .iter()
+                .map(|call| self.run_tool(call, bad_arguments, cancel));
+            futures::future::join_all(runs).await
+        }
+    }
+
+    async fn run_tool(
+        &self,
+        call: &ToolCall,
+        bad_arguments: &HashMap<String, String>,
+        cancel: &CancellationToken,
+    ) -> ToolOutput {
+        self.emit(Event::ToolStart(call.clone()));
+        let output = if let Some(error) = bad_arguments.get(&call.id) {
+            ToolOutput::error(format!(
+                "Tool call \"{}\" was not executed: its arguments are not valid JSON ({error}).",
+                call.name
+            ))
+        } else if let Some(tool) = self.tool(&call.name) {
+            match self.before_tool_call(call).await {
+                Some(answered) => answered,
+                None if cancel.is_cancelled() => ToolOutput::error("Operation aborted"),
+                None => {
+                    let mut output = tool.execute(call, cancel).await;
+                    for hook in &self.hooks {
+                        output = hook.after_tool_call(call, output).await;
+                    }
+                    output
+                }
+            }
+        } else {
+            ToolOutput::error(format!("Tool {} not found", call.name))
+        };
+        self.emit(Event::ToolEnd {
+            call_id: call.id.clone(),
+            output: output.clone(),
+        });
+        output
+    }
+
+    fn refuse_truncated(&self, call: &ToolCall) -> ToolOutput {
+        self.emit(Event::ToolStart(call.clone()));
+        let output = ToolOutput::error(format!(
+            "Tool call \"{}\" was not executed: the response hit the output token limit, so its \
+             arguments may be truncated. Re-issue the call with complete arguments.",
+            call.name
+        ));
+        self.emit(Event::ToolEnd {
+            call_id: call.id.clone(),
+            output: output.clone(),
+        });
+        output
+    }
+
+    async fn before_tool_call(&self, call: &ToolCall) -> Option<ToolOutput> {
+        for hook in &self.hooks {
+            if let Some(output) = hook.before_tool_call(call).await {
+                return Some(output);
+            }
+        }
+        None
+    }
+
+    fn tool(&self, name: &str) -> Option<&Arc<dyn Tool>> {
+        self.tools.iter().find(|tool| tool.spec().name == name)
+    }
+}
+
+impl Streamed {
+    fn cancelled(text: String) -> Self {
+        Self {
+            message: Message::assistant(text),
+            stop: StopReason::EndTurn,
+            bad_arguments: HashMap::new(),
+            cancelled: true,
+        }
+    }
+}
+
+fn add_usage(total: &mut TokenUsage, delta: &TokenUsage) {
+    total.input_tokens = total.input_tokens.saturating_add(delta.input_tokens);
+    total.output_tokens = total.output_tokens.saturating_add(delta.output_tokens);
+    total.reasoning_tokens = total
+        .reasoning_tokens
+        .saturating_add(delta.reasoning_tokens);
+    total.cache_read_tokens = total
+        .cache_read_tokens
+        .saturating_add(delta.cache_read_tokens);
+    total.cache_write_tokens = total
+        .cache_write_tokens
+        .saturating_add(delta.cache_write_tokens);
+}

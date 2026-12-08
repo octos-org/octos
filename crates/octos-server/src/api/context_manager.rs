@@ -279,7 +279,7 @@ pub(crate) struct ContextSourceRecord {
 /// authority. These values are deliberately not rendered into the System
 /// message: a peer/monitor payload is data, while an active-goal snapshot is
 /// user-owned state whose counters can change every turn.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum ContextEventKind {
     GoalSnapshot,
@@ -1069,6 +1069,30 @@ fn context_event_semantic_content(event_kind: ContextEventKind, content: &str) -
         }
         _ => content.to_owned(),
     }
+}
+
+/// Memory snapshot and peer-team index rows replace earlier same-label rows. The re-nudged
+/// incremental `peer-results-ready`/`peer-input-rejected` never: a repeat is a new event.
+fn is_full_snapshot_event(event_kind: ContextEventKind, label: &str) -> bool {
+    event_kind == ContextEventKind::MemoryUpdate
+        || (event_kind == ContextEventKind::PeerResultsReady && label == "workspace-peer-team")
+}
+
+/// Full-snapshot rows superseded by a newer row of the same kind and label.
+fn superseded_snapshot_ids(items: &[TranscriptItem]) -> HashSet<TranscriptItemId> {
+    let mut newest_seen = HashSet::new();
+    let mut superseded = HashSet::new();
+    for item in items.iter().rev() {
+        if let TranscriptItemKind::ContextEvent {
+            event_kind, label, ..
+        } = &item.kind
+            && is_full_snapshot_event(*event_kind, label)
+            && !newest_seen.insert((*event_kind, label.as_str()))
+        {
+            superseded.insert(item.id.clone());
+        }
+    }
+    superseded
 }
 
 /// Keep the latest revision of semantically unchanged goal state in the
@@ -2141,6 +2165,8 @@ impl ContextManager {
     ) -> Option<TranscriptItemId> {
         let label = label.into();
         let content = content.into();
+        let incremental = event_kind == ContextEventKind::PeerResultsReady
+            && !is_full_snapshot_event(event_kind, &label);
         if let Some((existing_label, existing_content)) = self.items.iter().rev().find_map(|item| {
             let TranscriptItemKind::ContextEvent {
                 event_kind: existing_kind,
@@ -2150,10 +2176,11 @@ impl ContextManager {
             else {
                 return None;
             };
-            (*existing_kind == event_kind)
+            (*existing_kind == event_kind
+                && (!is_full_snapshot_event(event_kind, &label) || *existing_label == label))
                 .then_some((existing_label.as_str(), existing_content.as_str()))
         }) {
-            if existing_label == label && existing_content == content {
+            if existing_label == label && existing_content == content && !incremental {
                 return None;
             }
         }
@@ -3403,10 +3430,12 @@ impl ContextManager {
         let dropped_item_ids = dropped_item_ids.into_iter().collect::<HashSet<_>>();
         let mut probe = ContextManager::new(self.session_id.clone(), self.thread_id.clone())
             .with_tool_output_policy(self.tool_output_policy.clone());
+        // Stale superseded snapshots are not history (no summary of only them).
+        let superseded = superseded_snapshot_ids(&self.items);
         probe.items = self
             .items
             .iter()
-            .filter(|item| dropped_item_ids.contains(&item.id))
+            .filter(|item| dropped_item_ids.contains(&item.id) && !superseded.contains(&item.id))
             .cloned()
             .collect();
         for item in &mut probe.items {
@@ -4114,10 +4143,13 @@ impl ContextManager {
             .filter(|block| retained_block_ids.contains(&block.id))
             .flat_map(|block| block.item_ids.iter().cloned())
             .collect::<Vec<_>>();
-        let retained_ids = retained_block_item_ids
+        let mut retained_ids = retained_block_item_ids
             .iter()
             .cloned()
             .collect::<HashSet<_>>();
+        // Superseded snapshots leave here (prefix rebuilt anyway), never on insert.
+        let superseded = superseded_snapshot_ids(&self.items);
+        retained_ids.retain(|id| !superseded.contains(id));
         let retained = self
             .items
             .iter()
@@ -4363,12 +4395,14 @@ fn relieve_pinned_tail_context_pressure(
     let mut aged = age_tool_rows(
         &mut messages,
         budget.min(AGING_SOFT_BUDGET_TOKENS),
+        // Gateway and OUP sessions register `recall` over this ledger.
+        true,
         |index| protected[index],
     );
     let mut tail_start = 0;
     if estimate_messages_tokens(&messages) > budget {
         tail_start = raw_rounds_start(&messages, HARD_RAW_RECENT_ROUNDS);
-        aged.extend(age_rows_before(&mut messages, tail_start, |index| {
+        aged.extend(age_rows_before(&mut messages, tail_start, true, |index| {
             protected[index]
         }));
     }

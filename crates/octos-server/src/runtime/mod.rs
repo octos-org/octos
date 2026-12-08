@@ -66,6 +66,8 @@ pub mod memory_namespace;
 pub mod profile;
 pub mod profile_env;
 pub mod profile_registry;
+pub mod remote_forge;
+pub mod remote_git;
 #[cfg(any(unix, feature = "api"))]
 pub(crate) mod resource_rules;
 pub mod session;
@@ -82,4 +84,6 @@ pub use profile::ProfileRuntime;
 pub mod model_spend;
 pub use profile_registry::ProfileRuntimeRegistry;
 pub use session::SessionRuntime;
-pub use turn_engine::{AgentRuntimeDeps, TurnEngine, TurnOutcome, TurnRequest};
+pub use turn_engine::{
+    AgentRuntimeDeps, InlineToolApproval, TurnEngine, TurnOutcome, TurnRequest, TurnScopes,
+};

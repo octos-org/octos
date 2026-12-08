@@ -127,9 +127,18 @@ impl Drop for BrowserConnection {
 pub(super) struct Target {
     binding: BrowserBinding,
     pub(super) identity: AuthIdentity,
+    pub(super) team_can_write: bool,
     pub(super) browser: Result<Arc<SessionBrowser>, &'static str>,
     pub(super) config: Option<BrowserViewConfig>,
     pub(super) limits: BrowserViewLimits,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct WireFlags {
+    pub(super) handoff: bool,
+    pub(super) can_control: bool,
+    pub(super) effects: bool,
+    pub(super) agent_input: bool,
 }
 
 pub(super) fn denied() -> RpcError {
@@ -261,13 +270,15 @@ impl BrowserConnection {
             return Ok(json!({"watch_id":id,"ended":ended}));
         }
         let reference = string("session_ref")?;
-        let target = resolve(state, &credential, self.profile.as_deref(), reference).await?;
-        crate::api::team_scope::authorize_path(
+        let action = crate::api::team_revocation::team_browser_action(request.method.as_str());
+        let target = resolve(
             state,
-            Some(&target.identity),
-            &target.binding.workspace,
-            crate::api::team_revocation::team_browser_action(request.method.as_str()),
-        )?;
+            &credential,
+            self.profile.as_deref(),
+            reference,
+            action,
+        )
+        .await?;
         if is_effects_rpc {
             return effects::dispatch_check(reference, target, self.conn_id, agent_input_enabled)
                 .await;
@@ -288,9 +299,12 @@ impl BrowserConnection {
         let conn_id = self.conn_id;
         let status = target.status(
             reference,
-            handoff_enabled,
-            effects_enabled,
-            agent_input_enabled,
+            WireFlags {
+                handoff: handoff_enabled,
+                can_control: target.team_can_write,
+                effects: effects_enabled,
+                agent_input: agent_input_enabled,
+            },
             conn_id,
         );
         if request.method == "session/browser/read" {
@@ -357,21 +371,28 @@ impl BrowserConnection {
                 if updates.borrow().reason == Some("session_deleted") {
                     break "session_deleted";
                 }
-                let authorized =
-                    match resolve(&state, &credential, profile.as_deref(), &stream_ref).await {
-                        Ok(target) if target.binding == binding => target,
-                        Ok(_) => {
-                            browser.release_connection(conn_id).await;
-                            break "access_revoked";
-                        }
-                        Err(err) if err.code == rpc_error_codes::UNKNOWN_SESSION => {
-                            break "session_deleted";
-                        }
-                        Err(_) => {
-                            browser.release_connection(conn_id).await;
-                            break "access_revoked";
-                        }
-                    };
+                let authorized = match resolve(
+                    &state,
+                    &credential,
+                    profile.as_deref(),
+                    &stream_ref,
+                    crate::api::team_auth::TeamAction::Read,
+                )
+                .await
+                {
+                    Ok(target) if target.binding == binding => target,
+                    Ok(_) => {
+                        browser.release_connection(conn_id).await;
+                        break "access_revoked";
+                    }
+                    Err(err) if err.code == rpc_error_codes::UNKNOWN_SESSION => {
+                        break "session_deleted";
+                    }
+                    Err(_) => {
+                        browser.release_connection(conn_id).await;
+                        break "access_revoked";
+                    }
+                };
                 if lifetime.is_cancelled() {
                     return;
                 }
@@ -383,6 +404,9 @@ impl BrowserConnection {
                         break "access_revoked";
                     }
                 }
+                if !authorized.team_can_write {
+                    browser.release_connection(conn_id).await;
+                }
                 let update = updates.borrow_and_update().clone();
                 let status = wire_state(
                     &stream_ref,
@@ -390,9 +414,12 @@ impl BrowserConnection {
                     &authorized.limits,
                     Some(&browser),
                     authorized.config.as_ref(),
-                    handoff_enabled,
-                    effects_enabled,
-                    agent_input_enabled,
+                    WireFlags {
+                        handoff: handoff_enabled,
+                        can_control: authorized.team_can_write,
+                        effects: effects_enabled,
+                        agent_input: agent_input_enabled,
+                    },
                     conn_id,
                 );
                 if status != last_status {
@@ -495,9 +522,7 @@ pub(super) fn wire_state(
     limits: &BrowserViewLimits,
     browser: Option<&SessionBrowser>,
     cfg: Option<&BrowserViewConfig>,
-    handoff_enabled: bool,
-    effects_enabled: bool,
-    agent_input_enabled: bool,
+    flags: WireFlags,
     conn_id: u64,
 ) -> Value {
     let state = if update.reason.is_some() {
@@ -510,16 +535,19 @@ pub(super) fn wire_state(
     let mut obj = json!({"session_ref":reference,"state":state,"reason":update.reason,"browser_generation":update.browser_generation,
         "page_generation":update.page_generation,"origin":update.origin,"viewport":update.viewport,"updated_at":update.updated_at,"limits":limits});
     if let Some(map) = obj.as_object_mut() {
-        if handoff_enabled {
+        if flags.handoff {
             map.insert(
                 "control".into(),
-                handoff::wire_control(browser, update, cfg, conn_id),
+                handoff::wire_control(browser, update, cfg, conn_id, flags.can_control),
             );
         }
-        if effects_enabled {
-            map.insert("effect".into(), effects::wire_effect(browser, update, cfg));
+        if flags.effects {
+            map.insert(
+                "effect".into(),
+                effects::wire_effect(browser, update, cfg, flags.can_control),
+            );
         }
-        if agent_input_enabled {
+        if flags.agent_input {
             map.insert("agent_action".into(), wire_agent_action(update, cfg));
         }
     }
@@ -527,14 +555,7 @@ pub(super) fn wire_state(
 }
 
 impl Target {
-    fn status(
-        &self,
-        reference: &str,
-        handoff_enabled: bool,
-        effects_enabled: bool,
-        agent_input_enabled: bool,
-        conn_id: u64,
-    ) -> Value {
+    fn status(&self, reference: &str, flags: WireFlags, conn_id: u64) -> Value {
         let update = self
             .browser
             .as_ref()
@@ -550,9 +571,7 @@ impl Target {
             &self.limits,
             self.browser.as_ref().ok().map(Arc::as_ref),
             self.config.as_ref(),
-            handoff_enabled,
-            effects_enabled,
-            agent_input_enabled,
+            flags,
             conn_id,
         )
     }
@@ -563,12 +582,14 @@ async fn resolve(
     credential: &super::super::router::BrowserCredential,
     profile_scope: Option<&str>,
     reference: &str,
+    action: crate::api::team_auth::TeamAction,
 ) -> Result<Target, RpcError> {
     let identity = super::super::router::resolve_identity_public(state, &credential.0)
         .await
         .ok_or_else(denied)?;
     let owner = match &identity {
         AuthIdentity::Admin if state.solo_login_enabled => profile_scope,
+        AuthIdentity::Admin => Some(profile_scope.unwrap_or(MAIN_PROFILE_ID)),
         AuthIdentity::User {
             id,
             account_created_at: Some(_),
@@ -580,16 +601,6 @@ async fn resolve(
         .map_err(|_| unknown())?;
     if owner.is_some_and(|id| id != record.profile_id) {
         return Err(denied());
-    }
-    if matches!(identity, AuthIdentity::User { .. }) {
-        let workspace = record.workspace_id.as_deref().ok_or_else(denied)?;
-        let auth = state.auth_manager.as_ref().ok_or_else(denied)?;
-        if !auth
-            .owns_browser_workspace(&credential.0, &record.profile_id, workspace)
-            .await
-        {
-            return Err(denied());
-        }
     }
     let key = SessionKey(record.session_id.clone());
     let profile =
@@ -648,6 +659,9 @@ async fn resolve(
     {
         return Err(unknown());
     }
+    let grant =
+        crate::api::team_scope::authorize_path(state, Some(&identity), &binding.workspace, action)?;
+    let team_can_write = grant.is_none_or(|g| g.seat.can_write());
     let pool = state.session_cache.browser_views.as_ref();
     let config = pool.map(|p| p.config().clone());
     let limits = pool.map(|p| p.config().limits.clone()).unwrap_or_default();
@@ -682,6 +696,7 @@ async fn resolve(
     Ok(Target {
         binding,
         identity,
+        team_can_write,
         browser,
         config,
         limits,
@@ -700,7 +715,14 @@ pub(super) async fn bind_session_owner(
         return;
     };
     if let Some(reference) = session_ref {
-        let _ = resolve(state, credential, profile_scope, reference).await;
+        let _ = resolve(
+            state,
+            credential,
+            profile_scope,
+            reference,
+            crate::api::team_auth::TeamAction::Read,
+        )
+        .await;
         return;
     }
     let Some(identity) = super::super::router::resolve_identity_public(state, &credential.0).await
@@ -709,6 +731,7 @@ pub(super) async fn bind_session_owner(
     };
     let owner_scope = match &identity {
         AuthIdentity::Admin if state.solo_login_enabled => profile_scope,
+        AuthIdentity::Admin => Some(profile_scope.unwrap_or(MAIN_PROFILE_ID)),
         AuthIdentity::User {
             id,
             account_created_at: Some(_),
@@ -738,22 +761,16 @@ pub(super) async fn bind_session_owner(
         .server_runtime()
         .session_workspaces
         .runtime_hint(fallback_profile, &key);
-    if matches!(identity, AuthIdentity::User { .. }) {
-        let Some(ref path) = hint else {
-            return;
-        };
+    if let Some(ref path) = hint {
         if dunce::canonicalize(path).ok().as_ref() != Some(path)
             || !super::super::workspace_registry::workspace_allowed(state, path)
-        {
-            return;
-        }
-        let wid = super::super::workspace_registry::workspace_id(path);
-        let Some(auth) = state.auth_manager.as_ref() else {
-            return;
-        };
-        if !auth
-            .owns_browser_workspace(&credential.0, fallback_profile, &wid)
-            .await
+            || crate::api::team_scope::authorize_path(
+                state,
+                Some(&identity),
+                path,
+                crate::api::team_auth::TeamAction::Read,
+            )
+            .is_err()
         {
             return;
         }

@@ -876,7 +876,7 @@ curl -X POST http://localhost:50080/api/admin/test-provider \
 每个 通道:聊天ID 对维护独立的会话（对话历史）。
 
 - **会话持久化：** `.octos/sessions/` 中的 JSONL 文件
-- **最大历史记录：** 通过 `gateway.max_history` 配置（默认：50 条消息）
+- **最大历史记录：** 配置中仍接受 `gateway.max_history`，但它已不起作用；历史长度由上下文压缩决定
 - **具名会话：** `/new <name>` 切换到——或创建——具名会话；裸 `/new` 与 `/clear` 一样清空历史。若一次后台封存被中断（历史已封存、活跃文件缺失），该会话会自愈：打开它，或在网关上 `/new <name>`，都会从封存分段重建活跃文件并接续历史，而不是从空白开始。
 - **内部派生的子会话**（如后台 spawn）带有 `parent_key` 字段指向其来源——用户创建的具名会话没有。
 - **三层上下文压缩（M8.5）：** 工作层 / 冷层 / 归档层。当对话超过 LLM 的上下文窗口时，较旧的消息按首行摘要（工具参数被剥离），最早的消息被推入实体库作为长期记忆。
@@ -1020,16 +1020,15 @@ octos cron enable <job-id> --disable
 
 当用户在智能体处理中发送消息时：
 
-- **`followup`**：排队的消息按 FIFO 逐条处理
-- **`collect`**（默认）：同一会话的消息被拼接后一次性处理
-- **`steer`**：将排队消息作为对进行中轮次的转向/重定向应用
-- **`interrupt`**：取消进行中轮次并启动新轮次
-- **`speculative`**：在进行中轮次执行期间并行运行投机轮次，先完成的胜出
+- **`followup`**（默认）：排队的消息按 FIFO 逐条处理
+- **`latest`**（也接受旧写法 `steer`）：只处理最新一条排队消息，较早的排队消息被丢弃
+
+已退役的模式在现有配置中仍可加载：`collect` 与 `speculative` 按 `followup` 处理，`interrupt` 按 `latest` 处理。
 
 ```json
 {
   "gateway": {
-    "queue_mode": "collect"
+    "queue_mode": "followup"
   }
 }
 ```

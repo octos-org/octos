@@ -2015,6 +2015,12 @@ impl ConnectionUiFeatures {
                 &mut capabilities.supported_features,
                 octos_ui_protocol::im_group_bindings::FEATURE,
             );
+            if self.team_workspaces {
+                push_capability_feature(
+                    &mut capabilities.supported_features,
+                    octos_ui_protocol::im_group_bindings::TEAM_SEATS_FEATURE,
+                );
+            }
         }
         background_run_rpc::advertise(self, &mut capabilities);
         for method in APPUI_EXTRA_METHODS {

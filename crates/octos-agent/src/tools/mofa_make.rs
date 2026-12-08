@@ -124,6 +124,93 @@ struct CatalogInner {
     entries: Vec<MakeTypeEntry>,
 }
 
+#[derive(Default)]
+struct SharedCatalog {
+    catalog: Mutex<CatalogInner>,
+    registry: Mutex<Option<Weak<ToolRegistry>>>,
+}
+
+impl SharedCatalog {
+    /// Set (or replace) the registry back-reference after Arc wrapping.
+    /// The Weak ref is upgraded on every `execute` call; if the registry
+    /// has been dropped the call returns a `tool registry unavailable`
+    /// error.
+    fn set_registry(&self, weak: Weak<ToolRegistry>) {
+        *self.registry.lock().unwrap_or_else(|e| e.into_inner()) = Some(weak);
+    }
+
+    fn upgrade_registry(&self) -> Option<std::sync::Arc<ToolRegistry>> {
+        self.registry
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .and_then(Weak::upgrade)
+    }
+
+    /// Insert (or replace, keyed on `content_type`) a catalog entry, keeping
+    /// insertion order for new content types.
+    fn register_or_replace(&self, entry: MakeTypeEntry) {
+        let mut catalog = self.catalog.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = catalog
+            .entries
+            .iter_mut()
+            .find(|e| e.content_type == entry.content_type)
+        {
+            *existing = entry;
+        } else {
+            catalog.entries.push(entry);
+        }
+    }
+
+    fn entries(&self) -> Vec<MakeTypeEntry> {
+        self.catalog
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entries
+            .clone()
+    }
+}
+
+macro_rules! impl_mofa_catalog_tool {
+    ($name:ident) => {
+        impl Default for $name {
+            fn default() -> Self {
+                Self::new()
+            }
+        }
+
+        impl $name {
+            /// Mint a dispatcher with an empty catalog. Callers must populate
+            /// via [`Self::register_or_replace`] and back-link via
+            /// [`Self::set_registry`] before the tool is exercised.
+            pub fn new() -> Self {
+                Self {
+                    inner: SharedCatalog::default(),
+                }
+            }
+
+            pub(crate) fn set_registry(&self, weak: Weak<ToolRegistry>) {
+                self.inner.set_registry(weak);
+            }
+
+            /// Insert (or replace) a catalog entry. Replacement keys on
+            /// `content_type` so per-profile loading can shadow a global skill
+            /// by re-registering the same content_type with a different
+            /// `target_tool`.
+            pub fn register_or_replace(&self, entry: MakeTypeEntry) {
+                self.inner.register_or_replace(entry);
+            }
+
+            /// Snapshot the catalog — used by tests and by the describe tool.
+            /// `pub` so per-turn snapshot paths can copy catalog entries when
+            /// minting fresh tool instances (RFC-1 fixup, codex P2).
+            pub fn entries(&self) -> Vec<MakeTypeEntry> {
+                self.inner.entries()
+            }
+        }
+    };
+}
+
 /// Dispatcher tool: forwards `mofa_make({content_type, args})` to the
 /// concrete skill tool registered under `content_type`'s `make_type`.
 ///
@@ -143,67 +230,12 @@ struct CatalogInner {
 ///    directly (bypassing the LLM loop, since we're already in the
 ///    background).
 pub struct MofaMakeTool {
-    catalog: Mutex<CatalogInner>,
-    registry: Mutex<Option<Weak<ToolRegistry>>>,
+    inner: SharedCatalog,
 }
 
-/// Insert (or replace, keyed on `content_type`) a catalog entry, keeping
-/// insertion order for new content types.
-fn upsert_entry(catalog: &Mutex<CatalogInner>, entry: MakeTypeEntry) {
-    let mut catalog = catalog.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(existing) = catalog
-        .entries
-        .iter_mut()
-        .find(|e| e.content_type == entry.content_type)
-    {
-        *existing = entry;
-    } else {
-        catalog.entries.push(entry);
-    }
-}
-
-impl Default for MofaMakeTool {
-    fn default() -> Self {
-        Self::new()
-    }
-}
+impl_mofa_catalog_tool!(MofaMakeTool);
 
 impl MofaMakeTool {
-    /// Mint a dispatcher with an empty catalog. Callers must populate
-    /// via [`Self::register_or_replace`] and back-link via
-    /// [`Self::set_registry`] before the tool is exercised.
-    pub fn new() -> Self {
-        Self {
-            catalog: Mutex::new(CatalogInner::default()),
-            registry: Mutex::new(None),
-        }
-    }
-
-    /// Set (or replace) the registry back-reference after Arc wrapping.
-    /// The Weak ref is upgraded on every `execute` call; if the registry
-    /// has been dropped the call returns a `tool registry unavailable`
-    /// error.
-    pub(crate) fn set_registry(&self, weak: Weak<ToolRegistry>) {
-        *self.registry.lock().unwrap_or_else(|e| e.into_inner()) = Some(weak);
-    }
-
-    /// Insert (or replace) a catalog entry. Replacement keys on
-    /// `content_type` so per-profile loading can shadow a global skill
-    /// by re-registering the same content_type with a different
-    /// `target_tool`.
-    pub fn register_or_replace(&self, entry: MakeTypeEntry) {
-        upsert_entry(&self.catalog, entry);
-    }
-
-    /// Snapshot the catalog — used by tests and by the describe tool.
-    pub fn entries(&self) -> Vec<MakeTypeEntry> {
-        self.catalog
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .entries
-            .clone()
-    }
-
     /// Build the spec description (with the per-content_type cheat
     /// sheet) so the LLM can pick the right `content_type` without
     /// guessing. Kept as a method so the spec emission stays in sync
@@ -371,13 +403,7 @@ impl Tool for MofaMakeTool {
 
         let forwarded_args = args.get("args").cloned().unwrap_or_else(|| json!({}));
 
-        let registry = self
-            .registry
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .as_ref()
-            .and_then(|w| w.upgrade());
-        let Some(registry) = registry else {
+        let Some(registry) = self.inner.upgrade_registry() else {
             return Ok(ToolResult::fail(
                 "[DISPATCHER_ERROR] tool registry is not available — mofa_make cannot resolve its forwarding target.",
             ));
@@ -417,43 +443,10 @@ impl Tool for MofaMakeTool {
 /// PRE-RENDERED TEXT description sidesteps that — the LLM consumes
 /// text, the validator never sees the per-skill shape.
 pub struct MofaDescribeContentTypeTool {
-    catalog: Mutex<CatalogInner>,
-    registry: Mutex<Option<Weak<ToolRegistry>>>,
+    inner: SharedCatalog,
 }
 
-impl Default for MofaDescribeContentTypeTool {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl MofaDescribeContentTypeTool {
-    pub fn new() -> Self {
-        Self {
-            catalog: Mutex::new(CatalogInner::default()),
-            registry: Mutex::new(None),
-        }
-    }
-
-    pub(crate) fn set_registry(&self, weak: Weak<ToolRegistry>) {
-        *self.registry.lock().unwrap_or_else(|e| e.into_inner()) = Some(weak);
-    }
-
-    pub fn register_or_replace(&self, entry: MakeTypeEntry) {
-        upsert_entry(&self.catalog, entry);
-    }
-
-    /// Snapshot the catalog. Mirrors [`MofaMakeTool::entries`].
-    /// `pub` so per-turn snapshot paths can copy catalog entries when
-    /// minting fresh tool instances (RFC-1 fixup, codex P2).
-    pub fn entries(&self) -> Vec<MakeTypeEntry> {
-        self.catalog
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .entries
-            .clone()
-    }
-}
+impl_mofa_catalog_tool!(MofaDescribeContentTypeTool);
 
 #[async_trait]
 impl Tool for MofaDescribeContentTypeTool {
@@ -508,13 +501,7 @@ impl Tool for MofaDescribeContentTypeTool {
         // registry so the description reflects whatever the loaded
         // plugin actually declared (post env-allowlist tweaks, after
         // any operator-side schema overrides).
-        let registry = self
-            .registry
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .as_ref()
-            .and_then(|w| w.upgrade());
-        let Some(registry) = registry else {
+        let Some(registry) = self.inner.upgrade_registry() else {
             return Ok(ToolResult::fail(format!(
                 "[DESCRIBE_ERROR] tool registry unavailable; can only \
                      report static blurb for content_type {:?}: {}",

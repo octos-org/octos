@@ -417,14 +417,7 @@ pub(crate) enum ReinsertOutcome {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum RuntimeActivity {
-    Idle,
-    Busy,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct MasterContinuationRuntimeState {
-    pub(crate) activity: RuntimeActivity,
     pub(crate) user_input_pending: bool,
     pub(crate) approval_pending: bool,
     pub(crate) handles_workflow_activities: bool,
@@ -433,16 +426,6 @@ pub(crate) struct MasterContinuationRuntimeState {
 impl MasterContinuationRuntimeState {
     pub(crate) fn idle() -> Self {
         Self {
-            activity: RuntimeActivity::Idle,
-            user_input_pending: false,
-            approval_pending: false,
-            handles_workflow_activities: false,
-        }
-    }
-
-    pub(crate) fn busy() -> Self {
-        Self {
-            activity: RuntimeActivity::Busy,
             user_input_pending: false,
             approval_pending: false,
             handles_workflow_activities: false,
@@ -465,7 +448,7 @@ impl MasterContinuationRuntimeState {
     }
 
     pub(crate) fn is_idle_eligible(self) -> bool {
-        self.activity == RuntimeActivity::Idle && !self.user_input_pending && !self.approval_pending
+        !self.user_input_pending && !self.approval_pending
     }
 }
 

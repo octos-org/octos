@@ -1055,7 +1055,25 @@ impl<'a> SessionTurnService<'a> {
         mut params: octos_ui_protocol::ui_protocol::ApprovalRespondParams,
     ) -> Result<ApprovalResponded, Refused> {
         let (state, ledger) = (self.state, self.ledger);
-        if let Err(error) = validate_session_scope(
+        let group = contracts.approvals.group(&params.approval_id);
+        let team_group_approval = match &group {
+            Some(group) => {
+                super::super::notification_events::group_approval_binding(state, ledger, group)
+                    .await
+                    .and_then(|binding| {
+                        super::super::notification_events::group_team_workspace(state, &binding)
+                            .map(|_| binding.workspace.profile)
+                    })
+            }
+            None => None,
+        };
+        if let Some(owner_profile) = team_group_approval.as_deref() {
+            if params.session_id.profile_id() != Some(owner_profile) {
+                return Err(Refused::Error(RpcError::permission_denied(
+                    "Group approval unavailable",
+                )));
+            }
+        } else if let Err(error) = validate_session_scope(
             state.server_runtime(),
             &params.session_id,
             None,
@@ -1134,7 +1152,6 @@ impl<'a> SessionTurnService<'a> {
             )));
         }
 
-        let group = contracts.approvals.group(&params.approval_id);
         let _admission = if let Some(group) = &group {
             let missing =
                 || Refused::Error(RpcError::permission_denied("Group approval unavailable"));
@@ -1144,13 +1161,25 @@ impl<'a> SessionTurnService<'a> {
                     .await
                     .ok_or_else(missing)?;
             let identity = caller.notification_identity().ok_or_else(missing)?;
-            notification_rpc::check_owner_generation(
-                state,
-                identity,
-                connection_profile_id,
-                &binding.workspace.profile,
-            )
-            .map_err(Refused::Error)?;
+            if let Some((team, team_ws_id)) =
+                super::super::notification_events::group_team_workspace(state, &binding)
+            {
+                team.authorize_workspace(
+                    state,
+                    Some(identity),
+                    &team_ws_id,
+                    crate::api::team_auth::TeamAction::Approve,
+                )
+                .map_err(Refused::Error)?;
+            } else {
+                notification_rpc::check_owner_generation(
+                    state,
+                    identity,
+                    connection_profile_id,
+                    &binding.workspace.profile,
+                )
+                .map_err(Refused::Error)?;
+            }
             params.approval_scope = None;
             Some(lock)
         } else {

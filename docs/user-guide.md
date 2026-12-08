@@ -1031,7 +1031,7 @@ Model switches are persisted to the profile JSON file. On gateway restart, the b
 Each channel:chat_id pair maintains its own session (conversation history).
 
 - **Session persistence:** JSONL files in `.octos/sessions/`
-- **Max history:** Configurable via `gateway.max_history` (default: 50 messages)
+- **Max history:** `gateway.max_history` is still accepted in configuration but has no effect; history size is governed by context compaction
 - **Named sessions:** `/new <name>` switches to — or creates — a named session; bare `/new` clears history like `/clear`. If a background seal was interrupted — the history sits in sealed segments with no active file — the session self-heals: opening it, or `/new <name>` on a gateway, rebuilds the active file from the sealed segments and resumes the history instead of starting empty.
 - **Internally-forked child sessions** (e.g. background spawns) carry a `parent_key` field linking them to their origin — user-created named sessions do not.
 - **Context compaction:** Three-tier (M8.5) — working / cold / archived. When the conversation exceeds the LLM's context window, older messages are summarized to first lines (tool arguments stripped) and the oldest are pushed into the entity bank as long-term memory.
@@ -1175,16 +1175,15 @@ Sub-agents can use different LLM models via `sub_providers`:
 
 When a user sends messages while the agent is processing:
 
-- **`followup`**: Queued messages are processed one at a time (FIFO)
-- **`collect`** (default): Messages from the same session are concatenated and processed as one
-- **`steer`**: Apply queued messages as a steer/redirect to the in-flight turn
-- **`interrupt`**: Cancel the in-flight turn and start a new one
-- **`speculative`**: Run a parallel speculative turn while the in-flight one finishes; return whichever completes first
+- **`followup`** (default): Queued messages are processed one at a time (FIFO)
+- **`latest`** (also accepted as `steer`): Only the newest queued message is processed; older queued messages are discarded
+
+The retired modes still load from existing configuration: `collect` and `speculative` behave as `followup`, `interrupt` behaves as `latest`.
 
 ```json
 {
   "gateway": {
-    "queue_mode": "collect"
+    "queue_mode": "followup"
   }
 }
 ```
