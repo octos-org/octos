@@ -4,6 +4,9 @@
 //! literal HTTP JSON body and not semantically-similar text. Only hashes,
 //! roles, counts, and approximate token sizes leave this module.
 
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex, OnceLock};
+
 use octos_core::{Message, MessageRole, ToolCall};
 use octos_llm::{
     PromptCacheContext, SemanticCheckpointHint, ToolSpec, ToolSpecCacheSegment,
@@ -15,6 +18,170 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 const PROMPT_FINGERPRINT_SCHEMA: &str = "octos.prompt-cache-fingerprint.v1";
+const PROMPT_CACHE_MAX_SESSIONS: usize = 32;
+const PROMPT_CACHE_MAX_TOTAL_BYTES: usize = 8 * 1024 * 1024;
+const PROMPT_CACHE_MAX_ENTRY_BYTES: usize = 2 * 1024 * 1024;
+
+#[derive(Clone, PartialEq, Eq)]
+struct CachedToolCallKey {
+    id: String,
+    name: String,
+    arguments: Value,
+    metadata: Option<Value>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct MessageCacheKey {
+    role: MessageRole,
+    content: String,
+    media: Vec<String>,
+    reasoning_content: Option<String>,
+    tool_call_id: Option<String>,
+    tool_calls: Option<Vec<CachedToolCallKey>>,
+}
+
+impl MessageCacheKey {
+    fn from_message(message: &Message) -> Self {
+        Self {
+            role: message.role,
+            content: message.content.clone(),
+            media: message.media.clone(),
+            reasoning_content: message.reasoning_content.clone(),
+            tool_call_id: message.tool_call_id.clone(),
+            tool_calls: message.tool_calls.as_ref().map(|calls| {
+                calls
+                    .iter()
+                    .map(|call| CachedToolCallKey {
+                        id: call.id.clone(),
+                        name: call.name.clone(),
+                        arguments: call.arguments.clone(),
+                        metadata: call.metadata.clone(),
+                    })
+                    .collect()
+            }),
+        }
+    }
+
+    fn matches(&self, message: &Message) -> bool {
+        self.role == message.role
+            && self.content == message.content
+            && self.media == message.media
+            && self.reasoning_content == message.reasoning_content
+            && self.tool_call_id == message.tool_call_id
+            && match (&self.tool_calls, &message.tool_calls) {
+                (None, None) => true,
+                (Some(left), Some(right)) if left.len() == right.len() => {
+                    left.iter().zip(right.iter()).all(|(l, r)| {
+                        l.id == r.id
+                            && l.name == r.name
+                            && l.arguments == r.arguments
+                            && l.metadata == r.metadata
+                    })
+                }
+                _ => false,
+            }
+    }
+
+    fn approx_bytes(&self) -> usize {
+        let mut bytes = self.content.len();
+        for item in &self.media {
+            bytes += item.len();
+        }
+        if let Some(reasoning) = &self.reasoning_content {
+            bytes += reasoning.len();
+        }
+        if let Some(call_id) = &self.tool_call_id {
+            bytes += call_id.len();
+        }
+        if let Some(calls) = &self.tool_calls {
+            for call in calls {
+                bytes += call.id.len() + call.name.len() + 64;
+            }
+        }
+        bytes.max(32)
+    }
+}
+
+struct CachedSystemRow {
+    key: MessageCacheKey,
+    segment: ToolSpecCacheSegment,
+    bytes: usize,
+}
+
+struct CachedConversationRow {
+    key: MessageCacheKey,
+    rolling_hash: String,
+    prefix_tokens: usize,
+    bytes: usize,
+}
+
+struct SessionPromptCacheEntry {
+    session: String,
+    affinity_key: String,
+    system_rows: Vec<CachedSystemRow>,
+    cached_tool_segments: Option<Arc<Vec<ToolSpecCacheSegment>>>,
+    fallback_tool_segments: Option<Vec<ToolSpecCacheSegment>>,
+    stable_prefix_hash: String,
+    stable_tokens: usize,
+    default_epoch_id: Option<String>,
+    conversation: Vec<CachedConversationRow>,
+    approx_bytes: usize,
+}
+
+impl SessionPromptCacheEntry {
+    fn recompute_bytes(&mut self) {
+        let sys_bytes: usize = self.system_rows.iter().map(|row| row.bytes).sum();
+        let conv_bytes: usize = self.conversation.iter().map(|row| row.bytes).sum();
+        self.approx_bytes = self.session.len() + sys_bytes + conv_bytes + 256;
+    }
+}
+
+#[derive(Default)]
+struct PromptCacheMemo {
+    entries: VecDeque<SessionPromptCacheEntry>,
+    total_bytes: usize,
+}
+
+impl PromptCacheMemo {
+    fn take(&mut self, session: &str) -> Option<SessionPromptCacheEntry> {
+        let pos = self.entries.iter().position(|e| e.session == session)?;
+        let entry = self.entries.remove(pos)?;
+        self.total_bytes = self.total_bytes.saturating_sub(entry.approx_bytes);
+        Some(entry)
+    }
+
+    fn put(&mut self, mut entry: SessionPromptCacheEntry) {
+        entry.recompute_bytes();
+        if entry.approx_bytes > PROMPT_CACHE_MAX_ENTRY_BYTES {
+            return;
+        }
+        if let Some(pos) = self
+            .entries
+            .iter()
+            .position(|existing| existing.session == entry.session)
+        {
+            if let Some(old) = self.entries.remove(pos) {
+                self.total_bytes = self.total_bytes.saturating_sub(old.approx_bytes);
+            }
+        }
+        while self.entries.len() >= PROMPT_CACHE_MAX_SESSIONS
+            || self.total_bytes.saturating_add(entry.approx_bytes) > PROMPT_CACHE_MAX_TOTAL_BYTES
+        {
+            let Some(evicted) = self.entries.pop_front() else {
+                break;
+            };
+            self.total_bytes = self.total_bytes.saturating_sub(evicted.approx_bytes);
+        }
+        self.total_bytes = self.total_bytes.saturating_add(entry.approx_bytes);
+        self.entries.push_back(entry);
+    }
+}
+
+static PROMPT_CACHE_MEMO: OnceLock<Mutex<PromptCacheMemo>> = OnceLock::new();
+
+fn prompt_cache_memo() -> &'static Mutex<PromptCacheMemo> {
+    PROMPT_CACHE_MEMO.get_or_init(|| Mutex::new(PromptCacheMemo::default()))
+}
 
 #[derive(Default)]
 struct HashingCounter {
@@ -169,6 +336,20 @@ pub(crate) fn cacheable_tool_segments(tools: &[ToolSpec]) -> Option<Vec<ToolSpec
     tools.iter().map(fingerprint_tool).collect()
 }
 
+fn fingerprint_tools_uncached(tools: &[ToolSpec]) -> Vec<ToolSpecCacheSegment> {
+    tools
+        .iter()
+        .map(|tool| {
+            fingerprint_tool(tool).unwrap_or_else(|| {
+                segment_from_hash(
+                    format!("tool:{}", tool.name),
+                    (format!("sha256:{:x}", Sha256::digest([])), 0),
+                )
+            })
+        })
+        .collect()
+}
+
 fn hash_segments<'a>(segments: impl Iterator<Item = &'a ToolSpecCacheSegment>) -> String {
     let mut counter = HashingCounter::default();
     let mut ser = serde_json::Serializer::new(&mut counter);
@@ -196,89 +377,202 @@ pub(super) fn build_prompt_cache_context(
     authoritative_epoch_id: Option<&str>,
     emit_semantic_boundaries: bool,
 ) -> PromptCacheContext {
+    // Never put a raw session/channel/user id on the provider wire. Bounded
+    // below OpenAI's documented 64-character `prompt_cache_key` limit.
+    let session = session_key.unwrap_or("anonymous");
+    let mut entry = prompt_cache_memo()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take(session)
+        .unwrap_or_else(|| {
+            let affinity_hash =
+                hash_pairs(&[("schema", PROMPT_FINGERPRINT_SCHEMA), ("session", session)]);
+            let affinity_hex = affinity_hash.trim_start_matches("sha256:");
+            let affinity_key = format!("octos-{}", &affinity_hex[..58.min(affinity_hex.len())]);
+            SessionPromptCacheEntry {
+                session: session.to_owned(),
+                affinity_key,
+                system_rows: Vec::new(),
+                cached_tool_segments: None,
+                fallback_tool_segments: None,
+                stable_prefix_hash: String::new(),
+                stable_tokens: 0,
+                default_epoch_id: None,
+                conversation: Vec::new(),
+                approx_bytes: 0,
+            }
+        });
+
     // Only the LEADING run of System rows is stable prefix; a System row after
     // any non-System row is volatile tail data (hook note, checkpoint).
     let leading_system_rows = messages
         .iter()
         .take_while(|message| message.role == MessageRole::System)
         .count();
-    let system_segments: Vec<ToolSpecCacheSegment> = messages[..leading_system_rows]
-        .iter()
-        .map(fingerprint_message)
-        .collect();
+    let system_unchanged = leading_system_rows == entry.system_rows.len()
+        && messages[..leading_system_rows]
+            .iter()
+            .zip(entry.system_rows.iter())
+            .all(|(msg, cached)| cached.key.matches(msg));
+
     // Preserve registry order; reuse cached registry segments by reference.
     let cached_tools = cached_tool_spec_artifacts(tools);
-    let uncached_tools;
-    let tool_segments: &[ToolSpecCacheSegment] = match cached_tools.as_ref() {
-        Some(artifacts) => artifacts.segments.as_slice(),
-        None => {
-            uncached_tools = tools
-                .iter()
-                .map(|tool| {
-                    fingerprint_tool(tool).unwrap_or_else(|| {
-                        segment_from_hash(
-                            format!("tool:{}", tool.name),
-                            (format!("sha256:{:x}", Sha256::digest([])), 0),
-                        )
-                    })
-                })
-                .collect::<Vec<_>>();
-            &uncached_tools
+    let mut uncached_tools_owned: Option<Vec<ToolSpecCacheSegment>> = None;
+    let tools_unchanged = match (&cached_tools, &entry.cached_tool_segments) {
+        (Some(curr), Some(prev)) => Arc::ptr_eq(&curr.segments, prev),
+        (None, prev_cached) => {
+            let computed = fingerprint_tools_uncached(tools);
+            let same = prev_cached.is_none()
+                && entry
+                    .fallback_tool_segments
+                    .as_ref()
+                    .is_some_and(|prev| prev == &computed);
+            uncached_tools_owned = Some(computed);
+            same
         }
+        (Some(_), None) => false,
     };
-    let stable_prefix_hash = hash_segments(system_segments.iter().chain(tool_segments.iter()));
 
-    // Never put a raw session/channel/user id on the provider wire. Bounded
-    // below OpenAI's documented 64-character `prompt_cache_key` limit.
-    let session = session_key.unwrap_or("anonymous");
-    let affinity_hash = hash_pairs(&[("schema", PROMPT_FINGERPRINT_SCHEMA), ("session", session)]);
-    let affinity_hex = affinity_hash.trim_start_matches("sha256:");
-    let affinity_key = format!("octos-{}", &affinity_hex[..58.min(affinity_hex.len())]);
-    let epoch_id = authoritative_epoch_id
-        .map(str::to_owned)
-        .unwrap_or_else(|| {
-            hash_pairs(&[
-                ("schema", "octos.prompt-cache-epoch.v1"),
-                ("session", session),
-                ("stable_prefix_hash", &stable_prefix_hash),
-            ])
-        });
+    if !(system_unchanged && tools_unchanged && !entry.stable_prefix_hash.is_empty()) {
+        if !system_unchanged {
+            let mut updated_system = Vec::with_capacity(leading_system_rows);
+            for (idx, msg) in messages[..leading_system_rows].iter().enumerate() {
+                if let Some(prev) = entry.system_rows.get(idx)
+                    && prev.key.matches(msg)
+                {
+                    updated_system.push(CachedSystemRow {
+                        key: prev.key.clone(),
+                        segment: prev.segment.clone(),
+                        bytes: prev.bytes,
+                    });
+                } else {
+                    let key = MessageCacheKey::from_message(msg);
+                    let bytes = key.approx_bytes();
+                    let segment = fingerprint_message(msg);
+                    updated_system.push(CachedSystemRow {
+                        key,
+                        segment,
+                        bytes,
+                    });
+                }
+            }
+            entry.system_rows = updated_system;
+        }
+        let tool_segments: &[ToolSpecCacheSegment] = match (&cached_tools, &uncached_tools_owned) {
+            (Some(artifacts), _) => artifacts.segments.as_slice(),
+            (None, Some(computed)) => computed.as_slice(),
+            (None, None) => &[],
+        };
+        entry.stable_prefix_hash = hash_segments(
+            entry
+                .system_rows
+                .iter()
+                .map(|row| &row.segment)
+                .chain(tool_segments.iter()),
+        );
+        entry.stable_tokens = entry
+            .system_rows
+            .iter()
+            .map(|row| row.segment.estimated_tokens)
+            .chain(tool_segments.iter().map(|s| s.estimated_tokens))
+            .sum();
+        entry.cached_tool_segments = cached_tools.as_ref().map(|a| Arc::clone(&a.segments));
+        entry.fallback_tool_segments = uncached_tools_owned;
+        entry.default_epoch_id = None;
+        entry.conversation.clear();
+    }
+
+    let epoch_id = match authoritative_epoch_id {
+        Some(authoritative) => authoritative.to_owned(),
+        None => entry
+            .default_epoch_id
+            .get_or_insert_with(|| {
+                hash_pairs(&[
+                    ("schema", "octos.prompt-cache-epoch.v1"),
+                    ("session", session),
+                    ("stable_prefix_hash", &entry.stable_prefix_hash),
+                ])
+            })
+            .clone(),
+    };
 
     let semantic_boundaries = if emit_semantic_boundaries {
         let conversation = &messages[leading_system_rows..];
-        let conversation_segments: Vec<ToolSpecCacheSegment> =
-            conversation.iter().map(fingerprint_message).collect();
-        let stable_tokens: usize = system_segments
+        let matched_len = entry
+            .conversation
             .iter()
-            .chain(tool_segments.iter())
-            .map(|segment| segment.estimated_tokens)
-            .sum();
-        let total_tokens = stable_tokens
-            + conversation_segments
-                .iter()
-                .map(|segment| segment.estimated_tokens)
-                .sum::<usize>();
-        let mut prefix_tokens = stable_tokens;
-        let mut rolling_hash = stable_prefix_hash.clone();
-        conversation_segments
+            .zip(conversation.iter())
+            .take_while(|(cached, msg)| cached.key.matches(msg))
+            .count();
+        entry.conversation.truncate(matched_len);
+
+        let mut cached_bytes: usize = entry
+            .system_rows
             .iter()
-            .zip(semantic_boundary_kinds(conversation))
+            .map(|r| r.bytes)
+            .chain(entry.conversation.iter().map(|r| r.bytes))
+            .sum::<usize>()
+            + entry.session.len()
+            + 256;
+
+        let (mut prefix_tokens, mut rolling_hash) = match entry.conversation.last() {
+            Some(last) => (last.prefix_tokens, last.rolling_hash.clone()),
+            None => (entry.stable_tokens, entry.stable_prefix_hash.clone()),
+        };
+
+        // Tail rows that exceed the per-session byte budget are still hashed
+        // accurately for this call without being retained in the cache.
+        let mut overflow_rows: Vec<(usize, String)> = Vec::new();
+        let mut caching_enabled = true;
+        for msg in &conversation[matched_len..] {
+            let segment = fingerprint_message(msg);
+            prefix_tokens = prefix_tokens.saturating_add(segment.estimated_tokens);
+            rolling_hash = hash_pairs(&[
+                ("kind", &segment.kind),
+                ("previous", &rolling_hash),
+                ("segment", &segment.hash),
+            ]);
+            if caching_enabled {
+                let key = MessageCacheKey::from_message(msg);
+                let bytes = key.approx_bytes();
+                if cached_bytes.saturating_add(bytes) <= PROMPT_CACHE_MAX_ENTRY_BYTES {
+                    cached_bytes = cached_bytes.saturating_add(bytes);
+                    entry.conversation.push(CachedConversationRow {
+                        key,
+                        rolling_hash: rolling_hash.clone(),
+                        prefix_tokens,
+                        bytes,
+                    });
+                } else {
+                    caching_enabled = false;
+                    overflow_rows.push((prefix_tokens, rolling_hash.clone()));
+                }
+            } else {
+                overflow_rows.push((prefix_tokens, rolling_hash.clone()));
+            }
+        }
+
+        let total_tokens = prefix_tokens;
+        let cached_count = entry.conversation.len();
+        semantic_boundary_kinds(conversation)
+            .into_iter()
             .enumerate()
-            .filter_map(|(index, (segment, boundary_kind))| {
-                prefix_tokens = prefix_tokens.saturating_add(segment.estimated_tokens);
-                rolling_hash = hash_pairs(&[
-                    ("kind", &segment.kind),
-                    ("previous", &rolling_hash),
-                    ("segment", &segment.hash),
-                ]);
+            .filter_map(|(index, boundary_kind)| {
                 let boundary_kind = boundary_kind?;
-                let hex = rolling_hash.trim_start_matches("sha256:");
+                let (row_prefix_tokens, row_rolling_hash) = if index < cached_count {
+                    let row = &entry.conversation[index];
+                    (row.prefix_tokens, row.rolling_hash.as_str())
+                } else {
+                    let row = &overflow_rows[index - cached_count];
+                    (row.0, row.1.as_str())
+                };
+                let hex = row_rolling_hash.trim_start_matches("sha256:");
                 Some(SemanticCheckpointHint {
                     boundary_id: format!("{boundary_kind}-{index}-{}", &hex[..16.min(hex.len())]),
                     boundary_kind: boundary_kind.to_owned(),
-                    prefix_hash: rolling_hash.clone(),
-                    prefix_token_estimate: prefix_tokens,
-                    estimated_recompute_tokens: total_tokens.saturating_sub(prefix_tokens),
+                    prefix_hash: row_rolling_hash.to_owned(),
+                    prefix_token_estimate: row_prefix_tokens,
+                    estimated_recompute_tokens: total_tokens.saturating_sub(row_prefix_tokens),
                     checkpoint_priority: match boundary_kind {
                         "tool_interaction" => 220,
                         "user_turn" | "context_event" => 200,
@@ -292,12 +586,17 @@ pub(super) fn build_prompt_cache_context(
         Vec::new()
     };
 
-    PromptCacheContext {
-        affinity_key,
+    let result = PromptCacheContext {
+        affinity_key: entry.affinity_key.clone(),
         epoch_id,
-        stable_prefix_hash,
+        stable_prefix_hash: entry.stable_prefix_hash.clone(),
         semantic_boundaries,
-    }
+    };
+    prompt_cache_memo()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .put(entry);
+    result
 }
 
 /// Mark only boundaries at which every preceding semantic interaction is
