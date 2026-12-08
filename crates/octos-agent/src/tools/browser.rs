@@ -3,6 +3,7 @@
 //! Launches headless Chrome on first use via `chromiumoxide::Browser`.
 //! Feature-gated behind `browser`.
 
+mod agent_input;
 pub mod downloads;
 mod effect_download;
 mod effect_submit;
@@ -189,16 +190,36 @@ impl Drop for BrowserSession {
 // --- Input ---
 
 #[derive(Debug, Deserialize)]
-struct Input {
-    action: String,
+pub(super) struct Input {
+    pub(super) action: String,
     #[serde(default)]
-    url: Option<String>,
+    pub(super) url: Option<String>,
     #[serde(default)]
-    selector: Option<String>,
+    pub(super) selector: Option<String>,
     #[serde(default)]
-    text: Option<String>,
+    pub(super) text: Option<String>,
     #[serde(default)]
-    expression: Option<String>,
+    pub(super) expression: Option<String>,
+    #[serde(default)]
+    pub(super) x: Option<f64>,
+    #[serde(default)]
+    pub(super) y: Option<f64>,
+    #[serde(default)]
+    pub(super) ref_id: Option<String>,
+    #[serde(default)]
+    pub(super) page_generation: Option<u64>,
+    #[serde(default)]
+    pub(super) button: Option<String>,
+    #[serde(default)]
+    pub(super) click_count: Option<i64>,
+    #[serde(default)]
+    pub(super) delta_x: Option<f64>,
+    #[serde(default)]
+    pub(super) delta_y: Option<f64>,
+    #[serde(default)]
+    pub(super) key: Option<String>,
+    #[serde(default)]
+    pub(super) modifiers: Option<i64>,
 }
 
 // --- Tool ---
@@ -289,7 +310,7 @@ impl Tool for BrowserTool {
             "properties": {
                 "action": {
                     "type": "string",
-                    "enum": ["navigate", "get_text", "get_html", "click", "type", "screenshot", "observe", "evaluate", "find_elements", "get_links", "submit", "download", "close"],
+                    "enum": ["navigate", "get_text", "get_html", "click", "type", "screenshot", "observe", "click_at", "hover", "scroll", "press_key", "evaluate", "find_elements", "get_links", "submit", "download", "close"],
                     "description": "Action to perform"
                 },
                 "url": {
@@ -307,7 +328,17 @@ impl Tool for BrowserTool {
                 "expression": {
                     "type": "string",
                     "description": "JavaScript expression (for 'evaluate' action)"
-                }
+                },
+                "x": { "type": "number", "description": "Viewport X coordinate (for 'click_at', 'hover', 'scroll')" },
+                "y": { "type": "number", "description": "Viewport Y coordinate (for 'click_at', 'hover', 'scroll')" },
+                "ref_id": { "type": "string", "description": "Element ref_id from observe (for 'click_at', 'hover')" },
+                "page_generation": { "type": "integer", "description": "Required page_generation from observe for 'click_at', 'hover', 'scroll', 'press_key', or selectorless 'type'" },
+                "button": { "type": "string", "enum": ["left", "right", "middle"] },
+                "click_count": { "type": "integer", "minimum": 1, "maximum": 2 },
+                "delta_x": { "type": "number", "description": "Horizontal wheel scroll delta" },
+                "delta_y": { "type": "number", "description": "Vertical wheel scroll delta" },
+                "key": { "type": "string", "description": "Key name for 'press_key' (e.g. Tab, Enter, Escape, ArrowDown)" },
+                "modifiers": { "type": "integer", "minimum": 0, "maximum": 15 }
             },
             "required": ["action"]
         })
@@ -326,6 +357,10 @@ impl Tool for BrowserTool {
             "type",
             "screenshot",
             "observe",
+            "click_at",
+            "hover",
+            "scroll",
+            "press_key",
             "evaluate",
             "find_elements",
             "get_links",
@@ -419,6 +454,15 @@ impl Tool for BrowserTool {
             if input.action == "observe" {
                 return observe::run_managed_observe(browser).await;
             }
+            if matches!(
+                input.action.as_str(),
+                "click_at" | "hover" | "scroll" | "press_key"
+            ) || (input.action == "type"
+                && input.selector.is_none()
+                && input.page_generation.is_some())
+            {
+                return agent_input::run_managed_agent_action(browser, &input, timeout).await;
+            }
             if input.action == "submit" {
                 return effect_submit::run_managed_submit(browser, input.selector.as_deref()).await;
             }
@@ -488,22 +532,32 @@ impl Tool for BrowserTool {
                     }
                     effects::ClickEffectKind::Normal => {}
                 }
-            } else if browser.config.effects_enabled && input.action == "type" {
+            } else if input.action == "type" {
                 let Some(sel) = input.selector.as_deref() else {
                     return Ok(failed_action("'selector' parameter is required for type"));
                 };
                 let page = browser.tool_page().await?;
-                match effects::classify_click_target(&page, sel).await {
-                    Ok(effects::ClickEffectKind::Normal) => {}
-                    Ok(_) => {
-                        return Ok(failed_action(
-                            "Type refused: selector targets a form submit or download control",
-                        ));
-                    }
-                    Err(err) => {
-                        return Ok(failed_action(&format!(
-                            "Type refused: failed to verify target ({err})"
-                        )));
+                if agent_input::ensure_not_sensitive_selector(&page, sel)
+                    .await
+                    .unwrap_or(true)
+                {
+                    return Ok(failed_action(
+                        "sensitive_input_refused: password or authentication fields cannot be filled by the agent; ask the owner to use private handoff to sign in",
+                    ));
+                }
+                if browser.config.effects_enabled {
+                    match effects::classify_click_target(&page, sel).await {
+                        Ok(effects::ClickEffectKind::Normal) => {}
+                        Ok(_) => {
+                            return Ok(failed_action(
+                                "Type refused: selector targets a form submit or download control",
+                            ));
+                        }
+                        Err(err) => {
+                            return Ok(failed_action(&format!(
+                                "Type refused: failed to verify target ({err})"
+                            )));
+                        }
                     }
                 }
             }
@@ -540,9 +594,12 @@ impl Tool for BrowserTool {
                 }
             };
         }
-        if matches!(input.action.as_str(), "submit" | "download" | "observe") {
+        if matches!(
+            input.action.as_str(),
+            "submit" | "download" | "observe" | "click_at" | "hover" | "scroll" | "press_key"
+        ) {
             return Ok(failed_action(
-                "Browser observe, submit, and download require a managed session browser",
+                "Browser observe, controlled input, submit, and download require a managed session browser",
             ));
         }
         let session_arc = self.session.clone();
