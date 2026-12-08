@@ -1090,12 +1090,36 @@ fn map_responses_value(
         // Response completed — emit usage + done
         "response.completed" | "response.incomplete" => {
             state.terminal = true;
-            let usage: ResponsesUsage =
-                serde_json::from_value(data["response"]["usage"].clone()).unwrap_or_default();
+            let usage = &data["response"]["usage"];
+            let input = usage["input_tokens"].as_u64().unwrap_or(0) as u32;
+            let output = usage["output_tokens"].as_u64().unwrap_or(0) as u32;
+            // Cached tokens are reported INSIDE input_tokens; normalize to
+            // the disjoint TokenUsage contract (total = input + cache_read),
+            // same as the non-streaming parse.
+            let cached = usage["input_tokens_details"]["cached_tokens"]
+                .as_u64()
+                .unwrap_or(0) as u32;
+            let reasoning = usage["output_tokens_details"]["reasoning_tokens"]
+                .as_u64()
+                .unwrap_or(0) as u32;
+            let written = usage["input_tokens_details"]["cache_write_tokens"]
+                .as_u64()
+                .unwrap_or(0) as u32;
+            let semantic_checkpoint = usage
+                .get("semantic_checkpoint")
+                .filter(|v| !v.is_null())
+                .and_then(|v| serde_json::from_value(v.clone()).ok());
             let status = data["response"]["status"].as_str().unwrap_or("completed");
             let stop_reason = responses_stop_reason(!state.tool_calls.is_empty(), status);
             vec![
-                StreamEvent::Usage(usage.into_token_usage()),
+                StreamEvent::Usage(TokenUsage {
+                    input_tokens: input.saturating_sub(cached).saturating_sub(written),
+                    cache_write_tokens: written,
+                    output_tokens: output,
+                    reasoning_tokens: reasoning,
+                    cache_read_tokens: cached,
+                    semantic_checkpoint,
+                }),
                 StreamEvent::Done(stop_reason),
             ]
         }

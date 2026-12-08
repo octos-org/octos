@@ -1163,13 +1163,22 @@ fn map_gemini_sse(state: &mut GeminiStreamState, event: &crate::sse::SseEvent) -
         }
     }
 
-    if let Some(usage) = data
-        .get("usageMetadata")
-        .filter(|u| !u.is_null())
-        .and_then(|u| serde_json::from_value::<GeminiUsageMetadata>(u.clone()).ok())
-        && (usage.prompt_token_count > 0 || usage.candidates_token_count > 0)
-    {
-        events.push(StreamEvent::Usage(usage.into_token_usage()));
+    if let Some(usage) = data.get("usageMetadata").filter(|u| !u.is_null()) {
+        let input = usage["promptTokenCount"].as_u64().unwrap_or(0) as u32;
+        let output = usage["candidatesTokenCount"].as_u64().unwrap_or(0) as u32;
+        let thinking = usage["thoughtsTokenCount"].as_u64().unwrap_or(0) as u32;
+        let cached = usage["cachedContentTokenCount"].as_u64().unwrap_or(0) as u32;
+        if input > 0 || output > 0 {
+            events.push(StreamEvent::Usage(TokenUsage {
+                // promptTokenCount INCLUDES cached tokens; the TokenUsage
+                // contract is disjoint (total prompt = input + cache_read).
+                input_tokens: input.saturating_sub(cached),
+                output_tokens: output,
+                reasoning_tokens: thinking,
+                cache_read_tokens: cached,
+                ..Default::default()
+            }));
+        }
     }
 
     events

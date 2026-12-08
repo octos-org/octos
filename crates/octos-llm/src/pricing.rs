@@ -63,6 +63,8 @@ pub fn seed_pricing_catalog(entries: &[(String, f64, f64)]) {
             map.insert(key.clone(), pricing);
             if let Some(model) = key.split('/').next_back() {
                 let bare = model.to_lowercase();
+                // Lowercased only for the deterministic tie-break comparison; the
+                // full key itself is inserted above in its original case.
                 if crate::context::claim_bare_alias(&mut bare_owner, &bare, key) {
                     map.insert(bare, pricing);
                 }
@@ -74,6 +76,15 @@ pub fn seed_pricing_catalog(entries: &[(String, f64, f64)]) {
 
 fn catalog_pricing(model_id: &str) -> Option<ModelPricing> {
     let guard = PRICING_CATALOG.read().ok()?;
+    // The substring fallback used to return the FIRST HashMap hit, which
+    // made pricing nondeterministic whenever a model id matched several
+    // keys ("gpt-5.2-codex" matches both "gpt-5.2" and "gpt-5" — which
+    // one won differed per process). Deterministic rule instead:
+    //   1. Keys the model id CONTAINS name a family the id extends; the
+    //      LONGEST such key is the most specific family, so it wins.
+    //   2. Otherwise, among keys that contain the model id, the SHORTEST
+    //      is the closest match.
+    // Ties break lexicographically so equal-length keys are stable too.
     crate::context::lookup_catalog_entry(guard.as_ref()?, model_id).copied()
 }
 

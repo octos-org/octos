@@ -1812,22 +1812,17 @@ impl AdaptiveRouter {
         Some(matched)
     }
 
-    /// The DETERMINISTIC selection — everything `select_provider` does
-    /// except the stochastic probe redirect (#2135 round-7 P1: the
-    /// identity/readiness accessors need the same mode/lane rules and the
-    /// same ASCENDING score order as real routing, not a parallel
-    /// reimplementation; an earlier cut used max_by against a
-    /// lower-is-better score and preferred the worst lane).
+    /// Build the score-ordered candidate list, skipping `exclude` (the
+    /// primary slot that already errored, on failover) and circuit-broken
+    /// slots. RFC-3 (#1292) preference: when `lane_eligible` is `Some(_)`,
+    /// only slots in that set are considered. If that lane-filtered set is
+    /// empty (every candidate was either the primary or circuit-broken),
+    /// the function silently falls back to the full slot list so the
+    /// router doesn't starve on transient lane outages.
     ///
-    /// - Off / Hedge: priority order, skip circuit-broken only.
-    ///   (Hedge mode uses this to pick the primary for racing.)
-    /// - Lane: score-based selection across all providers.
-    ///
-    /// RFC-3 (#1292): when a per-turn lane is in scope, the eligible
-    /// set is narrowed to slots whose `(provider_name, model_id)` is
-    /// in the lane's candidate list. When the lane filter yields
-    /// zero matches we fall through to the full slot list so the
-    /// router never starves (see [`Self::lane_filtered_slot_indices`]).
+    /// Shared between `chat()` and `chat_stream()` (through
+    /// `dispatch_with_failover`) and the deterministic selector, so all
+    /// code paths retain consistent failover behavior under lane filtering.
     fn scored_candidates(
         &self,
         exclude: Option<usize>,
@@ -1849,6 +1844,8 @@ impl AdaptiveRouter {
         // RFC-3 fall-through: if the lane filter excluded every
         // remaining slot, redo without the lane filter so the router
         // doesn't starve under transient lane outages.
+        // On failover the starting slot has already errored, so the
+        // surviving candidates come from outside the lane.
         if scored.is_empty() && lane_eligible.is_some() {
             scored = collect(None);
         }
@@ -1882,6 +1879,22 @@ impl AdaptiveRouter {
         None
     }
 
+    /// The DETERMINISTIC selection — everything `select_provider` does
+    /// except the stochastic probe redirect (#2135 round-7 P1: the
+    /// identity/readiness accessors need the same mode/lane rules and the
+    /// same ASCENDING score order as real routing, not a parallel
+    /// reimplementation; an earlier cut used max_by against a
+    /// lower-is-better score and preferred the worst lane).
+    ///
+    /// - Off / Hedge: priority order, skip circuit-broken only.
+    ///   (Hedge mode uses this to pick the primary for racing.)
+    /// - Lane: score-based selection across all providers.
+    ///
+    /// RFC-3 (#1292): when a per-turn lane is in scope, the eligible
+    /// set is narrowed to slots whose `(provider_name, model_id)` is
+    /// in the lane's candidate list. When the lane filter yields
+    /// zero matches we fall through to the full slot list so the
+    /// router never starves (see [`Self::lane_filtered_slot_indices`]).
     fn select_provider_deterministic(&self) -> usize {
         let mode = self.mode();
         // RFC-3: lane-filtered eligible set, if any. None ⇒ no
@@ -1904,6 +1917,8 @@ impl AdaptiveRouter {
             {
                 return i;
             }
+            // All lane candidates circuit-broken → fall through
+            // to the wider priority walk below.
             if let Some(i) = self.pick_first_healthy(
                 0..self.slots.len(),
                 "provider failover (circuit breaker, lane changing disabled)",
@@ -2360,6 +2375,8 @@ impl AdaptiveRouter {
         config: &ChatConfig,
         kind: QosAttemptKind,
     ) -> Result<ChatStream> {
+        // #2135 round-8 P1 / #2143 part 2: the same route-fit guard
+        // (fit-or-refit-or-skip) as try_chat — see prepare_route_messages.
         let send_messages = self.prepare_route_messages(idx, messages, tools).await?;
         let start = Instant::now();
         let result = self.slots[idx]

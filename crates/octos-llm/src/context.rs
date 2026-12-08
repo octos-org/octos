@@ -42,6 +42,8 @@ pub(crate) fn claim_bare_alias(
     key: &str,
 ) -> bool {
     let segments = key.matches('/').count();
+    // Lowercased only for the deterministic tie-break comparison; callers
+    // insert the full key itself into their map in whatever case they keep.
     let key_lower = key.to_lowercase();
     let take = match bare_owner.get(bare) {
         None => true,
