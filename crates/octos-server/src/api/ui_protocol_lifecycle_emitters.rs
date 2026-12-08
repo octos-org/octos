@@ -1,45 +1,10 @@
-//! M9-α-9 — typed envelope helpers for α-7's once-SSE-only events.
-//!
-//! Per the M9-α (Sole Transport) ADR (`docs/M9-ALPHA-SOLE-TRANSPORT-ADR.md`)
-//! the WebSocket transport is the sole chat transport. SSE has been
-//! deleted in α-5/α-6 (atomic with the web bundle). The 5 events α-7
-//! surfaced as previously-SSE-only have already been migrated to typed
-//! v1 envelopes; this module is the canonical home for the helpers
-//! that emit those envelopes (turn/started/completed addenda, file/
-//! attached, session/event-bridged).
-//!
-//! Post-α-5/α-6 the helpers are not yet wired into the new WS lifecycle
-//! handlers (that's a separate follow-up). They retain their unit tests
-//! and will be reused as-is when the lifecycle handlers re-emit them.
-//!
-//! **Scope per UPCR-2026-014** (the addendum landing in this PR):
-//!
-//! 1. `session_result` — final session-completion identity (committed_seq +
-//!    message_id + client_message_id) for the closing assistant row.
-//!    Carried as `TurnCompletedEvent.session_result` so it rides on the
-//!    existing `turn/completed` envelope (not a new method).
-//! 2. `file_attached` — per-turn file attachment from a tool's
-//!    `files_to_send`. Carried as the new `file/attached` envelope.
-//! 3. `tokens_in` / `tokens_out` — final token usage for the turn.
-//!    Carried as `TurnCompletedEvent.tokens_in/out`.
-//! 4. `topic` on `turn/start` — sub-topic suffix for multi-topic specs.
-//!    Carried as `TurnStartedEvent.topic`.
-//! 5. `/api/sessions/:id/events/stream` — legacy free-form SSE event
-//!    stream. Bridged onto a new `session/event` envelope that wraps the
-//!    legacy `type` + payload so WS-only clients keep observing each
-//!    frame as it gradually lifts onto a typed v1 envelope.
-//!
-//! **Coexistence invariants** (same as α-2 / α-3 / α-4):
-//! - SSE delivery is unchanged — the helpers in this module ONLY append
-//!   to the ledger; the SSE wire path runs through whichever channel
-//!   reporter / handler emitted the original frame.
-//! - Ledger appends are best-effort. A failure does not affect the SSE
-//!   path or the agent loop.
-//! - WS clients dedupe by stable identity (turn_id + session_id +
-//!   committed_seq) so a client connected to both transports collapses
-//!   the duplicate into one logical update.
-//!
+//! Background-task lifecycle ledger emitters (file/attached, visual
+//! generating/succeeded/failed, voice exit) plus the envelope-media
+//! coalescer. Moved here from the retired alpha9 bridge module
+//! (SLIM R9, T-1185); kept as its own small module so the over-1500-line
+//! ledger file stays inside the CI file-size budget.
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use octos_agent::BackgroundResultPayload;
@@ -51,9 +16,13 @@ use octos_ui_protocol::ui_protocol::{
 
 use super::ui_protocol_ledger::UiProtocolLedger;
 
-fn append_alpha9_notification(ledger: &UiProtocolLedger, notification: UiNotification) {
+// Lifecycle ledger emitters (background-task file/visual/voice events).
+// Moved from the retired alpha9 bridge module (T-1185, SLIM R9): these are
+// the canonical OUP path, not a compatibility shim.
+
+fn append_lifecycle_notification(ledger: &UiProtocolLedger, notification: UiNotification) {
     if let Err(error) = ledger.try_append_notification(notification) {
-        tracing::warn!(%error, "failed to persist alpha9 ledger notification");
+        tracing::warn!(%error, "failed to persist lifecycle ledger notification");
     }
 }
 
@@ -82,7 +51,7 @@ pub(super) fn emit_file_attached(
     // projected from this lifecycle notification (see
     // `project_lifecycle_event_to_v2_wire`), which derives size, MIME default, and the
     // owning assistant segment. No separate envelope is emitted here.
-    append_alpha9_notification(ledger, notification);
+    append_lifecycle_notification(ledger, notification);
 }
 
 /// Emit one `file/attached` envelope per delivered artefact when a
@@ -176,7 +145,7 @@ pub(super) fn emit_visual_generating_from_background(
 ) {
     let topic = session_id.topic().map(ToOwned::to_owned);
     let base_session = SessionKey(session_id.base_key().to_owned());
-    append_alpha9_notification(
+    append_lifecycle_notification(
         ledger,
         UiNotification::VisualGenerating(VisualGeneratingEvent {
             session_id: base_session,
@@ -203,7 +172,7 @@ pub(super) fn emit_visual_succeeded_from_background(
 ) {
     let topic = session_id.topic().map(ToOwned::to_owned);
     let base_session = SessionKey(session_id.base_key().to_owned());
-    append_alpha9_notification(
+    append_lifecycle_notification(
         ledger,
         UiNotification::VisualSucceeded(VisualSucceededEvent {
             session_id: base_session,
@@ -225,7 +194,7 @@ pub(super) fn emit_visual_failed_from_background(
 ) {
     let topic = session_id.topic().map(ToOwned::to_owned);
     let base_session = SessionKey(session_id.base_key().to_owned());
-    append_alpha9_notification(
+    append_lifecycle_notification(
         ledger,
         UiNotification::VisualFailed(VisualFailedEvent {
             session_id: base_session,
@@ -249,7 +218,7 @@ pub(super) fn emit_voice_exit_from_background(
 ) {
     let topic = session_id.topic().map(ToOwned::to_owned);
     let base_session = SessionKey(session_id.base_key().to_owned());
-    append_alpha9_notification(
+    append_lifecycle_notification(
         ledger,
         UiNotification::VoiceExit(VoiceExitEvent {
             session_id: base_session,
@@ -332,7 +301,9 @@ fn mime_from_path(path: &str) -> Option<String> {
 /// `media: [deck.pptx]` and `envelope_media: []`. Without the
 /// fallback, background-child and `file/attached` consumers both
 /// see an empty list and the SPA never renders a download button.
-pub(super) fn effective_envelope_media(payload: &BackgroundResultPayload) -> Vec<String> {
+pub(super) fn effective_envelope_media(
+    payload: &octos_agent::BackgroundResultPayload,
+) -> Vec<String> {
     if payload.envelope_media.is_empty() {
         payload.media.clone()
     } else {

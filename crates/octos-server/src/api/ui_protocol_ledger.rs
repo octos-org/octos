@@ -64,9 +64,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use octos_core::SessionKey;
 use octos_ui_protocol::ui_protocol::{
-    EnvelopeV2, EnvelopeV2Notification, PayloadV2, RpcError, RpcNotification, SessionOpened,
-    TaskRuntimeState, TurnCompletedEvent, TurnErrorEvent, TurnId, UiCursor, UiFileMutationNotice,
-    UiNotification, UiProgressEvent, methods,
+    EnvelopeV2, EnvelopeV2Notification, FileAttachedEvent, PayloadV2, RpcError, RpcNotification,
+    SessionOpened, TaskRuntimeState, TurnCompletedEvent, TurnErrorEvent, TurnId, UiCursor,
+    UiFileMutationNotice, UiNotification, UiProgressEvent, VisualFailedEvent,
+    VisualGeneratingEvent, VisualSucceededEvent, VoiceExitEvent, methods,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
