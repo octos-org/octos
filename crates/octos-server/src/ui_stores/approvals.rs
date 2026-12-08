@@ -26,7 +26,7 @@ struct ApprovalEntry {
     resource: Option<WorkspaceRuleOffer>,
     session_id: SessionKey,
     state: ApprovalEntryState,
-    request: Option<ApprovalRequestedEvent>,
+    request: ApprovalRequestedEvent,
     runtime_resumable: bool,
     response_tx: Option<tokio::sync::oneshot::Sender<ApprovalDecision>>,
     /// The UI Protocol connection whose turn raised the approval (its
@@ -85,8 +85,7 @@ pub(crate) struct PendingApprovalStore {
 /// `MatchKey` to record under, but the client's `ApprovalRespondParams`
 /// carries only `approval_id` — we therefore lift the missing fields off the
 /// stored entry and hand them back to the caller alongside the existing
-/// result. `None` for the legacy `insert_pending` path that never carried
-/// a request.
+/// result.
 #[derive(Debug, Clone)]
 pub(crate) struct RespondedApprovalContext {
     pub(crate) tool_name: String,
@@ -192,14 +191,11 @@ impl PendingApprovalStore {
                         "The pending request is not a Chat connector call",
                     )));
                 }
-                let context = entry
-                    .request
-                    .as_ref()
-                    .map(|request| RespondedApprovalContext {
-                        tool_name: request.tool_name.clone(),
-                        turn_id: request.turn_id.clone(),
-                        once_only: entry.once_only,
-                    });
+                let context = Some(RespondedApprovalContext {
+                    tool_name: entry.request.tool_name.clone(),
+                    turn_id: entry.request.turn_id.clone(),
+                    once_only: entry.once_only,
+                });
                 let preview = RespondOutcome {
                     result: ApprovalRespondResult::accepted_with_runtime_resumed(
                         params.approval_id.clone(),
@@ -231,19 +227,12 @@ impl PendingApprovalStore {
                 self.record_terminal(&mut entries, params.approval_id.clone());
                 Ok(outcome)
             }
-            ApprovalEntryState::Responded { decision } => {
-                let request_title = entry.request.as_ref().map(|request| request.title.as_str());
-                Err(ApprovalRespondPersistError::Rpc(
-                    approval_not_pending_error(&params, decision.clone(), request_title),
-                ))
-            }
-            ApprovalEntryState::Cancelled { reason } => {
-                Err(ApprovalRespondPersistError::Rpc(approval_cancelled_error(
-                    &params,
-                    reason,
-                    entry.request.as_ref().map(|request| &request.turn_id),
-                )))
-            }
+            ApprovalEntryState::Responded { decision } => Err(ApprovalRespondPersistError::Rpc(
+                approval_not_pending_error(&params, decision.clone(), entry.request.title.as_str()),
+            )),
+            ApprovalEntryState::Cancelled { reason } => Err(ApprovalRespondPersistError::Rpc(
+                approval_cancelled_error(&params, reason, &entry.request.turn_id),
+            )),
         }
     }
 
@@ -275,11 +264,7 @@ impl PendingApprovalStore {
             if !matches!(&entry.state, ApprovalEntryState::Pending) {
                 continue;
             }
-            let entry_turn_id = match entry.request.as_ref().map(|request| &request.turn_id) {
-                Some(turn) => turn,
-                None => continue,
-            };
-            if entry_turn_id != turn_id {
+            if entry.request.turn_id != *turn_id {
                 continue;
             }
             entry.state = ApprovalEntryState::Cancelled {
@@ -291,7 +276,7 @@ impl PendingApprovalStore {
             entry.response_tx = None;
             cancelled.push(CancelledApproval {
                 approval_id: approval_id.clone(),
-                turn_id: entry_turn_id.clone(),
+                turn_id: entry.request.turn_id.clone(),
             });
         }
         for cancelled_approval in &cancelled {
@@ -304,7 +289,7 @@ impl PendingApprovalStore {
         &self,
         session_id: &SessionKey,
         approval_id: &ApprovalId,
-        fallback_turn_id: &TurnId,
+        _fallback_turn_id: &TurnId,
         reason: &str,
     ) -> Option<CancelledApproval> {
         let mut entries = self.entries.write().unwrap_or_else(|p| p.into_inner());
@@ -315,11 +300,7 @@ impl PendingApprovalStore {
         if !matches!(&entry.state, ApprovalEntryState::Pending) {
             return None;
         }
-        let turn_id = entry
-            .request
-            .as_ref()
-            .map(|request| request.turn_id.clone())
-            .unwrap_or_else(|| fallback_turn_id.clone());
+        let turn_id = entry.request.turn_id.clone();
         entry.state = ApprovalEntryState::Cancelled {
             reason: reason.to_owned(),
         };
@@ -342,7 +323,7 @@ impl PendingApprovalStore {
                 session_id: event.session_id.clone(),
                 state: ApprovalEntryState::Pending,
                 resource: None,
-                request: Some(event.clone()),
+                request: event.clone(),
                 runtime_resumable: false,
                 response_tx: None,
                 owner_connection: None,
@@ -378,7 +359,7 @@ impl PendingApprovalStore {
                 session_id: event.session_id.clone(),
                 state: ApprovalEntryState::Pending,
                 resource,
-                request: Some(event),
+                request: event,
                 runtime_resumable: true,
                 response_tx: Some(tx),
                 owner_connection,
@@ -420,7 +401,7 @@ impl PendingApprovalStore {
         (entry.external
             && entry.owner_connection == Some(owner)
             && entry.session_id == *session
-            && entry.request.as_ref()?.turn_id == *turn)
+            && entry.request.turn_id == *turn)
             .then(|| entry.state.clone())
     }
 
@@ -504,7 +485,7 @@ impl PendingApprovalStore {
                 entry.session_id == *session_id
                     && matches!(&entry.state, ApprovalEntryState::Pending)
             })
-            .filter_map(|entry| entry.request.clone())
+            .map(|entry| entry.request.clone())
             .collect()
     }
 }
@@ -516,10 +497,6 @@ impl PendingApprovalStore {
 /// decisions (M9-FIX-06's path), set `auto_resolved = true` and supply a
 /// `policy_id` after construction — see the auto-resolved emission site in
 /// `UiProtocolApprovalRequester::request_approval`.
-///
-/// `outcome.context` is `None` for the legacy `insert_pending` test path
-/// that never carried a request; in that case we synthesize a fresh
-/// `TurnId` so the event still serializes.
 pub(crate) fn build_decided_event(
     params: &ApprovalRespondParams,
     outcome: &RespondOutcome,
@@ -558,14 +535,13 @@ fn approval_not_found_error(params: &ApprovalRespondParams) -> RpcError {
         "method": methods::APPROVAL_RESPOND,
         "session_id": params.session_id,
         "approval_id": params.approval_id,
-        "legacy_kind": "approval_not_found",
     }))
 }
 
 fn approval_not_pending_error(
     params: &ApprovalRespondParams,
     recorded_decision: ApprovalDecision,
-    request_title: Option<&str>,
+    request_title: &str,
 ) -> RpcError {
     RpcError::new(
         rpc_error_codes::APPROVAL_NOT_PENDING,
@@ -584,7 +560,7 @@ fn approval_not_pending_error(
 fn approval_cancelled_error(
     params: &ApprovalRespondParams,
     reason: &str,
-    turn_id: Option<&TurnId>,
+    turn_id: &TurnId,
 ) -> RpcError {
     RpcError::new(
         rpc_error_codes::APPROVAL_CANCELLED,
