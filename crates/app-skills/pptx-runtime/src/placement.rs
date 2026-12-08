@@ -588,7 +588,7 @@ pub fn search(ctx: &Context, r: &Value) -> Result<Value> {
     Ok(result)
 }
 
-/// Automatically called by native QA and evidence_record, not an optional model verdict.
+/// Automatically called by native QA, not an optional model verdict.
 pub fn assess(ctx: &Context, spec: &Spec, inspection: &Value) -> Result<Vec<Value>> {
     let dir = ctx.path(STORE)?;
     if !dir.is_dir() {

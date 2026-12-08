@@ -120,6 +120,8 @@ impl LlmProvider for SwappableProvider {
     }
 
     fn model_id(&self) -> &str {
+        // &'static str is Copy — reading it from the guard yields a value
+        // that doesn't depend on the guard's lifetime.
         self.state
             .read()
             .unwrap_or_else(|e| e.into_inner())
@@ -133,6 +135,8 @@ impl LlmProvider for SwappableProvider {
             .provider_name
     }
 
+    // #2194 R4: delegate to the currently-swapped provider so its cache
+    // lane reaches pricing (not the default Residual).
     crate::provider::delegate_llm_methods!(
         self => self.state.read().unwrap_or_else(|e| e.into_inner()).provider;
         context_window, probed_model_limits, max_output_tokens, accepts_image_input,

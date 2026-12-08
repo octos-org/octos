@@ -28,6 +28,9 @@ const DEFAULT_BASE_URL: &str = "https://openrouter.ai/api/v1";
 pub struct OpenRouterProvider {
     output_probe: OutputProbe,
     client: Client,
+    /// Separate client for streaming requests, built without a total request
+    /// timeout so a healthy long generation is never cut off mid-stream. See
+    /// [`crate::provider::build_streaming_http_client`].
     stream_client: Client,
     api_key: SecretString,
     model: String,
@@ -35,6 +38,7 @@ pub struct OpenRouterProvider {
 }
 
 impl OpenRouterProvider {
+    /// Create a new OpenRouter provider.
     pub fn new(api_key: impl Into<String>, model: impl Into<String>) -> Self {
         let (client, stream_client) = default_http_clients();
         Self {
@@ -47,23 +51,33 @@ impl OpenRouterProvider {
         }
     }
 
+    /// Create a provider using the OPENROUTER_API_KEY environment variable.
     pub fn from_env() -> Result<Self> {
         let api_key = std::env::var("OPENROUTER_API_KEY")
             .wrap_err("OPENROUTER_API_KEY environment variable not set")?;
         Ok(Self::new(api_key, "anthropic/claude-sonnet-4-20250514"))
     }
 
+    /// Set a custom base URL.
     pub fn with_base_url(mut self, base_url: impl Into<String>) -> Self {
         self.output_probe = Default::default();
         self.base_url = base_url.into();
         self
     }
 
+    /// Replace the HTTP client with one using custom timeouts (in seconds).
+    ///
+    /// `timeout_secs` is the **total** request timeout for non-streaming
+    /// requests. The streaming client is rebuilt only with the connect timeout —
+    /// it never takes a total timeout, so a long streamed generation is not
+    /// capped regardless of this value.
     pub fn with_http_timeout(mut self, timeout_secs: u64, connect_timeout_secs: u64) -> Self {
         (self.client, self.stream_client) = build_http_clients(timeout_secs, connect_timeout_secs);
         self
     }
 
+    /// Lane-attributed wording for operational failures (see
+    /// [`crate::provider::operational_error_message`]).
     fn operational_message(&self, stage: OperationalStage) -> String {
         operational_error_message(
             stage,
@@ -95,6 +109,9 @@ impl OpenRouterProvider {
             tools: api_tools,
         };
         let url = format!("{}/chat/completions", self.base_url);
+        // Stream client: no total timeout, so a long healthy generation is not
+        // cut off. Stalls are bounded by the client's per-read timeout and the
+        // agent's stream-timeout guards (see build_streaming_http_client).
         let client = if streaming {
             &self.stream_client
         } else {
@@ -133,6 +150,8 @@ impl OpenRouterProvider {
             )
         })?;
         if !response.status().is_success() {
+            // Route through LlmError so the harness classifier can pick the
+            // user-facing variant rather than falling through to Internal/Bug.
             return Err(response_http_error(
                 response,
                 self.provider_name(),
@@ -229,6 +248,8 @@ struct ApiRequest<'a> {
     temperature: Option<f32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     tools: Option<Vec<OpenAITool<'a>>>,
+    /// `ChatConfig.tool_choice` on the wire (OpenAI chat form); absent for
+    /// the default `auto`.
     #[serde(skip_serializing_if = "Option::is_none")]
     tool_choice: Option<serde_json::Value>,
 }
