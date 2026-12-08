@@ -26,8 +26,12 @@ the binding.
   in the result. The old token stops matching immediately; the new one is
   available after restart. The token is never written to tool arguments,
   logs, events or approvals.
-- A closed peer refuses (`peer_closed`). A torn write fails closed
-  (`peer_binding_write_failed`) with the previous digest intact.
+- `profile_id` is bound to the connection's profile by the same scope guard
+  as `peer/tools/register` (`auth_scope_violation` across profiles).
+- A closed peer refuses (`peer_closed`). The rename is the commit point: a
+  write that fails before it returns `peer_binding_write_failed` with the
+  previous digest intact; a directory-sync error after it returns success,
+  because the new digest is already live.
 - Workspace and memory-namespace bindings are unchanged; no scope
   extension.
 
