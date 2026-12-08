@@ -126,7 +126,10 @@ impl Agent {
                     });
                 }
 
-                let streamed = self.stream(session, &specs, cancel, &mut out.usage).await?;
+                let mut turn_usage = TokenUsage::default();
+                let streamed = self.stream(session, &specs, cancel, &mut turn_usage).await;
+                add_usage(&mut out.usage, &turn_usage);
+                let streamed = streamed?;
                 if streamed.cancelled {
                     if !streamed.message.content.is_empty() {
                         self.append(session, out, streamed.message);
@@ -165,6 +168,7 @@ impl Agent {
                     assistant: &assistant,
                     stop: streamed.stop,
                     tool_results: &results,
+                    usage: &turn_usage,
                     session,
                 };
                 let decision = self.after_turn(&turn).await;

@@ -14,7 +14,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use octos_core::{Message, ToolCall};
-use octos_llm::{StopReason, ToolSpec};
+use octos_llm::{StopReason, TokenUsage, ToolSpec};
 
 pub use agent::{Agent, RunEnd, RunOutcome};
 pub use compact::Compaction;
@@ -86,6 +86,8 @@ pub struct Turn<'a> {
     pub assistant: &'a Message,
     pub stop: StopReason,
     pub tool_results: &'a [Message],
+    /// Tokens used by this turn's model call.
+    pub usage: &'a TokenUsage,
     pub session: &'a [Message],
 }
 
