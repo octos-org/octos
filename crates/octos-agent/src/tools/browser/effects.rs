@@ -468,3 +468,30 @@ pub async fn execute_submit(page: &Page, selector: &str) -> Result<()> {
     .map_err(|e| eyre::eyre!("submit click failed: {e}"))?;
     Ok(())
 }
+
+/// Click an approved download link/control, falling back to `deepQuery` so
+/// targets inside open Shadow DOM roots execute cleanly after approval.
+pub async fn execute_download_click(page: &Page, selector: &str) -> Result<()> {
+    if let Ok(el) = page.find_element(selector).await {
+        el.click()
+            .await
+            .map_err(|e| eyre::eyre!("download click failed: {e}"))?;
+        return Ok(());
+    }
+    let sel = serde_json::to_string(selector)?;
+    let clicked = page
+        .evaluate(format!(
+            "(()=>{{{TARGET_RESOLVER_JS}\
+            const raw=deepQuery({sel});if(!raw)return false;\
+            const a=raw.closest?raw.closest('a[href],area[href]'):null;\
+            (a||raw).click();return true;}})()"
+        ))
+        .await
+        .map_err(|e| eyre::eyre!("download click failed: {e}"))?
+        .into_value::<bool>()
+        .unwrap_or(false);
+    if !clicked {
+        bail!("download element missing: {selector}");
+    }
+    Ok(())
+}

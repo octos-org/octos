@@ -54,7 +54,7 @@ impl ProfileDir {
 }
 
 struct BrowserSession {
-    browser: Browser,
+    browser: Arc<tokio::sync::RwLock<Browser>>,
     page: Page,
     last_used: Instant,
     _handler: tokio::task::JoinHandle<()>,
@@ -140,7 +140,8 @@ impl BrowserSession {
             .map_err(|e| eyre::eyre!("failed to create page: {e}"))?;
 
         let _ = downloads::set_download_behavior_deny(&browser).await;
-        let nav_filter_handle = nav_filter::install(&page, managed_filter)
+        let browser = Arc::new(tokio::sync::RwLock::new(browser));
+        let nav_filter_handle = nav_filter::install(&browser, &page, managed_filter)
             .await
             .wrap_err("failed to install browser navigation filter")?;
 
@@ -162,15 +163,17 @@ impl BrowserSession {
         self.last_used = Instant::now();
     }
 
-    async fn shutdown(mut self) {
+    async fn shutdown(self) {
         self._nav_filter.abort();
-        if tokio::time::timeout(Duration::from_secs(2), self.browser.close())
+        let mut browser = self.browser.write().await;
+        if tokio::time::timeout(Duration::from_secs(2), browser.close())
             .await
             .is_ok()
         {
-            let _ = tokio::time::timeout(Duration::from_secs(2), self.browser.wait()).await;
+            let _ = tokio::time::timeout(Duration::from_secs(2), browser.wait()).await;
         }
-        let _ = self.browser.kill().await;
+        let _ = browser.kill().await;
+        drop(browser);
         self._handler.abort();
     }
 }
