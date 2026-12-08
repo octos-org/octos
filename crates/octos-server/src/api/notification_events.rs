@@ -329,6 +329,52 @@ impl NotificationEvents {
         }
         Ok(())
     }
+
+    /// Record an out-of-turn session event (such as a remote push, PR creation,
+    /// terminal CI status, or remote write approval) into an existing
+    /// notification outbox without creating a database when no subscriptions
+    /// exist.
+    pub(crate) fn record_session_event(
+        &self,
+        state: &AppState,
+        profile: &str,
+        data_dir: &Path,
+        session: &SessionKey,
+        cwd: Option<&Path>,
+        event: SessionNotificationEvent,
+    ) -> Result<Option<uuid::Uuid>> {
+        if session.topic().is_some() {
+            return Ok(None);
+        }
+        let Some(outbox) = self.store(data_dir, false)? else {
+            return Ok(None);
+        };
+        let Some(reference) =
+            workspace_registry::admitted_session_ref(data_dir, profile, session, cwd)?
+        else {
+            return Ok(None);
+        };
+        let source = source_key(state, profile, &Source::Session(reference.clone()))?;
+        let now = Utc::now();
+        let observation = Observation {
+            kind: event.kind,
+            occurrence_id: event.occurrence_id,
+            occurred_at: now,
+            session_ref: Some(reference),
+            approval_id: event.approval_id,
+            turn_id: event.turn_id,
+            expires_at: event.expires_at,
+        };
+        outbox.enqueue(&source, observation, now, None)
+    }
+}
+
+pub(crate) struct SessionNotificationEvent {
+    pub kind: EventKind,
+    pub occurrence_id: String,
+    pub approval_id: Option<String>,
+    pub turn_id: Option<uuid::Uuid>,
+    pub expires_at: Option<DateTime<Utc>>,
 }
 
 /// Bind the subscription to this incarnation of its owner and profile.

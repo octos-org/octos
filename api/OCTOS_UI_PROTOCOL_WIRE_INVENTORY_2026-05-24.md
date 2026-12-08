@@ -198,6 +198,7 @@ spec and UPCR documents. The authoritative source remains code:
 | `session/tool_list/get` | shipped; UPCR-2026-035 durable host session tool list (#2605) |
 | `peer/purge` | shipped; UPCR-2026-034 host-owned app peers (#2604): erase a peer and free its binding |
 | `peer/tools/unregister` | shipped; UPCR-2026-035 host-registered peer tools (host releases a peer) |
+| `peer/host/rotate` | shipped; UPCR-2026-071 owner rotates a host-owned app peer's host token (old token required, new token returned once) |
 | `turn/steer` | shipped; backfilled from code constants (spec-vs-impl audit 2026-08-21) |
 | `session/compact` | shipped; backfilled from code constants (spec-vs-impl audit 2026-08-21) |
 | `session/compact/mode/set` | shipped; backfilled from code constants (spec-vs-impl audit 2026-08-21) |

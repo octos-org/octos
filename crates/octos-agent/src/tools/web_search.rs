@@ -101,6 +101,67 @@ pub struct WebSearchTool {
     serp_scrape: Option<bool>,
 }
 
+fn accept_or_log_keyed(
+    provider: &str,
+    query: &str,
+    result: Result<ToolResult>,
+    prefix_empty_check: bool,
+    log_err: bool,
+) -> Option<Result<ToolResult>> {
+    match result {
+        Err(err) => {
+            if log_err {
+                warn!(provider, fallback_reason = "error", error = %err, "web_search rotation");
+            }
+            None
+        }
+        Ok(r) => {
+            let is_empty = if prefix_empty_check {
+                // Match the "no results" line at the start only: a query or snippet can
+                // contain the same words.
+                r.output.starts_with("No results found for:")
+            } else {
+                r.output.contains("No results found")
+            };
+            if r.success && !is_empty {
+                info!(provider, used_provider = provider, query = %query, "web_search");
+                return Some(Ok(r));
+            }
+            if is_quota_or_rate_limit_error(&r) {
+                let snippet = octos_core::truncated_utf8(&r.output, 120, "...");
+                warn!(provider, fallback_reason = "quota", error = %snippet, "web_search rotation");
+            } else if !r.success {
+                let snippet = octos_core::truncated_utf8(&r.output, 120, "...");
+                warn!(provider, fallback_reason = "error", error = %snippet, "web_search rotation");
+            } else {
+                info!(provider, fallback_reason = "empty", "web_search rotation");
+            }
+            None
+        }
+    }
+}
+
+fn accept_or_log_serp(
+    provider: &str,
+    query: &str,
+    result: Result<ToolResult>,
+    fail_reason: &str,
+) -> Option<Result<ToolResult>> {
+    let Ok(r) = result else { return None };
+    if r.success && !r.output.contains("No results found") {
+        info!(provider, used_provider = provider, query = %query, "web_search");
+        return Some(Ok(r));
+    }
+    let snippet = octos_core::truncated_utf8(&r.output, 120, "...");
+    warn!(
+        provider,
+        fallback_reason = if r.success { "empty" } else { fail_reason },
+        error = %snippet,
+        "web_search rotation"
+    );
+    None
+}
+
 impl WebSearchTool {
     pub fn new() -> Self {
         Self {
@@ -660,165 +721,37 @@ impl Tool for WebSearchTool {
         // 2. Exa (neural search)
         // 3. Brave Search (free tier: 2k queries/month)
         // 4. You.com (API key required)
-        // 5. Perplexity Sonar (AI-synthesized, most expensive — fallback only)
+        // 5. Keenable
+        // 6. Perplexity Sonar (AI-synthesized, most expensive — fallback only)
         // Then, only with OCTOS_ALLOW_SERP_SCRAPE=1: DuckDuckGo HTML, Bing CDP.
-
         // Tavily (AI-optimized search — best for recent/niche topics)
         if let Some(api_key) = self.provider_key("tavily", "TAVILY_API_KEY") {
             let result = self.tavily_search(&input.query, count, &api_key).await;
-            if let Ok(ref r) = result {
-                if r.success && !r.output.contains("No results found") {
-                    info!(
-                        provider = "tavily",
-                        used_provider = "tavily",
-                        query = %input.query,
-                        "web_search"
-                    );
-                    return result;
-                }
-                if is_quota_or_rate_limit_error(r) {
-                    let snippet = octos_core::truncated_utf8(&r.output, 120, "...");
-                    warn!(
-                        provider = "tavily",
-                        fallback_reason = "quota",
-                        error = %snippet,
-                        "web_search rotation"
-                    );
-                } else if !r.success {
-                    let snippet = octos_core::truncated_utf8(&r.output, 120, "...");
-                    warn!(
-                        provider = "tavily",
-                        fallback_reason = "error",
-                        error = %snippet,
-                        "web_search rotation"
-                    );
-                } else {
-                    info!(
-                        provider = "tavily",
-                        fallback_reason = "empty",
-                        "web_search rotation"
-                    );
-                }
+            if let Some(ok) = accept_or_log_keyed("tavily", &input.query, result, false, false) {
+                return ok;
             }
         }
-
         // Exa (neural search — best for niche/recent topics)
         if let Ok(api_key) = std::env::var("EXA_API_KEY") {
             let result = self.exa_search(&input.query, count, &api_key).await;
-            if let Ok(ref r) = result {
-                if r.success && !r.output.contains("No results found") {
-                    info!(
-                        provider = "exa",
-                        used_provider = "exa",
-                        query = %input.query,
-                        "web_search"
-                    );
-                    return result;
-                }
-                if is_quota_or_rate_limit_error(r) {
-                    let snippet = octos_core::truncated_utf8(&r.output, 120, "...");
-                    warn!(
-                        provider = "exa",
-                        fallback_reason = "quota",
-                        error = %snippet,
-                        "web_search rotation"
-                    );
-                } else if !r.success {
-                    let snippet = octos_core::truncated_utf8(&r.output, 120, "...");
-                    warn!(
-                        provider = "exa",
-                        fallback_reason = "error",
-                        error = %snippet,
-                        "web_search rotation"
-                    );
-                } else {
-                    info!(
-                        provider = "exa",
-                        fallback_reason = "empty",
-                        "web_search rotation"
-                    );
-                }
+            if let Some(ok) = accept_or_log_keyed("exa", &input.query, result, false, false) {
+                return ok;
             }
         }
-
         // Brave Search
         if let Some(api_key) = self.provider_key("brave", "BRAVE_API_KEY") {
             let result = self.brave_search(&input.query, count, &api_key).await;
-            if let Ok(ref r) = result {
-                if r.success && !r.output.contains("No results found") {
-                    info!(
-                        provider = "brave",
-                        used_provider = "brave",
-                        query = %input.query,
-                        "web_search"
-                    );
-                    return result;
-                }
-                if is_quota_or_rate_limit_error(r) {
-                    let snippet = octos_core::truncated_utf8(&r.output, 120, "...");
-                    warn!(
-                        provider = "brave",
-                        fallback_reason = "quota",
-                        error = %snippet,
-                        "web_search rotation"
-                    );
-                } else if !r.success {
-                    let snippet = octos_core::truncated_utf8(&r.output, 120, "...");
-                    warn!(
-                        provider = "brave",
-                        fallback_reason = "error",
-                        error = %snippet,
-                        "web_search rotation"
-                    );
-                } else {
-                    info!(
-                        provider = "brave",
-                        fallback_reason = "empty",
-                        "web_search rotation"
-                    );
-                }
+            if let Some(ok) = accept_or_log_keyed("brave", &input.query, result, false, false) {
+                return ok;
             }
         }
-
         // You.com
         if let Some(api_key) = self.provider_key("you", "YDC_API_KEY") {
             let result = self.you_search(&input.query, count, &api_key).await;
-            if let Ok(ref r) = result {
-                if r.success && !r.output.contains("No results found") {
-                    info!(
-                        provider = "you.com",
-                        used_provider = "you.com",
-                        query = %input.query,
-                        "web_search"
-                    );
-                    return result;
-                }
-                if is_quota_or_rate_limit_error(r) {
-                    let snippet = octos_core::truncated_utf8(&r.output, 120, "...");
-                    warn!(
-                        provider = "you.com",
-                        fallback_reason = "quota",
-                        error = %snippet,
-                        "web_search rotation"
-                    );
-                } else if !r.success {
-                    let snippet = octos_core::truncated_utf8(&r.output, 120, "...");
-                    warn!(
-                        provider = "you.com",
-                        fallback_reason = "error",
-                        error = %snippet,
-                        "web_search rotation"
-                    );
-                } else {
-                    info!(
-                        provider = "you.com",
-                        fallback_reason = "empty",
-                        "web_search rotation"
-                    );
-                }
+            if let Some(ok) = accept_or_log_keyed("you.com", &input.query, result, false, false) {
+                return ok;
             }
         }
-
         // Keenable
         // An empty `KEENABLE_API_KEY=` counts as unset. A bare-URL query is skipped: Keenable
         // would fetch that page instead of searching.
@@ -828,52 +761,10 @@ impl Tool for WebSearchTool {
             .filter(|_| !octos_research::serp::is_bare_url_query(&input.query))
         {
             let result = self.keenable_search(&input.query, count, &api_key).await;
-            if let Err(ref err) = result {
-                warn!(
-                    provider = "keenable",
-                    fallback_reason = "error",
-                    error = %err,
-                    "web_search rotation"
-                );
-            }
-            if let Ok(ref r) = result {
-                // Match the "no results" line at the start only: a query or snippet can
-                // contain the same words.
-                if r.success && !r.output.starts_with("No results found for:") {
-                    info!(
-                        provider = "keenable",
-                        used_provider = "keenable",
-                        query = %input.query,
-                        "web_search"
-                    );
-                    return result;
-                }
-                if is_quota_or_rate_limit_error(r) {
-                    let snippet = octos_core::truncated_utf8(&r.output, 120, "...");
-                    warn!(
-                        provider = "keenable",
-                        fallback_reason = "quota",
-                        error = %snippet,
-                        "web_search rotation"
-                    );
-                } else if !r.success {
-                    let snippet = octos_core::truncated_utf8(&r.output, 120, "...");
-                    warn!(
-                        provider = "keenable",
-                        fallback_reason = "error",
-                        error = %snippet,
-                        "web_search rotation"
-                    );
-                } else {
-                    info!(
-                        provider = "keenable",
-                        fallback_reason = "empty",
-                        "web_search rotation"
-                    );
-                }
+            if let Some(ok) = accept_or_log_keyed("keenable", &input.query, result, true, true) {
+                return ok;
             }
         }
-
         // Perplexity Sonar as last resort (AI-synthesized, costs money).
         // M8.10-B: previously this branch returned UNCONDITIONALLY, so a quota
         // error from Perplexity surfaced directly to the LLM (issue #575
@@ -882,39 +773,9 @@ impl Tool for WebSearchTool {
         // other failure → log + fall through.
         if let Some(api_key) = self.provider_key("perplexity", "PERPLEXITY_API_KEY") {
             let result = self.perplexity_search(&input.query, &api_key).await;
-            if let Ok(ref r) = result {
-                if r.success && !r.output.contains("No results found") {
-                    info!(
-                        provider = "perplexity",
-                        used_provider = "perplexity",
-                        query = %input.query,
-                        "web_search"
-                    );
-                    return result;
-                }
-                if is_quota_or_rate_limit_error(r) {
-                    let snippet = octos_core::truncated_utf8(&r.output, 120, "...");
-                    warn!(
-                        provider = "perplexity",
-                        fallback_reason = "quota",
-                        error = %snippet,
-                        "web_search rotation"
-                    );
-                } else if !r.success {
-                    let snippet = octos_core::truncated_utf8(&r.output, 120, "...");
-                    warn!(
-                        provider = "perplexity",
-                        fallback_reason = "error",
-                        error = %snippet,
-                        "web_search rotation"
-                    );
-                } else {
-                    info!(
-                        provider = "perplexity",
-                        fallback_reason = "empty",
-                        "web_search rotation"
-                    );
-                }
+            if let Some(ok) = accept_or_log_keyed("perplexity", &input.query, result, false, false)
+            {
+                return ok;
             }
         }
 
@@ -923,28 +784,11 @@ impl Tool for WebSearchTool {
         // without the metasearch: its own DuckDuckGo and Bing engines have
         // asked already, and one search never asks a results page twice.
         let legacy_serp = serp_scrape && !metasearch_on();
-        let ddg_result = if legacy_serp {
-            Some(self.ddg_search(&input.query, count).await)
-        } else {
-            None
-        };
-        if let Some(Ok(ref r)) = ddg_result {
-            if r.success && !r.output.contains("No results found") {
-                info!(
-                    provider = "duckduckgo",
-                    used_provider = "duckduckgo",
-                    query = %input.query,
-                    "web_search"
-                );
-                return ddg_result.expect("checked Some");
+        if legacy_serp {
+            let ddg_result = self.ddg_search(&input.query, count).await;
+            if let Some(ok) = accept_or_log_serp("duckduckgo", &input.query, ddg_result, "error") {
+                return ok;
             }
-            let snippet = octos_core::truncated_utf8(&r.output, 120, "...");
-            warn!(
-                provider = "duckduckgo",
-                fallback_reason = if r.success { "empty" } else { "error" },
-                error = %snippet,
-                "web_search rotation"
-            );
         }
 
         // Headless-Chrome (CDP) Bing, after DuckDuckGo. Drives
@@ -952,30 +796,13 @@ impl Tool for WebSearchTool {
         // Chrome this is a fast, clean miss (see `browser_cdp_search`).
         #[cfg(feature = "browser")]
         if legacy_serp {
-            {
-                // Bound a touch above the per-action browser default headroom so
-                // launch + Bing nav fit, but a wedged Chrome can't block forever.
-                let cdp = self
-                    .browser_cdp_search(&input.query, count, Duration::from_secs(45))
-                    .await;
-                if let Ok(ref r) = cdp {
-                    if r.success && !r.output.contains("No results found") {
-                        info!(
-                            provider = "bing_cdp",
-                            used_provider = "bing_cdp",
-                            query = %input.query,
-                            "web_search"
-                        );
-                        return cdp;
-                    }
-                    let snippet = octos_core::truncated_utf8(&r.output, 120, "...");
-                    warn!(
-                        provider = "bing_cdp",
-                        fallback_reason = if r.success { "empty" } else { "miss" },
-                        error = %snippet,
-                        "web_search rotation"
-                    );
-                }
+            // Bound a touch above the per-action browser default headroom so
+            // launch + Bing nav fit, but a wedged Chrome can't block forever.
+            let cdp = self
+                .browser_cdp_search(&input.query, count, Duration::from_secs(45))
+                .await;
+            if let Some(ok) = accept_or_log_serp("bing_cdp", &input.query, cdp, "miss") {
+                return ok;
             }
         }
 

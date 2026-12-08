@@ -342,3 +342,366 @@ pub fn run_migrations(ctx: &ConfigContext) {
         }
     }
 }
+
+/// Severity of a config/auth file placement or readability problem.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConfigPlacementSeverity {
+    Warn,
+    Fail,
+}
+
+impl ConfigPlacementSeverity {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Warn => "warn",
+            Self::Fail => "fail",
+        }
+    }
+}
+
+/// One detected config/auth placement or readability issue with an actionable fix.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConfigPlacementIssue {
+    pub kind: &'static str,
+    pub severity: ConfigPlacementSeverity,
+    pub expected: PathBuf,
+    pub found: Option<PathBuf>,
+    pub detail: String,
+    pub fix: String,
+}
+
+const MAX_AUTH_FILE_CHECK_BYTES: u64 = 2 * 1024 * 1024;
+const MAX_PROFILE_DIR_SCAN: usize = 64;
+
+fn is_regular_file(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_file())
+}
+
+fn push_unique_dir(seen: &mut Vec<PathBuf>, dir: &Path) -> bool {
+    let norm = normalize_for_compare(dir);
+    if seen.iter().any(|existing| existing == &norm) {
+        return false;
+    }
+    seen.push(norm);
+    true
+}
+
+fn check_auth_file_syntax(expected_auth: &Path, issues: &mut Vec<ConfigPlacementIssue>) {
+    use std::io::Read as _;
+
+    if !expected_auth.exists() {
+        return;
+    }
+    let file = match std::fs::File::open(expected_auth) {
+        Ok(file) => file,
+        Err(err) => {
+            issues.push(ConfigPlacementIssue {
+                kind: "auth_unreadable",
+                severity: ConfigPlacementSeverity::Fail,
+                expected: expected_auth.to_path_buf(),
+                found: Some(expected_auth.to_path_buf()),
+                detail: format!(
+                    "auth.json at {} cannot be read ({})",
+                    expected_auth.display(),
+                    err.kind()
+                ),
+                fix: format!(
+                    "Fix permissions (chmod 0600 {}) or recreate it with `octos auth login`.",
+                    expected_auth.display()
+                ),
+            });
+            return;
+        }
+    };
+    let mut buf = Vec::new();
+    if let Err(err) = file.take(MAX_AUTH_FILE_CHECK_BYTES).read_to_end(&mut buf) {
+        issues.push(ConfigPlacementIssue {
+            kind: "auth_unreadable",
+            severity: ConfigPlacementSeverity::Fail,
+            expected: expected_auth.to_path_buf(),
+            found: Some(expected_auth.to_path_buf()),
+            detail: format!(
+                "auth.json at {} could not be read ({})",
+                expected_auth.display(),
+                err.kind()
+            ),
+            fix: format!(
+                "Verify {} is readable or recreate it with `octos auth login`.",
+                expected_auth.display()
+            ),
+        });
+        return;
+    }
+    // Report only line/column syntax location so no token bytes from a
+    // half-edited or truncated auth.json can ever appear in diagnostics.
+    match serde_json::from_slice::<serde_json::Value>(&buf) {
+        Ok(value) if value.is_object() => {}
+        Ok(_) => {
+            issues.push(ConfigPlacementIssue {
+                kind: "auth_invalid_json",
+                severity: ConfigPlacementSeverity::Fail,
+                expected: expected_auth.to_path_buf(),
+                found: Some(expected_auth.to_path_buf()),
+                detail: format!(
+                    "auth.json at {} must contain a JSON object",
+                    expected_auth.display()
+                ),
+                fix: format!(
+                    "Recreate {} with `octos auth login`.",
+                    expected_auth.display()
+                ),
+            });
+        }
+        Err(err) => {
+            issues.push(ConfigPlacementIssue {
+                kind: "auth_invalid_json",
+                severity: ConfigPlacementSeverity::Fail,
+                expected: expected_auth.to_path_buf(),
+                found: Some(expected_auth.to_path_buf()),
+                detail: format!(
+                    "auth.json at {} is not valid JSON (line {}, column {})",
+                    expected_auth.display(),
+                    err.line(),
+                    err.column()
+                ),
+                fix: format!(
+                    "Fix the JSON syntax or recreate {} with `octos auth login`.",
+                    expected_auth.display()
+                ),
+            });
+        }
+    }
+}
+
+fn detect_auth_placement_issues(
+    auth_home: &Path,
+    data_dir: &Path,
+    issues: &mut Vec<ConfigPlacementIssue>,
+) {
+    let expected_auth = auth_home.join("auth.json");
+    let expected_exists = expected_auth.exists();
+    check_auth_file_syntax(&expected_auth, issues);
+
+    let mut seen_dirs = vec![normalize_for_compare(auth_home)];
+    let severity_when_misplaced = if expected_exists {
+        ConfigPlacementSeverity::Warn
+    } else {
+        ConfigPlacementSeverity::Fail
+    };
+
+    if push_unique_dir(&mut seen_dirs, data_dir) {
+        let candidate = data_dir.join("auth.json");
+        if is_regular_file(&candidate) {
+            issues.push(ConfigPlacementIssue {
+                kind: "auth_misplaced",
+                severity: severity_when_misplaced,
+                expected: expected_auth.clone(),
+                found: Some(candidate.clone()),
+                detail: format!(
+                    "Found auth.json at {}, but octos reads credentials from {} \
+                     (auth.json is global and ignores --data-dir / OCTOS_HOME)",
+                    candidate.display(),
+                    expected_auth.display()
+                ),
+                fix: format!(
+                    "Move {} to {}, or set OCTOS_CONFIG_DIR={}.",
+                    candidate.display(),
+                    expected_auth.display(),
+                    data_dir.display()
+                ),
+            });
+        }
+    }
+
+    let xdg = xdg_config_home();
+    if !expected_exists && push_unique_dir(&mut seen_dirs, &xdg) {
+        let candidate = xdg.join("auth.json");
+        if is_regular_file(&candidate) {
+            issues.push(ConfigPlacementIssue {
+                kind: "auth_misplaced",
+                severity: ConfigPlacementSeverity::Fail,
+                expected: expected_auth.clone(),
+                found: Some(candidate.clone()),
+                detail: format!(
+                    "Found auth.json at {}, but OCTOS_CONFIG_DIR directs octos to read {}",
+                    candidate.display(),
+                    expected_auth.display()
+                ),
+                fix: format!(
+                    "Copy {} to {}, or unset OCTOS_CONFIG_DIR.",
+                    candidate.display(),
+                    expected_auth.display()
+                ),
+            });
+        }
+    }
+
+    if !expected_exists
+        && let Some(legacy) = legacy_data_dir()
+        && push_unique_dir(&mut seen_dirs, &legacy)
+    {
+        let candidate = legacy.join("auth.json");
+        if is_regular_file(&candidate) {
+            issues.push(ConfigPlacementIssue {
+                kind: "auth_misplaced",
+                severity: ConfigPlacementSeverity::Fail,
+                expected: expected_auth.clone(),
+                found: Some(candidate.clone()),
+                detail: format!(
+                    "Found legacy auth.json at {}, but octos reads credentials from {}",
+                    candidate.display(),
+                    expected_auth.display()
+                ),
+                fix: format!(
+                    "Move {} to {}, or run `octos auth login`.",
+                    candidate.display(),
+                    expected_auth.display()
+                ),
+            });
+        }
+    }
+
+    let profiles_dir = data_dir.join("profiles");
+    if std::fs::symlink_metadata(&profiles_dir).is_ok_and(|meta| meta.file_type().is_dir())
+        && let Ok(entries) = std::fs::read_dir(&profiles_dir)
+    {
+        let mut dirs: Vec<PathBuf> = entries
+            .flatten()
+            .filter_map(|entry| {
+                let path = entry.path();
+                std::fs::symlink_metadata(&path)
+                    .ok()
+                    .filter(|meta| meta.file_type().is_dir())
+                    .map(|_| path)
+            })
+            .collect();
+        dirs.sort();
+        for profile_dir in dirs.into_iter().take(MAX_PROFILE_DIR_SCAN) {
+            let candidate = profile_dir.join("auth.json");
+            if is_regular_file(&candidate) {
+                issues.push(ConfigPlacementIssue {
+                    kind: "auth_misplaced_profile",
+                    severity: severity_when_misplaced,
+                    expected: expected_auth.clone(),
+                    found: Some(candidate.clone()),
+                    detail: format!(
+                        "Found auth.json inside profile directory {}; \
+                         octos does not read per-profile auth.json files",
+                        candidate.display()
+                    ),
+                    fix: format!(
+                        "Move credentials into {} via `octos auth login`, \
+                         or store per-profile API keys in the profile's env_vars.",
+                        expected_auth.display()
+                    ),
+                });
+            }
+        }
+    }
+}
+
+/// Detect misplaced or unreadable `auth.json` / `config.json` files for `ctx`.
+///
+/// Read-only and secret-safe: never reads or echoes credential values.
+pub fn detect_config_placement_issues(ctx: &ConfigContext) -> Vec<ConfigPlacementIssue> {
+    let mut issues = Vec::new();
+    detect_auth_placement_issues(&ctx.auth_home, &ctx.data_dir, &mut issues);
+
+    let expected_cfg = ctx.config_home.join("config.json");
+    if !expected_cfg.exists() {
+        let mut seen_dirs = vec![normalize_for_compare(&ctx.config_home)];
+        let mut candidates = vec![xdg_config_home(), ctx.data_dir.clone()];
+        if !ctx.is_default
+            && let Some(legacy) = legacy_data_dir()
+        {
+            candidates.push(legacy);
+        }
+        for dir in candidates {
+            if push_unique_dir(&mut seen_dirs, &dir) {
+                let candidate = dir.join("config.json");
+                if is_regular_file(&candidate) {
+                    issues.push(ConfigPlacementIssue {
+                        kind: "config_misplaced",
+                        severity: ConfigPlacementSeverity::Warn,
+                        expected: expected_cfg.clone(),
+                        found: Some(candidate.clone()),
+                        detail: format!(
+                            "Found config.json at {}, but octos reads configuration from {}",
+                            candidate.display(),
+                            expected_cfg.display()
+                        ),
+                        fix: format!(
+                            "Move {} to {}, or align OCTOS_HOME / OCTOS_CONFIG_DIR / --data-dir.",
+                            candidate.display(),
+                            expected_cfg.display()
+                        ),
+                    });
+                }
+            }
+        }
+    }
+
+    issues
+}
+
+/// Return a concise, actionable hint when `auth.json` is misplaced or invalid
+/// relative to `auth_home` and an optional `data_dir` override.
+pub fn misplaced_auth_hint(auth_home: &Path, data_dir: Option<&Path>) -> Option<String> {
+    let resolved_data_dir = match data_dir {
+        Some(dir) => dir.to_path_buf(),
+        None => resolve_config_context(None).data_dir,
+    };
+    let mut issues = Vec::new();
+    detect_auth_placement_issues(auth_home, &resolved_data_dir, &mut issues);
+    issues
+        .into_iter()
+        .next()
+        .map(|issue| format!("{}. Fix: {}", issue.detail, issue.fix))
+}
+
+/// Append a misplaced/invalid `auth.json` hint to `message` when one applies
+/// and `message` does not already mention `auth.json`.
+pub fn append_misplaced_auth_hint(
+    mut message: String,
+    auth_home: &Path,
+    data_dir: Option<&Path>,
+) -> String {
+    if !message.contains("auth.json")
+        && let Some(hint) = misplaced_auth_hint(auth_home, data_dir)
+    {
+        if !message.ends_with('.') {
+            message.push('.');
+        }
+        message.push(' ');
+        message.push_str(&hint);
+    }
+    message
+}
+
+/// Log and (optionally) print config/auth placement diagnostics on startup.
+pub fn report_config_placement_issues(ctx: &ConfigContext, emit_stderr: bool) {
+    for issue in detect_config_placement_issues(ctx) {
+        let found = issue
+            .found
+            .as_deref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_default();
+        tracing::warn!(
+            kind = issue.kind,
+            severity = issue.severity.as_str(),
+            expected = %issue.expected.display(),
+            found = %found,
+            fix = %issue.fix,
+            "{}",
+            issue.detail
+        );
+        if emit_stderr {
+            eprintln!(
+                "[octos] {}: {}. Fix: {}",
+                issue.severity.as_str(),
+                issue.detail,
+                issue.fix
+            );
+        }
+    }
+}

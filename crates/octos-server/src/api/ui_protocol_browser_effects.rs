@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use super::super::*;
 use super::handoff::controller_label;
-use super::{Target, denied, wire_state};
+use super::{Target, advertise_feature_methods, conflict, require_browser, wire_state};
 use octos_agent::tools::browser::{
     handoff::HandoffError,
     managed::{BrowserUpdate, SessionBrowser},
@@ -15,21 +15,13 @@ use octos_agent::{BrowserDownloadDestination, BrowserEffectBridge, SendFileTool,
 use octos_ui_protocol::browser_action::ApprovalBrowserActionDetails;
 use octos_ui_protocol::ui_protocol::{
     ApprovalRenderHints, ApprovalRequestedEvent, ApprovalTypedDetails, approval_kinds,
-    rpc_error_codes,
 };
 
 pub(in super::super) const FEATURE: &str = "session.browser_effects.v1";
 pub(super) const METHODS: &[&str] = &["session/browser/effect/check"];
 
 pub(in super::super) fn advertise(caps: &mut UiProtocolCapabilities) {
-    if !caps.supported_features.iter().any(|f| f == FEATURE) {
-        caps.supported_features.push(FEATURE.into());
-    }
-    for m in METHODS {
-        if !caps.supported_methods.iter().any(|x| x == m) {
-            caps.supported_methods.push((*m).to_owned());
-        }
-    }
+    advertise_feature_methods(caps, FEATURE, METHODS);
 }
 
 pub(super) fn wire_effect(
@@ -56,22 +48,13 @@ pub(super) fn wire_effect(
     })
 }
 
-fn conflict(kind: &str, msg: &str) -> RpcError {
-    RpcError::new(rpc_error_codes::RESOURCE_CONFLICT, msg).with_data(json!({ "kind": kind }))
-}
-
 pub(super) async fn dispatch_check(
     reference: &str,
     target: Target,
     conn_id: u64,
     agent_input_enabled: bool,
 ) -> Result<Value, RpcError> {
-    let browser = target.browser.map_err(|reason| {
-        if reason == "not_permitted" {
-            return denied();
-        }
-        conflict(reason, "Session browser unavailable")
-    })?;
+    let browser = require_browser(&target)?;
     let actor = controller_label(&target.identity, conn_id);
     match browser.check_effect_state().await {
         Ok((cleared, upd)) => {

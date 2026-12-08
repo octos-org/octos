@@ -737,7 +737,7 @@ pub struct FailoverEvent {
 }
 
 /// Wave4-A: per-task context the API layer pushes BEFORE calling
-/// `provider.chat()`. Read inside `AdaptiveRouter::publish_failover` to
+/// `provider.chat()`. Read inside [`publish_failover_event`] to
 /// stamp the originating session onto every emitted `FailoverEvent`.
 ///
 /// Subscribers filter on this so a session B subscriber doesn't surface
@@ -753,6 +753,37 @@ tokio::task_local! {
     /// Wave4-A: see [`RouterContext`]. Default `RouterContext::default()`
     /// when no scope wraps the chat() call (test paths, CLI smoke).
     pub static ROUTER_CONTEXT: RouterContext;
+}
+
+/// Process-wide failover bus: every lane switch — `AdaptiveRouter` or the
+/// static `ProviderChain` — is published here, stamped with the originating
+/// session from [`ROUTER_CONTEXT`]; subscribers keep only their own session.
+static FAILOVER_BUS: std::sync::LazyLock<tokio::sync::broadcast::Sender<FailoverEvent>> =
+    std::sync::LazyLock::new(|| tokio::sync::broadcast::channel(256).0);
+
+/// Subscribe to every lane switch in this process (see [`FAILOVER_BUS`]).
+pub fn subscribe_failover_events() -> tokio::sync::broadcast::Receiver<FailoverEvent> {
+    FAILOVER_BUS.subscribe()
+}
+
+/// Publish a lane switch; no subscribers is not an error.
+pub(crate) fn publish_failover_event(
+    from_provider: &str,
+    to_provider: &str,
+    reason: &str,
+    elapsed_ms: u64,
+) {
+    let (originating_session_id, originating_turn_id) = ROUTER_CONTEXT
+        .try_with(|ctx| (ctx.session_id.clone(), ctx.turn_id.clone()))
+        .unwrap_or_default();
+    let _ = FAILOVER_BUS.send(FailoverEvent {
+        from_provider: from_provider.to_string(),
+        to_provider: to_provider.to_string(),
+        reason: reason.to_string(),
+        elapsed_ms,
+        originating_session_id,
+        originating_turn_id,
+    });
 }
 
 /// #2143 turn-pinning: ONE provider selection carried through a whole turn.
@@ -890,14 +921,6 @@ pub struct AdaptiveRouter {
     /// Id of the credential currently in use per slot. Updated at acquire
     /// time so failure notifications can identify the right credential.
     current_credential_ids: Mutex<Vec<Option<String>>>,
-    /// Wave4-A: lock-free broadcast channel for failover events. Senders
-    /// publish into it from the `chat()` / `chat_stream()` failover loops;
-    /// API-layer subscribers consume in a separate tokio task. The channel
-    /// drops the oldest event under back-pressure (per
-    /// `tokio::sync::broadcast` semantics) so a slow subscriber can NEVER
-    /// stall the router's hot path. A capacity of 64 absorbs short bursts
-    /// without forcing immediate drops.
-    failover_tx: tokio::sync::broadcast::Sender<FailoverEvent>,
     /// Tuning for the latency-driven auto-escalation state machine. Cloned
     /// per-`record_turn_latency` call so threshold tweaks at runtime are
     /// rare — the cost is one Mutex acquire we'd already have to take.
@@ -954,7 +977,6 @@ impl AdaptiveRouter {
         // dropping the oldest event. Slow subscribers fall behind and
         // observe a `RecvError::Lagged` — they MUST NOT stall the
         // router's hot path.
-        let (failover_tx, _) = tokio::sync::broadcast::channel(64);
         Self {
             slots,
             config,
@@ -973,21 +995,10 @@ impl AdaptiveRouter {
             qos_history: RwLock::new(None),
             credential_pools: RwLock::new(vec![None; slot_count]),
             current_credential_ids: Mutex::new(vec![None; slot_count]),
-            failover_tx,
             auto_escalation_config: RwLock::new(AutoEscalationConfig::default()),
             auto_escalation_state: Mutex::new(HashMap::new()),
             auto_escalation_callback: RwLock::new(None),
         }
-    }
-
-    /// Wave4-A: subscribe to failover events. The subscriber receives a
-    /// `FailoverEvent` each time the router crosses a lane in
-    /// `chat()` / `chat_stream()`. The channel is `broadcast`-based, so
-    /// every active subscriber gets every event; slow consumers may
-    /// observe `RecvError::Lagged(n)` and MUST handle it (skip to head
-    /// of channel; consider re-reading `adaptive_status()` to recover).
-    pub fn subscribe_failover(&self) -> tokio::sync::broadcast::Receiver<FailoverEvent> {
-        self.failover_tx.subscribe()
     }
 
     pub fn set_qos_history_recorder(&self, recorder: Arc<dyn QosHistoryRecorder>) {
@@ -1020,35 +1031,6 @@ impl AdaptiveRouter {
         });
     }
 
-    /// Wave4-A: publish a `FailoverEvent` (internal). `send` returns
-    /// `Ok(receiver_count)` or `Err` when there are zero active
-    /// subscribers — both outcomes are non-fatal for the router, so we
-    /// ignore the result entirely.
-    ///
-    /// Reads [`ROUTER_CONTEXT`] (Codex P1): if the caller's task-local
-    /// scope provides a `RouterContext`, stamps its `session_id` /
-    /// `turn_id` onto the event so subscribers can filter to the
-    /// originating session. Falls back to `None` outside such scopes
-    /// (test paths / CLI smoke).
-    fn publish_failover(
-        &self,
-        from_provider: &str,
-        to_provider: &str,
-        reason: &str,
-        elapsed_ms: u64,
-    ) {
-        let (originating_session_id, originating_turn_id) = ROUTER_CONTEXT
-            .try_with(|ctx| (ctx.session_id.clone(), ctx.turn_id.clone()))
-            .unwrap_or_default();
-        let _ = self.failover_tx.send(FailoverEvent {
-            from_provider: from_provider.to_string(),
-            to_provider: to_provider.to_string(),
-            reason: reason.to_string(),
-            elapsed_ms,
-            originating_session_id,
-            originating_turn_id,
-        });
-    }
     /// Wave4-A: snapshot per-lane scores keyed by
     /// `"<provider_name>/<model_id>"`. Returned as a `BTreeMap` so the
     /// caller can hand it straight to the UI protocol layer without
@@ -2461,7 +2443,7 @@ impl AdaptiveRouter {
             // emit BEFORE the retry so a client can render the
             // transition even if the retry never succeeds.
             let to_key = self.slots[idx].key();
-            self.publish_failover(
+            publish_failover_event(
                 &from_key,
                 &to_key,
                 &format!("{reason_prefix}: {last_error}"),

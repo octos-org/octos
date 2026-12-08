@@ -474,6 +474,17 @@ impl PendingApprovalStore {
             .map(|route| (route, entry.owner_connection))
     }
 
+    /// N192: every pending approval across sessions (the cross-session
+    /// inbox aggregates per session from this).
+    pub(crate) fn pending_all(&self) -> Vec<ApprovalRequestedEvent> {
+        let entries = self.entries.read().unwrap_or_else(|p| p.into_inner());
+        entries
+            .values()
+            .filter(|entry| matches!(&entry.state, ApprovalEntryState::Pending))
+            .map(|entry| entry.request.clone())
+            .collect()
+    }
+
     pub(crate) fn pending_for_session(
         &self,
         session_id: &SessionKey,

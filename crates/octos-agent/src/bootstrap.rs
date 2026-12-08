@@ -143,16 +143,45 @@ fn resolve_sibling_binary(exe_dir: &Path, binary_name: &str) -> Option<std::path
     None
 }
 
+/// Resolve the directory containing the currently running executable.
+fn current_exe_dir() -> Option<std::path::PathBuf> {
+    std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(Path::to_path_buf))
+}
+
 /// Bootstrap skill entries into the given directory.
 fn bootstrap_entries(skills_dir: &Path, entries: &[(&str, &str, &str, &str)]) -> BootstrapReport {
-    let exe_dir = match std::env::current_exe()
-        .ok()
-        .and_then(|p| p.parent().map(|d| d.to_path_buf()))
-    {
-        Some(d) => d,
-        None => return BootstrapReport::default(),
+    let Some(exe_dir) = current_exe_dir() else {
+        return BootstrapReport::default();
     };
     bootstrap_entries_in(&exe_dir, skills_dir, entries)
+}
+
+/// Write `SKILL.md`, `manifest.json`, copy `src_binary` to `main`, and chmod.
+/// Returns `Err((path, operation, io_error))` on the first failing step.
+fn install_bundle_files(
+    skill_dir: &Path,
+    src_binary: &Path,
+    skill_md: &str,
+    manifest_json: &str,
+    set_permissions: &dyn Fn(&Path) -> std::io::Result<()>,
+) -> Result<(), (std::path::PathBuf, &'static str, std::io::Error)> {
+    // Create skill directory
+    std::fs::create_dir_all(skill_dir)
+        .map_err(|e| (skill_dir.to_path_buf(), "create_dir_all", e))?;
+    // Write SKILL.md
+    let skill_path = skill_dir.join("SKILL.md");
+    std::fs::write(&skill_path, skill_md).map_err(|e| (skill_path, "write_skill", e))?;
+    // Write manifest.json
+    let manifest_path = skill_dir.join("manifest.json");
+    std::fs::write(&manifest_path, manifest_json)
+        .map_err(|e| (manifest_path, "write_manifest", e))?;
+    // Copy binary as "main"
+    let main_path = skill_dir.join("main");
+    std::fs::copy(src_binary, &main_path).map_err(|e| (main_path.clone(), "copy_binary", e))?;
+    // chmod 755 on Unix
+    set_permissions(&main_path).map_err(|e| (main_path, "set_permissions", e))
 }
 
 /// Bootstrap skill entries from sibling binaries in `exe_dir` into `skills_dir`.
@@ -196,9 +225,8 @@ fn bootstrap_entries_in_with_permissions(
         // bare-binary deploy without the bundle); the preflight detector
         // (`missing_bundled_skill_binaries`) reports it loudly elsewhere, so
         // here we simply skip — there is nothing to copy.
-        let src_binary = match resolve_sibling_binary(exe_dir, binary_name) {
-            Some(p) => p,
-            None => continue,
+        let Some(src_binary) = resolve_sibling_binary(exe_dir, binary_name) else {
+            continue;
         };
         let src_hash = match sha256_file(&src_binary) {
             Ok(hash) => hash,
@@ -210,61 +238,29 @@ fn bootstrap_entries_in_with_permissions(
 
         // Up-to-date: the complete installed main and metadata are current,
         // so leave them untouched and count the bundle as ready.
-        if main_path.exists() {
-            if let Ok(recorded) = std::fs::read_to_string(&marker_path) {
-                if recorded == src_hash
-                    && installed_main_is_current(&main_path, &src_hash)
-                    && std::fs::read_to_string(skill_dir.join("SKILL.md"))
-                        .is_ok_and(|text| text == *skill_md)
-                    && std::fs::read_to_string(skill_dir.join("manifest.json"))
-                        .is_ok_and(|text| text == *manifest_json)
-                {
-                    report.ready += 1;
-                    continue;
-                }
-            }
+        if main_path.exists()
+            && std::fs::read_to_string(&marker_path).is_ok_and(|recorded| recorded == src_hash)
+            && installed_main_is_current(&main_path, &src_hash)
+            && std::fs::read_to_string(skill_dir.join("SKILL.md"))
+                .is_ok_and(|text| text == *skill_md)
+            && std::fs::read_to_string(skill_dir.join("manifest.json"))
+                .is_ok_and(|text| text == *manifest_json)
+        {
+            report.ready += 1;
+            continue;
         }
 
         // (Re)write: main missing, or marker missing / mismatched (upgrade).
-
-        // Create skill directory
-        if let Err(error) = std::fs::create_dir_all(&skill_dir) {
-            record_bootstrap_failure(&mut report, dir_name, &skill_dir, "create_dir_all", error);
+        if let Err((path, op, error)) = install_bundle_files(
+            &skill_dir,
+            &src_binary,
+            skill_md,
+            manifest_json,
+            set_permissions,
+        ) {
+            record_bootstrap_failure(&mut report, dir_name, &path, op, error);
             continue;
         }
-
-        // Write SKILL.md
-        let skill_path = skill_dir.join("SKILL.md");
-        if let Err(error) = std::fs::write(&skill_path, skill_md) {
-            record_bootstrap_failure(&mut report, dir_name, &skill_path, "write_skill", error);
-            continue;
-        }
-
-        // Write manifest.json
-        let manifest_path = skill_dir.join("manifest.json");
-        if let Err(error) = std::fs::write(&manifest_path, manifest_json) {
-            record_bootstrap_failure(
-                &mut report,
-                dir_name,
-                &manifest_path,
-                "write_manifest",
-                error,
-            );
-            continue;
-        }
-
-        // Copy binary as "main"
-        if let Err(error) = std::fs::copy(&src_binary, &main_path) {
-            record_bootstrap_failure(&mut report, dir_name, &main_path, "copy_binary", error);
-            continue;
-        }
-
-        // chmod 755 on Unix
-        if let Err(error) = set_permissions(&main_path) {
-            record_bootstrap_failure(&mut report, dir_name, &main_path, "set_permissions", error);
-            continue;
-        }
-
         // Record the source hash so a future, unchanged run is a no-op and an
         // upgrade (changed source) re-triggers the copy above.
         if let Err(error) = std::fs::write(&marker_path, &src_hash) {
@@ -314,14 +310,9 @@ fn missing_sibling_skill_binaries_in(exe_dir: &Path) -> Vec<&'static str> {
 ///
 /// Returns an empty vec if `current_exe` cannot be resolved.
 pub fn missing_bundled_skill_binaries() -> Vec<&'static str> {
-    let exe_dir = match std::env::current_exe()
-        .ok()
-        .and_then(|p| p.parent().map(|d| d.to_path_buf()))
-    {
-        Some(d) => d,
-        None => return Vec::new(),
-    };
-    missing_sibling_skill_binaries_in(&exe_dir)
+    current_exe_dir()
+        .map(|exe_dir| missing_sibling_skill_binaries_in(&exe_dir))
+        .unwrap_or_default()
 }
 
 /// Bootstrap a single named skill into the appropriate directory under `octos_home`.
@@ -332,14 +323,7 @@ pub fn missing_bundled_skill_binaries() -> Vec<&'static str> {
 ///
 /// Returns `true` if the skill was successfully bootstrapped.
 pub fn bootstrap_single_skill(octos_home: &Path, name: &str) -> bool {
-    let exe_dir = match std::env::current_exe()
-        .ok()
-        .and_then(|p| p.parent().map(|d| d.to_path_buf()))
-    {
-        Some(d) => d,
-        None => return false,
-    };
-    bootstrap_single_skill_in(&exe_dir, octos_home, name)
+    current_exe_dir().is_some_and(|exe_dir| bootstrap_single_skill_in(&exe_dir, octos_home, name))
 }
 
 /// Testable seam for [`bootstrap_single_skill`] (the public caller resolves
@@ -350,44 +334,26 @@ pub fn bootstrap_single_skill(octos_home: &Path, name: &str) -> bool {
 /// runner (on Windows cargo leaves bare-named skill `.exe`s in `deps/`).
 fn bootstrap_single_skill_in(exe_dir: &Path, octos_home: &Path, name: &str) -> bool {
     // Determine which list this skill belongs to and its target directory
-    let (entry, subdir) =
-        if let Some(e) = BUNDLED_APP_SKILLS.iter().find(|&&(d, _, _, _)| d == name) {
-            (e, BUNDLED_APP_SKILLS_DIR)
-        } else if let Some(e) = PLATFORM_SKILLS.iter().find(|&&(d, _, _, _)| d == name) {
-            (e, PLATFORM_SKILLS_DIR)
-        } else {
-            return false;
-        };
-
-    let &(dir_name, binary_name, skill_md, manifest_json) = entry;
-
-    let skill_dir = octos_home.join(subdir).join(dir_name);
-    let main_path = skill_dir.join("main");
-
-    let src_binary = match resolve_sibling_binary(exe_dir, binary_name) {
-        Some(p) => p,
-        None => return false,
+    let Some((&(dir_name, binary_name, skill_md, manifest_json), subdir)) = [
+        (BUNDLED_APP_SKILLS, BUNDLED_APP_SKILLS_DIR),
+        (PLATFORM_SKILLS, PLATFORM_SKILLS_DIR),
+    ]
+    .into_iter()
+    .find_map(|(list, subdir)| {
+        list.iter()
+            .find(|&&(d, _, _, _)| d == name)
+            .map(|e| (e, subdir))
+    }) else {
+        return false;
     };
 
-    if std::fs::create_dir_all(&skill_dir).is_err() {
+    let Some(src_binary) = resolve_sibling_binary(exe_dir, binary_name) else {
         return false;
-    }
-
-    if std::fs::write(skill_dir.join("SKILL.md"), skill_md).is_err() {
-        return false;
-    }
-    if std::fs::write(skill_dir.join("manifest.json"), manifest_json).is_err() {
-        return false;
-    }
-    if std::fs::copy(&src_binary, &main_path).is_err() {
-        return false;
-    }
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&main_path, std::fs::Permissions::from_mode(0o755));
-    }
-
-    true
+    };
+    let skill_dir = octos_home.join(subdir).join(dir_name);
+    install_bundle_files(&skill_dir, &src_binary, skill_md, manifest_json, &|path| {
+        let _ = set_executable_permissions(path);
+        Ok(())
+    })
+    .is_ok()
 }

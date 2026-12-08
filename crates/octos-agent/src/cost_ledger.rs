@@ -69,29 +69,24 @@ pub enum BudgetRejectionReason {
 
 impl std::fmt::Display for BudgetRejectionReason {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
+        let (label, limit_usd, projected_usd) = match *self {
             Self::PerDispatchExceeded {
                 limit_usd,
                 projected_usd,
-            } => write!(
-                f,
-                "per-dispatch budget ${limit_usd:.4} exceeded by projection ${projected_usd:.4}"
-            ),
+            } => ("per-dispatch", limit_usd, projected_usd),
             Self::PerContractExceeded {
                 limit_usd,
                 projected_usd,
-            } => write!(
-                f,
-                "per-contract budget ${limit_usd:.4} exceeded by projection ${projected_usd:.4}"
-            ),
+            } => ("per-contract", limit_usd, projected_usd),
             Self::GlobalExceeded {
                 limit_usd,
                 projected_usd,
-            } => write!(
-                f,
-                "global budget ${limit_usd:.4} exceeded by projection ${projected_usd:.4}"
-            ),
-        }
+            } => ("global", limit_usd, projected_usd),
+        };
+        write!(
+            f,
+            "{label} budget ${limit_usd:.4} exceeded by projection ${projected_usd:.4}"
+        )
     }
 }
 
@@ -105,41 +100,33 @@ impl CostBudgetPolicy {
         contract_spend_usd: f64,
         global_spend_usd: f64,
     ) -> BudgetProjection {
-        if let Some(limit) = self.per_dispatch_usd {
-            if projected_usd > limit {
-                return BudgetProjection::Rejected {
-                    projected_usd,
-                    reason: BudgetRejectionReason::PerDispatchExceeded {
-                        limit_usd: limit,
-                        projected_usd,
-                    },
-                };
-            }
+        let check = |limit: Option<f64>, total: f64| limit.filter(|&lim| total > lim);
+        let reason = if let Some(limit_usd) = check(self.per_dispatch_usd, projected_usd) {
+            Some(BudgetRejectionReason::PerDispatchExceeded {
+                limit_usd,
+                projected_usd,
+            })
+        } else if let Some(limit_usd) =
+            check(self.per_contract_usd, contract_spend_usd + projected_usd)
+        {
+            Some(BudgetRejectionReason::PerContractExceeded {
+                limit_usd,
+                projected_usd: contract_spend_usd + projected_usd,
+            })
+        } else {
+            check(self.global_usd, global_spend_usd + projected_usd).map(|limit_usd| {
+                BudgetRejectionReason::GlobalExceeded {
+                    limit_usd,
+                    projected_usd: global_spend_usd + projected_usd,
+                }
+            })
+        };
+        match reason {
+            Some(reason) => BudgetProjection::Rejected {
+                projected_usd,
+                reason,
+            },
+            None => BudgetProjection::Allowed { projected_usd },
         }
-        if let Some(limit) = self.per_contract_usd {
-            let combined = contract_spend_usd + projected_usd;
-            if combined > limit {
-                return BudgetProjection::Rejected {
-                    projected_usd,
-                    reason: BudgetRejectionReason::PerContractExceeded {
-                        limit_usd: limit,
-                        projected_usd: combined,
-                    },
-                };
-            }
-        }
-        if let Some(limit) = self.global_usd {
-            let combined = global_spend_usd + projected_usd;
-            if combined > limit {
-                return BudgetProjection::Rejected {
-                    projected_usd,
-                    reason: BudgetRejectionReason::GlobalExceeded {
-                        limit_usd: limit,
-                        projected_usd: combined,
-                    },
-                };
-            }
-        }
-        BudgetProjection::Allowed { projected_usd }
     }
 }

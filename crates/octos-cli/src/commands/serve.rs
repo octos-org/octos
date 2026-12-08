@@ -913,6 +913,7 @@ impl ServeCommand {
         // state; config_home/is_default for config; auth_home for global auth)
         // and run migrations.
         let ctx = super::resolve_command_context(self.data_dir)?;
+        crate::config_context::report_config_placement_issues(&ctx, !self.stdio);
         // Multi-instance stdio split. `state_home` is the SHARED, config-like
         // root that holds the profile REGISTRY and the model catalog — always
         // the normal resolution (`--data-dir`/`OCTOS_HOME`/`~/.octos`), never
@@ -1346,6 +1347,7 @@ impl ServeCommand {
         // contention.
         let mut profile_runtimes: HashMap<String, Arc<crate::runtime::ProfileRuntime>> =
             HashMap::new();
+        let mut startup_bootstrap_errors: Vec<(String, String)> = Vec::new();
         for profile in &all_profiles {
             if crate::runtime::host_scope::profile().is_some_and(|id| id != profile.id) {
                 continue;
@@ -1406,11 +1408,17 @@ impl ServeCommand {
                     profile_runtimes.insert(profile.id.clone(), rt);
                 }
                 Err(error) => {
+                    let detail = crate::config_context::append_misplaced_auth_hint(
+                        format!("{error:#}"),
+                        &ctx.auth_home,
+                        Some(&data_dir),
+                    );
                     tracing::warn!(
                         profile_id = %profile.id,
-                        %error,
-                        "ProfileRuntime bootstrap failed — /api/chat will return 503 for this profile",
+                        error = %detail,
+                        "ProfileRuntime bootstrap failed — turns for this profile will report runtime_unavailable",
                     );
+                    startup_bootstrap_errors.push((profile.id.clone(), detail));
                 }
             }
         }
@@ -1779,9 +1787,13 @@ impl ServeCommand {
         // method and the signal watcher (installed further down) share it.
         let serve_shutdown_tx = Arc::new(tokio::sync::watch::channel(false).0);
         let shared_token = self.shared.then(|| auth_token.clone()).flatten();
+        let profiles = crate::runtime::ProfileRuntimeRegistry::from_startup(profile_runtimes);
+        for (profile_id, reason) in startup_bootstrap_errors {
+            profiles.record_bootstrap_error(profile_id, &reason);
+        }
         let state = Arc::new(AppState {
             ui_protocol: crate::api::UiProtocolRuntimeResources::default(),
-            profiles: crate::runtime::ProfileRuntimeRegistry::from_startup(profile_runtimes),
+            profiles,
             session_cache,
             profile_skill_mutation_locks: Arc::new(crate::api::ProfileSkillMutationLocks::new()),
             sessions,

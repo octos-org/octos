@@ -1,21 +1,18 @@
 use super::*;
 
-/// Issue #3494 (UPCR-2026-071): rotate a host-owned app peer's host token.
-/// Serialized inside the same host-peer staging lock as `peer/prepare`, so
-/// concurrent rotates produce exactly one winner; a torn write or a wrong
-/// old token fails closed with the previous digest intact. The new token is
-/// returned once in the result and never written to tool args, logs, events
-/// or approvals.
 /// Issue #3494 (UPCR-2026-071) `peer/host/rotate`: the authenticated owner
-/// of a host-owned app peer rotates its host token. The old token is
-/// validated before minting; the new token appears in the result ONCE and
-/// is never logged; the old digest is invalidated atomically.
+/// of a host-owned app peer rotates its host token. Serialized inside the
+/// host-peer staging lock as `peer/prepare`, so concurrent rotates have one
+/// winner. The target profile is bound to the connection's profile by the
+/// same scope guard as `peer/tools/register`. The old token is checked
+/// before minting; the new token appears once in the result and is never
+/// logged or written to tool args, events or approvals.
 pub(super) const APPUI_METHOD_PEER_HOST_ROTATE: &str = "peer/host/rotate";
 
 pub(super) async fn raw_peer_host_rotate(
     state: &Arc<AppState>,
     request: &RpcRequest<Value>,
-    _connection_profile_id: Option<&str>,
+    connection_profile_id: Option<&str>,
 ) -> Result<Value, RpcError> {
     #[derive(Deserialize)]
     struct Params {
@@ -27,13 +24,17 @@ pub(super) async fn raw_peer_host_rotate(
         profile_id: Option<String>,
     }
     let params: Params = parse_raw_params(request)?;
-    let profile_id = nonempty(params.profile_id)
-        .ok_or_else(|| RpcError::invalid_params("profile_id is required"))?;
     let originator = params
         .session_id
         .ok_or_else(|| RpcError::invalid_params("session_id is required"))?;
-    let (_, data_dir) = resolve_profile_data_dir(state, Some(&profile_id))?;
-    let peers_root = data_dir.join("peers");
+    // Same scope guard as `peer/tools/register`: a profile-scoped connection
+    // can never name another profile's peer.
+    let (profile_id, peers_root) = super::rpc_peers::session_peers_root(
+        state,
+        params.profile_id,
+        &originator,
+        connection_profile_id,
+    )?;
     let slug = resolve_peer_name_to_slug(&peers_root, &params.name).ok_or_else(|| {
         host_peer_error(
             "peer_not_found",
@@ -68,10 +69,20 @@ pub(super) async fn raw_peer_host_rotate(
     let (token, digest) =
         crate::peers::app_binding::mint_host_token().map_err(RpcError::internal_error)?;
     binding.token_sha256 = digest;
-    crate::peers::app_binding::write_host_binding_in(&dir, &binding).map_err(|err| {
-        RpcError::internal_error(format!("failed to persist the rotated host token: {err}"))
-            .with_data(json!({ "kind": "peer_binding_write_failed" }))
-    })?;
+    if let Err(err) = crate::peers::app_binding::write_host_binding_in(&dir, &binding) {
+        // The writer's commit point is the rename; an error after it (the
+        // directory sync) leaves the NEW binding live. Answer with what is on
+        // disk, so a failure is never returned while the new token works.
+        let committed = crate::peers::app_binding::read_host_binding_in(&dir)
+            .is_some_and(|live| live.token_sha256 == binding.token_sha256);
+        if !committed {
+            return Err(RpcError::internal_error(format!(
+                "failed to persist the rotated host token: {err}"
+            ))
+            .with_data(json!({ "kind": "peer_binding_write_failed" })));
+        }
+        tracing::warn!(peer = %slug, error = %err, "rotated host token is live; directory sync failed");
+    }
     Ok(json!({
         "slug": slug,
         "profile_id": profile_id,

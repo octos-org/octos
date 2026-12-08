@@ -51,7 +51,7 @@ pub use adaptive::{
     FailoverEvent, MetricsSnapshot, ModelCatalogEntry, ModelType, QosAttemptEvent, QosAttemptKind,
     QosCatalog, QosHistoryRecorder, RouterContext, SharedMetrics, SharedPolicy,
     SharedProviderMetrics, StatusCallback, current_router_context, derive_cold_start_catalog,
-    with_router_context,
+    subscribe_failover_events, with_router_context,
 };
 pub use cache_manifest::{
     SharedToolSpecs, ToolSpecCacheArtifacts, ToolSpecCacheSegment, cached_tool_spec_artifacts,

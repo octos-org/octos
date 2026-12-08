@@ -137,20 +137,67 @@ pub fn is_reserved_team_data_dir(state: &AppState, candidate: &str) -> bool {
     is_team_storage_path(&base, &resolved)
 }
 
+fn is_team_path(state: &AppState, path: &Path) -> bool {
+    state
+        .team_workspaces
+        .as_ref()
+        .is_some_and(|t| t.store().workspace_for_path(path).is_some())
+        || data_dir_hint(state).is_some_and(|dir| is_team_storage_path(&dir, path))
+}
+
+fn team_disabled_err() -> RpcError {
+    RpcError::permission_denied("team workspaces are not enabled")
+        .with_data(json!({ "kind": "team_disabled" }))
+}
+
+fn join_rel(base: &Path, rel: &Path) -> PathBuf {
+    if rel.as_os_str().is_empty() {
+        base.to_path_buf()
+    } else {
+        base.join(rel)
+    }
+}
+
+fn is_hidden_entry(name: &std::ffi::OsStr) -> bool {
+    name == ".octos" || name.to_string_lossy().starts_with(".team-tmp-")
+}
+
+fn audit_team_file(
+    team: &TeamRuntime,
+    user_id: &str,
+    membership_id: &str,
+    workspace_id: &str,
+    action: &str,
+    rel_path: &str,
+    denied_reason: Option<&str>,
+) {
+    team.audit(match denied_reason {
+        Some(reason) => TeamAuditInput::denied(
+            user_id,
+            Some(membership_id),
+            Some(workspace_id),
+            action,
+            Some(rel_path),
+            reason,
+        ),
+        None => TeamAuditInput::allowed(
+            user_id,
+            Some(membership_id),
+            Some(workspace_id),
+            action,
+            Some(rel_path),
+        ),
+    });
+}
+
 pub fn is_team_session(
     state: &AppState,
     identity: Option<&AuthIdentity>,
     profile_id: Option<&str>,
     session_id: &SessionKey,
 ) -> bool {
-    let Some(root) = resolve_session_root(state, identity, profile_id, session_id) else {
-        return false;
-    };
-    state
-        .team_workspaces
-        .as_ref()
-        .is_some_and(|t| t.store().workspace_for_path(&root).is_some())
-        || data_dir_hint(state).is_some_and(|dir| is_team_storage_path(&dir, &root))
+    resolve_session_root(state, identity, profile_id, session_id)
+        .is_some_and(|root| is_team_path(state, &root))
 }
 
 pub fn deny_personal_session_http(
@@ -158,16 +205,13 @@ pub fn deny_personal_session_http(
     identity: Option<&AuthIdentity>,
     session_id: &str,
 ) -> Option<Response> {
-    if is_team_session(state, identity, None, &SessionKey(session_id.to_owned())) {
-        return Some(
-            (
-                StatusCode::FORBIDDEN,
-                axum::Json(json!({"error":"shared team sessions require team workspace routes"})),
-            )
-                .into_response(),
-        );
-    }
-    None
+    is_team_session(state, identity, None, &SessionKey(session_id.to_owned())).then(|| {
+        (
+            StatusCode::FORBIDDEN,
+            axum::Json(json!({"error":"shared team sessions require team workspace routes"})),
+        )
+            .into_response()
+    })
 }
 
 pub fn allow_http_file(
@@ -178,12 +222,7 @@ pub fn allow_http_file(
 ) -> bool {
     // Personal HTTP file routes must never serve or mutate shared team storage;
     // team workspace files go exclusively through `/api/team/*` and `team/workspace/file/*`.
-    let in_team = state
-        .team_workspaces
-        .as_ref()
-        .is_some_and(|t| t.store().workspace_for_path(path).is_some())
-        || data_dir_hint(state).is_some_and(|dir| is_team_storage_path(&dir, path));
-    !in_team
+    !is_team_path(state, path)
 }
 
 pub fn authorize_path(
@@ -200,10 +239,7 @@ pub fn authorize_path(
             .map(Some);
     }
     if data_dir_hint(state).is_some_and(|dir| is_team_storage_path(&dir, path)) {
-        return Err(
-            RpcError::permission_denied("team workspaces are not enabled")
-                .with_data(json!({ "kind": "team_disabled" })),
-        );
+        return Err(team_disabled_err());
     }
     Ok(None)
 }
@@ -328,12 +364,7 @@ fn verify_no_symlink_ancestors(root: &Path, rel: &Path) -> Result<(), RpcError> 
 
 fn list_dir_entries(root: &Path, rel: &Path) -> Result<Vec<Value>, RpcError> {
     verify_no_symlink_ancestors(root, rel)?;
-    let dir = if rel.as_os_str().is_empty() {
-        root.to_path_buf()
-    } else {
-        root.join(rel)
-    };
-    let canonical = std::fs::canonicalize(&dir)
+    let canonical = std::fs::canonicalize(join_rel(root, rel))
         .map_err(|_| RpcError::invalid_request("directory not found"))?;
     if !canonical.starts_with(root) {
         return Err(RpcError::permission_denied("path escapes workspace root"));
@@ -344,18 +375,11 @@ fn list_dir_entries(root: &Path, rel: &Path) -> Result<Vec<Value>, RpcError> {
     {
         let Ok(entry) = entry else { continue };
         let name = entry.file_name();
-        if name == ".octos" || name.to_string_lossy().starts_with(".team-tmp-") {
+        if is_hidden_entry(&name) || entry.file_type().is_ok_and(|ft| ft.is_symlink()) {
             continue;
         }
         let Ok(meta) = entry.metadata() else { continue };
-        if entry.file_type().is_ok_and(|ft| ft.is_symlink()) {
-            continue;
-        }
-        let item_rel = if rel.as_os_str().is_empty() {
-            PathBuf::from(&name)
-        } else {
-            rel.join(&name)
-        };
+        let item_rel = join_rel(rel, Path::new(&name));
         entries.push(json!({
             "path": item_rel.to_string_lossy(),
             "kind": if meta.is_dir() { "dir" } else { "file" },
@@ -373,12 +397,7 @@ fn search_workspace_files(workspace_id: &str, root: &Path, needle: &str, hits: &
         if hits.len() >= MAX_SEARCH_HITS || visited >= MAX_SEARCH_FILES {
             break;
         }
-        let dir = if rel.as_os_str().is_empty() {
-            root.to_path_buf()
-        } else {
-            root.join(&rel)
-        };
-        let Ok(rd) = std::fs::read_dir(&dir) else {
+        let Ok(rd) = std::fs::read_dir(join_rel(root, &rel)) else {
             continue;
         };
         for entry in rd.flatten() {
@@ -386,18 +405,14 @@ fn search_workspace_files(workspace_id: &str, root: &Path, needle: &str, hits: &
                 break;
             }
             let name = entry.file_name();
-            if name == ".octos" || name.to_string_lossy().starts_with(".team-tmp-") {
+            if is_hidden_entry(&name) {
                 continue;
             }
             let Ok(ft) = entry.file_type() else { continue };
             if ft.is_symlink() {
                 continue;
             }
-            let child_rel = if rel.as_os_str().is_empty() {
-                PathBuf::from(&name)
-            } else {
-                rel.join(&name)
-            };
+            let child_rel = join_rel(&rel, Path::new(&name));
             if ft.is_dir() {
                 stack.push(child_rel);
                 continue;
@@ -411,23 +426,26 @@ fn search_workspace_files(workspace_id: &str, root: &Path, needle: &str, hits: &
                 hits.push(json!({ "workspace_id": workspace_id, "path": rel_str }));
                 continue;
             }
-            let Ok(meta) = entry.metadata() else { continue };
-            if meta.len() > MAX_SEARCH_FILE_BYTES {
+            if !entry
+                .metadata()
+                .is_ok_and(|m| m.len() <= MAX_SEARCH_FILE_BYTES)
+            {
                 continue;
             }
             if let Ok(bytes) = serve_preview_no_follow_blocking(root, &root.join(&child_rel))
                 && let Ok(text) = std::str::from_utf8(&bytes)
             {
-                for (idx, line) in text.lines().enumerate() {
-                    if line.to_ascii_lowercase().contains(needle) {
-                        hits.push(json!({
-                            "workspace_id": workspace_id,
-                            "path": rel_str,
-                            "line": idx + 1,
-                            "snippet": line.chars().take(160).collect::<String>(),
-                        }));
-                        break;
-                    }
+                if let Some((idx, line)) = text
+                    .lines()
+                    .enumerate()
+                    .find(|(_, l)| l.to_ascii_lowercase().contains(needle))
+                {
+                    hits.push(json!({
+                        "workspace_id": workspace_id,
+                        "path": rel_str,
+                        "line": idx + 1,
+                        "snippet": line.chars().take(160).collect::<String>(),
+                    }));
                 }
             }
         }
@@ -458,10 +476,7 @@ pub async fn rpc(
     request: &RpcRequest<Value>,
 ) -> Result<Value, RpcError> {
     let Some(team) = state.team_workspaces.as_ref().filter(|_| enabled_on_conn) else {
-        return Err(
-            RpcError::permission_denied("team workspaces are not enabled")
-                .with_data(json!({ "kind": "team_disabled" })),
-        );
+        return Err(team_disabled_err());
     };
     let p: ScopeRpcParams = if request.params.is_null() {
         ScopeRpcParams::default()
@@ -515,13 +530,15 @@ pub async fn rpc(
             let content = String::from_utf8(bytes)
                 .map_err(|_| RpcError::invalid_request("file is not UTF-8; use download"))?;
             let rel_str = rel.to_string_lossy().into_owned();
-            team.audit(TeamAuditInput::allowed(
+            audit_team_file(
+                team,
                 &user.id,
-                Some(&grant.membership_id),
-                Some(&ws_id),
+                &grant.membership_id,
+                &ws_id,
                 "file.read",
-                Some(&rel_str),
-            ));
+                &rel_str,
+                None,
+            );
             Ok(json!({ "workspace_id": ws_id, "path": rel_str, "content": content }))
         }
         "team/workspace/file/write" => {
@@ -542,6 +559,7 @@ pub async fn rpc(
             let tmp = canonical_parent.join(format!(".team-tmp-{}", Uuid::new_v4().simple()));
             std::fs::write(&tmp, content.as_bytes())
                 .map_err(|e| RpcError::internal_error(e.to_string()))?;
+            let rel_str = rel.to_string_lossy().into_owned();
             // Commit-time re-check: refuse commit if account was deleted or member was downgraded/removed mid-write.
             let still_valid = TeamRuntime::resolve_named_user(state, identity).is_ok()
                 && team
@@ -562,14 +580,15 @@ pub async fn rpc(
                     .is_some();
             if !still_valid {
                 let _ = std::fs::remove_file(&tmp);
-                team.audit(TeamAuditInput::denied(
+                audit_team_file(
+                    team,
                     &user.id,
-                    Some(&grant.membership_id),
-                    Some(&ws_id),
+                    &grant.membership_id,
+                    &ws_id,
                     "file.write",
-                    Some(&rel.to_string_lossy()),
-                    "team_access_revoked",
-                ));
+                    &rel_str,
+                    Some("team_access_revoked"),
+                );
                 return Err(
                     RpcError::permission_denied("team write grant revoked before commit")
                         .with_data(json!({ "kind": "team_access_revoked" })),
@@ -579,14 +598,15 @@ pub async fn rpc(
                 let _ = std::fs::remove_file(&tmp);
                 RpcError::internal_error(e.to_string())
             })?;
-            let rel_str = rel.to_string_lossy().into_owned();
-            team.audit(TeamAuditInput::allowed(
+            audit_team_file(
+                team,
                 &user.id,
-                Some(&grant.membership_id),
-                Some(&ws_id),
+                &grant.membership_id,
+                &ws_id,
                 "file.write",
-                Some(&rel_str),
-            ));
+                &rel_str,
+                None,
+            );
             Ok(json!({ "workspace_id": ws_id, "path": rel_str, "bytes": content.len() }))
         }
         "team/workspace/preview/sign" => {
@@ -637,13 +657,15 @@ pub async fn rpc(
                     expires_at_utc: exp_utc,
                 },
             );
-            team.audit(TeamAuditInput::allowed(
+            audit_team_file(
+                team,
                 &user.id,
-                Some(&grant.membership_id),
-                Some(&ws_id),
+                &grant.membership_id,
+                &ws_id,
                 "preview.sign",
-                Some(&rel_str),
-            ));
+                &rel_str,
+                None,
+            );
             Ok(json!({
                 "token": token,
                 "preview_url": format!("/api/team/preview/{token}"),
@@ -719,26 +741,29 @@ async fn serve_team_file(state: Arc<AppState>, token: String, attachment: bool) 
         if let Ok(mut map) = team.file_tokens.lock() {
             map.remove(&token);
         }
-        team.audit(TeamAuditInput::denied(
+        audit_team_file(
+            team,
             &user.id,
-            Some(&entry.membership_id),
-            Some(&entry.workspace_id),
+            &entry.membership_id,
+            &entry.workspace_id,
             action_name,
-            Some(&entry.rel_path),
-            "team_access_revoked",
-        ));
+            &entry.rel_path,
+            Some("team_access_revoked"),
+        );
         return StatusCode::FORBIDDEN.into_response();
     };
     let Ok(rel) = safe_relative_path(&entry.rel_path, false) else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    team.audit(TeamAuditInput::allowed(
+    audit_team_file(
+        team,
         &user.id,
-        Some(&grant.membership_id),
-        Some(&entry.workspace_id),
+        &grant.membership_id,
+        &entry.workspace_id,
         action_name,
-        Some(&entry.rel_path),
-    ));
+        &entry.rel_path,
+        None,
+    );
     if !attachment {
         let mut resp = super::handlers::serve_preview_file(
             &grant.workspace_root,
@@ -757,26 +782,15 @@ async fn serve_team_file(state: Arc<AppState>, token: String, attachment: bool) 
         return StatusCode::NOT_FOUND.into_response();
     };
     let mut resp = (StatusCode::OK, bytes).into_response();
-    resp.headers_mut().insert(
-        header::CONTENT_TYPE,
-        HeaderValue::from_static(guess_content_type(&rel)),
-    );
-    resp.headers_mut().insert(
-        header::CONTENT_SECURITY_POLICY,
-        HeaderValue::from_static("sandbox"),
-    );
-    resp.headers_mut().insert(
-        header::REFERRER_POLICY,
-        HeaderValue::from_static("no-referrer"),
-    );
-    resp.headers_mut().insert(
-        header::CACHE_CONTROL,
-        HeaderValue::from_static("private, no-store"),
-    );
-    resp.headers_mut().insert(
-        header::X_CONTENT_TYPE_OPTIONS,
-        HeaderValue::from_static("nosniff"),
-    );
+    for (k, v) in [
+        (header::CONTENT_TYPE, guess_content_type(&rel)),
+        (header::CONTENT_SECURITY_POLICY, "sandbox"),
+        (header::REFERRER_POLICY, "no-referrer"),
+        (header::CACHE_CONTROL, "private, no-store"),
+        (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+    ] {
+        resp.headers_mut().insert(k, HeaderValue::from_static(v));
+    }
     let name: String = rel
         .file_name()
         .map(|n| {

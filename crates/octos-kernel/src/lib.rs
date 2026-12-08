@@ -86,7 +86,8 @@ pub struct Turn<'a> {
     pub assistant: &'a Message,
     pub stop: StopReason,
     pub tool_results: &'a [Message],
-    /// Tokens used by this turn's model call.
+    /// Tokens used by this turn's model call, plus the summary call when the
+    /// session was compacted before it.
     pub usage: &'a TokenUsage,
     pub session: &'a [Message],
 }

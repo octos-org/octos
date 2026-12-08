@@ -37,6 +37,23 @@ const MAX_OUTPUT_CHARS: usize = 50_000;
 
 use super::ssrf::check_ssrf;
 
+const PAUSED_FOR_HUMAN_MSG: &str =
+    "Session browser is paused for owner handoff; wait for the owner to resume";
+
+#[cfg(unix)]
+fn restrict_dir_mode(dir: &std::path::Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+}
+
+#[cfg(not(unix))]
+fn restrict_dir_mode(_dir: &std::path::Path) {}
+
+fn ok_truncated(mut text: String) -> ToolResult {
+    octos_core::truncate_utf8(&mut text, MAX_OUTPUT_CHARS, "\n\n... (truncated)");
+    ToolResult::ok(text)
+}
+
 // --- Browser session ---
 
 enum ProfileDir {
@@ -72,11 +89,7 @@ impl BrowserSession {
             Some(dir) => {
                 std::fs::create_dir_all(&dir)
                     .wrap_err("failed to create persistent dir for Chrome")?;
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
-                }
+                restrict_dir_mode(&dir);
                 for lock in ["SingletonLock", "SingletonCookie", "SingletonSocket"] {
                     let _ = std::fs::remove_file(dir.join(lock));
                 }
@@ -238,12 +251,7 @@ pub struct BrowserTool {
 
 impl BrowserTool {
     pub fn new() -> Self {
-        Self {
-            managed: None,
-            session: Arc::new(Mutex::new(None)),
-            action_timeout: DEFAULT_ACTION_TIMEOUT,
-            config: None,
-        }
+        Self::with_timeout(DEFAULT_ACTION_TIMEOUT)
     }
 
     /// Create a browser tool with a custom per-action timeout.
@@ -383,15 +391,11 @@ impl Tool for BrowserTool {
         if input.action == "close" {
             if let Some(browser) = &self.managed {
                 if browser.is_paused_for_human() {
-                    return Ok(failed_action(
-                        "Session browser is paused for owner handoff; wait for the owner to resume",
-                    ));
+                    return Ok(failed_action(PAUSED_FOR_HUMAN_MSG));
                 }
                 let _action = browser.action.lock().await;
                 if browser.is_paused_for_human() {
-                    return Ok(failed_action(
-                        "Session browser is paused for owner handoff; wait for the owner to resume",
-                    ));
+                    return Ok(failed_action(PAUSED_FOR_HUMAN_MSG));
                 }
                 browser.stop(None, None).await;
             } else if let Some(session) = self.session.lock().await.take() {
@@ -402,17 +406,11 @@ impl Tool for BrowserTool {
 
         // Validate navigate parameters BEFORE launching Chrome (avoid expensive startup for bad URLs)
         if input.action == "navigate" {
-            let url = match &input.url {
-                Some(u) => u,
-                None => {
-                    return Ok(ToolResult::fail("'url' parameter is required for navigate"));
-                }
+            let Some(url) = &input.url else {
+                return Ok(failed_action("'url' parameter is required for navigate"));
             };
-            let parsed_url = match reqwest::Url::parse(url) {
-                Ok(u) => u,
-                Err(_) => {
-                    return Ok(ToolResult::fail("Invalid URL"));
-                }
+            let Ok(parsed_url) = reqwest::Url::parse(url) else {
+                return Ok(failed_action("Invalid URL"));
             };
             let scheme = parsed_url.scheme();
             if scheme != "http" && scheme != "https" {
@@ -427,28 +425,24 @@ impl Tool for BrowserTool {
             if !skip_ssrf && let Some(msg) = check_ssrf(url).await {
                 return Ok(ToolResult::fail(msg));
             }
+            if let Some(browser) = &self.managed
+                && !browser.config.allows(url)
+            {
+                return Ok(failed_action(
+                    "Navigation is outside the configured browser origins",
+                ));
+            }
             // Per-hop redirects (HTTP 30x, <meta refresh>, JS location=) and
             // subresources are also checked via CDP Fetch.enable in `nav_filter`.
         }
 
-        if let Some(browser) = &self.managed
-            && input.action == "navigate"
-            && !input
-                .url
-                .as_deref()
-                .is_some_and(|url| browser.config.allows(url))
-        {
-            return Ok(failed_action(
-                "Navigation is outside the configured browser origins",
-            ));
-        }
-
         // Resolve timeout from config, falling back to constructor value
         let timeout = match &self.config {
-            Some(c) => {
-                let secs = c.get_u64("browser", "action_timeout_secs").await;
-                secs.map(Duration::from_secs).unwrap_or(self.action_timeout)
-            }
+            Some(c) => c
+                .get_u64("browser", "action_timeout_secs")
+                .await
+                .map(Duration::from_secs)
+                .unwrap_or(self.action_timeout),
             None => self.action_timeout,
         };
         // Wrap the entire session-holding section with a timeout to prevent
@@ -479,9 +473,7 @@ impl Tool for BrowserTool {
                 .await;
             }
             if browser.is_paused_for_human() {
-                return Ok(failed_action(
-                    "Session browser is paused for owner handoff; wait for the owner to resume",
-                ));
+                return Ok(failed_action(PAUSED_FOR_HUMAN_MSG));
             }
             if browser.config.effects_enabled && input.action == "evaluate" {
                 return Ok(failed_action(
@@ -501,9 +493,7 @@ impl Tool for BrowserTool {
             }
             let _action = browser.action.lock().await;
             if browser.is_paused_for_human() {
-                return Ok(failed_action(
-                    "Session browser is paused for owner handoff; wait for the owner to resume",
-                ));
+                return Ok(failed_action(PAUSED_FOR_HUMAN_MSG));
             }
             if input.action == "click" {
                 let Some(sel) = input.selector.as_deref() else {
@@ -655,28 +645,18 @@ impl BrowserTool {
                 }
             }
             "get_text" => match page.evaluate("document.body.innerText").await {
-                Ok(result) => {
-                    let mut text = result.into_value::<String>().unwrap_or_default();
-                    octos_core::truncate_utf8(&mut text, MAX_OUTPUT_CHARS, "\n\n... (truncated)");
-                    Ok(ToolResult::ok(text))
-                }
+                Ok(result) => Ok(ok_truncated(
+                    result.into_value::<String>().unwrap_or_default(),
+                )),
                 Err(e) => Ok(ToolResult::fail(format!("Failed to get text: {e}"))),
             },
             "get_html" => match page.content().await {
-                Ok(mut html) => {
-                    octos_core::truncate_utf8(&mut html, MAX_OUTPUT_CHARS, "\n\n... (truncated)");
-                    Ok(ToolResult::ok(html))
-                }
+                Ok(html) => Ok(ok_truncated(html)),
                 Err(e) => Ok(ToolResult::fail(format!("Failed to get HTML: {e}"))),
             },
             "click" => {
-                let selector = match &input.selector {
-                    Some(s) => s,
-                    None => {
-                        return Ok(ToolResult::fail(
-                            "'selector' parameter is required for click",
-                        ));
-                    }
+                let Some(selector) = input.selector.as_deref() else {
+                    return Ok(failed_action("'selector' parameter is required for click"));
                 };
                 match page.find_element(selector).await {
                     Ok(element) => match element.click().await {
@@ -689,19 +669,11 @@ impl BrowserTool {
                 }
             }
             "type" => {
-                let selector = match &input.selector {
-                    Some(s) => s,
-                    None => {
-                        return Ok(ToolResult::fail(
-                            "'selector' parameter is required for type",
-                        ));
-                    }
+                let Some(selector) = input.selector.as_deref() else {
+                    return Ok(failed_action("'selector' parameter is required for type"));
                 };
-                let text = match &input.text {
-                    Some(t) => t,
-                    None => {
-                        return Ok(ToolResult::fail("'text' parameter is required for type"));
-                    }
+                let Some(text) = input.text.as_deref() else {
+                    return Ok(failed_action("'text' parameter is required for type"));
                 };
                 match page.find_element(selector).await {
                     Ok(element) => {
@@ -731,27 +703,18 @@ impl BrowserTool {
                             })
                             .ok()
                             .flatten();
+                        let mut builder = tempfile::Builder::new();
+                        builder.prefix("octos-screenshot-").suffix(".png");
                         let tmp = if let Some(dir) = screenshot_dir {
                             tokio::fs::create_dir_all(&dir)
                                 .await
                                 .wrap_err("failed to create session screenshot directory")?;
-                            #[cfg(unix)]
-                            {
-                                use std::os::unix::fs::PermissionsExt;
-                                let _ = std::fs::set_permissions(
-                                    &dir,
-                                    std::fs::Permissions::from_mode(0o700),
-                                );
-                            }
-                            tempfile::Builder::new()
-                                .prefix("octos-screenshot-")
-                                .suffix(".png")
+                            restrict_dir_mode(&dir);
+                            builder
                                 .tempfile_in(&dir)
                                 .wrap_err("failed to create session screenshot file")?
                         } else {
-                            tempfile::Builder::new()
-                                .prefix("octos-screenshot-")
-                                .suffix(".png")
+                            builder
                                 .tempfile()
                                 .wrap_err("failed to create screenshot temp file")?
                         };
@@ -771,60 +734,46 @@ impl BrowserTool {
                 }
             }
             "evaluate" => {
-                let expr = match &input.expression {
-                    Some(e) => e,
-                    None => {
-                        return Ok(ToolResult::fail(
-                            "'expression' parameter is required for evaluate",
-                        ));
-                    }
+                let Some(expr) = input.expression.as_deref() else {
+                    return Ok(failed_action(
+                        "'expression' parameter is required for evaluate",
+                    ));
                 };
-                match page.evaluate(expr.as_str()).await {
+                match page.evaluate(expr).await {
                     Ok(result) => {
-                        let mut output = match result.value() {
+                        let output = match result.value() {
                             Some(Value::String(s)) => s.clone(),
                             Some(v) => v.to_string(),
                             None => "undefined".to_string(),
                         };
-                        octos_core::truncate_utf8(
-                            &mut output,
-                            MAX_OUTPUT_CHARS,
-                            "\n\n... (truncated)",
-                        );
-                        Ok(ToolResult::ok(output))
+                        Ok(ok_truncated(output))
                     }
                     Err(e) => Ok(ToolResult::fail(format!("JavaScript error: {e}"))),
                 }
             }
             "find_elements" => {
-                let selector = match &input.selector {
-                    Some(s) => s,
-                    None => {
-                        return Ok(ToolResult::fail(
-                            "'selector' parameter is required for find_elements",
-                        ));
-                    }
+                let Some(selector) = input.selector.as_deref() else {
+                    return Ok(failed_action(
+                        "'selector' parameter is required for find_elements",
+                    ));
                 };
                 match page.find_elements(selector).await {
                     Ok(elements) => {
                         let count = elements.len();
                         let mut summaries = Vec::new();
                         for (i, el) in elements.iter().take(50).enumerate() {
-                            let text = el.inner_text().await.ok().flatten().unwrap_or_default();
-                            let truncated = truncate_browser_element_text(text);
-                            summaries.push(format!("[{i}] {truncated}"));
+                            let mut text = el.inner_text().await.ok().flatten().unwrap_or_default();
+                            octos_core::truncate_utf8(&mut text, 200, "...");
+                            summaries.push(format!("[{i}] {text}"));
                         }
-                        let mut output = format!("Found {count} elements matching '{selector}':\n");
-                        output.push_str(&summaries.join("\n"));
+                        let mut output = format!(
+                            "Found {count} elements matching '{selector}':\n{}",
+                            summaries.join("\n")
+                        );
                         if count > 50 {
                             output.push_str(&format!("\n... and {} more", count - 50));
                         }
-                        octos_core::truncate_utf8(
-                            &mut output,
-                            MAX_OUTPUT_CHARS,
-                            "\n\n... (truncated)",
-                        );
-                        Ok(ToolResult::ok(output))
+                        Ok(ok_truncated(output))
                     }
                     Err(e) => Ok(ToolResult::fail(format!("Find elements failed: {e}"))),
                 }
@@ -839,20 +788,19 @@ impl BrowserTool {
                 "#;
                 match page.evaluate(js).await {
                     Ok(result) => {
-                        let mut output = match result.value() {
+                        let output = match result.value() {
                             Some(Value::Array(links)) => {
-                                let mut lines = Vec::new();
-                                lines.push(format!("Found {} links:", links.len()));
+                                let mut lines = vec![format!("Found {} links:", links.len())];
                                 for link in links.iter().take(200) {
                                     let href =
-                                        link.get("href").and_then(|v| v.as_str()).unwrap_or("");
+                                        link.get("href").and_then(Value::as_str).unwrap_or("");
                                     let text =
-                                        link.get("text").and_then(|v| v.as_str()).unwrap_or("");
-                                    if text.is_empty() {
-                                        lines.push(format!("  - {href}"));
+                                        link.get("text").and_then(Value::as_str).unwrap_or("");
+                                    lines.push(if text.is_empty() {
+                                        format!("  - {href}")
                                     } else {
-                                        lines.push(format!("  - [{text}]({href})"));
-                                    }
+                                        format!("  - [{text}]({href})")
+                                    });
                                 }
                                 if links.len() > 200 {
                                     lines.push(format!("  ... and {} more", links.len() - 200));
@@ -861,12 +809,7 @@ impl BrowserTool {
                             }
                             _ => "No links found".to_string(),
                         };
-                        octos_core::truncate_utf8(
-                            &mut output,
-                            MAX_OUTPUT_CHARS,
-                            "\n\n... (truncated)",
-                        );
-                        Ok(ToolResult::ok(output))
+                        Ok(ok_truncated(output))
                     }
                     Err(e) => Ok(ToolResult::fail(format!("Get links failed: {e}"))),
                 }
@@ -875,9 +818,4 @@ impl BrowserTool {
             _ => unreachable!(),
         }
     }
-}
-
-fn truncate_browser_element_text(mut text: String) -> String {
-    octos_core::truncate_utf8(&mut text, 200, "...");
-    text
 }

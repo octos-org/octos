@@ -369,37 +369,48 @@ fn classify_failure(raw: &str) -> Option<&'static str> {
     // note about "not recognized" ordering below matters: this arm runs
     // FIRST because a denial often cascades into secondary errors that
     // would otherwise match the later arms.
-    if raw.contains("Operation not permitted")
-        || raw.contains("Permission denied")
-        || raw.contains("Read-only file system")
-    {
-        return Some(
+    const RULES: &[(&[&str], &str)] = &[
+        (
+            &[
+                "Operation not permitted",
+                "Permission denied",
+                "Read-only file system",
+            ],
             "the environment denied a file access (on a sandboxed run this is usually the \
              sandbox — on macOS, toolchain caches like ~/.rustup and ~/.cargo need \
              `sandbox.allow_toolchains`), not a defect in the project's code",
-        );
-    }
-    if raw.contains("could not find `Cargo.toml`")
-        || raw.contains("no `tsconfig.json`")
-        || raw.contains("go.mod file not found")
-    {
-        return Some("the checker found no project manifest here — likely the wrong directory");
-    }
-    if raw.contains("command not found")
-        || raw.contains("No such file or directory")
-        || raw.contains("not recognized as an internal or external command")
-    {
-        return Some("the checker binary or toolchain itself is missing from this environment");
-    }
-    if raw.contains("failed to download")
-        || raw.contains("Connection refused")
-        || raw.contains("could not resolve host")
-        || raw.contains("network failure")
-        || raw.contains("failed to fetch")
-    {
-        return Some("the registry/network is unreachable, not a defect in the project's code");
-    }
-    None
+        ),
+        (
+            &[
+                "could not find `Cargo.toml`",
+                "no `tsconfig.json`",
+                "go.mod file not found",
+            ],
+            "the checker found no project manifest here — likely the wrong directory",
+        ),
+        (
+            &[
+                "command not found",
+                "No such file or directory",
+                "not recognized as an internal or external command",
+            ],
+            "the checker binary or toolchain itself is missing from this environment",
+        ),
+        (
+            &[
+                "failed to download",
+                "Connection refused",
+                "could not resolve host",
+                "network failure",
+                "failed to fetch",
+            ],
+            "the registry/network is unreachable, not a defect in the project's code",
+        ),
+    ];
+    RULES
+        .iter()
+        .find(|(needles, _)| needles.iter().any(|needle| raw.contains(needle)))
+        .map(|(_, hint)| *hint)
 }
 
 /// Render the compact report: header with counts, up to [`MAX_DIAGNOSTICS`]
@@ -551,22 +562,20 @@ impl Tool for CheckTool {
         // Resolve the optional scoping path inside the workspace fence.
         let scope_dir = match args.path.as_deref() {
             Some(path) => match super::resolve_path(&self.working_dir, path) {
-                Ok(resolved) => {
-                    if !resolved.is_dir() {
-                        return Ok(fail(format!(
-                            "check error: '{path}' is not a directory (pass a directory to scope the check, or omit 'path' for the workspace root)"
-                        )));
-                    }
-                    resolved
+                Ok(resolved) if resolved.is_dir() => resolved,
+                Ok(_) => {
+                    return Ok(ToolResult::fail(format!(
+                        "check error: '{path}' is not a directory (pass a directory to scope the check, or omit 'path' for the workspace root)"
+                    )));
                 }
-                Err(e) => return Ok(fail(format!("check error: {e}"))),
+                Err(e) => return Ok(ToolResult::fail(format!("check error: {e}"))),
             },
             None => self.working_dir.clone(),
         };
 
         // Detect the project type from marker files at the scoped root.
         let Some(kind) = detect_project(&scope_dir) else {
-            return Ok(ok(format!(
+            return Ok(ToolResult::ok(format!(
                 "no supported project detected at {} (looked for Cargo.toml, tsconfig.json, go.mod)",
                 scope_dir.display()
             )));
@@ -575,7 +584,7 @@ impl Tool for CheckTool {
         // Missing checker binary is a VALID answer, not a tool failure.
         let binary_name = kind.checker_binary();
         let Some(binary) = (self.resolve_binary)(binary_name, &scope_dir) else {
-            return Ok(ok(format!(
+            return Ok(ToolResult::ok(format!(
                 "checker not installed: {binary_name} (needed for `{}`); static check skipped",
                 kind.label()
             )));
@@ -598,14 +607,14 @@ impl Tool for CheckTool {
         let mut cmd = match real_sandbox {
             Some(sandbox) => {
                 if cfg!(windows) || sandbox.is_docker() {
-                    return Ok(ok(format!(
+                    return Ok(ToolResult::ok(format!(
                         "check skipped: `{}` is not supported under the active sandbox backend \
                          (Windows/Docker); run the checker via the shell tool instead",
                         kind.label()
                     )));
                 }
                 let Some(binary_str) = binary.to_str() else {
-                    return Ok(fail(format!(
+                    return Ok(ToolResult::fail(format!(
                         "check error: checker path is not valid UTF-8: {}",
                         binary.display()
                     )));
@@ -615,7 +624,7 @@ impl Tool for CheckTool {
                 ) {
                     Ok(quoted) => quoted,
                     Err(_) => {
-                        return Ok(fail(format!(
+                        return Ok(ToolResult::fail(format!(
                             "check error: checker path contains a NUL byte: {}",
                             binary.display()
                         )));
@@ -645,7 +654,7 @@ impl Tool for CheckTool {
         let child = match cmd.spawn() {
             Ok(child) => child,
             Err(e) => {
-                return Ok(fail(format!(
+                return Ok(ToolResult::fail(format!(
                     "failed to run {} ({}): {e}",
                     kind.label(),
                     binary.display()
@@ -657,11 +666,18 @@ impl Tool for CheckTool {
         let output = match timeout(self.timeout, child.wait_with_output()).await {
             Ok(Ok(output)) => output,
             Ok(Err(e)) => {
-                return Ok(fail(format!("failed to run {}: {e}", kind.label())));
+                return Ok(ToolResult::fail(format!(
+                    "failed to run {}: {e}",
+                    kind.label()
+                )));
             }
             Err(_) => {
-                kill_by_pid(child_pid).await;
-                return Ok(fail(format!(
+                // `wait_with_output` consumed the child, so kill by PID. The
+                // checker runs in its own process group, so the group signal
+                // reaches cargo's rustc/linker grandchildren and tsc workers
+                // (graceful SIGTERM first lets cargo release the build lock).
+                super::shell::terminate_process_tree(child_pid).await;
+                return Ok(ToolResult::fail(format!(
                     "{} timed out after {}s",
                     kind.label(),
                     self.timeout.as_secs()
@@ -685,25 +701,18 @@ impl Tool for CheckTool {
             stderr.as_ref()
         };
         let raw_tail = tail_chars(raw, RAW_TAIL_CHARS);
-
-        let report = render_report(kind.label(), &diags, output.status.code(), Some(raw_tail));
         // The check RAN and produced an answer — diagnostics (or a raw
         // failure tail) are the payload, not a tool failure. `success:
         // false` is reserved for infrastructure errors (bad args, spawn
         // failure, timeout) so an M8.8 serial batch is not cascaded-
         // cancelled just because the project has pre-existing warnings.
-        Ok(ok(report))
+        Ok(ToolResult::ok(render_report(
+            kind.label(),
+            &diags,
+            output.status.code(),
+            Some(raw_tail),
+        )))
     }
-}
-
-/// Successful tool result (the check produced an answer).
-fn ok(output: String) -> ToolResult {
-    ToolResult::ok(output)
-}
-
-/// Failed tool result (infrastructure error: args/spawn/timeout).
-fn fail(output: String) -> ToolResult {
-    ToolResult::fail(output)
 }
 
 /// Last `max_chars` characters of `text` (UTF-8 safe).
@@ -717,58 +726,4 @@ fn tail_chars(text: &str, max_chars: usize) -> &str {
         .nth(count - max_chars)
         .unwrap_or((0, ' '));
     &text[cut..]
-}
-
-/// Kill a timed-out checker by PID — `wait_with_output` consumed the
-/// [`tokio::process::Child`], so PID-based kill is the only handle left.
-///
-/// The child was spawned in its own process group (`process_group(0)`), so
-/// the negative-PID signals reach the WHOLE tree (cargo's rustc/linker
-/// grandchildren, tsc workers). SIGTERM to the group + direct PID first
-/// (graceful — lets cargo release the build lock), 500ms grace, then
-/// SIGKILL gated on a liveness probe of the GROUP (not just the leader:
-/// on Linux `dash` exits to SIGTERM immediately, and a leader-only probe
-/// skipped the escalation while orphaned grandchildren lived on — #1781
-/// CI). Negative PIDs are passed after `--`: GNU/procps `kill` otherwise
-/// parses `-<pid>` as an option and the group signal is silently never
-/// delivered (macOS accepted it, Linux did not).
-async fn kill_by_pid(pid: Option<u32>) {
-    let Some(pid) = pid else { return };
-    #[cfg(unix)]
-    {
-        use std::process::Command as StdCommand;
-        let group = format!("-{pid}");
-        let _ = StdCommand::new("kill").args(["-15", "--", &group]).status();
-        let _ = StdCommand::new("kill")
-            .args(["-15", &pid.to_string()])
-            .status();
-
-        tokio::time::sleep(Duration::from_millis(500)).await;
-
-        // `kill -0 -- -pgid` succeeds while ANY member of the group is
-        // alive, and cannot hit a recycled group while a member remains.
-        let group_alive = StdCommand::new("kill")
-            .args(["-0", "--", &group])
-            .status()
-            .is_ok_and(|s| s.success());
-        if group_alive {
-            let _ = StdCommand::new("kill").args(["-9", "--", &group]).status();
-        }
-        let leader_alive = StdCommand::new("kill")
-            .args(["-0", &pid.to_string()])
-            .status()
-            .is_ok_and(|s| s.success());
-        if leader_alive {
-            let _ = StdCommand::new("kill")
-                .args(["-9", &pid.to_string()])
-                .status();
-        }
-    }
-    #[cfg(windows)]
-    {
-        use std::process::Command as StdCommand;
-        let _ = StdCommand::new("taskkill")
-            .args(["/F", "/T", "/PID", &pid.to_string()])
-            .status();
-    }
 }

@@ -141,25 +141,27 @@ pub(crate) fn should_forward_env_name_strict(name: &str, allowlist: &EnvAllowlis
     false
 }
 
+fn sanitize_command_env_with(cmd: &mut Command, allow: impl Fn(&str) -> bool) {
+    for (key, _) in std::env::vars_os() {
+        if key.to_str().is_some_and(|name| !allow(name)) {
+            cmd.env_remove(&key);
+        }
+    }
+    // Remove known code-injection variables even if they are not present in the
+    // current process environment. This also clears values set earlier on `cmd`.
+    for name in BLOCKED_ENV_VARS {
+        cmd.env_remove(name);
+    }
+    sanitize_git_config_group_env(cmd.as_std_mut());
+}
+
 /// Strict env sanitisation — see [`should_forward_env_name_strict`].
 ///
 /// Use this when the plugin's manifest declares a non-empty `env`
 /// allowlist. Strips every env var that isn't in the manifest list,
 /// runtime essentials, or the `OCTOS_*` harness namespace.
 pub(crate) fn sanitize_command_env_strict(cmd: &mut Command, allowlist: &EnvAllowlist) {
-    for (key, _) in std::env::vars_os() {
-        let Some(name) = key.to_str() else {
-            continue;
-        };
-        if !should_forward_env_name_strict(name, allowlist) {
-            cmd.env_remove(&key);
-        }
-    }
-
-    for name in BLOCKED_ENV_VARS {
-        cmd.env_remove(name);
-    }
-    sanitize_git_config_group_env(cmd.as_std_mut());
+    sanitize_command_env_with(cmd, |name| should_forward_env_name_strict(name, allowlist));
 }
 
 fn normalize_env_name(name: &str) -> String {
@@ -195,19 +197,5 @@ pub fn sanitize_default_subprocess_env(cmd: &mut Command) {
 }
 
 pub(crate) fn sanitize_command_env(cmd: &mut Command, allowlist: &EnvAllowlist) {
-    for (key, _) in std::env::vars_os() {
-        let Some(name) = key.to_str() else {
-            continue;
-        };
-        if !should_forward_env_name(name, allowlist) {
-            cmd.env_remove(&key);
-        }
-    }
-
-    // Remove known code-injection variables even if they are not present in the
-    // current process environment. This also clears values set earlier on `cmd`.
-    for name in BLOCKED_ENV_VARS {
-        cmd.env_remove(name);
-    }
-    sanitize_git_config_group_env(cmd.as_std_mut());
+    sanitize_command_env_with(cmd, |name| should_forward_env_name(name, allowlist));
 }

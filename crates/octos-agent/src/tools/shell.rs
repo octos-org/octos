@@ -141,6 +141,32 @@ impl ShellTool {
         self
     }
 
+    fn prepare_shell_cmd(
+        cmd: &mut tokio::process::Command,
+        command: &str,
+        effective_cwd: &Path,
+        slot: Option<&Path>,
+        ctx: &ToolContext,
+    ) {
+        apply_frontend_tool_env(cmd, effective_cwd);
+        apply_quarto_tool_env(cmd, command, effective_cwd);
+        apply_git_tool_env(cmd, command);
+        sanitize_command_env(cmd, &EnvAllowlist::empty());
+        apply_build_cache_env(cmd, slot);
+        apply_harness_event_sink_env(cmd, ctx);
+        // T-0241: put the child in its OWN process group so the terminate
+        // path (turn cancel AND the pre-existing timeout kill) can signal
+        // the whole tree — `kill -- -<pid>` requires the child to be a
+        // group leader; without `process_group(0)` the negative-PID signal
+        // silently missed backgrounded grandchildren. Sandboxed wraps
+        // (bwrap/landlock helper) keep the same group, so the signal still
+        // reaches every confined process; the Docker client forwards
+        // SIGTERM to the container (`docker run --rm` cleans up), and the
+        // SIGKILL fallback is documented as client-side only.
+        #[cfg(unix)]
+        cmd.process_group(0);
+    }
+
     /// Register background shell commands (a trailing `&` or an explicit
     /// `background: true` arg) as tracked tasks in the shared
     /// [`TaskSupervisor`] so they surface in `/ps` and the sub-agent dock.
@@ -251,16 +277,7 @@ impl ShellTool {
             }
         };
         cmd.stdin(Stdio::null()).stdout(stream()).stderr(stream());
-        apply_frontend_tool_env(&mut cmd, effective_cwd);
-        apply_quarto_tool_env(&mut cmd, &command, effective_cwd);
-        apply_git_tool_env(&mut cmd, &command);
-        sanitize_command_env(&mut cmd, &EnvAllowlist::empty());
-        apply_build_cache_env(&mut cmd, slot.as_deref());
-        apply_harness_event_sink_env(&mut cmd, ctx);
-        // Place background child in its own process group so cancelling or
-        // killing it can terminate its entire descendant tree cleanly.
-        #[cfg(unix)]
-        cmd.process_group(0);
+        Self::prepare_shell_cmd(&mut cmd, &command, effective_cwd, slot.as_deref(), ctx);
 
         let mut child = match cmd.spawn() {
             Ok(c) => c,
@@ -559,20 +576,13 @@ pub fn set_main_tree_sovereignty_provider(provider: Option<MainTreeSovereigntyPr
     *slot = provider;
 }
 
-/// The HEAD-moving target of a `git checkout` / `git switch` segment:
-/// `Some(Some(branch))` switches to / creates `branch`, `Some(None)` is a
-/// HEAD-moving form with no branch target we can name (treated as
-/// switching), and `None` is anything else (read-only, pathspec restore,
-/// non-checkout git). Reused segment tokenizer honours quotes/`;`/`&&`/`|`.
-fn git_head_move_target(segment: &[String], cwd: &Path) -> Option<Option<String>> {
+/// Index immediately after the `git` command token in a tokenized shell
+/// segment, skipping leading env assignments and invocation wrappers.
+fn git_args_start(segment: &[String]) -> Option<usize> {
     let mut i = 0;
-    // Walk to the `git` token, skipping env assignments and wrappers exactly
-    // like `segment_invokes_git`.
-    loop {
-        let token = segment.get(i)?;
+    while let Some(token) = segment.get(i) {
         if token_invokes_git(token) {
-            i += 1;
-            break;
+            return Some(i + 1);
         }
         if looks_like_env_assignment(token) {
             i += 1;
@@ -590,6 +600,16 @@ fn git_head_move_target(segment: &[String], cwd: &Path) -> Option<Option<String>
         }
         return None;
     }
+    None
+}
+
+/// The HEAD-moving target of a `git checkout` / `git switch` segment:
+/// `Some(Some(branch))` switches to / creates `branch`, `Some(None)` is a
+/// HEAD-moving form with no branch target we can name (treated as
+/// switching), and `None` is anything else (read-only, pathspec restore,
+/// non-checkout git). Reused segment tokenizer honours quotes/`;`/`&&`/`|`.
+fn git_head_move_target(segment: &[String], cwd: &Path) -> Option<Option<String>> {
+    let mut i = git_args_start(segment)?;
     // Skip git global options; `-C <path>` / `-c <kv>` consume a value.
     while let Some(token) = segment.get(i) {
         match token.as_str() {
@@ -767,27 +787,7 @@ fn push_shell_segment(segments: &mut Vec<Vec<String>>, segment: &mut Vec<String>
 }
 
 fn segment_invokes_git(segment: &[String]) -> bool {
-    let mut index = 0;
-    while let Some(token) = segment.get(index) {
-        if token_invokes_git(token) {
-            return true;
-        }
-        if looks_like_env_assignment(token) {
-            index += 1;
-            continue;
-        }
-        if is_git_invocation_wrapper(token) {
-            index += 1;
-            while segment.get(index).is_some_and(|wrapped| {
-                wrapped.starts_with('-') || looks_like_env_assignment(wrapped)
-            }) {
-                index += 1;
-            }
-            continue;
-        }
-        return false;
-    }
-    false
+    git_args_start(segment).is_some()
 }
 
 fn token_invokes_git(token: &str) -> bool {
@@ -1268,25 +1268,15 @@ impl Tool for ShellTool {
             )
         });
         cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
-        apply_frontend_tool_env(&mut cmd, effective_cwd);
-        apply_quarto_tool_env(&mut cmd, &input.command, effective_cwd);
-        apply_git_tool_env(&mut cmd, &input.command);
-        sanitize_command_env(&mut cmd, &EnvAllowlist::empty());
-        apply_build_cache_env(&mut cmd, slot.as_deref());
-        apply_harness_event_sink_env(&mut cmd, ctx);
+        Self::prepare_shell_cmd(
+            &mut cmd,
+            &input.command,
+            effective_cwd,
+            slot.as_deref(),
+            ctx,
+        );
 
         let capture = super::command_output::CommandOutput::new(effective_cwd)?;
-        // T-0241: put the child in its OWN process group so the terminate
-        // path (turn cancel AND the pre-existing timeout kill) can signal
-        // the whole tree — `kill -- -<pid>` requires the child to be a
-        // group leader; without `process_group(0)` the negative-PID signal
-        // silently missed backgrounded grandchildren. Sandboxed wraps
-        // (bwrap/landlock helper) keep the same group, so the signal still
-        // reaches every confined process; the Docker client forwards
-        // SIGTERM to the container (`docker run --rm` cleans up), and the
-        // SIGKILL fallback is documented as client-side only.
-        #[cfg(unix)]
-        cmd.process_group(0);
         let child = match cmd.spawn() {
             Ok(c) => c,
             Err(e) => {
@@ -1322,27 +1312,36 @@ impl Tool for ShellTool {
             }
             None => Some(timed.await),
         };
-        if result.is_none() {
-            capture.record_error("command cancelled by turn interrupt");
+        let render_limit = octos_core::tool_output_limit(self.name()).saturating_sub(2048);
+        let fail_captured = |err_msg: &str, prefix: String, suffix: &str| {
+            capture.record_error(err_msg);
             let mut view = capture.view(false);
-            return Ok(ToolResult {
-                output: format!(
-                    "Command cancelled: the turn was interrupted (Stop / turn/interrupt / work-secret revocation). The process group was terminated (SIGTERM, then SIGKILL after a grace period).\n{}",
-                    view.render(octos_core::tool_output_limit(self.name()).saturating_sub(2048))
-                ),
+            let rendered = view.render(render_limit);
+            let output = if suffix.is_empty() {
+                format!("{prefix}\n{rendered}")
+            } else {
+                format!("{prefix}\n{rendered}\n{suffix}{}", view.path.display())
+            };
+            Ok(ToolResult {
+                output,
                 success: false,
                 structured_metadata: Some(view.metadata()),
                 ..Default::default()
-            });
-        }
-        let result = result.unwrap_or_else(|| unreachable!("checked above"));
+            })
+        };
+        let Some(result) = result else {
+            return fail_captured(
+                "command cancelled by turn interrupt",
+                "Command cancelled: the turn was interrupted (Stop / turn/interrupt / work-secret revocation). The process group was terminated (SIGTERM, then SIGKILL after a grace period).".to_string(),
+                "",
+            );
+        };
 
         match result {
             Ok(Ok(output)) => {
                 let mut view = capture.view(false);
                 let exit_code = output.code().unwrap_or(-1);
-                let mut result_text =
-                    view.render(octos_core::tool_output_limit(self.name()).saturating_sub(2048));
+                let mut result_text = view.render(render_limit);
                 if result_text.is_empty() {
                     result_text = "(no output)".to_string();
                 }
@@ -1404,38 +1403,21 @@ impl Tool for ShellTool {
                     ..Default::default()
                 })
             }
-            Ok(Err(e)) => {
-                capture.record_error(&e);
-                let mut view = capture.view(false);
-                Ok(ToolResult {
-                    output: format!(
-                        "Failed to execute command: {e}\n{}",
-                        view.render(
-                            octos_core::tool_output_limit(self.name()).saturating_sub(2048)
-                        )
-                    ),
-                    success: false,
-                    structured_metadata: Some(view.metadata()),
-                    ..Default::default()
-                })
-            }
+            Ok(Err(e)) => fail_captured(
+                &e.to_string(),
+                format!("Failed to execute command: {e}"),
+                "",
+            ),
             Err(_) => {
                 terminate_process_tree(child_pid).await;
-                capture.record_error("command timed out; output may be incomplete");
-                let mut view = capture.view(false);
-                Ok(ToolResult {
-                    output: format!(
-                        "Command timed out after {} seconds\n{}\nFull output: {}",
-                        timeout_duration.as_secs(),
-                        view.render(
-                            octos_core::tool_output_limit(self.name()).saturating_sub(2048)
-                        ),
-                        view.path.display()
+                fail_captured(
+                    "command timed out; output may be incomplete",
+                    format!(
+                        "Command timed out after {} seconds",
+                        timeout_duration.as_secs()
                     ),
-                    success: false,
-                    structured_metadata: Some(view.metadata()),
-                    ..Default::default()
-                })
+                    "Full output: ",
+                )
             }
         }
     }
@@ -1452,6 +1434,14 @@ pub(super) async fn terminate_process_tree(child_pid: Option<u32>) {
     if let Some(pid) = child_pid {
         use tokio::process::Command as AsyncCommand;
 
+        async fn run_kill(args: &[&str]) -> bool {
+            AsyncCommand::new("kill")
+                .args(args)
+                .status()
+                .await
+                .is_ok_and(|s| s.success())
+        }
+
         // 1. Send SIGTERM to process group for graceful shutdown.
         // `--` is required before the negative PID: GNU/procps
         // `kill` otherwise parses `-<pid>` as an option and the
@@ -1459,15 +1449,12 @@ pub(super) async fn terminate_process_tree(child_pid: Option<u32>) {
         // accepted the bare form, Linux did not).
         let group = format!("-{pid}");
         let pid_str = pid.to_string();
-        let _ = AsyncCommand::new("kill")
-            .args(["-15", "--", &group])
-            .status()
-            .await;
-        let _ = AsyncCommand::new("kill")
-            .args(["-15", &pid_str])
-            .status()
-            .await;
-
+        let targets: [&[&str]; 2] = [&["--", &group], &[&pid_str]];
+        for target in targets {
+            let mut args = vec!["-15"];
+            args.extend_from_slice(target);
+            run_kill(&args).await;
+        }
         // 2. Brief grace period, then SIGKILL gated on a probe of
         // the GROUP — a leader-only probe skipped the escalation
         // when the shell died to SIGTERM while backgrounded
@@ -1475,28 +1462,14 @@ pub(super) async fn terminate_process_tree(child_pid: Option<u32>) {
         // succeeds while ANY member is alive and cannot hit a
         // recycled group while a member remains.
         tokio::time::sleep(Duration::from_millis(500)).await;
-
-        let group_alive = AsyncCommand::new("kill")
-            .args(["-0", "--", &group])
-            .status()
-            .await
-            .is_ok_and(|s| s.success());
-        if group_alive {
-            let _ = AsyncCommand::new("kill")
-                .args(["-9", "--", &group])
-                .status()
-                .await;
-        }
-        let leader_alive = AsyncCommand::new("kill")
-            .args(["-0", &pid_str])
-            .status()
-            .await
-            .is_ok_and(|s| s.success());
-        if leader_alive {
-            let _ = AsyncCommand::new("kill")
-                .args(["-9", &pid_str])
-                .status()
-                .await;
+        for target in targets {
+            let mut probe = vec!["-0"];
+            probe.extend_from_slice(target);
+            if run_kill(&probe).await {
+                let mut kill = vec!["-9"];
+                kill.extend_from_slice(target);
+                run_kill(&kill).await;
+            }
         }
     }
     #[cfg(windows)]

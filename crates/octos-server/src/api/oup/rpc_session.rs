@@ -438,6 +438,7 @@ pub(super) async fn handle_session_open_with_mode(
     // previous forwarder was already retired BEFORE the replay baseline
     // was computed (W6.1, top of this function); the in-spawn retire is an
     // idempotent second line of defense for direct callers.
+    ledger.pending.mark_seen(&session_id);
     spawn_live_forwarder(
         ws.clone(),
         ledger_for_forwarder,
@@ -3362,9 +3363,14 @@ pub(super) async fn ensure_session_profile_runtime_inner(
             }
         }
         let runtime = bootstrap.map_err(|error| {
-            runtime_unavailable_error(format!(
-                "failed to bootstrap ProfileRuntime for profile '{profile_id}': {error:#}"
-            ))
+            let auth_home = crate::config_context::resolve_config_context(None).auth_home;
+            let detail = crate::config_context::append_misplaced_auth_hint(
+                format!("failed to bootstrap ProfileRuntime for profile '{profile_id}': {error:#}"),
+                &auth_home,
+                Some(store.octos_home_dir()),
+            );
+            state.profiles.record_bootstrap_error(profile_id, &detail);
+            runtime_unavailable_error(detail)
         })?;
         if let Some(lifecycle) = runtime.runtime_lifecycle.as_ref() {
             lifecycle.attach_server_runtime(state.server_runtime().clone());
@@ -3464,9 +3470,19 @@ pub(super) fn profile_runtime_unavailable_message(state: &AppState, profile_id: 
         );
     }
     if !profile.config.has_llm_selection() {
+        let auth_home = crate::config_context::resolve_config_context(None).auth_home;
+        return crate::config_context::append_misplaced_auth_hint(
+            format!(
+                "No ProfileRuntime registered for profile '{profile_id}'. \
+                 Set up the profile with an API key in the dashboard."
+            ),
+            &auth_home,
+            Some(store.octos_home_dir()),
+        );
+    }
+    if let Some(reason) = state.profiles.bootstrap_error(profile_id) {
         return format!(
-            "No ProfileRuntime registered for profile '{profile_id}'. \
-             Set up the profile with an API key in the dashboard."
+            "Profile '{profile_id}' has no active executor because runtime bootstrap failed: {reason}"
         );
     }
     format!("Profile '{profile_id}' runtime is unavailable.")

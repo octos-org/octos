@@ -701,6 +701,61 @@ impl SessionBrowser {
         }
     }
 
+    fn require_handoff(&self) -> Result<(), HandoffError> {
+        self.config
+            .handoff_enabled
+            .then_some(())
+            .ok_or(HandoffError::Disabled)
+    }
+
+    fn require_lease_owner(
+        cur: &BrowserUpdate,
+        conn_id: u64,
+        lease_id: &str,
+    ) -> Result<(), HandoffError> {
+        if cur.control.controller_conn != Some(conn_id)
+            || cur.control.lease_id.as_deref() != Some(lease_id)
+        {
+            return Err(HandoffError::ControlNotHeld);
+        }
+        Ok(())
+    }
+
+    async fn verify_confirmed_origin(
+        &self,
+        running: Option<&Running>,
+        confirmed_origin: Option<&str>,
+    ) -> Result<(), HandoffError> {
+        let live_origin = match running {
+            Some(r) => self.live_verified_origin(r).await,
+            None => None,
+        };
+        if !origins_match(live_origin.as_deref(), confirmed_origin) {
+            return Err(HandoffError::OriginMismatch {
+                current_origin: live_origin,
+            });
+        }
+        Ok(())
+    }
+
+    fn clear_lease_state(
+        s: &mut BrowserUpdate,
+        mode: ControlMode,
+        clear_frame: bool,
+        now: chrono::DateTime<chrono::Utc>,
+    ) {
+        s.control.controller_conn = None;
+        s.control.controller_id = None;
+        s.control.lease_id = None;
+        s.control.lease_expires_at = None;
+        s.control.private = false;
+        s.control.mode = mode;
+        if clear_frame {
+            s.frame = None;
+        }
+        s.updated_at = now;
+    }
+
     pub async fn take_control(
         &self,
         conn_id: u64,
@@ -708,9 +763,7 @@ impl SessionBrowser {
         private: bool,
         confirmed_origin: Option<&str>,
     ) -> Result<BrowserUpdate, HandoffError> {
-        if !self.config.handoff_enabled {
-            return Err(HandoffError::Disabled);
-        }
+        self.require_handoff()?;
         self.expire_lease_if_needed().await;
         {
             let cur = self.state.borrow().clone();
@@ -733,12 +786,8 @@ impl SessionBrowser {
             return Err(HandoffError::ControlHeld);
         }
         if private {
-            let live_origin = self.live_verified_origin(running).await;
-            if !origins_match(live_origin.as_deref(), confirmed_origin) {
-                return Err(HandoffError::OriginMismatch {
-                    current_origin: live_origin,
-                });
-            }
+            self.verify_confirmed_origin(Some(running), confirmed_origin)
+                .await?;
         }
         let now = chrono::Utc::now();
         let expires_at = now + chrono::Duration::seconds(self.config.control_lease_seconds as i64);
@@ -777,20 +826,14 @@ impl SessionBrowser {
         conn_id: u64,
         lease_id: &str,
     ) -> Result<chrono::DateTime<chrono::Utc>, HandoffError> {
-        if !self.config.handoff_enabled {
-            return Err(HandoffError::Disabled);
-        }
+        self.require_handoff()?;
         self.expire_lease_if_needed().await;
         let mut live = self.live.lock().await;
         let Some(running) = live.as_mut() else {
             return Err(HandoffError::NotRunning);
         };
         let cur = self.state.borrow().clone();
-        if cur.control.controller_conn != Some(conn_id)
-            || cur.control.lease_id.as_deref() != Some(lease_id)
-        {
-            return Err(HandoffError::ControlNotHeld);
-        }
+        Self::require_lease_owner(&cur, conn_id, lease_id)?;
         let now = chrono::Utc::now();
         let expires_at = now + chrono::Duration::seconds(self.config.control_lease_seconds as i64);
         running.last_action = Instant::now();
@@ -808,27 +851,14 @@ impl SessionBrowser {
         resume: bool,
         confirmed_origin: Option<&str>,
     ) -> Result<BrowserUpdate, HandoffError> {
-        if !self.config.handoff_enabled {
-            return Err(HandoffError::Disabled);
-        }
+        self.require_handoff()?;
         self.expire_lease_if_needed().await;
         let mut live = self.live.lock().await;
         let cur = self.state.borrow().clone();
-        if cur.control.controller_conn != Some(conn_id)
-            || cur.control.lease_id.as_deref() != Some(lease_id)
-        {
-            return Err(HandoffError::ControlNotHeld);
-        }
+        Self::require_lease_owner(&cur, conn_id, lease_id)?;
         if resume && cur.control.resume_requires_origin_confirm {
-            let live_origin = match live.as_ref() {
-                Some(running) => self.live_verified_origin(running).await,
-                None => None,
-            };
-            if !origins_match(live_origin.as_deref(), confirmed_origin) {
-                return Err(HandoffError::OriginMismatch {
-                    current_origin: live_origin,
-                });
-            }
+            self.verify_confirmed_origin(live.as_ref(), confirmed_origin)
+                .await?;
         }
         if let Some(running) = live.as_mut() {
             running.last_action = Instant::now();
@@ -841,21 +871,13 @@ impl SessionBrowser {
         }
         let now = chrono::Utc::now();
         self.state.send_modify(|s| {
-            s.control.controller_conn = None;
-            s.control.controller_id = None;
-            s.control.lease_id = None;
-            s.control.lease_expires_at = None;
-            s.control.private = false;
-            if resume {
-                s.control.mode = ControlMode::Agent;
+            let mode = if resume {
                 s.control.resume_requires_origin_confirm = false;
+                ControlMode::Agent
             } else {
-                s.control.mode = ControlMode::Paused;
-            }
-            if cur.control.private {
-                s.frame = None;
-            }
-            s.updated_at = now;
+                ControlMode::Paused
+            };
+            Self::clear_lease_state(s, mode, cur.control.private, now);
         });
         Ok(self.state.borrow().clone())
     }
@@ -864,9 +886,7 @@ impl SessionBrowser {
         &self,
         confirmed_origin: Option<&str>,
     ) -> Result<BrowserUpdate, HandoffError> {
-        if !self.config.handoff_enabled {
-            return Err(HandoffError::Disabled);
-        }
+        self.require_handoff()?;
         self.expire_lease_if_needed().await;
         let mut live = self.live.lock().await;
         let cur = self.state.borrow().clone();
@@ -880,12 +900,8 @@ impl SessionBrowser {
             return Err(HandoffError::ControlHeld);
         }
         if cur.control.resume_requires_origin_confirm {
-            let live_origin = self.live_verified_origin(running).await;
-            if !origins_match(live_origin.as_deref(), confirmed_origin) {
-                return Err(HandoffError::OriginMismatch {
-                    current_origin: live_origin,
-                });
-            }
+            self.verify_confirmed_origin(Some(running), confirmed_origin)
+                .await?;
         }
         running.last_action = Instant::now();
         self.reset_agent_steps();
@@ -907,14 +923,7 @@ impl SessionBrowser {
             if s.control.controller_conn != Some(conn_id) {
                 return false;
             }
-            s.control.controller_conn = None;
-            s.control.controller_id = None;
-            s.control.lease_id = None;
-            s.control.lease_expires_at = None;
-            s.control.private = false;
-            s.control.mode = ControlMode::Paused;
-            s.frame = None;
-            s.updated_at = now;
+            Self::clear_lease_state(s, ControlMode::Paused, true, now);
             true
         });
     }
@@ -935,14 +944,7 @@ impl SessionBrowser {
             if !s.control.lease_expires_at.is_some_and(|exp| exp <= now) {
                 return false;
             }
-            s.control.controller_conn = None;
-            s.control.controller_id = None;
-            s.control.lease_id = None;
-            s.control.lease_expires_at = None;
-            s.control.private = false;
-            s.control.mode = ControlMode::Paused;
-            s.frame = None;
-            s.updated_at = now;
+            Self::clear_lease_state(s, ControlMode::Paused, true, now);
             true
         });
     }
@@ -956,9 +958,7 @@ impl SessionBrowser {
         viewport: FrameViewport,
         event: &BrowserInputEvent,
     ) -> Result<(), HandoffError> {
-        if !self.config.handoff_enabled {
-            return Err(HandoffError::Disabled);
-        }
+        self.require_handoff()?;
         self.expire_lease_if_needed().await;
         let page = {
             let mut live = self.live.lock().await;
@@ -966,11 +966,7 @@ impl SessionBrowser {
                 return Err(HandoffError::NotRunning);
             };
             let cur = self.state.borrow().clone();
-            if cur.control.controller_conn != Some(conn_id)
-                || cur.control.lease_id.as_deref() != Some(lease_id)
-            {
-                return Err(HandoffError::ControlNotHeld);
-            }
+            Self::require_lease_owner(&cur, conn_id, lease_id)?;
             if cur.browser_generation != Some(browser_gen)
                 || cur.page_generation != Some(page_gen)
                 || cur.viewport.as_ref() != Some(&viewport)
@@ -988,9 +984,7 @@ impl SessionBrowser {
         owner_subject: &str,
         remember: bool,
     ) -> Result<(bool, Option<chrono::DateTime<chrono::Utc>>, BrowserUpdate), HandoffError> {
-        if !self.config.handoff_enabled {
-            return Err(HandoffError::Disabled);
-        }
+        self.require_handoff()?;
         if !self.bind_owner(owner_subject) {
             return Err(HandoffError::RememberLoginUnavailable);
         }
@@ -1026,9 +1020,7 @@ impl SessionBrowser {
     }
 
     pub async fn forget(&self, owner_subject: &str) -> Result<BrowserUpdate, HandoffError> {
-        if !self.config.handoff_enabled {
-            return Err(HandoffError::Disabled);
-        }
+        self.require_handoff()?;
         if !self.bind_owner(owner_subject) {
             return Err(HandoffError::RememberLoginUnavailable);
         }

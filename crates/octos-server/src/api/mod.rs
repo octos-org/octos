@@ -40,6 +40,7 @@ pub mod purge;
 mod router;
 pub(crate) mod session_ingress;
 mod session_mutation_proxy;
+pub(crate) mod session_pending;
 mod session_side_metadata;
 pub(crate) mod skill_action_jobs;
 mod slide_edits;

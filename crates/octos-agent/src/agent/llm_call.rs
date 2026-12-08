@@ -296,7 +296,10 @@ impl Agent {
                             .unwrap_or_else(|| provider_config.clone());
                         let mut fallback_truncation_retried = false;
                         loop {
-                        match self.llm.chat(messages, tools_spec, &fallback_config).await {
+                        match self
+                            .chat_with_call_timeout(messages, tools_spec, &fallback_config)
+                            .await
+                        {
                             Ok(fallback_resp) if !Self::is_retriable_response(&fallback_resp) => {
                                 info!("non-streaming fallback succeeded");
                                 let final_cost = self.response_usage_cost(
@@ -466,7 +469,10 @@ impl Agent {
                             .unwrap_or_else(|| provider_config.clone());
                         let mut fallback_truncation_retried = false;
                         loop {
-                        match self.llm.chat(messages, tools_spec, &fallback_config).await {
+                        match self
+                            .chat_with_call_timeout(messages, tools_spec, &fallback_config)
+                            .await
+                        {
                             Ok(resp) if !Self::is_retriable_response(&resp) => {
                                 info!("non-streaming fallback succeeded after stream failures");
                                 // Codex #1632 r2 P2: merge the accumulated
@@ -545,6 +551,28 @@ impl Agent {
             turn.record_usage(&retry_usage, None, retry_spend);
         }
         result
+    }
+
+    async fn chat_with_call_timeout(
+        &self,
+        messages: &[Message],
+        tools_spec: &[ToolSpec],
+        config: &ChatConfig,
+    ) -> Result<ChatResponse> {
+        let call = self.llm.chat(messages, tools_spec, config);
+        if self.config.llm_call_max.is_zero() {
+            return call.await;
+        }
+        match tokio::time::timeout(self.config.llm_call_max, call).await {
+            Ok(res) => res,
+            Err(_) => Err(eyre::Report::new(
+                octos_llm::LlmError::timeout(format!(
+                    "non-streaming fallback timed out after {}s",
+                    self.config.llm_call_max.as_secs()
+                ))
+                .with_provider(self.llm.provider_name()),
+            )),
+        }
     }
 
     fn observe_semantic_checkpoint_report(&self, response: &ChatResponse, config: &ChatConfig) {

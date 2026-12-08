@@ -761,9 +761,17 @@ async fn handle_session_hydrate(
             rows.into_iter().map(|(notice, _)| notice).collect()
         });
 
+    let router_failovers = include_set.messages.then(|| {
+        retained
+            .iter()
+            .filter_map(|entry| super::ui_protocol_ledger::router_failover(&entry.event).cloned())
+            .collect()
+    });
+
     let result = SessionHydrateResult {
         message_chunk: None,
         file_mutations,
+        router_failovers,
         session_id: params.session_id,
         cursor: head_cursor,
         context,

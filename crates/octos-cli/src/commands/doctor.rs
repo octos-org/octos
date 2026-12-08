@@ -332,6 +332,8 @@ fn build_report(cmd: &DoctorCommand, with_network: bool) -> Result<Report> {
         octos_ui_protocol::ui_protocol::UI_PROTOCOL_FEATURE_SESSION_CHAT_WORKSPACE_V1,
         // Workspace peer message record (UPCR-2026-RF506E103).
         octos_ui_protocol::ui_protocol::UI_PROTOCOL_FEATURE_PEER_TEAM_MESSAGE_RECORD_V1,
+        // Cross-session inbox (N192).
+        octos_ui_protocol::ui_protocol::UI_PROTOCOL_FEATURE_SESSION_PENDING_V1,
     ];
     report.push(protocol_skew_check(
         &server_caps,

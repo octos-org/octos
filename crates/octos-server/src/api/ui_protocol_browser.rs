@@ -38,6 +38,35 @@ pub(super) fn is_method(method: &str) -> bool {
         || effects::METHODS.contains(&method)
 }
 
+pub(super) fn advertise_feature_methods(
+    caps: &mut UiProtocolCapabilities,
+    feature: &str,
+    methods: &[&str],
+) {
+    if !caps.supported_features.iter().any(|f| f == feature) {
+        caps.supported_features.push(feature.into());
+    }
+    for m in methods {
+        if !caps.supported_methods.iter().any(|x| x == m) {
+            caps.supported_methods.push((*m).to_owned());
+        }
+    }
+}
+
+pub(super) fn conflict(kind: &str, msg: &str) -> RpcError {
+    RpcError::new(rpc_error_codes::RESOURCE_CONFLICT, msg).with_data(json!({ "kind": kind }))
+}
+
+pub(super) fn require_browser(target: &Target) -> Result<Arc<SessionBrowser>, RpcError> {
+    target.browser.clone().map_err(|reason| {
+        if reason == "not_permitted" {
+            denied()
+        } else {
+            conflict(reason, "Session browser unavailable")
+        }
+    })
+}
+
 pub(super) fn advertise(caps: &mut UiProtocolCapabilities) {
     caps.supported_features.push(FEATURE.into());
     caps.supported_methods
@@ -577,6 +606,43 @@ impl Target {
     }
 }
 
+fn owner_scope_for<'a>(
+    state: &AppState,
+    identity: &'a AuthIdentity,
+    profile_scope: Option<&'a str>,
+) -> Option<Option<&'a str>> {
+    match identity {
+        AuthIdentity::Admin if state.solo_login_enabled => Some(profile_scope),
+        AuthIdentity::Admin => Some(Some(profile_scope.unwrap_or(MAIN_PROFILE_ID))),
+        AuthIdentity::User {
+            id,
+            account_created_at: Some(_),
+            ..
+        } if profile_scope.is_none_or(|p| p == id) => Some(Some(id.as_str())),
+        _ => None,
+    }
+}
+
+fn is_browser_eligible_session(
+    profile: &crate::runtime::ProfileRuntime,
+    profile_id: &str,
+    key: &SessionKey,
+) -> bool {
+    !key.profile_id().is_some_and(|id| id != profile_id)
+        && key.channel() == "api"
+        && key.topic().is_none()
+        && !crate::peers::app_binding::resolve_session_app_binding(
+            &profile.data_dir.join("peers"),
+            key,
+        )
+        .is_bound_or_refused()
+}
+
+fn is_allowed_canonical_workspace(state: &AppState, path: &std::path::Path) -> bool {
+    dunce::canonicalize(path).ok().as_deref() == Some(path)
+        && super::super::workspace_registry::workspace_allowed(state, path)
+}
+
 async fn resolve(
     state: &Arc<AppState>,
     credential: &super::super::router::BrowserCredential,
@@ -587,16 +653,7 @@ async fn resolve(
     let identity = super::super::router::resolve_identity_public(state, &credential.0)
         .await
         .ok_or_else(denied)?;
-    let owner = match &identity {
-        AuthIdentity::Admin if state.solo_login_enabled => profile_scope,
-        AuthIdentity::Admin => Some(profile_scope.unwrap_or(MAIN_PROFILE_ID)),
-        AuthIdentity::User {
-            id,
-            account_created_at: Some(_),
-            ..
-        } if profile_scope.is_none_or(|profile| profile == id) => Some(id.as_str()),
-        _ => return Err(denied()),
-    };
+    let owner = owner_scope_for(state, &identity, profile_scope).ok_or_else(denied)?;
     let record = super::super::workspace_registry::resolve_session_ref(state, owner, reference)
         .map_err(|_| unknown())?;
     if owner.is_some_and(|id| id != record.profile_id) {
@@ -605,15 +662,7 @@ async fn resolve(
     let key = SessionKey(record.session_id.clone());
     let profile =
         resolve_session_profile_runtime(state, Some(&record.profile_id)).ok_or_else(unknown)?;
-    if key.profile_id().is_some_and(|id| id != record.profile_id)
-        || key.channel() != "api"
-        || key.topic().is_some()
-        || crate::peers::app_binding::resolve_session_app_binding(
-            &profile.data_dir.join("peers"),
-            &key,
-        )
-        .is_bound_or_refused()
-    {
+    if !is_browser_eligible_session(&profile, &record.profile_id, &key) {
         return Err(denied());
     }
     let (workspace, hint) = match (record.storage_kind.as_str(), record.workspace) {
@@ -623,9 +672,7 @@ async fn resolve(
                 && workspace.profile_ids.contains(&record.profile_id) =>
         {
             let path = std::path::PathBuf::from(workspace.canonical_path);
-            if dunce::canonicalize(&path).ok().as_ref() != Some(&path)
-                || !super::super::workspace_registry::workspace_allowed(state, &path)
-            {
+            if !is_allowed_canonical_workspace(state, &path) {
                 return Err(denied());
             }
             (path.clone(), Some(path))
@@ -684,8 +731,7 @@ async fn resolve(
             Err("executable_missing")
         } else {
             let b = pool.for_store(binding.clone());
-            let subject = handoff::owner_subject(&identity);
-            if !b.bind_owner(&subject) {
+            if !b.bind_owner(&handoff::owner_subject(&identity)) {
                 return Err(denied());
             }
             Ok(b)
@@ -729,15 +775,8 @@ pub(super) async fn bind_session_owner(
     else {
         return;
     };
-    let owner_scope = match &identity {
-        AuthIdentity::Admin if state.solo_login_enabled => profile_scope,
-        AuthIdentity::Admin => Some(profile_scope.unwrap_or(MAIN_PROFILE_ID)),
-        AuthIdentity::User {
-            id,
-            account_created_at: Some(_),
-            ..
-        } if profile_scope.is_none_or(|p| p == id) => Some(id.as_str()),
-        _ => return,
+    let Some(owner_scope) = owner_scope_for(state, &identity, profile_scope) else {
+        return;
     };
     if session_id.is_empty() || owner_scope.is_some_and(|id| id != fallback_profile) {
         return;
@@ -746,15 +785,7 @@ pub(super) async fn bind_session_owner(
     let Some(profile) = resolve_session_profile_runtime(state, Some(fallback_profile)) else {
         return;
     };
-    if key.profile_id().is_some_and(|id| id != fallback_profile)
-        || key.channel() != "api"
-        || key.topic().is_some()
-        || crate::peers::app_binding::resolve_session_app_binding(
-            &profile.data_dir.join("peers"),
-            &key,
-        )
-        .is_bound_or_refused()
-    {
+    if !is_browser_eligible_session(&profile, fallback_profile, &key) {
         return;
     }
     let hint = state
@@ -762,8 +793,7 @@ pub(super) async fn bind_session_owner(
         .session_workspaces
         .runtime_hint(fallback_profile, &key);
     if let Some(ref path) = hint {
-        if dunce::canonicalize(path).ok().as_ref() != Some(path)
-            || !super::super::workspace_registry::workspace_allowed(state, path)
+        if !is_allowed_canonical_workspace(state, path)
             || crate::api::team_scope::authorize_path(
                 state,
                 Some(&identity),

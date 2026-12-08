@@ -2213,52 +2213,34 @@ pub(super) fn spawn_router_failover_forwarder(
     ws: Arc<dyn TurnConnection>,
     ledger: Arc<UiProtocolLedger>,
     session_id: SessionKey,
-    router: Option<Arc<octos_llm::AdaptiveRouter>>,
-) -> Option<tokio::task::JoinHandle<()>> {
-    let router = router?;
-    let mut rx = router.subscribe_failover();
+) -> tokio::task::JoinHandle<()> {
+    let mut rx = octos_llm::subscribe_failover_events();
     let session_id_str = session_id.0.clone();
     let join = tokio::spawn(async move {
         loop {
             match rx.recv().await {
                 Ok(event) => {
-                    // Codex P1: filter on originating_session_id. When
-                    // the publisher provided a session id, only forward
-                    // events that match this forwarder's session. When
-                    // it didn't (test paths / CLI smoke), pass through
-                    // so headless tests still observe failover events.
-                    if let Some(originating) = event.originating_session_id.as_deref() {
-                        if originating != session_id_str {
-                            continue;
-                        }
+                    // The bus is process-wide: forward only events stamped
+                    // with this session (an unstamped event cannot be
+                    // attributed to any one session).
+                    if event.originating_session_id.as_deref() != Some(session_id_str.as_str()) {
+                        continue;
                     }
-                    // #48c — the EVENT row is stricter than the notice
-                    // filter above (which stays verbatim): only an
-                    // EXPLICIT own-session stamp writes a row. None and
-                    // other sessions write nothing.
-                    let own_session_event =
-                        event.originating_session_id.as_deref() == Some(session_id_str.as_str());
-                    if own_session_event {
-                        // #48b — OLP observability: same-shaped
-                        // `fallback_switch` row as the gateway path, written
-                        // BEFORE the durable client notice; best-effort (an
-                        // unwritable data_dir or a None data_dir skips the
-                        // row and never blocks the notice).
-                        if let Some(data_dir) = ledger.config_data_dir() {
-                            let detail = format!(
-                                "router failover: {} -> {} ({}, {}ms)",
-                                event.from_provider,
-                                event.to_provider,
-                                event.reason,
-                                event.elapsed_ms
-                            );
-                            crate::obs_events::append_obs_event(
-                                &data_dir,
-                                &crate::obs_events::ObsEvent::new("fallback_switch", &detail)
-                                    .session(Some(&session_id_str))
-                                    .model_lane(Some(&event.to_provider)),
-                            );
-                        }
+                    // #48b — OLP observability: same-shaped `fallback_switch`
+                    // row as the gateway path, written BEFORE the durable
+                    // client notice; best-effort (an unwritable data_dir or a
+                    // None data_dir skips the row and never blocks the notice).
+                    if let Some(data_dir) = ledger.config_data_dir() {
+                        let detail = format!(
+                            "router failover: {} -> {} ({}, {}ms)",
+                            event.from_provider, event.to_provider, event.reason, event.elapsed_ms
+                        );
+                        crate::obs_events::append_obs_event(
+                            &data_dir,
+                            &crate::obs_events::ObsEvent::new("fallback_switch", &detail)
+                                .session(Some(&session_id_str))
+                                .model_lane(Some(&event.to_provider)),
+                        );
                     }
                     let notif = UiNotification::RouterFailover(
                         octos_ui_protocol::ui_protocol::RouterFailoverEvent {
@@ -2267,6 +2249,11 @@ pub(super) fn spawn_router_failover_forwarder(
                             to_provider: event.to_provider,
                             reason: event.reason,
                             elapsed_ms: event.elapsed_ms,
+                            turn_id: event
+                                .originating_turn_id
+                                .as_deref()
+                                .and_then(|id| uuid::Uuid::parse_str(id).ok())
+                                .map(octos_ui_protocol::ui_protocol::TurnId),
                         },
                     );
                     // Best-effort durable — failover events ledger for
@@ -2302,7 +2289,7 @@ pub(super) fn spawn_router_failover_forwarder(
             }
         }
     });
-    Some(join)
+    join
 }
 
 /// Wave4-A (Codex P1): abort + await the failover forwarder so the
@@ -2311,11 +2298,9 @@ pub(super) fn spawn_router_failover_forwarder(
 /// `await` is what guarantees the task has actually stopped before
 /// turn cleanup returns. Awaiting an aborted JoinHandle returns a
 /// `JoinError` we ignore.
-pub(super) async fn stop_failover_forwarder(handle: Option<tokio::task::JoinHandle<()>>) {
-    if let Some(handle) = handle {
-        handle.abort();
-        let _ = handle.await;
-    }
+pub(super) async fn stop_failover_forwarder(handle: tokio::task::JoinHandle<()>) {
+    handle.abort();
+    let _ = handle.await;
 }
 
 /// Short STATIC message used for the minimal same-id error reply emitted when a

@@ -796,453 +796,399 @@ impl WorkspacePolicy {
         // artifact source" the same way `slides_pptx` does for slides.
         artifacts.insert("image_png".into(), "**/*.png".into());
 
-        // fm_tts emits a single MP3 deliverable via the plugin protocol's
-        // files_to_send list. Validate that exact reported file instead of a
-        // broad workspace glob, which can match stale audio from an earlier
-        // call in the same session workspace.
-        let tts_contract = WorkspaceSpawnTaskPolicy {
-            artifact: Some("primary_audio".into()),
-            artifacts: Vec::new(),
-            on_verify: vec![
-                "file_exists:$artifact".into(),
-                "file_size_min:$artifact:1024".into(),
-            ],
-            on_complete: vec![],
-            on_deliver: vec![],
-            on_failure: vec!["notify_user:TTS generation failed".into()],
-            on_completion: vec![SpawnTaskValidatorSpec::Bare(
-                ValidatorSpec::AudioNonSilent {
-                    glob: String::new(),
-                    min_ratio: default_non_silent_ratio(),
-                    source: ValidatorFileSource::SpawnOnlyFiles,
-                    extension: Some("mp3".into()),
-                },
-            )],
-        };
-
-        let podcast_contract = WorkspaceSpawnTaskPolicy {
-            artifact: Some("podcast_audio".into()),
-            artifacts: Vec::new(),
-            on_verify: vec![
-                "file_exists:$artifact".into(),
-                "file_size_min:$artifact:4096".into(),
-            ],
-            on_complete: vec![],
-            on_deliver: vec![],
-            on_failure: vec!["notify_user:Podcast generation failed".into()],
-            // Catch the three user-visible failure modes from the silent-MP3
-            // bug class:
-            //   1. tool wrote zero bytes / an HTML error page in place of
-            //      audio (MagicBytes).
-            //   2. tool generated a valid MP3 header but a silent decoded
-            //      stream (AudioNonSilent — whole final mix).
-            //
-            // octos #1034: switched (1) and (2) to consume the plugin's
-            // `files_to_send` list (the canonical authoritative path set
-            // emitted by the JSON envelope on stdout). The prior hardcoded
-            // glob `skill-output/mofa-podcast/**/*.mp3` could not match
-            // topic-suffixed output directories (e.g. `mofa-podcast-zhuyu/`
-            // for the chat topic 《逐玉》), and PR #1014's `*→**` widening
-            // did not cure the prefix mismatch. `files_to_send` carries
-            // the exact path the plugin wrote, so the validator no longer
-            // races the plugin's directory-naming logic.
-            //
-            // The historical (3) was a `PerFileNonSilent` gate over
-            // `**/segments/seg_*.wav` to catch the silent-segment dropout
-            // class that whole-file AudioNonSilent can mask. It was dropped
-            // here: the deployed `mofa-podcast` plugin does not preserve
-            // `seg_*.wav` segment files on disk after assembly, so the
-            // gate matched zero files and the `require_at_least:1` floor
-            // hard-failed every podcast call (regression observed live on
-            // mini3 2026-05-18: `per_file_non_silent: expected >=1 audio
-            // files, found 0`). The plugin's silent-segment failure mode
-            // can be re-armed in a future contract once the skill emits
-            // segment scratch files (or carries them in `files_to_send`).
-            on_completion: vec![
-                SpawnTaskValidatorSpec::Bare(ValidatorSpec::MagicBytes {
-                    glob: String::new(),
-                    format: MagicByteKind::Mp3,
-                    source: ValidatorFileSource::SpawnOnlyFiles,
-                    extension: Some("mp3".into()),
-                }),
-                SpawnTaskValidatorSpec::Bare(ValidatorSpec::AudioNonSilent {
-                    glob: String::new(),
-                    min_ratio: default_non_silent_ratio(),
-                    source: ValidatorFileSource::SpawnOnlyFiles,
-                    extension: Some("mp3".into()),
-                }),
-            ],
-        };
-
-        // Voice synthesis (LLM-driven TTS): assert the decoded audio is not
-        // silent. Catches the "render produced empty audio" failure path.
-        //
-        // octos #1038 (follow-up to #1037): consume the plugin's
-        // `files_to_send` envelope so the AudioNonSilent check runs against
-        // the exact audio path the skill reported, not whatever happens to
-        // match a recursive `skill-output/voice/**/*.{mp3,wav}` glob. The
-        // voice skill writes to `skill-output/voice/<timestamp>.{wav,mp3}`,
-        // so a recursive glob could match a stale file from an earlier run
-        // in the same session workspace and falsely satisfy the contract
-        // for a freshly-failed call — the same structural fragility we
-        // already closed for `podcast_generate` (#1034) and `mofa_slides`
-        // (#1036).
-        //
-        // `extension = None` — the voice plugin emits a single audio path
-        // per call (`try_convert_to_mp3` deletes the .wav when ffmpeg
-        // succeeds, so the .mp3 and .wav cannot co-exist by construction).
-        // We need to accept either extension since the macOS Say fallback
-        // path also routes through `try_convert_to_mp3` and ffmpeg may not
-        // be installed, in which case `final_path` stays a .wav.
-        //
-        // PR #1037 originally swept this contract alongside `mofa_slides`
-        // but the voice half was reverted at 772783e7 — the plugin
-        // emitted a `Generated audio: <path>` success line that
-        // `PluginTool::detect_output_file` did not recognise. PR #1039
-        // (this PR's predecessor on the stack) fixed the plugin to emit
-        // `Generated: <path>` on its own line, so the detector now
-        // populates `files_to_send` and this flip is finally safe.
-        let voice_synthesize_contract = WorkspaceSpawnTaskPolicy {
-            artifact: Some("primary_audio".into()),
-            artifacts: Vec::new(),
-            on_verify: vec![
-                "file_exists:$artifact".into(),
-                "file_size_min:$artifact:1024".into(),
-            ],
-            on_complete: vec![],
-            on_deliver: vec![],
-            on_failure: vec!["notify_user:Voice synthesis failed".into()],
-            on_completion: vec![SpawnTaskValidatorSpec::Bare(
-                ValidatorSpec::AudioNonSilent {
-                    glob: String::new(),
-                    min_ratio: default_non_silent_ratio(),
-                    source: ValidatorFileSource::SpawnOnlyFiles,
-                    extension: None,
-                },
-            )],
-        };
-
-        // Voice save (custom voice registration): assert the voice was
-        // actually registered with ominix-api AND the WAV landed in the
-        // canonical `voice_profiles` directory. Closes the yangmi gap
-        // where fm_voice_save returns success but the API has no record
-        // — plus catches the parallel disk-side failure where the voice
-        // file never reached `voice_profiles/<name>.wav`.
-        //
-        // The FileExists path uses `${args.name}` interpolation against
-        // the spawn task's input args; mofa-fm writes the WAV to
-        // `${OCTOS_VOICE_DIR:-${OCTOS_DATA_DIR}/voice_profiles}/<name>.wav`,
-        // which under the default session workspace resolves relative to
-        // the workspace root via `voice_profiles/<name>.wav`. Operators
-        // who pin a non-default `OCTOS_VOICE_DIR` can override the path
-        // in their workspace policy.
-        let fm_voice_save_contract = WorkspaceSpawnTaskPolicy {
-            artifact: None,
-            artifacts: Vec::new(),
-            on_verify: Vec::new(),
-            on_complete: vec![],
-            on_deliver: vec![],
-            on_failure: vec!["notify_user:Voice registration failed".into()],
-            on_completion: vec![
-                SpawnTaskValidatorSpec::Bare(ValidatorSpec::OminixVoiceExists {
-                    name_arg: "name".into(),
-                }),
-                SpawnTaskValidatorSpec::Bare(ValidatorSpec::FileExists {
-                    path: "voice_profiles/${args.name}.wav".into(),
-                    min_bytes: Some(1024),
-                }),
-            ],
-        };
-
-        // mofa_cards writes one PNG per card into a `card_dir` and now
-        // reports every generated PNG via `files_to_send` (octos #1041).
-        // Consume that explicit list so stale PNGs elsewhere in the
-        // workspace cannot satisfy a failed card run.
-        let mofa_cards_contract = WorkspaceSpawnTaskPolicy {
-            artifact: Some("image_png".into()),
-            artifacts: Vec::new(),
-            on_verify: Vec::new(),
-            on_complete: vec![],
-            on_deliver: vec![],
-            on_failure: vec!["notify_user:Card generation failed".into()],
-            on_completion: vec![SpawnTaskValidatorSpec::Bare(ValidatorSpec::MagicBytes {
+        let policy =
+            |artifact: Option<&str>,
+             on_verify: &[&str],
+             failure_msg: &str,
+             on_completion: Vec<SpawnTaskValidatorSpec>| WorkspaceSpawnTaskPolicy {
+                artifact: artifact.map(Into::into),
+                artifacts: Vec::new(),
+                on_verify: on_verify.iter().map(|&s| s.into()).collect(),
+                on_complete: vec![],
+                on_deliver: vec![],
+                on_failure: vec![format!("notify_user:{failure_msg}")],
+                on_completion,
+            };
+        let audio_non_silent = |ext: Option<&str>| {
+            SpawnTaskValidatorSpec::Bare(ValidatorSpec::AudioNonSilent {
                 glob: String::new(),
-                format: MagicByteKind::Png,
+                min_ratio: default_non_silent_ratio(),
                 source: ValidatorFileSource::SpawnOnlyFiles,
-                extension: Some("png".into()),
-            })],
+                extension: ext.map(Into::into),
+            })
         };
-
-        // mofa_comic and mofa_infographic each take a required `out` arg
-        // pointing at a single PNG file. The contract asserts BOTH that
-        // the file landed at the declared path (FileExists with
-        // `${args.out}`, which already supports template interpolation)
-        // AND that the file at the plugin-reported path carries a valid
-        // PNG header (MagicBytes against the `spawn_only_files` source —
-        // octos #1040, follow-up to #1035 / #1037).
-        //
-        // `detect_output_file` in `plugins/tool.rs:556-577` populates
-        // `files_to_send` from the `args.out` argument when the plugin's
-        // success envelope omits it. mofa-cli's `plugin_comic` /
-        // `plugin_infographic` emit `"Generated comic: <path>"` /
-        // `"Generated infographic: <path>"` (no `Generated:` marker),
-        // but the `args.out` branch fires first so the validator always
-        // sees the exact PNG path the skill wrote. The `extension =
-        // "png"` filter narrows the list if a future revision of the
-        // plugin starts surfacing auxiliary files (intermediate panel
-        // PNGs in `work_dir`, layout previews, etc.) via
-        // `files_to_send`.
-        //
-        // FileExists still does the per-task path check (mismatches
-        // between `args.out` and what the plugin actually wrote);
-        // MagicBytes still does the bytes-are-actually-a-PNG check.
-        let mofa_comic_contract = WorkspaceSpawnTaskPolicy {
-            artifact: Some("image_png".into()),
-            artifacts: Vec::new(),
-            on_verify: Vec::new(),
-            on_complete: vec![],
-            on_deliver: vec![],
-            on_failure: vec!["notify_user:Comic generation failed".into()],
-            on_completion: vec![
-                SpawnTaskValidatorSpec::Bare(ValidatorSpec::FileExists {
-                    path: "${args.out}".into(),
-                    min_bytes: Some(1024),
-                }),
-                SpawnTaskValidatorSpec::Bare(ValidatorSpec::MagicBytes {
-                    glob: String::new(),
-                    format: MagicByteKind::Png,
-                    source: ValidatorFileSource::SpawnOnlyFiles,
-                    extension: Some("png".into()),
-                }),
-            ],
-        };
-
-        let mofa_infographic_contract = WorkspaceSpawnTaskPolicy {
-            artifact: Some("image_png".into()),
-            artifacts: Vec::new(),
-            on_verify: Vec::new(),
-            on_complete: vec![],
-            on_deliver: vec![],
-            on_failure: vec!["notify_user:Infographic generation failed".into()],
-            on_completion: vec![
-                SpawnTaskValidatorSpec::Bare(ValidatorSpec::FileExists {
-                    path: "${args.out}".into(),
-                    min_bytes: Some(1024),
-                }),
-                SpawnTaskValidatorSpec::Bare(ValidatorSpec::MagicBytes {
-                    glob: String::new(),
-                    format: MagicByteKind::Png,
-                    source: ValidatorFileSource::SpawnOnlyFiles,
-                    extension: Some("png".into()),
-                }),
-            ],
-        };
-
-        // mofa_frame is NOT spawn_only today (so this contract is dormant
-        // for the current manifest), but the audit's section-5 missing
-        // table lists it as an artifact-producing tool whose contract
-        // should be wired even if the gate is not yet fired. Recording
-        // the entry here lets the next spawn_only flip pick up the
-        // contract automatically.
-        //
-        // octos #1040: preemptively use the `spawn_only_files` source so
-        // the contract is on the right shape the moment the manifest
-        // flips. The mofa-frame plugin script
-        // (`mofa-skills/mofa-frame/main`) already emits `files_to_send`
-        // in its JSON envelope (the final `jq` call surfaces the
-        // generated PNG path), so no plugin work is needed.
-        let mofa_frame_contract = WorkspaceSpawnTaskPolicy {
-            artifact: Some("image_png".into()),
-            artifacts: Vec::new(),
-            on_verify: Vec::new(),
-            on_complete: vec![],
-            on_deliver: vec![],
-            on_failure: vec!["notify_user:Frame extraction failed".into()],
-            on_completion: vec![SpawnTaskValidatorSpec::Bare(ValidatorSpec::MagicBytes {
+        let magic_bytes = |format: MagicByteKind, ext: &str| {
+            SpawnTaskValidatorSpec::Bare(ValidatorSpec::MagicBytes {
                 glob: String::new(),
-                format: MagicByteKind::Png,
+                format,
                 source: ValidatorFileSource::SpawnOnlyFiles,
-                extension: Some("png".into()),
-            })],
+                extension: Some(ext.into()),
+            })
         };
-
-        // mofa_publish (audit P0-3): probe the live `deploy_url` the skill
-        // emits via `named_outputs.deploy_url` after a successful publish.
-        // The probe asserts both a 200 status AND that the body carries an
-        // `<!DOCTYPE` prefix — guarding against the "200 OK with a soft
-        // 404 / SPA-shell error page" failure mode the audit calls out.
-        //
-        // `required = false` (NOT the default of true) because:
-        //
-        // 1. The mofa_publish skill in `mofa-skills/mofa-publish/` does
-        //    not yet emit `named_outputs.deploy_url`. Once that lands
-        //    (separate PR in the mofa-skills repo) this entry flips to
-        //    `required = true` so the canonical probe blocks bad
-        //    deployments.
-        // 2. Surfacing `${output.deploy_url}` against an empty
-        //    `named_outputs` map would produce a hard `Error` outcome on
-        //    every mofa_publish call until the skill catches up; setting
-        //    `required = false` keeps the validator running as a
-        //    diagnostic (recorded to the ledger) without blocking.
-        let mofa_publish_contract = WorkspaceSpawnTaskPolicy {
-            artifact: None,
-            artifacts: Vec::new(),
-            on_verify: Vec::new(),
-            on_complete: vec![],
-            on_deliver: vec![],
-            on_failure: vec!["notify_user:Publish probe failed".into()],
-            on_completion: vec![SpawnTaskValidatorSpec::Full(Validator {
-                id: "mofa_publish.deploy_url_probe".into(),
-                required: false,
-                soft_fail: false,
+        let file_exists_bare = |path: &str, min_bytes: Option<u64>| {
+            SpawnTaskValidatorSpec::Bare(ValidatorSpec::FileExists {
+                path: path.into(),
+                min_bytes,
+            })
+        };
+        let file_exists_full = |id: &str, soft_fail: bool, path: &str, min_bytes: Option<u64>| {
+            SpawnTaskValidatorSpec::Full(Validator {
+                id: id.into(),
+                required: true,
+                soft_fail,
                 timeout_ms: None,
                 phase: ValidatorPhaseKind::Completion,
-                spec: ValidatorSpec::HttpProbe {
-                    url_template: "${output.deploy_url}".into(),
-                    expected_status: 200,
-                    // Sentinel rejecting a 200-with-soft-404 body. mofa_publish
-                    // ships an HTML site; the document type prefix should
-                    // always be present on a real deployed page.
-                    expected_contains: Some("<!DOCTYPE".into()),
+                spec: ValidatorSpec::FileExists {
+                    path: path.into(),
+                    min_bytes,
                 },
-            })],
+            })
         };
 
-        // Wave-3a wire target for the new `Sha256Match` variant.
-        //
-        // `manage_skills` is NOT spawn_only today, so this entry is dormant
-        // until either (a) the harness wires an `AfterTool` phase (audit
-        // Gap-1) that fires post-call validators against the synchronous
-        // tool, or (b) `manage_skills` itself flips to spawn_only. Recording
-        // it now means the canonical SHA-256 check is declared in one place
-        // and the inline `download_binary` check at
-        // `tools/manage_skills.rs:836` can be retired in a follow-up PR.
-        //
-        // The glob is scoped to *this* invocation's installed skill via
-        // `${args.skill_dir}` so a workspace with multiple installed skills
-        // is not spuriously failed against an unrelated binary's digest.
-        // The expected digest is interpolated through
-        // `${args.expected_sha256}` so the spawn-task input args carry the
-        // manifest-declared hash — no per-skill workspace policy edit
-        // needed.
-        //
-        // Caveat: this matches the *final extracted binary*, not the
-        // downloaded archive. For tarball-distributed skills, the manifest
-        // digest of the archive will NOT match a `Sha256Match` on
-        // `${args.skill_dir}/main`. The inline `download_binary` check in
-        // `tools/manage_skills.rs` is the source-of-truth for archive
-        // verification; this validator is complementary and asserts the
-        // post-extraction binary integrity for raw-binary distributions.
-        let manage_skills_contract = WorkspaceSpawnTaskPolicy {
-            artifact: None,
-            artifacts: Vec::new(),
-            on_verify: Vec::new(),
-            on_complete: vec![],
-            on_deliver: vec![],
-            on_failure: vec!["notify_user:Skill install verification failed".into()],
-            on_completion: vec![SpawnTaskValidatorSpec::Bare(ValidatorSpec::Sha256Match {
-                glob: "${args.skill_dir}/main".into(),
-                sha256: "${args.expected_sha256}".into(),
-            })],
+        let audio_verify = ["file_exists:$artifact", "file_size_min:$artifact:1024"];
+        let png_verify = || {
+            vec![
+                file_exists_bare("${args.out}", Some(1024)),
+                magic_bytes(MagicByteKind::Png, "png"),
+            ]
         };
 
-        // Wave-3a wire target for the `soft_fail` tier.
-        //
-        // Both `synthesize_research` and `deep_search` produce a primary
-        // report (hard-required) plus optional sub-artifacts. Today neither
-        // tool is spawn_only, so these contracts are dormant until either
-        // the runtime flips them or a follow-up wires the post-tool
-        // validator phase. The shape — a hard FileExists for the primary
-        // plus a soft FileExists for any sub-artifact — is the canonical
-        // template for partial-artifact contracts.
-        //
-        // `${args.research_dir}` lets the contract scope the check to the
-        // research subdirectory each invocation produces, without baking a
-        // global path into the policy. The same shape works for the
-        // deep_search index file at `${args.research_dir}/_search_results.md`.
-        let synthesize_research_contract = WorkspaceSpawnTaskPolicy {
-            artifact: None,
-            artifacts: Vec::new(),
-            on_verify: Vec::new(),
-            on_complete: vec![],
-            on_deliver: vec![],
-            on_failure: vec!["notify_user:Research synthesis failed".into()],
-            on_completion: vec![
-                // Primary report — block delivery if it's missing.
-                SpawnTaskValidatorSpec::Full(Validator {
-                    id: "synthesize_research.primary_report".into(),
-                    required: true,
-                    soft_fail: false,
-                    timeout_ms: None,
-                    phase: ValidatorPhaseKind::Completion,
-                    spec: ValidatorSpec::FileExists {
-                        path: "${args.research_dir}/synthesis.md".into(),
-                        min_bytes: Some(256),
-                    },
-                }),
-                // Sub-artifacts — warn but don't demote on absence.
-                SpawnTaskValidatorSpec::Full(Validator {
-                    id: "synthesize_research.partials_warn".into(),
-                    required: true,
-                    soft_fail: true,
-                    timeout_ms: None,
-                    phase: ValidatorPhaseKind::Completion,
-                    spec: ValidatorSpec::FileExists {
-                        path: "${args.research_dir}/_search_results.md".into(),
-                        min_bytes: None,
-                    },
-                }),
-            ],
-        };
-
-        let deep_search_contract = WorkspaceSpawnTaskPolicy {
-            artifact: None,
-            artifacts: Vec::new(),
-            on_verify: Vec::new(),
-            on_complete: vec![],
-            on_deliver: vec![],
-            on_failure: vec!["notify_user:Deep search failed".into()],
-            on_completion: vec![
-                // Primary index — block delivery if it's missing.
-                SpawnTaskValidatorSpec::Full(Validator {
-                    id: "deep_search.primary_index".into(),
-                    required: true,
-                    soft_fail: false,
-                    timeout_ms: None,
-                    phase: ValidatorPhaseKind::Completion,
-                    spec: ValidatorSpec::FileExists {
-                        path: "${args.research_dir}/_search_results.md".into(),
-                        min_bytes: None,
-                    },
-                }),
-                // Per-source sub-artifacts — warn but don't demote.
-                SpawnTaskValidatorSpec::Full(Validator {
-                    id: "deep_search.sources_warn".into(),
-                    required: true,
-                    soft_fail: true,
-                    timeout_ms: None,
-                    phase: ValidatorPhaseKind::Completion,
-                    spec: ValidatorSpec::FileExists {
-                        path: "${args.research_dir}/01_source.md".into(),
-                        min_bytes: None,
-                    },
-                }),
-            ],
-        };
-
-        let mut spawn_tasks = BTreeMap::new();
-        spawn_tasks.insert("fm_tts".into(), tts_contract.clone());
-        spawn_tasks.insert("voice_synthesize".into(), voice_synthesize_contract);
-        spawn_tasks.insert("podcast_generate".into(), podcast_contract);
-        spawn_tasks.insert("fm_voice_save".into(), fm_voice_save_contract);
-        spawn_tasks.insert("mofa_cards".into(), mofa_cards_contract);
-        spawn_tasks.insert("mofa_comic".into(), mofa_comic_contract);
-        spawn_tasks.insert("mofa_infographic".into(), mofa_infographic_contract);
-        spawn_tasks.insert("mofa_frame".into(), mofa_frame_contract);
-        spawn_tasks.insert("mofa_publish".into(), mofa_publish_contract);
-        spawn_tasks.insert("manage_skills".into(), manage_skills_contract);
-        spawn_tasks.insert("synthesize_research".into(), synthesize_research_contract);
-        spawn_tasks.insert("deep_search".into(), deep_search_contract);
+        let spawn_tasks = BTreeMap::from([
+            // fm_tts emits a single MP3 deliverable via the plugin protocol's
+            // files_to_send list. Validate that exact reported file instead of a
+            // broad workspace glob, which can match stale audio from an earlier
+            // call in the same session workspace.
+            (
+                "fm_tts".into(),
+                policy(
+                    Some("primary_audio"),
+                    &audio_verify,
+                    "TTS generation failed",
+                    vec![audio_non_silent(Some("mp3"))],
+                ),
+            ),
+            // Voice synthesis (LLM-driven TTS): assert the decoded audio is not
+            // silent. Catches the "render produced empty audio" failure path.
+            //
+            // octos #1038 (follow-up to #1037): consume the plugin's
+            // `files_to_send` envelope so the AudioNonSilent check runs against
+            // the exact audio path the skill reported, not whatever happens to
+            // match a recursive `skill-output/voice/**/*.{mp3,wav}` glob. The
+            // voice skill writes to `skill-output/voice/<timestamp>.{wav,mp3}`,
+            // so a recursive glob could match a stale file from an earlier run
+            // in the same session workspace and falsely satisfy the contract
+            // for a freshly-failed call — the same structural fragility we
+            // already closed for `podcast_generate` (#1034) and `mofa_slides`
+            // (#1036).
+            //
+            // `extension = None` — the voice plugin emits a single audio path
+            // per call (`try_convert_to_mp3` deletes the .wav when ffmpeg
+            // succeeds, so the .mp3 and .wav cannot co-exist by construction).
+            // We need to accept either extension since the macOS Say fallback
+            // path also routes through `try_convert_to_mp3` and ffmpeg may not
+            // be installed, in which case `final_path` stays a .wav.
+            //
+            // PR #1037 originally swept this contract alongside `mofa_slides`
+            // but the voice half was reverted at 772783e7 — the plugin
+            // emitted a `Generated audio: <path>` success line that
+            // `PluginTool::detect_output_file` did not recognise. PR #1039
+            // (this PR's predecessor on the stack) fixed the plugin to emit
+            // `Generated: <path>` on its own line, so the detector now
+            // populates `files_to_send` and this flip is finally safe.
+            (
+                "voice_synthesize".into(),
+                policy(
+                    Some("primary_audio"),
+                    &audio_verify,
+                    "Voice synthesis failed",
+                    vec![audio_non_silent(None)],
+                ),
+            ),
+            (
+                "podcast_generate".into(),
+                policy(
+                    Some("podcast_audio"),
+                    &["file_exists:$artifact", "file_size_min:$artifact:4096"],
+                    "Podcast generation failed",
+                    // Catch the three user-visible failure modes from the silent-MP3
+                    // bug class:
+                    //   1. tool wrote zero bytes / an HTML error page in place of
+                    //      audio (MagicBytes).
+                    //   2. tool generated a valid MP3 header but a silent decoded
+                    //      stream (AudioNonSilent — whole final mix).
+                    //
+                    // octos #1034: switched (1) and (2) to consume the plugin's
+                    // `files_to_send` list (the canonical authoritative path set
+                    // emitted by the JSON envelope on stdout). The prior hardcoded
+                    // glob `skill-output/mofa-podcast/**/*.mp3` could not match
+                    // topic-suffixed output directories (e.g. `mofa-podcast-zhuyu/`
+                    // for the chat topic 《逐玉》), and PR #1014's `*→**` widening
+                    // did not cure the prefix mismatch. `files_to_send` carries
+                    // the exact path the plugin wrote, so the validator no longer
+                    // races the plugin's directory-naming logic.
+                    //
+                    // The historical (3) was a `PerFileNonSilent` gate over
+                    // `**/segments/seg_*.wav` to catch the silent-segment dropout
+                    // class that whole-file AudioNonSilent can mask. It was dropped
+                    // here: the deployed `mofa-podcast` plugin does not preserve
+                    // `seg_*.wav` segment files on disk after assembly, so the
+                    // gate matched zero files and the `require_at_least:1` floor
+                    // hard-failed every podcast call (regression observed live on
+                    // mini3 2026-05-18: `per_file_non_silent: expected >=1 audio
+                    // files, found 0`). The plugin's silent-segment failure mode
+                    // can be re-armed in a future contract once the skill emits
+                    // segment scratch files (or carries them in `files_to_send`).
+                    vec![
+                        magic_bytes(MagicByteKind::Mp3, "mp3"),
+                        audio_non_silent(Some("mp3")),
+                    ],
+                ),
+            ),
+            // Voice save (custom voice registration): assert the voice was
+            // actually registered with ominix-api AND the WAV landed in the
+            // canonical `voice_profiles` directory. Closes the yangmi gap
+            // where fm_voice_save returns success but the API has no record
+            // — plus catches the parallel disk-side failure where the voice
+            // file never reached `voice_profiles/<name>.wav`.
+            //
+            // The FileExists path uses `${args.name}` interpolation against
+            // the spawn task's input args; mofa-fm writes the WAV to
+            // `${OCTOS_VOICE_DIR:-${OCTOS_DATA_DIR}/voice_profiles}/<name>.wav`,
+            // which under the default session workspace resolves relative to
+            // the workspace root via `voice_profiles/<name>.wav`. Operators
+            // who pin a non-default `OCTOS_VOICE_DIR` can override the path
+            // in their workspace policy.
+            (
+                "fm_voice_save".into(),
+                policy(
+                    None,
+                    &[],
+                    "Voice registration failed",
+                    vec![
+                        SpawnTaskValidatorSpec::Bare(ValidatorSpec::OminixVoiceExists {
+                            name_arg: "name".into(),
+                        }),
+                        file_exists_bare("voice_profiles/${args.name}.wav", Some(1024)),
+                    ],
+                ),
+            ),
+            // mofa_cards writes one PNG per card into a `card_dir` and now
+            // reports every generated PNG via `files_to_send` (octos #1041).
+            // Consume that explicit list so stale PNGs elsewhere in the
+            // workspace cannot satisfy a failed card run.
+            (
+                "mofa_cards".into(),
+                policy(
+                    Some("image_png"),
+                    &[],
+                    "Card generation failed",
+                    vec![magic_bytes(MagicByteKind::Png, "png")],
+                ),
+            ),
+            // mofa_comic and mofa_infographic each take a required `out` arg
+            // pointing at a single PNG file. The contract asserts BOTH that
+            // the file landed at the declared path (FileExists with
+            // `${args.out}`, which already supports template interpolation)
+            // AND that the file at the plugin-reported path carries a valid
+            // PNG header (MagicBytes against the `spawn_only_files` source —
+            // octos #1040, follow-up to #1035 / #1037).
+            //
+            // `detect_output_file` in `plugins/tool.rs:556-577` populates
+            // `files_to_send` from the `args.out` argument when the plugin's
+            // success envelope omits it. mofa-cli's `plugin_comic` /
+            // `plugin_infographic` emit `"Generated comic: <path>"` /
+            // `"Generated infographic: <path>"` (no `Generated:` marker),
+            // but the `args.out` branch fires first so the validator always
+            // sees the exact PNG path the skill wrote. The `extension =
+            // "png"` filter narrows the list if a future revision of the
+            // plugin starts surfacing auxiliary files (intermediate panel
+            // PNGs in `work_dir`, layout previews, etc.) via
+            // `files_to_send`.
+            //
+            // FileExists still does the per-task path check (mismatches
+            // between `args.out` and what the plugin actually wrote);
+            // MagicBytes still does the bytes-are-actually-a-PNG check.
+            (
+                "mofa_comic".into(),
+                policy(
+                    Some("image_png"),
+                    &[],
+                    "Comic generation failed",
+                    png_verify(),
+                ),
+            ),
+            (
+                "mofa_infographic".into(),
+                policy(
+                    Some("image_png"),
+                    &[],
+                    "Infographic generation failed",
+                    png_verify(),
+                ),
+            ),
+            // mofa_frame is NOT spawn_only today (so this contract is dormant
+            // for the current manifest), but the audit's section-5 missing
+            // table lists it as an artifact-producing tool whose contract
+            // should be wired even if the gate is not yet fired. Recording
+            // the entry here lets the next spawn_only flip pick up the
+            // contract automatically.
+            //
+            // octos #1040: preemptively use the `spawn_only_files` source so
+            // the contract is on the right shape the moment the manifest
+            // flips. The mofa-frame plugin script
+            // (`mofa-skills/mofa-frame/main`) already emits `files_to_send`
+            // in its JSON envelope (the final `jq` call surfaces the
+            // generated PNG path), so no plugin work is needed.
+            (
+                "mofa_frame".into(),
+                policy(
+                    Some("image_png"),
+                    &[],
+                    "Frame extraction failed",
+                    vec![magic_bytes(MagicByteKind::Png, "png")],
+                ),
+            ),
+            // mofa_publish (audit P0-3): probe the live `deploy_url` the skill
+            // emits via `named_outputs.deploy_url` after a successful publish.
+            // The probe asserts both a 200 status AND that the body carries an
+            // `<!DOCTYPE` prefix — guarding against the "200 OK with a soft
+            // 404 / SPA-shell error page" failure mode the audit calls out.
+            //
+            // `required = false` (NOT the default of true) because:
+            //
+            // 1. The mofa_publish skill in `mofa-skills/mofa-publish/` does
+            //    not yet emit `named_outputs.deploy_url`. Once that lands
+            //    (separate PR in the mofa-skills repo) this entry flips to
+            //    `required = true` so the canonical probe blocks bad
+            //    deployments.
+            // 2. Surfacing `${output.deploy_url}` against an empty
+            //    `named_outputs` map would produce a hard `Error` outcome on
+            //    every mofa_publish call until the skill catches up; setting
+            //    `required = false` keeps the validator running as a
+            //    diagnostic (recorded to the ledger) without blocking.
+            (
+                "mofa_publish".into(),
+                policy(
+                    None,
+                    &[],
+                    "Publish probe failed",
+                    vec![SpawnTaskValidatorSpec::Full(Validator {
+                        id: "mofa_publish.deploy_url_probe".into(),
+                        required: false,
+                        soft_fail: false,
+                        timeout_ms: None,
+                        phase: ValidatorPhaseKind::Completion,
+                        spec: ValidatorSpec::HttpProbe {
+                            url_template: "${output.deploy_url}".into(),
+                            expected_status: 200,
+                            // Sentinel rejecting a 200-with-soft-404 body. mofa_publish
+                            // ships an HTML site; the document type prefix should
+                            // always be present on a real deployed page.
+                            expected_contains: Some("<!DOCTYPE".into()),
+                        },
+                    })],
+                ),
+            ),
+            // Wave-3a wire target for the new `Sha256Match` variant.
+            //
+            // `manage_skills` is NOT spawn_only today, so this entry is dormant
+            // until either (a) the harness wires an `AfterTool` phase (audit
+            // Gap-1) that fires post-call validators against the synchronous
+            // tool, or (b) `manage_skills` itself flips to spawn_only. Recording
+            // it now means the canonical SHA-256 check is declared in one place
+            // and the inline `download_binary` check at
+            // `tools/manage_skills.rs:836` can be retired in a follow-up PR.
+            //
+            // The glob is scoped to *this* invocation's installed skill via
+            // `${args.skill_dir}` so a workspace with multiple installed skills
+            // is not spuriously failed against an unrelated binary's digest.
+            // The expected digest is interpolated through
+            // `${args.expected_sha256}` so the spawn-task input args carry the
+            // manifest-declared hash — no per-skill workspace policy edit
+            // needed.
+            //
+            // Caveat: this matches the *final extracted binary*, not the
+            // downloaded archive. For tarball-distributed skills, the manifest
+            // digest of the archive will NOT match a `Sha256Match` on
+            // `${args.skill_dir}/main`. The inline `download_binary` check in
+            // `tools/manage_skills.rs` is the source-of-truth for archive
+            // verification; this validator is complementary and asserts the
+            // post-extraction binary integrity for raw-binary distributions.
+            (
+                "manage_skills".into(),
+                policy(
+                    None,
+                    &[],
+                    "Skill install verification failed",
+                    vec![SpawnTaskValidatorSpec::Bare(ValidatorSpec::Sha256Match {
+                        glob: "${args.skill_dir}/main".into(),
+                        sha256: "${args.expected_sha256}".into(),
+                    })],
+                ),
+            ),
+            // Wave-3a wire target for the `soft_fail` tier.
+            //
+            // Both `synthesize_research` and `deep_search` produce a primary
+            // report (hard-required) plus optional sub-artifacts. Today neither
+            // tool is spawn_only, so these contracts are dormant until either
+            // the runtime flips them or a follow-up wires the post-tool
+            // validator phase. The shape — a hard FileExists for the primary
+            // plus a soft FileExists for any sub-artifact — is the canonical
+            // template for partial-artifact contracts.
+            //
+            // `${args.research_dir}` lets the contract scope the check to the
+            // research subdirectory each invocation produces, without baking a
+            // global path into the policy. The same shape works for the
+            // deep_search index file at `${args.research_dir}/_search_results.md`.
+            (
+                "synthesize_research".into(),
+                policy(
+                    None,
+                    &[],
+                    "Research synthesis failed",
+                    vec![
+                        // Primary report — block delivery if it's missing.
+                        file_exists_full(
+                            "synthesize_research.primary_report",
+                            false,
+                            "${args.research_dir}/synthesis.md",
+                            Some(256),
+                        ),
+                        // Sub-artifacts — warn but don't demote on absence.
+                        file_exists_full(
+                            "synthesize_research.partials_warn",
+                            true,
+                            "${args.research_dir}/_search_results.md",
+                            None,
+                        ),
+                    ],
+                ),
+            ),
+            (
+                "deep_search".into(),
+                policy(
+                    None,
+                    &[],
+                    "Deep search failed",
+                    vec![
+                        // Primary index — block delivery if it's missing.
+                        file_exists_full(
+                            "deep_search.primary_index",
+                            false,
+                            "${args.research_dir}/_search_results.md",
+                            None,
+                        ),
+                        // Per-source sub-artifacts — warn but don't demote.
+                        file_exists_full(
+                            "deep_search.sources_warn",
+                            true,
+                            "${args.research_dir}/01_source.md",
+                            None,
+                        ),
+                    ],
+                ),
+            ),
+        ]);
 
         Self {
             schema_version: WORKSPACE_POLICY_SCHEMA_VERSION,

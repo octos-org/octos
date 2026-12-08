@@ -153,6 +153,9 @@ pub(crate) struct WsConnection {
     pub(super) rule_previews: Arc<StdMutex<Vec<approval_rules::Ticket>>>,
     pub(super) search_cursors: Arc<StdMutex<session_history_search::Cursors>>,
     pub(super) mcp_text: Arc<mcp_text::Connection>,
+    /// N192: inbox revision last reported to this connection and the profile
+    /// scope it listed under; `None` until it calls `session/pending/list`.
+    pub(super) pending_watch: Arc<StdMutex<Option<(u64, Option<String>)>>>,
     pub(super) server_runtime: Arc<ServerRuntime>,
 }
 
@@ -180,6 +183,7 @@ impl WsConnection {
             rule_previews: Arc::default(),
             search_cursors: Arc::default(),
             mcp_text: Arc::default(),
+            pending_watch: Arc::default(),
             server_runtime,
         }
     }
@@ -221,6 +225,7 @@ impl WsConnection {
             rule_previews: Arc::default(),
             search_cursors: Arc::default(),
             mcp_text: Arc::default(),
+            pending_watch: Arc::default(),
             server_runtime,
         }
     }
@@ -1273,6 +1278,8 @@ pub(crate) struct ConnectionUiFeatures {
     /// UPCR-2026-R1EFC56A3: `session/chat/create` and chat listings.
     pub(super) session_chat_workspace_v1: bool,
     pub(super) session_turn_commit_v1: bool,
+    /// N192 `session/pending/list` + `session/pending/updated`.
+    pub(super) session_pending_v1: bool,
     /// UPCR-2026-057: bounded read-only chunks from a session workspace.
     pub(super) session_files_read_v1: bool,
     pub(super) delivered_text_edit: bool,
@@ -1460,6 +1467,7 @@ impl ConnectionUiFeatures {
                 query,
                 octos_ui_protocol::ui_protocol::UI_PROTOCOL_FEATURE_SESSION_TURN_COMMIT_V1,
             ),
+            session_pending_v1: has_ui_feature(headers, query, octos_ui_protocol::ui_protocol::UI_PROTOCOL_FEATURE_SESSION_PENDING_V1),
             session_files_read_v1: has_ui_feature(
                 headers,
                 query,
@@ -1562,6 +1570,7 @@ impl ConnectionUiFeatures {
             delivered_text_edit: false,
             delivered_html: false,
             session_turn_commit_v1: false,
+            session_pending_v1: false,
             session_files_read_v1: true,
             session_execution_environment_v1: true,
             // The negotiated session/list result shape is opt-in; legacy stdio
@@ -1655,6 +1664,7 @@ impl ConnectionUiFeatures {
             session_turn_commit_v1: has(
                 octos_ui_protocol::ui_protocol::UI_PROTOCOL_FEATURE_SESSION_TURN_COMMIT_V1,
             ),
+            session_pending_v1: has(octos_ui_protocol::ui_protocol::UI_PROTOCOL_FEATURE_SESSION_PENDING_V1),
             session_files_read_v1: has(
                 octos_ui_protocol::ui_protocol::UI_PROTOCOL_FEATURE_SESSION_FILES_READ_V1,
             ),
@@ -1842,6 +1852,9 @@ impl ConnectionUiFeatures {
             requested
                 .push(octos_ui_protocol::ui_protocol::UI_PROTOCOL_FEATURE_SESSION_TURN_COMMIT_V1);
         }
+        if self.session_pending_v1 {
+            requested.push(octos_ui_protocol::ui_protocol::UI_PROTOCOL_FEATURE_SESSION_PENDING_V1);
+        }
         if self.session_files_read_v1 {
             requested
                 .push(octos_ui_protocol::ui_protocol::UI_PROTOCOL_FEATURE_SESSION_FILES_READ_V1);
@@ -1935,6 +1948,9 @@ impl ConnectionUiFeatures {
         }
         if self.spend_access {
             spend_rpc::advertise(&mut capabilities);
+        }
+        if self.admin_llm_operator {
+            doctor_rpc::advertise(&mut capabilities);
         }
         if chat_connector::available(state, self) {
             push_capability_feature(
@@ -2031,6 +2047,10 @@ impl ConnectionUiFeatures {
             push_capability_feature(
                 &mut capabilities.supported_features,
                 octos_ui_protocol::im_group_bindings::FEATURE,
+            );
+            push_capability_feature(
+                &mut capabilities.supported_features,
+                octos_ui_protocol::notifications::REMOTE_PR_EVENTS_FEATURE,
             );
             if self.team_workspaces {
                 push_capability_feature(
