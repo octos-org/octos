@@ -2294,7 +2294,7 @@ impl Config {
         //    profiles): a tenant without its own key must not silently fall back
         //    to the host operator's personal `auth.json`.
         let mut auth_store_error: Option<eyre::Report> = None;
-        if !self.bypass_auth_store {
+        let auth_home = if !self.bypass_auth_store {
             let auth_home = auth_home_override.map_or_else(
                 || crate::config_context::resolve_config_context(None).auth_home,
                 Path::to_path_buf,
@@ -2314,7 +2314,10 @@ impl Config {
                     auth_store_error = Some(error);
                 }
             }
-        }
+            Some(auth_home)
+        } else {
+            None
+        };
 
         // 3. Host process environment variable fallback (skipped when
         //    `bypass_host_env` is set for isolated tenant profiles).
@@ -2327,9 +2330,21 @@ impl Config {
         }
 
         if let Some(error) = auth_store_error {
+            let path = auth_home
+                .as_deref()
+                .map(|home| home.join("auth.json"))
+                .unwrap_or_else(|| PathBuf::from("auth.json"));
             return Err(error.wrap_err(format!(
-                "auth store unavailable for provider {provider}; environment fallback found no usable credential"
+                "auth store at {} is unavailable for provider {provider}; fix or recreate it with `octos auth login -p {provider}` or set {env_var}",
+                path.display()
             )));
+        }
+
+        if let Some(hint) = auth_home
+            .as_deref()
+            .and_then(|home| crate::config_context::misplaced_auth_hint(home, None))
+        {
+            return Err(eyre::eyre!("{env_var} not set or empty. {hint}"));
         }
 
         Err(eyre::eyre!(

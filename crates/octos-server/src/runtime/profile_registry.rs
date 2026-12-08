@@ -47,6 +47,9 @@ pub struct ProfileRuntimeRegistry {
     /// Per-profile async mutex serializing cold bootstraps and invalidations
     /// (pruned automatically when no waiters hold a strong `Arc`).
     bootstrap_locks: Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>,
+    /// Last redacted bootstrap failure per profile so `runtime_unavailable`
+    /// errors report the real root cause instead of an opaque fallback.
+    bootstrap_errors: RwLock<HashMap<String, String>>,
 }
 
 impl Default for ProfileRuntimeRegistry {
@@ -81,7 +84,34 @@ impl ProfileRuntimeRegistry {
             global_generation: AtomicU64::new(0),
             retired: Mutex::new(HashMap::new()),
             bootstrap_locks: Mutex::new(HashMap::new()),
+            bootstrap_errors: RwLock::new(HashMap::new()),
         }
+    }
+
+    /// Record the latest bootstrap failure for `profile_id` (secret-redacted).
+    pub fn record_bootstrap_error(&self, profile_id: impl Into<String>, error: &str) {
+        let sanitized = octos_core::secret_redaction::redact_secrets_in_text(error).into_owned();
+        self.bootstrap_errors
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(profile_id.into(), sanitized);
+    }
+
+    /// Return the latest recorded bootstrap failure for `profile_id`, if any.
+    #[cfg(feature = "api")]
+    pub fn bootstrap_error(&self, profile_id: &str) -> Option<String> {
+        self.bootstrap_errors
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(profile_id)
+            .cloned()
+    }
+
+    fn clear_bootstrap_error(&self, profile_id: &str) {
+        self.bootstrap_errors
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(profile_id);
     }
 
     /// Register a startup profile before the owning `AppState` is wrapped in `Arc`.
@@ -96,6 +126,7 @@ impl ProfileRuntimeRegistry {
                     voice: runtime.voice.clone(),
                 },
             );
+        self.clear_bootstrap_error(&profile_id);
         self.startup
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -313,6 +344,7 @@ impl ProfileRuntimeRegistry {
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .remove(profile_id);
+        self.clear_bootstrap_error(profile_id);
         if let Some(removed) = removed_live {
             self.retire(profile_id, &removed);
         } else if let Some(startup) = removed_startup {
@@ -333,6 +365,7 @@ impl ProfileRuntimeRegistry {
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .remove(profile_id);
+        self.clear_bootstrap_error(profile_id);
     }
 
     fn retire(&self, profile_id: &str, runtime: &ProfileRuntime) {
@@ -376,6 +409,7 @@ impl ProfileRuntimeRegistry {
             return false;
         }
         live.entry(profile_id.to_owned()).or_insert(runtime);
+        self.clear_bootstrap_error(profile_id);
         true
     }
 
@@ -404,6 +438,7 @@ impl ProfileRuntimeRegistry {
             None => {}
         }
         live.insert(profile_id.to_owned(), runtime);
+        self.clear_bootstrap_error(profile_id);
         true
     }
 }

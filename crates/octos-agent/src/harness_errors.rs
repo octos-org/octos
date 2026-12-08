@@ -332,6 +332,13 @@ impl HarnessError {
         if let Some(llm) = report.downcast_ref::<LlmError>() {
             return Self::from_llm_error(llm);
         }
+        if let Some(stream_err) = report
+            .chain()
+            .find_map(|cause| cause.downcast_ref::<octos_llm::StreamError>())
+            && matches!(stream_err, octos_llm::StreamError::IdleTimeout { .. })
+        {
+            return Self::from_llm_error(&LlmError::timeout(stream_err.to_string()));
+        }
         // Request construction can fail before a stream exists. Preserve the
         // typed reqwest cause instead of classifying a read/connect deadline
         // hidden by `wrap_err("failed to send streaming request")` as a bug.
@@ -342,12 +349,12 @@ impl HarnessError {
             {
                 let message = truncate(&report.to_string(), MAX_HARNESS_ERROR_MESSAGE_BYTES);
                 if network.is_timeout() {
-                    return HarnessError::Timeout { message };
+                    return Self::from_llm_error(&LlmError::timeout(message));
                 }
                 if network.status().is_none()
                     && (network.is_connect() || network.is_request() || network.is_body())
                 {
-                    return HarnessError::Network { message };
+                    return Self::from_llm_error(&LlmError::network(message));
                 }
             }
         }
@@ -414,8 +421,16 @@ impl HarnessError {
                 status: Some(*status),
                 message: format!("{lane} temporarily unavailable ({raw})"),
             },
-            LlmErrorKind::Network => HarnessError::Network { message: raw },
-            LlmErrorKind::Timeout => HarnessError::Timeout { message: raw },
+            LlmErrorKind::Network => HarnessError::Network {
+                message: format!(
+                    "Network error reaching {lane} ({raw}) — check connectivity, base_url, or proxy settings"
+                ),
+            },
+            LlmErrorKind::Timeout => HarnessError::Timeout {
+                message: format!(
+                    "{lane} request timed out ({raw}) — check network/proxy, increase timeout, or switch to a backup model"
+                ),
+            },
             LlmErrorKind::InvalidRequest { detail } => HarnessError::InvalidRequest {
                 detail: truncate(detail, MAX_HARNESS_ERROR_MESSAGE_BYTES),
                 message: format!(
