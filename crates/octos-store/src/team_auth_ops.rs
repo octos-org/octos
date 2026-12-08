@@ -8,10 +8,12 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
+use crate::team_audit::{TeamAuditInput, insert_audit_tx, table_exists};
 use crate::team_auth::{
     EffectiveGrant, RosterGrant, TeamAuthError, TeamSeat, TeamStore, map_sql, normalize_email,
     now_ms, ts_to_utc,
 };
+use crate::team_ownership::cancel_transfers_for_member_tx;
 
 const DEFAULT_INVITE_TTL_SECS: i64 = 7 * 24 * 3600;
 const MAX_INVITE_TTL_SECS: i64 = 30 * 24 * 3600;
@@ -164,6 +166,7 @@ fn mark_member_removed(
         params![now, mid],
     )
     .map_err(map_sql)?;
+    cancel_transfers_for_member_tx(tx, mid, now)?;
     Ok(())
 }
 
@@ -293,9 +296,10 @@ impl TeamStore {
                 "INSERT INTO team_invitations
                  (id, tenant_id, token_digest, recipient_email, workspace_id, seat, issuer_member_id, created_ms, expires_ms, state)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'open')",
-                params![&inv_id, tenant, &digest, &email, workspace_id, seat.as_str(), issuer_id, now, expires_ms],
+                params![&inv_id, tenant, &digest, &email, workspace_id, seat.as_str(), &issuer_id, now, expires_ms],
             )
             .map_err(map_sql)?;
+            insert_audit_tx(tx, tenant, now, TeamAuditInput::allowed(owner.user_id, Some(&issuer_id), Some(workspace_id), "invitation.create", Some(&inv_id)))?;
             Ok(label)
         })?;
         Ok(CreatedInvitation {
@@ -394,6 +398,7 @@ impl TeamStore {
                 params![&member_id, &inv.workspace_id, seat.as_str(), now],
             )
             .map_err(map_sql)?;
+            insert_audit_tx(tx, tenant, now, TeamAuditInput::allowed(actor.user_id, Some(&member_id), Some(&inv.workspace_id), "invitation.accept", Some(&inv.id)))?;
             Ok(InvitationAcceptance {
                 membership_id: member_id,
                 workspace_id: inv.workspace_id,
@@ -410,7 +415,7 @@ impl TeamStore {
     ) -> Result<(), TeamAuthError> {
         let (now, tenant) = (now_ms(), self.tenant_id());
         self.tx(|tx| {
-            let _ = Self::require_owner(tx, tenant, owner.user_id, owner.created_ms)?;
+            let owner_id = Self::require_owner(tx, tenant, owner.user_id, owner.created_ms)?;
             let updated = tx
                 .execute(
                     "UPDATE team_invitations SET state = 'revoked', revoked_ms = ?1
@@ -421,6 +426,18 @@ impl TeamStore {
             if updated == 0 {
                 return Err(TeamAuthError::NotFound("open invitation not found".into()));
             }
+            insert_audit_tx(
+                tx,
+                tenant,
+                now,
+                TeamAuditInput::allowed(
+                    owner.user_id,
+                    Some(&owner_id),
+                    None,
+                    "invitation.revoke",
+                    Some(invitation_id),
+                ),
+            )?;
             Ok(())
         })
     }
@@ -516,6 +533,7 @@ impl TeamStore {
                     "invitation was accepted concurrently; reload the roster".into(),
                 ));
             }
+            insert_audit_tx(tx, tenant, now, TeamAuditInput::allowed(owner.user_id, Some(&issuer_id), Some(&workspace_id), "invitation.resend", Some(invitation_id)))?;
             Ok(CreatedInvitation {
                 invitation_id: invitation_id.to_owned(),
                 token,
@@ -601,7 +619,7 @@ impl TeamStore {
         }
         let (now, tenant) = (now_ms(), self.tenant_id());
         self.tx(|tx| {
-            let _ = Self::require_owner(tx, tenant, owner.user_id, owner.created_ms)?;
+            let owner_id = Self::require_owner(tx, tenant, owner.user_id, owner.created_ms)?;
             let Some((user_id, is_owner, status, old_rev)) =
                 load_member(tx, tenant, membership_id)?
             else {
@@ -662,6 +680,7 @@ impl TeamStore {
                     (0, true)
                 }
             };
+            insert_audit_tx(tx, tenant, now, TeamAuditInput::allowed(owner.user_id, Some(&owner_id), Some(workspace_id), "member.seat.set", Some(membership_id)))?;
             Ok(SeatUpdateOutcome {
                 membership_id: membership_id.to_owned(),
                 user_id,
@@ -682,7 +701,7 @@ impl TeamStore {
     ) -> Result<RemovedMember, TeamAuthError> {
         let (now, tenant) = (now_ms(), self.tenant_id());
         self.tx(|tx| {
-            let _ = Self::require_owner(tx, tenant, owner.user_id, owner.created_ms)?;
+            let owner_id = Self::require_owner(tx, tenant, owner.user_id, owner.created_ms)?;
             let Some((user_id, is_owner, status, old_rev)) =
                 load_member(tx, tenant, membership_id)?
             else {
@@ -709,6 +728,7 @@ impl TeamStore {
             }
             let member_revision = old_rev + 1;
             mark_member_removed(tx, membership_id, member_revision, now)?;
+            insert_audit_tx(tx, tenant, now, TeamAuditInput::allowed(owner.user_id, Some(&owner_id), None, "member.remove", Some(membership_id)))?;
             Ok(RemovedMember {
                 membership_id: membership_id.to_owned(),
                 user_id,
@@ -729,10 +749,14 @@ impl TeamStore {
                 .collect::<std::result::Result<_, _>>()
                 .map_err(map_sql)?;
             drop(stmt);
+            let has_audit = table_exists(tx, "team_audit_log")?;
             let mut removed = Vec::with_capacity(rows.len());
             for (membership_id, rev) in rows {
                 let member_revision = rev + 1;
                 mark_member_removed(tx, &membership_id, member_revision, now)?;
+                if has_audit {
+                    insert_audit_tx(tx, tenant, now, TeamAuditInput::allowed(user_id, Some(&membership_id), None, "account.delete.revoke", Some(&membership_id)))?;
+                }
                 removed.push(RemovedMember { membership_id, user_id: user_id.to_owned(), member_revision });
             }
             Ok(removed)
