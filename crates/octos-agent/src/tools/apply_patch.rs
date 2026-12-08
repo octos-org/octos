@@ -243,6 +243,10 @@ impl ApplyPatchTool {
         let previews: Vec<Value> = applied.iter().map(AppliedOp::preview_entry).collect();
         let mut modified_paths: Vec<String> = applied.iter().map(|op| op.display.clone()).collect();
         let file_modified = applied.first().and_then(|op| op.touched.first().cloned());
+        // #972 / M14-B — structured diff preview event consumed by the
+        // AppUI diff flow. `codex_tool = "apply_patch"` matches the
+        // model-visible tool name so the client routing stays uniform
+        // with `update_plan` / `request_user_input`.
         let base_metadata = |modified_paths: &[String]| {
             json!({
                 "codex_tool": "apply_patch",

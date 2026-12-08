@@ -228,8 +228,11 @@ impl Tool for PeerRespondTool {
         }
 
         let id = trim_non_empty(input.id.as_deref());
+        // Normalize: an empty-string decision counts as absent.
         let decision = trim_non_empty(input.decision.as_deref());
 
+        // Build the structured answers: explicit `answers` wins; otherwise the
+        // ergonomic single `answer` string becomes one free-text entry.
         let answers: Option<Vec<PeerRespondAnswer>> = match input.answers {
             Some(list) => {
                 let mut out = Vec::with_capacity(list.len());
@@ -285,6 +288,7 @@ impl Tool for PeerRespondTool {
             }),
         };
 
+        // Exactly one of decision / answers.
         match (&decision, &answers) {
             (Some(_), Some(_)) => {
                 return Ok(ToolResult::fail(

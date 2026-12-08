@@ -306,8 +306,17 @@ pub(crate) async fn connect_oauth_scoped(
 }
 
 async fn init_oauth_state(url: &str) -> Result<OAuthState> {
+    // OAuth sends bearer tokens; require TLS and refuse a literal
+    // private/loopback host up front (the DNS resolver is skipped for literals).
     require_https(url)?;
     crate::mcp::reject_private_url_host(url)?;
+    // OAuth operations (discovery/registration/token/refresh) run through
+    // SsrfOAuthHttpClient, which SSRF-validates EVERY endpoint URL (incl.
+    // literal-IP ones the DNS resolver skips) and carries no resource-server
+    // headers/secret — those requests can target a *different*
+    // authorization-server host. Route metadata discovery / dynamic
+    // registration / token exchange through it so none of those endpoints
+    // can be pointed at private/metadata addresses.
     let oauth_http = new_oauth_http_client()?;
     timeout(
         HANDSHAKE_TIMEOUT,
@@ -341,6 +350,8 @@ async fn connect_oauth_inner(
         .map_err(|e| eyre::eyre!("parse stored oauth token: {e}"))?;
 
     let mut oauth_state = init_oauth_state(url).await?;
+    // Transport client keeps the configured headers (the OAuth client in
+    // `init_oauth_state` deliberately does not).
     let transport_client = crate::mcp::build_ssrf_http_client(&config.headers)?;
     oauth_state
         .set_credentials(&stored.client_id, token)

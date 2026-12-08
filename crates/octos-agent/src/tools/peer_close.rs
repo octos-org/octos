@@ -97,6 +97,10 @@ impl Tool for PeerCloseTool {
             Ok(i) => i,
             Err(err) => return Ok(err),
         };
+        // The arg is an IDENTIFIER (peer name or slug) — a name may legitimately
+        // contain characters a slug cannot (e.g. "/"), so this only rejects an
+        // empty identifier; the host callback resolves it to a real slug and
+        // validates THAT (`peer_slug_is_safe`) before any path / wire op.
         let ident = input.slug.trim();
         if ident.is_empty() {
             return Ok(ToolResult::fail(

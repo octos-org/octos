@@ -481,9 +481,12 @@ impl HarnessError {
         };
         match self {
             HarnessError::RateLimited {
-                retry_after_secs: Some(s),
-                ..
-            } => ins("retry_after_secs", Value::from(*s)),
+                retry_after_secs, ..
+            } => {
+                if let Some(s) = retry_after_secs {
+                    ins("retry_after_secs", Value::from(*s));
+                }
+            }
             HarnessError::ContextOverflow { limit, used, .. } => {
                 if let Some(v) = limit {
                     ins("limit", Value::from(*v));
@@ -492,9 +495,11 @@ impl HarnessError {
                     ins("used", Value::from(*v));
                 }
             }
-            HarnessError::ProviderUnavailable {
-                status: Some(s), ..
-            } => ins("status", Value::from(*s)),
+            HarnessError::ProviderUnavailable { status, .. } => {
+                if let Some(s) = status {
+                    ins("status", Value::from(*s));
+                }
+            }
             HarnessError::InvalidRequest { detail, .. } => {
                 ins("detail", Value::from(detail.clone()))
             }
@@ -517,7 +522,16 @@ impl HarnessError {
                 ins("depth", Value::from(*depth));
                 ins("limit", Value::from(*limit));
             }
-            _ => {}
+            // Exhaustive on purpose (no `_` arm): a new variant with fields
+            // must fail to compile here rather than silently lose its
+            // detail keys.
+            HarnessError::Authentication { .. }
+            | HarnessError::Quota { .. }
+            | HarnessError::ContentFiltered { .. }
+            | HarnessError::Network { .. }
+            | HarnessError::Timeout { .. }
+            | HarnessError::PolicyDeny { .. }
+            | HarnessError::Internal { .. } => {}
         }
         out
     }

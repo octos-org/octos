@@ -306,6 +306,10 @@ impl Tool for EditFileTool {
             &input.path,
             &new_content,
             "edit_file",
+            // #1976 SECURITY ROUND 2 (codex): `write_grant` Some at this point
+            // means the edit went through the confined path above, so the
+            // lexical-path post-write processors (format, git snapshot) are
+            // skipped — see `finalize_file_write`.
             self.write_grant.is_some(),
         )
         .await;

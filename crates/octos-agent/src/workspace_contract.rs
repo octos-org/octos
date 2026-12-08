@@ -132,6 +132,15 @@ pub(crate) async fn enforce_spawn_task_contract_with_args_and_output_and_context
         return fail_with(error, Some(&resolved_artifacts));
     }
 
+    // Run declarative validators (harness M4.3). Required failures block
+    // terminal success via the same gating pathway as a missing-artifact
+    // failure above — we treat a required validator failure as a hard contract
+    // error and return Failed without entering the delivery phase. Optional
+    // failures surface as warning counters through the ledger.
+    //
+    // Merge workspace-wide validators with the per-spawn-task
+    // `on_completion` list so domain validators declared inline next to the
+    // spawn task contract run in the same gate.
     let mut combined_validators: Vec<Validator> = policy.validation.validators.clone();
     for (index, entry) in task_policy.on_completion.iter().enumerate() {
         combined_validators.push(entry.clone().into_validator(tool_name, index));
@@ -144,6 +153,10 @@ pub(crate) async fn enforce_spawn_task_contract_with_args_and_output_and_context
         ValidatorPhase::Completion,
         input_args.cloned(),
         tool_named_outputs.cloned(),
+        // octos #1034: forward the plugin's `files_to_send` so the
+        // file-list-driven validators (`MagicBytes`, `AudioNonSilent`,
+        // `PerFileNonSilent`) declaring `source = "spawn_only_files"`
+        // can consume the authoritative path set the skill emitted.
         Some(files_to_send.to_vec()),
         sandbox,
     )

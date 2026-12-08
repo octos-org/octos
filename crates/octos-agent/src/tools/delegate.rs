@@ -531,6 +531,8 @@ impl Tool for DelegateTool {
             .as_deref()
             .or(self.harness_event_sink.as_deref());
 
+        // Step 1: depth guard. A parent whose budget is already exhausted
+        // must reject synchronously, without spawning.
         let child_budget = match self.depth_budget.increment() {
             Ok(child) => child,
             Err(error) => {
@@ -545,6 +547,9 @@ impl Tool for DelegateTool {
                     max = self.depth_budget.max,
                     "delegate_task rejected: depth budget exhausted"
                 );
+                // Surface the typed variant through eyre so synchronous
+                // callers can downcast. Report the human-facing message as
+                // well so string-only callers stay readable.
                 return Err(eyre::Report::new(error));
             }
         };

@@ -253,6 +253,8 @@ impl Tool for PeerHandoffTool {
             brief: brief.to_owned(),
             name: name.to_owned(),
             worktree: input.worktree,
+            // Normalize the optional model lane: trim and drop an empty/whitespace
+            // value to `None` so the host only ever sees a real lane key.
             model: trim_non_empty(input.model.as_deref()),
             goal_id: input.goal_id,
             task_id: input.task_id,
@@ -286,6 +288,8 @@ impl Tool for PeerHandoffTool {
                     brief_path = staged.brief_path,
                     cwd = staged.cwd,
                 );
+                // Surface any model-lane note (e.g. an unknown lane fell back to
+                // the primary model) back to the model in the same result.
                 if let Some(note) = &staged.model_note {
                     output.push(' ');
                     output.push_str(note);

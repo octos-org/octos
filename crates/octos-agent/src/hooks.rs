@@ -1213,7 +1213,12 @@ impl HookExecutor {
                     } else {
                         // AFTER-events: a checker reporting problems. ANY
                         // nonzero exit WITH output is FEEDBACK and does NOT
-                        // count toward the breaker. Empty output is infra error.
+                        // count toward the breaker — cargo check exits 101
+                        // on compile errors (#2129 review round 2, finding
+                        // 1), eslint/ruff exit 1, tsc 1/2; a model iterating
+                        // on errors legitimately fails many times in a row.
+                        // Empty output on a nonzero exit is indistinguishable
+                        // from a broken hook: infra error, counted.
                         let mut output = if stderr.is_empty() {
                             stdout
                         } else if stdout.is_empty() {

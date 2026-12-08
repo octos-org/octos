@@ -39,6 +39,15 @@ pub(super) fn unsupported(ctx: &ToolContext) {
 /// optional post-edit formatting (skipped under a write fence), file-state
 /// cache invalidation, and best-effort workspace git snapshotting (also
 /// skipped under a write fence).
+///
+/// `fenced` — #1976 SECURITY ROUND 2 (codex): under a per-path write fence the
+/// post-write processors that re-resolve the LEXICAL path are SKIPPED — a
+/// fenced edit is a leaf-file operation, not a project mutation. Formatting
+/// would run an external tool on a lexical filename, and
+/// `snapshot_workspace_change` lexically derives a repo root and
+/// unconditionally creates dirs/`.git`/objects/commits at NON-granted sibling
+/// paths (reopening the ancestor-swap window the confined edit just closed).
+/// Cache invalidation stays (pure in-memory, path-keyed).
 pub(super) async fn finalize_file_write(
     ctx: &ToolContext,
     base_dir: &Path,
@@ -48,11 +57,18 @@ pub(super) async fn finalize_file_write(
     tool_name: &str,
     fenced: bool,
 ) -> Option<String> {
+    // #1774: opt-in post-edit formatting. Runs BEFORE cache invalidation
+    // and the git snapshot so both observe the final on-disk content.
+    // Best-effort by contract — a formatter failure never fails the write.
+    // Never runs under a fence (see above).
     let format_note = if ctx.format_after_edit && !fenced {
         crate::format::post_edit_format_note(path, content).await
     } else {
         None
     };
+    // M8.4: invalidate any stale cache entry for this path — the file's
+    // contents (and mtime) just changed, so previous reads must not serve
+    // a [FILE_UNCHANGED] stub on the next read.
     if let Some(cache) = ctx.file_state_cache.as_ref() {
         cache.invalidate(path);
     }

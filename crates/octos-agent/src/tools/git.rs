@@ -237,6 +237,7 @@ fn git_status(cwd: &std::path::Path) -> Result<String> {
         && let Ok(blobs) = tree_blob_paths(&tree)
     {
         let tree_paths: std::collections::HashSet<String> = blobs.into_iter().collect();
+        // Files in index but not in HEAD tree = staged new files
         for path in index_sizes.keys() {
             if !tree_paths.contains(path) {
                 staged.push(format!("new: {path}"));

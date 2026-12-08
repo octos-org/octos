@@ -459,6 +459,9 @@ impl ReadFileTool {
                     "byte_offset {requested_offset} is beyond the end of file ({total} bytes)"
                 )));
             }
+            // Snap the start BACK to a UTF-8 boundary (re-serving at most 3
+            // bytes; never leaving a gap), the end back likewise, and
+            // guarantee at least one whole character of progress.
             let start_b = floor_char_boundary(&content, requested_offset);
             let want = input
                 .byte_limit
@@ -479,6 +482,11 @@ impl ReadFileTool {
                     end_b - 1
                 ));
             }
+            // R5: enforce the loop-cap at RUNTIME (not debug_assert, which
+            // release builds drop). Sized to fit under the cap by
+            // construction, so this never actually cuts; it is the real
+            // backstop that keeps the loop's blind head/tail cut from ever
+            // mangling the footer in a release build.
             output = clamp_armed_return(output);
             record_armed_view(ctx, &path, read_meta, start_b, end_b, total, &output);
             return Ok(ToolResult::ok(output));
@@ -684,6 +692,9 @@ impl ReadFileTool {
         let mut skip_cache_put = false;
         if unarmed_cut {
             let budget = floor_char_boundary(&output, cut_budget);
+            // Every formatted content line ends in '\n' and content lines
+            // never contain one, so the last newline inside the budget is a
+            // whole-line boundary.
             match output[..budget].rfind('\n') {
                 Some(nl) => {
                     output.truncate(nl + 1);
@@ -809,6 +820,10 @@ fn record_armed_view(
     output: &str,
 ) {
     let session = ctx.parent_session_key.as_deref().unwrap_or_default();
+    // T-0380: mirror the loop's routing — a file-content tool only
+    // gets the credentials scrub, so `tainted` keeps meaning "the
+    // model did not receive these exact bytes" (a 64-hex lockfile
+    // checksum is verbatim, not taint).
     let tainted = crate::sanitize::sanitize_credentials(output) != output;
     super::read_window::record_view(
         session,
@@ -868,5 +883,9 @@ fn user_range(start: Option<usize>, end: Option<usize>) -> Option<(u64, u64)> {
 /// re-reading the file. A full-file cache satisfies any request. A partial
 /// cache satisfies a request only if the ranges agree exactly.
 fn cache_matches_request(entry: &CacheEntry, requested_range: Option<(u64, u64)>) -> bool {
+    // Full-file cache covers a full-file request (`None == None`). A
+    // full-file read cannot satisfy a partial request without knowing the
+    // file's line count — be conservative — and a partial cache cannot
+    // satisfy a full request; so only an exact range match hits.
     entry.view_range == requested_range
 }
