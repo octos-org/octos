@@ -516,6 +516,7 @@ impl Agent {
         turn: &mut LoopTurnState,
         iteration: u32,
         task_mode: bool,
+        tracker: Option<&TokenTracker>,
     ) {
         self.llm.ensure_ready().await;
         if task_mode {
@@ -529,7 +530,32 @@ impl Agent {
             PromptContextPhase::Iteration
         };
         self.prepare_prompt_with_context_manager(messages, phase, iteration);
-        if let Some(summary) = self.take_compaction_summary() {
+        let output = self.take_compaction_output();
+        let u = &output.usage;
+        // Most iterations compact nothing; a zero record must not mark the turn priced.
+        let spent =
+            u.input_tokens + u.output_tokens + u.cache_read_tokens + u.cache_write_tokens > 0;
+        let usage = octos_core::TokenUsage {
+            input_tokens: output.usage.input_tokens,
+            output_tokens: output.usage.output_tokens,
+            reasoning_tokens: output.usage.reasoning_tokens,
+            cache_read_tokens: output.usage.cache_read_tokens,
+            cache_write_tokens: output.usage.cache_write_tokens,
+        };
+        if spent {
+            turn.record_usage(
+                &usage,
+                tracker,
+                self.response_usage_cost(
+                    usage.input_tokens,
+                    usage.output_tokens,
+                    usage.cache_read_tokens,
+                    usage.cache_write_tokens,
+                    None,
+                ),
+            );
+        }
+        if let Some(summary) = output.summary {
             self.save_conversation_episode(summary).await;
         }
     }
@@ -1240,7 +1266,7 @@ impl Agent {
                     // #2359: the grace iteration is the turn's terminal
                     // response, so it runs tools-disabled. A provider that
                     // ignores the empty slice gets its calls dropped below.
-                    self.prepare_model_prompt(&mut messages, &mut turn, iteration, false)
+                    self.prepare_model_prompt(&mut messages, &mut turn, iteration, false, tracker)
                         .await;
                     let total_usage = turn.total_usage().clone();
 
@@ -2110,7 +2136,7 @@ impl Agent {
                 };
                 // #2359: the grace iteration is the task's terminal response,
                 // so it runs tools-disabled, like the conversation loop.
-                self.prepare_model_prompt(&mut messages, &mut turn, iteration, true)
+                self.prepare_model_prompt(&mut messages, &mut turn, iteration, true, tracker)
                     .await;
                 let total_usage = turn.total_usage().clone();
 

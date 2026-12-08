@@ -882,6 +882,11 @@ pub(super) async fn run_standalone_turn(
             warn_ledger_failure("pre-turn context lifecycle", &error);
         }
     }
+    // #2131: restore an aged or evicted tool output by its tool_call_id from
+    // this session's context ledger, as the gateway does.
+    tool_registry.register(octos_agent::tools::RecallTool::new(std::sync::Arc::new(
+        crate::session_actor::SessionToolOutputLedger(context_manager.clone()),
+    )));
 
     // For hosted multi-tenant standalone serve, the file API resolves
     // `/api/files/...` against the per-profile data dir (`<server_data>/
