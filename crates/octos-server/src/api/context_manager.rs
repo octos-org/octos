@@ -1071,8 +1071,8 @@ fn context_event_semantic_content(event_kind: ContextEventKind, content: &str) -
     }
 }
 
-/// Memory snapshot and peer-team index rows replace earlier same-label rows. Never
-/// `peer-results-ready`/`peer-input-rejected`: incremental, a repeat is a new event.
+/// Memory snapshot and peer-team index rows replace earlier same-label rows. The re-nudged
+/// incremental `peer-results-ready`/`peer-input-rejected` never: a repeat is a new event.
 fn is_full_snapshot_event(event_kind: ContextEventKind, label: &str) -> bool {
     event_kind == ContextEventKind::MemoryUpdate
         || (event_kind == ContextEventKind::PeerResultsReady && label == "workspace-peer-team")
@@ -2165,6 +2165,8 @@ impl ContextManager {
     ) -> Option<TranscriptItemId> {
         let label = label.into();
         let content = content.into();
+        let incremental = event_kind == ContextEventKind::PeerResultsReady
+            && !is_full_snapshot_event(event_kind, &label);
         if let Some((existing_label, existing_content)) = self.items.iter().rev().find_map(|item| {
             let TranscriptItemKind::ContextEvent {
                 event_kind: existing_kind,
@@ -2178,7 +2180,7 @@ impl ContextManager {
                 && (!is_full_snapshot_event(event_kind, &label) || *existing_label == label))
                 .then_some((existing_label.as_str(), existing_content.as_str()))
         }) {
-            if existing_label == label && existing_content == content {
+            if existing_label == label && existing_content == content && !incremental {
                 return None;
             }
         }
