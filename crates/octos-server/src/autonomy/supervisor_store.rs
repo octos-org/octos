@@ -326,13 +326,6 @@ pub enum SupervisorEvent {
     GroupRegistered {
         group: SupervisedGroupRecord,
     },
-    GroupTerminal {
-        group_id: String,
-        terminal: TerminalState,
-    },
-    ChildStarted {
-        child: ChildAgentRecord,
-    },
     /// A checked admission or update. The complete child and its optional
     /// cohort binding share one ledger row, including terminal-first mirrors.
     AgentAdmitted {
@@ -343,11 +336,6 @@ pub enum SupervisorEvent {
     },
     Heartbeat {
         ping: HeartbeatPing,
-    },
-    ChildTerminal {
-        group_id: String,
-        child_id: String,
-        terminal: TerminalState,
     },
     ArtifactUpdated {
         artifact: ArtifactRecord,
@@ -380,51 +368,6 @@ pub enum SupervisorEvent {
         /// attempt-2 correction was already durably queued).
         #[serde(default)]
         attempt: u32,
-    },
-    /// #15b — durable join-epoch bump marker. `upsert_agent` bumps a group's
-    /// join epoch IN MEMORY when a new agent is admitted into an
-    /// already-joined group; without this record a crash before the bumped
-    /// epoch's scatter persists would restart at the last persisted epoch and
-    /// the reconcile pass could never derive the lost epoch's join key.
-    /// `apply_event` upserts the group's cohort-scoped `join_epoch` metadata
-    /// (max wins).
-    ///
-    /// #19 (round-4 B1) — `cwd_hash` carries the admitted agent's workspace
-    /// cohort (the same `DefaultHasher`-over-`Option<String>` value the join
-    /// key embeds): a bump under one workspace must not lift another
-    /// workspace's join epoch. `#[serde(default)]` keeps pre-#19 events
-    /// readable — they deserialize with 0 and map onto the NONE-workspace
-    /// cohort; pre-#19 stores only ever persisted the None-cwd cohort in
-    /// practice (every existing test fixture upserts with `cwd: None`), so
-    /// this fallback is exact there and best-effort elsewhere.
-    GroupEpochBumped {
-        group_id: String,
-        new_epoch: u64,
-        observed_at_ms: u64,
-        #[serde(default)]
-        cwd_hash: u64,
-    },
-    /// #20 (round-4 B2) — ATOMIC cohort admission. One durable event binds
-    /// the cohort admission, the admitted child's identity, AND the bumped
-    /// join epoch, replacing the two-step "bump in memory, then best-effort
-    /// `GroupEpochBumped`, then insert + persist the child" sequence whose
-    /// crash windows could (a) lose a join (marker failed, child durable) or
-    /// (b) fabricate a phantom join (marker durable, child lost). The event
-    /// id embeds the child id, so replaying the SAME admission is idempotent.
-    ///
-    /// `apply_event` appends `child_id:new_epoch` to the group's
-    /// `admissions#{cwd_hash}` metadata (comma list, append-if-absent) and
-    /// max-upserts the cohort-scoped `join_epoch#{cwd_hash}` marker — so the
-    /// restore side reads ONE metadata surface. The seed pass only TRUSTS an
-    /// admission whose child exists in `children` (durable child record),
-    /// which closes the phantom-join window.
-    CohortAdmission {
-        group_id: String,
-        #[serde(default)]
-        cwd_hash: u64,
-        child_id: String,
-        new_epoch: u64,
-        observed_at_ms: u64,
     },
 }
 
@@ -478,7 +421,7 @@ pub struct SupervisorState {
 impl SupervisorState {
     pub fn apply_ledger_row(&mut self, row: &SupervisorEventLedgerRow) {
         if self.accept_ledger_row(row) {
-            self.apply_event(&row.event, row.recorded_at_ms);
+            self.apply_event(&row.event);
         }
     }
 
@@ -489,18 +432,9 @@ impl SupervisorState {
         row.event_id.is_empty() || self.applied_event_ids.insert(row.event_id.clone())
     }
 
-    pub fn apply_event(&mut self, event: &SupervisorEvent, recorded_at_ms: u64) {
+    pub fn apply_event(&mut self, event: &SupervisorEvent) {
         match event {
             SupervisorEvent::GroupRegistered { group } => self.upsert_group(group.clone()),
-            SupervisorEvent::GroupTerminal { group_id, terminal } => {
-                let group = self.ensure_group(group_id, recorded_at_ms);
-                if should_replace_terminal(&group.terminal, terminal) {
-                    group.status = group_status_for_terminal(&terminal.kind);
-                    group.updated_at_ms = group.updated_at_ms.max(terminal.finished_at_ms);
-                    group.terminal = Some(terminal.clone());
-                }
-            }
-            SupervisorEvent::ChildStarted { child } => self.upsert_child(child.clone()),
             SupervisorEvent::AgentAdmitted {
                 group,
                 child,
@@ -509,11 +443,6 @@ impl SupervisorState {
                 self.apply_agent_admitted(group.clone(), child.clone(), cohort.as_ref());
             }
             SupervisorEvent::Heartbeat { ping } => self.apply_heartbeat(ping.clone()),
-            SupervisorEvent::ChildTerminal {
-                group_id,
-                child_id,
-                terminal,
-            } => self.apply_child_terminal(group_id, child_id, terminal.clone(), recorded_at_ms),
             SupervisorEvent::ArtifactUpdated { artifact } => self.upsert_artifact(artifact.clone()),
             SupervisorEvent::ContinuationQueued { continuation } => {
                 self.upsert_continuation(continuation.clone())
@@ -539,73 +468,6 @@ impl SupervisorState {
                 result.clone(),
                 *attempt,
             ),
-            SupervisorEvent::GroupEpochBumped {
-                group_id,
-                new_epoch,
-                observed_at_ms,
-                cwd_hash,
-            } => {
-                // #15b — durable epoch bump: max-upsert the group's
-                // `join_epoch` metadata so a restart restores the HIGHEST
-                // admitted epoch, not just the highest PERSISTED scatter.
-                // #19 (round-4 B1) — the metadata key is cohort-scoped
-                // (`join_epoch#{cwd_hash}`): each workspace cohort restores
-                // its OWN highest admitted epoch. Pre-#19 events carry
-                // `cwd_hash: 0` via `#[serde(default)]` and keep landing on
-                // the NONE-workspace cohort key.
-                let group = self.ensure_group(group_id, *observed_at_ms);
-                let metadata_key = format!("join_epoch#{cwd_hash}");
-                let existing = group
-                    .metadata
-                    .get(&metadata_key)
-                    .and_then(|value| value.as_u64())
-                    .unwrap_or(0);
-                if *new_epoch > existing {
-                    group
-                        .metadata
-                        .insert(metadata_key, serde_json::Value::from(*new_epoch));
-                }
-                group.updated_at_ms = group.updated_at_ms.max(*observed_at_ms);
-            }
-            SupervisorEvent::CohortAdmission {
-                group_id,
-                cwd_hash,
-                child_id,
-                new_epoch,
-                observed_at_ms,
-            } => {
-                // #20 (round-4 B2) — record the admission in the cohort's
-                // `admissions#{cwd_hash}` metadata as a `child_id:new_epoch`
-                // comma list (append-if-absent by CHILD, so a replayed
-                // admission is a no-op). This is deliberately the ONLY
-                // metadata the event writes: the seed pass derives the cohort
-                // epoch from this list under the child-exists gate (an
-                // admission whose child record is not durable does NOT lift
-                // the epoch), whereas the legacy `join_epoch#{cwd_hash}`
-                // marker — written by the pre-#20 `GroupEpochBumped` arm — is
-                // read ungated for backward compatibility. Writing both from
-                // THIS arm would re-open the phantom-join window.
-                let group = self.ensure_group(group_id, *observed_at_ms);
-                let admissions_key = format!("admissions#{cwd_hash}");
-                let entry = format!("{child_id}:{new_epoch}");
-                let mut list: Vec<String> = group
-                    .metadata
-                    .get(&admissions_key)
-                    .and_then(|value| value.as_str())
-                    .filter(|s| !s.is_empty())
-                    .map(|s| s.split(',').map(str::to_owned).collect())
-                    .unwrap_or_default();
-                if !list
-                    .iter()
-                    .any(|e| e.split(':').next() == Some(child_id.as_str()))
-                {
-                    list.push(entry);
-                    group
-                        .metadata
-                        .insert(admissions_key, serde_json::Value::from(list.join(",")));
-                }
-                group.updated_at_ms = group.updated_at_ms.max(*observed_at_ms);
-            }
         }
     }
 
@@ -779,28 +641,6 @@ impl SupervisorState {
                 child.status = ChildStatus::Running;
             }
         }
-    }
-
-    fn apply_child_terminal(
-        &mut self,
-        group_id: &str,
-        child_id: &str,
-        terminal: TerminalState,
-        recorded_at_ms: u64,
-    ) {
-        self.ensure_group(group_id, recorded_at_ms);
-        self.remember_child(group_id, child_id, recorded_at_ms);
-        let key = child_key(group_id, child_id);
-        let child = self
-            .children
-            .entry(key)
-            .or_insert_with(|| ChildAgentRecord::new(group_id, child_id, recorded_at_ms));
-        if should_replace_terminal(&child.terminal, &terminal) {
-            child.updated_at_ms = child.updated_at_ms.max(terminal.finished_at_ms);
-            child.status = child_status_for_terminal(&terminal.kind);
-            child.terminal = Some(terminal);
-        }
-        self.recompute_group_terminal(group_id);
     }
 
     fn upsert_artifact(&mut self, artifact: ArtifactRecord) {
@@ -1302,7 +1142,7 @@ impl SupervisorStore {
                 if let Some(current) = existing {
                     scratch.continuations.insert(key.clone(), current);
                 }
-                scratch.apply_event(&event, recorded_at_ms);
+                scratch.apply_event(&event);
                 if let Some(updated) = scratch.continuations.get(&key) {
                     let json = serde_json::to_string(updated)
                         .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
@@ -1508,9 +1348,9 @@ impl SupervisorStore {
                 "agent admission group does not match the child's group",
             ));
         }
-        // The locked sequence allocator supplies a fresh event id. Unlike
-        // ChildStarted's stable id, it allows later checked child updates,
-        // including multiple updates within the same millisecond.
+        // The locked sequence allocator supplies a fresh event id so later
+        // checked child updates (including multiple updates within the same
+        // millisecond) are preserved.
         self.append_event(
             "",
             SupervisorEvent::AgentAdmitted {
@@ -1686,7 +1526,6 @@ impl SupervisorStore {
         if entries.is_empty() {
             return Ok(());
         }
-        let recorded_at_ms = unix_time_millis();
         self.with_continuations_conn(|conn| {
             let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             let mut prev_seq: u64 = tx
@@ -1721,16 +1560,13 @@ impl SupervisorStore {
                     if let Some(current) = existing {
                         scratch.continuations.insert(key.clone(), current);
                     }
-                    scratch.apply_event(
-                        &SupervisorEvent::ContinuationCompleted {
-                            group_id: entry.group_id.clone(),
-                            continuation_id: entry.continuation_id.clone(),
-                            completed_at_ms: entry.completed_at_ms,
-                            result: Some(entry.result.clone()),
-                            attempt: entry.attempt,
-                        },
-                        recorded_at_ms,
-                    );
+                    scratch.apply_event(&SupervisorEvent::ContinuationCompleted {
+                        group_id: entry.group_id.clone(),
+                        continuation_id: entry.continuation_id.clone(),
+                        completed_at_ms: entry.completed_at_ms,
+                        result: Some(entry.result.clone()),
+                        attempt: entry.attempt,
+                    });
                     if let Some(updated) = scratch.continuations.get(&key) {
                         let json = serde_json::to_string(updated)
                             .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
@@ -2528,26 +2364,12 @@ fn continuation_rank(status: &ContinuationStatus) -> u8 {
     }
 }
 
-fn child_status_for_terminal(kind: &TerminalKind) -> ChildStatus {
-    match kind {
-        TerminalKind::Completed => ChildStatus::Completed,
-        TerminalKind::Failed => ChildStatus::Failed,
-        TerminalKind::Cancelled => ChildStatus::Cancelled,
-    }
-}
-
 fn group_status_for_terminal(kind: &TerminalKind) -> GroupStatus {
     match kind {
         TerminalKind::Completed => GroupStatus::Completed,
         TerminalKind::Failed => GroupStatus::Failed,
         TerminalKind::Cancelled => GroupStatus::Cancelled,
     }
-}
-
-fn should_replace_terminal(existing: &Option<TerminalState>, next: &TerminalState) -> bool {
-    existing
-        .as_ref()
-        .is_none_or(|current| next.finished_at_ms >= current.finished_at_ms)
 }
 
 fn is_auto_group_terminal(terminal: &Option<TerminalState>) -> bool {
