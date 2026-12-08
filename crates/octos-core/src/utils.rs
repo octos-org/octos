@@ -119,7 +119,7 @@ pub fn truncate_head_tail_report(s: &str, max_len: usize, head_ratio: f32) -> Tr
 /// Note on `search` vs `deep_search`: the bundled deep-search skill exposes
 /// its runtime tool as `search` (see `app-skills/deep-search/manifest.json`
 /// — `"tool_name": "search"`). Execution looks limits up by the runtime tool
-/// name, so the larger budget MUST be keyed on `search` to take effect for the
+/// name, so the 200K budget MUST be keyed on `search` to take effect for the
 /// shipping skill. `deep_search` is kept as a defensive alias / contract slot
 /// for future variants and any external consumers that key on the contract
 /// name rather than the runtime name.
@@ -133,8 +133,8 @@ pub fn tool_output_limit(tool_name: &str) -> usize {
         // `search` is the runtime tool name of the bundled deep-search skill
         // (see `app-skills/deep-search/manifest.json`); `deep_search` is the
         // contract slot kept as a defensive alias for future variants.
-        "search" => 48_000,
-        "deep_search" => 48_000,
+        "search" => 200_000,
+        "deep_search" => 200_000,
         _ => 24_000, // global default
     }
 }
