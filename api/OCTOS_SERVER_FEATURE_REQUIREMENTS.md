@@ -212,8 +212,9 @@ Expected flow:
 Current implementation already includes many server primitives that should be
 preserved and tested:
 
-- Shared AppUI/UI Protocol types in `crates/octos-ui-protocol/src/ui_protocol.rs` and
-  `crates/octos-ui-protocol/src/app_ui.rs`.
+- Shared AppUI/UI Protocol types and frame codec in
+  `crates/octos-ui-protocol/src/ui_protocol.rs` and
+  `crates/octos-ui-protocol/src/app_ui_codec.rs`.
 - WebSocket AppUI handler in `crates/octos-server/src/api/ui_protocol_transport.rs`.
 - Approval rules in `crates/octos-server/src/api/oup/approval_rules.rs`.
 - Durable UI ledger in `crates/octos-server/src/api/ui_protocol_ledger.rs`.

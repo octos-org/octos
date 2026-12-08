@@ -485,13 +485,18 @@ an absent or unsupported `jsonrpc` version as `invalid_request` (see §10).
 The logical command/event names below mirror the current wire inventory:
 
 - command source of truth:
-  `crates/octos-ui-protocol/src/ui_protocol.rs::UI_PROTOCOL_COMMAND_METHODS`,
-  `UI_PROTOCOL_FIRST_SERVER_METHODS`, and
-  `crates/octos-server/src/api/oup/constants.rs::APPUI_EXTRA_METHODS`
+  `crates/octos-ui-protocol/src/ui_protocol.rs::UI_PROTOCOL_FIRST_SERVER_METHODS`,
+  `crates/octos-server/src/api/oup/constants.rs::APPUI_EXTRA_METHODS`, and the
+  assembled server method table in
+  `crates/octos-server/src/api/oup/rpc_autonomy.rs::ui_protocol_server_supported_methods`
+  (which also includes `notification_rpc::METHODS` and
+  `crates/octos-ui-protocol/src/im_group_bindings.rs::METHODS`)
 - notification source of truth:
   `crates/octos-ui-protocol/src/ui_protocol.rs::UI_PROTOCOL_NOTIFICATION_METHODS`
-- executable route inventory: the dispatcher's supported-methods table in
-  `crates/octos-server/src/api/ui_protocol_transport.rs` (admission is
+- executable route inventory: the dispatcher's supported-methods admission in
+  `crates/octos-server/src/api/oup/rpc_autonomy.rs::ui_protocol_server_supported_methods`
+  and the WS/stdio router in `crates/octos-server/src/api/ui_protocol_transport.rs`
+  and `crates/octos-server/src/api/oup/driver.rs` (admission is
   enforced there). The former `e2e/fixtures/appui-conformance/` Core-side
   fixture was deleted by #3514 and is **historical only** — no longer an
   executable contract; fixture replay now lives on the octoscode-web side
@@ -2641,9 +2646,10 @@ optional `data.detail` field (REST handler's human-readable error text,
 capped at 2 KiB) so panels can render REST-source error messages without a
 second round trip.
 
-Request/response Rust types live in `crates/octos-ui-protocol/src/ui_protocol.rs`
-(`SessionListParams`/`SessionListResult`, …, `ContentBulkDeleteParams`/
-`ContentBulkDeleteResult`).
+Request param Rust types live in `crates/octos-ui-protocol/src/ui_protocol.rs`
+(`SessionListParams`, …, `ContentBulkDeleteParams`, along with actively used
+response types such as `SessionListResult`); the server dispatcher emits the
+JSON result shapes specified below directly.
 
 #### `session/list`
 
