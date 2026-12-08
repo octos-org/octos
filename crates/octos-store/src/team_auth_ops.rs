@@ -3,15 +3,15 @@
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use chrono::{DateTime, Utc};
-use rusqlite::{OptionalExtension, Transaction, params};
+use rusqlite::{Transaction, params};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use crate::team_audit::{TeamAuditInput, insert_audit_tx, table_exists};
 use crate::team_auth::{
-    EffectiveGrant, RosterGrant, TeamAuthError, TeamSeat, TeamStore, map_sql, normalize_email,
-    now_ms, ts_to_utc,
+    EffectiveGrant, RosterGrant, TeamAuthError, TeamSeat, TeamStore, normalize_email, now_ms,
+    ts_to_utc, tx_exec, tx_query_all, tx_query_opt,
 };
 use crate::team_ownership::cancel_transfers_for_member_tx;
 
@@ -130,18 +130,60 @@ fn digest_token(token: &str) -> Vec<u8> {
     Sha256::digest(token.as_bytes()).to_vec()
 }
 
-fn load_member(
+fn mint_invite_token(
+    ttl_secs: Option<i64>,
+    now: i64,
+) -> Result<(String, Vec<u8>, i64), TeamAuthError> {
+    let ttl = ttl_secs.unwrap_or(DEFAULT_INVITE_TTL_SECS);
+    if !(MIN_INVITE_TTL_SECS..=MAX_INVITE_TTL_SECS).contains(&ttl) {
+        return Err(TeamAuthError::InvalidInput(
+            "expires_in_secs out of range".into(),
+        ));
+    }
+    let mut raw = [0u8; 32];
+    getrandom::getrandom(&mut raw)
+        .map_err(|e| TeamAuthError::Internal(format!("random failed: {e}")))?;
+    let token = URL_SAFE_NO_PAD.encode(raw);
+    let digest = digest_token(&token);
+    Ok((token, digest, now + ttl * 1000))
+}
+
+fn load_modifiable_member(
     tx: &Transaction<'_>,
     tenant: &str,
     mid: &str,
-) -> Result<Option<(String, bool, String, i64)>, TeamAuthError> {
-    tx.query_row(
+    has_expected: bool,
+    owner_err: TeamAuthError,
+) -> Result<(String, i64), TeamAuthError> {
+    let Some((user_id, is_owner, status, rev)) = tx_query_opt(
+        tx,
         "SELECT user_id, is_owner, status, revision FROM team_members WHERE id = ?1 AND tenant_id = ?2",
         params![mid, tenant],
-        |r| Ok((r.get(0)?, r.get::<_, i64>(1)? != 0, r.get(2)?, r.get(3)?)),
-    )
-    .optional()
-    .map_err(map_sql)
+        |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, i64>(1)? != 0,
+                r.get::<_, String>(2)?,
+                r.get::<_, i64>(3)?,
+            ))
+        },
+    )?
+    else {
+        return Err(TeamAuthError::NotFound("active member not found".into()));
+    };
+    if status != "active" {
+        return Err(if has_expected {
+            TeamAuthError::Conflict(format!(
+                "roster changed since it was read (member is {status}, revision {rev}); reload and retry"
+            ))
+        } else {
+            TeamAuthError::NotFound("active member not found".into())
+        });
+    }
+    if is_owner {
+        return Err(owner_err);
+    }
+    Ok((user_id, rev))
 }
 
 fn mark_member_removed(
@@ -150,25 +192,24 @@ fn mark_member_removed(
     rev: i64,
     now: i64,
 ) -> Result<(), TeamAuthError> {
-    tx.execute(
+    tx_exec(
+        tx,
         "UPDATE team_members SET status = 'removed', removed_ms = ?1, revision = ?2 WHERE id = ?3",
         params![now, rev, mid],
-    )
-    .map_err(map_sql)?;
+    )?;
     crate::team_spend::cancel_member_pending_overrides_tx(tx, mid, None, now)?;
-    tx.execute(
+    tx_exec(
+        tx,
         "DELETE FROM team_grants WHERE membership_id = ?1",
         params![mid],
-    )
-    .map_err(map_sql)?;
-    tx.execute(
+    )?;
+    tx_exec(
+        tx,
         "UPDATE team_invitations SET state = 'revoked', revoked_ms = ?1
          WHERE issuer_member_id = ?2 AND state = 'open'",
         params![now, mid],
-    )
-    .map_err(map_sql)?;
-    cancel_transfers_for_member_tx(tx, mid, now)?;
-    Ok(())
+    )?;
+    cancel_transfers_for_member_tx(tx, mid, now)
 }
 
 fn lookup_invitation(
@@ -176,7 +217,8 @@ fn lookup_invitation(
     tenant: &str,
     digest: &[u8],
 ) -> Result<Option<InvitationRow>, TeamAuthError> {
-    tx.query_row(
+    tx_query_opt(
+        tx,
         "SELECT i.id, i.recipient_email, i.workspace_id, w.label, i.seat, i.issuer_member_id,
                 i.expires_ms, i.state, i.accepted_by_member_id
          FROM team_invitations i JOIN team_workspaces w ON w.id = i.workspace_id
@@ -196,8 +238,6 @@ fn lookup_invitation(
             })
         },
     )
-    .optional()
-    .map_err(map_sql)
 }
 
 fn classify_invitation(
@@ -259,47 +299,34 @@ impl TeamStore {
             ));
         }
         let email = normalize_email(recipient_email)?;
-        let ttl = ttl_secs.unwrap_or(DEFAULT_INVITE_TTL_SECS);
-        if !(MIN_INVITE_TTL_SECS..=MAX_INVITE_TTL_SECS).contains(&ttl) {
-            return Err(TeamAuthError::InvalidInput(
-                "expires_in_secs out of range".into(),
-            ));
-        }
-        let mut raw = [0u8; 32];
-        getrandom::getrandom(&mut raw)
-            .map_err(|e| TeamAuthError::Internal(format!("random failed: {e}")))?;
-        let token = URL_SAFE_NO_PAD.encode(raw);
-        let digest = digest_token(&token);
         let (now, inv_id, tenant) = (
             now_ms(),
             format!("inv_{}", Uuid::new_v4().simple()),
             self.tenant_id(),
         );
-        let expires_ms = now + ttl * 1000;
+        let (token, digest, expires_ms) = mint_invite_token(ttl_secs, now)?;
         let workspace_label = self.tx(|tx| {
             let issuer_id = Self::require_owner(tx, tenant, owner.user_id, owner.created_ms)?;
-            let label: String = tx
-                .query_row(
-                    "SELECT label FROM team_workspaces WHERE id = ?1 AND tenant_id = ?2",
-                    params![workspace_id, tenant],
-                    |r| r.get(0),
-                )
-                .optional()
-                .map_err(map_sql)?
-                .ok_or_else(|| TeamAuthError::NotFound("workspace not found".into()))?;
-            tx.execute(
+            let label: String = tx_query_opt(
+                tx,
+                "SELECT label FROM team_workspaces WHERE id = ?1 AND tenant_id = ?2",
+                params![workspace_id, tenant],
+                |r| r.get(0),
+            )?
+            .ok_or_else(|| TeamAuthError::NotFound("workspace not found".into()))?;
+            tx_exec(
+                tx,
                 "UPDATE team_invitations SET state = 'revoked', revoked_ms = ?1
                  WHERE tenant_id = ?2 AND recipient_email = ?3 AND workspace_id = ?4 AND state = 'open'",
                 params![now, tenant, &email, workspace_id],
-            )
-            .map_err(map_sql)?;
-            tx.execute(
+            )?;
+            tx_exec(
+                tx,
                 "INSERT INTO team_invitations
                  (id, tenant_id, token_digest, recipient_email, workspace_id, seat, issuer_member_id, created_ms, expires_ms, state)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'open')",
                 params![&inv_id, tenant, &digest, &email, workspace_id, seat.as_str(), &issuer_id, now, expires_ms],
-            )
-            .map_err(map_sql)?;
+            )?;
             insert_audit_tx(tx, tenant, now, TeamAuditInput::allowed(owner.user_id, Some(&issuer_id), Some(workspace_id), "invitation.create", Some(&inv_id)))?;
             Ok(label)
         })?;
@@ -367,38 +394,36 @@ impl TeamStore {
             let seat = TeamSeat::parse_grant(&inv.seat_raw)
                 .ok_or_else(|| TeamAuthError::Internal("invalid stored seat".into()))?;
             let member_id = if let Some((id, _, _)) = Self::active_member(tx, tenant, actor.user_id, actor.created_ms)? {
-                tx.execute("UPDATE team_members SET revision = revision + 1, email = ?1 WHERE id = ?2", params![&email, &id])
-                    .map_err(map_sql)?;
+                tx_exec(tx, "UPDATE team_members SET revision = revision + 1, email = ?1 WHERE id = ?2", params![&email, &id])?;
                 id
             } else {
                 let id = format!("mem_{}", Uuid::new_v4().simple());
-                tx.execute(
+                tx_exec(
+                    tx,
                     "INSERT INTO team_members
                      (id, tenant_id, user_id, account_created_ms, email, is_owner, status, revision, created_ms)
                      VALUES (?1, ?2, ?3, ?4, ?5, 0, 'active', 1, ?6)",
                     params![&id, tenant, actor.user_id, actor.created_ms, &email, now],
-                )
-                .map_err(map_sql)?;
+                )?;
                 id
             };
-            let consumed = tx
-                .execute(
-                    "UPDATE team_invitations SET state = 'accepted', accepted_by_member_id = ?1, accepted_ms = ?2
-                     WHERE id = ?3 AND state = 'open' AND expires_ms > ?4",
-                    params![&member_id, now, &inv.id, now],
-                )
-                .map_err(map_sql)?;
+            let consumed = tx_exec(
+                tx,
+                "UPDATE team_invitations SET state = 'accepted', accepted_by_member_id = ?1, accepted_ms = ?2
+                 WHERE id = ?3 AND state = 'open' AND expires_ms > ?4",
+                params![&member_id, now, &inv.id, now],
+            )?;
             if consumed != 1 {
                 return Err(TeamAuthError::AlreadyAccepted);
             }
-            tx.execute(
+            tx_exec(
+                tx,
                 "INSERT INTO team_grants (membership_id, workspace_id, seat, revision, updated_ms)
                  VALUES (?1, ?2, ?3, 1, ?4)
                  ON CONFLICT(membership_id, workspace_id) DO UPDATE
                  SET seat = excluded.seat, revision = team_grants.revision + 1, updated_ms = excluded.updated_ms",
                 params![&member_id, &inv.workspace_id, seat.as_str(), now],
-            )
-            .map_err(map_sql)?;
+            )?;
             insert_audit_tx(tx, tenant, now, TeamAuditInput::allowed(actor.user_id, Some(&member_id), Some(&inv.workspace_id), "invitation.accept", Some(&inv.id)))?;
             Ok(InvitationAcceptance {
                 membership_id: member_id,
@@ -417,13 +442,12 @@ impl TeamStore {
         let (now, tenant) = (now_ms(), self.tenant_id());
         self.tx(|tx| {
             let owner_id = Self::require_owner(tx, tenant, owner.user_id, owner.created_ms)?;
-            let updated = tx
-                .execute(
-                    "UPDATE team_invitations SET state = 'revoked', revoked_ms = ?1
-                     WHERE id = ?2 AND tenant_id = ?3 AND state = 'open'",
-                    params![now, invitation_id, tenant],
-                )
-                .map_err(map_sql)?;
+            let updated = tx_exec(
+                tx,
+                "UPDATE team_invitations SET state = 'revoked', revoked_ms = ?1
+                 WHERE id = ?2 AND tenant_id = ?3 AND state = 'open'",
+                params![now, invitation_id, tenant],
+            )?;
             if updated == 0 {
                 return Err(TeamAuthError::NotFound("open invitation not found".into()));
             }
@@ -455,19 +479,8 @@ impl TeamStore {
         invitation_id: &str,
         ttl_secs: Option<i64>,
     ) -> Result<CreatedInvitation, TeamAuthError> {
-        let ttl = ttl_secs.unwrap_or(DEFAULT_INVITE_TTL_SECS);
-        if !(MIN_INVITE_TTL_SECS..=MAX_INVITE_TTL_SECS).contains(&ttl) {
-            return Err(TeamAuthError::InvalidInput(
-                "expires_in_secs out of range".into(),
-            ));
-        }
-        let mut raw = [0u8; 32];
-        getrandom::getrandom(&mut raw)
-            .map_err(|e| TeamAuthError::Internal(format!("random failed: {e}")))?;
-        let token = URL_SAFE_NO_PAD.encode(raw);
-        let digest = digest_token(&token);
         let (now, tenant) = (now_ms(), self.tenant_id());
-        let expires_ms = now + ttl * 1000;
+        let (token, digest, expires_ms) = mint_invite_token(ttl_secs, now)?;
         self.tx(|tx| {
             let issuer_id = Self::require_owner(tx, tenant, owner.user_id, owner.created_ms)?;
             let (inv_rowid, email, workspace_id, workspace_label, seat_raw, state): (
@@ -477,58 +490,44 @@ impl TeamStore {
                 String,
                 String,
                 String,
-            ) = tx
-                .query_row(
-                    "SELECT i.rowid, i.recipient_email, i.workspace_id, w.label, i.seat, i.state
-                     FROM team_invitations i JOIN team_workspaces w ON w.id = i.workspace_id
-                     WHERE i.id = ?1 AND i.tenant_id = ?2",
-                    params![invitation_id, tenant],
-                    |r| {
-                        Ok((
-                            r.get(0)?,
-                            r.get(1)?,
-                            r.get(2)?,
-                            r.get(3)?,
-                            r.get(4)?,
-                            r.get(5)?,
-                        ))
-                    },
-                )
-                .optional()
-                .map_err(map_sql)?
-                .ok_or_else(|| TeamAuthError::NotFound("invitation not found".into()))?;
+            ) = tx_query_opt(
+                tx,
+                "SELECT i.rowid, i.recipient_email, i.workspace_id, w.label, i.seat, i.state
+                 FROM team_invitations i JOIN team_workspaces w ON w.id = i.workspace_id
+                 WHERE i.id = ?1 AND i.tenant_id = ?2",
+                params![invitation_id, tenant],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+            )?
+            .ok_or_else(|| TeamAuthError::NotFound("invitation not found".into()))?;
             if state == "accepted" {
                 return Err(TeamAuthError::Conflict(
                     "invitation was accepted concurrently; reload the roster".into(),
                 ));
             }
-            let superseded = tx
-                .query_row(
-                    "SELECT 1 FROM team_invitations
-                     WHERE tenant_id = ?1 AND recipient_email = ?2 AND workspace_id = ?3
-                       AND id != ?4 AND (rowid > ?5 OR state = 'open')
-                     LIMIT 1",
-                    params![tenant, &email, &workspace_id, invitation_id, inv_rowid],
-                    |_| Ok(()),
-                )
-                .optional()
-                .map_err(map_sql)?
-                .is_some();
-            if superseded {
+            if tx_query_opt(
+                tx,
+                "SELECT 1 FROM team_invitations
+                 WHERE tenant_id = ?1 AND recipient_email = ?2 AND workspace_id = ?3
+                   AND id != ?4 AND (rowid > ?5 OR state = 'open')
+                 LIMIT 1",
+                params![tenant, &email, &workspace_id, invitation_id, inv_rowid],
+                |_| Ok(()),
+            )?
+            .is_some()
+            {
                 return Err(TeamAuthError::Conflict(
                     "invitation was superseded by a newer invitation; reload the roster".into(),
                 ));
             }
             let seat = TeamSeat::parse_grant(&seat_raw)
                 .ok_or_else(|| TeamAuthError::Internal("invalid stored seat".into()))?;
-            let rotated = tx
-                .execute(
-                    "UPDATE team_invitations
-                     SET token_digest = ?1, expires_ms = ?2, issuer_member_id = ?3, state = 'open', revoked_ms = NULL
-                     WHERE id = ?4 AND state != 'accepted'",
-                    params![&digest, expires_ms, &issuer_id, invitation_id],
-                )
-                .map_err(map_sql)?;
+            let rotated = tx_exec(
+                tx,
+                "UPDATE team_invitations
+                 SET token_digest = ?1, expires_ms = ?2, issuer_member_id = ?3, state = 'open', revoked_ms = NULL
+                 WHERE id = ?4 AND state != 'accepted'",
+                params![&digest, expires_ms, &issuer_id, invitation_id],
+            )?;
             if rotated == 0 {
                 return Err(TeamAuthError::Conflict(
                     "invitation was accepted concurrently; reload the roster".into(),
@@ -551,37 +550,29 @@ impl TeamStore {
         let (now, tenant) = (now_ms(), self.tenant_id());
         self.tx(|tx| {
             let owner_id = Self::require_owner(tx, tenant, owner.user_id, owner.created_ms)?;
-            let mut mstmt = tx
-                .prepare("SELECT id, user_id, email, is_owner, revision FROM team_members WHERE tenant_id = ?1 AND status = 'active' ORDER BY created_ms ASC")
-                .map_err(map_sql)?;
-            let mrows: Vec<(String, String, String, bool, i64)> = mstmt
-                .query_map(params![tenant], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get::<_, i64>(3)? != 0, r.get(4)?)))
-                .map_err(map_sql)?
-                .collect::<std::result::Result<_, _>>()
-                .map_err(map_sql)?;
-            drop(mstmt);
+            let mrows = tx_query_all(
+                tx,
+                "SELECT id, user_id, email, is_owner, revision FROM team_members WHERE tenant_id = ?1 AND status = 'active' ORDER BY created_ms ASC",
+                params![tenant],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, i64>(3)? != 0, r.get::<_, i64>(4)?)),
+            )?;
             let mut members = Vec::with_capacity(mrows.len());
             for (membership_id, user_id, email, is_owner, revision) in mrows {
                 let grants = Self::member_grants(tx, &membership_id)?;
                 members.push(RosterMember { membership_id, user_id, email, is_owner, revision, grants });
             }
-            let mut istmt = tx
-                .prepare(
-                    "SELECT i.id, i.recipient_email, i.workspace_id, w.label, i.seat, i.expires_ms, i.issuer_member_id, i.state
-                     FROM team_invitations i JOIN team_workspaces w ON w.id = i.workspace_id
-                     WHERE i.tenant_id = ?1 AND i.state IN ('open', 'revoked') ORDER BY i.created_ms DESC",
-                )
-                .map_err(map_sql)?;
-            let mut pending_invitations = Vec::new();
-            for row in istmt
-                .query_map(params![tenant], |r| {
-                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get::<_, String>(4)?, r.get(5)?, r.get(6)?, r.get::<_, String>(7)?))
-                })
-                .map_err(map_sql)?
-            {
-                let (invitation_id, email, workspace_id, workspace_label, seat_raw, exp_ms, issuer_member_id, raw_state) =
-                    row.map_err(map_sql)?;
-                if let Some(seat) = TeamSeat::parse_grant(&seat_raw) {
+            let irows = tx_query_all(
+                tx,
+                "SELECT i.id, i.recipient_email, i.workspace_id, w.label, i.seat, i.expires_ms, i.issuer_member_id, i.state
+                 FROM team_invitations i JOIN team_workspaces w ON w.id = i.workspace_id
+                 WHERE i.tenant_id = ?1 AND i.state IN ('open', 'revoked') ORDER BY i.created_ms DESC",
+                params![tenant],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get::<_, String>(4)?, r.get(5)?, r.get(6)?, r.get::<_, String>(7)?)),
+            )?;
+            let pending_invitations = irows
+                .into_iter()
+                .filter_map(|(invitation_id, email, workspace_id, workspace_label, seat_raw, exp_ms, issuer_member_id, raw_state)| {
+                    let seat = TeamSeat::parse_grant(&seat_raw)?;
                     let state = if raw_state == "revoked" || issuer_member_id != owner_id {
                         "revoked"
                     } else if exp_ms <= now {
@@ -589,7 +580,7 @@ impl TeamStore {
                     } else {
                         "pending"
                     };
-                    pending_invitations.push(PendingInvitation {
+                    Some(PendingInvitation {
                         invitation_id,
                         email,
                         workspace_id,
@@ -598,9 +589,9 @@ impl TeamStore {
                         expires_at: ts_to_utc(exp_ms),
                         issuer_member_id,
                         state,
-                    });
-                }
-            }
+                    })
+                })
+                .collect();
             Ok(TeamRoster { tenant_id: tenant.to_owned(), owner_member_id: Some(owner_id), members, pending_invitations })
         })
     }
@@ -621,35 +612,29 @@ impl TeamStore {
         let (now, tenant) = (now_ms(), self.tenant_id());
         self.tx(|tx| {
             let owner_id = Self::require_owner(tx, tenant, owner.user_id, owner.created_ms)?;
-            let Some((user_id, is_owner, status, old_rev)) =
-                load_member(tx, tenant, membership_id)?
-            else {
-                return Err(TeamAuthError::NotFound("active member not found".into()));
-            };
-            if status != "active" {
-                return if expected.is_some() {
-                    Err(TeamAuthError::Conflict(format!(
-                        "roster changed since it was read (member is {status}, revision {old_rev}); reload and retry"
-                    )))
-                } else {
-                    Err(TeamAuthError::NotFound("active member not found".into()))
-                };
-            }
-            if is_owner {
-                return Err(TeamAuthError::InvalidInput("cannot reassign owner seat".into()));
-            }
-            if tx
-                .query_row("SELECT 1 FROM team_workspaces WHERE id = ?1 AND tenant_id = ?2", params![workspace_id, tenant], |_| Ok(()))
-                .optional()
-                .map_err(map_sql)?
-                .is_none()
+            let (user_id, old_rev) = load_modifiable_member(
+                tx,
+                tenant,
+                membership_id,
+                expected.is_some(),
+                TeamAuthError::InvalidInput("cannot reassign owner seat".into()),
+            )?;
+            if tx_query_opt(
+                tx,
+                "SELECT 1 FROM team_workspaces WHERE id = ?1 AND tenant_id = ?2",
+                params![workspace_id, tenant],
+                |_| Ok(()),
+            )?
+            .is_none()
             {
                 return Err(TeamAuthError::NotFound("workspace not found".into()));
             }
-            let prev: Option<(String, i64)> = tx
-                .query_row("SELECT seat, revision FROM team_grants WHERE membership_id = ?1 AND workspace_id = ?2", params![membership_id, workspace_id], |r| Ok((r.get(0)?, r.get(1)?)))
-                .optional()
-                .map_err(map_sql)?;
+            let prev: Option<(String, i64)> = tx_query_opt(
+                tx,
+                "SELECT seat, revision FROM team_grants WHERE membership_id = ?1 AND workspace_id = ?2",
+                params![membership_id, workspace_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
             if let Some((member_rev, grant_rev)) = expected {
                 let current_grant = prev.as_ref().map_or(0, |(_, r)| *r);
                 if old_rev != member_rev || current_grant != grant_rev {
@@ -659,25 +644,23 @@ impl TeamStore {
                 }
             }
             let member_revision = old_rev + 1;
-            tx.execute("UPDATE team_members SET revision = ?1 WHERE id = ?2", params![member_revision, membership_id])
-                .map_err(map_sql)?;
+            tx_exec(tx, "UPDATE team_members SET revision = ?1 WHERE id = ?2", params![member_revision, membership_id])?;
             let (grant_revision, revoked_or_downgraded) = match seat {
                 Some(new_seat) => {
                     let next_grant = prev.as_ref().map_or(1, |(_, r)| r + 1);
-                    tx.execute(
+                    tx_exec(
+                        tx,
                         "INSERT INTO team_grants (membership_id, workspace_id, seat, revision, updated_ms)
                          VALUES (?1, ?2, ?3, ?4, ?5)
                          ON CONFLICT(membership_id, workspace_id) DO UPDATE
                          SET seat = excluded.seat, revision = excluded.revision, updated_ms = excluded.updated_ms",
                         params![membership_id, workspace_id, new_seat.as_str(), next_grant, now],
-                    )
-                    .map_err(map_sql)?;
+                    )?;
                     let downgraded = matches!((prev.as_ref().map(|(s, _)| s.as_str()), new_seat), (Some("editor"), TeamSeat::Reviewer));
                     (next_grant, downgraded)
                 }
                 None => {
-                    tx.execute("DELETE FROM team_grants WHERE membership_id = ?1 AND workspace_id = ?2", params![membership_id, workspace_id])
-                        .map_err(map_sql)?;
+                    tx_exec(tx, "DELETE FROM team_grants WHERE membership_id = ?1 AND workspace_id = ?2", params![membership_id, workspace_id])?;
                     (0, true)
                 }
             };
@@ -711,33 +694,32 @@ impl TeamStore {
         let (now, tenant) = (now_ms(), self.tenant_id());
         self.tx(|tx| {
             let owner_id = Self::require_owner(tx, tenant, owner.user_id, owner.created_ms)?;
-            let Some((user_id, is_owner, status, old_rev)) =
-                load_member(tx, tenant, membership_id)?
-            else {
-                return Err(TeamAuthError::NotFound("active member not found".into()));
-            };
-            if status != "active" {
-                return if expected_member_revision.is_some() {
-                    Err(TeamAuthError::Conflict(format!(
-                        "roster changed since it was read (member is {status}, revision {old_rev}); reload and retry"
-                    )))
-                } else {
-                    Err(TeamAuthError::NotFound("active member not found".into()))
-                };
-            }
-            if is_owner {
-                return Err(TeamAuthError::CannotRemoveOwner);
-            }
-            if let Some(expected) = expected_member_revision {
-                if old_rev != expected {
-                    return Err(TeamAuthError::Conflict(format!(
-                        "roster changed since it was read (member revision {old_rev}); reload and retry"
-                    )));
-                }
+            let (user_id, old_rev) = load_modifiable_member(
+                tx,
+                tenant,
+                membership_id,
+                expected_member_revision.is_some(),
+                TeamAuthError::CannotRemoveOwner,
+            )?;
+            if expected_member_revision.is_some_and(|expected| old_rev != expected) {
+                return Err(TeamAuthError::Conflict(format!(
+                    "roster changed since it was read (member revision {old_rev}); reload and retry"
+                )));
             }
             let member_revision = old_rev + 1;
             mark_member_removed(tx, membership_id, member_revision, now)?;
-            insert_audit_tx(tx, tenant, now, TeamAuditInput::allowed(owner.user_id, Some(&owner_id), None, "member.remove", Some(membership_id)))?;
+            insert_audit_tx(
+                tx,
+                tenant,
+                now,
+                TeamAuditInput::allowed(
+                    owner.user_id,
+                    Some(&owner_id),
+                    None,
+                    "member.remove",
+                    Some(membership_id),
+                ),
+            )?;
             Ok(RemovedMember {
                 membership_id: membership_id.to_owned(),
                 user_id,
@@ -749,15 +731,12 @@ impl TeamStore {
     pub fn revoke_user_account(&self, user_id: &str) -> Result<Vec<RemovedMember>, TeamAuthError> {
         let (now, tenant) = (now_ms(), self.tenant_id());
         self.tx(|tx| {
-            let mut stmt = tx
-                .prepare("SELECT id, revision FROM team_members WHERE tenant_id = ?1 AND user_id = ?2 AND status = 'active'")
-                .map_err(map_sql)?;
-            let rows: Vec<(String, i64)> = stmt
-                .query_map(params![tenant, user_id], |r| Ok((r.get(0)?, r.get(1)?)))
-                .map_err(map_sql)?
-                .collect::<std::result::Result<_, _>>()
-                .map_err(map_sql)?;
-            drop(stmt);
+            let rows = tx_query_all(
+                tx,
+                "SELECT id, revision FROM team_members WHERE tenant_id = ?1 AND user_id = ?2 AND status = 'active'",
+                params![tenant, user_id],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)),
+            )?;
             let has_audit = table_exists(tx, "team_audit_log")?;
             let mut removed = Vec::with_capacity(rows.len());
             for (membership_id, rev) in rows {

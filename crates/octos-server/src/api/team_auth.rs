@@ -439,19 +439,39 @@ pub async fn delete_user_and_revoke(
     Ok((sessions_revoked, deleted))
 }
 
-pub fn team_err_to_rpc(err: TeamAuthError) -> RpcError {
-    let kind = match &err {
+fn team_err_kind(
+    err: &TeamAuthError,
+    is_transfer: bool,
+    include_not_found: bool,
+) -> Option<&'static str> {
+    match err {
         TeamAuthError::NotOwner => Some("team_owner_required"),
         TeamAuthError::OwnerAlreadySet => Some("team_owner_already_set"),
         TeamAuthError::CannotRemoveOwner => Some("team_cannot_remove_owner"),
         TeamAuthError::WrongAccount => Some("team_wrong_account"),
-        TeamAuthError::Expired => Some("team_invitation_expired"),
-        TeamAuthError::Revoked => Some("team_invitation_revoked"),
-        TeamAuthError::AlreadyAccepted => Some("team_invitation_already_accepted"),
+        TeamAuthError::Expired => Some(if is_transfer {
+            "team_transfer_expired"
+        } else {
+            "team_invitation_expired"
+        }),
+        TeamAuthError::Revoked => Some(if is_transfer {
+            "team_transfer_cancelled"
+        } else {
+            "team_invitation_revoked"
+        }),
+        TeamAuthError::AlreadyAccepted => Some(if is_transfer {
+            "team_transfer_already_accepted"
+        } else {
+            "team_invitation_already_accepted"
+        }),
         TeamAuthError::Conflict(_) => Some("team_revision_conflict"),
-        TeamAuthError::NotFound(_) => Some("not_found"),
+        TeamAuthError::NotFound(_) if include_not_found => Some("not_found"),
         _ => None,
-    };
+    }
+}
+
+pub fn team_err_to_rpc(err: TeamAuthError) -> RpcError {
+    let kind = team_err_kind(&err, false, true);
     let rpc = match err {
         TeamAuthError::NotOwner
         | TeamAuthError::CannotRemoveOwner
@@ -474,29 +494,7 @@ fn audit_rpc_err(
     err: TeamAuthError,
     is_transfer: bool,
 ) -> RpcError {
-    let reason = match &err {
-        TeamAuthError::NotOwner => Some("team_owner_required"),
-        TeamAuthError::OwnerAlreadySet => Some("team_owner_already_set"),
-        TeamAuthError::CannotRemoveOwner => Some("team_cannot_remove_owner"),
-        TeamAuthError::WrongAccount => Some("team_wrong_account"),
-        TeamAuthError::Expired => Some(if is_transfer {
-            "team_transfer_expired"
-        } else {
-            "team_invitation_expired"
-        }),
-        TeamAuthError::Revoked => Some(if is_transfer {
-            "team_transfer_cancelled"
-        } else {
-            "team_invitation_revoked"
-        }),
-        TeamAuthError::AlreadyAccepted => Some(if is_transfer {
-            "team_transfer_already_accepted"
-        } else {
-            "team_invitation_already_accepted"
-        }),
-        TeamAuthError::Conflict(_) => Some("team_revision_conflict"),
-        _ => None,
-    };
+    let reason = team_err_kind(&err, is_transfer, false);
     if let Some(kind) = reason {
         if let Err(error) =
             team.store
@@ -536,50 +534,30 @@ fn to_json<T: Serialize>(value: T) -> Result<Value, RpcError> {
 }
 
 #[derive(Default, Deserialize)]
+#[serde(default)]
 struct TeamRpcParams {
-    #[serde(default)]
     user_id: Option<String>,
-    #[serde(default)]
     label: Option<String>,
-    #[serde(default)]
     email: Option<String>,
-    #[serde(default)]
     workspace_id: Option<String>,
-    #[serde(default)]
     seat: Option<TeamSeat>,
-    #[serde(default)]
     expires_in_secs: Option<i64>,
-    #[serde(default)]
     token: Option<String>,
-    #[serde(default)]
     invitation_id: Option<String>,
-    #[serde(default)]
     membership_id: Option<String>,
     /// Roster revisions the client last read; conditional writes conflict
     /// (`team_revision_conflict`) when the server state moved on.
-    #[serde(default)]
     member_revision: Option<i64>,
-    #[serde(default)]
     grant_revision: Option<i64>,
-    #[serde(default)]
     target_membership_id: Option<String>,
-    #[serde(default)]
     owner_member_revision: Option<i64>,
-    #[serde(default)]
     transfer_id: Option<String>,
-    #[serde(default)]
     actor: Option<String>,
-    #[serde(default)]
     action: Option<String>,
-    #[serde(default)]
     outcome: Option<String>,
-    #[serde(default)]
     from: Option<String>,
-    #[serde(default)]
     to: Option<String>,
-    #[serde(default)]
     limit: Option<usize>,
-    #[serde(default)]
     offset: Option<usize>,
 }
 
@@ -605,60 +583,66 @@ pub async fn rpc(
         serde_json::from_value(request.params.clone())
             .map_err(|e| RpcError::invalid_params(e.to_string()))?
     };
-    match request.method.as_str() {
-        "team/owner/set" => {
-            if let Err(err) = TeamRuntime::require_deployment_admin(state, identity) {
-                if let Some(AuthIdentity::User { id, .. }) = identity {
-                    team.audit(TeamAuditInput::denied(
-                        id,
-                        None,
-                        None,
-                        "owner.set",
-                        p.user_id.as_deref(),
-                        "admin_required",
-                    ));
-                }
-                return Err(err);
-            }
-            let uid = req_field(p.user_id, "user_id")?;
-            let us = state
-                .user_store
-                .as_ref()
-                .ok_or_else(|| RpcError::internal_error("user store unavailable"))?;
-            let user = us
-                .get(&uid)
-                .map_err(|e| RpcError::invalid_params(e.to_string()))?
-                .ok_or_else(|| RpcError::invalid_request("target user not found"))?;
-            let caller = match identity {
-                Some(AuthIdentity::User {
+    if request.method == "team/owner/set" {
+        if let Err(err) = TeamRuntime::require_deployment_admin(state, identity) {
+            if let Some(AuthIdentity::User { id, .. }) = identity {
+                team.audit(TeamAuditInput::denied(
                     id,
-                    account_created_at: Some(ts),
-                    ..
-                }) => TeamActor {
-                    user_id: id.as_str(),
-                    created_ms: ts.timestamp_millis(),
-                },
-                _ => TeamActor {
-                    user_id: "admin",
-                    created_ms: 0,
-                },
-            };
-            let (mid, rev) = team
-                .store
-                .designate_owner(&user.id, user.created_at.timestamp_millis(), &user.email)
-                .map_err(|e| {
-                    audit_rpc_err(team, caller, None, "owner.set", Some(&uid), e, false)
-                })?;
-            Ok(
-                json!({ "membership_id": mid, "user_id": user.id, "email": user.email, "revision": rev }),
-            )
+                    None,
+                    None,
+                    "owner.set",
+                    p.user_id.as_deref(),
+                    "admin_required",
+                ));
+            }
+            return Err(err);
         }
+        let uid = req_field(p.user_id, "user_id")?;
+        let us = state
+            .user_store
+            .as_ref()
+            .ok_or_else(|| RpcError::internal_error("user store unavailable"))?;
+        let user = us
+            .get(&uid)
+            .map_err(|e| RpcError::invalid_params(e.to_string()))?
+            .ok_or_else(|| RpcError::invalid_request("target user not found"))?;
+        let caller = match identity {
+            Some(AuthIdentity::User {
+                id,
+                account_created_at: Some(ts),
+                ..
+            }) => TeamActor {
+                user_id: id.as_str(),
+                created_ms: ts.timestamp_millis(),
+            },
+            _ => TeamActor {
+                user_id: "admin",
+                created_ms: 0,
+            },
+        };
+        let (mid, rev) = team
+            .store
+            .designate_owner(&user.id, user.created_at.timestamp_millis(), &user.email)
+            .map_err(|e| audit_rpc_err(team, caller, None, "owner.set", Some(&uid), e, false))?;
+        return Ok(
+            json!({ "membership_id": mid, "user_id": user.id, "email": user.email, "revision": rev }),
+        );
+    }
+    if !TEAM_METHODS.contains(&request.method.as_str()) {
+        return Err(RpcError::method_not_found(request.method.clone()));
+    }
+    let (u, ms) = TeamRuntime::resolve_named_user(state, identity)?;
+    let actor = TeamActor {
+        user_id: &u.id,
+        created_ms: ms,
+    };
+    macro_rules! map_err {
+        ($ws:expr, $act:expr, $tgt:expr, $tr:expr) => {
+            |e| audit_rpc_err(team, actor, $ws, $act, $tgt, e, $tr)
+        };
+    }
+    match request.method.as_str() {
         "team/owner/transfer/create" => {
-            let (u, ms) = TeamRuntime::resolve_named_user(state, identity)?;
-            let actor = TeamActor {
-                user_id: &u.id,
-                created_ms: ms,
-            };
             let target = req_field(p.target_membership_id, "target_membership_id")?;
             let tr = team
                 .store
@@ -668,51 +652,32 @@ pub async fn rpc(
                     p.owner_member_revision,
                     p.expires_in_secs,
                 )
-                .map_err(|e| {
-                    audit_rpc_err(
-                        team,
-                        actor,
-                        None,
-                        "ownership.transfer.create",
-                        Some(&target),
-                        e,
-                        true,
-                    )
-                })?;
+                .map_err(map_err!(
+                    None,
+                    "ownership.transfer.create",
+                    Some(&target),
+                    true
+                ))?;
             to_json(tr)
         }
         "team/owner/transfer/get" => {
-            let (u, ms) = TeamRuntime::resolve_named_user(state, identity)?;
             let tr = team
                 .store
-                .get_pending_transfer(TeamActor {
-                    user_id: &u.id,
-                    created_ms: ms,
-                })
+                .get_pending_transfer(actor)
                 .map_err(team_err_to_rpc)?;
             Ok(json!({ "transfer": tr }))
         }
         "team/owner/transfer/accept" => {
-            let (u, ms) = TeamRuntime::resolve_named_user(state, identity)?;
-            let actor = TeamActor {
-                user_id: &u.id,
-                created_ms: ms,
-            };
             let tid = req_field(p.transfer_id, "transfer_id")?;
             let out = team
                 .store
                 .accept_ownership_transfer(actor, &tid)
-                .map_err(|e| {
-                    audit_rpc_err(
-                        team,
-                        actor,
-                        None,
-                        "ownership.transfer.accept",
-                        Some(&tid),
-                        e,
-                        true,
-                    )
-                })?;
+                .map_err(map_err!(
+                    None,
+                    "ownership.transfer.accept",
+                    Some(&tid),
+                    true
+                ))?;
             team.notify_revocation(TeamRevocationEvent {
                 membership_id: out.previous_owner_member_id.clone(),
                 user_id: out.previous_owner_user_id.clone(),
@@ -725,76 +690,46 @@ pub async fn rpc(
             to_json(out)
         }
         "team/owner/transfer/cancel" => {
-            let (u, ms) = TeamRuntime::resolve_named_user(state, identity)?;
-            let actor = TeamActor {
-                user_id: &u.id,
-                created_ms: ms,
-            };
             let tid = req_field(p.transfer_id, "transfer_id")?;
             team.store
                 .cancel_ownership_transfer(actor, &tid)
-                .map_err(|e| {
-                    audit_rpc_err(
-                        team,
-                        actor,
-                        None,
-                        "ownership.transfer.cancel",
-                        Some(&tid),
-                        e,
-                        true,
-                    )
-                })?;
+                .map_err(map_err!(
+                    None,
+                    "ownership.transfer.cancel",
+                    Some(&tid),
+                    true
+                ))?;
             Ok(json!({ "transfer_id": tid, "state": "cancelled" }))
         }
         "team/audit/list" => {
-            let (u, ms) = TeamRuntime::resolve_named_user(state, identity)?;
-            let actor = TeamActor {
-                user_id: &u.id,
-                created_ms: ms,
+            let parse_opt = |raw: Option<&str>, end: bool| {
+                raw.filter(|s| !s.trim().is_empty())
+                    .map(|s| parse_ts_ms(s, end))
+                    .transpose()
             };
-            let from_ms = p
-                .from
-                .as_deref()
-                .filter(|s| !s.trim().is_empty())
-                .map(|s| parse_ts_ms(s, false))
-                .transpose()?;
-            let to_ms =
-                p.to.as_deref()
-                    .filter(|s| !s.trim().is_empty())
-                    .map(|s| parse_ts_ms(s, true))
-                    .transpose()?;
             let query = TeamAuditQuery {
                 actor: p.actor,
                 action: p.action,
                 workspace_id: p.workspace_id,
                 outcome: p.outcome,
-                from_ms,
-                to_ms,
+                from_ms: parse_opt(p.from.as_deref(), false)?,
+                to_ms: parse_opt(p.to.as_deref(), true)?,
                 limit: p.limit,
                 offset: p.offset,
             };
-            let page = team
-                .store
-                .list_audit(actor, &query)
-                .map_err(|e| audit_rpc_err(team, actor, None, "audit.list", None, e, false))?;
-            to_json(page)
+            to_json(team.store.list_audit(actor, &query).map_err(map_err!(
+                None,
+                "audit.list",
+                None,
+                false
+            ))?)
         }
-        "team/workspace/create" => {
-            let (u, ms) = TeamRuntime::resolve_named_user(state, identity)?;
-            let actor = TeamActor {
-                user_id: &u.id,
-                created_ms: ms,
-            };
-            let ws = team
-                .store
+        "team/workspace/create" => to_json(
+            team.store
                 .create_workspace(&u.id, ms, &req_field(p.label, "label")?)
-                .map_err(|e| {
-                    audit_rpc_err(team, actor, None, "workspace.create", None, e, false)
-                })?;
-            to_json(ws)
-        }
+                .map_err(map_err!(None, "workspace.create", None, false))?,
+        ),
         "team/workspace/list" => {
-            let (u, ms) = TeamRuntime::resolve_named_user(state, identity)?;
             let grants = team
                 .store
                 .list_grants_for_account(&u.id, ms)
@@ -811,11 +746,6 @@ pub async fn rpc(
             Ok(json!({ "workspaces": workspaces }))
         }
         "team/invitation/create" => {
-            let (u, ms) = TeamRuntime::resolve_named_user(state, identity)?;
-            let actor = TeamActor {
-                user_id: &u.id,
-                created_ms: ms,
-            };
             let ws_id = req_field(p.workspace_id, "workspace_id")?;
             let inv = team
                 .store
@@ -826,109 +756,41 @@ pub async fn rpc(
                     req_field(p.seat, "seat")?,
                     p.expires_in_secs,
                 )
-                .map_err(|e| {
-                    audit_rpc_err(
-                        team,
-                        actor,
-                        Some(&ws_id),
-                        "invitation.create",
-                        None,
-                        e,
-                        false,
-                    )
-                })?;
+                .map_err(map_err!(Some(&ws_id), "invitation.create", None, false))?;
             to_json(inv)
         }
-        "team/invitation/preview" => {
-            let (u, ms) = TeamRuntime::resolve_named_user(state, identity)?;
-            let prev = team
-                .store
-                .preview_invitation(
-                    &req_field(p.token, "token")?,
-                    TeamActor {
-                        user_id: &u.id,
-                        created_ms: ms,
-                    },
-                    &u.email,
-                )
-                .map_err(team_err_to_rpc)?;
-            to_json(prev)
-        }
-        "team/invitation/accept" => {
-            let (u, ms) = TeamRuntime::resolve_named_user(state, identity)?;
-            let actor = TeamActor {
-                user_id: &u.id,
-                created_ms: ms,
-            };
-            let acc = team
-                .store
+        "team/invitation/preview" => to_json(
+            team.store
+                .preview_invitation(&req_field(p.token, "token")?, actor, &u.email)
+                .map_err(team_err_to_rpc)?,
+        ),
+        "team/invitation/accept" => to_json(
+            team.store
                 .accept_invitation(&req_field(p.token, "token")?, actor, &u.email)
-                .map_err(|e| {
-                    audit_rpc_err(team, actor, None, "invitation.accept", None, e, false)
-                })?;
-            to_json(acc)
-        }
+                .map_err(map_err!(None, "invitation.accept", None, false))?,
+        ),
         "team/invitation/revoke" => {
-            let (u, ms) = TeamRuntime::resolve_named_user(state, identity)?;
-            let actor = TeamActor {
-                user_id: &u.id,
-                created_ms: ms,
-            };
             let inv_id = req_field(p.invitation_id, "invitation_id")?;
-            team.store.revoke_invitation(actor, &inv_id).map_err(|e| {
-                audit_rpc_err(
-                    team,
-                    actor,
-                    None,
-                    "invitation.revoke",
-                    Some(&inv_id),
-                    e,
-                    false,
-                )
-            })?;
+            team.store
+                .revoke_invitation(actor, &inv_id)
+                .map_err(map_err!(None, "invitation.revoke", Some(&inv_id), false))?;
             Ok(json!({ "invitation_id": inv_id, "state": "revoked" }))
         }
         "team/invitation/resend" => {
-            let (u, ms) = TeamRuntime::resolve_named_user(state, identity)?;
-            let actor = TeamActor {
-                user_id: &u.id,
-                created_ms: ms,
-            };
             let inv_id = req_field(p.invitation_id, "invitation_id")?;
-            let inv = team
-                .store
-                .resend_invitation(actor, &inv_id, p.expires_in_secs)
-                .map_err(|e| {
-                    audit_rpc_err(
-                        team,
-                        actor,
-                        None,
-                        "invitation.resend",
-                        Some(&inv_id),
-                        e,
-                        false,
-                    )
-                })?;
-            to_json(inv)
-        }
-        "team/roster/get" => {
-            let (u, ms) = TeamRuntime::resolve_named_user(state, identity)?;
-            let actor = TeamActor {
-                user_id: &u.id,
-                created_ms: ms,
-            };
             to_json(
                 team.store
-                    .roster(actor)
-                    .map_err(|e| audit_rpc_err(team, actor, None, "roster.get", None, e, false))?,
+                    .resend_invitation(actor, &inv_id, p.expires_in_secs)
+                    .map_err(map_err!(None, "invitation.resend", Some(&inv_id), false))?,
             )
         }
+        "team/roster/get" => to_json(team.store.roster(actor).map_err(map_err!(
+            None,
+            "roster.get",
+            None,
+            false
+        ))?),
         "team/member/seat/set" => {
-            let (u, ms) = TeamRuntime::resolve_named_user(state, identity)?;
-            let actor = TeamActor {
-                user_id: &u.id,
-                created_ms: ms,
-            };
             let expected = match (p.member_revision, p.grant_revision) {
                 (Some(member), Some(grant)) => Some((member, grant)),
                 (None, None) => None,
@@ -943,17 +805,7 @@ pub async fn rpc(
             let out = team
                 .store
                 .set_member_seat(actor, &mid, &ws_id, p.seat, expected)
-                .map_err(|e| {
-                    audit_rpc_err(
-                        team,
-                        actor,
-                        Some(&ws_id),
-                        "member.seat.set",
-                        Some(&mid),
-                        e,
-                        false,
-                    )
-                })?;
+                .map_err(map_err!(Some(&ws_id), "member.seat.set", Some(&mid), false))?;
             if out.revoked_or_downgraded {
                 let event = TeamRevocationEvent {
                     membership_id: out.membership_id.clone(),
@@ -978,18 +830,11 @@ pub async fn rpc(
             }))
         }
         "team/member/remove" => {
-            let (u, ms) = TeamRuntime::resolve_named_user(state, identity)?;
-            let actor = TeamActor {
-                user_id: &u.id,
-                created_ms: ms,
-            };
             let mid = req_field(p.membership_id, "membership_id")?;
             let out = team
                 .store
                 .remove_member(actor, &mid, p.member_revision)
-                .map_err(|e| {
-                    audit_rpc_err(team, actor, None, "member.remove", Some(&mid), e, false)
-                })?;
+                .map_err(map_err!(None, "member.remove", Some(&mid), false))?;
             let event = TeamRevocationEvent {
                 membership_id: out.membership_id.clone(),
                 user_id: out.user_id.clone(),

@@ -349,16 +349,38 @@ fn evict_stale_members_for_join(
 }
 
 impl WorkspaceTeams {
-    fn io_lock(&self, dir: &Path) -> Result<Arc<Mutex<()>>, String> {
-        let mut state = self
-            .state
+    fn lock_state(&self) -> Result<std::sync::MutexGuard<'_, State>, String> {
+        self.state
             .lock()
-            .map_err(|_| "workspace team lock poisoned")?;
+            .map_err(|_| "workspace team lock poisoned".into())
+    }
+
+    fn io_lock(&self, dir: &Path) -> Result<Arc<Mutex<()>>, String> {
+        let mut state = self.lock_state()?;
         Ok(state
             .io_locks
             .entry(dir.to_path_buf())
             .or_insert_with(|| Arc::new(Mutex::new(())))
             .clone())
+    }
+
+    fn with_member_team<T>(
+        &self,
+        profile_data: &Path,
+        workspace: &Path,
+        caller: &SessionKey,
+        f: impl FnOnce(&Team, Option<&HashMap<SessionKey, HashSet<u64>>>) -> T,
+    ) -> Result<T, String> {
+        let (dir, _) = location(profile_data, workspace)?;
+        let state = self.lock_state()?;
+        let team = state
+            .teams
+            .get(&dir)
+            .ok_or("open the session before using its workspace team")?;
+        if team.member(&caller.0).is_none() {
+            return Err("session is not a workspace team member".into());
+        }
+        Ok(f(team, state.connections.get(&dir)))
     }
 
     /// `turn_active` carries the sessions with a turn in flight (the
@@ -378,13 +400,7 @@ impl WorkspaceTeams {
             .lock()
             .map_err(|_| "workspace team io lock poisoned")?;
 
-        let cached = {
-            let state = self
-                .state
-                .lock()
-                .map_err(|_| "workspace team lock poisoned")?;
-            state.teams.get(&dir).cloned()
-        };
+        let cached = self.lock_state()?.teams.get(&dir).cloned();
         let mut needs_commit = cached.is_none();
         let mut team = if let Some(team) = cached {
             team
@@ -409,10 +425,7 @@ impl WorkspaceTeams {
         if team.member(&session.0).is_none() {
             if team.members.len() >= MAX_MEMBERS {
                 let evicted = {
-                    let state = self
-                        .state
-                        .lock()
-                        .map_err(|_| "workspace team lock poisoned")?;
+                    let state = self.lock_state()?;
                     evict_stale_members_for_join(
                         &mut team,
                         state.connections.get(&dir),
@@ -450,10 +463,7 @@ impl WorkspaceTeams {
                 );
             }
         }
-        let mut state = self
-            .state
-            .lock()
-            .map_err(|_| "workspace team lock poisoned")?;
+        let mut state = self.lock_state()?;
         if needs_commit {
             state.commit_team(dir.clone(), team.clone(), &self.open_teams);
         }
@@ -518,19 +528,7 @@ impl WorkspaceTeams {
         workspace: &Path,
         caller: &SessionKey,
     ) -> Result<Team, String> {
-        let (dir, _) = location(profile_data, workspace)?;
-        let state = self
-            .state
-            .lock()
-            .map_err(|_| "workspace team lock poisoned")?;
-        let team = state
-            .teams
-            .get(&dir)
-            .ok_or("open the session before using its workspace team")?;
-        if team.member(&caller.0).is_none() {
-            return Err("session is not a workspace team member".into());
-        }
-        Ok(team.clone())
+        self.with_member_team(profile_data, workspace, caller, |team, _| team.clone())
     }
 
     /// Lightweight projection snapshot for `peer/team/list` and `emit_updates`:
@@ -542,19 +540,7 @@ impl WorkspaceTeams {
         workspace: &Path,
         caller: &SessionKey,
     ) -> Result<TeamProjectionSnapshot, String> {
-        let (dir, _) = location(profile_data, workspace)?;
-        let state = self
-            .state
-            .lock()
-            .map_err(|_| "workspace team lock poisoned")?;
-        let team = state
-            .teams
-            .get(&dir)
-            .ok_or("open the session before using its workspace team")?;
-        if team.member(&caller.0).is_none() {
-            return Err("session is not a workspace team member".into());
-        }
-        Ok(build_projection_snapshot(team, state.connections.get(&dir)))
+        self.with_member_team(profile_data, workspace, caller, build_projection_snapshot)
     }
 
     pub fn set_leader(
@@ -572,10 +558,7 @@ impl WorkspaceTeams {
             .map_err(|_| "workspace team io lock poisoned")?;
 
         let updated = {
-            let state = self
-                .state
-                .lock()
-                .map_err(|_| "workspace team lock poisoned")?;
+            let state = self.lock_state()?;
             let old = state.teams.get(&dir).ok_or("workspace team is not open")?;
             if old.member(&caller.0).is_none() {
                 return Err("session is not a workspace team member".into());
@@ -601,10 +584,7 @@ impl WorkspaceTeams {
         };
 
         persist(&dir, &updated)?;
-        let mut state = self
-            .state
-            .lock()
-            .map_err(|_| "workspace team lock poisoned")?;
+        let mut state = self.lock_state()?;
         let snapshot = build_projection_snapshot(&updated, state.connections.get(&dir));
         state.teams.insert(dir, updated);
         Ok(snapshot)
@@ -627,10 +607,7 @@ impl WorkspaceTeams {
         let _io = io_lock
             .lock()
             .map_err(|_| "workspace team io lock poisoned")?;
-        let state = self
-            .state
-            .lock()
-            .map_err(|_| "workspace team lock poisoned")?;
+        let state = self.lock_state()?;
         let team = state.teams.get(&dir).ok_or("workspace team is not open")?;
         if team.leadership_epoch != epoch
             || team
@@ -653,21 +630,12 @@ impl WorkspaceTeams {
         if self.open_teams.load(Ordering::Acquire) == 0 {
             return Ok(());
         }
-        {
-            let state = self
-                .state
-                .lock()
-                .map_err(|_| "workspace team lock poisoned")?;
-            if !state.member_sessions.contains_key(session) {
-                return Ok(());
-            }
+        if !self.lock_state()?.member_sessions.contains_key(session) {
+            return Ok(());
         }
         let (dir, _) = location(profile_data, workspace)?;
         let io_lock = {
-            let mut state = self
-                .state
-                .lock()
-                .map_err(|_| "workspace team lock poisoned")?;
+            let mut state = self.lock_state()?;
             let Some(old) = state.teams.get(&dir) else {
                 return Ok(());
             };
@@ -691,10 +659,7 @@ impl WorkspaceTeams {
         let truncated = &result[..end];
 
         let updated = {
-            let state = self
-                .state
-                .lock()
-                .map_err(|_| "workspace team lock poisoned")?;
+            let state = self.lock_state()?;
             let Some(old) = state.teams.get(&dir) else {
                 return Ok(());
             };
@@ -714,11 +679,7 @@ impl WorkspaceTeams {
         };
 
         persist(&dir, &updated)?;
-        let mut state = self
-            .state
-            .lock()
-            .map_err(|_| "workspace team lock poisoned")?;
-        state.teams.insert(dir, updated);
+        self.lock_state()?.teams.insert(dir, updated);
         Ok(())
     }
 }

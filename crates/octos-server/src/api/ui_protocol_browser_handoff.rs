@@ -1,6 +1,6 @@
 //! OUP handlers for session browser human handoff and private sign-in (`UPCR-2026-R4F92D6A1`).
 use super::super::*;
-use super::{Target, denied, wire_state};
+use super::{Target, advertise_feature_methods, conflict, require_browser, wire_state};
 use octos_agent::tools::browser::{
     handoff::{BrowserInputEvent, HandoffError},
     managed::{BrowserUpdate, SessionBrowser},
@@ -20,14 +20,7 @@ pub(super) const METHODS: &[&str] = &[
 ];
 
 pub(in super::super) fn advertise(caps: &mut UiProtocolCapabilities) {
-    if !caps.supported_features.iter().any(|f| f == FEATURE) {
-        caps.supported_features.push(FEATURE.into());
-    }
-    for m in METHODS {
-        if !caps.supported_methods.iter().any(|x| x == m) {
-            caps.supported_methods.push((*m).to_owned());
-        }
-    }
+    advertise_feature_methods(caps, FEATURE, METHODS);
 }
 
 pub(super) fn owner_subject(identity: &AuthIdentity) -> String {
@@ -70,10 +63,6 @@ pub(super) fn wire_control(
         "control_lease_seconds": cfg.map_or(60, |c| c.control_lease_seconds),
         "remembered_login_ttl_days": cfg.map_or(7, |c| c.remembered_login_ttl_days),
     })
-}
-
-fn conflict(kind: &str, msg: &str) -> RpcError {
-    RpcError::new(rpc_error_codes::RESOURCE_CONFLICT, msg).with_data(json!({ "kind": kind }))
 }
 
 fn map_err(err: HandoffError) -> RpcError {
@@ -146,12 +135,7 @@ pub(super) async fn dispatch(
     agent_input_enabled: bool,
     held: &mut Vec<std::sync::Weak<SessionBrowser>>,
 ) -> Result<Value, RpcError> {
-    let browser = target.browser.map_err(|reason| {
-        if reason == "not_permitted" {
-            return denied();
-        }
-        conflict(reason, "Session browser unavailable")
-    })?;
+    let browser = require_browser(&target)?;
     let cfg = target.config.as_ref();
     let actor = controller_label(&target.identity, conn_id);
     let subject = owner_subject(&target.identity);
@@ -171,6 +155,13 @@ pub(super) async fn dispatch(
             conn_id,
         )
     };
+    let audit_err = |action: &str, e: HandoffError| {
+        audit(&actor, reference, action, None, "refused");
+        map_err(e)
+    };
+    let release_held = |held: &mut Vec<std::sync::Weak<SessionBrowser>>| {
+        held.retain(|w| w.upgrade().is_some_and(|e| !Arc::ptr_eq(&e, &browser)));
+    };
 
     match method {
         "session/browser/control/take" => {
@@ -184,31 +175,24 @@ pub(super) async fn dispatch(
             } else {
                 "control_take"
             };
-            match browser
+            let upd = browser
                 .take_control(conn_id, actor.clone(), private, confirmed_origin)
                 .await
+                .map_err(|e| audit_err(action, e))?;
+            held.retain(|w| w.strong_count() > 0);
+            if !held
+                .iter()
+                .any(|w| w.upgrade().is_some_and(|e| Arc::ptr_eq(&e, &browser)))
             {
-                Ok(upd) => {
-                    held.retain(|w| w.strong_count() > 0);
-                    if !held.iter().any(|w| {
-                        w.upgrade()
-                            .is_some_and(|existing| Arc::ptr_eq(&existing, &browser))
-                    }) {
-                        held.push(Arc::downgrade(&browser));
-                    }
-                    audit(&actor, reference, action, upd.origin.as_deref(), "ok");
-                    Ok(json!({
-                        "lease_id": upd.control.lease_id,
-                        "controller_id": upd.control.controller_id,
-                        "expires_at": upd.control.lease_expires_at,
-                        "state": build_state(&upd),
-                    }))
-                }
-                Err(e) => {
-                    audit(&actor, reference, action, None, "refused");
-                    Err(map_err(e))
-                }
+                held.push(Arc::downgrade(&browser));
             }
+            audit(&actor, reference, action, upd.origin.as_deref(), "ok");
+            Ok(json!({
+                "lease_id": upd.control.lease_id,
+                "controller_id": upd.control.controller_id,
+                "expires_at": upd.control.lease_expires_at,
+                "state": build_state(&upd),
+            }))
         }
         "session/browser/control/heartbeat" => {
             let lease_id = req_str(params, "lease_id")?;
@@ -225,48 +209,34 @@ pub(super) async fn dispatch(
                 .and_then(Value::as_bool)
                 .unwrap_or(true);
             let confirmed_origin = params.get("confirmed_origin").and_then(Value::as_str);
-            match browser
+            let upd = browser
                 .return_control(conn_id, lease_id, resume, confirmed_origin)
                 .await
-            {
-                Ok(upd) => {
-                    held.retain(|w| {
-                        w.upgrade()
-                            .is_some_and(|existing| !Arc::ptr_eq(&existing, &browser))
-                    });
-                    audit(
-                        &actor,
-                        reference,
-                        "control_return",
-                        upd.origin.as_deref(),
-                        "ok",
-                    );
-                    Ok(json!({ "returned": true, "state": build_state(&upd) }))
-                }
-                Err(e) => {
-                    audit(&actor, reference, "control_return", None, "refused");
-                    Err(map_err(e))
-                }
-            }
+                .map_err(|e| audit_err("control_return", e))?;
+            release_held(held);
+            audit(
+                &actor,
+                reference,
+                "control_return",
+                upd.origin.as_deref(),
+                "ok",
+            );
+            Ok(json!({ "returned": true, "state": build_state(&upd) }))
         }
         "session/browser/control/resume" => {
             let confirmed_origin = params.get("confirmed_origin").and_then(Value::as_str);
-            match browser.resume_control(confirmed_origin).await {
-                Ok(upd) => {
-                    audit(
-                        &actor,
-                        reference,
-                        "control_resume",
-                        upd.origin.as_deref(),
-                        "ok",
-                    );
-                    Ok(json!({ "state": build_state(&upd) }))
-                }
-                Err(e) => {
-                    audit(&actor, reference, "control_resume", None, "refused");
-                    Err(map_err(e))
-                }
-            }
+            let upd = browser
+                .resume_control(confirmed_origin)
+                .await
+                .map_err(|e| audit_err("control_resume", e))?;
+            audit(
+                &actor,
+                reference,
+                "control_resume",
+                upd.origin.as_deref(),
+                "ok",
+            );
+            Ok(json!({ "state": build_state(&upd) }))
         }
         "session/browser/input" => {
             // Never log input parameters, text, keystrokes, or pointer targets.
@@ -296,37 +266,25 @@ pub(super) async fn dispatch(
                 .get("remember")
                 .and_then(Value::as_bool)
                 .ok_or_else(|| RpcError::invalid_params("Missing remember (boolean)"))?;
-            match browser.set_remember_login(&subject, remember).await {
-                Ok((remembered, expires_at, upd)) => {
-                    audit(
-                        &actor,
-                        reference,
-                        if remembered {
-                            "remember_login_on"
-                        } else {
-                            "remember_login_off"
-                        },
-                        upd.origin.as_deref(),
-                        "ok",
-                    );
-                    Ok(json!({
-                        "remembered": remembered,
-                        "expires_at": expires_at,
-                        "state": build_state(&upd),
-                    }))
-                }
-                Err(e) => {
-                    audit(&actor, reference, "remember_login", None, "refused");
-                    Err(map_err(e))
-                }
-            }
+            let (remembered, expires_at, upd) = browser
+                .set_remember_login(&subject, remember)
+                .await
+                .map_err(|e| audit_err("remember_login", e))?;
+            let action = if remembered {
+                "remember_login_on"
+            } else {
+                "remember_login_off"
+            };
+            audit(&actor, reference, action, upd.origin.as_deref(), "ok");
+            Ok(json!({
+                "remembered": remembered,
+                "expires_at": expires_at,
+                "state": build_state(&upd),
+            }))
         }
         "session/browser/forget" => {
             let upd = browser.forget(&subject).await.map_err(map_err)?;
-            held.retain(|w| {
-                w.upgrade()
-                    .is_some_and(|existing| !Arc::ptr_eq(&existing, &browser))
-            });
+            release_held(held);
             audit(&actor, reference, "forget", None, "ok");
             Ok(json!({ "forgotten": true, "state": build_state(&upd) }))
         }

@@ -101,11 +101,9 @@ impl AdminAuditStore {
         let write_txn = db
             .begin_write()
             .wrap_err("failed to initialize admin audit store")?;
-        {
-            let _table = write_txn
-                .open_table(ADMIN_AUDIT_TABLE)
-                .wrap_err("failed to initialize admin audit table")?;
-        }
+        write_txn
+            .open_table(ADMIN_AUDIT_TABLE)
+            .wrap_err("failed to initialize admin audit table")?;
         write_txn
             .commit()
             .wrap_err("failed to commit admin audit table initialization")?;
@@ -114,10 +112,9 @@ impl AdminAuditStore {
 
     pub fn record(&self, input: AdminAuditRecordInput) -> Result<AdminAuditEntry> {
         let timestamp = Utc::now();
-        let id = uuid::Uuid::now_v7().to_string();
         let entry = AdminAuditEntry {
             schema_version: ADMIN_AUDIT_SCHEMA_VERSION,
-            id,
+            id: uuid::Uuid::now_v7().to_string(),
             timestamp,
             actor: input.actor,
             action: input.action,
@@ -132,14 +129,11 @@ impl AdminAuditStore {
             .db
             .begin_write()
             .wrap_err("failed to begin admin audit write")?;
-        {
-            let mut table = write_txn
-                .open_table(ADMIN_AUDIT_TABLE)
-                .wrap_err("failed to open admin audit table")?;
-            table
-                .insert(key.as_str(), value.as_str())
-                .wrap_err("failed to insert admin audit entry")?;
-        }
+        write_txn
+            .open_table(ADMIN_AUDIT_TABLE)
+            .wrap_err("failed to open admin audit table")?
+            .insert(key.as_str(), value.as_str())
+            .wrap_err("failed to insert admin audit entry")?;
         write_txn
             .commit()
             .wrap_err("failed to commit admin audit entry")?;

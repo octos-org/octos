@@ -1,21 +1,21 @@
 //! Authentication and persistence for immutable snapshot grants. Bearer secrets are never stored.
 //! All mutations and public read admission use an immediate transaction, including
 //! across processes opening the same private installation store.
-use std::fs::OpenOptions;
 use std::path::Path;
 use std::sync::Mutex;
-use std::time::Duration;
 
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use chrono::{DateTime, TimeDelta, Utc};
-use eyre::{Result, WrapErr, bail, ensure, eyre};
+use eyre::{Result, bail, ensure, eyre};
 use octos_ui_protocol::snapshot_shares::{CreateParams, Share, Snapshot, Source};
 use rusqlite::{
     Connection, OpenFlags, OptionalExtension, Row, Transaction, TransactionBehavior, params,
 };
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
+
+use crate::private_file::{open_private_sqlite, prepare_private_sqlite_file};
 
 pub struct Limits {
     pub default_lifetime: TimeDelta,
@@ -81,37 +81,8 @@ impl Store {
             "invalid share limits"
         );
         let path = private_dir.join("snapshots.sqlite");
-        let mut options = OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-            ensure!(
-                private_dir.symlink_metadata()?.is_dir()
-                    && private_dir.metadata()?.permissions().mode() & 0o077 == 0,
-                "snapshot directory must be private"
-            );
-            options.mode(0o600);
-        }
-        if let Err(err) = options.open(&path)
-            && err.kind() != std::io::ErrorKind::AlreadyExists
-        {
-            return Err(err).wrap_err("prepare snapshot database");
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let meta = path.symlink_metadata()?;
-            ensure!(
-                meta.is_file() && meta.permissions().mode() & 0o077 == 0,
-                "snapshot database must be a private regular file"
-            );
-        }
-        let db = Connection::open_with_flags(
-            path,
-            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
-        )?;
-        db.busy_timeout(Duration::from_secs(2))?;
+        prepare_private_sqlite_file(&path, true, "snapshot database")?;
+        let db = open_private_sqlite(&path, OpenFlags::SQLITE_OPEN_READ_WRITE, 2)?;
         db.execute_batch("PRAGMA secure_delete=ON;
             CREATE TABLE IF NOT EXISTS share_settings (id INTEGER PRIMARY KEY CHECK (id=1), enabled BOOLEAN NOT NULL);
             INSERT OR IGNORE INTO share_settings VALUES (1,0);
