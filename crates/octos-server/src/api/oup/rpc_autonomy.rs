@@ -1785,6 +1785,7 @@ pub(super) fn raw_method_is_dispatched(method: &str, stdio_transport: bool) -> b
             | APPUI_METHOD_SESSION_TOOL_LIST_GET
             | APPUI_METHOD_PEER_PURGE
             | APPUI_METHOD_PEER_TOOLS_UNREGISTER
+            | rpc_peer_auth_rotate::APPUI_METHOD_PEER_HOST_ROTATE
             | APPUI_METHOD_PROFILE_SKILLS_LIST
             | APPUI_METHOD_PROFILE_SKILLS_REGISTRY_SEARCH
             | APPUI_METHOD_PROFILE_SKILLS_INSTALL
