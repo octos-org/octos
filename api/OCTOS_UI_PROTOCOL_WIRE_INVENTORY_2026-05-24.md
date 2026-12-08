@@ -1,22 +1,24 @@
 # Octos UI Protocol Wire Inventory
 
-Status: current; the tables below are pinned to the code constants by
-`scripts/lint-ui-protocol-inventory.py` in the CI `check` job (a method added
-to or removed from the pinned constants without updating this file fails CI;
-wire-shaped constants outside the pinned lists are reported in the lint's
-output)
+Status: current; kept in sync with the live server method lists in code
+(historical `scripts/lint-ui-protocol-inventory.py` was retired in #3514)
 Protocol: `octos-ui/v1alpha1`
 
 This inventory reconciles the shipped AppUI/UI Protocol wire surface with the
 spec and UPCR documents. The authoritative source remains code:
 
-- commands: `crates/octos-ui-protocol/src/ui_protocol.rs::UI_PROTOCOL_COMMAND_METHODS`,
-  `UI_PROTOCOL_FIRST_SERVER_METHODS`, plus
-  `crates/octos-server/src/api/oup/constants.rs::APPUI_EXTRA_METHODS`
+- commands: `crates/octos-ui-protocol/src/ui_protocol.rs::UI_PROTOCOL_FIRST_SERVER_METHODS`,
+  `crates/octos-server/src/api/oup/constants.rs::APPUI_EXTRA_METHODS`, and the
+  assembled server method table in
+  `crates/octos-server/src/api/oup/rpc_autonomy.rs::ui_protocol_server_supported_methods`
+  (including `notification_rpc::METHODS` and
+  `crates/octos-ui-protocol/src/im_group_bindings.rs::METHODS`)
 - notifications:
   `crates/octos-ui-protocol/src/ui_protocol.rs::UI_PROTOCOL_NOTIFICATION_METHODS`
-- executable route enforcement: the dispatcher's supported-methods table in
-  `crates/octos-server/src/api/ui_protocol_transport.rs`
+- executable route enforcement: `ui_protocol_server_supported_methods()` in
+  `crates/octos-server/src/api/oup/rpc_autonomy.rs` and the WS/stdio dispatcher
+  in `crates/octos-server/src/api/ui_protocol_transport.rs` /
+  `crates/octos-server/src/api/oup/driver.rs`
 - historical (deleted by #3514, no longer executable): the Core-side
   `e2e/` conformance fixture and parity runner; fixture replay lives on the
   octoscode-web side (T-0929 decision)
@@ -284,12 +286,14 @@ form an additional live stream. See the [spec §14](OCTOS_UI_PROTOCOL_V1_SPEC_20
 | `peer/team/message_received` | durable record of a delivered workspace peer message; gated by `peer.team_message_record.v1` (UPCR-2026-RF506E103) |
 | `team/grant/revoked` | opt-in team workspaces (`team.workspaces.v1`), live downgrade/removal/deletion revocation notice, UPCR-2026-N175 |
 
-> **Audit note (2026-08-21):** commands were backfilled from the code constants of
-> truth (`UI_PROTOCOL_COMMAND_METHODS` in `crates/octos-ui-protocol/src/ui_protocol.rs` plus
-> `APPUI_EXTRA_METHODS`). Notifications above are now the full
-> `UI_PROTOCOL_NOTIFICATION_METHODS` list. `message/persisted` (UPCR-2026-012) was
-> **retired**: the ledger explicitly skips it (`ui_protocol_ledger.rs:1001`) and tests
-> assert no new frame carries it; its successor is `projection/envelope`.
+> **Audit note:** commands are reconciled against the live code method lists
+> (`UI_PROTOCOL_FIRST_SERVER_METHODS` in `crates/octos-ui-protocol/src/ui_protocol.rs`,
+> `APPUI_EXTRA_METHODS` in `crates/octos-server/src/api/oup/constants.rs`, and
+> `ui_protocol_server_supported_methods` in `crates/octos-server/src/api/oup/rpc_autonomy.rs`).
+> Notifications above are the full `UI_PROTOCOL_NOTIFICATION_METHODS` list.
+> `message/persisted` (UPCR-2026-012) was **retired**: the ledger explicitly skips it
+> (`ui_protocol_ledger.rs:1001`) and tests assert no new frame carries it; its
+> successor is `projection/envelope`.
 
 ## Reconciliation Decisions
 
