@@ -71,29 +71,22 @@ fn normalize_for_compare(path: &Path) -> PathBuf {
 /// only need to guarantee no literal `~`/relative segment leaks into a file
 /// path.
 fn normalize_for_return(path: &Path) -> PathBuf {
-    let expanded = expand_tilde(path);
+    let s = path.to_string_lossy();
+    let expanded = if s == "~" {
+        dirs::home_dir().unwrap_or_else(|| path.to_path_buf())
+    } else if let Some(rest) = s.strip_prefix("~/") {
+        dirs::home_dir().map_or_else(|| path.to_path_buf(), |h| h.join(rest))
+    } else {
+        path.to_path_buf()
+    };
     if expanded.is_absolute() {
         expanded
-    } else if let Ok(cwd) = std::env::current_dir() {
-        cwd.join(&expanded)
     } else {
-        expanded
-    }
-}
-
-/// Expand a leading `~` or `~/` against `$HOME`.
-fn expand_tilde(path: &Path) -> PathBuf {
-    let s = path.to_string_lossy();
-    if s == "~" {
-        if let Some(home) = dirs::home_dir() {
-            return home;
-        }
-    } else if let Some(rest) = s.strip_prefix("~/") {
-        if let Some(home) = dirs::home_dir() {
-            return home.join(rest);
+        match std::env::current_dir() {
+            Ok(cwd) => cwd.join(expanded),
+            Err(_) => expanded,
         }
     }
-    path.to_path_buf()
 }
 
 /// The legacy `~/.octos` root — the one definition of where legacy state
@@ -162,38 +155,26 @@ pub fn resolve_config_context(cli_data_dir: Option<&Path>) -> ConfigContext {
         .or_else(|| octos_home.clone())
         .unwrap_or_else(default_data_dir);
 
-    // Is OCTOS_HOME a non-default override? Compare normalized paths so
-    // `OCTOS_HOME=~/.octos`, `OCTOS_HOME=$HOME/.octos`, and a trailing-slash
-    // variant all resolve to the default (no split-brain).
-    let octos_home_is_nondefault = octos_home
-        .as_deref()
-        .map(|h| normalize_for_compare(h) != normalize_for_compare(&default_data_dir()))
-        .unwrap_or(false);
+    let is_explicit = cli_data_dir.is_some()
+        || octos_config_dir.is_some()
+        || octos_home.as_deref().is_some_and(|h| {
+            normalize_for_compare(h) != normalize_for_compare(&default_data_dir())
+        });
 
-    let is_explicit =
-        cli_data_dir.is_some() || octos_config_dir.is_some() || octos_home_is_nondefault;
-    let is_default = !is_explicit;
+    let config_home = octos_config_dir.clone().unwrap_or_else(|| {
+        if is_explicit {
+            data_dir.clone()
+        } else {
+            xdg_config_home()
+        }
+    });
+    let auth_home = octos_config_dir.unwrap_or_else(xdg_config_home);
 
-    let config_home = if let Some(ref cfg) = octos_config_dir {
-        cfg.clone()
-    } else if is_explicit {
-        data_dir.clone()
-    } else {
-        xdg_config_home()
-    };
-
-    // auth_home is GLOBAL: OCTOS_CONFIG_DIR if set, else XDG. NEVER data_dir.
-    let auth_home = octos_config_dir.clone().unwrap_or_else(xdg_config_home);
-
-    // Normalize the RETURNED paths (expand a leading `~`, make absolute,
-    // canonicalize-if-it-exists). Without this, an env value like
-    // `OCTOS_HOME=~/x` or a relative `--data-dir foo` would propagate a literal
-    // `~`/relative segment into the config/auth/state file paths.
     ConfigContext {
         config_home: normalize_for_return(&config_home),
         auth_home: normalize_for_return(&auth_home),
         data_dir: normalize_for_return(&data_dir),
-        is_default,
+        is_default: !is_explicit,
     }
 }
 
@@ -212,94 +193,70 @@ pub fn resolve_config_context(cli_data_dir: Option<&Path>) -> ConfigContext {
 ///   "config/auth still read from legacy" rather than data loss).
 ///
 /// Returns `true` when a copy was performed.
+/// Atomically write `bytes` to `dest` via a fresh `create_new` sibling temp file
+/// (applying `mode` on Unix before rename), fsyncing before rename, and cleaning up on error.
+pub(crate) fn atomic_write_file(
+    dest: &Path,
+    bytes: &[u8],
+    mode: Option<u32>,
+) -> std::io::Result<()> {
+    use std::io::Write as _;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    let parent = dest.parent().ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "path has no parent directory",
+        )
+    })?;
+    if !parent.as_os_str().is_empty() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let tmp = parent.join(format!(
+        ".{}.{}.{}.{}.tmp",
+        dest.file_name()
+            .map_or_else(|| "octos".to_string(), |n| n.to_string_lossy().into_owned()),
+        std::process::id(),
+        COUNTER.fetch_add(1, Ordering::Relaxed),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos()),
+    ));
+
+    let write_res = (|| -> std::io::Result<()> {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        if let Some(m) = mode {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            opts.mode(m);
+        }
+        #[cfg(not(unix))]
+        let _ = mode;
+        let mut f = opts.open(&tmp)?;
+        f.write_all(bytes)?;
+        #[cfg(unix)]
+        if let Some(m) = mode {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(m))?;
+        }
+        f.sync_all()
+    })();
+    if let Err(err) = write_res.and_then(|()| std::fs::rename(&tmp, dest)) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err);
+    }
+    Ok(())
+}
+
 pub(crate) fn atomic_copy_into(src: &Path, dest: &Path, mode: Option<u32>) -> bool {
     if dest.exists() || !src.exists() {
         return false;
     }
-    let Some(parent) = dest.parent() else {
-        return false;
-    };
-    if std::fs::create_dir_all(parent).is_err() {
-        return false;
-    }
-    let Ok(bytes) = std::fs::read(src) else {
-        return false;
-    };
-
-    // Unpredictable temp name in the destination directory (same filesystem →
-    // atomic rename). Combining pid, a monotonic counter, and the nanosecond
-    // clock keeps the name from being guessable so an attacker cannot
-    // pre-plant a file/symlink that we would open-and-truncate.
-    let tmp = parent.join(format!(
-        ".{}.{}.{}.{}.tmp",
-        dest.file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "octos-migrate".to_string()),
-        std::process::id(),
-        next_temp_counter(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0),
-    ));
-
-    let write_ok = write_temp(&tmp, &bytes, mode);
-    if !write_ok {
-        let _ = std::fs::remove_file(&tmp);
-        return false;
-    }
-
-    // `fs::rename` overwrites an existing dest on Unix. We already established
-    // `!dest.exists()` above and migration runs once at startup, so the
-    // remaining window is negligible; keep the rename (atomic same-fs swap).
-    if std::fs::rename(&tmp, dest).is_err() {
-        let _ = std::fs::remove_file(&tmp);
-        return false;
-    }
-    true
-}
-
-/// Monotonic per-process counter for temp-file name uniqueness.
-fn next_temp_counter() -> u64 {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static COUNTER: AtomicU64 = AtomicU64::new(0);
-    COUNTER.fetch_add(1, Ordering::Relaxed)
-}
-
-/// Write `bytes` to a FRESH temp file (`create_new` — never opens an existing
-/// path, so a pre-planted file/symlink at `tmp` causes a clean failure rather
-/// than a truncate-and-write), applying `mode` on Unix, and fsync before close.
-fn write_temp(tmp: &Path, bytes: &[u8], mode: Option<u32>) -> bool {
-    use std::io::Write as _;
-
-    let mut opts = std::fs::OpenOptions::new();
-    // create_new(true) ⇒ O_CREAT|O_EXCL: fails if `tmp` already exists,
-    // and applies `mode` atomically at creation on Unix (no looser-perm window).
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    if let Some(m) = mode {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        opts.mode(m);
-    }
-    #[cfg(not(unix))]
-    let _ = mode;
-
-    let Ok(mut f) = opts.open(tmp) else {
-        return false;
-    };
-    if f.write_all(bytes).is_err() {
-        return false;
-    }
-    // Defense in depth: re-assert the mode after creation in case a umask
-    // or platform quirk loosened it. Failure here aborts the copy.
-    #[cfg(unix)]
-    if let Some(m) = mode {
-        use std::os::unix::fs::PermissionsExt as _;
-        if std::fs::set_permissions(tmp, std::fs::Permissions::from_mode(m)).is_err() {
-            return false;
-        }
-    }
-    f.sync_all().is_ok()
+    std::fs::read(src)
+        .ok()
+        .is_some_and(|bytes| atomic_write_file(dest, &bytes, mode).is_ok())
 }
 
 /// Run the config + auth migrations for the given context. Idempotent and

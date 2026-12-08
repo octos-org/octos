@@ -134,30 +134,22 @@ impl Updater {
             .as_str()
             .ok_or_else(|| eyre::eyre!("missing tag_name"))?
             .to_string();
-        let version = tag.strip_prefix('v').unwrap_or(&tag).to_string();
-        let published_at = resp["published_at"].as_str().unwrap_or("").to_string();
-
-        let assets = resp["assets"]
+        let asset = resp["assets"]
             .as_array()
-            .ok_or_else(|| eyre::eyre!("missing assets array"))?;
-
-        let asset = assets
+            .ok_or_else(|| eyre::eyre!("missing assets array"))?
             .iter()
             .find(|a| a["name"].as_str() == Some(ASSET_NAME))
-            .ok_or_else(|| eyre::eyre!("release {} has no asset named {}", tag, ASSET_NAME))?;
-
+            .ok_or_else(|| eyre::eyre!("release {tag} has no asset named {ASSET_NAME}"))?;
         let asset_url = asset["browser_download_url"]
             .as_str()
             .ok_or_else(|| eyre::eyre!("missing download URL"))?
             .to_string();
-        let asset_size = asset["size"].as_u64().unwrap_or(0);
-
         Ok(ReleaseInfo {
+            version: tag.strip_prefix('v').unwrap_or(&tag).to_string(),
             tag,
-            version,
-            published_at,
+            published_at: resp["published_at"].as_str().unwrap_or("").to_string(),
             asset_url,
-            asset_size,
+            asset_size: asset["size"].as_u64().unwrap_or(0),
         })
     }
 
@@ -202,8 +194,11 @@ impl Updater {
         tracing::info!(path = %tarball_path.display(), "extracting tarball");
         let extract_dir = tmp_dir.join("extracted");
         std::fs::create_dir_all(&extract_dir).wrap_err("failed to extract release tarball")?;
-        Self::extract_tarball(&tarball_path, &extract_dir)
-            .wrap_err("failed to extract release tarball")?;
+        tar::Archive::new(flate2::read::GzDecoder::new(
+            std::fs::File::open(&tarball_path).wrap_err("failed to extract release tarball")?,
+        ))
+        .unpack(&extract_dir)
+        .wrap_err("failed to extract release tarball")?;
 
         // 4. Replace binaries with backup + rollback support
         let mut updated = Vec::new();
@@ -310,15 +305,6 @@ impl Updater {
         Ok(())
     }
 
-    /// Extract a .tar.gz to a directory.
-    fn extract_tarball(tarball: &Path, dest: &Path) -> Result<()> {
-        let file = std::fs::File::open(tarball)?;
-        let decoder = flate2::read::GzDecoder::new(file);
-        let mut archive = tar::Archive::new(decoder);
-        archive.unpack(dest)?;
-        Ok(())
-    }
-
     /// Replace binaries in bin_dir with files from extract_dir.
     /// Tracks updated and backed-up names for rollback.
     fn replace_binaries(
@@ -379,28 +365,17 @@ impl Updater {
             // copy that arrived without a valid signature gets the ad-hoc
             // sign that lets arm64 macOS execute it.
             #[cfg(target_os = "macos")]
-            {
-                if has_valid_code_signature(&target) {
-                    tracing::debug!(binary = %name, "incoming code signature kept");
-                } else {
-                    // Nothing valid to preserve here (unsigned or corrupt
-                    // signature): `--force` re-signs it either way, keeping
-                    // today's recovery path for a corrupt one.
-                    let status = std::process::Command::new("codesign")
-                        .args(["--force", "-s", "-"])
-                        .arg(&target)
-                        .status();
-                    match status {
-                        Ok(s) if s.success() => {
-                            tracing::debug!(binary = %name, "codesigned");
-                        }
-                        Ok(s) => {
-                            tracing::warn!(binary = %name, code = ?s.code(), "codesign failed");
-                        }
-                        Err(e) => {
-                            tracing::warn!(binary = %name, error = %e, "codesign command failed");
-                        }
-                    }
+            if has_valid_code_signature(&target) {
+                tracing::debug!(binary = %name, "incoming code signature kept");
+            } else {
+                match std::process::Command::new("codesign")
+                    .args(["--force", "-s", "-"])
+                    .arg(&target)
+                    .status()
+                {
+                    Ok(s) if s.success() => tracing::debug!(binary = %name, "codesigned"),
+                    Ok(s) => tracing::warn!(binary = %name, code = ?s.code(), "codesign failed"),
+                    Err(e) => tracing::warn!(binary = %name, error = %e, "codesign command failed"),
                 }
             }
 
@@ -419,35 +394,35 @@ impl Updater {
     /// Rollback: restore .bak files.
     fn rollback(&self, backed_up: &[String]) {
         for name in backed_up {
-            let target = self.bin_dir.join(name);
             let backup = self.bin_dir.join(format!("{name}.bak"));
-            if backup.exists() {
-                if let Err(e) = std::fs::rename(&backup, &target) {
-                    tracing::error!(binary = %name, error = %e, "rollback failed");
-                }
+            if backup.exists()
+                && let Err(e) = std::fs::rename(&backup, self.bin_dir.join(name))
+            {
+                tracing::error!(binary = %name, error = %e, "rollback failed");
             }
         }
     }
 
     /// Clean skill dirs so bootstrap recreates them on next start.
     fn clean_skills(&self) {
-        if let Some(skills_dir) = dirs::home_dir().map(|h| h.join(".octos").join("skills")) {
-            if skills_dir.exists() {
-                let skills = [
-                    "deep-search",
-                    "deep-crawl",
-                    "voice",
-                    "weather",
-                    "smart-home",
-                ];
-                for skill in &skills {
-                    let dir = skills_dir.join(skill);
-                    if dir.exists() {
-                        if let Err(e) = std::fs::remove_dir_all(&dir) {
-                            tracing::warn!(skill = %skill, error = %e, "failed to clean skill dir");
-                        }
-                    }
-                }
+        let Some(skills_dir) = dirs::home_dir()
+            .map(|h| h.join(".octos").join("skills"))
+            .filter(|d| d.exists())
+        else {
+            return;
+        };
+        for skill in [
+            "deep-search",
+            "deep-crawl",
+            "voice",
+            "weather",
+            "smart-home",
+        ] {
+            let dir = skills_dir.join(skill);
+            if dir.exists()
+                && let Err(e) = std::fs::remove_dir_all(&dir)
+            {
+                tracing::warn!(skill = %skill, error = %e, "failed to clean skill dir");
             }
         }
     }

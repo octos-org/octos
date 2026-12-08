@@ -62,24 +62,15 @@ impl AuthStore {
         // writes 0600, but a file we only ever READ would stay world/group
         // readable forever — tighten it best-effort whenever we open it.
         #[cfg(unix)]
+        if let Ok(meta) = std::fs::metadata(&path)
+            && std::os::unix::fs::PermissionsExt::mode(&meta.permissions()) & 0o077 != 0
         {
-            use std::os::unix::fs::PermissionsExt as _;
-            if let Ok(meta) = std::fs::metadata(&path) {
-                if meta.permissions().mode() & 0o077 != 0 {
-                    let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
-                }
-            }
+            let _ = std::fs::set_permissions(
+                &path,
+                std::os::unix::fs::PermissionsExt::from_mode(0o600),
+            );
         }
-        let data = Self::auth_data_from_read(auth_home, &path, std::fs::read_to_string(&path))?;
-        Ok(Self { path, data })
-    }
-
-    fn auth_data_from_read(
-        auth_home: &Path,
-        path: &Path,
-        result: std::io::Result<String>,
-    ) -> Result<AuthData> {
-        match result {
+        let data = match std::fs::read_to_string(&path) {
             Ok(content) => serde_json::from_str(&content).map_err(|error| {
                 // serde data errors may quote the offending credential value.
                 // Preserve actionable JSON category/location without content.
@@ -90,28 +81,22 @@ impl AuthStore {
                     error.line(),
                     error.column()
                 )
-            }),
-            // Windows maps a non-directory path component to NotFound too.
-            // Only a store beneath a real directory (or an entirely absent
-            // home) is genuinely missing; an existing non-directory home or
-            // an unreadable home must retain the original read failure.
+            })?,
             Err(error)
                 if error.kind() == std::io::ErrorKind::NotFound
-                    && Self::auth_store_may_be_absent(auth_home) =>
+                    && match std::fs::metadata(auth_home) {
+                        Ok(m) => m.is_dir(),
+                        Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+                    } =>
             {
-                Ok(AuthData::default())
+                AuthData::default()
             }
-            Err(error) => Err(error)
-                .wrap_err_with(|| format!("failed to read auth store at {}", path.display())),
-        }
-    }
-
-    fn auth_store_may_be_absent(auth_home: &Path) -> bool {
-        match std::fs::metadata(auth_home) {
-            Ok(metadata) => metadata.is_dir(),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
-            Err(_) => false,
-        }
+            Err(error) => {
+                return Err(error)
+                    .wrap_err_with(|| format!("failed to read auth store at {}", path.display()));
+            }
+        };
+        Ok(Self { path, data })
     }
 
     /// Get credential for a provider.
@@ -141,52 +126,8 @@ impl AuthStore {
 
     /// Save to disk atomically with restrictive (`0600`) permissions set at creation time.
     fn save(&self) -> Result<()> {
-        use std::io::Write;
-        use std::sync::atomic::{AtomicU64, Ordering};
-
-        static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
-
-        let dir = self
-            .path
-            .parent()
-            .ok_or_else(|| eyre::eyre!("auth store path has no parent directory"))?;
-        std::fs::create_dir_all(dir)?;
-
         let json = serde_json::to_string_pretty(&self.data)?;
-        let file_name = self
-            .path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("auth.json");
-        let tmp_path = dir.join(format!(
-            ".{file_name}.tmp.{}.{}",
-            std::process::id(),
-            TMP_SEQ.fetch_add(1, Ordering::Relaxed)
-        ));
-
-        let write_result = (|| -> std::io::Result<()> {
-            let mut opts = std::fs::OpenOptions::new();
-            opts.write(true).create_new(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                opts.mode(0o600);
-            }
-            let mut file = opts.open(&tmp_path)?;
-            file.write_all(json.as_bytes())?;
-            file.sync_all()?;
-            Ok(())
-        })();
-
-        if let Err(err) = write_result {
-            let _ = std::fs::remove_file(&tmp_path);
-            return Err(err.into());
-        }
-        if let Err(err) = std::fs::rename(&tmp_path, &self.path) {
-            let _ = std::fs::remove_file(&tmp_path);
-            return Err(err.into());
-        }
-
+        crate::config_context::atomic_write_file(&self.path, json.as_bytes(), Some(0o600))?;
         Ok(())
     }
 }

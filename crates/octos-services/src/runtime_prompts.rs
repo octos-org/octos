@@ -278,16 +278,13 @@ pub fn settings_str(settings: &serde_json::Value, key: &str, default: &str) -> S
 /// Load a prompt from `~/.octos/prompts/{name}.md` at runtime.
 /// Falls back to `compiled_default` if the file doesn't exist or is empty.
 pub fn load_prompt(name: &str, compiled_default: &str) -> String {
-    if let Some(home) = dirs::home_dir() {
-        let path = home.join(".octos/prompts").join(format!("{name}.md"));
-        if let Ok(content) = std::fs::read_to_string(&path) {
-            let trimmed = content.trim();
-            if !trimmed.is_empty() {
-                return trimmed.to_string();
-            }
-        }
-    }
-    compiled_default.to_string()
+    dirs::home_dir()
+        .and_then(|h| {
+            std::fs::read_to_string(h.join(".octos/prompts").join(format!("{name}.md"))).ok()
+        })
+        .map(|c| c.trim().to_string())
+        .filter(|c| !c.is_empty())
+        .unwrap_or_else(|| compiled_default.to_string())
 }
 
 pub const BOOTSTRAP_FILES: [&str; 5] =
@@ -296,17 +293,15 @@ pub const BOOTSTRAP_FILES: [&str; 5] =
 /// Load optional bootstrap/personality files from the .octos/ directory.
 /// Used by both chat and gateway to build the system prompt from AGENTS.md, SOUL.md, etc.
 pub fn load_bootstrap_files(data_dir: &Path) -> String {
-    let mut parts = Vec::new();
-    for filename in BOOTSTRAP_FILES {
-        let path = data_dir.join(filename);
-        if let Ok(content) = std::fs::read_to_string(&path) {
+    BOOTSTRAP_FILES
+        .into_iter()
+        .filter_map(|filename| {
+            let content = std::fs::read_to_string(data_dir.join(filename)).ok()?;
             let trimmed = content.trim();
-            if !trimmed.is_empty() {
-                parts.push(format!("## {filename}\n\n{trimmed}"));
-            }
-        }
-    }
-    parts.join("\n\n")
+            (!trimmed.is_empty()).then(|| format!("## {filename}\n\n{trimmed}"))
+        })
+        .collect::<Vec<_>>()
+        .join("\n\n")
 }
 
 /// M8.3: load a profile's `system_prompt_template` hint.
@@ -315,28 +310,18 @@ pub fn load_bootstrap_files(data_dir: &Path) -> String {
 /// Missing files are not an error — we log and return `None` so the agent
 /// keeps its default prompt. Empty files are also treated as missing.
 pub fn load_profile_prompt_template(profile_name: &str, template_rel: &Path) -> Option<String> {
-    let home = dirs::home_dir()?;
-    let base = home.join(".octos/profiles").join(profile_name);
-    let path = base.join(template_rel);
+    let path = dirs::home_dir()?
+        .join(".octos/profiles")
+        .join(profile_name)
+        .join(template_rel);
     match std::fs::read_to_string(&path) {
-        Ok(text) => {
-            let trimmed = text.trim();
-            if trimmed.is_empty() {
-                tracing::warn!(
-                    path = %path.display(),
-                    "profile system_prompt_template exists but is empty; using default prompt"
-                );
-                None
-            } else {
-                Some(trimmed.to_string())
-            }
+        Ok(text) if !text.trim().is_empty() => Some(text.trim().to_string()),
+        Ok(_) => {
+            tracing::warn!(path = %path.display(), "profile system_prompt_template exists but is empty; using default prompt");
+            None
         }
         Err(err) => {
-            tracing::warn!(
-                path = %path.display(),
-                error = %err,
-                "profile system_prompt_template not found; using default prompt"
-            );
+            tracing::warn!(path = %path.display(), error = %err, "profile system_prompt_template not found; using default prompt");
             None
         }
     }
