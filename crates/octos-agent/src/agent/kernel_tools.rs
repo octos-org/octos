@@ -7,6 +7,7 @@
 //! reporting behave as they do under the agent's own loop.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use async_trait::async_trait;
 use eyre::Result;
@@ -14,7 +15,7 @@ use octos_core::{Message, MessageRole, ToolCall};
 use octos_kernel::{CancellationToken, Event, Hook, RunEnd, Tool, ToolOutput};
 use octos_llm::{ChatResponse, StopReason, ToolSpec};
 
-use super::{Agent, ConversationResponse, TokenTracker};
+use super::{Agent, AssistantSegmentProvenance, ConversationResponse, TokenTracker};
 use crate::progress::ProgressEvent;
 use crate::tools::ConcurrencyClass;
 
@@ -51,13 +52,17 @@ impl Agent {
                 sequential,
             }));
         }
-        kernel.hooks.push(Arc::new(StreamProgress { agent: self }));
+        kernel.hooks.push(Arc::new(StreamProgress {
+            agent: self,
+            iteration: AtomicU32::new(0),
+        }));
+        tracing::info!(model = %provider.model_id(), "running the turn on octos-kernel");
 
         let out = kernel
             .run(&mut messages, Vec::new(), &self.turn_cancel)
             .await;
         if let Some(tracker) = tracker {
-            use std::sync::atomic::Ordering::Relaxed;
+            use Ordering::Relaxed;
             tracker.input_tokens.store(out.usage.input_tokens, Relaxed);
             tracker
                 .output_tokens
@@ -86,6 +91,18 @@ impl Agent {
         // The response lists this turn's rows, starting with the user message.
         let mut rows = vec![user];
         rows.extend(out.messages);
+        // One iteration per kernel turn, numbered from 1 like the agent's own
+        // loop; every assistant row belongs to the iteration that produced it.
+        let mut assistant_segments = AssistantSegmentProvenance::default();
+        for (index, row) in rows.iter().enumerate() {
+            if row.role == MessageRole::Assistant {
+                assistant_segments.final_iteration += 1;
+                let iteration = assistant_segments.final_iteration;
+                assistant_segments
+                    .message_iterations
+                    .push((index, iteration));
+            }
+        }
         Ok(ConversationResponse {
             content,
             reasoning_content: None,
@@ -102,7 +119,7 @@ impl Agent {
             files_to_send: Vec::new(),
             streamed: out.end != RunEnd::Cancelled,
             messages: rows,
-            assistant_segments: Default::default(),
+            assistant_segments,
             tool_results: Vec::new(),
             synthesized_from_spawn_only: false,
             pending_approval: None,
@@ -155,18 +172,24 @@ impl Tool for AgentTool<'_> {
 /// start and completion are already reported by the executor.
 struct StreamProgress<'a> {
     agent: &'a Agent,
+    /// The kernel turn being streamed, numbered from 1.
+    iteration: AtomicU32,
 }
 
 impl Hook for StreamProgress<'_> {
     fn on_event(&self, event: &Event) {
+        let iteration = self.iteration.load(Ordering::Relaxed);
         let event = match event {
+            Event::TurnStart => ProgressEvent::Thinking {
+                iteration: self.iteration.fetch_add(1, Ordering::Relaxed) + 1,
+            },
             Event::TextDelta(text) => ProgressEvent::StreamChunk {
                 text: text.clone(),
-                iteration: 0,
+                iteration,
             },
             Event::ReasoningDelta(text) => ProgressEvent::ReasoningChunk {
                 text: text.clone(),
-                iteration: 0,
+                iteration,
             },
             _ => return,
         };
