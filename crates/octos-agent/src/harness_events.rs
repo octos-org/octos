@@ -1089,26 +1089,36 @@ impl HarnessEvent {
         }
         let workflow = self.workflow().or(fallback_workflow_kind);
         let current_phase = self.phase().or(fallback_current_phase);
+        // `preserve_order` is on workspace-wide and this value is stored as the
+        // task's `runtime_detail` string and served to the UI, so the key order
+        // is part of the output: `schema, [schema_version], kind, session_id,
+        // task_id, workflow, workflow_kind, [phase], current_phase, …`.
         let base = |kind: &str, sv: Option<u32>, include_phase: bool| {
             let mut m = serde_json::Map::new();
-            put!(m,
-                "schema" => self.schema, "kind" => kind,
-                "session_id" => self.session_id(), "task_id" => self.task_id(),
-                "workflow" => workflow, "workflow_kind" => workflow,
-                "current_phase" => current_phase,
-            );
+            put!(m, "schema" => self.schema);
             if let Some(sv) = sv {
                 m.insert("schema_version".into(), serde_json::json!(sv));
             }
+            put!(m,
+                "kind" => kind,
+                "session_id" => self.session_id(), "task_id" => self.task_id(),
+                "workflow" => workflow, "workflow_kind" => workflow,
+            );
             if include_phase {
                 m.insert("phase".into(), serde_json::json!(self.phase()));
             }
+            put!(m, "current_phase" => current_phase);
             m
         };
         let obj = match &self.payload {
             HarnessEventPayload::Progress { data } => {
                 let mut m = base("progress", Some(data.schema_version), true);
                 put!(m, "message" => data.message, "progress_message" => data.message, "progress" => data.progress);
+                // Gap 4.2 — additively surface the structured `extra` fields
+                // (node/node_index/node_total/eta_secs/preview) so consumers
+                // can render real per-node progress. Canonical typed keys win:
+                // a producer can never clobber `progress`/`kind`/etc. by
+                // stuffing them into `extra`.
                 for (k, v) in &data.extra {
                     m.entry(k.clone()).or_insert_with(|| v.clone());
                 }
@@ -1140,12 +1150,15 @@ impl HarnessEvent {
                 m
             }
             HarnessEventPayload::McpServerCall { data } => {
-                let mut m = base("mcp_server_call", None, false);
-                put!(m,
-                    "tool" => data.tool, "caller_id" => data.caller_id, "transport" => data.transport,
-                    "outcome" => data.outcome, "contract" => data.contract, "error" => data.error,
-                );
-                m
+                // Literal: the workflow/phase keys come AFTER the call fields here.
+                return serde_json::json!({
+                    "schema": self.schema, "kind": "mcp_server_call",
+                    "session_id": data.session_id, "task_id": data.task_id,
+                    "tool": data.tool, "caller_id": data.caller_id, "transport": data.transport,
+                    "outcome": data.outcome, "contract": data.contract,
+                    "workflow": fallback_workflow_kind, "workflow_kind": fallback_workflow_kind,
+                    "current_phase": fallback_current_phase, "error": data.error,
+                });
             }
             HarnessEventPayload::SubAgentDispatch { data } => {
                 let mut m = base("sub_agent_dispatch", Some(data.schema_version), true);

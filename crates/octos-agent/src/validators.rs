@@ -440,10 +440,13 @@ impl Eval {
 }
 
 impl ValidatorRunner {
+    /// Create a runner bound to `tools` with evidence under
+    /// `<workspace_root>/.octos/validator-evidence/`.
     pub fn new(tools: Arc<ToolRegistry>, workspace_root: impl Into<PathBuf>) -> Self {
         Self::with_dispatcher(tools, workspace_root)
     }
 
+    /// Create a runner that dispatches tool validators through `dispatcher`.
     pub(crate) fn with_dispatcher(
         dispatcher: Arc<dyn ValidatorToolDispatcher>,
         workspace_root: impl Into<PathBuf>,
@@ -457,21 +460,27 @@ impl ValidatorRunner {
         }
     }
 
+    /// Run **command** validators under `sandbox` (wraps each via
+    /// [`Sandbox::wrap_command`]). Used by callers that must confine
+    /// workspace-declared command validators (e.g. `mcp-serve`).
     pub fn with_sandbox(mut self, sandbox: Arc<dyn Sandbox>) -> Self {
         self.sandbox = Some(sandbox);
         self
     }
 
+    /// Attach a ledger so outcomes are persisted for replay.
     pub fn with_ledger(mut self, ledger: ValidatorLedger) -> Self {
         self.ledger = Some(ledger);
         self
     }
 
+    /// Override the command policy (defaults to [`SafePolicy`]).
     pub fn with_policy(mut self, policy: Arc<dyn CommandPolicy>) -> Self {
         self.policy = policy;
         self
     }
 
+    /// Run a batch of validators and return typed outcomes in the same order.
     pub async fn run_all(
         &self,
         invocation: &ValidatorInvocation,
@@ -481,6 +490,10 @@ impl ValidatorRunner {
             .await
     }
 
+    /// Run validators, pre-seeding the given env vars on each spawned command
+    /// validator child. Intended for tests that prove
+    /// [`BLOCKED_ENV_VARS`] sanitization strips vars even if they were set
+    /// explicitly on the `Command`. Not wired into production code paths.
     pub(crate) async fn run_all_with_seeded_env(
         &self,
         invocation: &ValidatorInvocation,
@@ -614,6 +627,12 @@ impl ValidatorRunner {
         seeded_env: &[(&str, &str)],
     ) -> Eval {
         let timeout_ms = validator.timeout_ms.unwrap_or(DEFAULT_COMMAND_TIMEOUT_MS);
+        // Interpolate `${args.X}` and `${output.X}` references in both the
+        // executable path and each argv element. argv elements are passed
+        // as separate slots (no shell concatenation), so substitution is
+        // safe — and necessary if a policy wants to reference a tool-
+        // emitted path (e.g. `${output.patch_path}` for a `git apply`
+        // check). A missing key surfaces as an Error outcome.
         let resolved_cmd = match interpolate_for(cmd, invocation) {
             Ok(v) => v,
             Err(r) => return Eval::error(r),
@@ -626,6 +645,7 @@ impl ValidatorRunner {
             }
         }
 
+        // Shell-safety layer: SafePolicy denies the known-dangerous patterns.
         let command_string = build_command_string(&resolved_cmd, &resolved_args);
         if !matches!(
             self.policy
@@ -637,6 +657,32 @@ impl ValidatorRunner {
             ));
         }
 
+        // A configured, real (non-no-op) sandbox means the validator MUST run
+        // inside it. On POSIX the backend runs via `sh -c`, so we shell-quote the
+        // argv with `shlex`. On Windows the backends shell out via `cmd /C`, for
+        // which there is no safe POSIX argv wrapping here — and a workspace policy
+        // can name an arbitrary executable, not merely inject an argument — so
+        // running the argv directly would *bypass* the sandbox. Fail closed there
+        // rather than escape it. A no-op sandbox (NoSandbox, or a backend whose
+        // helper is unavailable) and the no-sandbox case have nothing to escape,
+        // so they run the argv directly, where `Command` passes each element as a
+        // distinct token (injection-safe).
+        //
+        // #1607 (codex-review follow-up): two real backends cannot safely run
+        // the validator argv here, so a real one of either must FAIL CLOSED
+        // rather than mis-quote or escape to the host:
+        //  - Windows (`cmd /C`) ignores the POSIX single quotes `shlex` emits,
+        //    so metacharacters in an argument would stay active.
+        //  - Docker bind-mounts the workspace at a fixed in-container path
+        //    (`/workspace`), but `Command` validators interpolate absolute
+        //    *host* paths (e.g. `${output.patch_path}`) that don't resolve
+        //    inside the container. Running them on the host instead (the prior
+        //    behaviour) would bypass Docker's mount/write/network confinement —
+        //    the very escape #1607 closes. Full in-container path translation
+        //    is a documented follow-up (see `Sandbox::is_docker`).
+        // A no-op / absent sandbox has nothing to escape and runs the argv
+        // directly (injection-safe). ToolCall / file-check validators never
+        // shell out, so they are unaffected either way.
         let real_sandbox = self.sandbox.as_ref().filter(|s| !s.is_noop());
         if real_sandbox.is_some_and(|s| cfg!(windows) || s.is_docker()) {
             return Eval::error(format!(
@@ -646,6 +692,10 @@ impl ValidatorRunner {
         }
         let mut command = match real_sandbox {
             Some(sandbox) => {
+                // wrap_command runs the string via `sh -c`, so shell-quote each
+                // argv element (build_command_string above is unquoted — it's
+                // only for the SafePolicy display/check). Otherwise `sh -c "sh -c
+                // exit 1"`-style validators would word-split and mis-report.
                 let Ok(quoted) = shlex::try_join(
                     std::iter::once(resolved_cmd.as_str())
                         .chain(resolved_args.iter().map(String::as_str)),
@@ -667,8 +717,11 @@ impl ValidatorRunner {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .stdin(Stdio::null());
+        // Put the child in its own process group so we can SIGTERM the
+        // whole tree on timeout.
         #[cfg(unix)]
         command.process_group(0);
+        // Seeded env first (test hook); sanitization strips blocked ones.
         for (name, value) in seeded_env {
             command.env(*name, *value);
         }
@@ -758,6 +811,17 @@ impl ValidatorRunner {
         path: &str,
         min_bytes: Option<u64>,
     ) -> Eval {
+        // Mirror the `HttpProbe` template story so policies can declare e.g.
+        // `voice_profiles/${args.name}.wav` for `fm_voice_save` and have the
+        // path resolved against the spawn task's input args. A missing key is
+        // a hard error so the validator surfaces an `Error` outcome rather
+        // than silently checking a literal `${args.name}` path. Note the
+        // returned string is percent-encoded path-segment-safe — fine for the
+        // single-filename segment use case the contract specifies.
+        //
+        // `${output.X}` resolves against the spawn task's `named_outputs` map
+        // (verbatim, not percent-encoded) so a tool that emits a structured
+        // path can drive the FileExists check directly.
         let resolved_path = match interpolate_for(path, invocation) {
             Ok(resolved) => resolved,
             Err(reason) => return Eval::error(reason),
@@ -793,6 +857,13 @@ impl ValidatorRunner {
         }
     }
 
+    /// Run an HTTP-probe validator.
+    ///
+    /// Interpolates `${args.<key>}` and `${output.<key>}` against the spawn
+    /// task's input args and `named_outputs` respectively, then performs a
+    /// GET against the resulting URL and asserts the status code (and
+    /// optionally a substring of the body, which is itself interpolated)
+    /// matches the spec.
     async fn run_http_probe(
         &self,
         invocation: &ValidatorInvocation,
@@ -808,6 +879,10 @@ impl ValidatorRunner {
             Ok(url) => url,
             Err(reason) => return Eval::error(reason),
         };
+        // Interpolate the body-substring assertion too so policies can
+        // reference tool-emitted values (e.g. expected_contains carrying
+        // `${output.repo}` to assert the deployment HTML mentions the
+        // emitted repo slug).
         let resolved_contains = match expected_contains
             .map(|r| interpolate_for(r, invocation))
             .transpose()
@@ -832,6 +907,11 @@ impl ValidatorRunner {
         }
     }
 
+    /// Run an OminixVoiceExists validator.
+    ///
+    /// Calls `GET ${OMINIX_API_URL:-http://127.0.0.1:8081}/v1/voices` and
+    /// asserts the JSON body's `voices[].name` array contains the voice
+    /// name resolved from the spawn task's input args.
     async fn run_ominix_voice_exists(
         &self,
         invocation: &ValidatorInvocation,
@@ -872,6 +952,7 @@ impl ValidatorRunner {
         }
     }
 
+    /// Run an AudioNonSilent validator.
     fn run_audio_non_silent(
         &self,
         invocation: &ValidatorInvocation,
@@ -880,6 +961,12 @@ impl ValidatorRunner {
         source: ValidatorFileSource,
         extension: Option<&str>,
     ) -> Eval {
+        // Resolve the candidate file list. For `source = "glob"` (legacy
+        // default) the validator interpolates the glob and matches it
+        // against the workspace root. For `source = "spawn_only_files"`
+        // (issue octos #1034) the validator consumes the plugin-reported
+        // `files_to_send` list verbatim, optionally narrowed by extension —
+        // see [`resolve_validator_files`] for the shared resolution rules.
         let (matches, diag) = match resolve_validator_files(
             invocation,
             pattern,
@@ -912,6 +999,15 @@ impl ValidatorRunner {
         Eval::fail(format!("audio_non_silent failed: {}", failures.join("; ")))
     }
 
+    /// Run a [`ValidatorSpec::PerFileNonSilent`] validator: every matched
+    /// file must independently pass the non-silent ratio threshold, and the
+    /// match count must meet `require_at_least`.
+    ///
+    /// Complements [`Self::run_audio_non_silent`], which only requires a
+    /// single match. Reuses the WAV/MP3 decoder via
+    /// [`decode_non_silent_ratio`]. Failure messages include the file's
+    /// basename (NOT the full path) so an LLM logger can reason about which
+    /// segment failed without leaking workspace layout.
     fn run_per_file_non_silent(
         &self,
         invocation: &ValidatorInvocation,
@@ -921,6 +1017,13 @@ impl ValidatorRunner {
         source: ValidatorFileSource,
         extension: Option<&str>,
     ) -> Eval {
+        // Resolve the candidate file list. Glob mode interpolates `${args.X}`
+        // ONLY (rejects path-traversal segments and absolute-path arg
+        // values). `${output.X}` is intentionally not supported in glob mode
+        // here — callers wanting tool-output-driven globs should use the
+        // whole-file `AudioNonSilent` variant. `spawn_only_files` mode
+        // (octos #1034) bypasses interpolation entirely and consumes the
+        // plugin-reported file list verbatim.
         let (matches, _) = match resolve_validator_files(
             invocation,
             pattern,
@@ -932,6 +1035,12 @@ impl ValidatorRunner {
             Ok(r) => r,
             Err(FileResolutionError { status, reason }) => return Eval::new(status, reason),
         };
+        // Enforce `require_at_least` as a hard floor on matched count
+        // FIRST — that lets us distinguish "tool emitted zero artifacts"
+        // (a true contract failure when the operator declared a minimum)
+        // from "tool emitted artifacts but one is silent" (the per-file
+        // gate below). The two failure modes warrant different remediation
+        // hints in the ledger.
         if matches.len() < require_at_least {
             return Eval::fail(format!(
                 "per_file_non_silent: expected >={require_at_least} audio files, found {}",
@@ -941,6 +1050,10 @@ impl ValidatorRunner {
         let failures: Vec<_> = matches
             .iter()
             .filter_map(|path| {
+                // Per-file basename for diagnostics. We deliberately avoid
+                // emitting the full absolute path so the failure message stays
+                // stable across hosts and doesn't surface a workspace temp
+                // directory (which leaks across CI runs).
                 let label = path
                     .file_name()
                     .and_then(|n| n.to_str())
@@ -967,6 +1080,7 @@ impl ValidatorRunner {
         }
     }
 
+    /// Run a MagicBytes validator.
     fn run_magic_bytes(
         &self,
         invocation: &ValidatorInvocation,
@@ -975,6 +1089,11 @@ impl ValidatorRunner {
         source: ValidatorFileSource,
         extension: Option<&str>,
     ) -> Eval {
+        // Resolve the candidate file list. Glob mode interpolates
+        // `${args.X}` / `${output.X}` so policies can pin the glob to a
+        // tool-emitted output path. `spawn_only_files` mode (octos #1034)
+        // bypasses interpolation and consumes the plugin-reported file list
+        // verbatim.
         let (matches, diag) = match resolve_validator_files(
             invocation,
             pattern,
@@ -1012,6 +1131,14 @@ impl ValidatorRunner {
         }
     }
 
+    /// Run a polling [`HttpProbeUntil`] validator.
+    ///
+    /// Repeatedly probes the interpolated URL on a fixed cadence until the
+    /// expected status+substring contract holds, or the wall-clock deadline
+    /// expires. Each probe re-uses the [`probe_http`] helper that
+    /// [`HttpProbe`] uses, so SSRF posture and timeout semantics match the
+    /// single-shot variant. Per-probe timeout defaults to the smaller of the
+    /// poll interval and 5s so a stuck probe never starves the loop.
     async fn run_http_probe_until(
         &self,
         invocation: &ValidatorInvocation,
@@ -1025,6 +1152,13 @@ impl ValidatorRunner {
             Ok(url) => url,
             Err(reason) => return Eval::error(reason),
         };
+        // Per-probe timeout caps how long a single HTTP attempt can stall
+        // before the polling loop reclaims control. Clamp to [1s, 5s] so
+        // (a) the probe always has enough budget to complete the TCP
+        // handshake even when `poll_interval_ms` is sub-second, and (b) a
+        // hung probe never overshoots the wall-clock deadline by more than
+        // 5s. We additionally cap each probe by the *remaining* deadline
+        // inside the loop so the validator never runs past `deadline_ms`.
         let per_probe_timeout_floor_ms = poll_interval_ms.clamp(1_000, 5_000);
         let deadline = std::time::Instant::now() + Duration::from_millis(deadline_ms);
         let interval = Duration::from_millis(poll_interval_ms);
@@ -1041,6 +1175,8 @@ impl ValidatorRunner {
                 ));
             }
             attempt += 1;
+            // Bound the per-probe timeout by remaining deadline so a hung
+            // final probe cannot push the validator past `deadline_ms`.
             match probe_http(
                 &url,
                 per_probe_timeout_floor_ms.min(remaining_ms.max(1)),
@@ -1056,6 +1192,10 @@ impl ValidatorRunner {
                 }
                 Err(failure) => summary.fold(attempt, failure),
             }
+            // Top-of-loop deadline guard: surface a Fail with the last
+            // response summary as soon as the wall-clock deadline is hit,
+            // even if `probe_http` would otherwise consume another timeout
+            // budget. Critical for short deadlines (< per-probe floor).
             let now = std::time::Instant::now();
             if now >= deadline {
                 return Eval::fail(format!(
@@ -1067,6 +1207,16 @@ impl ValidatorRunner {
         }
     }
 
+    /// Run a [`Sha256Match`] validator.
+    ///
+    /// Resolves BOTH `glob` and `sha256` against `${args.<key>}` first so a
+    /// tool that passes its expected hash through input args can scope the
+    /// check to a per-invocation artifact path (e.g. the freshly-installed
+    /// skill binary) and wire a manifest-derived checksum into the contract
+    /// in one step. Each file matching the glob must have a digest equal to
+    /// the (lowercased, hex) expected value; a single mismatch is a [`Fail`].
+    /// Empty glob is a [`Fail`] so a contract that expects an artifact under
+    /// a path never silently passes.
     fn run_sha256_match(
         &self,
         invocation: &ValidatorInvocation,
@@ -1082,6 +1232,11 @@ impl ValidatorRunner {
                 "sha256_match: expected hex-encoded 64-char SHA-256 digest, got '{expected_hex}'"
             ));
         }
+        // Interpolate the glob so a per-invocation contract (e.g.
+        // `${args.skill_dir}/main`) can scope the digest check to the
+        // artifact this specific spawn task produced. Uses the path-safe
+        // interpolator so embedded `/` separators survive — operators
+        // pinning a literal glob like `skills/*/main` are unaffected.
         let pattern = match interpolate_args_path(glob_template, invocation.input_args.as_ref()) {
             Ok(pattern) => pattern,
             Err(reason) => return Eval::error(reason),
