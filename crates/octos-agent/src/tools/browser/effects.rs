@@ -204,9 +204,13 @@ pub async fn classify_click_target(page: &Page, selector: &str) -> Result<ClickE
         "(()=>{{{TARGET_RESOLVER_JS}\
         const e=deepQuery({sel});if(!e)return'missing';\
         e.scrollIntoView({{block:'center',inline:'center'}});\
-        const b=e.getBoundingClientRect(),x=b.left+b.width/2,y=b.top+b.height/2;\
+        const b=e.getBoundingClientRect();let x=b.left+b.width/2,y=b.top+b.height/2;\
         let h=document.elementFromPoint(x,y);\
-        while(h&&h.shadowRoot){{const i=h.shadowRoot.elementFromPoint(x,y);if(!i||i===h)break;h=i;}}\
+        for(;;){{let i=null;\
+          if(h&&h.shadowRoot)i=h.shadowRoot.elementFromPoint(x,y);\
+          else{{let d=null;try{{d=h&&h.contentDocument;}}catch(_){{}}\
+            if(d){{const r=h.getBoundingClientRect();x-=r.left+h.clientLeft;y-=r.top+h.clientTop;i=d.elementFromPoint(x,y);}}}}\
+          if(!i||i===h)break;h=i;}}\
         for(const n of [e,h]){{\
           if(!n)continue;\
           if(isDownloadEl(n))return'download';\
