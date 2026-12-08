@@ -2862,7 +2862,7 @@ pub(super) fn refuse_foreign_host_peer_session_call(
 /// from the persisted tool set and the peer's current host route, so it
 /// holds from the first call after a restart. The syntax check up front
 /// keeps every ordinary session off the profile resolution entirely.
-pub(super) fn persisted_host_session_controller(
+pub(crate) fn persisted_host_session_controller(
     state: &AppState,
     session: &SessionKey,
 ) -> Option<Option<u64>> {
