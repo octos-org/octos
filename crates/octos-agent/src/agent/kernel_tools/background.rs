@@ -33,7 +33,9 @@ impl Hook for BackgroundAck<'_> {
         let gated = state
             .ledger
             .as_ref()
-            .is_some_and(TurnLedger::ready_gate_active);
+            .is_some_and(TurnLedger::ready_gate_active)
+            // Left out, the verifier is not asked here either.
+            && steps.has("verifier");
         let at = state.turn.iteration();
         let allowed = match gated {
             false => Ok(true),
