@@ -1884,20 +1884,7 @@ impl Agent {
                                         .filter(|tc| self.tools.is_spawn_only(&tc.name))
                                         .map(|tc| tc.name.as_str())
                                         .collect::<Vec<_>>();
-                                    let content = if background_tools.is_empty() {
-                                        "Background work started. The final result will be delivered automatically when it is ready.".to_string()
-                                    } else if background_tools.len() == 1 {
-                                        format!(
-                                            "Background work started for `{}`. The final result will be delivered automatically when it is ready.",
-                                            background_tools[0]
-                                        )
-                                    } else {
-                                        format!(
-                                            "Background work started for {} tasks ({}). The final results will be delivered automatically when they are ready.",
-                                            background_tools.len(),
-                                            background_tools.join(", ")
-                                        )
-                                    };
+                                    let content = spawn_only_ack(&background_tools);
                                     return Ok(ConversationResponse {
                                         provider_metadata: Some(self.llm.provider_metadata_for_index(response.provider_index)),
                                         // dspfac "two bubbles per turn" fix: this
@@ -3107,6 +3094,21 @@ pub(super) fn is_error_tool_message(content: &str) -> bool {
     false
 }
 
+/// The reply that ends a turn whose tool batch started background work.
+pub(super) fn spawn_only_ack(background_tools: &[&str]) -> String {
+    match background_tools {
+        [] => "Background work started. The final result will be delivered automatically when it is ready.".to_string(),
+        [tool] => format!(
+            "Background work started for `{tool}`. The final result will be delivered automatically when it is ready."
+        ),
+        tools => format!(
+            "Background work started for {} tasks ({}). The final results will be delivered automatically when they are ready.",
+            tools.len(),
+            tools.join(", ")
+        ),
+    }
+}
+
 /// Scan the tool-result messages appended during this turn for any tool
 /// invocation (spawn_only or otherwise) that returned an error-shaped body.
 ///
@@ -3143,7 +3145,7 @@ pub(super) fn is_error_tool_message(content: &str) -> bool {
 /// `merge_tool_messages_in_order`) which never carry an executed `success`
 /// bit but DO start with `[SESSION LIMIT]` so the
 /// content classifier still gates them correctly.
-fn any_tool_invocation_errored(
+pub(super) fn any_tool_invocation_errored(
     messages: &[Message],
     response: &ChatResponse,
     tool_success_by_id: &[(String, bool)],

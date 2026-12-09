@@ -24,7 +24,8 @@ use super::activity::LoopActivityState;
 use super::loop_runner::{
     GRACE_FINAL_ITERATION_NOTICE, LoopErrorAction, MALFORMED_TOOLCALL_FEEDBACK_LIMIT,
     MAX_TOKENS_CONTINUATION_LIMIT, MAX_TOKENS_EMPTY_EXHAUSTED_MESSAGE,
-    MAX_TOKENS_EMPTY_RECOVERY_PROMPT, budget_reminder, terminal_tool_retry_message,
+    MAX_TOKENS_EMPTY_RECOVERY_PROMPT, any_tool_invocation_errored, budget_reminder, spawn_only_ack,
+    terminal_tool_retry_message,
 };
 use super::loop_state::LoopRetryState;
 use super::message_repair::sanitize_tool_call_id;
@@ -89,6 +90,7 @@ impl Agent {
                 last_reply: None,
                 notes: Vec::new(),
                 malformed: 0,
+                spawn_ack: false,
                 progress_checks: Vec::new(),
             }),
         });
@@ -118,6 +120,9 @@ impl Agent {
             (&done.stop, &out.error),
             (Some(Stop::Fail(_)), _) | (None, Some(_))
         );
+        // The model that gave the turn's last reply, as the agent loop reports.
+        let last_reply = done.last_reply.as_ref().filter(|_| !failed);
+        let answered_by = last_reply.map(|reply| self.llm.provider_metadata_for_index(reply.1));
         // One cost update per turn, for the reply that ended it.
         if let Some((usage, provider_index, cost)) = done.last_reply.filter(|_| !failed) {
             let reply = ChatResponse {
@@ -155,12 +160,16 @@ impl Agent {
             (None, None) => None,
         };
 
+        // A turn the model ended itself answers with its last message, and
+        // reports that message's reasoning.
+        let mut reasoning = None;
         let content = stopped_with.unwrap_or_else(|| {
             let last = out
                 .messages
                 .iter()
                 .rev()
                 .find(|message| message.role == MessageRole::Assistant);
+            reasoning = last.and_then(|message| message.reasoning_content.clone());
             last.map(|message| message.content.clone())
                 .unwrap_or_default()
         });
@@ -173,6 +182,8 @@ impl Agent {
                 row.content.push_str(&note);
             }
         }
+        // The kernel keeps a reply with nothing in it; the agent loop does not.
+        rows.retain(|row| !is_blank_answer(row));
         // One iteration per kernel turn, numbered from 1 like the agent's own
         // loop; every assistant row belongs to the iteration that produced it.
         let mut assistant_segments = AssistantSegmentProvenance::default();
@@ -187,8 +198,8 @@ impl Agent {
         }
         let mut response = ConversationResponse {
             content,
-            reasoning_content: None,
-            provider_metadata: None,
+            reasoning_content: reasoning,
+            provider_metadata: answered_by,
             token_usage: octos_core::TokenUsage {
                 input_tokens: usage.input_tokens,
                 output_tokens: usage.output_tokens,
@@ -203,7 +214,7 @@ impl Agent {
             messages: rows,
             assistant_segments,
             tool_results: done.tool_results,
-            synthesized_from_spawn_only: false,
+            synthesized_from_spawn_only: done.spawn_ack,
             pending_approval: done.pending_approval,
         };
         // A failed model call ends the turn with an error that carries the
@@ -212,6 +223,7 @@ impl Agent {
             let message = error.to_string();
             let partial = ConversationResponse {
                 content: String::new(),
+                reasoning_content: None,
                 files_modified: Vec::new(),
                 files_to_send: Vec::new(),
                 tool_results: Vec::new(),
@@ -258,6 +270,16 @@ fn is_malformed_call(error: &eyre::Report) -> bool {
     })
 }
 
+/// Whether a session row is an assistant message with neither text nor a
+/// tool call.
+fn is_blank_answer(row: &Message) -> bool {
+    let calls = row
+        .tool_calls
+        .as_ref()
+        .is_some_and(|calls| !calls.is_empty());
+    row.role == MessageRole::Assistant && !calls && row.content.trim().is_empty()
+}
+
 /// Whether a response has neither text nor a tool call.
 fn is_empty(response: &ChatResponse) -> bool {
     let text = response.content.as_deref();
@@ -296,6 +318,8 @@ struct StepState {
     notes: Vec<Message>,
     /// Tool calls with unparseable arguments reported back to the model.
     malformed: u32,
+    /// Whether the turn ended on the acknowledgement of background work.
+    spawn_ack: bool,
     /// Progress checks added to tool results in `prompt`: the result's place
     /// in the session and the text, so the stored row gets the same text.
     progress_checks: Vec<(usize, String)>,
@@ -346,9 +370,9 @@ impl Model for AgentModel<'_> {
         let agent = steps.agent;
         let mut state = steps.state.lock().await;
         let state = &mut *state;
-        state
-            .prompt
-            .extend_from_slice(&messages[state.seen.min(messages.len())..]);
+        let new = &messages[state.seen.min(messages.len())..];
+        let kept = new.iter().filter(|row| !is_blank_answer(row));
+        state.prompt.extend(kept.cloned());
         state.seen = messages.len();
         state.prompt.append(&mut state.notes);
         // Out of budget: the turn ends with the budget's message, or, once
@@ -643,6 +667,7 @@ impl Hook for ToolSteps<'_> {
         // A call waiting for approval suspends the turn: nothing in the batch
         // ran, and the run ends here so the host can ask.
         let suspended = pending.is_some();
+        let mut verifier_failed = false;
         if suspended {
             state.pending_approval = pending;
         } else if state.stop.is_none() {
@@ -655,9 +680,75 @@ impl Hook for ToolSteps<'_> {
                 self.tracker,
             );
             if let Err(error) = check.await {
-                state.stop = Some(Stop::Fail(error));
+                // The agent loop lets its retry rules decide about a failed
+                // verifier call; so does this. Either way the batch gets no
+                // acknowledgement.
+                verifier_failed = true;
+                let action = self.agent.handle_loop_error_with_dispatch(
+                    &error,
+                    &mut state.retry,
+                    at,
+                    &mut state.prompt,
+                );
+                if matches!(action, LoopErrorAction::Bail) {
+                    state.stop = Some(Stop::Fail(error));
+                }
             }
         }
+        // A batch that started background work ends the turn with an
+        // acknowledgement, unless a call in it failed or the verifier objects.
+        let tools = &self.agent.tools;
+        let started_background = calls
+            .iter()
+            .any(|call| tools.is_spawn_only(&self.agent.effective_tool_call(call).name));
+        let mut acknowledged = false;
+        if started_background
+            && !suspended
+            && !verifier_failed
+            && state.stop.is_none()
+            && !any_tool_invocation_errored(&rows, &ran, &outcomes)
+        {
+            let gated = state
+                .ledger
+                .as_ref()
+                .is_some_and(TurnLedger::ready_gate_active);
+            let at = state.turn.iteration();
+            let allowed = match gated {
+                false => Ok(true),
+                true => {
+                    let verdict = self.agent.verifier_allows_termination(
+                        &mut state.notes,
+                        state.ledger.as_mut(),
+                        "Background work started.",
+                        at,
+                        &mut state.turn,
+                        self.tracker,
+                    );
+                    verdict.await
+                }
+            };
+            match allowed {
+                Ok(true) => {
+                    let ran = self.agent.effective_tool_response(&ran);
+                    let background = ran
+                        .tool_calls
+                        .iter()
+                        .filter(|c| tools.is_spawn_only(&c.name));
+                    let supervisor = tools.supervisor();
+                    let mut names = Vec::new();
+                    for call in background {
+                        supervisor.mark_synth_ack_emitted(&call.id);
+                        names.push(call.name.as_str());
+                    }
+                    state.stop = Some(Stop::Reply(spawn_only_ack(&names)));
+                    state.spawn_ack = true;
+                    acknowledged = true;
+                }
+                Ok(false) => {}
+                Err(error) => state.stop = Some(Stop::Fail(error)),
+            }
+        }
+        let ending = suspended || acknowledged;
         let output = |call: &ToolCall| {
             let id = sanitize_tool_call_id(&call.id);
             let row = rows.iter().find(|row| {
@@ -668,10 +759,10 @@ impl Hook for ToolSteps<'_> {
                     content: row.content.clone(),
                     media: row.media.clone(),
                     is_error: outcomes.iter().any(|(done, ok)| *done == id && !ok),
-                    terminate: suspended,
+                    terminate: ending,
                 },
                 None => ToolOutput {
-                    terminate: suspended,
+                    terminate: ending,
                     ..ToolOutput::error(format!(
                         "Tool {} was not run: it repeats an identical call in this batch.",
                         call.name
