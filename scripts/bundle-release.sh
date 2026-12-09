@@ -52,6 +52,23 @@ if [ "$missing" != 0 ]; then
   exit 1
 fi
 
+# Linux bundles must start on the oldest supported distro (Ubuntu 22.04,
+# glibc 2.35): a build on a newer runner silently links newer GLIBC symbols.
+glibc_max="${OCTOS_GLIBC_MAX:-2.35}"
+for f in dist/*; do
+  if [ "$(head -c 4 "$f" | od -An -c | tr -d ' ')" = '177ELF' ]; then
+    need=$(objdump -T "$f" | grep -o 'GLIBC_[0-9.]*' | sed 's/GLIBC_//' | sort -Vu | tail -1)
+    if [ -n "$need" ] && [ "$(printf '%s\n%s\n' "$need" "$glibc_max" | sort -V | tail -1)" != "$glibc_max" ]; then
+      echo "error: $f needs GLIBC_$need, above the GLIBC_$glibc_max baseline" >&2
+      missing=1
+    fi
+  fi
+done
+if [ "$missing" != 0 ]; then
+  echo "error: refusing to bundle binaries that need a newer glibc" >&2
+  exit 1
+fi
+
 # Canonical model catalog (model-provisioning SSOT) ships next to the binary.
 cp model_catalog.json dist/
 
