@@ -2274,18 +2274,22 @@ impl Agent {
                         {
                             continue;
                         }
-                        let result = self
-                            .finish_task(
-                                task,
-                                &final_response,
-                                &turn,
-                                attributed_cost,
-                                iteration,
-                                task_start,
-                                (files_modified, files_to_send),
-                                grace_truncated,
-                            )
-                            .await;
+                        let finish = self.finish_task(
+                            task,
+                            &final_response,
+                            &turn,
+                            attributed_cost,
+                            task_start,
+                            (files_modified, files_to_send),
+                        );
+                        let mut result = finish.await;
+                        // #2359: the forced-terminal grace hides a provider
+                        // truncation from `build_result`'s stop-reason check —
+                        // the partial-output verdict is re-applied here (the
+                        // marker itself is already prefixed to the output).
+                        if grace_truncated {
+                            result.success = false;
+                        }
                         let mut answer = Message::assistant(proposed);
                         answer.reasoning_content = final_response.reasoning_content.clone();
                         messages.push(answer);
@@ -2416,18 +2420,16 @@ impl Agent {
     /// What ends a task whose model has given its final answer: the episode
     /// is saved, the cost update sent, the workspace contract checked (a
     /// contract that is not ready fails the task) and completion reported.
-    #[allow(clippy::too_many_arguments)]
     pub(super) async fn finish_task(
         &self,
         task: &Task,
         final_response: &ChatResponse,
         turn: &LoopTurnState,
         attributed_cost: Option<f64>,
-        iteration: u32,
         task_start: Instant,
         (files_modified, files_to_send): (Vec<PathBuf>, Vec<PathBuf>),
-        grace_truncated: bool,
     ) -> TaskResult {
+        let iteration = turn.iteration();
         if self.config.save_episodes {
             let summary = final_response.content.clone().unwrap_or_default();
             let summary_truncated = octos_core::truncated_utf8(&summary, 500, "...");
@@ -2487,7 +2489,7 @@ impl Agent {
             }
         }
 
-        self.emit_cost_update(&turn, &final_response, attributed_cost);
+        self.emit_cost_update(turn, final_response, attributed_cost);
 
         // Audit Gap-8: auto-fire `check_workspace_contract`
         // on Completion. The LLM-callable wrapper stays for
@@ -2544,18 +2546,11 @@ impl Agent {
             "task completed"
         );
         let mut result = self.build_result(
-            &final_response,
+            final_response,
             turn.total_usage().clone(),
             files_modified,
             files_to_send,
         );
-        // #2359: the forced-terminal grace hides a provider
-        // truncation from `build_result`'s stop-reason check —
-        // the partial-output verdict is re-applied here (the
-        // marker itself is already prefixed to the output).
-        if grace_truncated {
-            result.success = false;
-        }
         if let Some(failure_msg) = contract_failures {
             warn!(
                 workspace_root = %task.context.working_dir.display(),
