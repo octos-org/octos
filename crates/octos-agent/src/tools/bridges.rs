@@ -45,6 +45,7 @@ pub enum ToolApprovalOutcome {
 /// Async approval bridge provided by clients that support interactive approval.
 #[async_trait]
 pub trait ToolApprovalRequester: Send + Sync {
+    #[cfg(feature = "mcp")]
     fn mcp_text(&self) -> Option<Arc<dyn crate::mcp::text::Ui>> {
         None
     }

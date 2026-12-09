@@ -6,7 +6,6 @@ use std::{future::pending, sync::Arc, time::Duration};
 use eyre::{Result, WrapErr, bail, ensure};
 use octos_ui_protocol::ui_protocol::mcp_text::{Action, MAX_TEXT_BYTES};
 use rmcp::model::{CallToolResult, ClientRequest, ProtocolVersion};
-use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
 use tokio::sync::oneshot;
@@ -18,14 +17,7 @@ use super::{
     TOOL_CALL_TIMEOUT,
 };
 
-#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct Policy {
-    pub tool: String,
-    pub field: String,
-    pub message: String,
-    pub title: Option<String>,
-}
+pub use crate::mcp_config::Policy;
 
 pub struct Answer {
     pub action: Action,

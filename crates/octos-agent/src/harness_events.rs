@@ -832,6 +832,7 @@ impl HarnessEvent {
     }
 
     #[allow(clippy::too_many_arguments)]
+    #[cfg_attr(not(feature = "mcp"), allow(dead_code))]
     pub(crate) fn mcp_server_call(
         session_id: impl Into<String>,
         task_id: impl Into<String>,

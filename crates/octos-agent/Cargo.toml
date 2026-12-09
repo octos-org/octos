@@ -57,24 +57,25 @@ rmcp = { version = "2.1", default-features = false, features = [
     "transport-io",
     "transport-streamable-http-client-reqwest",
     "transport-streamable-http-server",
-] }
+], optional = true }
 # `CancellationToken` for the streamable-HTTP service: rmcp does not re-export
 # it, and the CLI needs it to tear down live SSE sessions on graceful shutdown.
 tokio-util = "0.7"
-oauth2 = "5"
+oauth2 = { version = "5", optional = true }
 # rmcp's `AuthClient` wraps a reqwest 0.13 client (rmcp's own reqwest major).
 # Aliased so it coexists with octos's reqwest 0.12; cargo unifies both 0.13
 # users to the same crate instance, so the type matches rmcp's expectations.
-reqwest_rmcp = { package = "reqwest", version = "0.13", default-features = false, features = ["rustls"] }
+reqwest_rmcp = { package = "reqwest", version = "0.13", default-features = false, features = ["rustls"], optional = true }
 # Interactive OAuth login (`octos mcp login`): open the consent URL + catch the
 # loopback redirect.
-tiny_http = "0.12"
-webbrowser = "1"
+tiny_http = { version = "0.12", optional = true }
+webbrowser = { version = "1", optional = true }
 # Keyring for MCP OAuth token storage. The persistent platform backend is
 # selected per-OS below (`[target.*]`); without one the crate falls back to a
 # non-persistent in-memory mock, so login would silently lose tokens.
-keyring = { workspace = true }
-url = { workspace = true }
+keyring = { workspace = true, optional = true }
+# `serde`: `cargo_fetch` serializes a URL; say so here, not by way of rmcp.
+url = { workspace = true, features = ["serde"] }
 htmd = { workspace = true }
 octos-research = { workspace = true, features = ["http"] }
 html5ever = { workspace = true }
@@ -106,17 +107,17 @@ symphonia = { workspace = true, optional = true }
 # Persistent keyring backend per OS for MCP OAuth token storage. Feature-unioned
 # with the base `keyring` dep above; each is compiled only for its target.
 [target.'cfg(target_os = "macos")'.dependencies]
-keyring = { workspace = true, features = ["apple-native"] }
+keyring = { workspace = true, features = ["apple-native"], optional = true }
 
 # Kernel keyutils (pure-Rust, no system libdbus) so it builds on stock CI/Linux.
 # Session-scoped: tokens persist across octos invocations within a login session
 # but not across reboot/logout (a Secret-Service backend would need system
 # libdbus). Documented in the migration ADR.
 [target.'cfg(target_os = "linux")'.dependencies]
-keyring = { workspace = true, features = ["linux-native"] }
+keyring = { workspace = true, features = ["linux-native"], optional = true }
 
 [target.'cfg(target_os = "windows")'.dependencies]
-keyring = { workspace = true, features = ["windows-native"] }
+keyring = { workspace = true, features = ["windows-native"], optional = true }
 fs_at = "0.2.1"
 windows-sys = { version = "0.61", features = ["Wdk_Storage_FileSystem", "Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_IO"] }
 
@@ -137,7 +138,11 @@ rustix = { workspace = true }
 # pre-existing HTTP-only `web_search` behaviour byte-for-byte. It also lets
 # metasearch engines that render (Google) load in the person's browser
 # (`octos_research::browser`).
-default = ["browser", "pdf", "pty"]
+default = ["browser", "mcp", "pdf", "pty"]
+# The MCP client (servers named in a profile or a plugin), `octos mcp login`
+# and the MCP server octos can be. Without it the configuration is still read
+# and kept, and no server is contacted.
+mcp = ["dep:rmcp", "dep:oauth2", "dep:reqwest_rmcp", "dep:tiny_http", "dep:webbrowser", "dep:keyring"]
 # Text from PDF files in `read_file` (pdf-extract). Without it a PDF is
 # reported as unreadable.
 pdf = ["dep:pdf-extract"]
