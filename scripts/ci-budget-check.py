@@ -65,6 +65,20 @@ if os.path.isdir(KERNEL):
         if re.search(r"team|pptx|browser|voice|autonom|telegram|discord|feishu|wecom|wechat|\boup\b", line, re.I):
             errors.append(f"{path}: product concept in the kernel: {line.strip()[:100]}")
 
+# The crates next to the kernel stay small and depend on it alone: the session
+# interface on the kernel, the bare binary on the kernel and that interface.
+for crate, allowed, most in (("octos-drivers", {"octos-kernel"}, 500), ("octos-prime", {"octos-kernel", "octos-drivers"}, 1000)):
+    if not os.path.isdir(f"crates/{crate}"):
+        continue
+    manifest = open(f"crates/{crate}/Cargo.toml").read()
+    deps = set(re.findall(r"^(?:\[[\w-]*dependencies\.)?(octos-[\w-]+)\]?\s*(?:=|$)", manifest, re.M))
+    if deps - allowed:
+        errors.append(f"crates/{crate} may depend on {sorted(allowed)} only; found {sorted(deps - allowed)}")
+    size = sum(1 for d, _, names in os.walk(f"crates/{crate}/src") for n in names if n.endswith(".rs")
+               for line in open(os.path.join(d, n)) if line.strip())
+    if size > most:
+        errors.append(f"crates/{crate} has {size} non-blank lines; at most {most}")
+
 # The PR itself.
 event = os.environ.get("GITHUB_EVENT_NAME")
 number = None

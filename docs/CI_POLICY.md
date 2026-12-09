@@ -43,6 +43,8 @@ The same script keeps `crates/octos-kernel` (the agent loop) small and clean. It
 
 Product features reach the loop through its `Tool`, `Hook` and `Extension` traits from the crates above it.
 
+The two crates next to the kernel are held the same way: `crates/octos-drivers` (one interface for a single agent session) may depend on `octos-kernel` only and stays within 500 non-blank lines; `crates/octos-prime` (`octos --minimal`) may depend on `octos-kernel` and `octos-drivers` only and stays within 1,000.
+
 `ci.yml` itself caps the jobs (`check`, `check-features` and `kept-tests` 10 minutes) and the kept tests' own run time at 180 seconds.
 
 A PR that changes `.github/workflows/` or the budget check must be authored by @BH3GEI or carry an APPROVED review
