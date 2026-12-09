@@ -12,10 +12,9 @@ use std::time::Instant;
 
 use async_trait::async_trait;
 use eyre::Result;
-use octos_core::{Message, MessageRole, Task, TaskResult, ToolCall};
+use octos_core::{Message, MessageRole, Task, ToolCall};
 use octos_kernel::{
-    CancellationToken, Hook, Model, ModelStream, RunEnd, StreamEvent, Tool, ToolOutput, Turn,
-    TurnDecision,
+    CancellationToken, Hook, Model, ModelStream, StreamEvent, Tool, ToolOutput, Turn, TurnDecision,
 };
 use octos_llm::{ChatConfig, ChatResponse, StopReason, ToolSpec};
 
@@ -26,19 +25,18 @@ use super::loop_runner::{
 };
 use super::message_repair::sanitize_tool_call_id;
 use super::tool_failures::ToolFailures;
-use super::turn_state::{LoopTurnState, attach_partial_usage};
+use super::turn_state::LoopTurnState;
 use super::verifier::TurnLedger;
-use super::{
-    Agent, AssistantSegmentProvenance, ConversationResponse, FailedConversationProgress,
-    IncompleteResponseError, TokenTracker,
-};
+use super::{Agent, TokenTracker};
 use crate::loop_detect::LoopDetector;
 use crate::progress::ProgressEvent;
 
 mod background;
+mod conversation;
 mod cut_off;
 mod host;
 mod model_errors;
+mod task;
 mod turn_budget;
 mod verifier;
 
@@ -51,268 +49,6 @@ pub(super) fn enabled() -> bool {
 }
 
 impl Agent {
-    /// Run the turn whose request is `messages` (system prompt, history and
-    /// the current user message `user`, already assembled) on the kernel loop.
-    pub(super) async fn run_turn_on_kernel(
-        &self,
-        mut messages: Vec<Message>,
-        user: Message,
-        tracker: Option<&TokenTracker>,
-        activity: &LoopActivityState,
-    ) -> Result<ConversationResponse> {
-        let base = messages.len();
-        let saved = TaskPromptHistory {
-            messages: Vec::new(),
-            saved: None,
-        };
-        let run = self.run_kernel(
-            &mut messages,
-            tracker,
-            activity,
-            Instant::now(),
-            None,
-            saved,
-        );
-        let (out, done) = run.await?;
-        let usage = done.turn.total_usage().clone();
-        let failed = matches!(
-            (&done.stop, &out.error),
-            (Some(Stop::Fail(_)), _) | (None, Some(_))
-        );
-        // The model that gave the turn's last reply, as the agent loop reports.
-        let last_reply = done.last_reply.as_ref().filter(|_| !failed);
-        let answered_by = last_reply.map(|reply| self.llm.provider_metadata_for_index(reply.1));
-        // One cost update per turn, for the reply that ended it.
-        if let Some((usage, provider_index, cost)) = done.last_reply.filter(|_| !failed) {
-            let reply = ChatResponse {
-                content: None,
-                reasoning_content: None,
-                tool_calls: Vec::new(),
-                stop_reason: StopReason::EndTurn,
-                usage,
-                provider_index,
-            };
-            self.emit_cost_update(&done.turn, &reply, cost);
-        }
-        // A stop the adapter asked for ends the kernel run with an error of
-        // its own making; the stop says how the turn really ended.
-        let mut cut_off = None;
-        let mut model_error = None;
-        let stopped_with = match (done.stop, out.error) {
-            (Some(Stop::Fail(error)), _) => return Err(error),
-            (None, Some(error)) => {
-                model_error = Some(error);
-                None
-            }
-            (Some(Stop::Reply(reply)), _) => Some(reply),
-            (
-                Some(Stop::CutOff {
-                    reply,
-                    reasoning,
-                    provider,
-                }),
-                _,
-            ) => {
-                cut_off = Some((reasoning, self.llm.provider_metadata_for_index(provider)));
-                Some(reply)
-            }
-            (None, None) => None,
-        };
-
-        // A turn the model ended itself answers with its last message, and
-        // reports that message's reasoning.
-        let mut reasoning = None;
-        let content = stopped_with.unwrap_or_else(|| {
-            let last = out
-                .messages
-                .iter()
-                .rev()
-                .find(|message| message.role == MessageRole::Assistant);
-            reasoning = last.and_then(|message| message.reasoning_content.clone());
-            last.map(|message| message.content.clone())
-                .unwrap_or_default()
-        });
-        // The response lists this turn's rows, starting with the user message.
-        let mut rows = vec![user];
-        rows.extend(out.messages);
-        for (place, note) in done.progress_checks {
-            // The session held `base` rows before this turn's own.
-            if let Some(row) = place.checked_sub(base).and_then(|i| rows.get_mut(i + 1)) {
-                row.content.push_str(&note);
-            }
-        }
-        // The kernel keeps a reply with nothing in it, and an answer the
-        // verifier rejected; the agent loop keeps neither.
-        let mut place = base.wrapping_sub(1);
-        rows.retain(|row| {
-            let keep = !is_blank_answer(row) && !done.rejected.contains(&place);
-            place = place.wrapping_add(1);
-            keep
-        });
-        // One iteration per kernel turn, numbered from 1 like the agent's own
-        // loop; every assistant row belongs to the iteration that produced it.
-        let mut assistant_segments = AssistantSegmentProvenance::default();
-        for (index, row) in rows.iter().enumerate() {
-            if row.role == MessageRole::Assistant {
-                assistant_segments.final_iteration += 1;
-                let iteration = assistant_segments.final_iteration;
-                assistant_segments
-                    .message_iterations
-                    .push((index, iteration));
-            }
-        }
-        let mut response = ConversationResponse {
-            content,
-            reasoning_content: reasoning,
-            provider_metadata: answered_by,
-            token_usage: octos_core::TokenUsage {
-                input_tokens: usage.input_tokens,
-                output_tokens: usage.output_tokens,
-                reasoning_tokens: usage.reasoning_tokens,
-                cache_read_tokens: usage.cache_read_tokens,
-                cache_write_tokens: usage.cache_write_tokens,
-            },
-            estimated_spend_usd: done.turn.priced_spend(),
-            files_modified: done.files_modified,
-            files_to_send: done.files_to_send,
-            streamed: out.end != RunEnd::Cancelled,
-            messages: rows,
-            assistant_segments,
-            tool_results: done.tool_results,
-            synthesized_from_spawn_only: done.spawn_ack,
-            pending_approval: done.pending_approval,
-        };
-        // A failed model call ends the turn with an error that carries the
-        // rows produced so far, for the host to keep.
-        if let Some(error) = model_error {
-            let message = error.to_string();
-            let partial = ConversationResponse {
-                content: String::new(),
-                reasoning_content: None,
-                files_modified: Vec::new(),
-                files_to_send: Vec::new(),
-                tool_results: Vec::new(),
-                streamed: false,
-                ..response
-            };
-            let total = partial.token_usage.clone();
-            return Err(attach_partial_usage(error, total)
-                .wrap_err(FailedConversationProgress { partial, message }));
-        }
-        // A reply cut off at the output limit is an error that carries what
-        // was produced, as it is under the agent's own loop.
-        let Some((reasoning, provider)) = cut_off else {
-            return Ok(response);
-        };
-        response.reasoning_content = reasoning;
-        response.provider_metadata = Some(provider);
-        let total = response.token_usage.clone();
-        let error = IncompleteResponseError { partial: response };
-        Err(attach_partial_usage(error.into(), total))
-    }
-
-    /// Run `task` on the kernel loop, as the task loop would.
-    pub(super) async fn run_task_on_kernel(
-        &self,
-        task: &Task,
-        tracker: Option<&TokenTracker>,
-        activity: &LoopActivityState,
-        started: Instant,
-    ) -> Result<TaskResult> {
-        let history = self.task_history.as_ref();
-        let saved = history.map(|saved| saved.lock().unwrap_or_else(|e| e.into_inner()).clone());
-        let mut messages = match saved.filter(|saved| !saved.is_empty()) {
-            Some(saved) => saved,
-            None => self.build_initial_messages(task).await,
-        };
-        // The transcript is kept for the next run of this task on every
-        // exit, a dropped run included.
-        let prompt = TaskPromptHistory {
-            messages: Vec::new(),
-            saved: self.task_history.clone(),
-        };
-        let run = self.run_kernel(
-            &mut messages,
-            tracker,
-            activity,
-            started,
-            Some(task),
-            prompt,
-        );
-        let (out, done) = run.await?;
-        let usage = done.turn.total_usage().clone();
-        let iteration = done.turn.iteration();
-        let files = (done.files_modified, done.files_to_send);
-        let failed = |output: String, files: (Vec<_>, Vec<_>)| TaskResult {
-            schema_version: octos_core::TASK_RESULT_SCHEMA_VERSION,
-            success: false,
-            output,
-            files_modified: files.0,
-            files_to_send: files.1,
-            subtasks: Vec::new(),
-            token_usage: usage.clone(),
-        };
-        let (reply_usage, provider_index, cost) = done.last_reply.unwrap_or_default();
-        let last = |content: String, reasoning, stop_reason| ChatResponse {
-            content: Some(content),
-            reasoning_content: reasoning,
-            tool_calls: Vec::new(),
-            stop_reason,
-            usage: reply_usage.clone(),
-            provider_index,
-        };
-        let completed = |success| {
-            self.reporter().report(ProgressEvent::TaskCompleted {
-                success,
-                iterations: iteration,
-                duration: started.elapsed(),
-            });
-        };
-        match (done.stop, out.error) {
-            (Some(Stop::Fail(error)), _) | (None, Some(error)) => {
-                return Err(attach_partial_usage(error, usage));
-            }
-            // Out of budget.
-            (Some(Stop::Reply(output)), _) => return Ok(failed(output, files)),
-            (
-                Some(Stop::CutOff {
-                    reply, reasoning, ..
-                }),
-                _,
-            ) => {
-                let reply = last(reply, reasoning, StopReason::MaxTokens);
-                self.emit_cost_update(&done.turn, &reply, cost);
-                completed(false);
-                return Ok(self.build_result(&reply, usage, files.0, files.1));
-            }
-            (None, None) => {}
-        }
-        if out.end == RunEnd::Cancelled {
-            return Ok(failed(String::new(), files));
-        }
-        let mut rows = out.messages.iter().rev();
-        let answer = rows.find(|row| row.role == MessageRole::Assistant);
-        let text = answer.map(|row| row.content.clone()).unwrap_or_default();
-        let reasoning = answer.and_then(|row| row.reasoning_content.clone());
-        let reply = last(text, reasoning, StopReason::EndTurn);
-        if done.task_end == TaskEnd::Filtered {
-            self.emit_cost_update(&done.turn, &reply, cost);
-            completed(false);
-            let mut result = self.build_result(&reply, usage, files.0, files.1);
-            if result.output.is_empty() {
-                result.output = "[Content was blocked by the model's safety filter.]".to_string();
-            }
-            return Ok(result);
-        }
-        let finish = self.finish_task(task, &reply, &done.turn, cost, started, files);
-        let mut result = finish.await;
-        // An answer the provider cut off on the last call fails the task.
-        if done.task_end == (TaskEnd::Grace { truncated: true }) {
-            result.success = false;
-        }
-        Ok(result)
-    }
-
     /// Run `messages` on the kernel loop with the agent loop's own steps.
     /// With `task` the steps are those of the task loop. Returns what the
     /// kernel produced and what the steps kept.
