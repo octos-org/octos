@@ -63,6 +63,16 @@ fn main() -> Result<()> {
         .var("OCTOS_COMPLETE")
         .complete();
 
+    // `octos --minimal` (or `--bare`) is octos with nothing attached: the
+    // kernel loop, a model and a shell tool. It branches off here, before
+    // configuration, profiles, tracing or any subsystem is set up.
+    if matches!(
+        std::env::args().nth(1).as_deref(),
+        Some("--minimal" | "--bare")
+    ) {
+        return octos_prime::run(std::env::args().skip(2));
+    }
+
     // Parse into ArgMatches first (this preserves clap's --help/--version/error
     // handling exactly as `Args::parse()` did), materialize the typed Args, then
     // merge the layered `cli.<cmd>` startup defaults BEFORE any downstream reads

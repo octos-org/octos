@@ -1,0 +1,19 @@
+[package]
+name = "octos-prime"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "octos with nothing attached: the kernel loop, a model and a shell tool"
+
+# Dependency rule: octos-kernel (and through it octos-core and octos-llm) only.
+# No other octos crate, so this binary carries none of their code.
+[dependencies]
+octos-kernel = { workspace = true, features = ["llm"] }
+clap = { workspace = true }
+eyre = { workspace = true }
+serde_json = { workspace = true }
+tokio = { workspace = true }
+
+[lints]
+workspace = true
