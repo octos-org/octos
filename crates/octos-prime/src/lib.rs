@@ -42,7 +42,7 @@ struct Args {
     #[arg(long)]
     api_key_env: Option<String>,
     /// What runs the session: `kernel`, the loop in this process, or an
-    /// external agent program, one of claude, codex, pi. An external program
+    /// external agent program, one of claude, codex, pi, dsh. An external program
     /// uses its own model, tools and login; of the options here only
     /// --model, --resume, --driver-arg, --json and --message apply to it.
     #[arg(long, default_value = "kernel")]
@@ -153,7 +153,11 @@ async fn chat(args: Args) -> Result<()> {
                 reply = &mut answer => reply,
                 _ = tokio::signal::ctrl_c() => {
                     cancel.cancel();
-                    answer.await
+                    // A second Ctrl-C does not wait for the work to wind down.
+                    tokio::select! {
+                        reply = &mut answer => reply,
+                        _ = tokio::signal::ctrl_c() => bail!("interrupted"),
+                    }
                 }
             }
         }?;
@@ -185,9 +189,13 @@ async fn chat(args: Args) -> Result<()> {
 fn agent(args: &Args) -> Result<Agent<'static>> {
     let mut agent = Agent::new(Arc::new(LlmModel(provider(args)?)));
     agent.compaction.context_tokens = args.context_window;
-    let mut tools = args.tools.clone();
-    tools.sort();
-    tools.dedup();
+    // Each tool once, in the order given.
+    let mut tools: Vec<&String> = Vec::new();
+    for tool in &args.tools {
+        if !tools.contains(&tool) {
+            tools.push(tool);
+        }
+    }
     for tool in &tools {
         match tool.as_str() {
             "bash" => {
