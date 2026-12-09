@@ -48,10 +48,6 @@ pub struct GatewayCommand {
     #[arg(long, hide = true)]
     pub feishu_port: Option<u16>,
 
-    /// Override API channel port (used by managed gateways).
-    #[arg(long, hide = true)]
-    pub api_port: Option<u16>,
-
     /// LLM provider to use (overrides config).
     #[arg(long)]
     pub provider: Option<String>,

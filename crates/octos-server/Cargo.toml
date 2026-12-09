@@ -118,7 +118,6 @@ api = [
     "dep:subtle",
     "dep:async-imap",
     "dep:tokio-rustls",
-    "octos-bus/api",
     "octos-ext-voice/api",
     "octos-bus/feishu",
     "octos-bus/wecom-bot",

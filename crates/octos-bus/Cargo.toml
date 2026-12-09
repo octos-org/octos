@@ -8,7 +8,6 @@ description = "Message bus, channels, and session management for octos gateway"
 
 [features]
 default = []
-api = ["axum"]
 telegram = ["teloxide"]
 discord = ["serenity"]
 feishu = ["tokio-tungstenite", "axum", "rustls", "rustls-native-certs"]

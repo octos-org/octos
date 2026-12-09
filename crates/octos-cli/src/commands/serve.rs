@@ -475,17 +475,15 @@ pub struct ServeCommand {
 }
 
 /// Wire a `task_query_store` when AppUI sessions run in this process: stdio
-/// and local solo HTTP. Leave it `None` when HTTP serve proxies to gateways.
+/// and local solo HTTP. Leave it `None` for gateway HTTP serve.
 ///
-/// These modes run session turns in *this* process with no gateway to proxy
-/// `task/cancel` to. The per-turn `tool_registry.supervisor()` self-registers
+/// These modes run session turns in *this* process. The per-turn `tool_registry.supervisor()` self-registers
 /// into this store (see `ui_protocol.rs`, the `store.register(..)` guarded on
 /// `task_query_store.is_some()`, holding a `Weak<TaskSupervisor>` so it prunes
 /// at end of turn), which lets `handle_task_cancel` reach the live supervisor
 /// and actually cancel a running `spawn_only` background task. Without it the
 /// AppUI task commands fail `runtime_unavailable` ("task supervisor not wired
-/// for AppUI task commands"). Gateway HTTP serve must stay `None` so
-/// `handle_task_cancel` keeps proxying via `resolve_api_port`.
+/// for AppUI task commands").
 fn in_process_task_query_store(
     in_process: bool,
 ) -> Option<crate::session_actor::SessionTaskQueryStore> {

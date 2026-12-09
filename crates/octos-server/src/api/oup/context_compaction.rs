@@ -2632,9 +2632,7 @@ pub(super) fn pre_stamp_turn_thread_id(message: Message, turn_thread_id: &str) -
 /// the per-key Tokio mutex and triggers `MessageCommitObserver`), then
 /// invalidates the cached `SessionManager` entry so subsequent
 /// `session/hydrate` and `/api/sessions/:id/messages` reads pick up the
-/// new row instead of the pre-persist snapshot. Mirrors the gateway's
-/// `session_actor.rs::deliver_background_notification` post-write
-/// invalidate at `api_channel.rs:1503`.
+/// new row instead of the pre-persist snapshot.
 ///
 /// Returns the exact committed message and sequence on success so callers
 /// that own an OUP ContextManager can advance its canonical source head in

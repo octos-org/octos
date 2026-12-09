@@ -252,10 +252,6 @@ impl GatewayRuntime {
         };
         let ctx = crate::commands::resolve_command_context(cmd.data_dir.clone())?;
         let data_dir = ctx.data_dir.clone();
-        #[cfg(feature = "api")]
-        let metrics_handle = Some(crate::api::init_metrics());
-        #[cfg(not(feature = "api"))]
-        let metrics_handle: Option<()> = None;
 
         let mut profile_id: Option<String> = None;
         let mut resolved_profile: Option<UserProfile> = None;
@@ -1375,24 +1371,12 @@ impl GatewayRuntime {
         }
         let _watcher_handle = watcher.spawn();
 
-        // Create channel manager and register channels.
-        // If --api-port is passed but no Api channel is configured (serve mode
-        // auto-allocation), inject a synthetic Api channel entry so the gateway
-        // starts an HTTP listener that the serve API can proxy to.
-        let mut channels_for_reg = gw_config.channels.clone();
-        if cmd.api_port.is_some() && !channels_for_reg.iter().any(|c| c.channel_type == "api") {
-            channels_for_reg.push(crate::config::ChannelEntry {
-                channel_type: "api".into(),
-                allowed_senders: vec![],
-                settings: serde_json::json!({}),
-            });
-        }
-
-        // Channel for session delete events from API → gateway main loop.
-        // The API handler sends the session ID, the main loop removes the actor.
+        // Channel for session delete events → gateway main loop, which removes
+        // the actor.
         let (session_delete_tx, session_delete_rx) =
             tokio::sync::mpsc::unbounded_channel::<String>();
 
+        // Create channel manager and register channels.
         let mut channel_mgr = ChannelManager::new();
         // T-0654: the bots this gateway's channels consume stay locked to it
         // until it exits.
@@ -1406,65 +1390,11 @@ impl GatewayRuntime {
             profile_id.as_deref().unwrap_or("(none)")
         );
         {
-            let delete_tx = session_delete_tx.clone();
-            // M7.9 / W2: bridge SessionTaskQueryStore::cancel/relaunch
-            // through the adapter so the api channel can serve
-            // /tasks/{id}/cancel and /tasks/{id}/restart-from-node.
-            #[cfg(feature = "api")]
-            let task_cancel_store = task_query_store.clone();
-            #[cfg(feature = "api")]
-            let task_relaunch_store = task_query_store.clone();
             let mut reg_ctx = adapters::ChannelRegistrationCtx {
                 shutdown: &shutdown,
                 media_dir: &media_dir,
                 data_dir: &data_dir,
-                session_mgr: &session_mgr,
-                task_query: Some(Arc::new({
-                    let store = task_query_store.clone();
-                    move |session_key: &str| store.query_json(session_key)
-                })),
-                #[cfg(feature = "api")]
-                task_cancel: Some(Arc::new(move |task_id: &str| {
-                    match task_cancel_store.cancel_task(task_id) {
-                        Ok(()) => octos_bus::TaskCancelOutcome::Cancelled,
-                        Err(octos_agent::TaskCancelError::NotFound) => {
-                            octos_bus::TaskCancelOutcome::NotFound
-                        }
-                        Err(octos_agent::TaskCancelError::AlreadyTerminal) => {
-                            octos_bus::TaskCancelOutcome::AlreadyTerminal
-                        }
-                    }
-                })),
-                #[cfg(feature = "api")]
-                task_relaunch: Some(Arc::new(move |task_id: &str, from_node: Option<&str>| {
-                    let opts = octos_agent::RelaunchOpts {
-                        from_node: from_node.map(str::to_string),
-                    };
-                    match task_relaunch_store.relaunch_task(task_id, opts) {
-                        Ok(new_task_id) => {
-                            octos_bus::TaskRelaunchOutcome::Relaunched { new_task_id }
-                        }
-                        Err(octos_agent::TaskRelaunchError::NotFound) => {
-                            octos_bus::TaskRelaunchOutcome::NotFound
-                        }
-                        Err(octos_agent::TaskRelaunchError::StillActive) => {
-                            octos_bus::TaskRelaunchOutcome::StillActive
-                        }
-                        Err(octos_agent::TaskRelaunchError::MissingExecutor) => {
-                            octos_bus::TaskRelaunchOutcome::MissingExecutor
-                        }
-                    }
-                })),
-                #[cfg(feature = "api")]
-                metrics_handle: metrics_handle.clone(),
-                #[cfg(not(feature = "api"))]
-                metrics_handle,
-                gateway_profile_id: profile_id.as_deref(),
-                api_port_override: cmd.api_port,
                 shutdown_notify: &shutdown_notify,
-                on_session_deleted: Some(Arc::new(move |id: &str| {
-                    let _ = delete_tx.send(id.to_string());
-                })),
                 #[cfg(feature = "matrix")]
                 matrix_channel: &mut matrix_channel,
                 #[cfg(any(feature = "telegram", feature = "feishu", feature = "wecom-bot"))]
@@ -1474,7 +1404,7 @@ impl GatewayRuntime {
                     held: &mut bot_owners,
                 },
             };
-            adapters::register_all(&mut channel_mgr, &channels_for_reg, &mut reg_ctx)?;
+            adapters::register_all(&mut channel_mgr, &gw_config.channels, &mut reg_ctx)?;
         }
 
         // Determine default channel and chat_id for cron delivery fallback
@@ -1534,11 +1464,10 @@ impl GatewayRuntime {
         println!();
 
         // Create status indicators for each channel (used for typing + dynamic status).
-        // Use channels_for_reg (not gw_config.channels) so the API channel is included.
         let status_words = PersonaService::read_status_words(&data_dir);
         let status_indicators: Arc<HashMap<String, Arc<StatusComposer>>> = {
             let mut map = HashMap::new();
-            for entry in &channels_for_reg {
+            for entry in &gw_config.channels {
                 if let Some(ch) = channel_mgr.get_channel(&entry.channel_type) {
                     map.insert(
                         entry.channel_type.clone(),
