@@ -3094,6 +3094,21 @@ pub(super) fn is_error_tool_message(content: &str) -> bool {
     false
 }
 
+/// The reply that ends a turn whose tool batch started background work.
+pub(super) fn spawn_only_ack(background_tools: &[&str]) -> String {
+    match background_tools {
+        [] => "Background work started. The final result will be delivered automatically when it is ready.".to_string(),
+        [tool] => format!(
+            "Background work started for `{tool}`. The final result will be delivered automatically when it is ready."
+        ),
+        tools => format!(
+            "Background work started for {} tasks ({}). The final results will be delivered automatically when they are ready.",
+            tools.len(),
+            tools.join(", ")
+        ),
+    }
+}
+
 /// Scan the tool-result messages appended during this turn for any tool
 /// invocation (spawn_only or otherwise) that returned an error-shaped body.
 ///
@@ -3130,21 +3145,6 @@ pub(super) fn is_error_tool_message(content: &str) -> bool {
 /// `merge_tool_messages_in_order`) which never carry an executed `success`
 /// bit but DO start with `[SESSION LIMIT]` so the
 /// content classifier still gates them correctly.
-/// The reply that ends a turn whose tool batch started background work.
-pub(super) fn spawn_only_ack(background_tools: &[&str]) -> String {
-    match background_tools {
-        [] => "Background work started. The final result will be delivered automatically when it is ready.".to_string(),
-        [tool] => format!(
-            "Background work started for `{tool}`. The final result will be delivered automatically when it is ready."
-        ),
-        tools => format!(
-            "Background work started for {} tasks ({}). The final results will be delivered automatically when they are ready.",
-            tools.len(),
-            tools.join(", ")
-        ),
-    }
-}
-
 pub(super) fn any_tool_invocation_errored(
     messages: &[Message],
     response: &ChatResponse,

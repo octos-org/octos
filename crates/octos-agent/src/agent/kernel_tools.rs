@@ -667,6 +667,7 @@ impl Hook for ToolSteps<'_> {
         // A call waiting for approval suspends the turn: nothing in the batch
         // ran, and the run ends here so the host can ask.
         let suspended = pending.is_some();
+        let mut verifier_failed = false;
         if suspended {
             state.pending_approval = pending;
         } else if state.stop.is_none() {
@@ -680,7 +681,9 @@ impl Hook for ToolSteps<'_> {
             );
             if let Err(error) = check.await {
                 // The agent loop lets its retry rules decide about a failed
-                // verifier call; so does this.
+                // verifier call; so does this. Either way the batch gets no
+                // acknowledgement.
+                verifier_failed = true;
                 let action = self.agent.handle_loop_error_with_dispatch(
                     &error,
                     &mut state.retry,
@@ -701,6 +704,7 @@ impl Hook for ToolSteps<'_> {
         let mut acknowledged = false;
         if started_background
             && !suspended
+            && !verifier_failed
             && state.stop.is_none()
             && !any_tool_invocation_errored(&rows, &ran, &outcomes)
         {
