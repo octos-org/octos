@@ -1,4 +1,4 @@
-//! Extensions that can be attached by name with `--ext`. Each is built on
+//! Extensions a host can attach by name. Each is built on
 //! the kernel's own [`Extension`] and works without the others; with none
 //! attached the loop runs bare.
 
@@ -6,8 +6,8 @@ use std::io::{BufRead, Write};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
+use crate::{Event, Extension, Hook, ToolCall, ToolOutput, Turn, TurnDecision, async_trait};
 use eyre::{Result, WrapErr, bail};
-use octos_kernel::{Event, Extension, Hook, ToolCall, ToolOutput, Turn, TurnDecision, async_trait};
 
 pub const NAMES: &str = "approve, turns=N, save=FILE";
 

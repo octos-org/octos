@@ -1,9 +1,9 @@
-//! The one tool the bare loop has by default: run a shell command.
+//! The one tool the minimal entry loads by default: run a shell command.
 
 use std::process::Stdio;
 use std::time::Duration;
 
-use octos_kernel::{CancellationToken, Tool, ToolCall, ToolOutput, ToolSpec, async_trait};
+use crate::{CancellationToken, Tool, ToolCall, ToolOutput, ToolSpec, async_trait};
 use tokio::process::Command;
 
 /// Seconds a command may run when the call does not say.
@@ -83,7 +83,7 @@ impl Tool for Bash {
 }
 
 /// Keep the start and the end of output longer than [`OUTPUT_LIMIT`].
-pub(crate) fn shorten(text: String) -> String {
+pub(super) fn shorten(text: String) -> String {
     if text.len() <= OUTPUT_LIMIT {
         return text;
     }

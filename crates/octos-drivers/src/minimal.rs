@@ -2,27 +2,25 @@
 //!
 //! The kernel loop, one model and a shell tool: no profile, no stored
 //! sessions or memory, no skills, no MCP, no approval, budgets or retries.
-//! `--tools` and `--ext` attach the few optional pieces this crate has.
+//! `--tools` and `--ext` attach the few optional pieces `octos-kernel` has.
 //! `--driver` hands the session to an external agent program instead of the
-//! loop here; see `octos-drivers`.
+//! loop here; see the rest of this crate.
 //! Everything else octos does is added around the same loop by the full
 //! binary; this is what is left when none of it is loaded. `octos --minimal`
 //! (or `--bare`) hands over to [`run`] before anything else is set up.
-
-mod bash;
-mod ext;
-mod files;
 
 use std::io::Write;
 use std::sync::Arc;
 
 use clap::Parser;
 use eyre::{Result, WrapErr, bail};
-use octos_drivers::{Event, KernelSession, Session, Sink, Start};
 use octos_kernel::{
     Agent, AnthropicProvider, CancellationToken, LlmModel, LlmProvider, Message, OpenAIProvider,
+    extensions, tools,
 };
 use tokio::io::AsyncBufReadExt;
+
+use crate::{Event, KernelSession, Session, Sink, Start};
 
 /// octos with nothing attached: the loop, a model and a shell tool.
 #[derive(Parser)]
@@ -123,7 +121,7 @@ async fn chat(args: Args) -> Result<()> {
                 args: args.driver_arg.clone(),
                 ..Start::default()
             };
-            octos_drivers::cli::start(driver, start, sink)?
+            crate::cli::start(driver, start, sink)?
         }
     };
     let mut total = (0, 0);
@@ -207,17 +205,17 @@ fn agent(args: &Args) -> Result<Agent<'static>> {
                     "approval or sandbox"
                 };
                 eprintln!("[minimal] bash runs without {without} in {}", cwd.display());
-                agent.tools.push(Arc::new(bash::Bash));
+                agent.tools.push(Arc::new(tools::Bash));
             }
-            "read" => agent.tools.push(Arc::new(files::Read)),
-            "write" => agent.tools.push(Arc::new(files::Write)),
-            "edit" => agent.tools.push(Arc::new(files::Edit)),
+            "read" => agent.tools.push(Arc::new(tools::Read)),
+            "write" => agent.tools.push(Arc::new(tools::Write)),
+            "edit" => agent.tools.push(Arc::new(tools::Edit)),
             "none" => {}
             other => bail!("unknown tool `{other}`; available: bash, read, write, edit, none"),
         }
     }
     for spec in &args.ext {
-        agent = agent.with_extension(&*ext::load(spec)?);
+        agent = agent.with_extension(&*extensions::load(spec)?);
     }
     Ok(agent)
 }

@@ -13,6 +13,9 @@ description = "Minimal agent loop for octos: stream the model, run tools, keep o
 default = []
 # Run the loop on any `octos_llm::LlmProvider`.
 llm = ["dep:octos-llm"]
+# A shell tool, three file tools and a few extensions loadable by name
+# (`tools`, `extensions`). No dependency is added.
+tools = []
 
 [dependencies]
 octos-core = { workspace = true }

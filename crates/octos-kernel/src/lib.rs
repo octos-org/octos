@@ -10,11 +10,17 @@
 //! The loop talks to the model through [`Model`]. With the `llm` feature,
 //! `LlmModel` runs it on any `octos_llm` provider; without it the crate
 //! depends on `octos-core` only and the caller implements [`Model`].
+//! The `tools` feature adds a shell tool, three file tools and a few
+//! extensions a host can load by name; it brings no dependency.
 
 mod agent;
 mod compact;
+#[cfg(feature = "tools")]
+pub mod extensions;
 #[cfg(feature = "llm")]
 mod llm;
+#[cfg(feature = "tools")]
+pub mod tools;
 
 use std::sync::Arc;
 
