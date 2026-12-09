@@ -57,25 +57,16 @@ test_a2.md
 !README-zh.md
 !AGENTS.md
 !docs/octosense-integration-walkthrough.md
-!ORG-README.md
 !CLAUDE.md
 !CHANGELOG.md
 !crates/octos-agent/TESTS-KEPT.md
 !crates/octos-agent/TESTS-INTEGRATION-AUDIT.md
 !SECURITY.md
 !.octos/AGENTS.md
-!specs/task-issue-2236-fenced-peer-build-cache.spec.md
-!specs/task-issue-2237-goal-create-admits-archived.spec.md
-!specs/task-olp-obs-p2-producers.spec.md
-!specs/task-approval-post-tool-continuation.spec.md
-!specs/kv-cache-friendly-compaction.spec.md
-!specs/task-compaction-instruction-priority.spec.md
 # User-facing docs only (internal analysis/audits stay local)
 !docs/user-guide.md
 !docs/user-guide-zh.md
 !docs/UPGRADE-v2.1.0.md
-!workstreams/
-!workstreams/open-issue-closure-contract-2026-05-23.md
 !docs/app-skill-dev-guide.md
 !docs/app-skill-dev-guide-zh.md
 !docs/TESTING.md
@@ -114,14 +105,6 @@ test_a2.md
 !docs/M11-PROFILE-SESSION-RUNTIME-ADR.md
 !docs/ROBRIX-PHASE4-APPROVAL-FLOW-ADR.md
 !docs/SKILL_DEPLOYMENT.md
-!workstreams/M11-runtime-unification.md
-!workstreams/M11-SOAK-TESTS.md
-!workstreams/robrix-integration.md
-# #2073 — e2e/tests/m15-agent-orchestrator-contract.spec.ts reads this
-# contract doc with fs.readFileSync. It was never on this allow-list, so
-# CI could not see it and both specs died with ENOENT while looking like
-# contract coverage.
-!workstreams/M15-agent-goal-loop-autonomy.md
 # Canonical product/engineering spec docs under api/. The UI Protocol v1
 # spec (api/OCTOS_UI_PROTOCOL_V1_SPEC_*.md) was tracked manually before
 # this rule existed; the server/app/tui feature-requirement specs added

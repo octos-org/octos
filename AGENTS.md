@@ -12,8 +12,30 @@
 Start with [README.md](README.md), [runtime architecture](docs/ARCHITECTURE.md),
 and, for app hosts, the
 [OctoSense integration walkthrough](docs/octosense-integration-walkthrough.md).
-See [CLAUDE.md](CLAUDE.md) for build commands and
-[.octos/AGENTS.md](.octos/AGENTS.md) for release rules.
+See [.octos/AGENTS.md](.octos/AGENTS.md) for release rules.
+
+## Build and test
+
+```bash
+cargo build --workspace
+cargo test -p octos-agent test_name   # one crate, one test
+cargo clippy --workspace --all-targets -- -D warnings
+cargo fmt --all -- --check
+```
+
+`octos serve` needs the `api` feature. The default `embed-llama` feature needs
+cmake and a C++ toolchain; `--no-default-features --features api` skips it.
+`model_catalog.json` at the root is compiled into `octos-llm` and is the single
+source for model names and defaults.
+
+## Conventions
+
+- Edition 2024. `eyre` for errors (not `anyhow`). Pure-Rust TLS (rustls, no OpenSSL).
+- `deny(unsafe_code)` workspace-wide.
+- Unit tests live inline in `#[cfg(test)]` modules; integration tests in
+  `crates/*/tests/`, `#[ignore]` when they need external services.
+
+## Boundaries
 
 - Octos owns agent execution and OUP runtime contracts. A product host owns UI,
   app records and adapters and its app authorization policy. Keep that boundary
