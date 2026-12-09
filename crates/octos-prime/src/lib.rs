@@ -13,7 +13,7 @@ mod bash;
 mod ext;
 mod files;
 
-use std::io::{BufRead, Write};
+use std::io::Write;
 use std::sync::Arc;
 
 use clap::Parser;
@@ -22,6 +22,7 @@ use octos_drivers::{Event, KernelSession, Session, Sink, Start};
 use octos_kernel::{
     Agent, AnthropicProvider, CancellationToken, LlmModel, LlmProvider, Message, OpenAIProvider,
 };
+use tokio::io::AsyncBufReadExt;
 
 /// octos with nothing attached: the loop, a model and a shell tool.
 #[derive(Parser)]
@@ -72,7 +73,7 @@ struct Args {
     #[arg(long)]
     json: bool,
     /// One message to answer. Without it, each line of standard input is a message.
-    #[arg(short, long)]
+    #[arg(short, long, allow_hyphen_values = true)]
     message: Option<String>,
 }
 
@@ -99,7 +100,10 @@ pub fn run(args: impl IntoIterator<Item = String>) -> Result<()> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
-    runtime.block_on(chat(args))
+    let done = runtime.block_on(chat(args));
+    // A read of standard input may still be waiting on its own thread.
+    runtime.shutdown_background();
+    done
 }
 
 async fn chat(args: Args) -> Result<()> {
@@ -124,24 +128,35 @@ async fn chat(args: Args) -> Result<()> {
     };
     let mut total = (0, 0);
 
-    let cancel = CancellationToken::new();
-    let on_interrupt = cancel.clone();
-    tokio::spawn(async move {
-        if tokio::signal::ctrl_c().await.is_ok() {
-            on_interrupt.cancel();
-        }
-    });
-
-    let mut lines = std::io::stdin().lock().lines();
-    let mut next = || match &args.message {
-        Some(message) => Some(message.clone()),
-        None => lines.next().and_then(|line| line.ok()),
-    };
-    while let Some(prompt) = next() {
+    // Ctrl-C ends the program while it waits for a message, and stops the
+    // work while a message is being answered.
+    let mut lines = tokio::io::BufReader::new(tokio::io::stdin()).lines();
+    loop {
+        let prompt = match &args.message {
+            Some(message) => message.clone(),
+            None => tokio::select! {
+                line = lines.next_line() => match line? {
+                    Some(line) => line,
+                    None => break,
+                },
+                _ = tokio::signal::ctrl_c() => break,
+            },
+        };
         if prompt.trim().is_empty() {
             continue;
         }
-        let reply = session.send(&prompt, &cancel).await?;
+        let cancel = CancellationToken::new();
+        let reply = {
+            let answer = session.send(&prompt, &cancel);
+            tokio::pin!(answer);
+            tokio::select! {
+                reply = &mut answer => reply,
+                _ = tokio::signal::ctrl_c() => {
+                    cancel.cancel();
+                    answer.await
+                }
+            }
+        }?;
         total.0 += reply.input_tokens;
         total.1 += reply.output_tokens;
         if args.json {
@@ -170,9 +185,22 @@ async fn chat(args: Args) -> Result<()> {
 fn agent(args: &Args) -> Result<Agent<'static>> {
     let mut agent = Agent::new(Arc::new(LlmModel(provider(args)?)));
     agent.compaction.context_tokens = args.context_window;
-    for tool in &args.tools {
+    let mut tools = args.tools.clone();
+    tools.sort();
+    tools.dedup();
+    for tool in &tools {
         match tool.as_str() {
-            "bash" => agent.tools.push(Arc::new(bash::Bash)),
+            "bash" => {
+                let cwd = std::env::current_dir().unwrap_or_default();
+                let asks = args.ext.iter().any(|ext| ext == "approve");
+                let without = if asks {
+                    "a sandbox"
+                } else {
+                    "approval or sandbox"
+                };
+                eprintln!("[minimal] bash runs without {without} in {}", cwd.display());
+                agent.tools.push(Arc::new(bash::Bash));
+            }
             "read" => agent.tools.push(Arc::new(files::Read)),
             "write" => agent.tools.push(Arc::new(files::Write)),
             "edit" => agent.tools.push(Arc::new(files::Edit)),

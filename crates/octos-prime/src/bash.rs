@@ -40,18 +40,31 @@ impl Tool for Bash {
         let limit = Duration::from_secs(secs.unwrap_or(DEFAULT_TIMEOUT_SECS).max(1));
         let mut shell = Command::new("bash");
         shell.arg("-c").arg(command).stdin(Stdio::null());
-        // The child is stopped when its future is dropped below.
+        shell.stdout(Stdio::piped()).stderr(Stdio::piped());
+        // The shell leads a process group of its own, so that stopping it
+        // stops what it started as well.
+        #[cfg(unix)]
+        shell.process_group(0);
         shell.kill_on_drop(true);
+        let child = match shell.spawn() {
+            Ok(child) => child,
+            Err(error) => return ToolOutput::error(format!("Could not start bash: {error}")),
+        };
+        let group = child.id();
         let output = tokio::select! {
-            output = shell.output() => output,
+            output = child.wait_with_output() => output,
             () = tokio::time::sleep(limit) => {
+                stop_group(group);
                 return ToolOutput::error(format!("Stopped after {} seconds.", limit.as_secs()));
             }
-            () = cancel.cancelled() => return ToolOutput::error("Operation aborted"),
+            () = cancel.cancelled() => {
+                stop_group(group);
+                return ToolOutput::error("Operation aborted");
+            }
         };
         let output = match output {
             Ok(output) => output,
-            Err(error) => return ToolOutput::error(format!("Could not start bash: {error}")),
+            Err(error) => return ToolOutput::error(format!("bash failed: {error}")),
         };
         let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
         text.push_str(&String::from_utf8_lossy(&output.stderr));
@@ -89,4 +102,15 @@ pub(crate) fn shorten(text: String) -> String {
         &text[..head],
         &text[tail..]
     )
+}
+
+/// Kill the process group the shell leads: the shell is killed when its
+/// handle is dropped, but the pipelines and background jobs it started are
+/// not. Unix only; elsewhere the shell alone is stopped.
+fn stop_group(group: Option<u32>) {
+    if let (true, Some(group)) = (cfg!(unix), group) {
+        let group = format!("-{group}");
+        let mut kill = std::process::Command::new("kill");
+        let _ = kill.args(["-KILL", "--", &group]).status();
+    }
 }

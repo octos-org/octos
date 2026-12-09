@@ -20,9 +20,10 @@ pub fn load(spec: &str) -> Result<Box<dyn Extension>> {
     Ok(match (name, value) {
         ("approve", None) => Box::new(With(Arc::new(Approve::default()))),
         ("turns", Some(limit)) => {
-            let limit = limit
+            let limit: std::num::NonZeroU32 = limit
                 .parse()
-                .wrap_err("`turns` takes a number, as in turns=20")?;
+                .wrap_err("`turns` takes a number above zero, as in turns=20")?;
+            let limit = limit.get();
             Box::new(With(Arc::new(Turns {
                 limit,
                 used: AtomicU32::new(0),
@@ -63,7 +64,16 @@ impl Hook for Approve {
         let _one_at_a_time = self.asking.lock().await;
         let what = match call.arguments["command"].as_str() {
             Some(command) => command.to_string(),
-            None => call.arguments.to_string(),
+            // A command is shown whole: it is what is being approved. Other
+            // arguments, such as a file's content, are shown in part.
+            None => {
+                let all = call.arguments.to_string();
+                let shown: String = all.chars().take(300).collect();
+                match all.len() - shown.len() {
+                    0 => all,
+                    more => format!("{shown}... ({more} more bytes)"),
+                }
+            }
         };
         let question = format!("Run {}: {what} ? [y/N] ", call.name);
         let answer = tokio::task::spawn_blocking(move || ask_terminal(&question)).await;
