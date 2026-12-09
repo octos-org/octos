@@ -1,8 +1,12 @@
 //! A real OS PTY, using the already-sandboxed and sanitized command.
 use super::command_output::CommandOutput;
+#[cfg(feature = "pty")]
 use portable_pty::{CommandBuilder, PtySize, native_pty_system};
-use std::io::{Read, Write};
+#[cfg(feature = "pty")]
+use std::io::Read;
+use std::io::Write;
 use std::sync::{Arc, Mutex};
+#[cfg(feature = "pty")]
 use std::time::Duration;
 
 pub(crate) type TerminalWriter = Arc<Mutex<Box<dyn Write + Send>>>;
@@ -13,6 +17,17 @@ pub(crate) struct Terminal {
     pub done: tokio::task::JoinHandle<i32>,
 }
 
+/// Without the `pty` feature there is no terminal to give.
+#[cfg(not(feature = "pty"))]
+pub(crate) fn launch(
+    _: &tokio::process::Command,
+    _: CommandOutput,
+    _: u64,
+) -> eyre::Result<Terminal> {
+    eyre::bail!("tty mode is not available: this binary was built without the `pty` feature")
+}
+
+#[cfg(feature = "pty")]
 pub(crate) fn launch(
     command: &tokio::process::Command,
     output: CommandOutput,
