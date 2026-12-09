@@ -2,11 +2,13 @@
 //!
 //! The kernel loop, one model and a shell tool: no profile, no stored
 //! sessions or memory, no skills, no MCP, no approval, budgets or retries.
+//! `--tools` and `--ext` attach the few optional pieces this crate has.
 //! Everything else octos does is added around the same loop by the full
 //! binary; this is what is left when none of it is loaded. `octos --minimal`
 //! (or `--bare`) hands over to [`run`] before anything else is set up.
 
 mod bash;
+mod ext;
 mod files;
 
 use std::io::{BufRead, Write};
@@ -39,6 +41,11 @@ struct Args {
     /// Tools to load, comma separated: bash, read, write, edit. `none` loads no tool.
     #[arg(long, default_value = "bash", value_delimiter = ',')]
     tools: Vec<String>,
+    /// Extensions to attach, comma separated. `approve` asks on the terminal
+    /// before each tool call; `turns=N` ends a run after N turns; `save=FILE`
+    /// appends every message to FILE as JSON lines. None by default.
+    #[arg(long, value_delimiter = ',')]
+    ext: Vec<String>,
     /// Replaces the built-in system prompt.
     #[arg(long)]
     system: Option<String>,
@@ -102,6 +109,9 @@ async fn chat(args: Args) -> Result<()> {
             "none" => {}
             other => bail!("unknown tool `{other}`; available: bash, read, write, edit, none"),
         }
+    }
+    for spec in &args.ext {
+        agent = agent.with_extension(&*ext::load(spec)?);
     }
     agent.hooks.push(Arc::new(Print { text: !args.json }));
 
