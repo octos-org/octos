@@ -50,7 +50,7 @@ pub(super) const MAX_TOKENS_EMPTY_RECOVERY_PROMPT: &str = "Your previous respons
 /// Marker `build_result` prefixes when the provider hit max_output_tokens
 /// mid-answer. The budget-grace path re-applies it too: its forced-terminal
 /// stop reason would otherwise hide the truncation from `build_result`.
-const PARTIAL_OUTPUT_MARKER: &str =
+pub(super) const PARTIAL_OUTPUT_MARKER: &str =
     "[partial output: max_output_tokens reached before a final answer]";
 /// Terminal message when empty-`MaxTokens` recovery is exhausted. Surfaced
 /// instead of an empty success so the turn never silently dead-ends (#2174).
@@ -58,9 +58,9 @@ pub(super) const MAX_TOKENS_EMPTY_EXHAUSTED_MESSAGE: &str = "[The model repeated
 
 /// Keep the exact child transcript on all exits, including errors and a
 /// dropped model future. The terminal answer is appended before returning.
-struct TaskPromptHistory {
-    messages: Vec<Message>,
-    saved: Option<Arc<std::sync::Mutex<Vec<Message>>>>,
+pub(super) struct TaskPromptHistory {
+    pub(super) messages: Vec<Message>,
+    pub(super) saved: Option<Arc<std::sync::Mutex<Vec<Message>>>>,
 }
 impl std::ops::Deref for TaskPromptHistory {
     type Target = Vec<Message>;
@@ -2038,6 +2038,9 @@ impl Agent {
             self.reporter().report(ProgressEvent::TaskStarted {
                 task_id: task.id.to_string(),
             });
+            if super::kernel_tools::enabled() {
+                return self.run_task_on_kernel(task, tracker, &activity, task_start).await;
+            }
 
             let saved = self.task_history.as_ref().map(|history|
                 history.lock().unwrap_or_else(|e| e.into_inner()).clone()).unwrap_or_default();
@@ -2566,7 +2569,7 @@ impl Agent {
         result
     }
 
-    fn build_result(
+    pub(super) fn build_result(
         &self,
         response: &ChatResponse,
         usage: TokenUsage,
@@ -3242,14 +3245,14 @@ pub(super) fn terminal_tool_retry_message(tool_name: &str) -> String {
     )
 }
 
-fn push_max_tokens_continuation(messages: &mut Vec<Message>, response: &ChatResponse) {
+pub(super) fn push_max_tokens_continuation(messages: &mut Vec<Message>, response: &ChatResponse) {
     let mut assistant = Message::assistant(response.content.clone().unwrap_or_default());
     assistant.reasoning_content = response.reasoning_content.clone();
     messages.push(assistant);
     messages.push(Message::user(MAX_TOKENS_CONTINUATION_PROMPT));
 }
 
-fn response_with_max_token_fragments(
+pub(super) fn response_with_max_token_fragments(
     response: &ChatResponse,
     fragments: &[String],
 ) -> ChatResponse {

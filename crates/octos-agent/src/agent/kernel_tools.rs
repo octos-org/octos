@@ -13,7 +13,7 @@ use std::time::Instant;
 
 use async_trait::async_trait;
 use eyre::Result;
-use octos_core::{Message, MessageRole, ToolCall};
+use octos_core::{Message, MessageRole, Task, TaskResult, ToolCall};
 use octos_kernel::{
     CancellationToken, Event, Hook, Model, ModelStream, RunEnd, StreamEvent, Tool, ToolOutput,
     Turn, TurnDecision,
@@ -24,8 +24,9 @@ use super::activity::LoopActivityState;
 use super::loop_runner::{
     GRACE_FINAL_ITERATION_NOTICE, LoopErrorAction, MALFORMED_TOOLCALL_FEEDBACK_LIMIT,
     MAX_TOKENS_CONTINUATION_LIMIT, MAX_TOKENS_EMPTY_EXHAUSTED_MESSAGE,
-    MAX_TOKENS_EMPTY_RECOVERY_PROMPT, any_tool_invocation_errored, budget_reminder, spawn_only_ack,
-    terminal_tool_retry_message,
+    MAX_TOKENS_EMPTY_RECOVERY_PROMPT, PARTIAL_OUTPUT_MARKER, TaskPromptHistory,
+    any_tool_invocation_errored, budget_reminder, push_max_tokens_continuation,
+    response_with_max_token_fragments, spawn_only_ack, terminal_tool_retry_message,
 };
 use super::loop_state::LoopRetryState;
 use super::message_repair::sanitize_tool_call_id;
@@ -57,64 +58,20 @@ impl Agent {
         tracker: Option<&TokenTracker>,
         activity: &LoopActivityState,
     ) -> Result<ConversationResponse> {
-        let provider = self.llm_provider();
         let base = messages.len();
-        let started = Instant::now();
-        let steps = Arc::new(ToolSteps {
-            agent: self,
+        let saved = TaskPromptHistory {
+            messages: Vec::new(),
+            saved: None,
+        };
+        let run = self.run_kernel(
+            &mut messages,
             tracker,
             activity,
-            started,
-            iteration: AtomicU32::new(0),
-            state: tokio::sync::Mutex::new(StepState {
-                turn: LoopTurnState::new_with_budget(started, &self.config),
-                retry: LoopRetryState::new(),
-                detector: LoopDetector::new(12),
-                ledger: self.new_turn_ledger(),
-                terminal_tools: HashSet::new(),
-                files_modified: Vec::new(),
-                files_to_send: Vec::new(),
-                tool_results: Vec::new(),
-                pending_approval: None,
-                failures: self.interactive_failure_budget.then(|| {
-                    ToolFailures::new(
-                        LoopRetryState::new().limits.tool_execution,
-                        self.config.default_interactive_tool_timeout_secs,
-                    )
-                }),
-                stop: None,
-                prompt: Vec::new(),
-                seen: 0,
-                reminded: false,
-                empty_replies: 0,
-                last_reply: None,
-                notes: Vec::new(),
-                malformed: 0,
-                spawn_ack: false,
-                progress_checks: Vec::new(),
-            }),
-        });
-        let mut kernel = octos_kernel::Agent::new(Arc::new(AgentModel(steps.clone())));
-        kernel.chat = self.chat_config();
-        // The prompt is aged and compacted by the agent's prompt context
-        // manager before every model call (see `AgentModel`), which is also
-        // what persists a compaction. The kernel's own compaction stays off
-        // so the session is not summarised twice.
-        kernel.compaction.context_tokens = u32::MAX;
-        for spec in self.tools.specs() {
-            kernel.tools.push(Arc::new(AgentTool(spec)));
-        }
-        kernel.hooks.push(steps.clone());
-        tracing::info!(model = %provider.model_id(), "running the turn on octos-kernel");
-
-        let out = kernel
-            .run(&mut messages, Vec::new(), &self.turn_cancel)
-            .await;
-        drop(kernel);
-        let Some(steps) = Arc::into_inner(steps) else {
-            eyre::bail!("the kernel run still holds the turn's tool state");
-        };
-        let done = steps.state.into_inner();
+            Instant::now(),
+            None,
+            saved,
+        );
+        let (out, done) = run.await?;
         let usage = done.turn.total_usage().clone();
         let failed = matches!(
             (&done.stop, &out.error),
@@ -245,6 +202,186 @@ impl Agent {
         let error = IncompleteResponseError { partial: response };
         Err(attach_partial_usage(error.into(), total))
     }
+
+    /// Run `task` on the kernel loop, as the task loop would.
+    pub(super) async fn run_task_on_kernel(
+        &self,
+        task: &Task,
+        tracker: Option<&TokenTracker>,
+        activity: &LoopActivityState,
+        started: Instant,
+    ) -> Result<TaskResult> {
+        let history = self.task_history.as_ref();
+        let saved = history.map(|saved| saved.lock().unwrap_or_else(|e| e.into_inner()).clone());
+        let mut messages = match saved.filter(|saved| !saved.is_empty()) {
+            Some(saved) => saved,
+            None => self.build_initial_messages(task).await,
+        };
+        // The transcript is kept for the next run of this task on every
+        // exit, a dropped run included.
+        let prompt = TaskPromptHistory {
+            messages: Vec::new(),
+            saved: self.task_history.clone(),
+        };
+        let run = self.run_kernel(
+            &mut messages,
+            tracker,
+            activity,
+            started,
+            Some(task),
+            prompt,
+        );
+        let (out, done) = run.await?;
+        let usage = done.turn.total_usage().clone();
+        let iteration = done.turn.iteration();
+        let files = (done.files_modified, done.files_to_send);
+        let failed = |output: String, files: (Vec<_>, Vec<_>)| TaskResult {
+            schema_version: octos_core::TASK_RESULT_SCHEMA_VERSION,
+            success: false,
+            output,
+            files_modified: files.0,
+            files_to_send: files.1,
+            subtasks: Vec::new(),
+            token_usage: usage.clone(),
+        };
+        let (reply_usage, provider_index, cost) = done.last_reply.unwrap_or_default();
+        let last = |content: String, reasoning, stop_reason| ChatResponse {
+            content: Some(content),
+            reasoning_content: reasoning,
+            tool_calls: Vec::new(),
+            stop_reason,
+            usage: reply_usage.clone(),
+            provider_index,
+        };
+        let completed = |success| {
+            self.reporter().report(ProgressEvent::TaskCompleted {
+                success,
+                iterations: iteration,
+                duration: started.elapsed(),
+            });
+        };
+        match (done.stop, out.error) {
+            (Some(Stop::Fail(error)), _) | (None, Some(error)) => {
+                return Err(attach_partial_usage(error, usage));
+            }
+            // Out of budget.
+            (Some(Stop::Reply(output)), _) => return Ok(failed(output, files)),
+            (
+                Some(Stop::CutOff {
+                    reply, reasoning, ..
+                }),
+                _,
+            ) => {
+                let reply = last(reply, reasoning, StopReason::MaxTokens);
+                self.emit_cost_update(&done.turn, &reply, cost);
+                completed(false);
+                return Ok(self.build_result(&reply, usage, files.0, files.1));
+            }
+            (None, None) => {}
+        }
+        if out.end == RunEnd::Cancelled {
+            return Ok(failed(String::new(), files));
+        }
+        let mut rows = out.messages.iter().rev();
+        let answer = rows.find(|row| row.role == MessageRole::Assistant);
+        let text = answer.map(|row| row.content.clone()).unwrap_or_default();
+        let reasoning = answer.and_then(|row| row.reasoning_content.clone());
+        let reply = last(text, reasoning, StopReason::EndTurn);
+        if done.task_end == TaskEnd::Filtered {
+            self.emit_cost_update(&done.turn, &reply, cost);
+            completed(false);
+            let mut result = self.build_result(&reply, usage, files.0, files.1);
+            if result.output.is_empty() {
+                result.output = "[Content was blocked by the model's safety filter.]".to_string();
+            }
+            return Ok(result);
+        }
+        let finish = self.finish_task(task, &reply, &done.turn, cost, started, files);
+        let mut result = finish.await;
+        // An answer the provider cut off on the last call fails the task.
+        if done.task_end == (TaskEnd::Grace { truncated: true }) {
+            result.success = false;
+        }
+        Ok(result)
+    }
+
+    /// Run `messages` on the kernel loop with the agent loop's own steps.
+    /// With `task` the steps are those of the task loop. Returns what the
+    /// kernel produced and what the steps kept.
+    async fn run_kernel(
+        &self,
+        messages: &mut Vec<Message>,
+        tracker: Option<&TokenTracker>,
+        activity: &LoopActivityState,
+        started: Instant,
+        task: Option<&Task>,
+        prompt: TaskPromptHistory,
+    ) -> Result<(octos_kernel::RunOutcome, StepState)> {
+        let provider = self.llm_provider();
+        let steps = Arc::new(ToolSteps {
+            agent: self,
+            tracker,
+            activity,
+            started,
+            task: task.is_some(),
+            iteration: AtomicU32::new(0),
+            state: tokio::sync::Mutex::new(StepState {
+                turn: LoopTurnState::new_with_budget(started, &self.config),
+                retry: LoopRetryState::new(),
+                detector: LoopDetector::new(12),
+                ledger: self.new_turn_ledger(),
+                terminal_tools: HashSet::new(),
+                files_modified: Vec::new(),
+                files_to_send: Vec::new(),
+                tool_results: Vec::new(),
+                pending_approval: None,
+                failures: (task.is_none() && self.interactive_failure_budget).then(|| {
+                    ToolFailures::new(
+                        LoopRetryState::new().limits.tool_execution,
+                        self.config.default_interactive_tool_timeout_secs,
+                    )
+                }),
+                stop: None,
+                prompt,
+                seen: 0,
+                reminded: false,
+                empty_replies: 0,
+                last_reply: None,
+                notes: Vec::new(),
+                malformed: 0,
+                spawn_ack: false,
+                progress_checks: Vec::new(),
+                fragments: Vec::new(),
+                continuations: 0,
+                task_end: TaskEnd::Answer,
+            }),
+        });
+        let mut kernel = octos_kernel::Agent::new(Arc::new(AgentModel(steps.clone())));
+        kernel.chat = self.chat_config();
+        // The prompt is aged and compacted by the agent's prompt context
+        // manager before every model call (see `AgentModel`), which is also
+        // what persists a compaction. The kernel's own compaction stays off
+        // so the session is not summarised twice.
+        kernel.compaction.context_tokens = u32::MAX;
+        for spec in self.tools.specs() {
+            kernel.tools.push(Arc::new(AgentTool(spec)));
+        }
+        kernel.hooks.push(steps.clone());
+        let task = task.is_some();
+        tracing::info!(model = %provider.model_id(), task, "running the turn on octos-kernel");
+
+        let out = kernel.run(messages, Vec::new(), &self.turn_cancel).await;
+        drop(kernel);
+        let Some(steps) = Arc::into_inner(steps) else {
+            eyre::bail!("the kernel run still holds the turn's tool state");
+        };
+        let mut done = steps.state.into_inner();
+        // Rows the kernel appended after the last model call.
+        let new = &messages[done.seen.min(messages.len())..];
+        let kept = new.iter().filter(|row| !is_blank_answer(row));
+        done.prompt.extend(kept.cloned());
+        Ok((out, done))
+    }
 }
 
 /// A tool as the kernel sees it: its declaration. Calls reach the agent's
@@ -303,7 +440,7 @@ struct StepState {
     /// What the model is sent: the kernel's session after the agent's prompt
     /// preparation. Kept across the calls of a turn, as the agent's loop keeps
     /// its own message list, so a compaction is done once.
-    prompt: Vec<Message>,
+    prompt: TaskPromptHistory,
     /// How many messages of the kernel's session are already in `prompt`.
     seen: usize,
     /// Whether the model has been told the iteration cap is near.
@@ -323,6 +460,22 @@ struct StepState {
     /// Progress checks added to tool results in `prompt`: the result's place
     /// in the session and the text, so the stored row gets the same text.
     progress_checks: Vec<(usize, String)>,
+    /// Task loop: text of replies cut off at the output limit, to be joined
+    /// with the final answer, and how many times the model was asked to go on.
+    fragments: Vec<String>,
+    continuations: usize,
+    task_end: TaskEnd,
+}
+
+/// How a task's last model call ended it.
+#[derive(Clone, Copy, PartialEq)]
+enum TaskEnd {
+    /// The model gave its answer.
+    Answer,
+    /// The answer came from the one call allowed past the budget.
+    Grace { truncated: bool },
+    /// The provider's filter blocked the reply.
+    Filtered,
 }
 
 /// Why the turn ends before the model stops asking for tools.
@@ -347,6 +500,8 @@ struct ToolSteps<'a> {
     tracker: Option<&'a TokenTracker>,
     activity: &'a LoopActivityState,
     started: Instant,
+    /// Whether the steps are those of the task loop.
+    task: bool,
     /// The kernel turn in progress, numbered from 1.
     iteration: AtomicU32,
     state: tokio::sync::Mutex<StepState>,
@@ -382,7 +537,18 @@ impl Model for AgentModel<'_> {
             let at = state.turn.iteration();
             if !agent.try_budget_grace_call(&stop, &mut state.turn, &mut state.retry, at) {
                 state.turn.record_budget_stop(&stop);
-                state.stop = Some(Stop::Reply(stop.message()));
+                let mut output = stop.message();
+                if steps.task {
+                    // The task loop reports the stop and checkpoints a dirty
+                    // worktree before it ends.
+                    agent.report_budget_stop(&stop, at);
+                    let root = agent.tools.workspace_root();
+                    let marker = super::budget::checkpoint_budget_exhaustion(root, &stop, at);
+                    if let Some(marker) = marker {
+                        output = format!("{output}\n{marker}");
+                    }
+                }
+                state.stop = Some(Stop::Reply(output));
                 state.last_reply = None;
                 eyre::bail!("the turn is out of budget");
             }
@@ -397,7 +563,10 @@ impl Model for AgentModel<'_> {
         // The periodic progress check goes onto the newest tool result.
         let before = state.prompt.last().map_or(0, |row| row.content.len());
         let elapsed = steps.started.elapsed();
-        if super::progress_check::append(&mut state.prompt, None, iteration, elapsed, limit) {
+        let conversation = !steps.task;
+        if conversation
+            && super::progress_check::append(&mut state.prompt, None, iteration, elapsed, limit)
+        {
             let note = state
                 .prompt
                 .last()
@@ -407,7 +576,7 @@ impl Model for AgentModel<'_> {
                 .push((messages.len() - 1, note.unwrap_or_default()));
         }
         let near = limit > 0 && iteration.saturating_mul(5) >= limit.saturating_mul(4);
-        if near && !state.reminded {
+        if conversation && near && !state.reminded {
             state.prompt.push(budget_reminder(iteration, limit));
             state.reminded = true;
         }
@@ -416,7 +585,7 @@ impl Model for AgentModel<'_> {
                 &mut state.prompt,
                 &mut state.turn,
                 iteration,
-                false,
+                steps.task,
                 steps.tracker,
             )
             .await;
@@ -441,8 +610,25 @@ impl Model for AgentModel<'_> {
                     Agent::normalize_inline_invokes(&mut response);
                     // A reply cut off with nothing in it: ask again, a
                     // bounded number of times.
-                    let retry = last_call.is_none()
-                        && response.stop_reason == StopReason::MaxTokens
+                    let cut_off =
+                        last_call.is_none() && response.stop_reason == StopReason::MaxTokens;
+                    if steps.task && cut_off && state.continuations < MAX_TOKENS_CONTINUATION_LIMIT
+                    {
+                        // A task goes on from where the reply was cut off.
+                        state.continuations += 1;
+                        state
+                            .turn
+                            .record_llm_usage(&response.usage, steps.tracker, cost);
+                        let text = response.content.clone().unwrap_or_default();
+                        if !text.trim().is_empty() {
+                            state.fragments.push(text);
+                        }
+                        push_max_tokens_continuation(&mut state.prompt, &response);
+                        tracing::warn!(iteration, "task output hit max_tokens; continuing");
+                        continue;
+                    }
+                    let retry = conversation
+                        && cut_off
                         && is_empty(&response)
                         && state.empty_replies < MAX_TOKENS_CONTINUATION_LIMIT;
                     if !retry {
@@ -463,7 +649,8 @@ impl Model for AgentModel<'_> {
                 }
                 Err(error) => error,
             };
-            if !was_second_try && error.to_string().contains("empty response after") {
+            if conversation && !was_second_try && error.to_string().contains("empty response after")
+            {
                 // A voice turn fails at once; otherwise one more try, on
                 // which the router may pick another provider.
                 if fail_fast {
@@ -483,7 +670,7 @@ impl Model for AgentModel<'_> {
                 second_try = true;
                 continue;
             }
-            if !was_second_try && is_malformed_call(&error) {
+            if conversation && !was_second_try && is_malformed_call(&error) {
                 // Tell the model where its tool call broke, a bounded number
                 // of times per turn.
                 state.malformed += 1;
@@ -527,16 +714,58 @@ impl Model for AgentModel<'_> {
         state.last_reply = Some((response.usage.clone(), response.provider_index, cost));
         if let Some(message) = last_call {
             // The last call's text is the answer; it cannot ask for tools.
+            let truncated = response.stop_reason == StopReason::MaxTokens;
             response.stop_reason = StopReason::EndTurn;
             response.tool_calls.clear();
-            if is_empty(&response) {
+            if steps.task && truncated {
+                // A task marks an answer the provider cut off.
+                let text = response
+                    .content
+                    .take()
+                    .filter(|text| !text.trim().is_empty());
+                let text = text.or(Some(message).filter(|message| !message.is_empty()));
+                response.content = Some(match text {
+                    Some(text) => format!("{PARTIAL_OUTPUT_MARKER}\n\n{text}"),
+                    None => PARTIAL_OUTPUT_MARKER.to_string(),
+                });
+            } else if is_empty(&response) {
                 response.content = Some(message);
             }
-            state.stop = Some(Stop::Reply(response.content.clone().unwrap_or_default()));
+            if steps.task {
+                state.task_end = TaskEnd::Grace { truncated };
+            } else {
+                state.stop = Some(Stop::Reply(response.content.clone().unwrap_or_default()));
+            }
+        }
+        if steps.task {
+            match response.stop_reason {
+                StopReason::EndTurn | StopReason::StopSequence => {
+                    response = response_with_max_token_fragments(&response, &state.fragments);
+                }
+                StopReason::MaxTokens => {
+                    response = response_with_max_token_fragments(&response, &state.fragments);
+                }
+                StopReason::ContentFiltered => {
+                    tracing::warn!("content filtered by provider safety/moderation in task");
+                    response.tool_calls.clear();
+                    state.task_end = TaskEnd::Filtered;
+                }
+                StopReason::ToolUse => {}
+            }
+            let text = response.content.as_deref().unwrap_or_default();
+            if !text.trim().is_empty() {
+                agent.reporter().report(ProgressEvent::Response {
+                    content: text.to_string(),
+                    iteration,
+                });
+            }
         }
         match response.stop_reason {
+            StopReason::ContentFiltered if steps.task => {}
             StopReason::MaxTokens => {
-                let reply = if is_empty(&response) {
+                let reply = if steps.task {
+                    response.content.unwrap_or_default()
+                } else if is_empty(&response) {
                     MAX_TOKENS_EMPTY_EXHAUSTED_MESSAGE.to_string()
                 } else {
                     response.content.unwrap_or_default()
@@ -637,6 +866,10 @@ impl Hook for ToolSteps<'_> {
         let mut rows = Vec::new();
         let mut outcomes = Vec::new();
         let mut pending = None;
+        // The task loop keeps no per-call results, has no terminal-tool
+        // rule and no host to ask for approval, and counts usage itself.
+        let conversation = !self.task;
+        let tracker = self.tracker.filter(|_| conversation);
         let step = self.agent.handle_tool_use(
             &batch,
             &mut rows,
@@ -644,18 +877,34 @@ impl Hook for ToolSteps<'_> {
             Some(&mut state.files_to_send),
             &mut state.turn,
             &mut state.retry,
-            self.tracker,
-            Some(&mut state.tool_results),
-            Some(&mut outcomes),
+            tracker,
+            conversation.then_some(&mut state.tool_results),
+            conversation.then_some(&mut outcomes),
             None,
             &mut state.detector,
             state.ledger.as_mut(),
-            Some(&mut state.terminal_tools),
-            Some(&mut pending),
+            conversation.then_some(&mut state.terminal_tools),
+            conversation.then_some(&mut pending),
         );
         let ran = match step.await {
             Ok(ran) => ran,
             Err(error) => {
+                // A task lets its retry rules decide whether to go on.
+                let at = state.turn.iteration();
+                let retry = self.task
+                    && matches!(
+                        self.agent.handle_loop_error_with_dispatch(
+                            &error,
+                            &mut state.retry,
+                            at,
+                            &mut state.prompt,
+                        ),
+                        LoopErrorAction::Retry
+                    );
+                if retry {
+                    let output = ToolOutput::error(format!("The tool step failed: {error:#}"));
+                    return vec![output; calls.len()];
+                }
                 state.stop = Some(Stop::Fail(error));
                 return not_run(calls);
             }
@@ -677,7 +926,7 @@ impl Hook for ToolSteps<'_> {
                 state.ledger.as_mut(),
                 at,
                 &mut state.turn,
-                self.tracker,
+                tracker,
             );
             if let Err(error) = check.await {
                 // The agent loop lets its retry rules decide about a failed
@@ -703,6 +952,7 @@ impl Hook for ToolSteps<'_> {
             .any(|call| tools.is_spawn_only(&self.agent.effective_tool_call(call).name));
         let mut acknowledged = false;
         if started_background
+            && conversation
             && !suspended
             && !verifier_failed
             && state.stop.is_none()
@@ -778,7 +1028,8 @@ impl Hook for ToolSteps<'_> {
         let state = &mut *state;
         // A batch can hold calls the kernel answered itself, whose results do
         // not ask to stop; the turn still ends when the step said so.
-        if state.stop.is_some() || state.pending_approval.is_some() {
+        let last_call = state.task_end != TaskEnd::Answer;
+        if state.stop.is_some() || state.pending_approval.is_some() || last_call {
             return TurnDecision::End;
         }
         let asked_for_tools = turn
@@ -798,7 +1049,7 @@ impl Hook for ToolSteps<'_> {
             &turn.assistant.content,
             at,
             &mut state.turn,
-            self.tracker,
+            self.tracker.filter(|_| !self.task),
         );
         match verdict.await {
             Ok(true) => TurnDecision::Natural,
