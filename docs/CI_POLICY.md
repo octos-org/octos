@@ -42,6 +42,7 @@ The same script keeps `crates/octos-kernel` (the agent loop) small and clean. It
   autonomy, OUP, or an IM channel).
 
 Product features reach the loop through its `Tool`, `Hook` and `Extension` traits from the crates above it.
+The kernel's optional `tools` feature holds only a shell tool, three file tools and a few general extensions; it is off by default and adds no dependency.
 
 `ci.yml` itself caps the jobs (`check`, `check-features` and `kept-tests` 10 minutes) and the kept tests' own run time at 180 seconds.
 
