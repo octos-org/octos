@@ -464,7 +464,6 @@ async fn a_hook_runs_the_batch_including_tools_the_loop_does_not_know() {
     assert_eq!(*batch.0.lock().unwrap(), ["echo", "missing", "echo"]);
     assert_eq!(runs.load(Ordering::SeqCst), 0);
     assert_eq!(session[2].content, "batched");
-    // The tool the loop does not know was answered by the hook.
     assert_eq!(session[3].content, "batched");
     assert!(session[4].content.contains("not valid JSON"));
     assert!(session[5].content.contains("returned no result"));
