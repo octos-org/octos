@@ -5978,6 +5978,7 @@ dependencies = [
  "octos-llm",
  "octos-memory",
  "octos-plugin",
+ "octos-prime",
  "octos-runtime-support",
  "octos-server",
  "octos-services",
@@ -6248,6 +6249,17 @@ dependencies = [
  "tempfile",
  "unicode-segmentation",
  "zip",
+]
+
+[[package]]
+name = "octos-prime"
+version = "2.1.0"
+dependencies = [
+ "clap",
+ "eyre",
+ "octos-kernel",
+ "serde_json",
+ "tokio",
 ]
 
 [[package]]

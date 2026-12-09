@@ -29,6 +29,7 @@ octos-agent = { workspace = true }
 octos-ext-admin = { workspace = true }
 octos-memory = { workspace = true }
 octos-llm = { workspace = true }
+octos-prime = { workspace = true }
 octos-bus = { workspace = true }
 octos-workflows = { workspace = true }
 octos-store = { workspace = true }
