@@ -47,6 +47,9 @@ const KERNEL_LOOP_ENV: &str = "OCTOS_KERNEL_LOOP";
 /// Pieces to leave out of a kernel run, comma separated, for seeing what each
 /// one costs or contributes: `verifier`, `background-ack`, `steer`,
 /// `progress`, `budget`, `cut-off`, `retries`. Unset, every piece is on.
+/// Left out means gone, with what follows from that: without `budget` a run
+/// has no iteration cap, and without `cut-off` a task takes a reply cut off at
+/// the output limit as its answer, unmarked.
 const WITHOUT_ENV: &str = "OCTOS_KERNEL_WITHOUT";
 const PIECES: [&str; 7] = [
     "verifier",
