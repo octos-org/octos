@@ -153,7 +153,11 @@ async fn chat(args: Args) -> Result<()> {
                 reply = &mut answer => reply,
                 _ = tokio::signal::ctrl_c() => {
                     cancel.cancel();
-                    answer.await
+                    // A second Ctrl-C does not wait for the work to wind down.
+                    tokio::select! {
+                        reply = &mut answer => reply,
+                        _ = tokio::signal::ctrl_c() => bail!("interrupted"),
+                    }
                 }
             }
         }?;
@@ -185,9 +189,13 @@ async fn chat(args: Args) -> Result<()> {
 fn agent(args: &Args) -> Result<Agent<'static>> {
     let mut agent = Agent::new(Arc::new(LlmModel(provider(args)?)));
     agent.compaction.context_tokens = args.context_window;
-    let mut tools = args.tools.clone();
-    tools.sort();
-    tools.dedup();
+    // Each tool once, in the order given.
+    let mut tools: Vec<&String> = Vec::new();
+    for tool in &args.tools {
+        if !tools.contains(&tool) {
+            tools.push(tool);
+        }
+    }
     for tool in &tools {
         match tool.as_str() {
             "bash" => {
