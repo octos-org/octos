@@ -947,6 +947,7 @@ pub mod web_search;
 pub mod write_file;
 pub mod write_grant;
 
+#[cfg(feature = "browser")]
 pub mod browser;
 pub mod cargo_fetch;
 pub mod check;
@@ -1004,6 +1005,7 @@ pub use web_search::WebSearchTool;
 pub use write_file::WriteFileTool;
 pub use write_grant::{WriteGrantViolation, WriteGrantViolationSink, WritePathGrant};
 
+#[cfg(feature = "browser")]
 pub use browser::BrowserTool;
 pub use cargo_fetch::CargoFetchTool;
 pub use check::CheckTool;

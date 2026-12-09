@@ -12,11 +12,13 @@ use crate::policy::EffectivePermissions;
 use crate::policy::FilesystemScope;
 use crate::task_supervisor::TaskSupervisor;
 
+#[cfg(feature = "browser")]
+use super::BrowserTool;
 #[cfg(feature = "ast")]
 use super::CodeStructureTool;
 use super::policy::{self, ToolPolicy};
 use super::{
-    ApplyPatchTool, AskUserQuestionTool, BrowserTool, CargoFetchTool, CheckWorkspaceContractTool,
+    ApplyPatchTool, AskUserQuestionTool, CargoFetchTool, CheckWorkspaceContractTool,
     CloseAgentTool, ConfigureToolTool, DiffEditTool, EditFileTool, ExecCommandTool, GlobTool,
     GrepTool, ImageGenerationTool, ListDirTool, ReadFileTool, RequestUserInputTool,
     ResumeAgentTool, SendInputTool, ShellTool, SpawnAgentTool, Tool, ToolCatalogEntry,
@@ -1918,6 +1920,7 @@ impl ToolRegistry {
         registry.register(CloseAgentTool);
         registry.register(WebSearchTool::new());
         registry.register(WebFetchTool::new());
+        #[cfg(feature = "browser")]
         registry.register(BrowserTool::new());
         // #1149 / M14-B P2: register the canonical Codex
         // `image_generation` entry. It currently returns a typed
@@ -2153,6 +2156,7 @@ impl ToolRegistry {
         if self.tools.contains_key("web_fetch") {
             self.register(WebFetchTool::new().with_config(config.clone()));
         }
+        #[cfg(feature = "browser")]
         if self.tools.contains_key("browser") {
             self.register(BrowserTool::new().with_config(config.clone()));
         }

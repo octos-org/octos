@@ -170,22 +170,23 @@ pub use task_supervisor::{
     TaskStatus, TaskSupervisor, TaskTerminalGuard, TerminalEvent, TerminalOutcome,
     parse_alternatives, task_is_live,
 };
+#[cfg(feature = "browser")]
+pub use tools::BrowserTool;
 pub use tools::{
     AskUserQuestionTool, BackgroundResultKind, BackgroundResultPayload, BrowserDownloadDestination,
-    BrowserEffectBridge, BrowserTool, CheckBackgroundTasksTool, CheckWorkspaceContractTool,
-    ConcurrencyClass, ConfigureToolTool, DeepSearchTool, DelegateTool, DiffEditTool,
-    DispatchContextContract, DispatchOutcome, EditFileTool, GlobTool, GrepTool, HostRoutedTool,
-    HostToolAudit, HostToolCall, HostToolCallOutcome, HostToolCaller, HostToolConfirm,
-    HostToolDecl, HostToolRisk, HostToolRouter, ListDirTool, MakeTypeEntry, ManageSkillsTool,
-    MemoryLoadTool, MemoryNoteTool, MemorySearchTool, MessageTool, MofaDescribeContentTypeTool,
-    MofaMakeTool, OccurrenceClaim, PolicyDecision, ReadFileTool, ReadTaskOutputTool,
-    RecallMemoryTool, RecordMemoryUseTool, RobotToolRegistry, SaveMemoryTool, SendAppCardTool,
-    SendFileTool, ShellTool, SpawnTool, SynthesizeResearchTool, Tool, ToolApprovalDecision,
-    ToolApprovalOutcome, ToolApprovalRequest, ToolApprovalRequester, ToolConfigStore, ToolOrigin,
-    ToolPolicy, ToolRegistry, ToolResult, TurnAttachmentContext, UserQuestionOutcome,
-    UserQuestionRequest, UserQuestionRequester, WebFetchTool, WebSearchTool, WriteFileTool,
-    install_robot_registry, keep_tool_in_slides_session, make_dispatcher_with_entries,
-    record_dispatch,
+    BrowserEffectBridge, CheckBackgroundTasksTool, CheckWorkspaceContractTool, ConcurrencyClass,
+    ConfigureToolTool, DeepSearchTool, DelegateTool, DiffEditTool, DispatchContextContract,
+    DispatchOutcome, EditFileTool, GlobTool, GrepTool, HostRoutedTool, HostToolAudit, HostToolCall,
+    HostToolCallOutcome, HostToolCaller, HostToolConfirm, HostToolDecl, HostToolRisk,
+    HostToolRouter, ListDirTool, MakeTypeEntry, ManageSkillsTool, MemoryLoadTool, MemoryNoteTool,
+    MemorySearchTool, MessageTool, MofaDescribeContentTypeTool, MofaMakeTool, OccurrenceClaim,
+    PolicyDecision, ReadFileTool, ReadTaskOutputTool, RecallMemoryTool, RecordMemoryUseTool,
+    RobotToolRegistry, SaveMemoryTool, SendAppCardTool, SendFileTool, ShellTool, SpawnTool,
+    SynthesizeResearchTool, Tool, ToolApprovalDecision, ToolApprovalOutcome, ToolApprovalRequest,
+    ToolApprovalRequester, ToolConfigStore, ToolOrigin, ToolPolicy, ToolRegistry, ToolResult,
+    TurnAttachmentContext, UserQuestionOutcome, UserQuestionRequest, UserQuestionRequester,
+    WebFetchTool, WebSearchTool, WriteFileTool, install_robot_registry,
+    keep_tool_in_slides_session, make_dispatcher_with_entries, record_dispatch,
 };
 pub use turn::{Turn, TurnKind, turns_to_messages};
 pub use validators::{
