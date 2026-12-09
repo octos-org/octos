@@ -25,7 +25,7 @@ use super::loop_runner::{
     MAX_TOKENS_CONTINUATION_LIMIT, MAX_TOKENS_EMPTY_EXHAUSTED_MESSAGE,
     MAX_TOKENS_EMPTY_RECOVERY_PROMPT, PARTIAL_OUTPUT_MARKER, PersistentRetryStateGuard,
     TaskPromptHistory, any_tool_invocation_errored, budget_reminder, push_max_tokens_continuation,
-    response_with_max_token_fragments, spawn_only_ack, terminal_tool_retry_message,
+    response_with_max_token_fragments, terminal_tool_retry_message,
 };
 use super::message_repair::sanitize_tool_call_id;
 use super::tool_failures::ToolFailures;
@@ -38,6 +38,7 @@ use super::{
 use crate::loop_detect::LoopDetector;
 use crate::progress::ProgressEvent;
 
+mod background;
 mod host;
 mod verifier;
 
@@ -363,6 +364,7 @@ impl Agent {
                 continuations: 0,
                 task_end: TaskEnd::Answer,
                 rejected: Vec::new(),
+                batch: None,
             }),
         });
         let mut kernel = octos_kernel::Agent::new(Arc::new(AgentModel(steps.clone())));
@@ -377,14 +379,15 @@ impl Agent {
         }
         // The tool executor first: when it ends the turn, that stands. Each
         // of the others adds one behaviour and can be left out on its own.
-        kernel.hooks.push(steps.clone());
-        kernel
-            .hooks
-            .push(Arc::new(verifier::AnswerVerifier(steps.clone())));
-        kernel.hooks.push(Arc::new(host::SteerInput(self)));
-        kernel
-            .hooks
-            .push(Arc::new(host::ThinkingProgress::new(self)));
+        let hooks: [Arc<dyn Hook + '_>; 6] = [
+            steps.clone(),
+            Arc::new(verifier::BatchVerifier(steps.clone())),
+            Arc::new(background::BackgroundAck(steps.clone())),
+            Arc::new(verifier::AnswerVerifier(steps.clone())),
+            Arc::new(host::SteerInput(self)),
+            Arc::new(host::ThinkingProgress::new(self)),
+        ];
+        kernel.hooks.extend(hooks);
         let task = task.is_some();
         tracing::info!(model = %provider.model_id(), task, "running the turn on octos-kernel");
 
@@ -493,6 +496,19 @@ struct StepState {
     task_end: TaskEnd,
     /// Places in the session of the answers the verifier rejected.
     rejected: Vec<usize>,
+    /// The batch the executor ran this turn, for the hooks that act on it.
+    batch: Option<Batch>,
+}
+
+/// A tool batch the executor ran.
+struct Batch {
+    /// The calls as the kernel handed them over, and as the step ran them.
+    calls: Vec<ToolCall>,
+    ran: ChatResponse,
+    /// Whether a call in it failed.
+    errored: bool,
+    /// Set when the verifier could not be asked about this batch.
+    unverified: bool,
 }
 
 impl StepState {
@@ -562,6 +578,8 @@ impl Model for AgentModel<'_> {
         let new = unsent_rows(messages, state.seen, &state.rejected);
         state.prompt.extend(new);
         state.seen = messages.len();
+        // A batch is for the hooks of the turn that ran it.
+        state.batch = None;
         state.prompt.append(&mut state.notes);
         // Out of budget: the turn ends with the budget's message, or, once
         // per turn, with one last call that may not use tools.
@@ -948,90 +966,13 @@ impl Hook for ToolSteps<'_> {
         }
         // A call waiting for approval suspends the turn: nothing in the batch
         // ran, and the run ends here so the host can ask.
-        let suspended = pending.is_some();
-        let mut verifier_failed = false;
-        if suspended {
-            state.pending_approval = pending;
-        } else if state.stop.is_none() {
-            let at = state.turn.iteration();
-            let check = self.agent.maybe_run_verifier_after_tool_batch(
-                &mut state.notes,
-                state.ledger.as_mut(),
-                at,
-                &mut state.turn,
-                tracker,
-            );
-            if let Err(error) = check.await {
-                // The agent loop lets its retry rules decide about a failed
-                // verifier call; so does this. Either way the batch gets no
-                // acknowledgement.
-                verifier_failed = true;
-                let action = self.agent.handle_loop_error_with_dispatch(
-                    &error,
-                    &mut state.retry,
-                    at,
-                    &mut state.prompt,
-                );
-                if matches!(action, LoopErrorAction::Bail) {
-                    state.stop = Some(Stop::Fail(error));
-                }
-            }
-        }
-        // A batch that started background work ends the turn with an
-        // acknowledgement, unless a call in it failed or the verifier objects.
-        let tools = &self.agent.tools;
-        let started_background = calls
-            .iter()
-            .any(|call| tools.is_spawn_only(&self.agent.effective_tool_call(call).name));
-        let mut acknowledged = false;
-        if started_background
-            && conversation
-            && !suspended
-            && !verifier_failed
-            && state.stop.is_none()
-            && !any_tool_invocation_errored(&rows, &ran, &outcomes)
-        {
-            let gated = state
-                .ledger
-                .as_ref()
-                .is_some_and(TurnLedger::ready_gate_active);
-            let at = state.turn.iteration();
-            let allowed = match gated {
-                false => Ok(true),
-                true => {
-                    let verdict = self.agent.verifier_allows_termination(
-                        &mut state.notes,
-                        state.ledger.as_mut(),
-                        "Background work started.",
-                        at,
-                        &mut state.turn,
-                        self.tracker,
-                    );
-                    verdict.await
-                }
-            };
-            match allowed {
-                Ok(true) => {
-                    let ran = self.agent.effective_tool_response(&ran);
-                    let background = ran
-                        .tool_calls
-                        .iter()
-                        .filter(|c| tools.is_spawn_only(&c.name));
-                    let supervisor = tools.supervisor();
-                    let mut names = Vec::new();
-                    for call in background {
-                        supervisor.mark_synth_ack_emitted(&call.id);
-                        names.push(call.name.as_str());
-                    }
-                    state.stop = Some(Stop::Reply(spawn_only_ack(&names)));
-                    state.spawn_ack = true;
-                    acknowledged = true;
-                }
-                Ok(false) => {}
-                Err(error) => state.stop = Some(Stop::Fail(error)),
-            }
-        }
-        let ending = suspended || acknowledged;
+        state.pending_approval = pending;
+        state.batch = Some(Batch {
+            errored: any_tool_invocation_errored(&rows, &ran, &outcomes),
+            calls: calls.to_vec(),
+            ran,
+            unverified: false,
+        });
         let output = |call: &ToolCall| {
             let id = sanitize_tool_call_id(&call.id);
             let row = rows.iter().find(|row| {
@@ -1042,15 +983,12 @@ impl Hook for ToolSteps<'_> {
                     content: row.content.clone(),
                     media: row.media.clone(),
                     is_error: outcomes.iter().any(|(done, ok)| *done == id && !ok),
-                    terminate: ending,
+                    terminate: false,
                 },
-                None => ToolOutput {
-                    terminate: ending,
-                    ..ToolOutput::error(format!(
-                        "Tool {} was not run: it repeats an identical call in this batch.",
-                        call.name
-                    ))
-                },
+                None => ToolOutput::error(format!(
+                    "Tool {} was not run: it repeats an identical call in this batch.",
+                    call.name
+                )),
             }
         };
         calls.iter().map(output).collect()
