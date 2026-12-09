@@ -2274,156 +2274,18 @@ impl Agent {
                         {
                             continue;
                         }
-                        if self.config.save_episodes {
-                            let summary = final_response.content.clone().unwrap_or_default();
-                            let summary_truncated =
-                                octos_core::truncated_utf8(&summary, 500, "...");
-
-                            let mut episode = Episode::new(
-                                task.id.clone(),
-                                self.id.clone(),
-                                task.context.working_dir.clone(),
-                                summary_truncated.clone(),
-                                EpisodeOutcome::Success,
-                            );
-                            episode.files_modified = files_modified.clone();
-                            let ep_id = episode.id.clone();
-                            let mirror = octos_memory::record_from_episode(&episode);
-
-                            if let Err(e) = self.memory.store(episode).await {
-                                warn!(error = %e, "failed to save episode to memory");
-                            }
-                            if let Some(recall) = &self.recall {
-                                if let Err(e) = recall.upsert(vec![mirror], vec![None]) {
-                                    warn!(error = %e, "failed to mirror episode into the recall index");
-                                }
-                            }
-
-                            // Fire-and-forget: embed summary and store embedding
-                            if let Some(ref embedder) = self.embedder {
-                                let embedder = embedder.clone();
-                                let memory = self.memory.clone();
-                                let recall = self.recall.clone();
-                                let summary_text = summary_truncated;
-                                let episode_id = ep_id;
-                                tokio::spawn(async move {
-                                    match embedder
-                                        .embed_with_priority(
-                                            &[&summary_text],
-                                            EmbeddingPriority::Background,
-                                        )
-                                        .await
-                                    {
-                                        Ok(vecs) => {
-                                            if let Some(vec) = vecs.into_iter().next() {
-                                                if let Some(recall) = &recall {
-                                                    let _ = recall.store_vector(
-                                                        &format!("episode:{episode_id}"),
-                                                        &vec,
-                                                    );
-                                                }
-                                                if let Err(e) =
-                                                    memory.store_embedding(&episode_id, vec).await
-                                                {
-                                                    warn!(error = %e, "failed to store embedding");
-                                                }
-                                            }
-                                        }
-                                        Err(e) => {
-                                            warn!(
-                                                error = %e,
-                                                episode_id = %episode_id,
-                                                "failed to generate embedding for episode"
-                                            );
-                                        }
-                                    }
-                                });
-                            }
-                        }
-
-                        self.emit_cost_update(&turn, &final_response, attributed_cost);
-
-                        // Audit Gap-8: auto-fire `check_workspace_contract`
-                        // on Completion. The LLM-callable wrapper stays for
-                        // introspection but no longer the only enforcement
-                        // path — the harness consults the contract before
-                        // declaring SUCCESS.
-                        //
-                        // Workspaces without a policy-managed repo under the
-                        // working_dir stay Success unchanged (returns
-                        // `None`). When at least one policy-managed repo is
-                        // not ready, the result is demoted to `success =
-                        // false` and the failing validators are appended to
-                        // the result output so the caller (or LLM next turn)
-                        // sees the contract failure.
-                        //
-                        // octos #997 (round-2 fix): RUN declared project-root
-                        // validators BEFORE inspecting the contract. The
-                        // contract gate reads
-                        // `<kind>/<slug>/.octos/validator_outcomes.jsonl` — a
-                        // path that was never written to in production
-                        // pre-round-2 because the declared validator chain
-                        // was only invoked at the SESSION root. Without this
-                        // call, a real valid deck whose project policy
-                        // declares a hard-required validator (octos #997:
-                        // `slides.mofa_slides.pptx_magic_bytes`) shows
-                        // `ready = false` purely because the persisted
-                        // outcome is missing.
-                        let _project_root_report =
-                            crate::workspace_contract::run_project_root_validators(
-                                self.tools.as_ref(),
-                                &task.context.working_dir,
-                                None,
-                                &files_to_send,
-                                // #1607: the Agent's own registry is built
-                                // sandboxed in `session_actor`, so its stored
-                                // sandbox is the session backend.
-                                self.tools.sandbox(),
+                        let result = self
+                            .finish_task(
+                                task,
+                                &final_response,
+                                &turn,
+                                attributed_cost,
+                                iteration,
+                                task_start,
+                                (files_modified, files_to_send),
+                                grace_truncated,
                             )
                             .await;
-                        let contract_failures =
-                            inspect_workspace_contract_failures(&task.context.working_dir);
-
-                        self.reporter().report(ProgressEvent::TaskCompleted {
-                            success: contract_failures.is_none(),
-                            iterations: iteration,
-                            duration: task_start.elapsed(),
-                        });
-
-                        info!(
-                            total_input_tokens = turn.total_usage().input_tokens,
-                            total_output_tokens = turn.total_usage().output_tokens,
-                            iterations = iteration,
-                            files_modified = files_modified.len(),
-                            duration_ms = task_start.elapsed().as_millis() as u64,
-                            contract_failed = contract_failures.is_some(),
-                            "task completed"
-                        );
-                        let mut result = self.build_result(
-                            &final_response,
-                            turn.total_usage().clone(),
-                            files_modified,
-                            files_to_send,
-                        );
-                        // #2359: the forced-terminal grace hides a provider
-                        // truncation from `build_result`'s stop-reason check —
-                        // the partial-output verdict is re-applied here (the
-                        // marker itself is already prefixed to the output).
-                        if grace_truncated {
-                            result.success = false;
-                        }
-                        if let Some(failure_msg) = contract_failures {
-                            warn!(
-                                workspace_root = %task.context.working_dir.display(),
-                                "task EndTurn but workspace contract is not ready; demoting to ContractFailed"
-                            );
-                            result.success = false;
-                            if result.output.is_empty() {
-                                result.output = failure_msg;
-                            } else {
-                                result.output = format!("{}\n\n{}", result.output, failure_msg);
-                            }
-                        }
                         let mut answer = Message::assistant(proposed);
                         answer.reasoning_content = final_response.reasoning_content.clone();
                         messages.push(answer);
@@ -2549,6 +2411,164 @@ impl Agent {
         crate::tools::CONTINUATION_OWNER
             .scope(self.id.to_string(), run)
             .await
+    }
+
+    /// What ends a task whose model has given its final answer: the episode
+    /// is saved, the cost update sent, the workspace contract checked (a
+    /// contract that is not ready fails the task) and completion reported.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn finish_task(
+        &self,
+        task: &Task,
+        final_response: &ChatResponse,
+        turn: &LoopTurnState,
+        attributed_cost: Option<f64>,
+        iteration: u32,
+        task_start: Instant,
+        (files_modified, files_to_send): (Vec<PathBuf>, Vec<PathBuf>),
+        grace_truncated: bool,
+    ) -> TaskResult {
+        if self.config.save_episodes {
+            let summary = final_response.content.clone().unwrap_or_default();
+            let summary_truncated = octos_core::truncated_utf8(&summary, 500, "...");
+
+            let mut episode = Episode::new(
+                task.id.clone(),
+                self.id.clone(),
+                task.context.working_dir.clone(),
+                summary_truncated.clone(),
+                EpisodeOutcome::Success,
+            );
+            episode.files_modified = files_modified.clone();
+            let ep_id = episode.id.clone();
+            let mirror = octos_memory::record_from_episode(&episode);
+
+            if let Err(e) = self.memory.store(episode).await {
+                warn!(error = %e, "failed to save episode to memory");
+            }
+            if let Some(recall) = &self.recall {
+                if let Err(e) = recall.upsert(vec![mirror], vec![None]) {
+                    warn!(error = %e, "failed to mirror episode into the recall index");
+                }
+            }
+
+            // Fire-and-forget: embed summary and store embedding
+            if let Some(ref embedder) = self.embedder {
+                let embedder = embedder.clone();
+                let memory = self.memory.clone();
+                let recall = self.recall.clone();
+                let summary_text = summary_truncated;
+                let episode_id = ep_id;
+                tokio::spawn(async move {
+                    match embedder
+                        .embed_with_priority(&[&summary_text], EmbeddingPriority::Background)
+                        .await
+                    {
+                        Ok(vecs) => {
+                            if let Some(vec) = vecs.into_iter().next() {
+                                if let Some(recall) = &recall {
+                                    let _ =
+                                        recall.store_vector(&format!("episode:{episode_id}"), &vec);
+                                }
+                                if let Err(e) = memory.store_embedding(&episode_id, vec).await {
+                                    warn!(error = %e, "failed to store embedding");
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            warn!(
+                                error = %e,
+                                episode_id = %episode_id,
+                                "failed to generate embedding for episode"
+                            );
+                        }
+                    }
+                });
+            }
+        }
+
+        self.emit_cost_update(&turn, &final_response, attributed_cost);
+
+        // Audit Gap-8: auto-fire `check_workspace_contract`
+        // on Completion. The LLM-callable wrapper stays for
+        // introspection but no longer the only enforcement
+        // path — the harness consults the contract before
+        // declaring SUCCESS.
+        //
+        // Workspaces without a policy-managed repo under the
+        // working_dir stay Success unchanged (returns
+        // `None`). When at least one policy-managed repo is
+        // not ready, the result is demoted to `success =
+        // false` and the failing validators are appended to
+        // the result output so the caller (or LLM next turn)
+        // sees the contract failure.
+        //
+        // octos #997 (round-2 fix): RUN declared project-root
+        // validators BEFORE inspecting the contract. The
+        // contract gate reads
+        // `<kind>/<slug>/.octos/validator_outcomes.jsonl` — a
+        // path that was never written to in production
+        // pre-round-2 because the declared validator chain
+        // was only invoked at the SESSION root. Without this
+        // call, a real valid deck whose project policy
+        // declares a hard-required validator (octos #997:
+        // `slides.mofa_slides.pptx_magic_bytes`) shows
+        // `ready = false` purely because the persisted
+        // outcome is missing.
+        let _project_root_report = crate::workspace_contract::run_project_root_validators(
+            self.tools.as_ref(),
+            &task.context.working_dir,
+            None,
+            &files_to_send,
+            // #1607: the Agent's own registry is built
+            // sandboxed in `session_actor`, so its stored
+            // sandbox is the session backend.
+            self.tools.sandbox(),
+        )
+        .await;
+        let contract_failures = inspect_workspace_contract_failures(&task.context.working_dir);
+
+        self.reporter().report(ProgressEvent::TaskCompleted {
+            success: contract_failures.is_none(),
+            iterations: iteration,
+            duration: task_start.elapsed(),
+        });
+
+        info!(
+            total_input_tokens = turn.total_usage().input_tokens,
+            total_output_tokens = turn.total_usage().output_tokens,
+            iterations = iteration,
+            files_modified = files_modified.len(),
+            duration_ms = task_start.elapsed().as_millis() as u64,
+            contract_failed = contract_failures.is_some(),
+            "task completed"
+        );
+        let mut result = self.build_result(
+            &final_response,
+            turn.total_usage().clone(),
+            files_modified,
+            files_to_send,
+        );
+        // #2359: the forced-terminal grace hides a provider
+        // truncation from `build_result`'s stop-reason check —
+        // the partial-output verdict is re-applied here (the
+        // marker itself is already prefixed to the output).
+        if grace_truncated {
+            result.success = false;
+        }
+        if let Some(failure_msg) = contract_failures {
+            warn!(
+                workspace_root = %task.context.working_dir.display(),
+                "task EndTurn but workspace contract is not ready; demoting to ContractFailed"
+            );
+            result.success = false;
+            if result.output.is_empty() {
+                result.output = failure_msg;
+            } else {
+                result.output = format!("{}\n\n{}", result.output, failure_msg);
+            }
+        }
+        result
     }
 
     fn build_result(
