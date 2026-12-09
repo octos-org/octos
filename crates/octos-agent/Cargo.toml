@@ -95,9 +95,9 @@ tree-sitter-python = { workspace = true, optional = true }
 tree-sitter-javascript = { workspace = true, optional = true }
 tree-sitter-typescript = { workspace = true, optional = true }
 base64 = { workspace = true }
-portable-pty = "0.9"
+portable-pty = { version = "0.9", optional = true }
 chromiumoxide = { workspace = true }
-pdf-extract = { workspace = true }
+pdf-extract = { workspace = true, optional = true }
 tempfile = { workspace = true }
 redb = { workspace = true }
 hound = { workspace = true }
@@ -137,7 +137,13 @@ rustix = { workspace = true }
 # pre-existing HTTP-only `web_search` behaviour byte-for-byte. It also lets
 # metasearch engines that render (Google) load in the person's browser
 # (`octos_research::browser`).
-default = ["browser"]
+default = ["browser", "pdf", "pty"]
+# Text from PDF files in `read_file` (pdf-extract). Without it a PDF is
+# reported as unreadable.
+pdf = ["dep:pdf-extract"]
+# `exec_command` with `tty: true`: a real OS terminal (portable-pty). Without
+# it that mode reports that it is not built in.
+pty = ["dep:portable-pty"]
 browser = ["octos-research/browser"]
 # Results-page engines that need a browser-like client (Google's page for
 # simple phones), as SearXNG does. Not on Windows; building it needs cmake

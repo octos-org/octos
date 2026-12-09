@@ -1575,14 +1575,16 @@ fn read_fd_text_or_pdf(file: &mut std::fs::File) -> std::io::Result<(String, boo
     if n >= 5 && &magic == b"%PDF-" {
         let mut bytes = Vec::new();
         file.read_to_end(&mut bytes)?;
-        pdf_extract::extract_text_from_mem(&bytes)
-            .map(|text| (text, true))
-            .map_err(|err| {
-                std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    format!("pdf extraction failed: {err}"),
-                )
-            })
+        #[cfg(feature = "pdf")]
+        let text = pdf_extract::extract_text_from_mem(&bytes).map_err(|err| err.to_string());
+        #[cfg(not(feature = "pdf"))]
+        let text = Err::<String, _>("this binary was built without the `pdf` feature");
+        text.map(|text| (text, true)).map_err(|err| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("pdf extraction failed: {err}"),
+            )
+        })
     } else {
         let mut content = String::with_capacity(n);
         file.read_to_string(&mut content)?;
