@@ -21,15 +21,12 @@ use octos_llm::{ChatConfig, ChatResponse, StopReason, ToolSpec};
 
 use super::activity::LoopActivityState;
 use super::loop_runner::{
-    GRACE_FINAL_ITERATION_NOTICE, LoopErrorAction, MALFORMED_TOOLCALL_FEEDBACK_LIMIT,
-    MAX_TOKENS_CONTINUATION_LIMIT, MAX_TOKENS_EMPTY_EXHAUSTED_MESSAGE,
-    MAX_TOKENS_EMPTY_RECOVERY_PROMPT, PARTIAL_OUTPUT_MARKER, PersistentRetryStateGuard,
-    TaskPromptHistory, any_tool_invocation_errored, budget_reminder, push_max_tokens_continuation,
-    response_with_max_token_fragments, terminal_tool_retry_message,
+    LoopErrorAction, PersistentRetryStateGuard, TaskPromptHistory, any_tool_invocation_errored,
+    terminal_tool_retry_message,
 };
 use super::message_repair::sanitize_tool_call_id;
 use super::tool_failures::ToolFailures;
-use super::turn_state::{LoopRetryReason, LoopTurnState, attach_partial_usage};
+use super::turn_state::{LoopTurnState, attach_partial_usage};
 use super::verifier::TurnLedger;
 use super::{
     Agent, AssistantSegmentProvenance, ConversationResponse, FailedConversationProgress,
@@ -39,7 +36,10 @@ use crate::loop_detect::LoopDetector;
 use crate::progress::ProgressEvent;
 
 mod background;
+mod cut_off;
 mod host;
+mod model_errors;
+mod turn_budget;
 mod verifier;
 
 /// Set to `1` to run conversation turns on the `octos-kernel` loop instead of
@@ -419,14 +419,6 @@ impl Tool for AgentTool {
     }
 }
 
-/// Whether a model call failed on a tool call with unparseable arguments.
-fn is_malformed_call(error: &eyre::Report) -> bool {
-    error.chain().any(|cause| {
-        let cause = cause.downcast_ref::<octos_llm::StreamError>();
-        matches!(cause, Some(octos_llm::StreamError::MalformedArgs { .. }))
-    })
-}
-
 /// The session rows from `seen` on that belong in the prompt: all but blank
 /// answers and the answers at the `rejected` places.
 fn unsent_rows(session: &[Message], seen: usize, rejected: &[usize]) -> Vec<Message> {
@@ -581,56 +573,10 @@ impl Model for AgentModel<'_> {
         // A batch is for the hooks of the turn that ran it.
         state.batch = None;
         state.prompt.append(&mut state.notes);
-        // Out of budget: the turn ends with the budget's message, or, once
-        // per turn, with one last call that may not use tools.
-        let mut last_call = None;
-        if let Some(stop) = state.turn.check_budget(agent, steps.activity) {
-            let at = state.turn.iteration();
-            if !agent.try_budget_grace_call(&stop, &mut state.turn, &mut state.retry, at) {
-                state.turn.record_budget_stop(&stop);
-                let mut output = stop.message();
-                if steps.task {
-                    // The task loop reports the stop and checkpoints a dirty
-                    // worktree before it ends.
-                    agent.report_budget_stop(&stop, at);
-                    let root = agent.tools.workspace_root();
-                    let marker = super::budget::checkpoint_budget_exhaustion(root, &stop, at);
-                    if let Some(marker) = marker {
-                        output = format!("{output}\n{marker}");
-                    }
-                }
-                state.stop = Some(Stop::Reply(output));
-                state.last_reply = None;
-                eyre::bail!("the turn is out of budget");
-            }
-            state
-                .prompt
-                .push(Message::user(GRACE_FINAL_ITERATION_NOTICE));
-            last_call = Some(stop.message());
-        }
+        let last_call = steps.check_budget(state)?;
         let tools = if last_call.is_some() { &[] } else { tools };
         let iteration = state.turn.advance_iteration();
-        let limit = agent.config.max_iterations;
-        // The periodic progress check goes onto the newest tool result.
-        let before = state.prompt.last().map_or(0, |row| row.content.len());
-        let elapsed = steps.started.elapsed();
-        let conversation = !steps.task;
-        if conversation
-            && super::progress_check::append(&mut state.prompt, None, iteration, elapsed, limit)
-        {
-            let note = state
-                .prompt
-                .last()
-                .map(|row| row.content[before..].to_string());
-            state
-                .progress_checks
-                .push((messages.len() - 1, note.unwrap_or_default()));
-        }
-        let near = limit > 0 && iteration.saturating_mul(5) >= limit.saturating_mul(4);
-        if conversation && near && !state.reminded {
-            state.prompt.push(budget_reminder(iteration, limit));
-            state.reminded = true;
-        }
+        steps.note_progress(state, iteration, messages.len() - 1);
         agent
             .prepare_model_prompt(
                 &mut state.prompt,
@@ -640,8 +586,7 @@ impl Model for AgentModel<'_> {
                 steps.tracker,
             )
             .await;
-        let fail_fast = octos_llm::current_llm_call_policy() == octos_llm::LlmCallPolicy::FailFast;
-        // Set while the call in flight is the second try after an empty reply.
+        // Whether the call in flight is the second try after an empty reply.
         let mut second_try = false;
         let (mut response, cost) = loop {
             let spent = state.turn.total_usage().clone();
@@ -654,154 +599,37 @@ impl Model for AgentModel<'_> {
                 &mut state.turn,
                 steps.tracker,
             );
-            let result = call.await;
-            let was_second_try = std::mem::take(&mut second_try);
-            let error = match result {
+            match call.await {
                 Ok((mut response, _, cost)) => {
+                    second_try = false;
                     Agent::normalize_inline_invokes(&mut response);
-                    // A reply cut off with nothing in it: ask again, a
-                    // bounded number of times.
                     let cut_off =
                         last_call.is_none() && response.stop_reason == StopReason::MaxTokens;
-                    if steps.task && cut_off && state.continuations < MAX_TOKENS_CONTINUATION_LIMIT
-                    {
-                        // A task goes on from where the reply was cut off.
-                        state.continuations += 1;
-                        state
-                            .turn
-                            .record_llm_usage(&response.usage, steps.tracker, cost);
-                        let text = response.content.clone().unwrap_or_default();
-                        if !text.trim().is_empty() {
-                            state.fragments.push(text);
-                        }
-                        push_max_tokens_continuation(&mut state.prompt, &response);
-                        tracing::warn!(iteration, "task output hit max_tokens; continuing");
-                        continue;
-                    }
-                    let retry = conversation
-                        && cut_off
-                        && is_empty(&response)
-                        && state.empty_replies < MAX_TOKENS_CONTINUATION_LIMIT;
-                    if !retry {
+                    let again = cut_off
+                        && steps.ask_again_after_cut_off(state, &mut response, cost, iteration);
+                    if !again {
                         break (response, cost);
                     }
-                    state.empty_replies += 1;
-                    state
-                        .turn
-                        .record_llm_usage(&response.usage, steps.tracker, cost);
-                    let mut assistant = Message::assistant(String::new());
-                    assistant.reasoning_content = response.reasoning_content;
-                    state.prompt.push(assistant);
-                    state
-                        .prompt
-                        .push(Message::user(MAX_TOKENS_EMPTY_RECOVERY_PROMPT));
-                    tracing::warn!(iteration, "empty reply at the output limit; asking again");
-                    continue;
                 }
-                Err(error) => error,
-            };
-            if conversation && !was_second_try && error.to_string().contains("empty response after")
-            {
-                // A voice turn fails at once; otherwise one more try, on
-                // which the router may pick another provider.
-                if fail_fast {
-                    if let Some(sink) = &agent.voice_failure_sink {
-                        let _ = sink.send(crate::TurnFailure::EmptyResponse);
-                    }
-                    return Err(error);
+                Err(error) => {
+                    second_try =
+                        steps.recover_from_model_error(state, error, iteration, second_try)?;
                 }
-                state.turn.record_retry(LoopRetryReason::ProviderFailover {
-                    reason: "adaptive failover after empty response".to_string(),
-                });
-                tracing::warn!(error = %error, "retrying LLM call for adaptive failover");
-                agent.reporter().report(ProgressEvent::LlmStatus {
-                    message: "Switching provider...".to_string(),
-                    iteration,
-                });
-                second_try = true;
-                continue;
-            }
-            if conversation && !was_second_try && is_malformed_call(&error) {
-                // Tell the model where its tool call broke, a bounded number
-                // of times per turn.
-                state.malformed += 1;
-                let (used, limit) = (state.malformed, MALFORMED_TOOLCALL_FEEDBACK_LIMIT);
-                if used > limit {
-                    let marker = crate::MALFORMED_TOOLCALL_EXHAUSTED_MARKER;
-                    let error = eyre::eyre!(
-                        "{marker} feedback_limit={limit} observed_malformed={used}: {error:#}"
-                    );
-                    let total = state.turn.total_usage().clone();
-                    state.stop = Some(Stop::Fail(attach_partial_usage(error, total)));
-                    eyre::bail!("the model kept sending tool calls that cannot be parsed");
-                }
-                state.prompt.push(Message::user(format!(
-                    "Your previous tool call was REJECTED because its \
-                     arguments could not be parsed. Fix the JSON and call \
-                     the tool again. Diagnostic (attempt {used}/{limit}): {error:#}"
-                )));
-                state.turn.record_retry(LoopRetryReason::ProviderFailover {
-                    reason: "malformed tool-call feedback".to_string(),
-                });
-                tracing::warn!(attempt = used, limit, error = %error, "malformed tool call fed back");
-                continue;
-            }
-            if agent.failfast_llm_bail(&error) {
-                return Err(error);
-            }
-            let action = agent.handle_loop_error_with_dispatch(
-                &error,
-                &mut state.retry,
-                iteration,
-                &mut state.prompt,
-            );
-            if matches!(action, LoopErrorAction::Bail) {
-                return Err(error);
             }
         };
         state
             .turn
             .record_llm_usage(&response.usage, steps.tracker, cost);
         state.last_reply = Some((response.usage.clone(), response.provider_index, cost));
-        if let Some(message) = last_call {
-            // The last call's text is the answer; it cannot ask for tools.
-            let truncated = response.stop_reason == StopReason::MaxTokens;
-            response.stop_reason = StopReason::EndTurn;
-            response.tool_calls.clear();
-            if steps.task && truncated {
-                // A task marks an answer the provider cut off.
-                let text = response
-                    .content
-                    .take()
-                    .filter(|text| !text.trim().is_empty());
-                let text = text.or(Some(message).filter(|message| !message.is_empty()));
-                response.content = Some(match text {
-                    Some(text) => format!("{PARTIAL_OUTPUT_MARKER}\n\n{text}"),
-                    None => PARTIAL_OUTPUT_MARKER.to_string(),
-                });
-            } else if is_empty(&response) {
-                response.content = Some(message);
-            }
-            if steps.task {
-                state.task_end = TaskEnd::Grace { truncated };
-            } else {
-                state.stop = Some(Stop::Reply(response.content.clone().unwrap_or_default()));
-            }
+        if let Some(fallback) = last_call {
+            steps.end_on_last_call(state, &mut response, fallback);
         }
+        let mut response = steps.join_cut_off_parts(state, response);
         if steps.task {
-            match response.stop_reason {
-                StopReason::EndTurn | StopReason::StopSequence => {
-                    response = response_with_max_token_fragments(&response, &state.fragments);
-                }
-                StopReason::MaxTokens => {
-                    response = response_with_max_token_fragments(&response, &state.fragments);
-                }
-                StopReason::ContentFiltered => {
-                    tracing::warn!("content filtered by provider safety/moderation in task");
-                    response.tool_calls.clear();
-                    state.task_end = TaskEnd::Filtered;
-                }
-                StopReason::ToolUse => {}
+            if response.stop_reason == StopReason::ContentFiltered {
+                tracing::warn!("content filtered by provider safety/moderation in task");
+                response.tool_calls.clear();
+                state.task_end = TaskEnd::Filtered;
             }
             let text = response.content.as_deref().unwrap_or_default();
             if !text.trim().is_empty() {
@@ -813,21 +641,7 @@ impl Model for AgentModel<'_> {
         }
         match response.stop_reason {
             StopReason::ContentFiltered if steps.task => {}
-            StopReason::MaxTokens => {
-                let reply = if steps.task {
-                    response.content.unwrap_or_default()
-                } else if is_empty(&response) {
-                    MAX_TOKENS_EMPTY_EXHAUSTED_MESSAGE.to_string()
-                } else {
-                    response.content.unwrap_or_default()
-                };
-                state.stop = Some(Stop::CutOff {
-                    reply,
-                    reasoning: response.reasoning_content,
-                    provider: response.provider_index,
-                });
-                eyre::bail!("the model's output was cut off at the output limit");
-            }
+            StopReason::MaxTokens => return Err(steps.fail_cut_off(state, response)),
             StopReason::ContentFiltered => {
                 tracing::warn!("content filtered by provider safety/moderation after retries");
                 response.tool_calls.clear();
