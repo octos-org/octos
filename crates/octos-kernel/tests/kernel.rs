@@ -434,7 +434,7 @@ impl Hook for Batch {
 }
 
 #[tokio::test]
-async fn a_hook_runs_the_batch_but_not_the_calls_the_loop_refuses() {
+async fn a_hook_runs_the_batch_including_tools_the_loop_does_not_know() {
     let script = Script::new(vec![
         calls(
             StopReason::ToolUse,
@@ -461,10 +461,11 @@ async fn a_hook_runs_the_batch_but_not_the_calls_the_loop_refuses() {
         .await;
 
     assert_eq!(out.end, RunEnd::Done);
-    assert_eq!(*batch.0.lock().unwrap(), ["echo", "echo"]);
+    assert_eq!(*batch.0.lock().unwrap(), ["echo", "missing", "echo"]);
     assert_eq!(runs.load(Ordering::SeqCst), 0);
     assert_eq!(session[2].content, "batched");
-    assert!(session[3].content.contains("not found"));
+    // The tool the loop does not know was answered by the hook.
+    assert_eq!(session[3].content, "batched");
     assert!(session[4].content.contains("not valid JSON"));
     assert!(session[5].content.contains("returned no result"));
 }

@@ -382,8 +382,10 @@ impl<'a> Agent<'a> {
         }
     }
 
-    /// Hand the calls the loop would execute to the hook that runs batches.
-    /// The calls it would refuse still get their error result from `run_tool`.
+    /// Hand the calls with usable arguments to the hook that runs batches.
+    /// That hook is the executor: it also gets calls to tools this agent has
+    /// no declaration for, and answers for them. A call whose arguments are
+    /// not valid JSON still gets its error result from `run_tool`.
     async fn run_batch(
         &self,
         specs: &[ToolSpec],
@@ -392,9 +394,7 @@ impl<'a> Agent<'a> {
         cancel: &CancellationToken,
     ) -> Option<Vec<ToolOutput>> {
         let hook = self.hooks.iter().find(|hook| hook.runs_tool_batches())?;
-        let runnable = |call: &ToolCall| {
-            !bad_arguments.contains_key(&call.id) && self.tool(specs, &call.name).is_some()
-        };
+        let runnable = |call: &ToolCall| !bad_arguments.contains_key(&call.id);
         let batch: Vec<ToolCall> = calls
             .iter()
             .filter(|call| runnable(call))
