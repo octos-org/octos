@@ -1,0 +1,74 @@
+//! The built-in driver: the octos kernel loop, in this process.
+
+use std::sync::Arc;
+
+use octos_kernel::{Agent, CancellationToken, Hook, Message, MessageRole, RunEnd};
+
+use crate::{Event, Reply, Session, Sink, async_trait};
+
+/// A session run by an [`Agent`] the caller has set up with its model, tools
+/// and extensions. It lives as long as this value; it has no id to resume.
+pub struct KernelSession {
+    agent: Agent<'static>,
+    messages: Vec<Message>,
+}
+
+impl KernelSession {
+    /// `messages` is what the session starts from, usually the system prompt.
+    pub fn new(mut agent: Agent<'static>, messages: Vec<Message>, sink: Sink) -> Self {
+        agent.hooks.push(Arc::new(Forward(sink)));
+        Self { agent, messages }
+    }
+}
+
+/// Passes the loop's events to the session's sink.
+struct Forward(Sink);
+
+impl Hook for Forward {
+    fn on_event(&self, event: &octos_kernel::Event) {
+        use octos_kernel::Event as Loop;
+        let event = match event {
+            Loop::TextDelta(text) => Event::Text(text.clone()),
+            Loop::ReasoningDelta(text) => Event::Reasoning(text.clone()),
+            Loop::ToolStart(call) => Event::ToolStart {
+                name: call.name.clone(),
+                input: call.arguments.clone(),
+            },
+            Loop::ToolEnd { output, .. } => Event::ToolEnd {
+                output: output.content.clone(),
+                is_error: output.is_error,
+            },
+            Loop::Compacted {
+                tokens_before,
+                tokens_after,
+            } => Event::Notice(format!(
+                "context summarised: {tokens_before} -> {tokens_after} tokens"
+            )),
+            _ => return,
+        };
+        (self.0)(event);
+    }
+}
+
+#[async_trait]
+impl Session for KernelSession {
+    async fn send(&mut self, prompt: &str, cancel: &CancellationToken) -> eyre::Result<Reply> {
+        let prompts = vec![Message::user(prompt)];
+        let out = self.agent.run(&mut self.messages, prompts, cancel).await;
+        if let Some(error) = out.error {
+            return Err(error);
+        }
+        let mut answers = out.messages.iter().rev();
+        let answer = answers.find(|message| message.role == MessageRole::Assistant);
+        Ok(Reply {
+            text: answer.map(|m| m.content.clone()).unwrap_or_default(),
+            input_tokens: (out.usage.input_tokens + out.usage.cache_read_tokens).into(),
+            output_tokens: out.usage.output_tokens.into(),
+            cancelled: out.end == RunEnd::Cancelled,
+        })
+    }
+
+    fn id(&self) -> Option<&str> {
+        None
+    }
+}

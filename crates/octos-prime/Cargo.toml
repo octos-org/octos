@@ -6,10 +6,12 @@ rust-version.workspace = true
 license.workspace = true
 description = "octos with nothing attached: the kernel loop, a model and a shell tool"
 
-# Dependency rule: octos-kernel (and through it octos-core and octos-llm) only.
+# Dependency rule: octos-kernel (and through it octos-core and octos-llm) and
+# octos-drivers, which itself needs octos-kernel only.
 # No other octos crate, so this binary carries none of their code.
 [dependencies]
 octos-kernel = { workspace = true, features = ["llm"] }
+octos-drivers = { workspace = true }
 clap = { workspace = true }
 eyre = { workspace = true }
 serde_json = { workspace = true }

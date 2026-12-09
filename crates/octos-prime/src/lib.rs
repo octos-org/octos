@@ -3,6 +3,8 @@
 //! The kernel loop, one model and a shell tool: no profile, no stored
 //! sessions or memory, no skills, no MCP, no approval, budgets or retries.
 //! `--tools` and `--ext` attach the few optional pieces this crate has.
+//! `--driver` hands the session to an external agent program instead of the
+//! loop here; see `octos-drivers`.
 //! Everything else octos does is added around the same loop by the full
 //! binary; this is what is left when none of it is loaded. `octos --minimal`
 //! (or `--bare`) hands over to [`run`] before anything else is set up.
@@ -16,9 +18,9 @@ use std::sync::Arc;
 
 use clap::Parser;
 use eyre::{Result, WrapErr, bail};
+use octos_drivers::{Event, KernelSession, Session, Sink, Start};
 use octos_kernel::{
-    Agent, AnthropicProvider, CancellationToken, Event, Hook, LlmModel, LlmProvider, Message,
-    MessageRole, OpenAIProvider, RunEnd, TokenUsage,
+    Agent, AnthropicProvider, CancellationToken, LlmModel, LlmProvider, Message, OpenAIProvider,
 };
 
 /// octos with nothing attached: the loop, a model and a shell tool.
@@ -38,6 +40,18 @@ struct Args {
     /// ANTHROPIC_API_KEY, by `--api-type`.
     #[arg(long)]
     api_key_env: Option<String>,
+    /// What runs the session: `kernel`, the loop in this process, or an
+    /// external agent program, one of claude, codex, pi. An external program
+    /// uses its own model, tools and login; of the options here only
+    /// --model, --resume, --driver-arg, --json and --message apply to it.
+    #[arg(long, default_value = "kernel")]
+    driver: String,
+    /// Extra argument for the external program, passed as it is. Repeatable.
+    #[arg(long, allow_hyphen_values = true)]
+    driver_arg: Vec<String>,
+    /// Continue the external program's session with this id (printed with --json).
+    #[arg(long)]
+    resume: Option<String>,
     /// Tools to load, comma separated: bash, read, write, edit. `none` loads no tool.
     #[arg(long, default_value = "bash", value_delimiter = ',')]
     tools: Vec<String>,
@@ -62,28 +76,19 @@ struct Args {
     message: Option<String>,
 }
 
-/// Prints the run as it happens: answer text to stdout, tool calls to stderr.
-struct Print {
-    text: bool,
-}
-
-impl Hook for Print {
-    fn on_event(&self, event: &Event) {
-        match event {
-            Event::TextDelta(text) if self.text => {
-                print!("{text}");
-                let _ = std::io::stdout().flush();
-            }
-            Event::ToolStart(call) => match call.arguments["command"].as_str() {
-                Some(command) => eprintln!("$ {command}"),
-                None => eprintln!("[{}]", call.name),
-            },
-            Event::Compacted {
-                tokens_before,
-                tokens_after,
-            } => eprintln!("[context summarised: {tokens_before} -> {tokens_after} tokens]"),
-            _ => {}
+/// Prints a session as it happens: answer text to stdout, the rest to stderr.
+fn print(event: Event, text: bool) {
+    match event {
+        Event::Text(delta) if text => {
+            print!("{delta}");
+            let _ = std::io::stdout().flush();
         }
+        Event::ToolStart { name, input } => match input["command"].as_str() {
+            Some(command) => eprintln!("$ {command}"),
+            None => eprintln!("[{name}]"),
+        },
+        Event::Notice(notice) => eprintln!("[{notice}]"),
+        _ => {}
     }
 }
 
@@ -98,33 +103,26 @@ pub fn run(args: impl IntoIterator<Item = String>) -> Result<()> {
 }
 
 async fn chat(args: Args) -> Result<()> {
-    let mut agent = Agent::new(Arc::new(LlmModel(provider(&args)?)));
-    agent.compaction.context_tokens = args.context_window;
-    for tool in &args.tools {
-        match tool.as_str() {
-            "bash" => agent.tools.push(Arc::new(bash::Bash)),
-            "read" => agent.tools.push(Arc::new(files::Read)),
-            "write" => agent.tools.push(Arc::new(files::Write)),
-            "edit" => agent.tools.push(Arc::new(files::Edit)),
-            "none" => {}
-            other => bail!("unknown tool `{other}`; available: bash, read, write, edit, none"),
+    let text = !args.json;
+    let sink: Sink = Arc::new(move |event| print(event, text));
+    let mut session: Box<dyn Session> = match args.driver.as_str() {
+        "kernel" => Box::new(KernelSession::new(
+            agent(&args)?,
+            vec![system(&args)?],
+            sink,
+        )),
+        // Another program's agent: it brings its own model, tools and rules.
+        driver => {
+            let start = Start {
+                resume: args.resume.clone(),
+                model: args.model.clone(),
+                args: args.driver_arg.clone(),
+                ..Start::default()
+            };
+            octos_drivers::cli::start(driver, start, sink)?
         }
-    }
-    for spec in &args.ext {
-        agent = agent.with_extension(&*ext::load(spec)?);
-    }
-    agent.hooks.push(Arc::new(Print { text: !args.json }));
-
-    let cwd = std::env::current_dir().wrap_err("no working directory")?;
-    let system = args.system.clone().unwrap_or_else(|| {
-        format!(
-            "You are octos in minimal mode, working in {}. Use the tools you have to inspect \
-             and change things; verify before you claim. Answer briefly.",
-            cwd.display()
-        )
-    });
-    let mut session = vec![Message::system(system)];
-    let mut total = TokenUsage::default();
+    };
+    let mut total = (0, 0);
 
     let cancel = CancellationToken::new();
     let on_interrupt = cancel.clone();
@@ -143,43 +141,60 @@ async fn chat(args: Args) -> Result<()> {
         if prompt.trim().is_empty() {
             continue;
         }
-        let run = agent.run(&mut session, vec![Message::user(prompt)], &cancel);
-        let out = run.await;
-        total.input_tokens += out.usage.input_tokens;
-        total.output_tokens += out.usage.output_tokens;
-        total.cache_read_tokens += out.usage.cache_read_tokens;
-        if let Some(error) = out.error {
-            return Err(error);
-        }
-        let answer = out.messages.iter().rev();
-        let answer = answer
-            .filter(|message| message.role == MessageRole::Assistant)
-            .map(|message| message.content.as_str())
-            .next()
-            .unwrap_or_default();
+        let reply = session.send(&prompt, &cancel).await?;
+        total.0 += reply.input_tokens;
+        total.1 += reply.output_tokens;
         if args.json {
             let line = serde_json::json!({
-                "text": answer,
-                "input_tokens": out.usage.input_tokens,
-                "cached_input_tokens": out.usage.cache_read_tokens,
-                "output_tokens": out.usage.output_tokens,
+                "text": reply.text,
+                "input_tokens": reply.input_tokens,
+                "output_tokens": reply.output_tokens,
+                "session": session.id(),
             });
             println!("{line}");
         } else {
             println!();
         }
-        if out.end == RunEnd::Cancelled {
+        if reply.cancelled {
             bail!("interrupted");
         }
         if args.message.is_some() {
             break;
         }
     }
-    eprintln!(
-        "[tokens: {} in, {} cached, {} out]",
-        total.input_tokens, total.cache_read_tokens, total.output_tokens
-    );
+    eprintln!("[tokens: {} in, {} out]", total.0, total.1);
     Ok(())
+}
+
+/// The kernel loop with the tools and extensions the arguments name.
+fn agent(args: &Args) -> Result<Agent<'static>> {
+    let mut agent = Agent::new(Arc::new(LlmModel(provider(args)?)));
+    agent.compaction.context_tokens = args.context_window;
+    for tool in &args.tools {
+        match tool.as_str() {
+            "bash" => agent.tools.push(Arc::new(bash::Bash)),
+            "read" => agent.tools.push(Arc::new(files::Read)),
+            "write" => agent.tools.push(Arc::new(files::Write)),
+            "edit" => agent.tools.push(Arc::new(files::Edit)),
+            "none" => {}
+            other => bail!("unknown tool `{other}`; available: bash, read, write, edit, none"),
+        }
+    }
+    for spec in &args.ext {
+        agent = agent.with_extension(&*ext::load(spec)?);
+    }
+    Ok(agent)
+}
+
+fn system(args: &Args) -> Result<Message> {
+    let cwd = std::env::current_dir().wrap_err("no working directory")?;
+    Ok(Message::system(args.system.clone().unwrap_or_else(|| {
+        format!(
+            "You are octos in minimal mode, working in {}. Use the tools you have to inspect \
+             and change things; verify before you claim. Answer briefly.",
+            cwd.display()
+        )
+    })))
 }
 
 /// The model endpoint, from the arguments and the environment alone.
