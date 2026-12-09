@@ -120,6 +120,9 @@ impl Agent {
             (&done.stop, &out.error),
             (Some(Stop::Fail(_)), _) | (None, Some(_))
         );
+        // The model that gave the turn's last reply, as the agent loop reports.
+        let last_reply = done.last_reply.as_ref().filter(|_| !failed);
+        let answered_by = last_reply.map(|reply| self.llm.provider_metadata_for_index(reply.1));
         // One cost update per turn, for the reply that ended it.
         if let Some((usage, provider_index, cost)) = done.last_reply.filter(|_| !failed) {
             let reply = ChatResponse {
@@ -157,12 +160,16 @@ impl Agent {
             (None, None) => None,
         };
 
+        // A turn the model ended itself answers with its last message, and
+        // reports that message's reasoning.
+        let mut reasoning = None;
         let content = stopped_with.unwrap_or_else(|| {
             let last = out
                 .messages
                 .iter()
                 .rev()
                 .find(|message| message.role == MessageRole::Assistant);
+            reasoning = last.and_then(|message| message.reasoning_content.clone());
             last.map(|message| message.content.clone())
                 .unwrap_or_default()
         });
@@ -191,8 +198,8 @@ impl Agent {
         }
         let mut response = ConversationResponse {
             content,
-            reasoning_content: None,
-            provider_metadata: None,
+            reasoning_content: reasoning,
+            provider_metadata: answered_by,
             token_usage: octos_core::TokenUsage {
                 input_tokens: usage.input_tokens,
                 output_tokens: usage.output_tokens,
@@ -216,6 +223,7 @@ impl Agent {
             let message = error.to_string();
             let partial = ConversationResponse {
                 content: String::new(),
+                reasoning_content: None,
                 files_modified: Vec::new(),
                 files_to_send: Vec::new(),
                 tool_results: Vec::new(),
