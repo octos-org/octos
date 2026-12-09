@@ -854,6 +854,28 @@ pub(super) fn appui_compaction_budgets_for(
     }
 }
 
+/// The compaction threshold left for the transcript once the system prompt
+/// and tool declarations (`overhead`) are taken out. With a small context
+/// window they can exceed the whole threshold; the transcript still gets up
+/// to 1024 tokens, or the summary budget derived from it shrinks to one token.
+pub(super) fn transcript_threshold(threshold_tokens: usize, overhead: usize) -> usize {
+    let floor = threshold_tokens.clamp(1, 1024);
+    threshold_tokens.saturating_sub(overhead).max(floor)
+}
+
+#[test]
+fn a_large_prompt_overhead_leaves_room_for_a_summary() {
+    assert_eq!(transcript_threshold(89_600, 7_200), 82_400);
+    assert_eq!(transcript_threshold(500, 900), 500);
+    // An 8k window: the threshold is below the overhead.
+    let threshold = transcript_threshold(5_600, 7_200);
+    assert_eq!(threshold, 1024);
+    assert_eq!(
+        appui_compaction_budgets_for(threshold, None).summary_budget,
+        256
+    );
+}
+
 pub(super) fn appui_compaction_budgets(threshold_tokens: usize) -> AppUiCompactionBudgets {
     appui_compaction_budgets_for(
         threshold_tokens,
@@ -1942,9 +1964,7 @@ impl PromptContextManager for AppUiPromptContextBridge {
                     &self.token_estimation_tools,
                 ) as usize
             });
-        let threshold = Self::threshold_tokens(&request)
-            .saturating_sub(overhead)
-            .max(1);
+        let threshold = transcript_threshold(Self::threshold_tokens(&request), overhead);
         let mut compaction_performed = false;
         let mut compaction_attempted = false;
         // UPCR-2026-026 follow-up: surface the MID-TURN pass to the client.
