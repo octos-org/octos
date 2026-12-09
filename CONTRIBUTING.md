@@ -6,8 +6,7 @@ rules live in the documents linked below, so they never have two sources.
 ## Before you start
 
 - Read [AGENTS.md](AGENTS.md) for how to work in this repository
-  (boundaries, verification, and documentation rules) and
-  [CLAUDE.md](CLAUDE.md) for build and test commands.
+  (build and test commands, boundaries, verification, and documentation rules).
 - Architecture changes go through the processes in
   [docs/CI_POLICY.md](docs/CI_POLICY.md) and the UPCR documents under
   `docs/upcr/` for UI Protocol changes.
