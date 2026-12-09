@@ -169,8 +169,9 @@ pub trait Hook: Send + Sync {
     }
 
     /// Run a whole batch, for an executor that schedules a batch itself.
-    /// `calls` are the calls the loop would execute: valid arguments,
-    /// registered tools. Return one output per call, in order; a missing
+    /// `calls` are the calls with valid arguments, whether or not their tool
+    /// is declared to the loop: an executor can know tools it does not
+    /// advertise. Return one output per call, in order; a missing
     /// output becomes an error result. `before_tool_call` and
     /// `after_tool_call` are not asked for these calls.
     async fn run_tool_batch(
