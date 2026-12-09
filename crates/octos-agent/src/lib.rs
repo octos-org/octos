@@ -30,8 +30,17 @@ pub mod harness_errors;
 pub mod harness_events;
 pub mod hooks;
 pub mod loop_detect;
+#[cfg(feature = "mcp")]
 pub mod mcp;
+/// Without the `mcp` feature only the configuration types remain.
+#[cfg(not(feature = "mcp"))]
+pub mod mcp {
+    pub use crate::mcp_config::McpServerConfig;
+}
+#[cfg(feature = "mcp")]
 pub mod mcp_auth;
+pub mod mcp_config;
+#[cfg(feature = "mcp")]
 pub mod mcp_server;
 pub mod memory_index;
 pub mod memory_segment;
@@ -119,7 +128,9 @@ pub use harness_events::{
 pub use hooks::{
     HookConfig, HookContext, HookEvent, HookExecutor, HookPayload, HookPayloadEnricher, HookResult,
 };
-pub use mcp::{McpClient, McpServerConfig, McpServerStatus};
+pub use mcp::McpServerConfig;
+#[cfg(feature = "mcp")]
+pub use mcp::{McpClient, McpServerStatus};
 pub use memory_segment::{
     MEMORY_SEGMENT_NAME, MemorySegmentProvider, compose_memory_segment, stable_memory_instructions,
     volatile_memory_content,

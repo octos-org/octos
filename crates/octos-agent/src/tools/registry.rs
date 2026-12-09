@@ -1105,6 +1105,7 @@ impl ToolRegistry {
     /// Take ownership of a live MCP transport so it outlives any filtering of
     /// the tools it provides — see [`ToolRegistry::mcp_services`]. Without this
     /// the tools are the only owners and narrowing kills the child process.
+    #[cfg_attr(not(feature = "mcp"), allow(dead_code))]
     pub(crate) fn keep_mcp_service_alive(&mut self, service: Arc<dyn std::any::Any + Send + Sync>) {
         self.mcp_services.push(service);
     }
