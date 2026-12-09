@@ -70,7 +70,7 @@ impl Tool for Bash {
 }
 
 /// Keep the start and the end of output longer than [`OUTPUT_LIMIT`].
-fn shorten(text: String) -> String {
+pub(crate) fn shorten(text: String) -> String {
     if text.len() <= OUTPUT_LIMIT {
         return text;
     }

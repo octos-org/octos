@@ -7,6 +7,7 @@
 //! (or `--bare`) hands over to [`run`] before anything else is set up.
 
 mod bash;
+mod files;
 
 use std::io::{BufRead, Write};
 use std::sync::Arc;
@@ -35,7 +36,7 @@ struct Args {
     /// ANTHROPIC_API_KEY, by `--api-type`.
     #[arg(long)]
     api_key_env: Option<String>,
-    /// Tools to load, comma separated. `bash` is the only one; `none` loads no tool.
+    /// Tools to load, comma separated: bash, read, write, edit. `none` loads no tool.
     #[arg(long, default_value = "bash", value_delimiter = ',')]
     tools: Vec<String>,
     /// Replaces the built-in system prompt.
@@ -95,8 +96,11 @@ async fn chat(args: Args) -> Result<()> {
     for tool in &args.tools {
         match tool.as_str() {
             "bash" => agent.tools.push(Arc::new(bash::Bash)),
+            "read" => agent.tools.push(Arc::new(files::Read)),
+            "write" => agent.tools.push(Arc::new(files::Write)),
+            "edit" => agent.tools.push(Arc::new(files::Edit)),
             "none" => {}
-            other => bail!("unknown tool `{other}`; available: bash, none"),
+            other => bail!("unknown tool `{other}`; available: bash, read, write, edit, none"),
         }
     }
     agent.hooks.push(Arc::new(Print { text: !args.json }));
