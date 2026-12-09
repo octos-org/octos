@@ -175,6 +175,8 @@ impl Agent {
                 row.content.push_str(&note);
             }
         }
+        // The kernel keeps a reply with nothing in it; the agent loop does not.
+        rows.retain(|row| !is_blank_answer(row));
         // One iteration per kernel turn, numbered from 1 like the agent's own
         // loop; every assistant row belongs to the iteration that produced it.
         let mut assistant_segments = AssistantSegmentProvenance::default();
@@ -258,6 +260,16 @@ fn is_malformed_call(error: &eyre::Report) -> bool {
         let cause = cause.downcast_ref::<octos_llm::StreamError>();
         matches!(cause, Some(octos_llm::StreamError::MalformedArgs { .. }))
     })
+}
+
+/// Whether a session row is an assistant message with neither text nor a
+/// tool call.
+fn is_blank_answer(row: &Message) -> bool {
+    let calls = row
+        .tool_calls
+        .as_ref()
+        .is_some_and(|calls| !calls.is_empty());
+    row.role == MessageRole::Assistant && !calls && row.content.trim().is_empty()
 }
 
 /// Whether a response has neither text nor a tool call.
@@ -350,9 +362,9 @@ impl Model for AgentModel<'_> {
         let agent = steps.agent;
         let mut state = steps.state.lock().await;
         let state = &mut *state;
-        state
-            .prompt
-            .extend_from_slice(&messages[state.seen.min(messages.len())..]);
+        let new = &messages[state.seen.min(messages.len())..];
+        let kept = new.iter().filter(|row| !is_blank_answer(row));
+        state.prompt.extend(kept.cloned());
         state.seen = messages.len();
         state.prompt.append(&mut state.notes);
         // Out of budget: the turn ends with the budget's message, or, once
