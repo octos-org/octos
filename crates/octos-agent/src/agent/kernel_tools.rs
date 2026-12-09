@@ -24,11 +24,10 @@ use super::activity::LoopActivityState;
 use super::loop_runner::{
     GRACE_FINAL_ITERATION_NOTICE, LoopErrorAction, MALFORMED_TOOLCALL_FEEDBACK_LIMIT,
     MAX_TOKENS_CONTINUATION_LIMIT, MAX_TOKENS_EMPTY_EXHAUSTED_MESSAGE,
-    MAX_TOKENS_EMPTY_RECOVERY_PROMPT, PARTIAL_OUTPUT_MARKER, TaskPromptHistory,
-    any_tool_invocation_errored, budget_reminder, push_max_tokens_continuation,
+    MAX_TOKENS_EMPTY_RECOVERY_PROMPT, PARTIAL_OUTPUT_MARKER, PersistentRetryStateGuard,
+    TaskPromptHistory, any_tool_invocation_errored, budget_reminder, push_max_tokens_continuation,
     response_with_max_token_fragments, spawn_only_ack, terminal_tool_retry_message,
 };
-use super::loop_state::LoopRetryState;
 use super::message_repair::sanitize_tool_call_id;
 use super::tool_failures::ToolFailures;
 use super::turn_state::{LoopRetryReason, LoopTurnState, attach_partial_usage};
@@ -139,8 +138,14 @@ impl Agent {
                 row.content.push_str(&note);
             }
         }
-        // The kernel keeps a reply with nothing in it; the agent loop does not.
-        rows.retain(|row| !is_blank_answer(row));
+        // The kernel keeps a reply with nothing in it, and an answer the
+        // verifier rejected; the agent loop keeps neither.
+        let mut place = base.wrapping_sub(1);
+        rows.retain(|row| {
+            let keep = !is_blank_answer(row) && !done.rejected.contains(&place);
+            place = place.wrapping_add(1);
+            keep
+        });
         // One iteration per kernel turn, numbered from 1 like the agent's own
         // loop; every assistant row belongs to the iteration that produced it.
         let mut assistant_segments = AssistantSegmentProvenance::default();
@@ -318,6 +323,8 @@ impl Agent {
         prompt: TaskPromptHistory,
     ) -> Result<(octos_kernel::RunOutcome, StepState)> {
         let provider = self.llm_provider();
+        let retry = PersistentRetryStateGuard::new(self.persistent_retry_state.clone());
+        let tool_execution_limit = retry.limits.tool_execution;
         let steps = Arc::new(ToolSteps {
             agent: self,
             tracker,
@@ -327,7 +334,7 @@ impl Agent {
             iteration: AtomicU32::new(0),
             state: tokio::sync::Mutex::new(StepState {
                 turn: LoopTurnState::new_with_budget(started, &self.config),
-                retry: LoopRetryState::new(),
+                retry,
                 detector: LoopDetector::new(12),
                 ledger: self.new_turn_ledger(),
                 terminal_tools: HashSet::new(),
@@ -337,7 +344,7 @@ impl Agent {
                 pending_approval: None,
                 failures: (task.is_none() && self.interactive_failure_budget).then(|| {
                     ToolFailures::new(
-                        LoopRetryState::new().limits.tool_execution,
+                        tool_execution_limit,
                         self.config.default_interactive_tool_timeout_secs,
                     )
                 }),
@@ -354,6 +361,7 @@ impl Agent {
                 fragments: Vec::new(),
                 continuations: 0,
                 task_end: TaskEnd::Answer,
+                rejected: Vec::new(),
             }),
         });
         let mut kernel = octos_kernel::Agent::new(Arc::new(AgentModel(steps.clone())));
@@ -377,9 +385,8 @@ impl Agent {
         };
         let mut done = steps.state.into_inner();
         // Rows the kernel appended after the last model call.
-        let new = &messages[done.seen.min(messages.len())..];
-        let kept = new.iter().filter(|row| !is_blank_answer(row));
-        done.prompt.extend(kept.cloned());
+        let new = unsent_rows(messages, done.seen, &done.rejected);
+        done.prompt.extend(new);
         Ok((out, done))
     }
 }
@@ -407,6 +414,14 @@ fn is_malformed_call(error: &eyre::Report) -> bool {
     })
 }
 
+/// The session rows from `seen` on that belong in the prompt: all but blank
+/// answers and the answers at the `rejected` places.
+fn unsent_rows(session: &[Message], seen: usize, rejected: &[usize]) -> Vec<Message> {
+    let rows = session.iter().enumerate().skip(seen);
+    let kept = rows.filter(|(place, row)| !is_blank_answer(row) && !rejected.contains(place));
+    kept.map(|(_, row)| row.clone()).collect()
+}
+
 /// Whether a session row is an assistant message with neither text nor a
 /// tool call.
 fn is_blank_answer(row: &Message) -> bool {
@@ -426,7 +441,8 @@ fn is_empty(response: &ChatResponse) -> bool {
 /// What the agent's own loop keeps for the tool steps of one turn.
 struct StepState {
     turn: LoopTurnState,
-    retry: LoopRetryState,
+    /// Retry counters; a session's carry over from its earlier turns.
+    retry: PersistentRetryStateGuard,
     detector: LoopDetector,
     ledger: Option<TurnLedger>,
     terminal_tools: HashSet<String>,
@@ -465,6 +481,8 @@ struct StepState {
     fragments: Vec<String>,
     continuations: usize,
     task_end: TaskEnd,
+    /// Places in the session of the answers the verifier rejected.
+    rejected: Vec<usize>,
 }
 
 /// How a task's last model call ended it.
@@ -525,9 +543,8 @@ impl Model for AgentModel<'_> {
         let agent = steps.agent;
         let mut state = steps.state.lock().await;
         let state = &mut *state;
-        let new = &messages[state.seen.min(messages.len())..];
-        let kept = new.iter().filter(|row| !is_blank_answer(row));
-        state.prompt.extend(kept.cloned());
+        let new = unsent_rows(messages, state.seen, &state.rejected);
+        state.prompt.extend(new);
         state.seen = messages.len();
         state.prompt.append(&mut state.notes);
         // Out of budget: the turn ends with the budget's message, or, once
@@ -1053,7 +1070,12 @@ impl Hook for ToolSteps<'_> {
         );
         match verdict.await {
             Ok(true) => TurnDecision::Natural,
-            Ok(false) => TurnDecision::Continue,
+            Ok(false) => {
+                // The rejected answer is the session's last row. The agent
+                // loop drops it: the model is sent the verifier's note alone.
+                state.rejected.push(turn.session.len().saturating_sub(1));
+                TurnDecision::Continue
+            }
             Err(error) => {
                 state.stop = Some(Stop::Fail(error));
                 TurnDecision::End

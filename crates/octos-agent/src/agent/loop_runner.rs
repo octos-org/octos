@@ -360,7 +360,7 @@ pub(crate) enum LoopErrorAction {
 /// Sessions that do not attach a handle see the legacy reset-per-turn
 /// behaviour — the guard just owns a fresh `LoopRetryState` and writes
 /// nowhere on drop.
-struct PersistentRetryStateGuard {
+pub(super) struct PersistentRetryStateGuard {
     state: super::loop_state::LoopRetryState,
     /// Snapshot taken at construction. `Drop` merges only the delta the
     /// loop applied on top of it, and skips the write entirely when the
@@ -383,7 +383,9 @@ fn lock_persistent_retry_state(
 }
 
 impl PersistentRetryStateGuard {
-    fn new(handle: Option<Arc<std::sync::Mutex<super::loop_state::LoopRetryState>>>) -> Self {
+    pub(super) fn new(
+        handle: Option<Arc<std::sync::Mutex<super::loop_state::LoopRetryState>>>,
+    ) -> Self {
         let state = handle
             .as_ref()
             .map(|h| lock_persistent_retry_state(h).clone())
