@@ -24,6 +24,9 @@ impl ToolSteps<'_> {
         iteration: u32,
     ) -> bool {
         let limit = MAX_TOKENS_CONTINUATION_LIMIT;
+        if !self.has("cut-off") {
+            return false;
+        }
         if self.task {
             // A task goes on from where the reply was cut off.
             if state.continuations >= limit {
@@ -65,7 +68,7 @@ impl ToolSteps<'_> {
             reply.stop_reason,
             StopReason::EndTurn | StopReason::StopSequence | StopReason::MaxTokens
         );
-        match self.task && joins {
+        match self.task && joins && self.has("cut-off") {
             true => response_with_max_token_fragments(&reply, &state.fragments),
             false => reply,
         }

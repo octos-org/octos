@@ -31,6 +31,9 @@ impl ToolSteps<'_> {
         second_try: bool,
     ) -> Result<bool> {
         let agent = self.agent;
+        if !self.has("retries") {
+            return Err(error);
+        }
         let first_in_conversation = !self.task && !second_try;
         if first_in_conversation && error.to_string().contains("empty response after") {
             // A voice turn fails at once; otherwise one more try, on which
