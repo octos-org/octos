@@ -70,7 +70,7 @@ fn main() -> Result<()> {
         std::env::args().nth(1).as_deref(),
         Some("--minimal" | "--bare")
     ) {
-        return octos_prime::run(std::env::args().skip(2));
+        return octos_drivers::minimal::run(std::env::args().skip(2));
     }
 
     // Parse into ArgMatches first (this preserves clap's --help/--version/error

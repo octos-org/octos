@@ -3,10 +3,10 @@
 
 use std::path::Path;
 
-use octos_kernel::{CancellationToken, Tool, ToolCall, ToolOutput, ToolSpec, async_trait};
+use crate::{CancellationToken, Tool, ToolCall, ToolOutput, ToolSpec, async_trait};
 use serde_json::json;
 
-use crate::bash::shorten;
+use super::bash::shorten;
 
 fn spec(
     name: &str,
