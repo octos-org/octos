@@ -62,7 +62,10 @@ impl Session for KernelSession {
         let answer = answers.find(|message| message.role == MessageRole::Assistant);
         Ok(Reply {
             text: answer.map(|m| m.content.clone()).unwrap_or_default(),
-            input_tokens: (out.usage.input_tokens + out.usage.cache_read_tokens).into(),
+            // Everything sent to the model, cached or not, as the other drivers count it.
+            input_tokens: u64::from(out.usage.input_tokens)
+                + u64::from(out.usage.cache_read_tokens)
+                + u64::from(out.usage.cache_write_tokens),
             output_tokens: out.usage.output_tokens.into(),
             cancelled: out.end == RunEnd::Cancelled,
         })

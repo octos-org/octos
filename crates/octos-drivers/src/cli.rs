@@ -58,8 +58,10 @@ impl Kind {
         }
     }
 
-    /// Arguments for answering `prompt`, continuing session `id` if there is one.
-    fn arguments(self, prompt: &str, id: Option<&str>, start: &Start) -> Vec<String> {
+    /// Arguments for answering one message, continuing session `id` if there
+    /// is one. The message itself goes to the program's standard input, so
+    /// that no text in it can be read as an option.
+    fn arguments(self, id: Option<&str>, start: &Start) -> Vec<String> {
         let mut args: Vec<&str> = match self {
             Kind::Claude => vec!["-p", "--output-format", "stream-json", "--verbose"],
             Kind::Codex => vec!["exec"],
@@ -79,7 +81,10 @@ impl Kind {
         }
         let mut args: Vec<String> = args.into_iter().map(String::from).collect();
         args.extend(start.args.iter().cloned());
-        args.push(prompt.to_string());
+        if self == Kind::Codex {
+            // codex reads the message from standard input when told to.
+            args.push("-".to_string());
+        }
         args
     }
 }
@@ -209,15 +214,27 @@ impl Session for CliSession {
     async fn send(&mut self, prompt: &str, cancel: &CancellationToken) -> Result<Reply> {
         let program = self.kind.program();
         let mut command = tokio::process::Command::new(program);
-        command.args(self.kind.arguments(prompt, self.id.as_deref(), &self.start));
+        command.args(self.kind.arguments(self.id.as_deref(), &self.start));
         if let Some(cwd) = &self.start.cwd {
             command.current_dir(cwd);
         }
-        command.stdin(Stdio::null()).stdout(Stdio::piped());
+        command.stdin(Stdio::piped()).stdout(Stdio::piped());
         command.stderr(Stdio::piped()).kill_on_drop(true);
+        // The program leads a process group of its own, so that cancelling
+        // stops the shells and tools it started as well.
+        #[cfg(unix)]
+        command.process_group(0);
         let mut child = command
             .spawn()
             .wrap_err_with(|| format!("could not run `{program}`; is it installed?"))?;
+        let group = child.id();
+        let mut stdin = child.stdin.take().expect("stdin is piped");
+        let message = prompt.to_string();
+        // Written aside: a long message must not wait on a program that is
+        // not reading yet. Dropping the pipe ends the message.
+        tokio::spawn(async move {
+            let _ = tokio::io::AsyncWriteExt::write_all(&mut stdin, message.as_bytes()).await;
+        });
         let stdout = child.stdout.take().expect("stdout is piped");
         let mut stderr = child.stderr.take().expect("stderr is piped");
         // Read the program's complaints aside so a full pipe cannot stall it.
@@ -232,6 +249,7 @@ impl Session for CliSession {
             let line = tokio::select! {
                 biased;
                 _ = cancel.cancelled() => {
+                    stop_group(group);
                     let _ = child.kill().await;
                     answer.reply.cancelled = true;
                     return Ok(answer.reply);
@@ -258,5 +276,14 @@ impl Session for CliSession {
 
     fn id(&self) -> Option<&str> {
         self.id.as_deref()
+    }
+}
+
+/// Kill the process group the program leads. Unix only; elsewhere the
+/// program alone is stopped.
+fn stop_group(group: Option<u32>) {
+    if let (true, Some(group)) = (cfg!(unix), group) {
+        let mut kill = std::process::Command::new("kill");
+        let _ = kill.args(["-KILL", "--", &format!("-{group}")]).status();
     }
 }

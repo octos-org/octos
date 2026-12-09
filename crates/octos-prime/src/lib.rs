@@ -73,7 +73,7 @@ struct Args {
     #[arg(long)]
     json: bool,
     /// One message to answer. Without it, each line of standard input is a message.
-    #[arg(short, long)]
+    #[arg(short, long, allow_hyphen_values = true)]
     message: Option<String>,
 }
 
