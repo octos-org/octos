@@ -8,15 +8,14 @@
 
 use std::collections::HashSet;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Instant;
 
 use async_trait::async_trait;
 use eyre::Result;
 use octos_core::{Message, MessageRole, Task, TaskResult, ToolCall};
 use octos_kernel::{
-    CancellationToken, Event, Hook, Model, ModelStream, RunEnd, StreamEvent, Tool, ToolOutput,
-    Turn, TurnDecision,
+    CancellationToken, Hook, Model, ModelStream, RunEnd, StreamEvent, Tool, ToolOutput, Turn,
+    TurnDecision,
 };
 use octos_llm::{ChatConfig, ChatResponse, StopReason, ToolSpec};
 
@@ -38,6 +37,9 @@ use super::{
 };
 use crate::loop_detect::LoopDetector;
 use crate::progress::ProgressEvent;
+
+mod host;
+mod verifier;
 
 /// Set to `1` to run conversation turns on the `octos-kernel` loop instead of
 /// this agent's own loop. Off by default.
@@ -331,7 +333,6 @@ impl Agent {
             activity,
             started,
             task: task.is_some(),
-            iteration: AtomicU32::new(0),
             state: tokio::sync::Mutex::new(StepState {
                 turn: LoopTurnState::new_with_budget(started, &self.config),
                 retry,
@@ -374,7 +375,16 @@ impl Agent {
         for spec in self.tools.specs() {
             kernel.tools.push(Arc::new(AgentTool(spec)));
         }
+        // The tool executor first: when it ends the turn, that stands. Each
+        // of the others adds one behaviour and can be left out on its own.
         kernel.hooks.push(steps.clone());
+        kernel
+            .hooks
+            .push(Arc::new(verifier::AnswerVerifier(steps.clone())));
+        kernel.hooks.push(Arc::new(host::SteerInput(self)));
+        kernel
+            .hooks
+            .push(Arc::new(host::ThinkingProgress::new(self)));
         let task = task.is_some();
         tracing::info!(model = %provider.model_id(), task, "running the turn on octos-kernel");
 
@@ -485,6 +495,14 @@ struct StepState {
     rejected: Vec<usize>,
 }
 
+impl StepState {
+    /// Whether the turn ends now whatever the model asked for: a step said
+    /// stop, a call waits for approval, or this was the one call past budget.
+    fn ending(&self) -> bool {
+        self.stop.is_some() || self.pending_approval.is_some() || self.task_end != TaskEnd::Answer
+    }
+}
+
 /// How a task's last model call ended it.
 #[derive(Clone, Copy, PartialEq)]
 enum TaskEnd {
@@ -520,8 +538,6 @@ struct ToolSteps<'a> {
     started: Instant,
     /// Whether the steps are those of the task loop.
     task: bool,
-    /// The kernel turn in progress, numbered from 1.
-    iteration: AtomicU32,
     state: tokio::sync::Mutex<StepState>,
 }
 
@@ -1040,74 +1056,12 @@ impl Hook for ToolSteps<'_> {
         calls.iter().map(output).collect()
     }
 
-    async fn after_turn(&self, turn: &Turn<'_>) -> TurnDecision {
-        let mut state = self.state.lock().await;
-        let state = &mut *state;
-        // A batch can hold calls the kernel answered itself, whose results do
-        // not ask to stop; the turn still ends when the step said so.
-        let last_call = state.task_end != TaskEnd::Answer;
-        if state.stop.is_some() || state.pending_approval.is_some() || last_call {
-            return TurnDecision::End;
-        }
-        let asked_for_tools = turn
-            .assistant
-            .tool_calls
-            .as_ref()
-            .is_some_and(|c| !c.is_empty());
-        // New user input comes first: the kernel takes it and runs on.
-        if asked_for_tools || self.agent.steer_input_pending() {
-            return TurnDecision::Natural;
-        }
-        // The model gave its answer; the verifier may send it back to work.
-        let at = state.turn.iteration();
-        let verdict = self.agent.verifier_allows_termination(
-            &mut state.notes,
-            state.ledger.as_mut(),
-            &turn.assistant.content,
-            at,
-            &mut state.turn,
-            self.tracker.filter(|_| !self.task),
-        );
-        match verdict.await {
-            Ok(true) => TurnDecision::Natural,
-            Ok(false) => {
-                // The rejected answer is the session's last row. The agent
-                // loop drops it: the model is sent the verifier's note alone.
-                state.rejected.push(turn.session.len().saturating_sub(1));
-                TurnDecision::Continue
-            }
-            Err(error) => {
-                state.stop = Some(Stop::Fail(error));
-                TurnDecision::End
-            }
-        }
-    }
-
-    /// User input that arrived while the turn was running.
-    async fn steering(&self) -> Vec<Message> {
-        let Some(buffer) = self.agent.steer_buffer.as_ref() else {
-            return Vec::new();
-        };
-        let drained = buffer.drain();
-        if drained.is_empty() {
-            return Vec::new();
-        }
-        tracing::info!(count = drained.len(), "taking mid-turn user input");
-        let messages = drained.iter().cloned().map(Message::user).collect();
-        if let Some(callback) = self.agent.steer_drained_callback.as_ref() {
-            callback(drained).await;
-        }
-        messages
-    }
-
-    /// Streamed text is reported by the model step and tool progress by the
-    /// executor; only the start of a turn is reported here.
-    fn on_event(&self, event: &Event) {
-        if matches!(event, Event::TurnStart) {
-            let iteration = self.iteration.fetch_add(1, Ordering::Relaxed) + 1;
-            self.agent
-                .reporter()
-                .report(ProgressEvent::Thinking { iteration });
+    /// A batch can hold calls the kernel answered itself, whose results do
+    /// not ask to stop; the turn still ends when the step said so.
+    async fn after_turn(&self, _turn: &Turn<'_>) -> TurnDecision {
+        match self.state.lock().await.ending() {
+            true => TurnDecision::End,
+            false => TurnDecision::Natural,
         }
     }
 }
