@@ -453,9 +453,6 @@ fn render_collection_section(output: &mut String, summary: &serde_json::Value) {
             "configuration-error-gateways",
             "configuration_error_gateways",
         ),
-        ("gateways-with-api-port", "gateways_with_api_port"),
-        ("gateways-missing-api-port", "gateways_missing_api_port"),
-        ("scrape-failures", "scrape_failures"),
         ("sources-observed", "sources_observed"),
         ("sources-with-metrics", "sources_with_metrics"),
         ("sources-without-metrics", "sources_without_metrics"),
@@ -499,13 +496,10 @@ fn render_source_activity_section(output: &mut String, summary: &serde_json::Val
         };
         let scrape_status = json_str(object, "scrape_status").unwrap_or("unknown");
         let sample_count = json_u64(object, "sample_count");
-        let opt_u64 = |k| {
-            object
-                .get(k)
-                .and_then(serde_json::Value::as_u64)
-                .map_or_else(|| "-".to_string(), |v| v.to_string())
-        };
-        let (pid, api_port) = (opt_u64("pid"), opt_u64("api_port"));
+        let pid = object
+            .get("pid")
+            .and_then(serde_json::Value::as_u64)
+            .map_or_else(|| "-".to_string(), |v| v.to_string());
         let uptime = object
             .get("uptime_secs")
             .and_then(serde_json::Value::as_i64)
@@ -519,7 +513,7 @@ fn render_source_activity_section(output: &mut String, summary: &serde_json::Val
 
         writeln!(
             output,
-            "  {label:<24} pid={pid} api={api_port} scrape={scrape_status} samples={sample_count} uptime={uptime} {totals}"
+            "  {label:<24} pid={pid} scrape={scrape_status} samples={sample_count} uptime={uptime} {totals}"
         )
         .unwrap();
 

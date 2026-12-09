@@ -2133,7 +2133,6 @@ pub async fn operator_summary(
             running: true,
             scrape_status: "local".to_string(),
             scrape_error: None,
-            api_port: None,
             pid: None,
             started_at: None,
             uptime_secs: None,
@@ -2145,8 +2144,7 @@ pub async fn operator_summary(
     statuses.sort_by(|left, right| left.0.cmp(&right.0));
     for (profile_id, status) in statuses {
         // `all_statuses()` also surfaces non-running profiles (configuration
-        // errors). They have no gateway to scrape — report them as their own
-        // state instead of a running gateway with a missing API port.
+        // errors) — report them as their own state, not as running gateways.
         if !status.running {
             let scrape_status = match status.status {
                 crate::process_manager::ProcessState::ConfigurationError => "configuration_error",
@@ -2158,7 +2156,6 @@ pub async fn operator_summary(
                 running: false,
                 scrape_status: scrape_status.to_string(),
                 scrape_error: status.error,
-                api_port: None,
                 pid: None,
                 started_at: None,
                 uptime_secs: None,
@@ -2167,252 +2164,22 @@ pub async fn operator_summary(
             continue;
         }
 
-        let api_port = pm.api_port(&profile_id).await;
-        let (scrape_status, scrape_error, metrics_text) = match api_port {
-            Some(port) => match scrape_gateway_metrics(&state.http_client, port).await {
-                Ok(rendered) => {
-                    let scrape_status = if rendered.trim().is_empty() {
-                        "empty".to_string()
-                    } else {
-                        "scraped".to_string()
-                    };
-                    (scrape_status, None, Some(rendered))
-                }
-                Err(error) => ("failed".to_string(), Some(error), None),
-            },
-            None => ("missing_api_port".to_string(), None, None),
-        };
-
         sources.push(super::metrics::OperatorSummarySourceInput {
             scope: "gateway".to_string(),
             profile_id: Some(profile_id),
             running: true,
-            scrape_status,
-            scrape_error,
-            api_port,
+            scrape_status: "no_metrics".to_string(),
+            scrape_error: None,
             pid: status.pid,
             started_at: status.started_at,
             uptime_secs: status.uptime_secs,
-            metrics_text,
+            metrics_text: None,
         });
     }
 
     Ok(Json(super::metrics::build_operator_summary_from_sources(
         sources,
     )))
-}
-
-async fn scrape_gateway_metrics(client: &reqwest::Client, port: u16) -> Result<String, String> {
-    let url = format!("http://127.0.0.1:{port}/metrics");
-    let response = client
-        .get(url)
-        .timeout(Duration::from_secs(2))
-        .send()
-        .await
-        .map_err(|error| error.to_string())?;
-
-    if !response.status().is_success() {
-        return Err(format!("http {}", response.status()));
-    }
-
-    response.text().await.map_err(|error| error.to_string())
-}
-
-// ── Operator harness task aggregation (`M4.5`) ───────────────────────
-
-/// Upper bound on sessions scanned per gateway. Bounded to keep fan-out
-/// predictable even on profiles with thousands of sessions.
-const MAX_SESSIONS_PER_GATEWAY: usize = 32;
-
-/// GET /api/admin/operator/tasks — aggregate active harness background tasks
-/// from every running gateway. The dashboard consumes this to render the
-/// operator harness view with lifecycle state, child session, artifacts,
-/// validator outcome, retries, and failure cause per task.
-pub async fn operator_tasks(
-    State(state): State<Arc<AppState>>,
-) -> Result<Json<super::metrics::OperatorTasksResponse>, StatusCode> {
-    let pm = state.processes_or_503()?;
-
-    let mut statuses = pm.all_statuses().await.into_iter().collect::<Vec<_>>();
-    statuses.sort_by(|left, right| left.0.cmp(&right.0));
-
-    let mut inputs: Vec<super::metrics::OperatorTaskInput> = Vec::new();
-    let mut sources: Vec<super::metrics::OperatorTaskSource> = Vec::new();
-
-    for (profile_id, status) in statuses {
-        // Non-running profiles (configuration errors) have no gateway to
-        // scrape tasks from — surface them as their own state instead of a
-        // running gateway with a missing API port.
-        if !status.running {
-            let source_status = match status.status {
-                crate::process_manager::ProcessState::ConfigurationError => "configuration_error",
-                _ => "not_running",
-            };
-            sources.push(super::metrics::OperatorTaskSource {
-                profile_id: profile_id.clone(),
-                status: source_status.into(),
-                error: status.error,
-                api_port: None,
-                session_count: 0,
-                task_count: 0,
-            });
-            continue;
-        }
-
-        let api_port = pm.api_port(&profile_id).await;
-        let Some(port) = api_port else {
-            sources.push(super::metrics::OperatorTaskSource {
-                profile_id: profile_id.clone(),
-                status: "missing_api_port".into(),
-                error: None,
-                api_port: None,
-                session_count: 0,
-                task_count: 0,
-            });
-            continue;
-        };
-
-        match scrape_gateway_tasks(&state.http_client, port).await {
-            Ok((session_count, task_rows)) => {
-                let task_count = task_rows.len();
-                inputs.extend(
-                    task_rows
-                        .into_iter()
-                        .map(|row| task_row_to_input(&profile_id, row)),
-                );
-                sources.push(super::metrics::OperatorTaskSource {
-                    profile_id: profile_id.clone(),
-                    status: "ok".into(),
-                    error: None,
-                    api_port: Some(port),
-                    session_count,
-                    task_count,
-                });
-            }
-            Err(error) => {
-                sources.push(super::metrics::OperatorTaskSource {
-                    profile_id: profile_id.clone(),
-                    status: "failed".into(),
-                    error: Some(error),
-                    api_port: Some(port),
-                    session_count: 0,
-                    task_count: 0,
-                });
-            }
-        }
-    }
-
-    Ok(Json(super::metrics::build_operator_tasks_response(
-        inputs,
-        sources,
-        chrono::Utc::now(),
-        super::metrics::DEFAULT_TASK_STALE_SECS,
-    )))
-}
-
-/// Scrape background tasks from one gateway via its API channel.
-///
-/// Calls `GET /sessions` to enumerate sessions then fans out to
-/// `GET /sessions/<id>/tasks` for each. Returns (session_count, task_rows).
-async fn scrape_gateway_tasks(
-    client: &reqwest::Client,
-    port: u16,
-) -> Result<(usize, Vec<serde_json::Value>), String> {
-    let sessions_url = format!("http://127.0.0.1:{port}/sessions");
-    let response = client
-        .get(sessions_url)
-        .timeout(Duration::from_secs(3))
-        .send()
-        .await
-        .map_err(|error| error.to_string())?;
-
-    if !response.status().is_success() {
-        return Err(format!("sessions http {}", response.status()));
-    }
-
-    let sessions: Vec<serde_json::Value> = response
-        .json::<Vec<serde_json::Value>>()
-        .await
-        .map_err(|error| error.to_string())?;
-    let session_count = sessions.len();
-
-    let mut tasks = Vec::new();
-    for session in sessions.into_iter().take(MAX_SESSIONS_PER_GATEWAY) {
-        let Some(id) = session.get("id").and_then(serde_json::Value::as_str) else {
-            continue;
-        };
-        let encoded = octos_bus::session::encode_path_component(id);
-        let tasks_url = format!("http://127.0.0.1:{port}/sessions/{encoded}/tasks");
-        let resp = match client
-            .get(tasks_url)
-            .timeout(Duration::from_secs(3))
-            .send()
-            .await
-        {
-            Ok(r) => r,
-            Err(_) => continue,
-        };
-        if !resp.status().is_success() {
-            continue;
-        }
-        let Ok(rows) = resp.json::<Vec<serde_json::Value>>().await else {
-            continue;
-        };
-        tasks.extend(rows);
-    }
-
-    Ok((session_count, tasks))
-}
-
-fn task_row_to_input(
-    profile_id: &str,
-    row: serde_json::Value,
-) -> super::metrics::OperatorTaskInput {
-    let s = |value: &serde_json::Value, key: &str| {
-        value
-            .get(key)
-            .and_then(serde_json::Value::as_str)
-            .map(ToOwned::to_owned)
-    };
-    let session_key_full = s(&row, "session_key")
-        .or_else(|| s(&row, "parent_session_key"))
-        .unwrap_or_default();
-    // session_key looks like "profile:api:session_id". Extract the last segment.
-    let session_id = session_key_full
-        .rsplit_once(':')
-        .map(|(_prefix, tail)| tail.to_string())
-        .unwrap_or_else(|| session_key_full.clone());
-
-    let output_files = row
-        .get("output_files")
-        .and_then(serde_json::Value::as_array)
-        .map(|items| {
-            items
-                .iter()
-                .filter_map(|value| value.as_str().map(ToOwned::to_owned))
-                .collect::<Vec<_>>()
-        })
-        .unwrap_or_default();
-
-    super::metrics::OperatorTaskInput {
-        profile_id: profile_id.to_string(),
-        session_id,
-        task_id: s(&row, "id").unwrap_or_default(),
-        tool_name: s(&row, "tool_name").unwrap_or_default(),
-        lifecycle_state: s(&row, "lifecycle_state").unwrap_or_else(|| "unknown".into()),
-        runtime_state: s(&row, "runtime_state"),
-        workflow_kind: s(&row, "workflow_kind"),
-        current_phase: s(&row, "current_phase"),
-        child_session_key: s(&row, "child_session_key"),
-        child_terminal_state: s(&row, "child_terminal_state"),
-        child_join_state: s(&row, "child_join_state"),
-        child_failure_action: s(&row, "child_failure_action"),
-        output_files,
-        error: s(&row, "error"),
-        started_at: s(&row, "started_at"),
-        updated_at: s(&row, "updated_at"),
-        completed_at: s(&row, "completed_at"),
-    }
 }
 
 // ── Monitor control endpoints ────────────────────────────────────────
@@ -3992,7 +3759,6 @@ pub async fn config_check(
             crate::profiles::ChannelCredentials::Discord { .. } => "discord",
             crate::profiles::ChannelCredentials::Feishu { .. } => "feishu",
             crate::profiles::ChannelCredentials::Email { .. } => "email",
-            crate::profiles::ChannelCredentials::Api { .. } => "api",
             crate::profiles::ChannelCredentials::WeComBot { .. } => "wecom-bot",
             crate::profiles::ChannelCredentials::Matrix { .. } => "matrix",
         })
@@ -4148,8 +3914,7 @@ fn collect_env_var_refs(config: &ProfileConfig) -> Vec<EnvVarReferenceStatus> {
             crate::profiles::ChannelCredentials::WeComBot { secret_env, .. } => {
                 insert_ref(secret_env, "channels");
             }
-            crate::profiles::ChannelCredentials::Api { .. }
-            | crate::profiles::ChannelCredentials::Matrix { .. } => {}
+            crate::profiles::ChannelCredentials::Matrix { .. } => {}
         }
     }
 

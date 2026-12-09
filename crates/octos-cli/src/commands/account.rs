@@ -471,7 +471,6 @@ pub(crate) fn channel_type(ch: &ChannelCredentials) -> &'static str {
         ChannelCredentials::Discord { .. } => "discord",
         ChannelCredentials::Feishu { .. } => "feishu",
         ChannelCredentials::Email { .. } => "email",
-        ChannelCredentials::Api { .. } => "api",
         ChannelCredentials::WeComBot { .. } => "wecom-bot",
         ChannelCredentials::Matrix { .. } => "matrix",
     }

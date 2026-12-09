@@ -1124,12 +1124,6 @@ pub enum ChannelCredentials {
         #[serde(default = "default_email_pass_env")]
         password_env: String,
     },
-    Api {
-        #[serde(default = "default_api_port")]
-        port: u16,
-        #[serde(default)]
-        auth_token: Option<String>,
-    },
     #[serde(rename = "wecom-bot")]
     WeComBot {
         #[serde(default)]
@@ -1218,9 +1212,6 @@ fn default_email_user_env() -> String {
 }
 fn default_email_pass_env() -> String {
     "EMAIL_PASSWORD".into()
-}
-fn default_api_port() -> u16 {
-    8091
 }
 fn default_wecom_bot_secret_env() -> String {
     "WECOM_BOT_SECRET".into()
@@ -2377,12 +2368,6 @@ fn mask_value(s: &str) -> String {
 
 fn mask_channel_secrets(channel: &mut ChannelCredentials) {
     match channel {
-        ChannelCredentials::Api {
-            auth_token: Some(token),
-            ..
-        } => {
-            *token = mask_value(token);
-        }
         ChannelCredentials::Matrix {
             as_token,
             hs_token,
@@ -2404,16 +2389,6 @@ fn restore_masked_channel_secrets(
     old_channel: &ChannelCredentials,
 ) {
     match (new_channel, old_channel) {
-        (
-            ChannelCredentials::Api {
-                auth_token: new_token,
-                ..
-            },
-            ChannelCredentials::Api {
-                auth_token: old_token,
-                ..
-            },
-        ) => restore_masked_optional_secret(new_token, old_token),
         (
             ChannelCredentials::Matrix {
                 as_token: new_as_token,
@@ -2446,9 +2421,6 @@ fn same_secret_channel_variant(
     matches!(
         (new_channel, old_channel),
         (
-            ChannelCredentials::Api { .. },
-            ChannelCredentials::Api { .. }
-        ) | (
             ChannelCredentials::Matrix { .. },
             ChannelCredentials::Matrix { .. }
         )
@@ -2460,10 +2432,6 @@ fn channel_secret_identity_matches(
     old_channel: &ChannelCredentials,
 ) -> bool {
     match (new_channel, old_channel) {
-        (
-            ChannelCredentials::Api { port: new_port, .. },
-            ChannelCredentials::Api { port: old_port, .. },
-        ) => new_port == old_port,
         (
             ChannelCredentials::Matrix {
                 homeserver: new_homeserver,
@@ -2868,16 +2836,6 @@ fn channel_to_entry(cred: &ChannelCredentials) -> serde_json::Value {
                 "password_env": password_env,
             }
         }),
-        ChannelCredentials::Api { port, auth_token } => {
-            let mut settings = serde_json::json!({"port": port});
-            if let Some(token) = auth_token {
-                settings["auth_token"] = serde_json::json!(token);
-            }
-            serde_json::json!({
-                "type": "api",
-                "settings": settings
-            })
-        }
         ChannelCredentials::WeComBot { bot_id, secret_env } => serde_json::json!({
             "type": "wecom-bot",
             "settings": {
@@ -3043,16 +3001,6 @@ pub fn profile_webhook_port(profile: &UserProfile) -> Option<Option<u16>> {
             if mode == "webhook" {
                 return Some(*webhook_port);
             }
-        }
-    }
-    None
-}
-
-/// Get the API channel port from a profile, if one is configured.
-pub fn api_channel_port(profile: &UserProfile) -> Option<u16> {
-    for ch in &profile.config.channels {
-        if let ChannelCredentials::Api { port, .. } = ch {
-            return Some(*port);
         }
     }
     None

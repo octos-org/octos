@@ -84,18 +84,6 @@ pub use octos_server::workflows;
 pub mod api {
     pub use octos_server::api::*;
 
-    pub mod handlers {
-        pub use octos_server::api::handlers::*;
-
-        #[cfg(test)]
-        pub mod session_mutation_tests {
-            #[tokio::test]
-            async fn session_mutation_unreachable_gateway_preserves_only_actual_local_success() {
-                octos_server::api::handlers::session_mutation_tests::session_mutation_unreachable_gateway_preserves_only_actual_local_success().await;
-            }
-        }
-    }
-
     pub mod ui_protocol_transport {
         pub use octos_server::api::ui_protocol_transport::*;
 

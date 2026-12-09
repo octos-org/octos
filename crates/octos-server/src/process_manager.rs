@@ -4,7 +4,7 @@
 //! provides start/stop/status/log-streaming capabilities.
 
 use std::collections::{HashMap, VecDeque};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -18,13 +18,10 @@ use tokio::process::Command;
 use tokio::sync::mpsc;
 use tokio::sync::{Mutex, Notify, RwLock, broadcast, watch};
 
-use crate::profiles::{ChannelCredentials, HOST_ASR_LANGUAGE_ENV, ProfileStore, UserProfile};
+use crate::profiles::{HOST_ASR_LANGUAGE_ENV, ProfileStore, UserProfile};
 
 /// Base port for auto-assigned Feishu webhook servers.
 const WEBHOOK_BASE_PORT: u16 = 9321;
-
-/// Base port for auto-assigned API channel servers (serve mode).
-const API_BASE_PORT: u16 = 9401;
 
 /// Fallback startup observation window when a child does not emit `[gateway] ready`.
 const STARTUP_WAIT_WINDOW: Duration = Duration::from_secs(2);
@@ -129,34 +126,6 @@ where
     });
 }
 
-#[cfg(feature = "api")]
-fn gateway_api_auth_token(profile: &UserProfile, command: &Command) -> Option<String> {
-    let channel_token = profile
-        .config
-        .channels
-        .iter()
-        .find_map(|channel| match channel {
-            ChannelCredentials::Api { auth_token, .. } => Some(auth_token.as_deref()),
-            _ => None,
-        })
-        .flatten();
-    octos_bus::api_channel::resolve_api_token_with_env(channel_token, |name| {
-        let value = match command.as_std().get_envs().find(|(key, _)| *key == name) {
-            Some((_, value)) => value.and_then(|value| value.to_str().map(str::to_owned)),
-            None => std::env::var(name).ok(),
-        }?;
-        // Relative config roots are interpreted from the child's cwd.
-        if matches!(name, "HOME" | "OCTOS_DATA_DIR")
-            && !value.is_empty()
-            && Path::new(&value).is_relative()
-            && let Some(cwd) = command.as_std().get_current_dir()
-        {
-            return Some(cwd.join(value).to_string_lossy().into_owned());
-        }
-        Some(value)
-    })
-}
-
 #[derive(Default)]
 struct LifecycleState {
     processes: HashMap<String, GatewayProcess>,
@@ -204,13 +173,6 @@ pub struct ProcessManager {
     solo_in_process: bool,
 }
 
-#[cfg(feature = "api")]
-pub(crate) struct GatewayApiEndpoint {
-    pub(crate) port: u16,
-    pub(crate) token: Option<String>,
-    pub(crate) data_dir: PathBuf,
-}
-
 struct GatewayProcess {
     pid: u32,
     generation: u64,
@@ -220,14 +182,6 @@ struct GatewayProcess {
     exited_rx: watch::Receiver<bool>,
     /// Feishu webhook port this gateway is listening on (if any).
     webhook_port: Option<u16>,
-    /// API channel port this gateway is listening on (if any).
-    api_port: Option<u16>,
-    /// Credential captured with the child's channel config and environment.
-    #[cfg(feature = "api")]
-    api_auth_token: Option<String>,
-    /// Store captured at spawn, not a later edit of the profile configuration.
-    #[cfg(feature = "api")]
-    data_dir: PathBuf,
     /// Ring buffer of recent log lines so new subscribers can see history.
     log_history: Arc<Mutex<VecDeque<String>>>,
 }
@@ -512,23 +466,6 @@ impl ProcessManager {
             None => None,
         };
 
-        // Detect API channel port from profile config.
-        // In serve mode, auto-allocate an API port so the serve API can proxy
-        // chat/session requests to the child gateway.
-        let api_port = crate::profiles::api_channel_port(profile).or_else(|| {
-            if self.serve_port.is_some() {
-                let port = Self::allocate_port(&state.processes, API_BASE_PORT, |p| p.api_port);
-                tracing::info!(
-                    profile = %profile.id,
-                    port,
-                    "auto-allocated API port for serve mode"
-                );
-                Some(port)
-            } else {
-                None
-            }
-        });
-
         // Resolve data directory and ensure subdirs exist
         tracing::debug!(profile = %profile.id, "start: resolving data dir");
         let data_dir = self.profile_store.resolve_data_dir(profile);
@@ -555,9 +492,6 @@ impl ProcessManager {
 
         if let Some(port) = feishu_port {
             cmd.arg("--feishu-port").arg(port.to_string());
-        }
-        if let Some(port) = api_port {
-            cmd.arg("--api-port").arg(port.to_string());
         }
 
         // Pass octos home dir so gateway can open ProfileStore for /account commands
@@ -747,8 +681,6 @@ impl ProcessManager {
             }
         }
 
-        #[cfg(feature = "api")]
-        let api_auth_token = gateway_api_auth_token(profile, &cmd);
         tracing::debug!(profile = %profile.id, "start: spawning gateway subprocess");
         let mut child = cmd.spawn()?;
         tracing::debug!(profile = %profile.id, "start: gateway subprocess spawned");
@@ -770,11 +702,6 @@ impl ProcessManager {
             stop_tx,
             exited_rx: exited_rx.clone(),
             webhook_port: feishu_port,
-            api_port,
-            #[cfg(feature = "api")]
-            api_auth_token,
-            #[cfg(feature = "api")]
-            data_dir,
             log_history: log_history.clone(),
         };
 
@@ -1201,69 +1128,6 @@ impl ProcessManager {
     pub async fn webhook_port(&self, profile_id: &str) -> Option<u16> {
         let state = self.state.read().await;
         state.processes.get(profile_id).and_then(|p| p.webhook_port)
-    }
-
-    /// Get the API channel port for a profile.
-    pub async fn api_port(&self, profile_id: &str) -> Option<u16> {
-        let state = self.state.read().await;
-        state.processes.get(profile_id).and_then(|p| p.api_port)
-    }
-
-    /// Resolve an exact profile's running API endpoint and matching credential.
-    #[cfg(feature = "api")]
-    pub(crate) async fn api_endpoint(&self, profile_id: &str) -> Option<GatewayApiEndpoint> {
-        let state = self.state.read().await;
-        let process = state.processes.get(profile_id)?;
-        Some(GatewayApiEndpoint {
-            port: process.api_port?,
-            token: process.api_auth_token.clone(),
-            data_dir: process.data_dir.clone(),
-        })
-    }
-
-    #[cfg(all(any(test, feature = "test-util"), feature = "api"))]
-    pub(crate) async fn register_api_port_for_test(
-        &self,
-        profile: &UserProfile,
-        port: u16,
-        command: &Command,
-    ) {
-        let (log_tx, _) = broadcast::channel(1);
-        let (stop_tx, _) = watch::channel(false);
-        let (_, exited_rx) = watch::channel(true);
-        let mut state = self.state.write().await;
-        let generation = {
-            let entry = state.generations.entry(profile.id.clone()).or_insert(0);
-            *entry += 1;
-            *entry
-        };
-        state.processes.insert(
-            profile.id.clone(),
-            GatewayProcess {
-                pid: 0,
-                generation,
-                started_at: Utc::now(),
-                log_tx,
-                stop_tx,
-                exited_rx,
-                webhook_port: None,
-                api_port: Some(port),
-                api_auth_token: gateway_api_auth_token(profile, command),
-                data_dir: self.profile_store.resolve_data_dir(profile),
-                log_history: Arc::new(Mutex::new(VecDeque::new())),
-            },
-        );
-    }
-
-    /// Find the first running profile that has an API channel port.
-    pub async fn first_api_port(&self) -> Option<(String, u16)> {
-        let state = self.state.read().await;
-        for (id, proc) in &state.processes {
-            if let Some(port) = proc.api_port {
-                return Some((id.clone(), port));
-            }
-        }
-        None
     }
 
     /// Read provider QoS metrics for a profile from its data_dir/model_catalog.json.

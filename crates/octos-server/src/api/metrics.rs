@@ -44,12 +44,9 @@ struct ParsedMetricSample {
 pub struct OperatorSummaryCollection {
     pub running_gateways: usize,
     /// Profiles surfaced by the process manager in a non-running state
-    /// (configuration errors). Kept out of `running_gateways` and the
-    /// api-port counters so a broken config does not read as a live gateway.
+    /// (configuration errors). Kept out of `running_gateways` so a broken
+    /// config does not read as a live gateway.
     pub configuration_error_gateways: usize,
-    pub gateways_with_api_port: usize,
-    pub gateways_missing_api_port: usize,
-    pub scrape_failures: usize,
     pub sources_observed: usize,
     pub sources_with_metrics: usize,
     pub sources_without_metrics: usize,
@@ -66,8 +63,6 @@ pub struct OperatorSummarySource {
     pub scrape_error: Option<String>,
     pub available: bool,
     pub sample_count: usize,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub api_port: Option<u16>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pid: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -96,7 +91,6 @@ pub struct OperatorSummarySourceInput {
     pub running: bool,
     pub scrape_status: String,
     pub scrape_error: Option<String>,
-    pub api_port: Option<u16>,
     pub pid: Option<u32>,
     pub started_at: Option<String>,
     pub uptime_secs: Option<i64>,
@@ -111,9 +105,6 @@ where
     let mut source_rows = Vec::new();
     let mut running_gateways = 0;
     let mut configuration_error_gateways = 0;
-    let mut gateways_with_api_port = 0;
-    let mut gateways_missing_api_port = 0;
-    let mut scrape_failures = 0;
 
     for source in sources {
         let samples = source
@@ -127,14 +118,6 @@ where
         if source.scope == "gateway" {
             if source.running {
                 running_gateways += 1;
-                if source.api_port.is_some() {
-                    gateways_with_api_port += 1;
-                } else {
-                    gateways_missing_api_port += 1;
-                }
-                if source.scrape_status == "failed" {
-                    scrape_failures += 1;
-                }
             } else {
                 // Configuration-error profiles are surfaced by all_statuses()
                 // without a live process; count them as their own state.
@@ -150,7 +133,6 @@ where
             scrape_error: source.scrape_error,
             available: sample_count != 0,
             sample_count,
-            api_port: source.api_port,
             pid: source.pid,
             started_at: source.started_at,
             uptime_secs: source.uptime_secs,
@@ -162,7 +144,6 @@ where
         left.scope
             .cmp(&right.scope)
             .then_with(|| left.profile_id.cmp(&right.profile_id))
-            .then_with(|| left.api_port.cmp(&right.api_port))
     });
 
     let sources_observed = source_rows.len();
@@ -174,15 +155,10 @@ where
         collection: OperatorSummaryCollection {
             running_gateways,
             configuration_error_gateways,
-            gateways_with_api_port,
-            gateways_missing_api_port,
-            scrape_failures,
             sources_observed,
             sources_with_metrics,
             sources_without_metrics,
-            partial: gateways_missing_api_port > 0
-                || scrape_failures > 0
-                || sources_without_metrics > 0,
+            partial: sources_without_metrics > 0,
         },
         totals: build_totals(&combined_samples),
         breakdowns: build_breakdowns(&combined_samples),
@@ -560,254 +536,6 @@ fn split_label_pairs(raw: &str) -> Vec<String> {
 
 fn unescape_label_value(raw: &str) -> String {
     raw.replace("\\\"", "\"").replace("\\\\", "\\")
-}
-
-// ── Operator harness task aggregation ────────────────────────────────
-//
-// The operator harness dashboard aggregates background task state across all
-// running gateways and derives stale/missing-artifact signals from the same
-// backend truth that `/api/sessions/:id/tasks` exposes.
-
-/// Default staleness threshold: a task that has not updated in this many
-/// seconds while still in a non-terminal lifecycle state is surfaced as
-/// stale/zombie.
-pub const DEFAULT_TASK_STALE_SECS: i64 = 300;
-
-/// Input for `build_operator_tasks_response` — one task snapshot per row.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct OperatorTaskInput {
-    pub profile_id: String,
-    pub session_id: String,
-    pub task_id: String,
-    pub tool_name: String,
-    pub lifecycle_state: String,
-    pub runtime_state: Option<String>,
-    pub workflow_kind: Option<String>,
-    pub current_phase: Option<String>,
-    pub child_session_key: Option<String>,
-    pub child_terminal_state: Option<String>,
-    pub child_join_state: Option<String>,
-    pub child_failure_action: Option<String>,
-    pub output_files: Vec<String>,
-    pub error: Option<String>,
-    pub started_at: Option<String>,
-    pub updated_at: Option<String>,
-    pub completed_at: Option<String>,
-}
-
-/// Summary fields derived from a task row — computed once, surfaced in the UI
-/// and used for filter counts.
-#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
-pub struct OperatorTaskDerived {
-    pub stale: bool,
-    pub missing_artifact: bool,
-    pub validator_failed: bool,
-}
-
-#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
-pub struct OperatorTaskView {
-    pub profile_id: String,
-    pub session_id: String,
-    pub task_id: String,
-    pub tool_name: String,
-    pub lifecycle_state: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub runtime_state: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub workflow_kind: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub current_phase: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub child_session_key: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub child_terminal_state: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub child_join_state: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub child_failure_action: Option<String>,
-    pub output_files: Vec<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub error: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub started_at: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub updated_at: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub completed_at: Option<String>,
-    pub derived: OperatorTaskDerived,
-}
-
-#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
-pub struct OperatorTaskSource {
-    pub profile_id: String,
-    pub status: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub error: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub api_port: Option<u16>,
-    pub session_count: usize,
-    pub task_count: usize,
-}
-
-#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
-pub struct OperatorTasksResponse {
-    pub generated_at: String,
-    pub stale_threshold_secs: i64,
-    pub tasks: Vec<OperatorTaskView>,
-    /// Counts grouped by `lifecycle_state` — the dashboard row count per state
-    /// must match these values.
-    pub totals_by_lifecycle: BTreeMap<String, u64>,
-    pub stale_count: u64,
-    pub missing_artifact_count: u64,
-    pub validator_failed_count: u64,
-    pub sources: Vec<OperatorTaskSource>,
-    /// True if at least one source returned an error — UI should show a banner.
-    pub partial: bool,
-}
-
-/// Derive stale/missing-artifact flags for a task row. Exposed as a pure
-/// function so the derivation rule is unit-tested independently from the
-/// aggregation plumbing.
-pub fn derive_operator_task_flags(
-    input: &OperatorTaskInput,
-    now: chrono::DateTime<chrono::Utc>,
-    stale_threshold_secs: i64,
-) -> OperatorTaskDerived {
-    let is_terminal_ok = input.lifecycle_state == "ready";
-    let is_failed = input.lifecycle_state == "failed";
-    let is_active = matches!(
-        input.lifecycle_state.as_str(),
-        "queued" | "running" | "verifying"
-    );
-
-    let stale = is_active
-        && input
-            .updated_at
-            .as_deref()
-            .and_then(parse_rfc3339_timestamp)
-            .is_some_and(|timestamp| (now - timestamp).num_seconds() >= stale_threshold_secs);
-
-    // "Missing artifact" = reached terminal Ready but produced no output_files,
-    // or failed after the runtime selected child outputs but none were kept.
-    let missing_artifact = is_terminal_ok && input.output_files.is_empty();
-
-    // Validator-failure = child terminal state indicates a terminal failure and
-    // the task is either failed or currently verifying an unsuccessful child.
-    let validator_failed = is_failed
-        && matches!(
-            input.child_terminal_state.as_deref(),
-            Some("terminal_failed") | Some("retryable_failed")
-        );
-
-    OperatorTaskDerived {
-        stale,
-        missing_artifact,
-        validator_failed,
-    }
-}
-
-fn parse_rfc3339_timestamp(raw: &str) -> Option<chrono::DateTime<chrono::Utc>> {
-    chrono::DateTime::parse_from_rfc3339(raw)
-        .ok()
-        .map(|dt| dt.with_timezone(&chrono::Utc))
-}
-
-/// Build the operator tasks response from a list of per-task inputs and a set
-/// of per-profile source records.
-pub fn build_operator_tasks_response(
-    inputs: Vec<OperatorTaskInput>,
-    sources: Vec<OperatorTaskSource>,
-    now: chrono::DateTime<chrono::Utc>,
-    stale_threshold_secs: i64,
-) -> OperatorTasksResponse {
-    let mut totals_by_lifecycle: BTreeMap<String, u64> =
-        ["queued", "running", "verifying", "ready", "failed"]
-            .iter()
-            .map(|state| ((*state).to_string(), 0))
-            .collect();
-
-    let mut stale_count: u64 = 0;
-    let mut missing_artifact_count: u64 = 0;
-    let mut validator_failed_count: u64 = 0;
-
-    let mut tasks: Vec<OperatorTaskView> = inputs
-        .into_iter()
-        .map(|input| {
-            let derived = derive_operator_task_flags(&input, now, stale_threshold_secs);
-            *totals_by_lifecycle
-                .entry(input.lifecycle_state.clone())
-                .or_insert(0) += 1;
-            if derived.stale {
-                stale_count += 1;
-            }
-            if derived.missing_artifact {
-                missing_artifact_count += 1;
-            }
-            if derived.validator_failed {
-                validator_failed_count += 1;
-            }
-            OperatorTaskView {
-                profile_id: input.profile_id,
-                session_id: input.session_id,
-                task_id: input.task_id,
-                tool_name: input.tool_name,
-                lifecycle_state: input.lifecycle_state,
-                runtime_state: input.runtime_state,
-                workflow_kind: input.workflow_kind,
-                current_phase: input.current_phase,
-                child_session_key: input.child_session_key,
-                child_terminal_state: input.child_terminal_state,
-                child_join_state: input.child_join_state,
-                child_failure_action: input.child_failure_action,
-                output_files: input.output_files,
-                error: input.error,
-                started_at: input.started_at,
-                updated_at: input.updated_at,
-                completed_at: input.completed_at,
-                derived,
-            }
-        })
-        .collect();
-
-    tasks.sort_by(|left, right| {
-        lifecycle_priority(&left.lifecycle_state)
-            .cmp(&lifecycle_priority(&right.lifecycle_state))
-            .then_with(|| {
-                right
-                    .updated_at
-                    .as_deref()
-                    .unwrap_or("")
-                    .cmp(left.updated_at.as_deref().unwrap_or(""))
-            })
-            .then_with(|| left.task_id.cmp(&right.task_id))
-    });
-
-    let partial = sources.iter().any(|source| source.status != "ok");
-
-    OperatorTasksResponse {
-        generated_at: now.to_rfc3339(),
-        stale_threshold_secs,
-        tasks,
-        totals_by_lifecycle,
-        stale_count,
-        missing_artifact_count,
-        validator_failed_count,
-        sources,
-        partial,
-    }
-}
-
-fn lifecycle_priority(state: &str) -> u8 {
-    // Render actionable states first. `failed` is most urgent; `ready` is
-    // surfaced last because it is a success terminus.
-    match state {
-        "failed" => 0,
-        "verifying" => 1,
-        "running" => 2,
-        "queued" => 3,
-        "ready" => 4,
-        _ => 5,
-    }
 }
 
 /// Record a tool call metric.
