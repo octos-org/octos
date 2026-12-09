@@ -44,6 +44,36 @@ mod verifier;
 /// this agent's own loop. Off by default.
 const KERNEL_LOOP_ENV: &str = "OCTOS_KERNEL_LOOP";
 
+/// Pieces to leave out of a kernel run, comma separated, for seeing what each
+/// one costs or contributes: `verifier`, `background-ack`, `steer`,
+/// `progress`, `budget`, `cut-off`, `retries`. Unset, every piece is on.
+const WITHOUT_ENV: &str = "OCTOS_KERNEL_WITHOUT";
+const PIECES: [&str; 7] = [
+    "verifier",
+    "background-ack",
+    "steer",
+    "progress",
+    "budget",
+    "cut-off",
+    "retries",
+];
+
+fn without() -> Vec<String> {
+    let listed = std::env::var(WITHOUT_ENV).unwrap_or_default();
+    let names = listed
+        .split(',')
+        .map(str::trim)
+        .filter(|name| !name.is_empty());
+    let (known, unknown): (Vec<_>, Vec<_>) = names.partition(|name| PIECES.contains(name));
+    if !unknown.is_empty() {
+        tracing::warn!(?unknown, known = ?PIECES, "{WITHOUT_ENV} names pieces that do not exist");
+    }
+    if !known.is_empty() {
+        tracing::warn!(without = ?known, "kernel run with pieces left out");
+    }
+    known.into_iter().map(String::from).collect()
+}
+
 pub(super) fn enabled() -> bool {
     std::env::var_os(KERNEL_LOOP_ENV).is_some_and(|value| value == "1")
 }
@@ -70,6 +100,7 @@ impl Agent {
             activity,
             started,
             task: task.is_some(),
+            without: without(),
             state: tokio::sync::Mutex::new(StepState {
                 turn: LoopTurnState::new_with_budget(started, &self.config),
                 retry,
@@ -115,15 +146,22 @@ impl Agent {
         }
         // The tool executor first: when it ends the turn, that stands. Each
         // of the others adds one behaviour and can be left out on its own.
-        let hooks: [Arc<dyn Hook + '_>; 6] = [
-            steps.clone(),
-            Arc::new(verifier::BatchVerifier(steps.clone())),
-            Arc::new(background::BackgroundAck(steps.clone())),
-            Arc::new(verifier::AnswerVerifier(steps.clone())),
-            Arc::new(host::SteerInput(self)),
-            Arc::new(host::ThinkingProgress::new(self)),
+        let hooks: [(&str, Arc<dyn Hook + '_>); 5] = [
+            ("verifier", Arc::new(verifier::BatchVerifier(steps.clone()))),
+            (
+                "background-ack",
+                Arc::new(background::BackgroundAck(steps.clone())),
+            ),
+            (
+                "verifier",
+                Arc::new(verifier::AnswerVerifier(steps.clone())),
+            ),
+            ("steer", Arc::new(host::SteerInput(self))),
+            ("progress", Arc::new(host::ThinkingProgress::new(self))),
         ];
-        kernel.hooks.extend(hooks);
+        kernel.hooks.push(steps.clone());
+        let attached = hooks.into_iter().filter(|(piece, _)| steps.has(piece));
+        kernel.hooks.extend(attached.map(|(_, hook)| hook));
         let task = task.is_some();
         tracing::info!(model = %provider.model_id(), task, "running the turn on octos-kernel");
 
@@ -239,6 +277,13 @@ struct Batch {
     unverified: bool,
 }
 
+impl ToolSteps<'_> {
+    /// Whether `piece` is part of this run.
+    fn has(&self, piece: &str) -> bool {
+        !self.without.iter().any(|left_out| left_out == piece)
+    }
+}
+
 impl StepState {
     /// Whether the turn ends now whatever the model asked for: a step said
     /// stop, a call waits for approval, or this was the one call past budget.
@@ -277,6 +322,8 @@ enum Stop {
 /// and usage accounting are the ones the agent's loop applies.
 struct ToolSteps<'a> {
     agent: &'a Agent,
+    /// The pieces left out of this run; see [`WITHOUT_ENV`].
+    without: Vec<String>,
     tracker: Option<&'a TokenTracker>,
     activity: &'a LoopActivityState,
     started: Instant,
@@ -377,7 +424,9 @@ impl Model for AgentModel<'_> {
         }
         match response.stop_reason {
             StopReason::ContentFiltered if steps.task => {}
-            StopReason::MaxTokens => return Err(steps.fail_cut_off(state, response)),
+            StopReason::MaxTokens if steps.has("cut-off") => {
+                return Err(steps.fail_cut_off(state, response));
+            }
             StopReason::ContentFiltered => {
                 tracing::warn!("content filtered by provider safety/moderation after retries");
                 response.tool_calls.clear();

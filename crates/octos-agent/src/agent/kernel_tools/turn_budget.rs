@@ -19,7 +19,8 @@ impl ToolSteps<'_> {
     /// call says nothing.
     pub(super) fn check_budget(&self, state: &mut StepState) -> Result<Option<String>> {
         let agent = self.agent;
-        let Some(stop) = state.turn.check_budget(agent, self.activity) else {
+        let stop = state.turn.check_budget(agent, self.activity);
+        let Some(stop) = stop.filter(|_| self.has("budget")) else {
             return Ok(None);
         };
         let at = state.turn.iteration();
@@ -49,7 +50,7 @@ impl ToolSteps<'_> {
     /// tool result (the session row at `place`), and, once per turn, the
     /// reminder that the iteration cap is near.
     pub(super) fn note_progress(&self, state: &mut StepState, iteration: u32, place: usize) {
-        if self.task {
+        if self.task || !self.has("budget") {
             return;
         }
         let limit = self.agent.config.max_iterations;
