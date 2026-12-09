@@ -12,6 +12,7 @@
 /// their tests pin. `check_url` has a closed error vocabulary, so the
 /// mapping is exact-match with a passthrough for anything unrecognized
 /// (e.g. its non-http(s) scheme refusal, which this module never had).
+#[cfg_attr(not(feature = "browser"), allow(dead_code))]
 fn map_check_url_error(err: &str, host: &str) -> String {
     const PRIVATE: &str = "Requests to private/internal hosts are not allowed";
     if let Some(e) = err.strip_prefix("blocked: DNS resolution failed (fail closed): ") {
@@ -46,6 +47,7 @@ fn map_check_url_error(err: &str, host: &str) -> String {
 /// surface (and their tests pin). Fails closed: DNS lookup failures are treated as blocked (prevents
 /// bypass by causing DNS resolution to fail at check time but succeed at
 /// fetch time).
+#[cfg_attr(not(feature = "browser"), allow(dead_code))]
 pub(crate) async fn check_ssrf(url: &str) -> Option<String> {
     let Ok(parsed) = reqwest::Url::parse(url) else {
         return Some("Invalid URL".to_string());

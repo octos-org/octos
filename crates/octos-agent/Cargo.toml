@@ -97,7 +97,7 @@ tree-sitter-javascript = { workspace = true, optional = true }
 tree-sitter-typescript = { workspace = true, optional = true }
 base64 = { workspace = true }
 portable-pty = { version = "0.9", optional = true }
-chromiumoxide = { workspace = true }
+chromiumoxide = { workspace = true, optional = true }
 pdf-extract = { workspace = true, optional = true }
 tempfile = { workspace = true }
 redb = { workspace = true }
@@ -130,14 +130,11 @@ octos-store.workspace = true
 rustix = { workspace = true }
 
 [features]
-# `browser` is ON by default: it gates the headless-Chrome (CDP) search
-# provider that `web_search` uses as a last-resort fallback (after every HTTP
-# provider yields nothing). The underlying `chromiumoxide` dependency and the
-# `browser` tool itself are always compiled; this feature only toggles the new
-# CDP-backed `web_search` fallback so `--no-default-features` builds keep the
-# pre-existing HTTP-only `web_search` behaviour byte-for-byte. It also lets
-# metasearch engines that render (Google) load in the person's browser
-# (`octos_research::browser`).
+# `browser` is ON by default. It builds the `browser` tool (headless Chrome
+# over CDP, `chromiumoxide`), the Chrome-backed `web_search` fallback used
+# after every HTTP provider yields nothing, and lets metasearch engines that
+# render (Google) load in the person's browser (`octos_research::browser`).
+# Without it there is no `browser` tool and `web_search` is HTTP-only.
 default = ["browser", "mcp", "pdf", "pty"]
 # The MCP client (servers named in a profile or a plugin), `octos mcp login`
 # and the MCP server octos can be. Without it the configuration is still read
@@ -149,7 +146,7 @@ pdf = ["dep:pdf-extract"]
 # `exec_command` with `tty: true`: a real OS terminal (portable-pty). Without
 # it that mode reports that it is not built in.
 pty = ["dep:portable-pty"]
-browser = ["octos-research/browser"]
+browser = ["octos-research/browser", "dep:chromiumoxide"]
 # Results-page engines that need a browser-like client (Google's page for
 # simple phones), as SearXNG does. Not on Windows; building it needs cmake
 # (BoringSSL). Off here: the binary chooses it (octos-cli's `impersonate`,
