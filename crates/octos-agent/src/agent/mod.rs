@@ -9,6 +9,7 @@ pub use budget::result_md_owner_content_is_peer;
 mod compaction;
 mod detection;
 mod dispatch;
+mod episodes;
 mod execution;
 mod kernel_tools;
 mod llm_call;

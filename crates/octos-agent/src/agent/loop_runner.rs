@@ -7,8 +7,7 @@ use std::{collections::HashMap, collections::HashSet};
 
 use eyre::Result;
 use octos_core::{Message, MessageRole, Task, TaskResult, TokenUsage};
-use octos_llm::{ChatConfig, ChatResponse, EmbeddingPriority, StopReason};
-use octos_memory::{Episode, EpisodeOutcome};
+use octos_llm::{ChatConfig, ChatResponse, StopReason};
 use tracing::{Instrument, info, info_span, warn};
 
 use super::activity::{ActivityTrackingReporter, LoopActivityState};
@@ -2435,64 +2434,8 @@ impl Agent {
         (files_modified, files_to_send): (Vec<PathBuf>, Vec<PathBuf>),
     ) -> TaskResult {
         let iteration = turn.iteration();
-        if self.config.save_episodes {
-            let summary = final_response.content.clone().unwrap_or_default();
-            let summary_truncated = octos_core::truncated_utf8(&summary, 500, "...");
-
-            let mut episode = Episode::new(
-                task.id.clone(),
-                self.id.clone(),
-                task.context.working_dir.clone(),
-                summary_truncated.clone(),
-                EpisodeOutcome::Success,
-            );
-            episode.files_modified = files_modified.clone();
-            let ep_id = episode.id.clone();
-            let mirror = octos_memory::record_from_episode(&episode);
-
-            if let Err(e) = self.memory.store(episode).await {
-                warn!(error = %e, "failed to save episode to memory");
-            }
-            if let Some(recall) = &self.recall {
-                if let Err(e) = recall.upsert(vec![mirror], vec![None]) {
-                    warn!(error = %e, "failed to mirror episode into the recall index");
-                }
-            }
-
-            // Fire-and-forget: embed summary and store embedding
-            if let Some(ref embedder) = self.embedder {
-                let embedder = embedder.clone();
-                let memory = self.memory.clone();
-                let recall = self.recall.clone();
-                let summary_text = summary_truncated;
-                let episode_id = ep_id;
-                tokio::spawn(async move {
-                    match embedder
-                        .embed_with_priority(&[&summary_text], EmbeddingPriority::Background)
-                        .await
-                    {
-                        Ok(vecs) => {
-                            if let Some(vec) = vecs.into_iter().next() {
-                                if let Some(recall) = &recall {
-                                    let _ =
-                                        recall.store_vector(&format!("episode:{episode_id}"), &vec);
-                                }
-                                if let Err(e) = memory.store_embedding(&episode_id, vec).await {
-                                    warn!(error = %e, "failed to store embedding");
-                                }
-                            }
-                        }
-                        Err(e) => {
-                            warn!(
-                                error = %e,
-                                episode_id = %episode_id,
-                                "failed to generate embedding for episode"
-                            );
-                        }
-                    }
-                });
-            }
-        }
+        self.save_episode(task, final_response, &files_modified)
+            .await;
 
         self.emit_cost_update(turn, final_response, attributed_cost);
 
