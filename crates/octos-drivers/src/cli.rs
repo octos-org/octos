@@ -19,9 +19,11 @@ pub enum Kind {
     Claude,
     Codex,
     Pi,
+    /// DeepSeek Harness, through its headless profile.
+    Dsh,
 }
 
-pub const NAMES: &str = "claude, codex, pi";
+pub const NAMES: &str = "claude, codex, pi, dsh";
 
 /// Start a session on the program `name`. Nothing runs until the first
 /// message is sent.
@@ -30,6 +32,7 @@ pub fn start(name: &str, start: Start, sink: Sink) -> Result<Box<dyn Session>> {
         "claude" => Kind::Claude,
         "codex" => Kind::Codex,
         "pi" => Kind::Pi,
+        "dsh" => Kind::Dsh,
         other => bail!("unknown driver `{other}`; available: kernel, {NAMES}"),
     };
     let id = start.resume.clone();
@@ -55,6 +58,7 @@ impl Kind {
             Kind::Claude => "claude",
             Kind::Codex => "codex",
             Kind::Pi => "pi",
+            Kind::Dsh => "dsh",
         }
     }
 
@@ -66,17 +70,20 @@ impl Kind {
             Kind::Claude => vec!["-p", "--output-format", "stream-json", "--verbose"],
             Kind::Codex => vec!["exec"],
             Kind::Pi => vec!["-p", "--mode", "json"],
+            Kind::Dsh => vec!["--profile", "headless", "--json"],
         };
         match (self, id) {
             (Kind::Claude, Some(id)) => args.extend(["--resume", id]),
             (Kind::Codex, Some(id)) => args.extend(["resume", id]),
             (Kind::Pi, Some(id)) => args.extend(["--session", id]),
+            (Kind::Dsh, Some(id)) => args.extend(["--session-id", id]),
             (_, None) => {}
         }
         if self == Kind::Codex {
             args.extend(["--json", "--skip-git-repo-check"]);
         }
-        if let Some(model) = &start.model {
+        // dsh takes its model from its own configuration, not per run.
+        if let Some(model) = start.model.as_ref().filter(|_| self != Kind::Dsh) {
             args.extend(["--model", model]);
         }
         let mut args: Vec<String> = args.into_iter().map(String::from).collect();
@@ -121,8 +128,11 @@ impl CliSession {
         let kind = line["type"].as_str().unwrap_or_default();
         let tokens = |value: &Value| value.as_u64().unwrap_or(0);
         match (self.kind, kind) {
-            (Kind::Claude, "system") | (Kind::Pi, "session") | (Kind::Codex, "thread.started") => {
-                let id = ["session_id", "id", "thread_id"].map(|key| line[key].as_str());
+            (Kind::Claude, "system")
+            | (Kind::Pi | Kind::Dsh, "session")
+            | (Kind::Codex, "thread.started") => {
+                let id =
+                    ["session_id", "sessionId", "id", "thread_id"].map(|key| line[key].as_str());
                 if let Some(id) = id.into_iter().flatten().next() {
                     self.id = Some(id.to_string());
                 }
@@ -204,6 +214,23 @@ impl CliSession {
                 output: result_text(&line["result"]["content"]),
                 is_error: line["isError"].as_bool().unwrap_or(false),
             }),
+            (Kind::Dsh, "text") => emit(Event::Text(text(&line["text"]))),
+            (Kind::Dsh, "thinking") => emit(Event::Reasoning(text(&line["text"]))),
+            (Kind::Dsh, "tool_call") => emit(Event::ToolStart {
+                name: text(&line["tool"]),
+                input: line["input"].clone(),
+            }),
+            (Kind::Dsh, "tool_result") => emit(Event::ToolEnd {
+                output: result_text(&line["result"]),
+                is_error: line["status"] == "error",
+            }),
+            // Usage comes with the end of each step, when the step has it.
+            (Kind::Dsh, "status") => {
+                answer.reply.input_tokens += tokens(&line["usage"]["inputTokens"]);
+                answer.reply.output_tokens += tokens(&line["usage"]["outputTokens"]);
+            }
+            (Kind::Dsh, "error") => answer.failed = Some(text(&line["message"])),
+            (Kind::Dsh, "final") => answer.reply.text = text(&line["text"]),
             _ => {}
         }
     }

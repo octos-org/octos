@@ -42,7 +42,7 @@ struct Args {
     #[arg(long)]
     api_key_env: Option<String>,
     /// What runs the session: `kernel`, the loop in this process, or an
-    /// external agent program, one of claude, codex, pi. An external program
+    /// external agent program, one of claude, codex, pi, dsh. An external program
     /// uses its own model, tools and login; of the options here only
     /// --model, --resume, --driver-arg, --json and --message apply to it.
     #[arg(long, default_value = "kernel")]
