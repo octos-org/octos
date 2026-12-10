@@ -17,7 +17,7 @@ pub(crate) fn eligible<'a>(
     servers: &'a [McpServerConfig],
     id: &str,
 ) -> Option<&'a McpServerConfig> {
-    if !octos_agent::mcp::unique_chat_connector_ids(servers).contains(id) {
+    if !octos_agent::mcp_config::unique_chat_connector_ids(servers).contains(id) {
         return None;
     }
     servers

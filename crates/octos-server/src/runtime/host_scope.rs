@@ -29,6 +29,7 @@ pub fn active() -> bool {
 /// SearXNG is explicitly allowed by Octos to point at a private network. A
 /// room member can choose the search query, so a shared host must not expose
 /// that owner-configured endpoint as an arbitrary local-network query proxy.
+#[cfg_attr(not(feature = "web"), allow(dead_code))]
 pub(crate) fn restrict_search_provider_keys(keys: &mut std::collections::HashMap<String, String>) {
     keys.remove("searxng");
 }

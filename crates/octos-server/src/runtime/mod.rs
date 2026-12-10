@@ -63,6 +63,7 @@ pub mod launch;
 #[cfg(feature = "api")]
 pub mod local_oup;
 pub mod memory_namespace;
+pub mod optional;
 pub mod profile;
 pub mod profile_env;
 pub mod profile_registry;

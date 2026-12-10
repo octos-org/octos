@@ -29,8 +29,10 @@ use octos_agent::tools::policy::ToolPolicy;
 use octos_agent::tools::write_grant::{WriteGrantViolationSink, WritePathGrant};
 use octos_agent::tools::{
     CargoFetchTool, EditFileTool, GlobTool, GrepTool, ListDirTool, ReadFileTool, ShellTool,
-    ToolRegistry, WebFetchTool, WebSearchTool, WriteFileTool,
+    ToolRegistry, WriteFileTool,
 };
+#[cfg(feature = "web")]
+use octos_agent::tools::{WebFetchTool, WebSearchTool};
 use octos_fleet::WorkerGrant;
 
 use crate::escalate::{EscalateTool, EscalationSlot};
@@ -220,6 +222,7 @@ pub(crate) fn build_fleet_worker_registry(
             // per-host allowlist (`Hosts` → the list; `Full` → unrestricted, the
             // private-IP block still applies). These tools are the ONLY network
             // paths under `Hosts` (the shell has no raw egress there).
+            #[cfg(feature = "web")]
             "web_fetch" => {
                 let mut tool = WebFetchTool::new();
                 if let Some(hosts) = grant.network.web_allowlist() {
@@ -232,6 +235,7 @@ pub(crate) fn build_fleet_worker_registry(
             // granted) but not itself host-allowlist-filtered in v1 — content
             // retrieval remains allowlist-bound via `web_fetch` (documented v1
             // limitation).
+            #[cfg(feature = "web")]
             "web_search" => r.register(WebSearchTool::new()),
             other => {
                 return Err(eyre!(
