@@ -952,6 +952,7 @@ pub(super) fn appui_compaction_summary(
     llm_provider: &Arc<dyn octos_llm::LlmProvider>,
     frame: &crate::context_manager::PromptFrame,
     budget_tokens: u32,
+    cancel: Option<&tokio_util::sync::CancellationToken>,
 ) -> (String, octos_llm::TokenUsage) {
     let (summary, usage) = octos_agent::compaction::llm_compaction_summary_with_budget(
         llm_provider,
@@ -960,6 +961,7 @@ pub(super) fn appui_compaction_summary(
         std::time::Duration::from_secs(
             octos_agent::compaction::DEFAULT_LLM_COMPACTION_TIMEOUT_SECS,
         ),
+        cancel,
     );
     if let Some(summary) = summary {
         return (summary, usage);
@@ -1048,7 +1050,7 @@ pub(super) fn appui_compact_context_if_over_threshold(
         return lifecycle_notifications;
     }
     let summary = if llm_compaction_enabled {
-        appui_compaction_summary(llm_provider, &summary_messages, summary_budget).0
+        appui_compaction_summary(llm_provider, &summary_messages, summary_budget, None).0
     } else {
         summary_messages.compact_summary(summary_budget)
     };
@@ -1410,7 +1412,7 @@ pub(super) fn appui_force_compact_context(
         return Ok((lifecycle_notifications, result));
     }
     let summary = if llm_compaction_enabled {
-        appui_compaction_summary(llm_provider, &summary_messages, summary_budget).0
+        appui_compaction_summary(llm_provider, &summary_messages, summary_budget, None).0
     } else {
         summary_messages.compact_summary(summary_budget)
     };
@@ -2013,8 +2015,12 @@ impl PromptContextManager for AppUiPromptContextBridge {
             } else {
                 let summary = match &self.llm_compaction_provider {
                     Some(provider) => {
-                        let (summary, usage) =
-                            appui_compaction_summary(provider, &summary_messages, summary_budget);
+                        let (summary, usage) = appui_compaction_summary(
+                            provider,
+                            &summary_messages,
+                            summary_budget,
+                            request.cancel.as_ref(),
+                        );
                         octos_agent::compaction::add_token_usage(
                             &mut self
                                 .compaction_usage

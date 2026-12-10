@@ -24,6 +24,7 @@ use std::time::Duration;
 use octos_core::{Message, MessageRole};
 use octos_llm::context::{estimate_message_tokens, estimate_tokens};
 use octos_llm::{ChatConfig, LlmProvider, TokenUsage};
+use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
 use crate::prompt_context::{
@@ -753,12 +754,14 @@ fn files_section(messages: &[Message]) -> String {
 /// call's token usage (also when the reply is empty). The summary is `None`
 /// (caller falls back to the extractive summary) on error, timeout, empty
 /// output, or off a multi-threaded runtime, where `block_in_place` is not
-/// hang-safe.
+/// hang-safe. With `cancel`, the call is also given up as soon as the token
+/// is cancelled, instead of holding the turn until the reply or the timeout.
 pub fn llm_compaction_summary_with_budget(
     provider: &Arc<dyn LlmProvider>,
     messages: &[Message],
     budget_tokens: u32,
     timeout: Duration,
+    cancel: Option<&CancellationToken>,
 ) -> (Option<String>, TokenUsage) {
     if messages.is_empty() {
         return (None, TokenUsage::default());
@@ -780,11 +783,18 @@ pub fn llm_compaction_summary_with_budget(
     // consumes output tokens before any handoff text is produced.
     let config = compaction_chat_config(provider.max_output_tokens(), budget_tokens);
     let response = tokio::task::block_in_place(|| {
-        handle.block_on(tokio::time::timeout(
-            timeout,
-            provider.chat(&request, &[], &config),
-        ))
+        handle.block_on(async {
+            let call = tokio::time::timeout(timeout, provider.chat(&request, &[], &config));
+            match cancel {
+                Some(cancel) => cancel.run_until_cancelled(call).await,
+                None => Some(call.await),
+            }
+        })
     });
+    let Some(response) = response else {
+        debug!("llm compaction summary given up: the turn was cancelled");
+        return (None, TokenUsage::default());
+    };
     let response = match response {
         Ok(Ok(response)) => response,
         Ok(Err(error)) => {
@@ -1106,6 +1116,8 @@ pub(crate) struct LocalPromptContext<'a> {
     /// Receives each produced summary (saved as an episode) and the summary
     /// calls' usage (counted in the turn).
     pub(crate) summary_out: &'a Mutex<CompactionOutput>,
+    /// Gives up a summary call in flight when cancelled.
+    pub(crate) cancel: Option<&'a CancellationToken>,
 }
 
 impl LocalPromptContext<'_> {
@@ -1130,6 +1142,7 @@ impl LocalPromptContext<'_> {
                     old,
                     SUMMARY_BUDGET_TOKENS,
                     Duration::from_secs(DEFAULT_LLM_COMPACTION_TIMEOUT_SECS),
+                    self.cancel,
                 );
                 add_token_usage(&mut self.output().usage, &usage);
                 summary
