@@ -42,12 +42,21 @@ pub struct GatewayPromptParts {
     /// Only the bundled base may be projected by tool availability. Operator
     /// prompts and appended workspace/persona/skill instructions stay verbatim.
     pub uses_bundled_base: bool,
+    /// The session answers one message and exits (`octos chat -m`). The base
+    /// then carries the rules of the tools handed to the model, not of every
+    /// tool it could reach through discovery.
+    pub one_shot: bool,
 }
 
 impl GatewayPromptParts {
     /// Project once when constructing the session, after tool policy is bound.
     /// Never rebuild this prefix per model request or based on recent tool use.
     pub fn pre_memory_for_registry(&self, registry: &octos_agent::ToolRegistry) -> String {
+        if self.one_shot {
+            let direct = registry.specs();
+            return self
+                .project_available_rules(|name| direct.iter().any(|tool| tool.name == name));
+        }
         self.project_available_rules(|name| registry.is_tool_model_reachable(name))
     }
 
@@ -263,6 +272,7 @@ pub async fn build_system_prompt(
         pre_memory,
         post_memory: prompt,
         uses_bundled_base: base.is_none() && runtime == compiled,
+        one_shot: false,
     }
 }
 

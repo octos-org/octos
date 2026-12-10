@@ -25,6 +25,8 @@ pub struct LocalOupOptions {
     pub provider: Option<Arc<dyn LlmProvider>>,
     pub tool_profile: Option<ProfileDefinition>,
     pub save_episodes: bool,
+    /// One message, then exit: see `GatewayPromptParts::one_shot`.
+    pub one_shot: bool,
 }
 
 pub async fn bootstrap(options: LocalOupOptions) -> Result<Arc<AppState>> {
@@ -58,6 +60,7 @@ async fn bootstrap_with_profile_root(
             provider: options.provider,
             tool_profile: options.tool_profile,
             save_episodes: options.save_episodes,
+            one_shot: options.one_shot,
         },
         profile_data_dir,
         ephemeral,

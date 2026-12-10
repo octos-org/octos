@@ -84,6 +84,7 @@ where
         provider: Some(provider),
         tool_profile: None,
         save_episodes: false,
+        one_shot: false,
     })
     .await?;
     crate::api::ui_protocol_transport::embedded_stdio_connection_with_io(

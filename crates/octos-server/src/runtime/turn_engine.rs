@@ -473,6 +473,8 @@ pub struct LocalProfileBootstrapOptions {
     pub provider: Option<Arc<dyn LlmProvider>>,
     pub tool_profile: Option<ProfileDefinition>,
     pub save_episodes: bool,
+    /// One message, then exit: see `GatewayPromptParts::one_shot`.
+    pub one_shot: bool,
 }
 
 /// Metadata for an ambient-config invocation. The resolved Config remains
@@ -537,6 +539,7 @@ pub async fn bootstrap_local_profile_runtime(
         let runtime = Arc::get_mut(&mut runtime)
             .ok_or_else(|| eyre::eyre!("local profile published before tool policy binding"))?;
         runtime.session_store_root = ephemeral.then(|| options.data_dir.clone());
+        runtime.prompt_parts.one_shot = options.one_shot;
         runtime.session_defaults = Some(AgentConfig {
             max_iterations: super::turn_policy::max_iterations(
                 runtime.max_iterations,

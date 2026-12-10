@@ -64,7 +64,7 @@ async fn make_m11e_profile_with_llm(
         prompt_parts: octos_services::runtime_prompts::GatewayPromptParts {
             uses_bundled_base: false,
             pre_memory: "test-system-prompt".to_string(),
-            post_memory: String::new(),
+            ..Default::default()
         },
         memory,
         memory_store,
