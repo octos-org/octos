@@ -130,6 +130,8 @@ impl<'a> Agent<'a> {
                     self.emit(Event::Compacted {
                         tokens_before: compacted.tokens_before,
                         tokens_after: compacted.tokens_after,
+                        replaced: compacted.replaced,
+                        summary: compacted.summary,
                     });
                 }
 

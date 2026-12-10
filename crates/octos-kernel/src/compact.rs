@@ -43,6 +43,8 @@ impl Default for Compaction {
 pub(crate) struct Compacted {
     pub tokens_before: u32,
     pub tokens_after: u32,
+    pub replaced: usize,
+    pub summary: Message,
     pub usage: TokenUsage,
 }
 
@@ -111,13 +113,13 @@ impl Compaction {
                 "compaction failed: the model returned an empty summary"
             ));
         }
-        session.splice(
-            head..cut,
-            [Message::user(format!("{SUMMARY_PREFIX}{}", summary.trim()))],
-        );
+        let summary = Message::user(format!("{SUMMARY_PREFIX}{}", summary.trim()));
+        session.splice(head..cut, [summary.clone()]);
         Ok(Some(Compacted {
             tokens_before,
             tokens_after: model.estimate_tokens(session, tools),
+            replaced: cut - head,
+            summary,
             usage,
         }))
     }

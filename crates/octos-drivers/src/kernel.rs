@@ -41,6 +41,7 @@ impl Hook for Forward {
             Loop::Compacted {
                 tokens_before,
                 tokens_after,
+                ..
             } => Event::Notice(format!(
                 "context summarised: {tokens_before} -> {tokens_after} tokens"
             )),

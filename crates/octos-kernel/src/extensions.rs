@@ -127,15 +127,24 @@ impl Hook for Turns {
 }
 
 /// Appends every message of the session to a file, one JSON object a line.
+/// A compaction adds a line `{"compacted": {"replaced": N, "summary": message}}`,
+/// so the file still tells what the session holds: drop the N messages after
+/// the system messages and put the summary there.
 struct Save(std::sync::Mutex<std::fs::File>);
 
 impl Hook for Save {
     fn on_event(&self, event: &Event) {
-        let Event::Message(message) = event else {
-            return;
+        let line = match event {
+            Event::Message(message) => serde_json::to_string(message),
+            Event::Compacted {
+                replaced, summary, ..
+            } => serde_json::to_string(&serde_json::json!({
+                "compacted": { "replaced": replaced, "summary": summary },
+            })),
+            _ => return,
         };
         let mut file = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        if let Ok(line) = serde_json::to_string(message) {
+        if let Ok(line) = line {
             let _ = writeln!(file, "{line}");
         }
     }

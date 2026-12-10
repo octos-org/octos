@@ -119,9 +119,15 @@ pub enum Event {
         call_id: String,
         output: ToolOutput,
     },
+    /// The older part of the session was replaced by a summary. This is the
+    /// only time the session changes other than by appending, so whoever
+    /// stores the session needs it: the first `replaced` messages after the
+    /// system messages are gone and `summary` stands in their place.
     Compacted {
         tokens_before: u32,
         tokens_after: u32,
+        replaced: usize,
+        summary: Message,
     },
     TurnEnd,
 }
