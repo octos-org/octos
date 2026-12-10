@@ -1078,172 +1078,29 @@ pub(super) async fn run_standalone_turn(
     // used to be concatenated into the first System message below, which
     // invalidated the entire provider KV prefix whenever a peer completed, a
     // monitor fired, or a goal token counter advanced.
-    let mut stable_system_prompt = append_workspace_root_hint(
+    let stable_system_prompt = turn_prompt::stable_system_prompt(
+        &state,
+        &session_runtime,
+        &tool_registry,
         system_prompt_base.clone(),
-        workspace_root.as_deref().filter(|_| app_context_allowed),
+        &workspace_root,
+        app_context_allowed,
+        chat_turn,
+        skill_entry_hint,
     );
-    if chat_turn {
-        let can_deliver_docx = can_deliver_chat_docx(
-            session_runtime.permissions.file_access.allows_write(),
-            |name| tool_registry.is_tool_model_reachable(name),
-        );
-        append_chat_delivery_guidance(&mut stable_system_prompt, can_deliver_docx);
+    turn_prompt::TailContext {
+        ws: &ws,
+        state: &state,
+        session_runtime: &session_runtime,
+        session_id: &session_id,
+        turn_id: &turn_id,
+        is_steer_continuation_turn,
+        steer_line_to_consume: &steer_line_to_consume,
+        volatile_memory_context,
+        llm_provider: &llm_provider,
+        context_manager: &context_manager,
     }
-    #[cfg(unix)]
-    if app_context_allowed {
-        session_instructions::append_to_prompt(&mut stable_system_prompt, &state, &session_runtime);
-    }
-    stable_system_prompt.push_str("\n\n");
-    stable_system_prompt.push_str(OUP_GOAL_LIFECYCLE_INSTRUCTION);
-    if let Some(hint) = skill_entry_hint {
-        stable_system_prompt.push_str("\n\n");
-        stable_system_prompt.push_str(hint);
-    }
-    if session_runtime.chat_root.is_some() {
-        stable_system_prompt.push_str(
-            "\n\nFor a download, honor the requested file format. Use send_file on the finished \
-             artifact and confirm delivery only after it succeeds. If a table request is ambiguous, \
-             provide a file or ask whether the user wants a workbook. A script or inline table \
-             does not fulfill a workbook request. This Chat has no verified PDF renderer. For PDF, \
-             explain the limitation and ask before creating anything in a different format.",
-        );
-        if !session_runtime.permissions.file_access.allows_write() {
-            stable_system_prompt.push_str(
-                " This Chat is read-only. If the request needs a new file, immediately explain \
-                 that generation is unavailable. Keep the current permissions and ask whether \
-                 the user wants an inline result. Do not search for another writer.",
-            );
-        } else if tool_registry.get_tool("create_office_file").is_some() {
-            stable_system_prompt.push_str(
-                " Use create_office_file for native Excel (.xlsx), Word (.docx), and PowerPoint \
-                 (.pptx). Use numeric cells and formula objects for calculated values.",
-            );
-        } else {
-            stable_system_prompt.push_str(
-                " Native Office generation is unavailable in this Chat. Explain this up front \
-                 and ask before offering an alternative. Do not probe for another generator.",
-            );
-        }
-    }
-
-    // Only the dedicated steer continuation consumes its sidecar receipt.
-    // Keep this bookkeeping out of the stable system prompt/cache prefix.
-    if is_steer_continuation_turn {
-        let receipt: Vec<u64> = match &steer_line_to_consume {
-            Some((ts, text)) => crate::autonomy::monitor_runtime::consume_reviewer_line(
-                &session_runtime.profile.data_dir,
-                &session_id.to_string(),
-                ts,
-                text,
-            )
-            .into_iter()
-            .collect(),
-            None => crate::autonomy::monitor_runtime::read_and_clear_reviewer_notes(
-                &session_runtime.profile.data_dir,
-                &session_id.to_string(),
-            )
-            .map(|notes| notes.enqueued_at_secs)
-            .unwrap_or_default(),
-        };
-        let session_str = session_id.to_string();
-        for ts in receipt {
-            crate::obs_events::append_obs_event(
-                &session_runtime.profile.data_dir,
-                &crate::obs_events::ObsEvent::new(
-                    "steer_consumed",
-                    &format!("steer enqueued_at={ts} consumed by turn {}", turn_id.0),
-                )
-                .session(Some(&session_str)),
-            );
-        }
-    }
-
-    let mut tail_context_events: Vec<TailContextEvent> = peer_turn_start_notes(
-        &session_runtime.profile.data_dir.join("peers"),
-        &session_id,
-        ws.is_external(),
-    )
-    .into_iter()
-    .map(Into::into)
-    .collect();
-    if !ws.is_external() {
-        if let Ok(team) = state.ui_protocol.workspace_teams.get(
-            &session_runtime.profile.data_dir,
-            &session_runtime.workspace_root,
-            &session_id,
-        ) {
-            tail_context_events.push(TailContextEvent {
-                kind: ContextEventKind::PeerResultsReady,
-                label: "workspace-peer-team",
-                content: team.index(&session_id),
-                snapshot_is_empty: Some(
-                    team.members
-                        .iter()
-                        .all(|member| member.session_id == session_id),
-                ),
-            });
-        }
-    }
-    if let Some(notes) = read_and_clear_goal_progress_notes(
-        &session_runtime.profile.data_dir,
-        &session_id.to_string(),
-    ) {
-        tail_context_events.push((ContextEventKind::GoalProgress, "goal-progress", notes).into());
-    }
-    if let Some(notes) = crate::autonomy::monitor_runtime::read_and_clear_monitor_notes(
-        &session_runtime.profile.data_dir,
-        &session_id.to_string(),
-    ) {
-        tail_context_events.push((ContextEventKind::MonitorEvent, "monitor-events", notes).into());
-    }
-    tail_context_events.push(TailContextEvent {
-        kind: ContextEventKind::MemoryUpdate,
-        label: "memory-snapshot",
-        snapshot_is_empty: Some(volatile_memory_context.is_empty()),
-        content: if volatile_memory_context.is_empty() {
-            "No injected memory is currently available.".to_owned()
-        } else {
-            volatile_memory_context
-        },
-    });
-    let active_goal_snapshot = default_agent_orchestrator()
-        .model_goal_snapshot(&session_id, &session_runtime.profile.profile_id);
-    let goal_snapshot_context = if active_goal_snapshot["status"] == "active" {
-        let objective = active_goal_snapshot["objective"]
-            .as_str()
-            .unwrap_or_default();
-        let mut clipped: String = objective.chars().take(300).collect();
-        if clipped.chars().count() < objective.chars().count() {
-            clipped.push('…');
-        }
-        serde_json::json!({
-            "status": "active",
-            "goal_id": active_goal_snapshot["goal_id"],
-            "objective": clipped,
-            "tokens_used": active_goal_snapshot["tokens_used"],
-            "token_budget": active_goal_snapshot["token_budget"],
-            "tokens_remaining": active_goal_snapshot["tokens_remaining"],
-            "time_used_seconds": active_goal_snapshot["time_used_seconds"],
-            "continuations_used": active_goal_snapshot["continuations_used"],
-        })
-    } else {
-        serde_json::json!({ "status": "none" })
-    };
-    tail_context_events.push(TailContextEvent {
-        kind: ContextEventKind::GoalSnapshot,
-        label: "session-goal-snapshot",
-        content: goal_snapshot_context.to_string(),
-        snapshot_is_empty: Some(active_goal_snapshot["status"] != "active"),
-    });
-    appui_append_tail_context_events(
-        state.server_runtime(),
-        &session_runtime.sessions_root,
-        &session_id,
-        &llm_provider,
-        &context_manager,
-        &mut history,
-        tail_context_events,
-    );
+    .append(&mut history);
     // UPCR-2026-034, the parallel person context with shared history: the
     // other lane's recent turns, read-only, on THIS turn's prompts only. The
     // prompt bridge below adds it after the context manager projected each

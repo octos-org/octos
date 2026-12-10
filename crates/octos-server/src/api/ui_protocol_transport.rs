@@ -308,6 +308,8 @@ mod turn_goal;
 mod turn_helpers;
 #[path = "oup/turn_interrupt.rs"]
 mod turn_interrupt;
+#[path = "oup/turn_prompt.rs"]
+mod turn_prompt;
 #[path = "oup/turn_review.rs"]
 mod turn_review;
 #[path = "oup/turn_roster.rs"]
