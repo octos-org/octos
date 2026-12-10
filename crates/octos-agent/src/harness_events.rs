@@ -247,6 +247,7 @@ pub(crate) fn write_event_line_to_sink(
     append_line_atomic(&path, line)
 }
 
+#[cfg_attr(not(feature = "web"), allow(dead_code))]
 pub(crate) fn emit_registered_progress_event(
     raw_sink: impl AsRef<str>,
     workflow: Option<&str>,

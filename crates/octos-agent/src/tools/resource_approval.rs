@@ -39,6 +39,7 @@ impl Approval {
         Ok(file)
     }
 
+    #[cfg_attr(not(feature = "web"), allow(dead_code))]
     pub fn check_url(&self, url: &url::Url) -> Result<()> {
         self.check(&domain(url)?)
     }
@@ -260,7 +261,7 @@ pub(super) async fn authorize<'a>(
         "call does not belong to this workspace"
     );
     let (native, operation, selector, label, file): (&dyn Tool, _, _, _, _) =
-        if let Some(fetch) = tool.as_any().downcast_ref::<super::WebFetchTool>() {
+        if let Some(fetch) = super::as_web_fetch(tool) {
             ensure!(
                 args.get("requests").is_none(),
                 "managed fetch requires a single URL"

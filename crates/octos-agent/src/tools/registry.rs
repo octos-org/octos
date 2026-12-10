@@ -23,9 +23,11 @@ use super::{
     GrepTool, ImageGenerationTool, ListDirTool, ReadFileTool, RequestUserInputTool,
     ResumeAgentTool, SendInputTool, ShellTool, SpawnAgentTool, Tool, ToolCatalogEntry,
     ToolConfigStore, ToolResult, ToolSearchTool, ToolSuggestTool, UpdatePlanTool, ViewImageTool,
-    WaitAgentTool, WatchExternalJobTool, WebFetchTool, WebSearchTool, WorkspaceDiffTool,
-    WorkspaceLogTool, WorkspaceShowTool, WriteFileTool, WriteStdinTool,
+    WaitAgentTool, WatchExternalJobTool, WorkspaceDiffTool, WorkspaceLogTool, WorkspaceShowTool,
+    WriteFileTool, WriteStdinTool,
 };
+#[cfg(feature = "web")]
+use super::{WebFetchTool, WebSearchTool};
 use crate::sandbox::{NoSandbox, Sandbox};
 
 pub(crate) fn policy_equivalent_tool_names(name: &str) -> Vec<&str> {
@@ -1028,7 +1030,7 @@ impl ToolRegistry {
                     self.origin(t.name()) == Some(ToolOrigin::Builtin)
                         && (t.as_any().is::<ReadFileTool>()
                             || t.as_any().is::<WriteFileTool>()
-                            || t.as_any().is::<WebFetchTool>())
+                            || super::as_web_fetch(t.as_ref()).is_some())
                 } else {
                     self.dispatch_surface_includes(t.name())
                 }
@@ -1918,7 +1920,9 @@ impl ToolRegistry {
         registry.register(ResumeAgentTool);
         registry.register(WaitAgentTool);
         registry.register(CloseAgentTool);
+        #[cfg(feature = "web")]
         registry.register(WebSearchTool::new());
+        #[cfg(feature = "web")]
         registry.register(WebFetchTool::new());
         #[cfg(feature = "browser")]
         registry.register(BrowserTool::new());
@@ -2150,9 +2154,11 @@ impl ToolRegistry {
     /// Tools already registered by `with_builtins_and_sandbox()` are replaced
     /// with config-aware instances. Also registers the `configure_tool` tool.
     pub fn inject_tool_config(&mut self, config: Arc<ToolConfigStore>) {
+        #[cfg(feature = "web")]
         if self.tools.contains_key("web_search") {
             self.register(WebSearchTool::new().with_config(config.clone()));
         }
+        #[cfg(feature = "web")]
         if self.tools.contains_key("web_fetch") {
             self.register(WebFetchTool::new().with_config(config.clone()));
         }
