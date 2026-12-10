@@ -1963,7 +1963,7 @@ pub(super) async fn handle_session_files_read(
 ) {
     match crate::api::handlers::session_file_read(state, headers, identity, params).await {
         Ok(result) => {
-            let _ = send_rpc_result(ws, id, serde_json::to_value(result).unwrap_or_default());
+            let _ = send_rpc_result(ws, id, json!(result));
         }
         Err(error) => {
             let _ = send_rpc_error(ws, Some(id), error);
@@ -2150,7 +2150,7 @@ pub(super) async fn handle_session_messages_page(
                 ws,
                 id,
                 method,
-                json!({"messages": serde_json::to_value(&messages).unwrap_or_else(|_| json!([])),
+                json!({"messages": messages,
                     "has_more": len == limit, "next_offset": offset.saturating_add(len)}),
             );
             return;
@@ -2805,10 +2805,7 @@ pub(super) async fn handle_memory_search(
             return;
         }
     };
-    let hits: Vec<Value> = hits
-        .iter()
-        .filter_map(|hit| serde_json::to_value(hit).ok())
-        .collect();
+    let hits: Vec<Value> = hits.iter().map(|hit| json!(hit)).collect();
     send_aux_rpc_result(ws, id, method, json!({ "hits": hits }));
 }
 

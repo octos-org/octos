@@ -335,10 +335,7 @@ fn validate_schema(schema: &serde_json::Value) -> bool {
     if depth(schema, 0) > MAX_SCHEMA_DEPTH {
         return false;
     }
-    serde_json::to_string(schema)
-        .map(|s| s.len())
-        .unwrap_or(MAX_SCHEMA_SIZE + 1)
-        <= MAX_SCHEMA_SIZE
+    schema.to_string().len() <= MAX_SCHEMA_SIZE
 }
 
 /// Public live status for one configured MCP connector.

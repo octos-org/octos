@@ -386,7 +386,7 @@ impl Tool for HostRoutedTool {
 
     async fn execute_with_context(&self, ctx: &ToolContext, args: &Value) -> Result<ToolResult> {
         let started = Instant::now();
-        let args_text = serde_json::to_string(args).unwrap_or_default();
+        let args_text = args.to_string();
         let args_bytes = args_text.len();
         if args_bytes > HOST_TOOL_MAX_ARGS_BYTES {
             return Ok(self.refuse(
@@ -487,7 +487,7 @@ impl Tool for HostRoutedTool {
                 };
                 return Ok(self.refuse(ctx, started, args_bytes, decision, message));
             };
-            let pretty = serde_json::to_string_pretty(args).unwrap_or(args_text.clone());
+            let pretty = format!("{args:#}");
             let warning = if unknown_before {
                 "The same call with these exact arguments ran before and its outcome is \
                  UNKNOWN: the app may already have done it. Approve only if it should run \
@@ -582,7 +582,7 @@ impl Tool for HostRoutedTool {
         }
         let (result, outcome_label, result_bytes) = match outcome {
             HostToolCallOutcome::Ok(data) => {
-                let output = serde_json::to_string(&data).unwrap_or_default();
+                let output = data.to_string();
                 let bytes = output.len();
                 (
                     ToolResult {

@@ -218,10 +218,7 @@ impl Tool for DeepSearchTool {
             "count": count
         });
         for (key, value) in [
-            (
-                "lang",
-                serde_json::to_value(&input.lang).unwrap_or_default(),
-            ),
+            ("lang", serde_json::json!(input.lang)),
             ("region", serde_json::json!(input.region)),
             ("since", serde_json::json!(input.since)),
             ("category", serde_json::json!(input.category)),
@@ -394,7 +391,7 @@ impl Tool for DeepSearchTool {
         doc.items = items;
         doc.skipped = skipped;
         doc.items_file = Some(items_path.display().to_string());
-        let items_json = serde_json::to_string_pretty(&doc).unwrap_or_else(|_| "{}".into());
+        let items_json = serde_json::to_string_pretty(&doc)?;
         write_research_artifact(&items_path, &items_json, "structured items").await?;
 
         output.push_str(&format!(

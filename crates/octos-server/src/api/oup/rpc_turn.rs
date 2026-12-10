@@ -2536,20 +2536,12 @@ pub(super) async fn handle_turn_interrupt(
 }
 
 /// Serialize a typed `TurnInterruptResult` and dispatch via `send_rpc_result`.
-///
-/// Falls back to a hand-built minimal result if serialization fails. The
-/// fallback path should be unreachable in practice — `TurnInterruptResult`
-/// has no field that can fail to serialize — but keeping the call infallible
-/// on the wire avoids leaving the caller without a response on a defensive
-/// path.
 pub(super) fn send_typed_interrupt_result(
     ws: &WsConnection,
     id: String,
     result: TurnInterruptResult,
 ) -> Result<(), SendError> {
-    let value = serde_json::to_value(&result)
-        .unwrap_or_else(|_| json!({ "interrupted": result.interrupted }));
-    send_rpc_result(ws, id, value)
+    send_rpc_result(ws, id, json!(result))
 }
 
 #[derive(Debug)]

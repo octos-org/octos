@@ -528,10 +528,7 @@ impl ToolRegistry {
             "read_with": "read_task_output",
             "read_modes": ["head", "tail", "grep", "line_range", "file"],
         });
-        // serde_json::to_string never fails on a json!{} value built from
-        // owned strings + arrays, but fall back to lossy stringification
-        // just in case.
-        serde_json::to_string(&payload).unwrap_or_else(|_| payload.to_string())
+        payload.to_string()
     }
 
     /// Set the output directory hint included in spawn_only tool messages.

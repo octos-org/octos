@@ -1883,7 +1883,7 @@ impl SpawnAgentTool {
         }
         if let Some(template) = role_template {
             meta["role"] = json!(template.name);
-            meta["role_summary"] = serde_json::to_value(template.summary()).unwrap_or(Value::Null);
+            meta["role_summary"] = json!(template.summary());
         }
         Ok(ToolResult {
             output: payload.to_string(),

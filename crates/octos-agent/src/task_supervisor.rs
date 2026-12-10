@@ -3378,14 +3378,7 @@ impl TaskSupervisor {
             // Ack already recorded — mark emitted atomically and
             // release the mutex before invoking the callback (which
             // may take its own locks).
-            if !guard.mark_emitted(&task.id) {
-                // mark_emitted returns false when another path won
-                // the race; this is technically reachable only when
-                // the idempotency check above and mark_emitted disagree
-                // (impossible while we hold the lock), but the
-                // defensive return is cheap.
-                return;
-            }
+            guard.mark_emitted(&task.id);
             drop(guard);
             self.invoke_failure_callback(&signal);
         } else {
