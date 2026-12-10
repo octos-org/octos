@@ -101,6 +101,9 @@ impl GatewayPromptParts {
                 .any(|name| available(name)),
                 "Scheduled Tasks (Cron)" => available("cron"),
                 "Other Rules" => available("message") || available("save_memory"),
+                // About a conversation that goes on: a later message, a
+                // queued message, a request to stop.
+                "Conversational Follow-ups" | "Queue Behavior" | "Cancellation" => !self.one_shot,
                 _ => true, // Keep core rules and future sections by default.
             };
             if keep {
