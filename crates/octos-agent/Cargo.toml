@@ -76,10 +76,10 @@ webbrowser = { version = "1", optional = true }
 keyring = { workspace = true, optional = true }
 # `serde`: `cargo_fetch` serializes a URL; say so here, not by way of rmcp.
 url = { workspace = true, features = ["serde"] }
-htmd = { workspace = true }
-octos-research = { workspace = true, features = ["http"] }
-html5ever = { workspace = true }
-markup5ever_rcdom = { workspace = true }
+htmd = { workspace = true, optional = true }
+octos-research = { path = "../octos-research", default-features = false, features = ["fetch"] }
+html5ever = { workspace = true, optional = true }
+markup5ever_rcdom = { workspace = true, optional = true }
 dirs = { workspace = true }
 sha2 = { workspace = true }
 semver = { workspace = true }
@@ -135,7 +135,11 @@ rustix = { workspace = true }
 # after every HTTP provider yields nothing, and lets metasearch engines that
 # render (Google) load in the person's browser (`octos_research::browser`).
 # Without it there is no `browser` tool and `web_search` is HTTP-only.
-default = ["browser", "mcp", "pdf", "pty"]
+default = ["browser", "mcp", "pdf", "pty", "web"]
+# web_search, web_fetch, deep_search and synthesize_research, with the search
+# engines and HTML handling they need. Fetching for other tools (SSRF checks,
+# pinned GET) stays in every build.
+web = ["octos-research/extract", "octos-research/http", "dep:htmd", "dep:html5ever", "dep:markup5ever_rcdom"]
 # The MCP client (servers named in a profile or a plugin), `octos mcp login`
 # and the MCP server octos can be. Without it the configuration is still read
 # and kept, and no server is contacted.

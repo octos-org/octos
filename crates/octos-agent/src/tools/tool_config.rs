@@ -307,6 +307,7 @@ impl ToolConfigStore {
     // --- Typed helpers ---
 
     /// Get a string setting.
+    #[cfg_attr(not(feature = "web"), allow(dead_code))]
     pub(crate) async fn get_str(&self, tool: &str, key: &str) -> Option<String> {
         self.get(tool, key)
             .await
@@ -314,11 +315,13 @@ impl ToolConfigStore {
     }
 
     /// Get a u64 setting.
+    #[cfg_attr(not(feature = "web"), allow(dead_code))]
     pub(crate) async fn get_u64(&self, tool: &str, key: &str) -> Option<u64> {
         self.get(tool, key).await.and_then(|v| v.as_u64())
     }
 
     /// Get a usize setting.
+    #[cfg_attr(not(feature = "web"), allow(dead_code))]
     pub(crate) async fn get_usize(&self, tool: &str, key: &str) -> Option<usize> {
         self.get_u64(tool, key).await.map(|v| v as usize)
     }

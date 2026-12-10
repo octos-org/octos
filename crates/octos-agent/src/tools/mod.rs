@@ -908,6 +908,7 @@ pub mod apply_patch;
 pub mod ask_user_question;
 pub mod coding_tools;
 pub(crate) mod command_output;
+#[cfg(feature = "web")]
 pub mod deep_search;
 pub mod delegate;
 pub mod diff_edit;
@@ -932,17 +933,21 @@ pub mod recall;
 pub mod recall_memory;
 pub mod record_memory_use;
 pub(crate) mod replacer;
+#[cfg(feature = "web")]
 pub mod research_utils;
 pub mod save_memory;
 pub mod send_app_card;
 pub mod send_file;
 pub mod shell;
 pub mod spawn;
+#[cfg(feature = "web")]
 pub mod synthesize_research;
 pub(crate) mod terminal;
 mod turn_write;
 pub mod watch_external_job;
+#[cfg(feature = "web")]
 pub mod web_fetch;
+#[cfg(feature = "web")]
 pub mod web_search;
 pub mod write_file;
 pub mod write_grant;
@@ -970,6 +975,7 @@ pub use coding_tools::{
     SendInputTool, SpawnAgentTool, ToolCatalogEntry, ToolSearchTool, ToolSuggestTool,
     UpdatePlanTool, ViewImageTool, WaitAgentTool, WriteStdinTool,
 };
+#[cfg(feature = "web")]
 pub use deep_search::DeepSearchTool;
 pub use delegate::DelegateTool;
 pub use diff_edit::DiffEditTool;
@@ -998,9 +1004,12 @@ pub use send_app_card::SendAppCardTool;
 pub use send_file::SendFileTool;
 pub use shell::ShellTool;
 pub use spawn::{BackgroundResultKind, BackgroundResultPayload, SpawnTool};
+#[cfg(feature = "web")]
 pub use synthesize_research::SynthesizeResearchTool;
 pub use watch_external_job::WatchExternalJobTool;
+#[cfg(feature = "web")]
 pub use web_fetch::WebFetchTool;
+#[cfg(feature = "web")]
 pub use web_search::WebSearchTool;
 pub use write_file::WriteFileTool;
 pub use write_grant::{WriteGrantViolation, WriteGrantViolationSink, WritePathGrant};
@@ -1808,5 +1817,20 @@ pub(crate) fn file_io_error(e: std::io::Error, display_path: &str) -> ToolResult
         ToolResult::fail(format!("File not found: {display_path}"))
     } else {
         ToolResult::fail(format!("Failed to access {display_path}: {e}"))
+    }
+}
+
+/// `tool` as the built-in page fetcher, when it is that tool. Never, in a
+/// build without the `web` feature.
+pub(crate) fn as_web_fetch(tool: &dyn Tool) -> Option<&dyn Tool> {
+    #[cfg(feature = "web")]
+    return tool
+        .as_any()
+        .downcast_ref::<WebFetchTool>()
+        .map(|fetch| fetch as &dyn Tool);
+    #[cfg(not(feature = "web"))]
+    {
+        let _ = tool;
+        None
     }
 }
