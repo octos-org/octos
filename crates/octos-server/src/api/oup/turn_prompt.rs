@@ -239,3 +239,90 @@ impl TailContext<'_> {
         );
     }
 }
+
+/// What the system prompt and the memory snapshot of a turn start from.
+pub(super) struct PromptBase {
+    /// Whether the turn may see the app's private context.
+    pub(super) app_context_allowed: bool,
+    pub(super) volatile_memory_context: String,
+    pub(super) system_prompt_base: String,
+}
+
+/// Refreshes the session's prompt segments for `prompt` and reads the base
+/// of the system prompt and the memory that changes between turns.
+pub(super) async fn prompt_base(
+    ws: &Arc<dyn TurnConnection>,
+    session_runtime: &Arc<crate::runtime::SessionRuntime>,
+    session_id: &SessionKey,
+    prompt: &str,
+    internal_master_continuation: bool,
+) -> PromptBase {
+    // Per-session system prompt override. Gateway path reads
+    // `data_dir/session_prompts/<topic>.md` for structured-template
+    // sessions (`/new slides X`, `/new site X`) and CONCATENATES the
+    // session prompt onto its base prompt (see
+    // `gateway_runtime.rs:1864-1878` — `format!("{base}\n\n{session_prompt}")`).
+    // The AppUI/WS turn path never had any wiring for the session
+    // prompt, so slides/site sessions on the web UI fell back to the
+    // generic agent prompt and lost their workflow guidance.
+    //
+    // Mirror the gateway pattern: append the session prompt onto the
+    // profile snapshot rather than replacing it. The snapshot carries
+    // the profile's memory bank, skills index, persona, and other
+    // dynamic context — none of which the session prompt should
+    // supplant. The session prompt is workflow-specific guidance that
+    // augments rather than replaces.
+    // Same refresh-before-snapshot rule as the review path: the cached
+    // agent's memory segment must be current before the per-turn agent
+    // clones its prompt.
+    // The turn's prompt lets the memory segment rank bank pages for it.
+    // UPCR-2026-035: the app's private context (its memory namespace, its
+    // workspace, instructions and session prompt) reaches the model only on
+    // turns driven by the peer's host connection. A foreign connection's
+    // turn, and any kernel-internal continuation, on an app peer's session
+    // gets neither the app's context nor the profile's.
+    let app_context_allowed = crate::peers::host_tools::app_context_allowed(
+        &session_runtime.profile.data_dir.join("peers"),
+        session_id,
+        host_tools_turn_connection(ws, internal_master_continuation),
+    );
+    session_runtime
+        .agent
+        .refresh_prompt_segments_for(Some(prompt))
+        .await;
+    let combined_memory_segment = session_runtime
+        .agent
+        .prompt_segment_snapshot(octos_agent::MEMORY_SEGMENT_NAME)
+        .unwrap_or_default();
+    let volatile_memory_context = if app_context_allowed {
+        octos_agent::volatile_memory_content(
+            &combined_memory_segment,
+            session_runtime.memory.refresh_enabled,
+        )
+    } else {
+        String::new()
+    };
+    let stable_memory_policy =
+        octos_agent::stable_memory_instructions(session_runtime.memory.refresh_enabled);
+    let agent_snapshot = session_runtime
+        .agent
+        .system_prompt_snapshot_replacing_segment(
+            octos_agent::MEMORY_SEGMENT_NAME,
+            &stable_memory_policy,
+        );
+    let system_prompt_base = if !app_context_allowed {
+        WITHHELD_APP_CONTEXT_PROMPT.to_owned()
+    } else {
+        match session_id.topic().and_then(|topic| {
+            crate::project_templates::read_session_prompt(&session_runtime.profile.data_dir, topic)
+        }) {
+            Some(session_prompt) => format!("{agent_snapshot}\n\n{session_prompt}"),
+            None => agent_snapshot,
+        }
+    };
+    PromptBase {
+        app_context_allowed,
+        volatile_memory_context,
+        system_prompt_base,
+    }
+}

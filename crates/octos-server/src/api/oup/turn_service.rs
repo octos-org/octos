@@ -648,111 +648,26 @@ pub(super) async fn run_standalone_turn(
     // unbuildable lane) falls back to the profile's primary provider.
     let llm_provider = session_llm_provider_for(&session_id, &session_runtime);
     let memory_store: Arc<octos_memory::EpisodeStore> = session_runtime.memory.episodes.clone();
-    let mut agent_config = session_runtime.agent.agent_config();
-    // A human-driven turn does not become unattended merely because it
-    // arrived over OUP. Local chat/ACP and remote interactive clients share
-    // this policy; explicit profile caps still win for either intent.
-    agent_config.max_iterations = crate::runtime::turn_policy::max_iterations(
-        session_runtime.profile.max_iterations,
-        if internal_master_continuation {
-            crate::runtime::turn_policy::TurnIntent::Autonomous
-        } else {
-            crate::runtime::turn_policy::TurnIntent::Interactive
-        },
-    );
-    // Per-session reasoning/thinking effort (TUI `/thinking`), persisted
-    // server-side so it survives a full serve/TUI restart (in `--stdio` mode a
-    // TUI restart respawns the serve; only the disk-backed value reloads).
-    //
-    // Precedence:
-    //   1. A turn that CARRIES `reasoning_effort` wins — apply it AND persist it
-    //      for this session so a later restart (or a turn that omits it) sees
-    //      the same value.
-    //   2. A turn that OMITS it falls back to the persisted stored value, so the
-    //      stored choice is authoritative across a restart even before the
-    //      client re-sends it.
-    //   3. No turn-param and nothing stored → the gateway/profile default is
-    //      left untouched (no override).
-    // Providers translate the chosen effort per model (no-op for models without
-    // a reasoning style).
-    let effort_data_dir = sessions.lock().await.data_dir();
-    let resolved_effort =
-        crate::api::ui_protocol_reasoning_effort::resolve_and_persist_reasoning_effort(
-            &effort_data_dir,
-            &session_id,
-            params.reasoning_effort,
-            // A user turn is authoritative: when it omits the effort the user
-            // chose "default", so clear the stored override. Server-initiated
-            // continuations keep falling back to the stored value.
-            !internal_master_continuation,
-        )
-        .await;
-    if let Some(level) = resolved_effort {
-        agent_config.reasoning_effort = Some(reasoning_effort_from_wire(level));
-    }
-    // Per-session system prompt override. Gateway path reads
-    // `data_dir/session_prompts/<topic>.md` for structured-template
-    // sessions (`/new slides X`, `/new site X`) and CONCATENATES the
-    // session prompt onto its base prompt (see
-    // `gateway_runtime.rs:1864-1878` — `format!("{base}\n\n{session_prompt}")`).
-    // The AppUI/WS turn path never had any wiring for the session
-    // prompt, so slides/site sessions on the web UI fell back to the
-    // generic agent prompt and lost their workflow guidance.
-    //
-    // Mirror the gateway pattern: append the session prompt onto the
-    // profile snapshot rather than replacing it. The snapshot carries
-    // the profile's memory bank, skills index, persona, and other
-    // dynamic context — none of which the session prompt should
-    // supplant. The session prompt is workflow-specific guidance that
-    // augments rather than replaces.
-    // Same refresh-before-snapshot rule as the review path: the cached
-    // agent's memory segment must be current before the per-turn agent
-    // clones its prompt.
-    // The turn's prompt lets the memory segment rank bank pages for it.
-    // UPCR-2026-035: the app's private context (its memory namespace, its
-    // workspace, instructions and session prompt) reaches the model only on
-    // turns driven by the peer's host connection. A foreign connection's
-    // turn, and any kernel-internal continuation, on an app peer's session
-    // gets neither the app's context nor the profile's.
-    let app_context_allowed = crate::peers::host_tools::app_context_allowed(
-        &session_runtime.profile.data_dir.join("peers"),
+    let agent_config = turn_context::agent_config(
+        &session_runtime,
+        &sessions,
         &session_id,
-        host_tools_turn_connection(&ws, internal_master_continuation),
-    );
-    session_runtime
-        .agent
-        .refresh_prompt_segments_for(Some(prompt.as_str()))
-        .await;
-    let combined_memory_segment = session_runtime
-        .agent
-        .prompt_segment_snapshot(octos_agent::MEMORY_SEGMENT_NAME)
-        .unwrap_or_default();
-    let volatile_memory_context = if app_context_allowed {
-        octos_agent::volatile_memory_content(
-            &combined_memory_segment,
-            session_runtime.memory.refresh_enabled,
-        )
-    } else {
-        String::new()
-    };
-    let stable_memory_policy =
-        octos_agent::stable_memory_instructions(session_runtime.memory.refresh_enabled);
-    let agent_snapshot = session_runtime
-        .agent
-        .system_prompt_snapshot_replacing_segment(
-            octos_agent::MEMORY_SEGMENT_NAME,
-            &stable_memory_policy,
-        );
-    let system_prompt_base = if !app_context_allowed {
-        WITHHELD_APP_CONTEXT_PROMPT.to_owned()
-    } else {
-        match session_id.topic().and_then(|topic| {
-            crate::project_templates::read_session_prompt(&session_runtime.profile.data_dir, topic)
-        }) {
-            Some(session_prompt) => format!("{agent_snapshot}\n\n{session_prompt}"),
-            None => agent_snapshot,
-        }
-    };
+        &params,
+        internal_master_continuation,
+    )
+    .await;
+    let turn_prompt::PromptBase {
+        app_context_allowed,
+        volatile_memory_context,
+        system_prompt_base,
+    } = turn_prompt::prompt_base(
+        &ws,
+        &session_runtime,
+        &session_id,
+        &prompt,
+        internal_master_continuation,
+    )
+    .await;
 
     // Wave4-A: emit an initial `router/status` snapshot adjacent to
     // `turn/started` so clients can render the routing pill before the

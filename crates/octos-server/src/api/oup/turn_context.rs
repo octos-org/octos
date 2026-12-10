@@ -131,3 +131,57 @@ impl PromptBridge<'_> {
         Arc::new(prompt_context_bridge_inner)
     }
 }
+
+/// The agent settings of the turn: the session's, with the iteration cap of
+/// the kind of turn and the reasoning effort chosen for the session.
+pub(super) async fn agent_config(
+    session_runtime: &Arc<crate::runtime::SessionRuntime>,
+    sessions: &Arc<tokio::sync::Mutex<octos_bus::SessionManager>>,
+    session_id: &SessionKey,
+    params: &TurnStartParams,
+    internal_master_continuation: bool,
+) -> octos_agent::AgentConfig {
+    let mut agent_config = session_runtime.agent.agent_config();
+    // A human-driven turn does not become unattended merely because it
+    // arrived over OUP. Local chat/ACP and remote interactive clients share
+    // this policy; explicit profile caps still win for either intent.
+    agent_config.max_iterations = crate::runtime::turn_policy::max_iterations(
+        session_runtime.profile.max_iterations,
+        if internal_master_continuation {
+            crate::runtime::turn_policy::TurnIntent::Autonomous
+        } else {
+            crate::runtime::turn_policy::TurnIntent::Interactive
+        },
+    );
+    // Per-session reasoning/thinking effort (TUI `/thinking`), persisted
+    // server-side so it survives a full serve/TUI restart (in `--stdio` mode a
+    // TUI restart respawns the serve; only the disk-backed value reloads).
+    //
+    // Precedence:
+    //   1. A turn that CARRIES `reasoning_effort` wins — apply it AND persist it
+    //      for this session so a later restart (or a turn that omits it) sees
+    //      the same value.
+    //   2. A turn that OMITS it falls back to the persisted stored value, so the
+    //      stored choice is authoritative across a restart even before the
+    //      client re-sends it.
+    //   3. No turn-param and nothing stored → the gateway/profile default is
+    //      left untouched (no override).
+    // Providers translate the chosen effort per model (no-op for models without
+    // a reasoning style).
+    let effort_data_dir = sessions.lock().await.data_dir();
+    let resolved_effort =
+        crate::api::ui_protocol_reasoning_effort::resolve_and_persist_reasoning_effort(
+            &effort_data_dir,
+            session_id,
+            params.reasoning_effort,
+            // A user turn is authoritative: when it omits the effort the user
+            // chose "default", so clear the stored override. Server-initiated
+            // continuations keep falling back to the stored value.
+            !internal_master_continuation,
+        )
+        .await;
+    if let Some(level) = resolved_effort {
+        agent_config.reasoning_effort = Some(reasoning_effort_from_wire(level));
+    }
+    agent_config
+}
