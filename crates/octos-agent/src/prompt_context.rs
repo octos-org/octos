@@ -30,13 +30,16 @@ impl PromptContextPhase {
 }
 
 /// Metadata describing the model prompt being prepared.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct PromptContextRequest {
     pub phase: PromptContextPhase,
     pub iteration: u32,
     pub provider_name: String,
     pub model_id: String,
     pub context_window: u32,
+    /// When set, a summary call made while preparing the prompt gives up as
+    /// soon as this is cancelled.
+    pub cancel: Option<tokio_util::sync::CancellationToken>,
 }
 
 /// Summary returned by a prompt context bridge invocation.

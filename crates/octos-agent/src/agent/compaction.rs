@@ -63,10 +63,15 @@ impl Agent {
         phase: PromptContextPhase,
         iteration: u32,
     ) {
+        // The kernel loop cannot interrupt this synchronous step from
+        // outside, so there a summary call watches the turn's token itself.
+        // The agent's own loop is left as it was.
+        let cancel = super::kernel_tools::enabled().then_some(&self.turn_cancel);
         let local = LocalPromptContext {
             provider: &self.llm,
             runner: self.compaction_runner.as_deref(),
             summary_out: &self.compaction_output,
+            cancel,
         };
         let manager: &dyn PromptContextManager = match self.prompt_context_manager.as_deref() {
             Some(bridge) => bridge,
@@ -78,6 +83,7 @@ impl Agent {
             provider_name: self.llm.provider_name().to_owned(),
             model_id: self.llm.model_id().to_owned(),
             context_window: self.llm.context_window(),
+            cancel: cancel.cloned(),
         };
         let visible_tool_results = self.cached_tool_result_visibility(messages);
         match manager.prepare_prompt(request, messages) {
