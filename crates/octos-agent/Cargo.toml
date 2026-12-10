@@ -7,7 +7,7 @@ license.workspace = true
 description = "Agent runtime, tool execution, and coordination for octos"
 
 [dependencies]
-sysinfo = "0.34"
+sysinfo = { version = "0.34", optional = true }
 walkdir = "2"
 octos-core = { workspace = true }
 octos-ui-protocol = { workspace = true }
@@ -84,7 +84,7 @@ dirs = { workspace = true }
 sha2 = { workspace = true }
 semver = { workspace = true }
 fs2 = { workspace = true }
-chacha20poly1305 = { workspace = true }
+chacha20poly1305 = { workspace = true, optional = true }
 flate2 = { workspace = true }
 tar = { workspace = true }
 libc = { workspace = true }
@@ -139,14 +139,14 @@ default = ["browser", "mcp", "pdf", "pty"]
 # The MCP client (servers named in a profile or a plugin), `octos mcp login`
 # and the MCP server octos can be. Without it the configuration is still read
 # and kept, and no server is contacted.
-mcp = ["dep:rmcp", "dep:oauth2", "dep:reqwest_rmcp", "dep:tiny_http", "dep:webbrowser", "dep:keyring"]
+mcp = ["dep:rmcp", "dep:oauth2", "dep:reqwest_rmcp", "dep:tiny_http", "dep:webbrowser", "dep:keyring", "dep:chacha20poly1305"]
 # Text from PDF files in `read_file` (pdf-extract). Without it a PDF is
 # reported as unreadable.
 pdf = ["dep:pdf-extract"]
 # `exec_command` with `tty: true`: a real OS terminal (portable-pty). Without
 # it that mode reports that it is not built in.
 pty = ["dep:portable-pty"]
-browser = ["octos-research/browser", "dep:chromiumoxide"]
+browser = ["octos-research/browser", "dep:chromiumoxide", "dep:sysinfo"]
 # Results-page engines that need a browser-like client (Google's page for
 # simple phones), as SearXNG does. Not on Windows; building it needs cmake
 # (BoringSSL). Off here: the binary chooses it (octos-cli's `impersonate`,
