@@ -4,68 +4,87 @@
 
 use super::*;
 
-/// The system prompt of the turn. It holds nothing that changes from turn to
-/// turn, so the provider can keep its cached prefix.
-#[allow(clippy::too_many_arguments)]
-#[cfg_attr(not(unix), allow(unused_variables))]
-pub(super) fn stable_system_prompt(
-    state: &Arc<AppState>,
-    session_runtime: &Arc<crate::runtime::SessionRuntime>,
-    tool_registry: &octos_agent::ToolRegistry,
-    system_prompt_base: String,
-    workspace_root: &Option<PathBuf>,
-    app_context_allowed: bool,
-    chat_turn: bool,
-    skill_entry_hint: Option<&'static str>,
-) -> String {
-    let mut stable_system_prompt = append_workspace_root_hint(
-        system_prompt_base,
-        workspace_root.as_deref().filter(|_| app_context_allowed),
-    );
-    if chat_turn {
-        let can_deliver_docx = can_deliver_chat_docx(
-            session_runtime.permissions.file_access.allows_write(),
-            |name| tool_registry.is_tool_model_reachable(name),
+/// What the system prompt of a turn is built from.
+pub(super) struct StablePrompt<'a> {
+    pub(super) state: &'a Arc<AppState>,
+    pub(super) session_runtime: &'a Arc<crate::runtime::SessionRuntime>,
+    pub(super) tool_registry: &'a octos_agent::ToolRegistry,
+    pub(super) system_prompt_base: String,
+    pub(super) workspace_root: &'a Option<PathBuf>,
+    pub(super) app_context_allowed: bool,
+    pub(super) chat_turn: bool,
+    pub(super) skill_entry_hint: Option<&'static str>,
+}
+
+impl StablePrompt<'_> {
+    /// The system prompt of the turn. It holds nothing that changes from turn
+    /// to turn, so the provider can keep its cached prefix.
+    pub(super) fn build(self) -> String {
+        let Self {
+            state,
+            session_runtime,
+            tool_registry,
+            system_prompt_base,
+            workspace_root,
+            app_context_allowed,
+            chat_turn,
+            skill_entry_hint,
+        } = self;
+        #[cfg(not(unix))]
+        let _ = state;
+        let mut stable_system_prompt = append_workspace_root_hint(
+            system_prompt_base,
+            workspace_root.as_deref().filter(|_| app_context_allowed),
         );
-        append_chat_delivery_guidance(&mut stable_system_prompt, can_deliver_docx);
-    }
-    #[cfg(unix)]
-    if app_context_allowed {
-        session_instructions::append_to_prompt(&mut stable_system_prompt, state, session_runtime);
-    }
-    stable_system_prompt.push_str("\n\n");
-    stable_system_prompt.push_str(OUP_GOAL_LIFECYCLE_INSTRUCTION);
-    if let Some(hint) = skill_entry_hint {
-        stable_system_prompt.push_str("\n\n");
-        stable_system_prompt.push_str(hint);
-    }
-    if session_runtime.chat_root.is_some() {
-        stable_system_prompt.push_str(
-            "\n\nFor a download, honor the requested file format. Use send_file on the finished \
-             artifact and confirm delivery only after it succeeds. If a table request is ambiguous, \
-             provide a file or ask whether the user wants a workbook. A script or inline table \
-             does not fulfill a workbook request. This Chat has no verified PDF renderer. For PDF, \
-             explain the limitation and ask before creating anything in a different format.",
-        );
-        if !session_runtime.permissions.file_access.allows_write() {
-            stable_system_prompt.push_str(
-                " This Chat is read-only. If the request needs a new file, immediately explain \
-                 that generation is unavailable. Keep the current permissions and ask whether \
-                 the user wants an inline result. Do not search for another writer.",
+        if chat_turn {
+            let can_deliver_docx = can_deliver_chat_docx(
+                session_runtime.permissions.file_access.allows_write(),
+                |name| tool_registry.is_tool_model_reachable(name),
             );
-        } else if tool_registry.get_tool("create_office_file").is_some() {
-            stable_system_prompt.push_str(
-                " Use create_office_file for native Excel (.xlsx), Word (.docx), and PowerPoint \
-                 (.pptx). Use numeric cells and formula objects for calculated values.",
-            );
-        } else {
-            stable_system_prompt.push_str(
-                " Native Office generation is unavailable in this Chat. Explain this up front \
-                 and ask before offering an alternative. Do not probe for another generator.",
+            append_chat_delivery_guidance(&mut stable_system_prompt, can_deliver_docx);
+        }
+        #[cfg(unix)]
+        if app_context_allowed {
+            session_instructions::append_to_prompt(
+                &mut stable_system_prompt,
+                state,
+                session_runtime,
             );
         }
+        stable_system_prompt.push_str("\n\n");
+        stable_system_prompt.push_str(OUP_GOAL_LIFECYCLE_INSTRUCTION);
+        if let Some(hint) = skill_entry_hint {
+            stable_system_prompt.push_str("\n\n");
+            stable_system_prompt.push_str(hint);
+        }
+        if session_runtime.chat_root.is_some() {
+            stable_system_prompt.push_str(
+                "\n\nFor a download, honor the requested file format. Use send_file on the finished \
+                 artifact and confirm delivery only after it succeeds. If a table request is ambiguous, \
+                 provide a file or ask whether the user wants a workbook. A script or inline table \
+                 does not fulfill a workbook request. This Chat has no verified PDF renderer. For PDF, \
+                 explain the limitation and ask before creating anything in a different format.",
+            );
+            if !session_runtime.permissions.file_access.allows_write() {
+                stable_system_prompt.push_str(
+                    " This Chat is read-only. If the request needs a new file, immediately explain \
+                     that generation is unavailable. Keep the current permissions and ask whether \
+                     the user wants an inline result. Do not search for another writer.",
+                );
+            } else if tool_registry.get_tool("create_office_file").is_some() {
+                stable_system_prompt.push_str(
+                    " Use create_office_file for native Excel (.xlsx), Word (.docx), and PowerPoint \
+                     (.pptx). Use numeric cells and formula objects for calculated values.",
+                );
+            } else {
+                stable_system_prompt.push_str(
+                    " Native Office generation is unavailable in this Chat. Explain this up front \
+                     and ask before offering an alternative. Do not probe for another generator.",
+                );
+            }
+        }
+        stable_system_prompt
     }
-    stable_system_prompt
 }
 
 /// The runtime state a turn starts with: peer notes, the workspace team, goal

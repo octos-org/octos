@@ -1078,16 +1078,17 @@ pub(super) async fn run_standalone_turn(
     // used to be concatenated into the first System message below, which
     // invalidated the entire provider KV prefix whenever a peer completed, a
     // monitor fired, or a goal token counter advanced.
-    let stable_system_prompt = turn_prompt::stable_system_prompt(
-        &state,
-        &session_runtime,
-        &tool_registry,
-        system_prompt_base.clone(),
-        &workspace_root,
+    let stable_system_prompt = turn_prompt::StablePrompt {
+        state: &state,
+        session_runtime: &session_runtime,
+        tool_registry: &tool_registry,
+        system_prompt_base: system_prompt_base.clone(),
+        workspace_root: &workspace_root,
         app_context_allowed,
         chat_turn,
         skill_entry_hint,
-    );
+    }
+    .build();
     turn_prompt::TailContext {
         ws: &ws,
         state: &state,
