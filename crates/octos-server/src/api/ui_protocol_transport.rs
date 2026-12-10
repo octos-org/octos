@@ -298,6 +298,8 @@ mod rpc_session;
 pub(crate) mod rpc_skills;
 #[path = "oup/rpc_turn.rs"]
 pub(crate) mod rpc_turn;
+#[path = "oup/turn_agent_task.rs"]
+mod turn_agent_task;
 #[path = "oup/turn_context.rs"]
 mod turn_context;
 #[path = "oup/turn_events.rs"]
