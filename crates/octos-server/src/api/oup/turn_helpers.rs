@@ -1310,13 +1310,11 @@ pub(super) fn preview_uncapped_frame(text: String, target_bytes: usize) -> Strin
     //      escape-factor drift), run ONE structural fallback round
     //      (array-shrink loop) — so the whole function performs at most 2
     //      full serializations.
-    let initial_len = match serde_json::to_string(&value) {
-        Ok(s) => s.len(),
-        Err(_) => return text,
-    };
-    if initial_len <= target_bytes {
-        return serde_json::to_string(&value).unwrap_or(text);
+    let initial = value.to_string();
+    if initial.len() <= target_bytes {
+        return initial;
     }
+    let initial_len = initial.len();
 
     // Pass 1: collect every truncatable string with its value tier, then cut
     // tier by tier — reasoning, then tool I/O, then everything else (replies,
@@ -1388,12 +1386,9 @@ pub(super) fn preview_uncapped_frame(text: String, target_bytes: usize) -> Strin
             return serialized;
         }
         if !shrink_largest_array(&mut value) {
-            return serde_json::to_string(&value).unwrap_or(text);
+            return value.to_string();
         }
-        serialized = match serde_json::to_string(&value) {
-            Ok(s) => s,
-            Err(_) => return text,
-        };
+        serialized = value.to_string();
         if serialized.len() <= target_bytes {
             return serialized;
         }

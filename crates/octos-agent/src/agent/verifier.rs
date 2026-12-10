@@ -308,7 +308,7 @@ fn classify_tool_result(success: Option<bool>, result: &str) -> Option<ErrorClas
 }
 
 fn fingerprint_args(args: &serde_json::Value) -> u64 {
-    let digest = Sha256::digest(normalized_json(args).as_bytes());
+    let digest = Sha256::digest(args.to_string().as_bytes());
     let mut bytes = [0u8; 8];
     bytes.copy_from_slice(&digest[..8]);
     u64::from_be_bytes(bytes)
@@ -321,10 +321,6 @@ fn digest_result(result: &str) -> String {
         .take(8)
         .map(|byte| format!("{byte:02x}"))
         .collect()
-}
-
-fn normalized_json(value: &serde_json::Value) -> String {
-    serde_json::to_string(value).unwrap_or_else(|_| value.to_string())
 }
 
 impl Agent {

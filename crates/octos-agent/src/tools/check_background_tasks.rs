@@ -92,8 +92,6 @@ impl Tool for CheckBackgroundTasksTool {
             "tasks": tasks,
         });
 
-        Ok(ToolResult::ok(
-            serde_json::to_string_pretty(&output).unwrap_or_else(|_| output.to_string()),
-        ))
+        Ok(ToolResult::ok(format!("{output:#}")))
     }
 }

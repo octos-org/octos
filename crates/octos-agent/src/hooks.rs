@@ -244,7 +244,7 @@ fn truncate_json_value(v: &serde_json::Value, max_bytes: usize) -> serde_json::V
     match v {
         serde_json::Value::String(s) => serde_json::Value::String(truncate_string(s, max_bytes)),
         other => {
-            let serialized = serde_json::to_string(other).unwrap_or_default();
+            let serialized = other.to_string();
             if serialized.len() <= max_bytes {
                 other.clone()
             } else {
@@ -963,8 +963,7 @@ impl HookExecutor {
             if let Some(ref data) = active_payload.domain_data {
                 // Truncate to MAX_PAYLOAD_FIELD_BYTES. Replace with a
                 // marker object so hook scripts always receive valid JSON.
-                let serialized = serde_json::to_string(data).unwrap_or_default();
-                if serialized.len() > MAX_PAYLOAD_FIELD_BYTES {
+                if data.to_string().len() > MAX_PAYLOAD_FIELD_BYTES {
                     active_payload.domain_data = Some(serde_json::json!({"truncated": true}));
                 }
                 counter!(

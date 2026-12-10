@@ -857,8 +857,7 @@ fn build_run_session_result(contract: &str, outcome: &McpSessionOutcome) -> Valu
     }
 
     let is_error = outcome.final_state == TaskLifecycleState::Failed;
-    let text = serde_json::to_string(&Value::Object(body))
-        .unwrap_or_else(|_| "{\"error\":\"serialize failed\"}".into());
+    let text = Value::Object(body).to_string();
     json!({
         "content": [{"type": "text", "text": text}],
         "isError": is_error,

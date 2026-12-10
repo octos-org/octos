@@ -1300,8 +1300,5 @@ fn write_source_info(dir: &std::path::Path, repo: &str, subdir: Option<&str>, br
         "branch": branch,
         "installed_at": chrono::Utc::now().to_rfc3339(),
     });
-    let _ = std::fs::write(
-        dir.join(".source"),
-        serde_json::to_string_pretty(&info).unwrap_or_default(),
-    );
+    let _ = std::fs::write(dir.join(".source"), format!("{info:#}"));
 }

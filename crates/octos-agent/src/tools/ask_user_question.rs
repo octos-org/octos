@@ -333,7 +333,7 @@ impl Tool for AskUserQuestionTool {
         // answers via user_question/respond (or the turn is interrupted).
         match requester.request_user_question(request).await {
             UserQuestionOutcome::Answered(answers) => {
-                let answers_value = serde_json::to_value(&answers).unwrap_or(Value::Null);
+                let answers_value = json!(answers);
                 Ok(ToolResult {
                     output: json!({
                         "ok": true,

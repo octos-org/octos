@@ -365,8 +365,7 @@ impl PendingApprovalStore {
 /// canonicalized to sorted order first, so arguments hash the same no matter
 /// which key order the provider serialized them with.
 pub(crate) fn digest_tool_args(args: &serde_json::Value) -> String {
-    let encoded = serde_json::to_vec(&canonical_object_keys(args.clone())).unwrap_or_default();
-    let digest = Sha256::digest(encoded);
+    let digest = Sha256::digest(canonical_object_keys(args.clone()).to_string());
     format!("sha256:{digest:x}")
 }
 
@@ -455,8 +454,7 @@ fn string_arg(args: &serde_json::Value, key: &str) -> Option<String> {
 }
 
 fn compact_tool_args(args: &serde_json::Value) -> String {
-    let serialized = serde_json::to_string(args).unwrap_or_else(|_| "{}".to_string());
-    octos_core::truncated_utf8(&serialized, 180, "...")
+    octos_core::truncated_utf8(&args.to_string(), 180, "...")
 }
 
 fn next_request_id() -> String {
