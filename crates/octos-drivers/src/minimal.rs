@@ -273,10 +273,14 @@ fn provider(args: &Args) -> Result<Arc<dyn LlmProvider>> {
             None => provider,
         })
     } else {
+        // The context window comes from --context-window, so the model's
+        // limits are not looked up: that would be a round trip before the
+        // first request. The Anthropic protocol needs them for `max_tokens`.
         let provider = OpenAIProvider::new(key, model);
-        Arc::new(match base_url {
+        let provider = match base_url {
             Some(url) => provider.with_base_url(url),
             None => provider,
-        })
+        };
+        Arc::new(provider.without_model_lookup())
     })
 }

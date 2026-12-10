@@ -259,6 +259,14 @@ pub(crate) fn models_url(root: &str, protocol: DiscoveryProtocol) -> String {
 pub(crate) struct OutputProbe(std::sync::Arc<tokio::sync::OnceCell<(Option<u32>, Option<u32>)>>);
 
 impl OutputProbe {
+    /// A probe that is already answered with "nothing learned": no request
+    /// is made.
+    pub(crate) fn skipped() -> Self {
+        Self(std::sync::Arc::new(tokio::sync::OnceCell::new_with(Some(
+            (None, None),
+        ))))
+    }
+
     /// Cached live `(context_window, max_output)` if the one-shot probe has completed.
     pub(crate) fn cached(&self) -> (Option<u32>, Option<u32>) {
         self.0.get().copied().unwrap_or((None, None))
