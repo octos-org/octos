@@ -71,14 +71,6 @@ impl AnthropicProvider {
         Ok(Self::new(api_key, "claude-sonnet-4-20250514"))
     }
 
-    /// Do not ask the endpoint for the model's limits before the first
-    /// request. For a caller that sizes its context itself and so never reads
-    /// them. Call after `with_base_url`, which starts a fresh lookup.
-    pub fn without_model_lookup(mut self) -> Self {
-        self.output_probe = OutputProbe::skipped();
-        self
-    }
-
     /// Set a custom base URL (for compatible endpoints).
     pub fn with_base_url(mut self, base_url: impl Into<String>) -> Self {
         self.output_probe = Default::default();
