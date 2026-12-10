@@ -15,9 +15,7 @@ octos-core = { workspace = true }
 octos-ui-protocol = { workspace = true }
 octos-runtime-support = { workspace = true }
 octos-diagnostics = { workspace = true, features = ["github"] }
-# Until this crate has features of its own for them, every optional part of
-# octos-agent is built, as it was when they were its defaults.
-octos-agent = { workspace = true, features = ["browser", "mcp", "pdf", "pty", "web"] }
+octos-agent = { workspace = true }
 octos-ext-peers = { workspace = true }
 octos-ext-voice = { workspace = true }
 octos-memory = { workspace = true }
@@ -98,6 +96,14 @@ rustix = { version = "1.1", features = ["fs", "process", "net"] }
 [features]
 default = []
 impersonate = ["octos-agent/impersonate"]
+# The optional parts of octos-agent, passed on. `api` turns all of them on:
+# the API serves the browser view and MCP connectors. Without `api` each can
+# be left out.
+browser = ["octos-agent/browser"]
+mcp = ["octos-agent/mcp"]
+pdf = ["octos-agent/pdf"]
+pty = ["octos-agent/pty"]
+web = ["octos-agent/web", "octos-fleet-worker/web"]
 embed-llama = ["dep:octos-embed-llama", "octos-embed-llama/embed-llama"]
 embed-llama-metal = ["embed-llama", "octos-embed-llama/metal"]
 embed-llama-cuda = ["embed-llama", "octos-embed-llama/cuda"]
@@ -125,6 +131,11 @@ api = [
     "octos-bus/wecom-bot",
     "octos-services/api",
     "matrix",
+    "browser",
+    "mcp",
+    "pdf",
+    "pty",
+    "web",
 ]
 transport-test-fixtures = ["api"]
 admin-bot = ["dep:futures", "api"]

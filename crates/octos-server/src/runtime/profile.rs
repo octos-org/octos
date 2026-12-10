@@ -27,9 +27,10 @@ use crate::cron_tool::CronTool;
 use crate::profiles::{ReviewConfig, UserProfile, config_from_profile};
 use crate::qos_catalog::build_adaptive_provider_chain;
 use crate::runtime::embedder::create_embedder_async;
+#[cfg(feature = "web")]
+use crate::runtime::profile_env::profile_search_provider_keys;
 use crate::runtime::profile_env::{
     apply_resolved_profile_llm_env, build_research_synthesis_config, profile_plugin_env,
-    profile_search_provider_keys,
 };
 use crate::skills_scope::{
     build_account_skills_loader, discover_ominix_url, push_runtime_plugin_env,
@@ -634,7 +635,7 @@ pub struct ProfileRuntime {
 
     /// Live MCP connections used by `tool_specs`, retained for real
     /// connection/failure/closed status instead of inferring from tool names.
-    pub mcp_client: Option<Arc<octos_agent::McpClient>>,
+    pub mcp_client: Option<Arc<super::optional::McpClient>>,
 
     /// Immutable source for mutation-time plugin-layer replacement.
     pub plugin_reload: Option<Arc<ProfilePluginReloadConfig>>,
@@ -834,6 +835,14 @@ async fn build_profile_plugin_layer(
             })?;
     }
 
+    #[cfg(not(feature = "mcp"))]
+    if !plugin_result.mcp_servers.is_empty() {
+        warn!(
+            profile_id,
+            "skill MCP servers skipped: this build has no MCP client"
+        );
+    }
+    #[cfg(feature = "mcp")]
     if !plugin_result.mcp_servers.is_empty() {
         match octos_agent::McpClient::start(&plugin_result.mcp_servers).await {
             Ok(client) => client.register_tools(&mut tools),
@@ -1512,19 +1521,23 @@ impl ProfileRuntime {
         // is already registered by `with_builtins_and_sandbox`; we
         // re-register here only when the profile carries explicit
         // provider keys to override.
-        let mut search_keys = profile_search_provider_keys(profile);
-        if super::host_scope::active() {
-            super::host_scope::restrict_search_provider_keys(&mut search_keys);
-        }
-        if !search_keys.is_empty() {
-            tools.register(
-                octos_agent::WebSearchTool::new()
-                    .with_config(tool_config.clone())
-                    .with_provider_keys(search_keys),
-            );
+        #[cfg(feature = "web")]
+        {
+            let mut search_keys = profile_search_provider_keys(profile);
+            if super::host_scope::active() {
+                super::host_scope::restrict_search_provider_keys(&mut search_keys);
+            }
+            if !search_keys.is_empty() {
+                tools.register(
+                    octos_agent::WebSearchTool::new()
+                        .with_config(tool_config.clone())
+                        .with_provider_keys(search_keys),
+                );
+            }
         }
 
         // Step 11: BrowserTool with profile-configured timeout.
+        #[cfg(feature = "browser")]
         if let Some(secs) = profile.config.gateway.browser_timeout_secs {
             tools.register(
                 octos_agent::BrowserTool::with_timeout(std::time::Duration::from_secs(secs))
@@ -1535,6 +1548,13 @@ impl ProfileRuntime {
         // Step 12: MCP servers from the profile's config (typically
         // empty for profile-only deployments; gateway / serve top-
         // level configs may add more on top).
+        #[cfg(not(feature = "mcp"))]
+        let mcp_client = None;
+        #[cfg(not(feature = "mcp"))]
+        if !config.mcp_servers.is_empty() {
+            warn!(profile_id = %profile.id, "MCP servers skipped: this build has no MCP client");
+        }
+        #[cfg(feature = "mcp")]
         let mcp_client = if !config.mcp_servers.is_empty() {
             match octos_agent::McpClient::start_scoped(
                 &config.mcp_servers,

@@ -149,7 +149,7 @@ pub struct SessionRuntimeCache {
     /// `false` (legacy per-profile storage).
     sessions_in_cwd: bool,
     /// The server-wide process quotas and exact per-store browser bindings.
-    pub browser_views: Option<Arc<octos_agent::tools::browser::managed::SessionBrowsers>>,
+    pub browser_views: Option<Arc<super::optional::SessionBrowsers>>,
     /// Cancellation signal for the background sweep task. Notified
     /// when the cache is dropped so the task can shut down cleanly
     /// instead of leaking onto the runtime.
@@ -429,15 +429,22 @@ impl SessionRuntimeCache {
         self
     }
 
+    #[cfg_attr(not(feature = "browser"), allow(unused_mut))]
     pub fn with_browser_view(
         mut self,
-        config: &octos_agent::tools::browser::view::BrowserViewConfig,
+        config: &octos_agent::browser_view_config::BrowserViewConfig,
     ) -> Result<Self> {
+        #[cfg(feature = "browser")]
         if config.enabled {
-            self.browser_views = Some(Arc::new(
-                octos_agent::tools::browser::managed::SessionBrowsers::new(config.clone())?,
-            ));
+            self.browser_views = Some(Arc::new(super::optional::SessionBrowsers::new(
+                config.clone(),
+            )?));
         }
+        #[cfg(not(feature = "browser"))]
+        eyre::ensure!(
+            !config.enabled,
+            "browser_view.enabled is set, but this build has no browser"
+        );
         Ok(self)
     }
 
@@ -912,6 +919,7 @@ impl SessionRuntimeCache {
             .write()
             .await
             .remove(&(profile.to_owned(), key.clone(), store.to_owned()));
+        #[cfg(feature = "browser")]
         if let Some(pool) = &self.browser_views {
             pool.session_deleted(profile, &key.0, store).await;
         }

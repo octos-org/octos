@@ -126,7 +126,7 @@ pub struct SessionRuntime {
     /// leak across sessions of the same profile.
     pub tools: Arc<ToolRegistry>,
 
-    pub browser: Option<Arc<octos_agent::tools::browser::managed::SessionBrowser>>,
+    pub browser: Option<Arc<super::optional::SessionBrowser>>,
 
     /// Cached actual-backend/tool probe. Rebuilt with this runtime after an
     /// effective permission or environment change, never shared across sessions.
@@ -420,7 +420,7 @@ impl SessionRuntime {
         permissions: EffectivePermissions,
         sandbox_override: Option<SandboxConfig>,
         sessions_in_cwd: bool,
-        browser_views: Option<&octos_agent::tools::browser::managed::SessionBrowsers>,
+        browser_views: Option<&super::optional::SessionBrowsers>,
     ) -> Result<Arc<Self>> {
         // Step 1: resolve workspace_root. Capture whether a hint was supplied
         // BEFORE it is consumed — the sessions-root resolution below keys off
@@ -628,6 +628,9 @@ impl SessionRuntime {
             had_workspace_hint,
             sessions_in_cwd,
         );
+        #[cfg(not(feature = "browser"))]
+        let browser = browser_views.and(None);
+        #[cfg(feature = "browser")]
         let browser = if let Some(pool) = browser_views {
             let binding = octos_agent::tools::browser::managed::BrowserBinding {
                 profile: profile.profile_id.clone(),

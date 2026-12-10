@@ -157,18 +157,15 @@ rustix = { version = "1.1", features = ["fs", "process", "net"] }
 # behind memory search (docs/adr/personal-memory-tiers.md). Building it needs
 # cmake + a C++ toolchain; `--no-default-features --features api` opts out.
 default = ["api", "embed-llama", "impersonate", "browser", "mcp", "pdf", "pty", "web"]
-# The optional parts of octos-agent, each named as it is there and passed on.
-# All on by default, and `api` turns them on too: the server uses them, and a
-# `--no-default-features --features api` build keeps every tool it had. Only
-# a build without `api` can leave them out. Until the server crates pass them
-# on as well, they are still built whenever one of those crates is, which is
-# every build of this binary; what these switch off today is this crate's own
-# use of them.
-browser = ["octos-agent/browser"]
-mcp = ["octos-agent/mcp"]
-pdf = ["octos-agent/pdf"]
-pty = ["octos-agent/pty"]
-web = ["octos-agent/web"]
+# The optional parts of octos-agent, each named as it is there and passed on
+# to it and to the server crate. All on by default, and `api` turns them on
+# too: the server uses them, and a `--no-default-features --features api`
+# build keeps every tool it had. A build without `api` can leave them out.
+browser = ["octos-agent/browser", "octos-server/browser"]
+mcp = ["octos-agent/mcp", "octos-server/mcp"]
+pdf = ["octos-agent/pdf", "octos-server/pdf"]
+pty = ["octos-agent/pty", "octos-server/pty"]
+web = ["octos-agent/web", "octos-server/web"]
 # Results-page engines that need a browser-like client (Google's page for
 # simple phones, as SearXNG does; octos-research `impersonate`, BoringSSL,
 # needs cmake). A choice of this binary, not a default of octos-agent: a

@@ -9,7 +9,7 @@ description = "Closed, non-interactive fleet task worker: audited replay-safe to
 [dependencies]
 async-trait.workspace = true
 eyre.workspace = true
-octos-agent = { workspace = true, features = ["browser", "mcp", "pdf", "pty", "web"] }
+octos-agent = { workspace = true }
 octos-core.workspace = true
 octos-runtime-support.workspace = true
 octos-fleet.workspace = true
@@ -22,3 +22,7 @@ tracing.workspace = true
 
 [lints]
 workspace = true
+
+[features]
+# `web_fetch` and `web_search` in the grantable catalog (octos-agent `web`).
+web = ["octos-agent/web"]
