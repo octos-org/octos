@@ -112,18 +112,23 @@ impl ModelHints {
         // model under the bare ids `k3` / `kimi-for-coding*`, which don't
         // contain `kimi-k3` — match them too, or the endpoint 400s with
         // "invalid temperature: only 1 is allowed for this model".
+        // A gateway names the model `<provider>/<id>` (`kimi/k3.1-pro`); the
+        // bare K3 ids are matched on the id.
+        let k3_id = m.rsplit('/').next().unwrap_or(&m);
         let fixed_temperature = is_o_series
             || m.starts_with("gpt-5")
             || m.starts_with("gpt-6")
             || m.contains("kimi-k2")
             || m.contains("kimi-k3")
             || m.contains("minimax-m4")
-            || m == "k3"
-            // Kimi Code context-window variants (`k3-256k`) share the
-            // temperature restriction; dash-prefix only, so an unrelated
-            // "k30"-style name never matches.
-            || m.starts_with("k3-")
-            || m.starts_with("kimi-for-coding")
+            || k3_id == "k3"
+            // Kimi Code context-window variants (`k3-256k`) and point
+            // releases (`k3.1-pro`) share the temperature restriction; dash
+            // or dot after `k3` only, so an unrelated "k30"-style name never
+            // matches.
+            || k3_id.starts_with("k3-")
+            || k3_id.starts_with("k3.")
+            || k3_id.starts_with("kimi-for-coding")
             || m == "gpt-4.1-nano";
 
         // Vision capability is NO LONGER inferred from the model name. The old
