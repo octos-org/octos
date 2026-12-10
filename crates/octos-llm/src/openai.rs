@@ -114,7 +114,7 @@ impl ModelHints {
         // "invalid temperature: only 1 is allowed for this model".
         // A gateway names the model `<provider>/<id>` (`kimi/k3.1-pro`); the
         // bare K3 ids are matched on the id.
-        let k3_id = m.rsplit('/').next().unwrap_or(&m);
+        let k3_id = m.rsplit_once('/').map_or(m.as_str(), |(_, id)| id);
         let fixed_temperature = is_o_series
             || m.starts_with("gpt-5")
             || m.starts_with("gpt-6")

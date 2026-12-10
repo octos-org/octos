@@ -255,15 +255,15 @@ fn provider(args: &Args) -> Result<Arc<dyn LlmProvider>> {
         .wrap_err_with(|| format!("the API key is read from ${key_env}, which is not set"))?;
     // octos' own variable first, then the one the API's own tools read, so a
     // harness that sets only the standard variables needs no wrapper.
+    let standard = if anthropic { "ANTHROPIC" } else { "OPENAI" };
     let from_env = |name: &str| {
-        let standard = if anthropic { "ANTHROPIC" } else { "OPENAI" };
         [format!("OCTOS_{name}"), format!("{standard}_{name}")]
             .iter()
             .find_map(|name| std::env::var(name).ok().filter(|value| !value.is_empty()))
     };
     let model = args.model.clone().or_else(|| from_env("MODEL"));
     let Some(model) = model else {
-        bail!("no model: pass --model or set $OCTOS_MODEL");
+        bail!("no model: pass --model or set $OCTOS_MODEL or ${standard}_MODEL");
     };
     let base_url = args.base_url.clone().or_else(|| from_env("BASE_URL"));
     Ok(if anthropic {
