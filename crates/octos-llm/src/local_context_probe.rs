@@ -717,8 +717,10 @@ impl LlmProvider for LocalContextProbe {
         // attempt itself), a few seconds worst case; immediate once
         // pinned. This is the hook that lets a RESUMED session get the
         // corrected window before its first compaction pass instead of
-        // after its first chat.
-        self.await_readiness().await;
+        // after its first chat. The wrapped provider reads the same
+        // endpoint's model metadata; both run in one round trip here, so
+        // the first chat does not wait for the second.
+        tokio::join!(self.await_readiness(), self.inner.ensure_ready());
     }
 
     fn context_window(&self) -> u32 {
