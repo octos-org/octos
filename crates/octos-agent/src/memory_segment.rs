@@ -265,6 +265,16 @@ pub fn stable_memory_instructions(include_capture_policy: bool) -> String {
     }
 }
 
+/// The stable instructions for a turn that was given no memory: nothing on
+/// reading it, and the rules on writing it when notes are captured.
+pub fn memory_instructions_without_content(include_capture_policy: bool) -> &'static str {
+    if include_capture_policy {
+        MEMORY_CAPTURE_POLICY
+    } else {
+        ""
+    }
+}
+
 /// Recover the volatile memory payload from the legacy combined named
 /// segment. This is exact for values produced by [`compose_memory_segment`]
 /// and fail-safe for custom/older segment content (the whole value is treated

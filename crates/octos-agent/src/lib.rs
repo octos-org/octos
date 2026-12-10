@@ -133,8 +133,8 @@ pub use mcp::McpServerConfig;
 #[cfg(feature = "mcp")]
 pub use mcp::{McpClient, McpServerStatus};
 pub use memory_segment::{
-    MEMORY_SEGMENT_NAME, MemorySegmentProvider, compose_memory_segment, stable_memory_instructions,
-    volatile_memory_content,
+    MEMORY_SEGMENT_NAME, MemorySegmentProvider, compose_memory_segment,
+    memory_instructions_without_content, stable_memory_instructions, volatile_memory_content,
 };
 pub use permissions::{InvalidSafetyTier, SafetyTier};
 pub use plugins::{

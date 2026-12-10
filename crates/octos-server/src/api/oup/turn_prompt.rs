@@ -302,8 +302,18 @@ pub(super) async fn prompt_base(
     } else {
         String::new()
     };
-    let stable_memory_policy =
-        octos_agent::stable_memory_instructions(session_runtime.memory.refresh_enabled);
+    // A run that answers one message, stores nothing afterwards and was given
+    // no memory has no use for the rules on reading memory. It can still
+    // write a note to the profile, so the rules on that stay.
+    let stable_memory_policy = if session_runtime.profile.prompt_parts.one_shot
+        && !session_runtime.agent.agent_config().save_episodes
+        && volatile_memory_context.is_empty()
+    {
+        octos_agent::memory_instructions_without_content(session_runtime.memory.refresh_enabled)
+            .to_owned()
+    } else {
+        octos_agent::stable_memory_instructions(session_runtime.memory.refresh_enabled)
+    };
     let agent_snapshot = session_runtime
         .agent
         .system_prompt_snapshot_replacing_segment(
