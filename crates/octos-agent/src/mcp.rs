@@ -14,7 +14,7 @@
 //! hand-rolled client's spec gaps (missing `initialized`, hardcoded version,
 //! one-line-per-request desync).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::pin::Pin;
 use std::process::Stdio;
 use std::sync::Arc;
@@ -380,20 +380,7 @@ struct McpToolSpec {
     concurrency_class: crate::tools::ConcurrencyClass,
 }
 
-/// A Chat grant must identify exactly one management row, including offline and legacy rows.
-pub fn unique_chat_connector_ids(configs: &[McpServerConfig]) -> HashSet<String> {
-    let mut eligible = HashMap::new();
-    for config in configs {
-        eligible
-            .entry(config.connector_id())
-            .and_modify(|unique| *unique = false)
-            .or_insert_with(|| config.id.as_ref().is_some_and(|id| !id.trim().is_empty()));
-    }
-    eligible
-        .into_iter()
-        .filter_map(|(id, unique)| unique.then_some(id))
-        .collect()
-}
+pub use crate::mcp_config::unique_chat_connector_ids;
 
 /// A running set of MCP server connections and the tools they expose.
 #[derive(Clone)]

@@ -522,7 +522,7 @@ pub struct Config {
 
     /// Operator-owned configuration for read-only, per-session browser streaming.
     #[serde(default)]
-    pub browser_view: octos_agent::tools::browser::view::BrowserViewConfig,
+    pub browser_view: octos_agent::browser_view_config::BrowserViewConfig,
 
     /// Plugin loader policy. When `plugins.require_signed = true`, plugins
     /// without a `manifest.sha256` declaration are rejected at load time

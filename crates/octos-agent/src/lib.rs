@@ -37,6 +37,7 @@ pub mod mcp;
 pub mod mcp {
     pub use crate::mcp_config::McpServerConfig;
 }
+pub mod browser_view_config;
 #[cfg(feature = "mcp")]
 pub mod mcp_auth;
 pub mod mcp_config;
