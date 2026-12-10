@@ -12,7 +12,7 @@ octos-ui-protocol = { workspace = true }
 dirs = { workspace = true }
 uuid = { workspace = true }
 
-octos-agent = { workspace = true, optional = true }
+octos-agent = { workspace = true, optional = true, features = ["browser", "mcp", "pdf", "pty", "web"] }
 octos-bus = { workspace = true, optional = true }
 octos-llm = { workspace = true, optional = true }
 octos-services = { workspace = true, optional = true }

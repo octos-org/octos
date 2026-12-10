@@ -20,7 +20,9 @@ mod inbox;
 
 mod init;
 mod ledger;
+#[cfg(feature = "mcp")]
 pub mod mcp;
+#[cfg(feature = "mcp")]
 pub mod mcp_serve;
 mod memory;
 pub(crate) mod obs_resolve;
@@ -70,7 +72,9 @@ pub use inbox::InboxCommand;
 
 pub use init::InitCommand;
 pub use ledger::LedgerCommand;
+#[cfg(feature = "mcp")]
 pub use mcp::McpCommand;
+#[cfg(feature = "mcp")]
 pub use mcp_serve::McpServeCommand;
 pub use memory::MemoryCommand;
 pub(crate) use obs_resolve as obs;
@@ -147,12 +151,14 @@ pub enum Command {
     /// Query inbox notes file paths (read-only; OLP observability).
     Inbox(InboxCommand),
     /// Manage OAuth-authenticated MCP servers (`login`/`logout`).
+    #[cfg(feature = "mcp")]
     Mcp(McpCommand),
     /// Inspect and drive the memory-refresh pipeline.
     Memory(MemoryCommand),
     /// Portable profile export (QR) and payload inspection.
     Profile(ProfileCommand),
     /// Run as an MCP server so outer orchestrators can invoke octos as a sub-agent.
+    #[cfg(feature = "mcp")]
     McpServe(McpServeCommand),
     /// Start the REST API server (requires --features api).
     #[cfg(feature = "api")]
@@ -199,7 +205,9 @@ pub enum Command {
 /// Every other command keeps its historical stdout console routing untouched.
 pub fn reserve_stdout(command: &Command) -> bool {
     match command {
-        Command::Profile(_) | Command::McpServe(_) | Command::Chat(_) => true,
+        #[cfg(feature = "mcp")]
+        Command::McpServe(_) => true,
+        Command::Profile(_) | Command::Chat(_) => true,
         // `inbox path` is a machine-readable single path.
         Command::Inbox(_) => true,
         Command::Doctor(cmd) => cmd.json,
@@ -275,8 +283,10 @@ impl Executable for Command {
             Self::Docs(cmd) => cmd.execute(),
             Self::Init(cmd) => cmd.execute(),
             Self::Inbox(cmd) => cmd.execute(),
+            #[cfg(feature = "mcp")]
             Self::Mcp(cmd) => cmd.execute(),
             Self::Profile(cmd) => cmd.execute(),
+            #[cfg(feature = "mcp")]
             Self::McpServe(cmd) => cmd.execute(),
             #[cfg(feature = "api")]
             Self::Serve(cmd) => cmd.execute(),

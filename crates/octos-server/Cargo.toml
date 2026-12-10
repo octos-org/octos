@@ -15,7 +15,9 @@ octos-core = { workspace = true }
 octos-ui-protocol = { workspace = true }
 octos-runtime-support = { workspace = true }
 octos-diagnostics = { workspace = true, features = ["github"] }
-octos-agent = { workspace = true }
+# Until this crate has features of its own for them, every optional part of
+# octos-agent is built, as it was when they were its defaults.
+octos-agent = { workspace = true, features = ["browser", "mcp", "pdf", "pty", "web"] }
 octos-ext-peers = { workspace = true }
 octos-ext-voice = { workspace = true }
 octos-memory = { workspace = true }

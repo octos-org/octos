@@ -156,7 +156,19 @@ rustix = { version = "1.1", features = ["fs", "process", "net"] }
 # `embed-llama` is on by default: the in-process EmbeddingGemma embedder
 # behind memory search (docs/adr/personal-memory-tiers.md). Building it needs
 # cmake + a C++ toolchain; `--no-default-features --features api` opts out.
-default = ["api", "embed-llama", "impersonate"]
+default = ["api", "embed-llama", "impersonate", "browser", "mcp", "pdf", "pty", "web"]
+# The optional parts of octos-agent, each named as it is there and passed on.
+# All on by default, and `api` turns them on too: the server uses them, and a
+# `--no-default-features --features api` build keeps every tool it had. Only
+# a build without `api` can leave them out. Until the server crates pass them
+# on as well, they are still built whenever one of those crates is, which is
+# every build of this binary; what these switch off today is this crate's own
+# use of them.
+browser = ["octos-agent/browser"]
+mcp = ["octos-agent/mcp"]
+pdf = ["octos-agent/pdf"]
+pty = ["octos-agent/pty"]
+web = ["octos-agent/web"]
 # Results-page engines that need a browser-like client (Google's page for
 # simple phones, as SearXNG does; octos-research `impersonate`, BoringSSL,
 # needs cmake). A choice of this binary, not a default of octos-agent: a
@@ -173,7 +185,7 @@ embed-llama-cuda = ["embed-llama", "octos-embed-llama/cuda", "octos-server/embed
 # handlers and the admin dashboard's Matrix invite UI reference matrix-only
 # types (e.g. `octos_bus::MatrixInviteStore`), so the API cannot compile
 # without it.
-api = ["dep:axum", "dep:tower-http", "dep:tokio-util", "dep:hyper-util", "dep:futures", "dep:tokio-tungstenite", "dep:rustls", "dep:rustls-native-certs", "dep:metrics-exporter-prometheus", "dep:lettre", "dep:rand", "dep:sysinfo", "dep:subtle", "dep:async-imap", "dep:tokio-rustls", "octos-bus/feishu", "octos-bus/wecom-bot", "octos-services/api", "octos-server/api", "matrix"]
+api = ["dep:axum", "dep:tower-http", "dep:tokio-util", "dep:hyper-util", "dep:futures", "dep:tokio-tungstenite", "dep:rustls", "dep:rustls-native-certs", "dep:metrics-exporter-prometheus", "dep:lettre", "dep:rand", "dep:sysinfo", "dep:subtle", "dep:async-imap", "dep:tokio-rustls", "octos-bus/feishu", "octos-bus/wecom-bot", "octos-services/api", "octos-server/api", "matrix", "browser", "mcp", "pdf", "pty", "web"]
 # Deterministic AppUI protocol fixtures and evidence capture for explicit test
 # lanes only. Normal production binaries never enable this feature.
 transport-test-fixtures = ["api", "octos-server/transport-test-fixtures"]

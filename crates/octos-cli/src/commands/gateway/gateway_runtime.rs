@@ -26,10 +26,11 @@ use tracing::{info, warn};
 
 use super::build_system_prompt;
 use super::message_preprocessing;
+#[cfg(feature = "web")]
+use super::profile_factory::profile_search_provider_keys;
 use super::profile_factory::{
     self, ProfileActorFactoryBuilder, apply_config_tool_filters, build_plugin_env,
-    build_research_synthesis_config, profile_plugin_env, profile_search_provider_keys,
-    register_fallback_sub_providers,
+    build_research_synthesis_config, profile_plugin_env, register_fallback_sub_providers,
 };
 use super::{account_handler, adapters, skills_handler};
 use super::{build_profiled_session_key, resolve_dispatch_profile_id};
@@ -699,6 +700,7 @@ impl GatewayRuntime {
                         .wrap_err("failed to open tool config store")?,
                 )
             };
+        #[cfg(feature = "web")]
         let profile_search_keys = resolved_profile
             .as_ref()
             .map(profile_search_provider_keys)
@@ -833,6 +835,7 @@ impl GatewayRuntime {
                     data_dir.join("skill-output").to_string_lossy().to_string(),
                 );
                 tools.inject_tool_config(tool_config.clone());
+                #[cfg(feature = "web")]
                 if !profile_search_keys.is_empty() {
                     tools.register(
                         octos_agent::WebSearchTool::new()
@@ -996,6 +999,7 @@ impl GatewayRuntime {
             tools.register(octos_agent::ManageSkillsTool::new(data_dir.join("skills")));
 
             // Research synthesis tool (shared, no per-session state)
+            #[cfg(feature = "web")]
             tools.register(octos_agent::SynthesizeResearchTool::new(
                 llm.clone(),
                 data_dir.clone(),

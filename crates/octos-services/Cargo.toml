@@ -9,7 +9,9 @@ description = "Self-contained support services extracted from octos-cli (persona
 [dependencies]
 octos-core = { workspace = true }
 octos-runtime-support = { workspace = true }
-octos-agent = { workspace = true }
+# Until this crate has features of its own for them, every optional part of
+# octos-agent is built, as it was when they were its defaults.
+octos-agent = { workspace = true, features = ["browser", "mcp", "pdf", "pty", "web"] }
 octos-plugin = { workspace = true }
 octos-memory = { workspace = true }
 octos-store = { workspace = true }
