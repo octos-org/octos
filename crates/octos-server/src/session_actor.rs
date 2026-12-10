@@ -8313,6 +8313,69 @@ impl SessionActor {
     }
 }
 
+/// One turn's status bubble plus the forwarder that streams progress into it
+/// (skipped when `require_edit` and the channel cannot edit messages).
+#[allow(clippy::too_many_arguments)]
+fn start_turn_status(
+    status_indicator: Option<&Arc<StatusComposer>>,
+    agent: &Agent,
+    stream_rx: crate::stream_reporter::StreamEventReceiver,
+    chat_id: &str,
+    prompt: &str,
+    tracker: &Arc<TokenTracker>,
+    voice_transcript: Option<String>,
+    user_status_config: &UserStatusConfig,
+    sender_user_id: &Option<String>,
+    thread_id: &Option<String>,
+    active_sessions: &Arc<RwLock<ActiveSessionStore>>,
+    session_key: &SessionKey,
+    require_edit: bool,
+) -> (Option<ComposerHandle>, Option<JoinHandle<StreamResult>>) {
+    let Some(si) = status_indicator else {
+        return (None, None);
+    };
+    // Matrix app-reply hook: tools tagged "app_reply" produce GPU cards
+    // that replace the agent's text reply on capable clients. When any
+    // such tool is registered AND we're on matrix, suppress the persistent
+    // status message and final streamed text after an app-reply succeeds.
+    let app_reply_tools: Arc<HashSet<String>> = Arc::new(
+        agent
+            .tool_registry()
+            .names_with_tag("app_reply")
+            .into_iter()
+            .collect(),
+    );
+    let persist_visible_status = si.channel().name() != "matrix" || app_reply_tools.is_empty();
+    let status_handle = si.start_with_thread(
+        chat_id.to_string(),
+        prompt,
+        Arc::clone(tracker),
+        voice_transcript,
+        user_status_config,
+        sender_user_id.clone(),
+        thread_id.clone(),
+        persist_visible_status,
+    );
+    let channel = Arc::clone(si.channel());
+    if require_edit && !channel.supports_edit() {
+        return (Some(status_handle), None);
+    }
+    let forwarder = crate::stream_reporter::spawn_stream_forwarder(
+        stream_rx,
+        channel,
+        chat_id.to_string(),
+        Some(Arc::clone(&status_handle.cancelled)),
+        Some(Arc::clone(&status_handle.status_msg_id)),
+        Arc::clone(active_sessions),
+        session_key.clone(),
+        sender_user_id.clone(),
+        Some(status_handle.operation_updater()),
+        thread_id.clone(),
+        app_reply_tools,
+    );
+    (Some(status_handle), Some(forwarder))
+}
+
 /// How [`SessionActor::persist_turn_messages`] treats the turn's first user row.
 #[derive(Clone, Copy)]
 enum TurnUserRow<'a> {
