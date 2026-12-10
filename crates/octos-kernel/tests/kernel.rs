@@ -120,103 +120,135 @@ fn agent(script: &Arc<Script>, runs: &Arc<AtomicUsize>, terminate: bool) -> Agen
     agent
 }
 
-fn roles(session: &[Message]) -> Vec<MessageRole> {
-    session.iter().map(|message| message.role).collect()
-}
-
+/// Each row is one run that starts from a system message and the prompt "hi":
+/// the scripted replies, how the run ends, how often the echo tool ran, the
+/// input tokens counted, the length of the last request the model received,
+/// and the role and content of every message after the system message (a
+/// content that starts with `~` only has to be contained). The echo tool asks
+/// to end the run in the row that ends `Stopped`; the row that ends
+/// `Cancelled` starts with a cancelled token.
 #[tokio::test]
-async fn runs_tool_calls_until_the_model_stops_asking() {
-    let script = Script::new(vec![
-        calls(
-            StopReason::ToolUse,
-            &[("echo", r#"{"text":"one"}"#), ("echo", r#"{"text":"two"}"#)],
+async fn scripted_runs_end_as_the_loop_contract_says() {
+    use MessageRole::{Assistant as A, Tool as T, User as U};
+    let usage = |input_tokens| {
+        StreamEvent::Usage(TokenUsage {
+            input_tokens,
+            ..TokenUsage::default()
+        })
+    };
+    let one = r#"{"text":"one"}"#;
+    let two = r#"{"text":"two"}"#;
+    let ask = |stop| calls(stop, &[("echo", one)]);
+    let rows: Vec<(Vec<Vec<StreamEvent>>, RunEnd, usize, u32, usize, &[_])> = vec![
+        // Tool calls run until the model stops asking; the second request
+        // carries their results.
+        (
+            vec![
+                calls(StopReason::ToolUse, &[("echo", one), ("echo", two)]),
+                text("done"),
+            ],
+            RunEnd::Done,
+            2,
+            0,
+            5,
+            &[(U, "hi"), (A, ""), (T, "one"), (T, "two"), (A, "done")],
         ),
-        text("done"),
-    ]);
-    let runs = Arc::new(AtomicUsize::new(0));
-    let mut session = vec![Message::system("sys")];
-    let out = agent(&script, &runs, false)
-        .run(
-            &mut session,
-            vec![Message::user("hi")],
-            &CancellationToken::new(),
-        )
-        .await;
-
-    assert_eq!(out.end, RunEnd::Done);
-    assert_eq!(runs.load(Ordering::SeqCst), 2);
-    use MessageRole::{Assistant, System, Tool, User};
-    assert_eq!(
-        roles(&session),
-        [System, User, Assistant, Tool, Tool, Assistant]
-    );
-    assert_eq!(
-        (session[3].content.as_str(), session[4].content.as_str()),
-        ("one", "two")
-    );
-    assert_eq!(session[3].tool_call_id.as_deref(), Some("c0"));
-    assert_eq!(session[5].content, "done");
-    assert_eq!(out.messages.len(), 5);
-    // The second request carried the tool results.
-    assert_eq!(script.requests.lock().unwrap()[1].len(), 5);
-}
-
-#[tokio::test]
-async fn does_not_execute_calls_it_cannot_trust() {
-    let script = Script::new(vec![
-        calls(StopReason::MaxTokens, &[("echo", r#"{"text":"cut"}"#)]),
-        calls(
-            StopReason::ToolUse,
-            &[("echo", r#"{"text":"#), ("missing", "{}")],
+        // Calls it cannot trust are answered without being executed.
+        (
+            vec![
+                ask(StopReason::MaxTokens),
+                calls(
+                    StopReason::ToolUse,
+                    &[("echo", r#"{"text":"#), ("missing", "{}")],
+                ),
+                text("done"),
+            ],
+            RunEnd::Done,
+            0,
+            0,
+            7,
+            &[
+                (U, "hi"),
+                (A, ""),
+                (T, "~output token limit"),
+                (A, ""),
+                (T, "~not valid JSON"),
+                (T, "~not found"),
+                (A, "done"),
+            ],
         ),
-        text("done"),
-    ]);
-    let runs = Arc::new(AtomicUsize::new(0));
-    let mut session = Vec::new();
-    agent(&script, &runs, false)
-        .run(
-            &mut session,
-            vec![Message::user("hi")],
-            &CancellationToken::new(),
-        )
-        .await;
+        // The run stops when every call of a batch terminates.
+        (
+            vec![ask(StopReason::ToolUse)],
+            RunEnd::Stopped,
+            1,
+            0,
+            2,
+            &[(U, "hi"), (A, ""), (T, "one")],
+        ),
+        // A cancelled run calls nothing.
+        (Vec::new(), RunEnd::Cancelled, 0, 0, 0, &[(U, "hi")]),
+        // Usage arrives as a running total (5, then 9; 4 before the error),
+        // is counted once and kept when the run fails.
+        (
+            vec![
+                vec![
+                    usage(5),
+                    ask(StopReason::ToolUse).remove(0),
+                    usage(9),
+                    StreamEvent::Done(StopReason::ToolUse),
+                ],
+                vec![usage(4), StreamEvent::Error("boom".into())],
+            ],
+            RunEnd::Failed,
+            1,
+            13,
+            4,
+            &[(U, "hi"), (A, ""), (T, "one")],
+        ),
+    ];
 
-    assert_eq!(runs.load(Ordering::SeqCst), 0);
-    assert!(session[2].content.contains("output token limit"));
-    assert!(session[4].content.contains("not valid JSON"));
-    assert!(session[5].content.contains("not found"));
-}
+    for (row, (replies, end, ran, input_tokens, last_request, expected)) in
+        rows.into_iter().enumerate()
+    {
+        let script = Script::new(replies);
+        let runs = Arc::new(AtomicUsize::new(0));
+        let cancel = CancellationToken::new();
+        if end == RunEnd::Cancelled {
+            cancel.cancel();
+        }
+        let mut session = vec![Message::system("sys")];
+        let out = agent(&script, &runs, end == RunEnd::Stopped)
+            .run(&mut session, vec![Message::user("hi")], &cancel)
+            .await;
 
-#[tokio::test]
-async fn stops_when_every_call_of_a_batch_terminates() {
-    let script = Script::new(vec![calls(
-        StopReason::ToolUse,
-        &[("echo", r#"{"text":"bye"}"#)],
-    )]);
-    let runs = Arc::new(AtomicUsize::new(0));
-    let mut session = Vec::new();
-    let out = agent(&script, &runs, true)
-        .run(
-            &mut session,
-            vec![Message::user("hi")],
-            &CancellationToken::new(),
-        )
-        .await;
-    assert_eq!(out.end, RunEnd::Stopped);
-    assert_eq!(session.len(), 3);
-}
-
-#[tokio::test]
-async fn a_cancelled_run_calls_nothing() {
-    let script = Script::new(Vec::new());
-    let cancel = CancellationToken::new();
-    cancel.cancel();
-    let mut session = Vec::new();
-    let out = agent(&script, &Arc::default(), false)
-        .run(&mut session, vec![Message::user("hi")], &cancel)
-        .await;
-    assert_eq!(out.end, RunEnd::Cancelled);
-    assert_eq!(roles(&session), [MessageRole::User]);
+        assert_eq!(out.end, end, "row {row}");
+        let error = out.error.map(|error| error.to_string());
+        assert_eq!(error.is_some(), end == RunEnd::Failed, "row {row}");
+        assert!(error.is_none_or(|error| error.contains("boom")));
+        assert_eq!(runs.load(Ordering::SeqCst), ran, "row {row}");
+        assert_eq!(out.usage.input_tokens, input_tokens, "row {row}");
+        let requests = script.requests.lock().unwrap();
+        assert_eq!(requests.last().map_or(0, Vec::len), last_request);
+        assert_eq!(session[0].role, MessageRole::System, "row {row}");
+        assert_eq!(out.messages.len(), expected.len(), "row {row}");
+        assert_eq!(session.len(), expected.len() + 1, "row {row}");
+        let mut call_ids = Vec::new();
+        for (message, (role, content)) in session[1..].iter().zip(expected) {
+            assert_eq!(message.role, *role, "row {row}");
+            match content.strip_prefix('~') {
+                Some(part) => assert!(message.content.contains(part), "row {row}"),
+                None => assert_eq!(message.content, *content, "row {row}"),
+            }
+            // A tool result answers a call of the assistant message before it.
+            if let Some(calls) = &message.tool_calls {
+                call_ids = calls.iter().map(|call| call.id.clone()).collect();
+            }
+            if message.role == MessageRole::Tool {
+                assert_eq!(message.tool_call_id, Some(call_ids.remove(0)));
+            }
+        }
+    }
 }
 
 /// Steers after the first turn, asks for one extra turn after the second,
@@ -323,44 +355,6 @@ async fn compacts_before_a_request_that_would_not_fit() {
     }
     assert_eq!(session.last().unwrap().content, "done");
     assert!(session.len() < 14);
-}
-
-#[tokio::test]
-async fn counts_usage_once_and_keeps_it_when_the_run_fails() {
-    let usage = |input_tokens| {
-        StreamEvent::Usage(TokenUsage {
-            input_tokens,
-            ..TokenUsage::default()
-        })
-    };
-    let script = Script::new(vec![
-        // Usage arrives as a running total: 5, then 9.
-        vec![
-            usage(5),
-            StreamEvent::ToolCallDelta {
-                index: 0,
-                id: Some("c0".into()),
-                name: Some("echo".into()),
-                arguments_delta: r#"{"text":"x"}"#.into(),
-            },
-            usage(9),
-            StreamEvent::Done(StopReason::ToolUse),
-        ],
-        vec![usage(4), StreamEvent::Error("boom".into())],
-    ]);
-    let mut session = Vec::new();
-    let out = agent(&script, &Arc::default(), false)
-        .run(
-            &mut session,
-            vec![Message::user("hi")],
-            &CancellationToken::new(),
-        )
-        .await;
-
-    assert_eq!(out.end, RunEnd::Failed);
-    assert!(out.error.unwrap().to_string().contains("boom"));
-    assert_eq!(out.usage.input_tokens, 13);
-    assert_eq!(out.messages.len(), 3);
 }
 
 /// Sums the input tokens reported to `after_turn`.
