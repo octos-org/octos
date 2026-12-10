@@ -1104,8 +1104,9 @@ impl SessionRuntime {
         }
         // Post-memory half AFTER the named segment — the pre-refactor
         // order (memory before skills/tool guidance).
-        if !profile.prompt_parts.post_memory.is_empty() {
-            agent.append_system_prompt(&profile.prompt_parts.post_memory);
+        let post_memory = profile.prompt_parts.post_memory_for_session();
+        if !post_memory.is_empty() {
+            agent.append_system_prompt(&post_memory);
         }
 
         let agent = Arc::new(agent);

@@ -46,6 +46,8 @@ pub struct GatewayPromptParts {
     /// then carries the rules of the tools handed to the model, not of every
     /// tool it could reach through discovery.
     pub one_shot: bool,
+    /// Where the list of installed skills sits in `post_memory`.
+    pub skills_summary: std::ops::Range<usize>,
 }
 
 impl GatewayPromptParts {
@@ -113,6 +115,16 @@ impl GatewayPromptParts {
         }
         projected.push_str(suffix);
         projected
+    }
+
+    /// What follows the memory slot in a session. A one-message session gets
+    /// it without the list of installed skills.
+    pub fn post_memory_for_session(&self) -> std::borrow::Cow<'_, str> {
+        if !self.one_shot || self.skills_summary.is_empty() {
+            return (&self.post_memory).into();
+        }
+        let (start, end) = (self.skills_summary.start, self.skills_summary.end);
+        format!("{}{}", &self.post_memory[..start], &self.post_memory[end..]).into()
     }
 
     /// The joined prompt WITHOUT a memory block — for read-only consumers
@@ -260,9 +272,11 @@ pub async fn build_system_prompt(
     }
 
     // Append skills summary
+    let before_summary = prompt.len();
     if let Ok(summary) = skills_loader.build_skills_summary().await {
         push_section(&mut prompt, "Available Skills", &summary);
     }
+    let skills_summary = before_summary..prompt.len();
 
     // Append tool preferences summary
     push_section(
@@ -276,6 +290,7 @@ pub async fn build_system_prompt(
         post_memory: prompt,
         uses_bundled_base: base.is_none() && runtime == compiled,
         one_shot: false,
+        skills_summary,
     }
 }
 
