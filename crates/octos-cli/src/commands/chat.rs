@@ -915,6 +915,7 @@ impl ChatCommand {
                 provider: None,
                 tool_profile: Some(prep.tool_profile),
                 save_episodes: !self.no_session_persistence,
+                one_shot: self.message.is_some(),
             },
             &prep.config_home,
             self.no_session_persistence,
