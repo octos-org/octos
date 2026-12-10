@@ -26,10 +26,12 @@ use crate::{Event, KernelSession, Session, Sink, Start};
 #[derive(Parser)]
 #[command(name = "octos --minimal", version)]
 struct Args {
-    /// Model id, as the endpoint names it. Default: $OCTOS_MODEL.
+    /// Model id, as the endpoint names it. Default: $OCTOS_MODEL, else
+    /// $OPENAI_MODEL or $ANTHROPIC_MODEL, by `--api-type`.
     #[arg(long)]
     model: Option<String>,
-    /// Endpoint base URL. Default: $OCTOS_BASE_URL, else the API's own.
+    /// Endpoint base URL. Default: $OCTOS_BASE_URL, else $OPENAI_BASE_URL or
+    /// $ANTHROPIC_BASE_URL, by `--api-type`, else the API's own.
     #[arg(long)]
     base_url: Option<String>,
     /// Wire protocol of the endpoint.
@@ -125,6 +127,7 @@ async fn chat(args: Args) -> Result<()> {
         }
     };
     let mut total = (0, 0);
+    let mut answered = false;
 
     // Ctrl-C ends the program while it waits for a message, and stops the
     // work while a message is being answered.
@@ -135,12 +138,19 @@ async fn chat(args: Args) -> Result<()> {
             None => tokio::select! {
                 line = lines.next_line() => match line? {
                     Some(line) => line,
+                    // Standard input ended before any message: nothing ran.
+                    None if !answered => {
+                        bail!("no message: pass --message or write one per line to standard input")
+                    }
                     None => break,
                 },
                 _ = tokio::signal::ctrl_c() => break,
             },
         };
         if prompt.trim().is_empty() {
+            if args.message.is_some() {
+                bail!("no message: --message is empty");
+            }
             continue;
         }
         let cancel = CancellationToken::new();
@@ -159,6 +169,7 @@ async fn chat(args: Args) -> Result<()> {
                 }
             }
         }?;
+        answered = true;
         total.0 += reply.input_tokens;
         total.1 += reply.output_tokens;
         if args.json {
@@ -242,12 +253,19 @@ fn provider(args: &Args) -> Result<Arc<dyn LlmProvider>> {
     let key_env = args.api_key_env.as_deref().unwrap_or(default_env);
     let key = std::env::var(key_env)
         .wrap_err_with(|| format!("the API key is read from ${key_env}, which is not set"))?;
-    let from_env = |name: &str| std::env::var(name).ok().filter(|value| !value.is_empty());
-    let model = args.model.clone().or_else(|| from_env("OCTOS_MODEL"));
-    let Some(model) = model else {
-        bail!("no model: pass --model or set $OCTOS_MODEL");
+    // octos' own variable first, then the one the API's own tools read, so a
+    // harness that sets only the standard variables needs no wrapper.
+    let standard = if anthropic { "ANTHROPIC" } else { "OPENAI" };
+    let from_env = |name: &str| {
+        [format!("OCTOS_{name}"), format!("{standard}_{name}")]
+            .iter()
+            .find_map(|name| std::env::var(name).ok().filter(|value| !value.is_empty()))
     };
-    let base_url = args.base_url.clone().or_else(|| from_env("OCTOS_BASE_URL"));
+    let model = args.model.clone().or_else(|| from_env("MODEL"));
+    let Some(model) = model else {
+        bail!("no model: pass --model or set $OCTOS_MODEL or ${standard}_MODEL");
+    };
+    let base_url = args.base_url.clone().or_else(|| from_env("BASE_URL"));
     Ok(if anthropic {
         let provider = AnthropicProvider::new(key, model);
         Arc::new(match base_url {
