@@ -26,9 +26,9 @@ use super::build_system_prompt;
 use crate::commands::chat::resolve_provider_policy;
 use crate::config::{Config, detect_provider};
 use crate::runtime::embedder::create_embedder_async;
-pub(crate) use crate::runtime::profile_env::{
-    build_research_synthesis_config, profile_plugin_env, profile_search_provider_keys,
-};
+#[cfg(feature = "web")]
+pub(crate) use crate::runtime::profile_env::profile_search_provider_keys;
+pub(crate) use crate::runtime::profile_env::{build_research_synthesis_config, profile_plugin_env};
 use crate::session_actor::{
     ActorFactory, PendingMessages, PipelineToolFactory, SessionTaskQueryStore,
     SnapshotToolRegistryFactory,
@@ -329,9 +329,15 @@ pub(super) async fn start_mcp_servers_into(
     if servers.is_empty() {
         return;
     }
+    #[cfg(feature = "mcp")]
     match octos_agent::McpClient::start(servers).await {
         Ok(client) => client.register_tools(tools),
         Err(e) => warn!("{label} MCP initialization failed: {e}"),
+    }
+    #[cfg(not(feature = "mcp"))]
+    {
+        let _ = tools;
+        warn!("{label} MCP servers are configured, but this build has no MCP client");
     }
 }
 
@@ -340,12 +346,15 @@ pub(super) fn register_browser_timeout(
     secs: Option<u64>,
     tool_config: &Arc<octos_agent::ToolConfigStore>,
 ) {
+    #[cfg(feature = "browser")]
     if let Some(secs) = secs {
         tools.register(
             octos_agent::BrowserTool::with_timeout(Duration::from_secs(secs))
                 .with_config(tool_config.clone()),
         );
     }
+    #[cfg(not(feature = "browser"))]
+    let _ = (tools, secs, tool_config);
 }
 
 /// Apply `config`'s tool policy, context-based tag filter and provider-specific
@@ -653,7 +662,9 @@ impl ProfileActorFactoryBuilder {
                 }
                 actor_plugin_dirs = plugin_dirs.clone();
                 actor_plugin_env = plugin_env;
+                #[cfg(feature = "web")]
                 let search_provider_keys = profile_search_provider_keys(&effective_profile);
+                #[cfg(feature = "web")]
                 if !search_provider_keys.is_empty() {
                     tools.register(
                         octos_agent::WebSearchTool::new()
@@ -662,10 +673,12 @@ impl ProfileActorFactoryBuilder {
                     );
                 }
 
+                #[cfg(feature = "web")]
                 tools.register(
                     octos_agent::DeepSearchTool::new(profile_data_dir.join("research"))
                         .with_provider_keys(search_provider_keys),
                 );
+                #[cfg(feature = "web")]
                 tools.register(octos_agent::SynthesizeResearchTool::new(
                     llm.clone(),
                     profile_data_dir.clone(),

@@ -62,7 +62,7 @@ oasp-sdk = { git = "https://github.com/OminiX-ai/oasp-sdk-rs.git", tag = "v0.1.0
 octos-llm = { path = "crates/octos-llm" }
 octos-kernel = { path = "crates/octos-kernel" }
 octos-drivers = { path = "crates/octos-drivers" }
-octos-agent = { path = "crates/octos-agent" }
+octos-agent = { path = "crates/octos-agent", default-features = false }
 octos-ext-admin = { path = "crates/octos-ext-admin" }
 octos-ext-peers = { path = "crates/octos-ext-peers" }
 octos-ext-voice = { path = "crates/octos-ext-voice" }
