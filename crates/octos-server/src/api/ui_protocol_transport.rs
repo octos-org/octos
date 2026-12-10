@@ -320,6 +320,8 @@ mod turn_service;
 mod turn_tools;
 #[path = "oup/turn_voice.rs"]
 mod turn_voice;
+#[path = "oup/turn_voice_input.rs"]
+mod turn_voice_input;
 #[path = "oup/wire_delivery.rs"]
 mod wire_delivery;
 
