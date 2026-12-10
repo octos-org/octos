@@ -304,6 +304,8 @@ mod turn_finish;
 mod turn_goal;
 #[path = "oup/turn_helpers.rs"]
 mod turn_helpers;
+#[path = "oup/turn_interrupt.rs"]
+mod turn_interrupt;
 #[path = "oup/turn_review.rs"]
 mod turn_review;
 #[path = "oup/turn_service.rs"]
