@@ -78,6 +78,7 @@ pub enum TurnEvent {
     ToolFinished {
         id: String,
         name: String,
+        output: String,
         is_error: bool,
     },
     ModelResponse {
@@ -436,6 +437,7 @@ impl Agent {
         hook.event(TurnEvent::ToolFinished {
             id: call.id.clone(),
             name: call.name.clone(),
+            output: tool_output_preview(&result.content, 8192),
             is_error: result.is_error,
         });
         result
@@ -496,9 +498,33 @@ impl Agent {
         hook.event(TurnEvent::ToolFinished {
             id: call.id.clone(),
             name: call.name.clone(),
+            output: tool_output_preview(&output.content, 8192),
             is_error: output.is_error,
         });
         output
+    }
+}
+
+fn tool_output_preview(blocks: &[Block], max_bytes: usize) -> String {
+    let mut joined = String::new();
+    for block in blocks {
+        let piece = match block {
+            Block::Text { text } if !text.is_empty() => text.as_str(),
+            Block::Image { .. } => "[image]",
+            _ => continue,
+        };
+        if !joined.is_empty() {
+            joined.push('\n');
+        }
+        joined.push_str(piece);
+        if joined.len() > max_bytes {
+            break;
+        }
+    }
+    if joined.len() <= max_bytes {
+        joined
+    } else {
+        format!("{}…", context::shorten(&joined, max_bytes))
     }
 }
 

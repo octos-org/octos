@@ -401,16 +401,22 @@ impl Hook for HarnessHook {
                     arguments: call.arguments,
                 });
             }
-            HarnessEvent::ToolFinished { id, name, is_error } => {
+            HarnessEvent::ToolFinished {
+                id,
+                name,
+                output,
+                is_error,
+            } => {
                 if let Ok(mut list) = self.tool_calls.lock()
                     && let Some(rec) = list.iter_mut().rev().find(|r| r.tool_call_id == id)
                 {
+                    rec.output = Some(output.clone());
                     rec.is_error = is_error;
                 }
                 let _ = self.events.send(TurnEvent::ToolCompleted {
                     tool_call_id: id,
                     name,
-                    output: String::new(),
+                    output,
                     is_error,
                 });
             }
@@ -731,9 +737,18 @@ mod tests {
                         .await
                         .unwrap();
                 }
-                TurnEvent::ToolCompleted { name, is_error, .. } => {
+                TurnEvent::ToolCompleted {
+                    name,
+                    output,
+                    is_error,
+                    ..
+                } => {
                     assert_eq!(name, "write_file");
                     assert!(!is_error);
+                    assert!(
+                        !output.is_empty(),
+                        "tool/completed should include output preview"
+                    );
                     saw_tool_done = true;
                 }
                 TurnEvent::Completed { content, usage, .. } => {
