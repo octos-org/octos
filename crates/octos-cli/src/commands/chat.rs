@@ -674,6 +674,9 @@ struct ChatJsonResult {
     input_tokens: u32,
     /// Completion tokens produced across the turn.
     output_tokens: u32,
+    /// Prompt tokens read from the provider's cache; `input_tokens` leaves
+    /// them out.
+    cache_read_tokens: u32,
 }
 
 impl ChatJsonResult {
@@ -965,6 +968,7 @@ impl ChatCommand {
                     model: outcome.model,
                     input_tokens: outcome.response.token_usage.input_tokens,
                     output_tokens: outcome.response.token_usage.output_tokens,
+                    cache_read_tokens: outcome.response.token_usage.cache_read_tokens,
                 };
                 println!("{}", result.to_json_line());
             } else {
