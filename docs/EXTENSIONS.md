@@ -1,16 +1,31 @@
-# Octos `v3-slim` Extensions & Migration Guide
+# Octos `v3-slim` Scope, Extensions & Migration Status
 
-> **Note for maintainers:** `v3-slim` keeps core `octos` minimal (~14K LOC, 6 crates). All peripheral capabilities now live in standalone repos that install on demand and attach over standard **MCP** or **OUP WebSocket**. The full pre-split history and legacy code remain untouched on the **`main`** branch for reference.
+> **Status (`v3-slim` working branch — `main` is untouched):** `v3-slim` is an aggressive slimming branch (~17.6K LOC across 6 crates). **`main` will not be modified or replaced until maintainer alignment on [octos#4091](https://github.com/octos-org/octos/issues/4091) and benchmark/acceptance gates pass.** All legacy code remains intact on `main`.
 
-## Where Legacy Modules Moved
+## Legacy Feature Accounting (Honest Classification)
 
-| Legacy Module (`main` branch) | New Home / Replacement | Integration |
-|---|---|---|
-| `crates/octos-bus` (Telegram, Discord, Feishu, WeCom, Matrix) | [`octos-org/octos-channels`](https://github.com/octos-org/octos-channels) | Standalone bridge connecting to `octos serve` over `/api/ui-protocol/ws` (OUP) |
-| `tools/browser`, `octos-research`, `deep-search`, `deep-crawl` | [`octos-org/octos-web-tools`](https://github.com/octos-org/octos-web-tools) | Stdio / HTTP MCP (`web_fetch`, `web_search`, `browser_open`, `browser_snapshot`, `browser_act`) |
-| `app-skills/office`, `crates/pptx-runtime` | [`octos-org/octos-office`](https://github.com/octos-org/octos-office) | CLI + Stdio / HTTP MCP (`office_create_docx/xlsx/pptx`, `office_extract/unpack/pack`); discovers system fonts at runtime |
-| `crates/octos-ext-voice`, `platform-skills/voice` | [`octos-org/octos-voice`](https://github.com/octos-org/octos-voice) | Stdio / HTTP MCP (`voice_synthesize`, `voice_transcribe`, `voice_status`) for OpenAI-compatible & local endpoints |
-| Legacy LLM providers (`oasp`, custom vendor wrappers) | `crates/octos-llm` | Configure via `openai_compatible`, `openai`, `anthropic`, or `gemini` with `--base-url` |
+Each legacy module on `main` falls into one of three categories: **Extracted (core parity)**, **Simplified Replacement (reduced scope)**, or **Removed (not in `v3-slim` or split repos)**.
+
+### 1. Extracted / Simplified into Standalone Repos (Install On Demand)
+
+| Legacy Module (`main`) | Status | New Repo | What Is Included vs. Omitted |
+|---|---|---|---|
+| `crates/octos-bus` (Telegram, Discord, Feishu, WeCom, Matrix) | **Simplified replacement** | [`octos-org/octos-channels`](https://github.com/octos-org/octos-channels) | Standalone OUP WS bridge (`/api/ui-protocol/ws`) with Telegram polling, Discord Gateway, Feishu webhook, WeCom (SHA-1 + AES-256-CBC + group webhook), Matrix `/sync`. **Omitted:** Email channel, Matrix user-mode bridge, `wecom_bot` WS long-connection, embedded session store, cron. |
+| `crates/octos-agent/src/tools/browser*`, `octos-research`, `deep-search`, `deep-crawl` | **Simplified replacement** | [`octos-org/octos-web-tools`](https://github.com/octos-org/octos-web-tools) | Standalone MCP Server (stdio + HTTP): `web_fetch` (fail-closed SSRF), `web_search` (Tavily/Brave/Serper/DDG), basic CDP browser (`browser_open`/`snapshot`/`act`). **Omitted:** multi-step research pipeline, browser human handoff, persistent profiles, download manager. |
+| `crates/app-skills/office`, `crates/app-skills/pptx-runtime` | **Simplified replacement** | [`octos-org/octos-office`](https://github.com/octos-org/octos-office) | Pure-Rust OOXML CLI + MCP Server (`create_docx/xlsx/pptx`, `extract`, `unpack`/`pack` with zip-slip/zip-bomb checks; runtime system font discovery). **Omitted:** `pptx-runtime` DeckCraft 19K-LOC layout/visual renderer, QA/proof wrappers, embedded font build scripts. |
+| `crates/octos-ext-voice`, `crates/platform-skills/voice` | **Simplified replacement** | [`octos-org/octos-voice`](https://github.com/octos-org/octos-voice) | Standalone MCP Server: `voice_synthesize`, `voice_transcribe`, `voice_status` (OpenAI-compatible TTS/STT + local fallback). **Omitted:** real-time full-duplex voice turns, OminiX voice model management. |
+
+### 2. Kept in `v3-slim` Core (Minimal Form)
+
+- **Harness & LLM** (`octos-llm`, `octos-harness`): Single agent loop, 7 core coding tools (`exec_command`, `read_file`, `write_file`, `edit_file`, `apply_patch`, `search`, `subagent`), MCP client, `AGENTS.md`/`SKILL.md`/`MEMORY.md` loading, OpenAI/Anthropic/Gemini/OpenAI-compatible providers + `FallbackProvider` failover. *(Note: macOS Seatbelt / bwrap sandbox fine-grained isolation is lighter than `main` and tracked in `#4091`.)*
+- **Server, Store & CLI** (`octos-store`, `octos-ui-protocol`, `octos-server`, `octos-cli`): Thin Axum HTTP + OUP WS, SQLite WAL + JSONL store, solo mode + minimal multi-user (one-time login links, team invite links, `owner`/`editor`/`reviewer` RBAC), minimal unified `goal` + 5-field `cron`, `usage/summary`, `session/search`, `octos ext` & `octos skill`.
+
+### 3. Removed (Not Carried Forward in `v3-slim`)
+
+- `octos-llm`: `oasp`, `vertex`, `openai_responses`, `credential_pool`, `adaptive`, `ominix`, billing/quota enforcement.
+- `octos-server` / `octos-agent` / extra crates: `octos-fleet` & `octos-fleet-worker`, `peers` / `octos-ext-peers`, `octos-memory` vector/entity store & `octos-embed-llama`, `octos-plugin` legacy SDK, `octos-services`, `octos-workflows`, `octos-diagnostics`, `weather`, `smart-home`, `ominix_runtime`, mandatory SMTP OTP login, heavy admin audit/metrics dashboards, `scripts/export-minimal.py`, and runtime legacy data recovery layers. *(Offline one-shot migration tool proposal is tracked in [octos#4091](https://github.com/octos-org/octos/issues/4091).)*
+
+---
 
 ## One-Line Extension Management (`octos ext`)
 
@@ -29,24 +44,13 @@ octos ext install channels
 octos ext remove voice
 ```
 
-## Skill Packages (`octos skill`)
-
-Skills are plain `SKILL.md` guides stored in `~/.octos/skills/<name>/SKILL.md` (also available via `skill/list`, `skill/read`, `skill/install`, and `skill/remove` OUP RPCs):
+## Skill Packages (`octos skill`) & Custom MCP Servers
 
 ```bash
 octos skill list
 octos skill install https://github.com/octos-org/octos-office --name office
-octos skill install ./my-local-skill
 octos skill remove office
-```
 
-## Attaching Any Third-Party MCP Server
-
-```bash
-# Stdio MCP server
 octos mcp add my-tool -- /path/to/my-mcp-binary --flag
-
-# Streamable HTTP MCP server
 octos mcp add remote-tool --url http://127.0.0.1:9000/mcp
-octos mcp list
 ```
