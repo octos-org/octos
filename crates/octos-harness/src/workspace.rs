@@ -12,6 +12,7 @@ use cap_primitives::{ambient_authority, fs as cap};
 use eyre::{Result, bail, eyre};
 
 const MAX_FILE: u64 = 8 * 1024 * 1024;
+const MAX_MEMORY_BYTES: usize = 16 * 1024;
 static TEMP_FILE_ID: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone)]
@@ -216,7 +217,7 @@ impl Location {
     }
 }
 
-/// Load root instructions and a bounded catalog of immediately available skills.
+/// Load root instructions, optional `MEMORY.md` files, and a bounded catalog of skills.
 pub fn instructions(workspace: &Path, data_dir: Option<&Path>) -> Result<String> {
     let mut text = String::new();
     let workspace = Workspace::new(workspace)?;
@@ -226,6 +227,12 @@ pub fn instructions(workspace: &Path, data_dir: Option<&Path>) -> Result<String>
         "Workspace AGENTS.md",
         &mut text,
     )?;
+    load_memory(
+        &workspace,
+        Path::new(".octos/MEMORY.md"),
+        "Project MEMORY.md",
+        &mut text,
+    );
     add_skills(&workspace, Path::new(".octos/skills"), &mut text)?;
     add_skills(&workspace, Path::new(".agents/skills"), &mut text)?;
     if let Some(data_dir) = data_dir {
@@ -236,9 +243,31 @@ pub fn instructions(workspace: &Path, data_dir: Option<&Path>) -> Result<String>
             "Operator AGENTS.md",
             &mut text,
         )?;
+        load_memory(&data, Path::new("MEMORY.md"), "User MEMORY.md", &mut text);
         add_skills(&data, Path::new("skills"), &mut text)?;
     }
+    text.push_str(
+        "\nLong-term Memory\nYou may maintain concise persistent project memory in `.octos/MEMORY.md` (and global user memory in `<data_dir>/MEMORY.md` when available) directly with `edit_file` or `write_file`.\n",
+    );
     Ok(text)
+}
+
+fn load_memory(workspace: &Workspace, path: &Path, label: &str, text: &mut String) {
+    let Ok(file) = workspace.locate(path, true) else {
+        return;
+    };
+    if !matches!(file.exists(), Ok(true)) {
+        return;
+    }
+    if let Ok(body) = file.text() {
+        let trimmed = body.trim();
+        if !trimmed.is_empty() {
+            text.push_str(&format!(
+                "\n{label}\n{}\n",
+                crate::context::shorten(trimmed, MAX_MEMORY_BYTES)
+            ));
+        }
+    }
 }
 
 fn load_instruction(
@@ -286,4 +315,36 @@ fn add_skills(workspace: &Workspace, dir: &Path, text: &mut String) -> Result<()
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn instructions_loads_global_and_project_memory_and_caps_at_16k() {
+        let ws = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+
+        // Missing MEMORY.md files are silently skipped.
+        let base = instructions(ws.path(), Some(data.path())).unwrap();
+        assert!(base.contains("Long-term Memory"));
+        assert!(!base.contains("Project MEMORY.md"));
+        assert!(!base.contains("User MEMORY.md"));
+
+        // Present files are loaded and truncated to 16 KiB.
+        std::fs::create_dir_all(ws.path().join(".octos")).unwrap();
+        std::fs::write(
+            ws.path().join(".octos/MEMORY.md"),
+            "Remember: run cargo clippy",
+        )
+        .unwrap();
+        let big_global = "x".repeat(MAX_MEMORY_BYTES + 2048);
+        std::fs::write(data.path().join("MEMORY.md"), &big_global).unwrap();
+
+        let loaded = instructions(ws.path(), Some(data.path())).unwrap();
+        assert!(loaded.contains("Project MEMORY.md\nRemember: run cargo clippy"));
+        assert!(loaded.contains("User MEMORY.md"));
+        assert!(loaded.len() < MAX_MEMORY_BYTES + 2048);
+    }
 }

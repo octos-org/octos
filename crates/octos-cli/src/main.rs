@@ -434,7 +434,7 @@ async fn dispatch(command: Commands, data_dir: PathBuf) -> Result<()> {
                 "multi-user"
             };
             eprintln!("octos serve listening on http://{bind_addr} [{mode}]");
-            let backend = Arc::new(HarnessTurnBackend::new());
+            let backend = Arc::new(HarnessTurnBackend::new().with_data_dir(data_dir.clone()));
             octos_server::serve(cfg, store, backend).await
         }
 
@@ -507,15 +507,12 @@ async fn run_chat(data_dir: PathBuf, args: ChatArgs) -> Result<()> {
 
     // Open local store for stored LLM routes, MCP connectors, and optional session persistence.
     let store = Store::open(&data_dir).ok();
-    let stored_route = store.as_ref().and_then(|s| {
-        s.list_llm_routes(SOLO_USER_ID).ok().and_then(|mut routes| {
-            routes
-                .iter()
-                .position(|r| r.config.is_default)
-                .map(|idx| routes.remove(idx))
-                .or_else(|| routes.into_iter().next())
-        })
-    });
+    let all_routes = store
+        .as_ref()
+        .and_then(|s| s.list_llm_routes(SOLO_USER_ID).ok())
+        .unwrap_or_default();
+    let stored_route = all_routes.first().cloned();
+    let fallback_routes: Vec<_> = all_routes.into_iter().skip(1).collect();
     let stored_profile = store
         .as_ref()
         .and_then(|s| s.get_profile(SOLO_USER_ID).ok().flatten());
@@ -578,7 +575,53 @@ async fn run_chat(data_dir: PathBuf, args: ChatArgs) -> Result<()> {
                 .filter(|v| !v.trim().is_empty())
         });
 
-    let provider = HttpProvider::new(protocol, &base_url, api_key, model.clone())?;
+    let primary_provider = HttpProvider::new(protocol, &base_url, api_key, model.clone())?;
+    let backups: Vec<octos_llm::NamedProvider> = fallback_routes
+        .iter()
+        .filter_map(|route| {
+            let (fb_proto, fb_default_url, fb_env_keys) = parse_protocol(&route.config.provider);
+            let fb_url = if route.config.base_url.trim().is_empty() {
+                fb_default_url
+            } else {
+                route.config.base_url.trim()
+            };
+            let fb_model = route.config.models.first()?.clone();
+            let fb_key = route
+                .api_key
+                .clone()
+                .filter(|k| !k.trim().is_empty())
+                .or_else(|| {
+                    fb_env_keys
+                        .iter()
+                        .find_map(|k| std::env::var(k).ok().filter(|v| !v.is_empty()))
+                });
+            let p = HttpProvider::new(fb_proto, fb_url, fb_key, fb_model.clone()).ok()?;
+            Some(octos_llm::NamedProvider::new(
+                format!("{}/{fb_model}", route.config.label),
+                Arc::new(p),
+            ))
+        })
+        .collect();
+    let provider: Arc<dyn octos_llm::LlmProvider> = if backups.is_empty() {
+        Arc::new(primary_provider)
+    } else {
+        let primary_label = stored_route
+            .as_ref()
+            .map(|r| format!("{}/{model}", r.config.label))
+            .unwrap_or_else(|| model.clone());
+        Arc::new(
+            octos_llm::FallbackProvider::new(
+                octos_llm::NamedProvider::new(primary_label, Arc::new(primary_provider)),
+                backups,
+            )
+            .with_on_failover(|ev| {
+                eprintln!(
+                    "warning: model route `{}` failed ({}); switched to backup `{}`",
+                    ev.from, ev.reason, ev.to
+                );
+            }),
+        )
+    };
 
     let interactive = args.prompt.is_none() && io::stdin().is_terminal();
     let ask = interactive && !args.dangerously_bypass_approvals_and_sandbox;
@@ -684,7 +727,7 @@ async fn run_chat(data_dir: PathBuf, args: ChatArgs) -> Result<()> {
         }
     }
 
-    let agent = Agent::new(Arc::new(provider), agent_config).with_mcp(mcp);
+    let agent = Agent::new(provider, agent_config).with_mcp(mcp);
     let mut session = Session::new(&cwd)?.with_instructions(instructions(&cwd, Some(&data_dir))?);
 
     // Optional store session tracking when `--session` is explicitly provided.

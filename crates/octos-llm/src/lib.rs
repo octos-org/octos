@@ -1,3 +1,4 @@
+mod fallback;
 mod http;
 mod wire;
 
@@ -6,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::ops::AddAssign;
 
+pub use fallback::{FallbackEvent, FallbackProvider, NamedProvider};
 pub use http::HttpProvider;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -207,6 +209,19 @@ impl Error {
         ]
         .iter()
         .any(|term| message.contains(term))
+    }
+
+    /// True when the error is transient (408/429/5xx/529 or interrupted/network failure)
+    /// and eligible for retry or provider failover.
+    pub fn is_retryable(&self) -> bool {
+        matches!(
+            self,
+            Self::Interrupted(_)
+                | Self::Http {
+                    status: 408 | 429 | 500..=599,
+                    ..
+                }
+        )
     }
 }
 

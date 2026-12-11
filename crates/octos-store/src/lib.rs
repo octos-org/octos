@@ -494,4 +494,95 @@ mod tests {
                 .is_none()
         );
     }
+
+    #[test]
+    fn usage_summary_and_session_search() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+
+        let (s1, _) = store
+            .open_or_create_session(None, "u1", "p1", "/tmp", None, Some("Memory_Fix 100%"))
+            .unwrap();
+        let (s2, _) = store
+            .open_or_create_session(None, "u1", "p1", "/tmp", None, Some("Other Chat"))
+            .unwrap();
+        let (other_profile, _) = store
+            .open_or_create_session(None, "u2", "p2", "/tmp", None, Some("Secret"))
+            .unwrap();
+
+        let u1 = octos_ui_protocol::TurnUsage {
+            input_tokens: 100,
+            output_tokens: 50,
+            cache_read_tokens: 40,
+            cache_write_tokens: 0,
+        };
+        let u2 = octos_ui_protocol::TurnUsage {
+            input_tokens: 200,
+            output_tokens: 30,
+            cache_read_tokens: 60,
+            cache_write_tokens: 0,
+        };
+        store
+            .append_message(
+                &s1.session_id,
+                Some("t1"),
+                "assistant",
+                "Done",
+                None,
+                &[],
+                &[],
+                Some(&u1),
+            )
+            .unwrap();
+        store
+            .append_message(
+                &s2.session_id,
+                Some("t2"),
+                "assistant",
+                "Configured failover route cleanly",
+                None,
+                &[],
+                &[],
+                Some(&u2),
+            )
+            .unwrap();
+        store
+            .append_message(
+                &other_profile.session_id,
+                Some("t3"),
+                "assistant",
+                "failover secret",
+                None,
+                &[],
+                &[],
+                Some(&u2),
+            )
+            .unwrap();
+
+        let summary = store.usage_summary("p1", None).unwrap();
+        assert_eq!(summary.totals.input_tokens, 300);
+        assert_eq!(summary.totals.output_tokens, 80);
+        assert_eq!(summary.totals.cache_read_tokens, 100);
+        assert_eq!(summary.totals.turns, 2);
+        assert_eq!(summary.daily.len(), 1);
+
+        // Future cutoff excludes existing turns
+        let future = store
+            .usage_summary("p1", Some(chrono::Utc::now().timestamp() + 3600))
+            .unwrap();
+        assert_eq!(future.totals.turns, 0);
+
+        // Message search respects profile boundary
+        let hits = store.search_sessions("p1", "failover", 10).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].session_id, s2.session_id);
+        assert_eq!(hits[0].matched_in, "message");
+        assert!(hits[0].snippet.contains("**failover**"));
+
+        // Title search with SQL LIKE wildcards escaped safely
+        let title_hits = store.search_sessions("p1", "Memory_Fix 100%", 10).unwrap();
+        assert_eq!(title_hits.len(), 1);
+        assert_eq!(title_hits[0].session_id, s1.session_id);
+        assert_eq!(title_hits[0].matched_in, "title");
+    }
 }

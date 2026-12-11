@@ -64,6 +64,7 @@ pub struct TurnRequest {
     pub model: Option<String>,
     pub effort: Option<String>,
     pub llm_route: Option<LlmRouteSecret>,
+    pub fallback_routes: Vec<LlmRouteSecret>,
     pub mcp_connectors: Vec<McpConnectorConfig>,
 }
 

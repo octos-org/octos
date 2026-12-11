@@ -67,6 +67,8 @@ pub mod methods {
     pub const SESSION_FORK: &str = "session/fork";
     pub const SESSION_ROLLBACK: &str = "session/rollback";
     pub const SESSION_APPEND_MESSAGE: &str = "session/append_message";
+    pub const SESSION_SEARCH: &str = "session/search";
+    pub const USAGE_SUMMARY: &str = "usage/summary";
     pub const TURN_START: &str = "turn/start";
     pub const TURN_INTERRUPT: &str = "turn/interrupt";
     pub const TURN_STATE_GET: &str = "turn/state/get";
@@ -136,6 +138,8 @@ pub mod methods {
         SESSION_FORK,
         SESSION_ROLLBACK,
         SESSION_APPEND_MESSAGE,
+        SESSION_SEARCH,
+        USAGE_SUMMARY,
         TURN_START,
         TURN_INTERRUPT,
         TURN_STATE_GET,

@@ -16,7 +16,7 @@ use octos_harness::{
     Message as HarnessMessage, Role as HarnessRole, Session as HarnessSession,
     ToolCall as HarnessToolCall, TurnEvent as HarnessEvent, instructions,
 };
-use octos_llm::{HttpProvider, LlmProvider, Protocol};
+use octos_llm::{FallbackProvider, HttpProvider, LlmProvider, NamedProvider, Protocol};
 use octos_store::LlmRouteSecret;
 use octos_ui_protocol::{
     ApprovalDecision, McpConnectorConfig, McpTransport, MessageRecord, PendingApproval,
@@ -37,6 +37,7 @@ pub struct HarnessTurnBackend {
     sessions: SessionPool,
     pending_approvals: PendingApprovalMap,
     session_allowed_tools: SessionAllowedMap,
+    data_dir: Option<PathBuf>,
     provider_override: Option<Arc<dyn LlmProvider>>,
 }
 
@@ -52,8 +53,15 @@ impl HarnessTurnBackend {
             sessions: Arc::new(StdMutex::new(HashMap::new())),
             pending_approvals: Arc::new(StdMutex::new(HashMap::new())),
             session_allowed_tools: Arc::new(StdMutex::new(HashMap::new())),
+            data_dir: None,
             provider_override: None,
         }
+    }
+
+    /// Configure the global data directory so `<data_dir>/MEMORY.md` and skills are loaded.
+    pub fn with_data_dir(mut self, data_dir: PathBuf) -> Self {
+        self.data_dir = Some(data_dir);
+        self
     }
 
     /// Construct a backend pinned to a caller-supplied [`LlmProvider`] (useful for tests or embedded hosts).
@@ -75,7 +83,7 @@ impl HarnessTurnBackend {
             return Ok(existing.clone());
         }
         let ws = PathBuf::from(workspace_root);
-        let inst = instructions(&ws, None).unwrap_or_default();
+        let inst = instructions(&ws, self.data_dir.as_deref()).unwrap_or_default();
         let converted = convert_history(history);
         let session = HarnessSession::new(&ws)?
             .with_history(converted)
@@ -85,11 +93,44 @@ impl HarnessTurnBackend {
         Ok(arc)
     }
 
-    fn resolve_provider(&self, req: &TurnRequest) -> Result<Arc<dyn LlmProvider>> {
+    fn resolve_provider(
+        &self,
+        req: &TurnRequest,
+        events: mpsc::UnboundedSender<TurnEvent>,
+    ) -> Result<Arc<dyn LlmProvider>> {
         if let Some(ref p) = self.provider_override {
             return Ok(p.clone());
         }
-        build_provider_from_request(req.llm_route.as_ref(), req.model.as_deref())
+        let primary = build_named_provider(req.llm_route.as_ref(), req.model.as_deref())?;
+        let backups: Vec<NamedProvider> = req
+            .fallback_routes
+            .iter()
+            .filter_map(|route| match build_named_provider(Some(route), None) {
+                Ok(named) => Some(named),
+                Err(err) => {
+                    tracing::debug!(route = %route.config.label, %err, "skipping incomplete fallback route");
+                    None
+                }
+            })
+            .collect();
+        if backups.is_empty() {
+            return Ok(primary.provider);
+        }
+        let fp = FallbackProvider::new(primary, backups).with_on_failover(move |ev| {
+            tracing::warn!(
+                from = %ev.from,
+                to = %ev.to,
+                reason = %ev.reason,
+                "LLM primary route failed; switching to backup"
+            );
+            let _ = events.send(TurnEvent::Warning {
+                message: format!(
+                    "Model route `{}` failed ({}); switched to backup `{}`",
+                    ev.from, ev.reason, ev.to
+                ),
+            });
+        });
+        Ok(Arc::new(fp))
     }
 }
 
@@ -124,10 +165,10 @@ pub fn parse_effort(raw: Option<&str>) -> Option<Effort> {
     }
 }
 
-fn build_provider_from_request(
+fn build_named_provider(
     route: Option<&LlmRouteSecret>,
     model_override: Option<&str>,
-) -> Result<Arc<dyn LlmProvider>> {
+) -> Result<NamedProvider> {
     if let Some(route) = route {
         let (protocol, default_url, env_keys) = parse_protocol(&route.config.provider);
         let base_url = if route.config.base_url.trim().is_empty() {
@@ -145,8 +186,9 @@ fn build_provider_from_request(
             .clone()
             .filter(|k| !k.trim().is_empty())
             .or_else(|| resolve_env_key(env_keys));
+        let label = format!("{}/{model}", route.config.label);
         let provider = HttpProvider::new(protocol, base_url, api_key, model)?;
-        return Ok(Arc::new(provider));
+        return Ok(NamedProvider::new(label, Arc::new(provider)));
     }
 
     // Env fallback when no stored LLM route exists yet.
@@ -171,8 +213,9 @@ fn build_provider_from_request(
                 "no LLM route configured; add one via `octos init` / profile settings or set OCTOS_MODEL + API key"
             )
         })?;
+    let label = format!("{provider_name}/{model}");
     let provider = HttpProvider::new(protocol, &base_url, api_key, model)?;
-    Ok(Arc::new(provider))
+    Ok(NamedProvider::new(label, Arc::new(provider)))
 }
 
 fn resolve_env_key(env_keys: &[&str]) -> Option<String> {
@@ -442,7 +485,7 @@ impl TurnBackend for HarnessTurnBackend {
             }
         });
 
-        let provider_res = self.resolve_provider(&req);
+        let provider_res = self.resolve_provider(&req, raw_tx.clone());
         let session_res =
             self.get_or_open_session(&req.session_id, &req.workspace_root, &req.history);
         let pending_approvals = self.pending_approvals.clone();
@@ -665,6 +708,7 @@ mod tests {
             model: Some("test-model".into()),
             effort: Some("medium".into()),
             llm_route: None,
+            fallback_routes: Vec::new(),
             mcp_connectors: Vec::new(),
         };
 
@@ -710,5 +754,90 @@ mod tests {
             std::fs::read_to_string(dir.path().join("hello.txt")).unwrap(),
             "hi from harness"
         );
+    }
+
+    #[tokio::test]
+    async fn harness_backend_loads_memory_from_data_dir_and_emits_failover_warning() {
+        struct CaptureSystemProvider {
+            seen_system: Arc<StdMutex<String>>,
+        }
+        impl LlmProvider for CaptureSystemProvider {
+            fn stream(
+                &self,
+                request: Request,
+            ) -> BoxStream<'static, Result<Event, octos_llm::Error>> {
+                *self.seen_system.lock().unwrap() = request.system;
+                Box::pin(stream::iter(vec![
+                    Ok(Event::TextDelta("ok".into())),
+                    Ok(Event::Done {
+                        reason: StopReason::EndTurn,
+                        blocks: vec![Block::Text { text: "ok".into() }],
+                    }),
+                ]))
+            }
+        }
+
+        let ws = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(ws.path().join(".octos")).unwrap();
+        std::fs::write(ws.path().join(".octos/MEMORY.md"), "project-fact-42").unwrap();
+        std::fs::write(data.path().join("MEMORY.md"), "global-fact-99").unwrap();
+
+        let seen_system = Arc::new(StdMutex::new(String::new()));
+        let failing_primary = NamedProvider::new("primary/429", Arc::new(FailingPrimary));
+        let working_backup = NamedProvider::new(
+            "backup/ok",
+            Arc::new(CaptureSystemProvider {
+                seen_system: seen_system.clone(),
+            }),
+        );
+
+        let (warn_tx, mut warn_rx) = mpsc::unbounded_channel();
+        let fp = FallbackProvider::new(failing_primary, vec![working_backup]).with_on_failover(
+            move |ev| {
+                let _ = warn_tx.send(ev);
+            },
+        );
+
+        let backend = HarnessTurnBackend::with_provider(Arc::new(fp))
+            .with_data_dir(data.path().to_path_buf());
+        let (tx, mut rx) = mpsc::channel(32);
+        let req = TurnRequest {
+            session_id: "ses_mem".into(),
+            turn_id: "trn_mem".into(),
+            workspace_root: ws.path().to_string_lossy().to_string(),
+            input: "hello".into(),
+            media: Vec::new(),
+            history: Vec::new(),
+            permission_profile: PermissionProfile::Full,
+            model: None,
+            effort: None,
+            llm_route: None,
+            fallback_routes: Vec::new(),
+            mcp_connectors: Vec::new(),
+        };
+        let _handle = backend.start_turn(req, tx).await.unwrap();
+        while let Some(ev) = rx.recv().await {
+            if matches!(ev, TurnEvent::Completed { .. }) {
+                break;
+            }
+        }
+
+        let sys = seen_system.lock().unwrap().clone();
+        assert!(sys.contains("project-fact-42"));
+        assert!(sys.contains("global-fact-99"));
+        let failover = warn_rx.try_recv().expect("failover event emitted");
+        assert_eq!(failover.from, "primary/429");
+        assert_eq!(failover.to, "backup/ok");
+    }
+
+    struct FailingPrimary;
+    impl LlmProvider for FailingPrimary {
+        fn stream(&self, _request: Request) -> BoxStream<'static, Result<Event, octos_llm::Error>> {
+            Box::pin(stream::iter(vec![Err(octos_llm::Error::Http {
+                status: 529,
+                message: "overloaded".into(),
+            })]))
+        }
     }
 }

@@ -1,13 +1,14 @@
 //! Session, message history (SQLite + JSONL mirror), and approval scope storage.
 
+use std::collections::{BTreeMap, HashSet};
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::PathBuf;
 
 use eyre::{Result, eyre};
 use octos_ui_protocol::{
-    ApprovalScope, MediaAttachment, MessageRecord, PermissionProfile, SessionSummary,
-    ToolCallRecord, TurnUsage,
+    ApprovalScope, DailyUsage, MediaAttachment, MessageRecord, PermissionProfile, SessionSearchHit,
+    SessionSummary, ToolCallRecord, TurnUsage, UsageSummaryResult, UsageTotals,
 };
 use rusqlite::{OptionalExtension, TransactionBehavior, params};
 use uuid::Uuid;
@@ -453,4 +454,209 @@ impl Store {
             .collect::<std::result::Result<Vec<_>, _>>()?;
         Ok(rows)
     }
+
+    // -----------------------------------------------------------------------
+    // Usage summary & cross-session search
+    // -----------------------------------------------------------------------
+
+    /// Aggregate token usage & turn counts (total and per UTC day) for `profile_id`.
+    pub fn usage_summary(
+        &self,
+        profile_id: &str,
+        since_unix_secs: Option<i64>,
+    ) -> Result<UsageSummaryResult> {
+        let since_ms = since_unix_secs.map(|s| s.saturating_mul(1000)).unwrap_or(0);
+        let conn = self.lock_conn();
+        let mut stmt = conn.prepare(
+            "SELECT m.usage_json, m.created_at_ms
+             FROM messages m
+             JOIN sessions s ON s.id = m.session_id
+             WHERE s.profile_id = ?1 AND m.usage_json IS NOT NULL AND m.created_at_ms >= ?2
+             ORDER BY m.created_at_ms ASC",
+        )?;
+
+        let mut totals = UsageTotals::default();
+        let mut by_day: BTreeMap<String, DailyUsage> = BTreeMap::new();
+
+        let rows = stmt.query_map(params![profile_id, since_ms], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+        })?;
+        for row in rows {
+            let (usage_json, created_ms) = row?;
+            let Ok(usage) = serde_json::from_str::<TurnUsage>(&usage_json) else {
+                continue;
+            };
+            totals.input_tokens = totals.input_tokens.saturating_add(usage.input_tokens);
+            totals.output_tokens = totals.output_tokens.saturating_add(usage.output_tokens);
+            totals.cache_read_tokens = totals
+                .cache_read_tokens
+                .saturating_add(usage.cache_read_tokens);
+            totals.turns = totals.turns.saturating_add(1);
+
+            let date = ms_to_utc(created_ms).format("%Y-%m-%d").to_string();
+            let entry = by_day.entry(date.clone()).or_insert_with(|| DailyUsage {
+                date,
+                input_tokens: 0,
+                output_tokens: 0,
+                cache_read_tokens: 0,
+                turns: 0,
+            });
+            entry.input_tokens = entry.input_tokens.saturating_add(usage.input_tokens);
+            entry.output_tokens = entry.output_tokens.saturating_add(usage.output_tokens);
+            entry.cache_read_tokens = entry
+                .cache_read_tokens
+                .saturating_add(usage.cache_read_tokens);
+            entry.turns = entry.turns.saturating_add(1);
+        }
+
+        Ok(UsageSummaryResult {
+            profile_id: profile_id.to_string(),
+            since_unix_secs,
+            totals,
+            daily: by_day.into_values().collect(),
+        })
+    }
+
+    /// Search sessions by title and message content for `profile_id`, returning highlighted snippets.
+    pub fn search_sessions(
+        &self,
+        profile_id: &str,
+        query: &str,
+        limit: usize,
+    ) -> Result<Vec<SessionSearchHit>> {
+        let trimmed = query.trim();
+        if trimmed.is_empty() {
+            return Ok(Vec::new());
+        }
+        let limit = limit.clamp(1, 100);
+        let pattern = format!("%{}%", escape_like(trimmed));
+        let conn = self.lock_conn();
+
+        let mut hits = Vec::new();
+        let mut seen = HashSet::new();
+
+        // 1. Message matches (most recent first)
+        let mut msg_stmt = conn.prepare(
+            "SELECT s.id, s.title, s.workspace_root, m.seq, m.content, s.updated_at_ms
+             FROM messages m
+             JOIN sessions s ON s.id = m.session_id
+             WHERE s.profile_id = ?1 AND LOWER(m.content) LIKE LOWER(?2) ESCAPE '\\'
+             ORDER BY m.created_at_ms DESC
+             LIMIT ?3",
+        )?;
+        let msg_rows =
+            msg_stmt.query_map(params![profile_id, pattern, (limit * 4) as i64], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, i64>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, i64>(5)?,
+                ))
+            })?;
+        for row in msg_rows {
+            let (sid, title, ws, seq, content, updated_ms) = row?;
+            if seen.insert(sid.clone()) {
+                hits.push(SessionSearchHit {
+                    session_id: sid,
+                    title,
+                    workspace_root: ws,
+                    matched_in: "message".into(),
+                    snippet: highlight_snippet(&content, trimmed, 60),
+                    message_seq: Some(seq),
+                    updated_at: ms_to_utc(updated_ms),
+                });
+                if hits.len() >= limit {
+                    return Ok(hits);
+                }
+            }
+        }
+
+        // 2. Title matches not already included
+        let mut title_stmt = conn.prepare(
+            "SELECT s.id, s.title, s.workspace_root, s.updated_at_ms
+             FROM sessions s
+             WHERE s.profile_id = ?1 AND LOWER(s.title) LIKE LOWER(?2) ESCAPE '\\'
+             ORDER BY s.updated_at_ms DESC
+             LIMIT ?3",
+        )?;
+        let title_rows = title_stmt.query_map(params![profile_id, pattern, limit as i64], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, i64>(3)?,
+            ))
+        })?;
+        for row in title_rows {
+            let (sid, title, ws, updated_ms) = row?;
+            if seen.insert(sid.clone()) {
+                let snippet = highlight_snippet(&title, trimmed, 60);
+                hits.push(SessionSearchHit {
+                    session_id: sid,
+                    title,
+                    workspace_root: ws,
+                    matched_in: "title".into(),
+                    snippet,
+                    message_seq: None,
+                    updated_at: ms_to_utc(updated_ms),
+                });
+                if hits.len() >= limit {
+                    break;
+                }
+            }
+        }
+
+        hits.sort_by_key(|a| std::cmp::Reverse(a.updated_at));
+        hits.truncate(limit);
+        Ok(hits)
+    }
+}
+
+fn escape_like(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        if matches!(ch, '%' | '_' | '\\') {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn highlight_snippet(text: &str, query: &str, radius: usize) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let lower_text: Vec<char> = chars.iter().flat_map(|c| c.to_lowercase()).collect();
+    let lower_query: Vec<char> = query.chars().flat_map(|c| c.to_lowercase()).collect();
+    if lower_query.is_empty() || lower_text.len() != chars.len() {
+        return chars.iter().take(radius * 2).collect();
+    }
+    let pos = lower_text
+        .windows(lower_query.len())
+        .position(|w| w == lower_query.as_slice());
+    let Some(idx) = pos else {
+        let preview: String = chars.iter().take(radius * 2).collect();
+        return if chars.len() > radius * 2 {
+            format!("{preview}…")
+        } else {
+            preview
+        };
+    };
+    let end_match = idx + lower_query.len();
+    let start = idx.saturating_sub(radius);
+    let end = (end_match + radius).min(chars.len());
+    let mut out = String::new();
+    if start > 0 {
+        out.push('…');
+    }
+    out.extend(&chars[start..idx]);
+    out.push_str("**");
+    out.extend(&chars[idx..end_match]);
+    out.push_str("**");
+    out.extend(&chars[end_match..end]);
+    if end < chars.len() {
+        out.push('…');
+    }
+    out
 }

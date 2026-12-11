@@ -198,7 +198,7 @@ impl HttpProvider {
                 Ok(()) => return,
                 Err(error) => error,
             };
-            if n == 3 || !retryable(&error) {
+            if n == 3 || !error.is_retryable() {
                 let _ = tx.send(Err(error)).await;
                 return;
             }
@@ -230,15 +230,4 @@ fn http_error(error: reqwest::Error) -> Error {
     } else {
         Error::Interrupted(error.without_url().to_string())
     }
-}
-
-fn retryable(error: &Error) -> bool {
-    matches!(
-        error,
-        Error::Interrupted(_)
-            | Error::Http {
-                status: 408 | 429 | 500 | 502 | 503 | 504 | 529,
-                ..
-            }
-    )
 }

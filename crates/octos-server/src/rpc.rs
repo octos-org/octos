@@ -15,13 +15,14 @@ use octos_ui_protocol::{
     SessionFilesReadParams, SessionForkParams, SessionHydrateParams, SessionHydrateResult,
     SessionIdParams, SessionListParams, SessionListResult, SessionMessagesPageParams,
     SessionMessagesPageResult, SessionOpenParams, SessionOpenResult, SessionRollbackParams,
-    SessionSummary, SessionTitleSetParams, TeamInvitationCreateParams, TeamInvitationCreateResult,
-    TeamInvitationIdParams, TeamMemberLoginLinkParams, TeamMemberRemoveParams,
-    TeamMemberSeatSetParams, TeamOwnerSetParams, TeamPreviewSignParams, TeamPreviewSignResult,
-    TeamSeat, TeamTokenParams, TeamWorkspaceCreateParams, TeamWorkspaceFilesListParams,
-    ToolStatusItem, TurnInterruptParams, TurnStartParams, TurnStartResult,
-    UI_PROTOCOL_SCHEMA_VERSION, UI_PROTOCOL_V1, UserQuestionRespondParams, WorkspaceCreateParams,
-    WorkspaceListParams, events, features, methods,
+    SessionSearchParams, SessionSearchResult, SessionSummary, SessionTitleSetParams,
+    TeamInvitationCreateParams, TeamInvitationCreateResult, TeamInvitationIdParams,
+    TeamMemberLoginLinkParams, TeamMemberRemoveParams, TeamMemberSeatSetParams, TeamOwnerSetParams,
+    TeamPreviewSignParams, TeamPreviewSignResult, TeamSeat, TeamTokenParams,
+    TeamWorkspaceCreateParams, TeamWorkspaceFilesListParams, ToolStatusItem, TurnInterruptParams,
+    TurnStartParams, TurnStartResult, UI_PROTOCOL_SCHEMA_VERSION, UI_PROTOCOL_V1,
+    UsageSummaryParams, UserQuestionRespondParams, WorkspaceCreateParams, WorkspaceListParams,
+    events, features, methods,
 };
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -384,6 +385,28 @@ pub async fn dispatch(
                 )
                 .map_err(map_store_err)?;
             Ok(json!({ "message": msg }))
+        }
+        methods::SESSION_SEARCH => {
+            let p: SessionSearchParams = parse_params(params)?;
+            let profile_id = resolve_scoped_profile_id(identity, p.profile_id.as_deref())?;
+            let hits = state
+                .store
+                .search_sessions(profile_id, &p.query, p.limit.unwrap_or(20))
+                .map_err(map_store_err)?;
+            let res = SessionSearchResult {
+                query: p.query,
+                hits,
+            };
+            Ok(serde_json::to_value(res).unwrap_or(json!({})))
+        }
+        methods::USAGE_SUMMARY => {
+            let p: UsageSummaryParams = parse_params(params)?;
+            let profile_id = resolve_scoped_profile_id(identity, p.profile_id.as_deref())?;
+            let summary = state
+                .store
+                .usage_summary(profile_id, p.since_unix_secs)
+                .map_err(map_store_err)?;
+            Ok(serde_json::to_value(summary).unwrap_or(json!({})))
         }
         methods::TURN_START => handle_turn_start(state, identity, parse_params(params)?).await,
         methods::TURN_INTERRUPT => {
@@ -955,17 +978,16 @@ async fn handle_turn_start(
         .or(sess.effort.clone())
         .or_else(|| profile.as_ref().and_then(|pr| pr.default_effort.clone()));
 
-    let llm_route = state
+    let mut routes = state
         .store
         .list_llm_routes(&sess.profile_id)
-        .ok()
-        .and_then(|mut v| {
-            if v.is_empty() {
-                None
-            } else {
-                Some(v.remove(0))
-            }
-        });
+        .unwrap_or_default();
+    let llm_route = if routes.is_empty() {
+        None
+    } else {
+        Some(routes.remove(0))
+    };
+    let fallback_routes = routes;
     let mcp_connectors = state
         .store
         .list_mcp_connectors(&sess.profile_id)
@@ -983,6 +1005,7 @@ async fn handle_turn_start(
         model,
         effort,
         llm_route,
+        fallback_routes,
         mcp_connectors,
     };
 
@@ -1231,6 +1254,19 @@ async fn handle_turn_start(
         turn_id,
     })
     .unwrap_or(json!({})))
+}
+
+fn resolve_scoped_profile_id<'a>(
+    identity: &'a AuthIdentity,
+    requested: Option<&'a str>,
+) -> Result<&'a str, RpcError> {
+    match requested.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(pid) if pid == identity.user.id || identity.is_admin() => Ok(pid),
+        Some(_) => Err(RpcError::permission_denied(
+            "cannot query another user's profile",
+        )),
+        None => Ok(&identity.user.id),
+    }
 }
 
 fn llm_catalog() -> Vec<LlmProviderCatalogItem> {

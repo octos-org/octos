@@ -15,11 +15,13 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use axum::Router;
-use axum::extract::DefaultBodyLimit;
+use axum::extract::{DefaultBodyLimit, Query, State};
+use axum::http::StatusCode;
 use axum::middleware;
 use axum::routing::{get, patch, post};
 use eyre::Result;
 use octos_store::Store;
+use octos_ui_protocol::{UsageSummaryParams, UsageSummaryResult};
 use tokio::net::TcpListener;
 use tokio::sync::watch;
 use tower_http::cors::{Any, CorsLayer};
@@ -120,9 +122,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
     let protected_routes = Router::new()
         // WebSocket JSON-RPC 2.0 endpoint
         .route("/api/ui-protocol/ws", get(ws::ws_upgrade))
-        // Authenticated auth endpoints
+        // Authenticated auth & minimal usage endpoints
         .route("/api/auth/me", get(auth::auth_me))
         .route("/api/auth/logout", post(auth::logout))
+        .route("/api/my/usage", get(my_usage))
         // Minimal admin endpoints
         .route(
             "/api/admin/users",
@@ -164,6 +167,29 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .layer(cors)
         .layer(TraceLayer::new_for_http())
         .with_state(state)
+}
+
+/// `GET /api/my/usage` — minimal per-user usage summary (totals + per-UTC-day breakdown).
+async fn my_usage(
+    State(state): State<Arc<AppState>>,
+    axum::Extension(identity): axum::Extension<AuthIdentity>,
+    Query(q): Query<UsageSummaryParams>,
+) -> Result<axum::Json<UsageSummaryResult>, StatusCode> {
+    let profile_id = match q
+        .profile_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(pid) if pid == identity.user.id || identity.is_admin() => pid,
+        Some(_) => return Err(StatusCode::FORBIDDEN),
+        None => &identity.user.id,
+    };
+    let summary = state
+        .store
+        .usage_summary(profile_id, q.since_unix_secs)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(axum::Json(summary))
 }
 
 /// Bind and run the Axum server until shutdown signal.
@@ -752,5 +778,94 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(listed2["connectors"].as_array().unwrap().len(), 0);
+    }
+
+    #[tokio::test]
+    async fn usage_summary_and_session_search_work_over_http_and_rpc() {
+        let (_dir, state) = make_state(false, Some("admin-tok"));
+        let alice = state
+            .store
+            .create_user("alice@example.com", "Alice", UserRole::User)
+            .unwrap();
+        let alice_tok = state
+            .store
+            .create_auth_session(&alice.id, UserRole::User, false, 3600)
+            .unwrap();
+        let alice_id = AuthIdentity {
+            user: alice.clone(),
+            is_admin_token: false,
+            raw_token: Some(alice_tok.clone()),
+        };
+
+        let (sess, _) = state
+            .store
+            .open_or_create_session(
+                None,
+                &alice.id,
+                &alice.id,
+                "/tmp",
+                None,
+                Some("Refactor Failover"),
+            )
+            .unwrap();
+        state
+            .store
+            .append_message(
+                &sess.session_id,
+                Some("t1"),
+                "assistant",
+                "Switched to backup Claude model on 429 error",
+                None,
+                &[],
+                &[],
+                Some(&octos_ui_protocol::TurnUsage {
+                    input_tokens: 120,
+                    output_tokens: 45,
+                    cache_read_tokens: 80,
+                    cache_write_tokens: 0,
+                }),
+            )
+            .unwrap();
+
+        // RPC usage/summary
+        let rpc_usage = rpc::dispatch(&state, &alice_id, methods::USAGE_SUMMARY, json!({}))
+            .await
+            .unwrap();
+        assert_eq!(rpc_usage["totals"]["input_tokens"], 120);
+        assert_eq!(rpc_usage["totals"]["output_tokens"], 45);
+        assert_eq!(rpc_usage["totals"]["cache_read_tokens"], 80);
+        assert_eq!(rpc_usage["totals"]["turns"], 1);
+
+        // HTTP GET /api/my/usage
+        let app = build_router(state.clone());
+        let req = Request::builder()
+            .uri("/api/my/usage")
+            .header("authorization", format!("Bearer {alice_tok}"))
+            .body(Body::empty())
+            .unwrap();
+        let resp = app.oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let http_usage = body_json(resp).await;
+        assert_eq!(http_usage["totals"]["turns"], 1);
+
+        // RPC session/search
+        let search = rpc::dispatch(
+            &state,
+            &alice_id,
+            methods::SESSION_SEARCH,
+            json!({ "query": "backup Claude" }),
+        )
+        .await
+        .unwrap();
+        let hits = search["hits"].as_array().unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0]["session_id"], sess.session_id);
+        assert_eq!(hits[0]["matched_in"], "message");
+        assert!(
+            hits[0]["snippet"]
+                .as_str()
+                .unwrap()
+                .contains("**backup Claude**")
+        );
     }
 }
