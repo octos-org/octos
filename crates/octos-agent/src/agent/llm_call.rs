@@ -631,3 +631,25 @@ impl Agent {
         manager.observe_effective_provider_route(&route.provider, &route.model);
     }
 }
+
+/// The log line of a model reply, the same on the agent's loop and on the
+/// kernel. `input_tokens` leaves the cached part out, so the cache counts are
+/// printed beside it.
+pub(super) fn log_reply(iteration: u32, response: &ChatResponse) {
+    let calls = &response.tool_calls;
+    let names: Vec<&str> = calls.iter().map(|call| call.name.as_str()).collect();
+    let ids: Vec<&str> = calls.iter().map(|call| call.id.as_str()).collect();
+    tracing::info!(
+        iteration,
+        stop_reason = ?response.stop_reason,
+        tool_calls = calls.len(),
+        tool_names = %names.join(", "),
+        tool_ids = %ids.join(", "),
+        response_content_len = response.content.as_ref().map_or(0, String::len),
+        input_tokens = response.usage.input_tokens,
+        output_tokens = response.usage.output_tokens,
+        cache_read_tokens = response.usage.cache_read_tokens,
+        cache_write_tokens = response.usage.cache_write_tokens,
+        "LLM response received"
+    );
+}

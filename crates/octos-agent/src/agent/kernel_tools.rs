@@ -403,6 +403,7 @@ impl Model for AgentModel<'_> {
                 }
             }
         };
+        super::llm_call::log_reply(iteration, &response);
         state
             .turn
             .record_llm_usage(&response.usage, steps.tracker, cost);
