@@ -9,9 +9,10 @@ needs none of the other crates of this repository or their dependencies.
 Features the minimal binary does not use are taken out of the copied
 manifests together with their dependencies, so nothing is fetched for them
 and no git dependency is left. The lock file is copied; cargo drops the
-entries the small workspace has no use for and keeps the versions of the rest. That first build rewrites the lock
-file, so it is refused under `--locked`. The repository's `[patch.crates-io]`
-is left out on purpose: it patches crates these four do not use.
+entries the small workspace has no use for and keeps the versions of the
+rest. That first build rewrites the lock file, so it is refused under
+`--locked`. The repository's `[patch.crates-io]` is left out on purpose: it
+patches crates these four do not use.
 """
 import re
 import shutil
@@ -37,7 +38,9 @@ def without_features(manifest, features):
     for feature in features:
         line = re.search(rf"^{feature} = \[(.*)\]\n", manifest, re.M)
         for dependency in re.findall(r'"dep:([\w-]+)"', line.group(1)):
-            manifest = re.sub(rf"^{dependency} = .*optional = true.*\n", "", manifest, flags=re.M)
+            pattern = rf"^{dependency} = .*optional = true.*\n"
+            manifest, removed = re.subn(pattern, "", manifest, flags=re.M)
+            assert removed == 1, f"{dependency}: expected one optional dependency line"
         # The name stays, so `cfg(feature = "…")` in the sources is still known.
         manifest = manifest.replace(line.group(0), f"{feature} = []\n")
         default = re.search(r"^default = \[(.*)\]\n", manifest, re.M)
