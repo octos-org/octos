@@ -1271,7 +1271,6 @@ impl Agent {
         self
     }
 
-    /// Limit repeated tool failures on interactive turns that need a prompt user decision.
     /// Lets a long command go on in the background instead of holding the
     /// turn. For a session that outlives the turn; a run that exits after
     /// one answer has no later turn to report to.
@@ -1280,6 +1279,7 @@ impl Agent {
         self
     }
 
+    /// Limit repeated tool failures on interactive turns that need a prompt user decision.
     pub fn with_interactive_failure_budget(mut self, enabled: bool) -> Self {
         self.interactive_failure_budget = enabled;
         self

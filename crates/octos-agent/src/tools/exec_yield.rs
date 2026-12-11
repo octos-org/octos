@@ -83,8 +83,17 @@ pub(super) async fn wait(
         structured_metadata: Some(view.metadata()),
         ..Default::default()
     };
+    let cancel = supervisor.cancel_token(&id);
     tokio::spawn(async move {
-        let ended = timeout(limit - held, wait).await;
+        let ended = tokio::select! {
+            ended = timeout(limit - held, wait) => ended,
+            // The task was cancelled: its record is already terminal, and the
+            // processes must not go on writing to the workspace.
+            () = cancel.cancelled() => {
+                super::coding_tools::kill_timed_out_child(child_pid).await;
+                return;
+            }
+        };
         let mut view = capture.view(false);
         let tail = view.render(TAIL_BYTES);
         let log = view.path.display().to_string();
