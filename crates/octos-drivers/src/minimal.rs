@@ -73,6 +73,9 @@ struct Args {
     /// a setting: none, low, medium, high or max. Default: the model's own.
     #[arg(long, value_parser = effort)]
     effort: Option<ReasoningEffort>,
+    /// Most tokens of one reply. A reply cut short loses its tool calls.
+    #[arg(long, default_value_t = 16_384)]
+    max_tokens: u32,
     /// Sampling temperature. Default: unset, the model's own. 0 decodes
     /// greedily, which makes some models repeat one tool call without end.
     #[arg(long)]
@@ -214,7 +217,9 @@ fn agent(args: &Args) -> Result<Agent<'static>> {
     agent.compaction.context_tokens = args.context_window;
     agent.chat.reasoning_effort = args.effort;
     agent.chat.temperature = args.temperature;
-    agent.stream_retries = 3;
+    agent.chat.max_tokens = Some(args.max_tokens);
+    // About four minutes of waiting in all, for an overloaded endpoint.
+    agent.stream_retries = 8;
     agent.hooks.push(Arc::new(extensions::Repeats::default()));
     // Each tool once, in the order given.
     let mut tools: Vec<&String> = Vec::new();
@@ -251,13 +256,27 @@ fn agent(args: &Args) -> Result<Agent<'static>> {
 
 fn system(args: &Args) -> Result<Message> {
     let cwd = std::env::current_dir().wrap_err("no working directory")?;
-    Ok(Message::system(args.system.clone().unwrap_or_else(|| {
-        format!(
-            "You are octos in minimal mode, working in {}. Use the tools you have to inspect \
-             and change things; verify before you claim. Answer briefly.",
-            cwd.display()
-        )
-    })))
+    if let Some(system) = &args.system {
+        return Ok(Message::system(system.clone()));
+    }
+    let has = |tool: &str| args.tools.iter().any(|t| t == tool);
+    let mut prompt = format!(
+        "You are octos in minimal mode, working in {}. Use the tools you have to inspect \
+         and change things; verify before you claim.\n",
+        cwd.display()
+    );
+    if has("read") && has("edit") {
+        prompt.push_str(
+            "- Look at files with read and change them with edit; use bash to run, search \
+             (rg, grep, find) and list.\n",
+        );
+    }
+    prompt.push_str(
+        "- A call you already made gives the same result again: do not repeat it. When \
+         an approach fails twice, try a different one.\n\
+         - When the task is done, stop and answer briefly.",
+    );
+    Ok(Message::system(prompt))
 }
 
 /// The model endpoint, from the arguments and the environment alone.

@@ -145,7 +145,7 @@ impl<'a> Agent<'a> {
                         Err(error) if attempt < self.stream_retries => {
                             attempt += 1;
                             eprintln!("[model stream failed, attempt {attempt}: {error}]");
-                            let wait = std::time::Duration::from_secs(1 << attempt);
+                            let wait = std::time::Duration::from_secs((1u64 << attempt).min(60));
                             tokio::select! {
                                 _ = cancel.cancelled() => break Err(error),
                                 _ = tokio::time::sleep(wait) => {}

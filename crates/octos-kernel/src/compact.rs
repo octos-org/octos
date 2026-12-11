@@ -14,6 +14,8 @@ agent can continue the work without the original messages. Write a structured su
 the user's goal and constraints; decisions made; work completed and its results; files, commands \
 and identifiers that matter; what is in progress and the next steps. Be specific. Do not address \
 the user and do not continue the conversation.";
+const SUMMARY_ASK: &str = "Write the summary of the conversation above now, as instructed. Do \
+not continue the conversation or call tools.";
 const SUMMARY_PREFIX: &str =
     "The conversation so far was compacted. Summary of the earlier part:\n\n";
 /// Longest slice of one message quoted to the summarizer, in characters.
@@ -73,10 +75,17 @@ impl Compaction {
         if tokens_before <= limit {
             return Ok(None);
         }
-        let head = session
+        // The system messages and the first user message, the task, are kept
+        // word for word: a summary loses the exact paths, names and formats
+        // the task asks for.
+        let system = session
             .iter()
             .take_while(|m| m.role == MessageRole::System)
             .count();
+        let task = session
+            .get(system)
+            .is_some_and(|m| m.role == MessageRole::User);
+        let head = system + usize::from(task);
         let Some(cut) = self.cut_point(model, session, head) else {
             return Ok(None);
         };
@@ -86,6 +95,9 @@ impl Compaction {
             max_tokens: Some(self.reserve_tokens),
             ..ChatConfig::default()
         };
+        // The instruction comes after the transcript as well: a model that sees
+        // a transcript ending in a tool result tends to continue the work.
+        let transcript = format!("<conversation>\n{transcript}\n</conversation>\n\n{SUMMARY_ASK}");
         let request = [Message::system(SUMMARY_SYSTEM), Message::user(transcript)];
         let mut stream = tokio::select! {
             biased;

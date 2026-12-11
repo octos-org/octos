@@ -29,6 +29,10 @@ fn text<'a>(call: &'a ToolCall, name: &str) -> Result<&'a str, ToolOutput> {
     })
 }
 
+/// Lines and bytes `read` returns at most in one call; it says where to go on.
+const READ_LINES: usize = 2000;
+const READ_BYTES: usize = 30_000;
+
 pub struct Read;
 
 #[async_trait]
@@ -41,7 +45,7 @@ impl Tool for Read {
         });
         spec(
             "read",
-            "Read a text file, whole or a range of lines.",
+            "Read a text file: up to 2000 lines or 30 KB from `offset`; the result says how to read on.",
             properties,
             &["path"],
         )
@@ -59,12 +63,25 @@ impl Tool for Read {
         let offset = call.arguments["offset"].as_u64().unwrap_or(1).max(1) as usize;
         let limit = call.arguments["limit"]
             .as_u64()
-            .map_or(usize::MAX, |n| n as usize);
-        if offset == 1 && limit == usize::MAX {
-            return ToolOutput::ok(shorten(content));
+            .map_or(READ_LINES, |n| n as usize);
+        let total = content.lines().count();
+        let mut text = String::new();
+        let mut last = offset - 1;
+        for line in content.lines().skip(offset - 1).take(limit) {
+            if !text.is_empty() && text.len() + line.len() > READ_BYTES {
+                break;
+            }
+            text.push_str(line);
+            text.push('\n');
+            last += 1;
         }
-        let lines: Vec<&str> = content.lines().skip(offset - 1).take(limit).collect();
-        ToolOutput::ok(shorten(lines.join("\n")))
+        if last < total {
+            text.push_str(&format!(
+                "\n[lines {offset}-{last} of {total}; read on with offset={}]",
+                last + 1
+            ));
+        }
+        ToolOutput::ok(shorten(text))
     }
 }
 
