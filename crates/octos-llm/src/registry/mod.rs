@@ -70,6 +70,7 @@ pub(crate) fn catalog_default_model(family: &str) -> Option<&'static str> {
 mod anthropic;
 mod gemini;
 mod local;
+#[cfg(feature = "oasp")]
 mod oasp;
 mod ollama;
 mod openai;
@@ -515,6 +516,7 @@ static ALL: &[ProviderEntry] = &[
     },
     ollama::ENTRY,
     vllm::ENTRY,
+    #[cfg(feature = "oasp")]
     oasp::ENTRY,
     local::ENTRY,
 ];

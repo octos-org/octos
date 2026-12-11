@@ -7,7 +7,11 @@ license.workspace = true
 description = "LLM provider abstraction for octos"
 
 [features]
-default = []
+# What this crate carries when it is built by itself. Other crates name the
+# parts they use: the workspace entry turns the defaults off.
+default = ["oasp"]
+# The OASP provider (`oasp.rs`), with its git dependency.
+oasp = ["dep:oasp-sdk"]
 # Exposes test-only helpers (e.g. `AdaptiveRouter::publish_failover_for_subscribers`)
 # for downstream crates' integration tests. Production builds must NOT enable
 # this — synthetic failover broadcasts would otherwise be visible on the
@@ -16,7 +20,7 @@ test-utils = []
 
 [dependencies]
 libc = { workspace = true }
-oasp-sdk = { workspace = true }
+oasp-sdk = { workspace = true, optional = true }
 octos-core = { workspace = true }
 async-trait = { workspace = true }
 reqwest = { workspace = true }
