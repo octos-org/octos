@@ -47,9 +47,9 @@ use octos_core::Message;
 use octos_core::chat_config::ChatConfig;
 use octos_core::llm_types::ToolSpec;
 
-pub use octos_llm::LlmProvider;
 pub use octos_llm::anthropic::AnthropicProvider;
 pub use octos_llm::openai::OpenAIProvider;
+pub use octos_llm::{LlmProvider, RetryProvider};
 
 use crate::{Model, ModelStream};
 

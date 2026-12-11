@@ -28,7 +28,7 @@ pub use agent::{Agent, RunEnd, RunOutcome};
 pub use async_trait::async_trait;
 pub use compact::Compaction;
 #[cfg(feature = "llm")]
-pub use llm::{AnthropicProvider, LlmModel, LlmProvider, OpenAIProvider};
+pub use llm::{AnthropicProvider, LlmModel, LlmProvider, OpenAIProvider, RetryProvider};
 pub use octos_core::chat_config::{ChatConfig, ReasoningEffort};
 pub use octos_core::llm_types::{StopReason, StreamEvent, TokenUsage, ToolSpec};
 pub use octos_core::{Message, MessageRole, ToolCall};
