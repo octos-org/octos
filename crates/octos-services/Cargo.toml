@@ -14,7 +14,7 @@ octos-plugin = { workspace = true }
 octos-memory = { workspace = true }
 octos-store = { workspace = true }
 # The provider factory builds every provider, OASP included.
-octos-llm = { workspace = true, features = ["oasp"] }
+octos-llm = { workspace = true, features = ["oasp", "responses"] }
 octos-bus = { workspace = true }
 cap-primitives = "4.0.3"
 chrono = { workspace = true }
