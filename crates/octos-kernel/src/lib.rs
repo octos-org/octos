@@ -29,7 +29,7 @@ pub use async_trait::async_trait;
 pub use compact::Compaction;
 #[cfg(feature = "llm")]
 pub use llm::{AnthropicProvider, LlmModel, LlmProvider, OpenAIProvider};
-pub use octos_core::chat_config::ChatConfig;
+pub use octos_core::chat_config::{ChatConfig, ReasoningEffort};
 pub use octos_core::llm_types::{StopReason, StreamEvent, TokenUsage, ToolSpec};
 pub use octos_core::{Message, MessageRole, ToolCall};
 pub use tokio_util::sync::CancellationToken;

@@ -174,9 +174,10 @@ impl ModelHints {
         {
             ReasoningStyle::EffortAndThinkingToggle
         } else if m.contains("kimi-k3")
-            || m == "k3"
-            || m.starts_with("k3-")
-            || m.starts_with("kimi-for-coding")
+            || k3_id == "k3"
+            || k3_id.starts_with("k3-")
+            || k3_id.starts_with("k3.")
+            || k3_id.starts_with("kimi-for-coding")
         {
             // K3, incl. the coding plan's bare `k3` / `k3-256k` and
             // `kimi-for-coding*` ids (same K3 model, different ids that don't
