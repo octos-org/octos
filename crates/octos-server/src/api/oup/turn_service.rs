@@ -1061,6 +1061,7 @@ pub(super) async fn run_standalone_turn(
             Some(agent_config.clone()),
         )
         .with_interactive_failure_budget(!internal_master_continuation)
+        .with_commands_yield(!session_runtime.profile.prompt_parts.one_shot)
         .with_prompt_cache_epoch_id(prompt_cache_epoch_id)
         .with_session_usage_base(session_usage_base.clone())
         // #1696 soak fix: thread the session key into every ToolContext this

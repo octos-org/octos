@@ -239,12 +239,7 @@ impl ShellTool {
         // fan-out cap rejection fails closed without leaking an untracked
         // background process.
         let task_id = if let Some(sup) = supervisor.as_ref() {
-            let tool_call_id = if ctx.tool_id.is_empty() {
-                let seq = SHELL_BG_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                format!("shell-bg-{seq}")
-            } else {
-                ctx.tool_id.clone()
-            };
+            let tool_call_id = background_tool_call_id(ctx);
             let ledger = self
                 .task_ledger_path
                 .as_ref()
@@ -363,6 +358,17 @@ impl ShellTool {
                 ))
             }
         }
+    }
+}
+
+/// The tool call a background command is registered under; one is made up
+/// when the caller has none.
+pub(super) fn background_tool_call_id(ctx: &ToolContext) -> String {
+    if ctx.tool_id.is_empty() {
+        let seq = SHELL_BG_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        format!("shell-bg-{seq}")
+    } else {
+        ctx.tool_id.clone()
     }
 }
 
@@ -986,7 +992,7 @@ fn strip_trailing_ampersand(command: &str) -> String {
 /// Build a short, single-line human label for a background command, used as
 /// the supervisor task's display name in `/ps`. Mirrors how the spawn tool
 /// passes a human label as the registered task's `tool_name`.
-fn background_label(command: &str) -> String {
+pub(super) fn background_label(command: &str) -> String {
     let one_line: String = command.split_whitespace().collect::<Vec<_>>().join(" ");
     let mut label = String::from("shell: ");
     const MAX: usize = 80;

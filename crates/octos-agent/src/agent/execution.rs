@@ -574,6 +574,7 @@ impl Agent {
             // T-0241: an approved call can still be cancelled by a turn
             // interrupt (e.g. a long shell command approved interactively).
             turn_cancel: Some(self.turn_cancel.clone()),
+            commands_yield: self.commands_yield,
             effective_permissions: self.tools.effective_permissions.clone(),
             sandbox: Some(self.tools.sandbox()),
             ..ToolContext::zero()
@@ -703,6 +704,7 @@ impl Agent {
         let suppress_auto_send_files = self.config.suppress_auto_send_files;
         // #1774: post-edit formatting opt-in, threaded into the foreground
         // ToolContext so edit_file/write_file/diff_edit see it.
+        let commands_yield = self.commands_yield;
         let format_after_edit = self.config.format_after_edit;
         let tc_name = tool_call.name.clone();
         let tc_id = tool_call.id.clone();
@@ -2116,6 +2118,7 @@ impl Agent {
                 // T-0241: cancellable tools (shell kills its process group;
                 // sync spawn children cascade) watch this token.
                 turn_cancel: Some(turn_cancel.clone()),
+                commands_yield,
                 effective_permissions: tools.effective_permissions.clone(),
                 sandbox: Some(session_sandbox.clone()),
                 ..ToolContext::zero()

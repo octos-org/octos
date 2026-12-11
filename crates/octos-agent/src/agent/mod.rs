@@ -482,6 +482,9 @@ pub struct Agent {
     /// one-shots, tests) behave exactly as before.
     pub(super) turn_cancel: tokio_util::sync::CancellationToken,
     interactive_failure_budget: bool,
+    /// The session goes on after this turn, so a command that is still running
+    /// can go on in the background and report when it ends.
+    pub(super) commands_yield: bool,
     /// Workspace-declared compaction settings for the local compactor
     /// (trigger, summarizer kind, preserved artifacts). Unused when a
     /// caller-owned prompt context manager is attached.
@@ -725,6 +728,7 @@ impl Agent {
             harness_event_sink: None,
             shutdown: Arc::new(AtomicBool::new(false)),
             turn_cancel: tokio_util::sync::CancellationToken::new(),
+            commands_yield: false,
             compaction_runner: None,
             compaction_output: Default::default(),
             interactive_failure_budget: false,
@@ -1268,6 +1272,14 @@ impl Agent {
     }
 
     /// Limit repeated tool failures on interactive turns that need a prompt user decision.
+    /// Lets a long command go on in the background instead of holding the
+    /// turn. For a session that outlives the turn; a run that exits after
+    /// one answer has no later turn to report to.
+    pub fn with_commands_yield(mut self, enabled: bool) -> Self {
+        self.commands_yield = enabled;
+        self
+    }
+
     pub fn with_interactive_failure_budget(mut self, enabled: bool) -> Self {
         self.interactive_failure_budget = enabled;
         self

@@ -663,12 +663,20 @@ impl ExecCommandTool {
         // Armed for the whole wait: a dropped future (user interrupt ->
         // `agent_task.abort()`) reaches neither arm below. See `ChildGroupGuard`.
         let mut group_guard = ChildGroupGuard::new(child_pid);
-        let result = timeout(
-            Duration::from_secs(timeout_secs),
-            wait_with_capture(child, capture.clone()),
+        let waited = super::exec_yield::wait(
+            ctx,
+            &command,
+            child,
+            capture.clone(),
+            timeout_secs,
+            max_output_tokens,
         )
         .await;
         group_guard.disarm();
+        let result = match waited {
+            super::exec_yield::Waited::Ended(result) => result,
+            super::exec_yield::Waited::Background(result) => return Ok(result),
+        };
         match result {
             Ok(Ok(output)) => {
                 let mut view = capture.view(false);

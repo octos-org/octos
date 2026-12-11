@@ -381,6 +381,9 @@ pub struct ToolContext {
     /// unknown" result rather than claiming success. `None` means the call
     /// is not attached to a cancellable turn (tests, detached workers).
     pub turn_cancel: Option<tokio_util::sync::CancellationToken>,
+    /// A command still running after a short while goes on in the background
+    /// and reports when it ends. Off unless the session outlives the turn.
+    pub commands_yield: bool,
     /// The session's sandbox: the one the shell, exec and bash tools of this
     /// session run their commands in ([`ToolRegistry::sandbox`]). A tool
     /// that starts a process for code the model wrote runs it through this
@@ -471,6 +474,7 @@ impl ToolContext {
             build_cache_usage: None,
             format_after_edit: false,
             turn_cancel: None,
+            commands_yield: false,
             sandbox: None,
         }
     }
@@ -914,6 +918,7 @@ pub mod delegate;
 pub mod diff_edit;
 pub mod dora_bridge;
 pub mod edit_file;
+mod exec_yield;
 pub mod glob_tool;
 pub mod grep_tool;
 #[cfg(unix)]
