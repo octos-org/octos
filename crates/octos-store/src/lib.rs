@@ -1,30 +1,430 @@
-//! Self-contained persistence / state stores extracted from `octos-cli`.
+//! Unified minimal SQLite + JSONL persistence store for `octos`.
 //!
-//! These modules were leaf modules in `octos-cli` (zero intra-crate
-//! dependencies — they reference only external crates + `octos-core`), yet the
-//! API server leaned on them heavily. Pulling them into their own crate shrinks
-//! `octos-cli`, lets these rarely-changing stores compile once (faster
-//! incremental builds), and is the low-risk first slice toward un-godding the
-//! `octos-cli` crate. `octos-cli` re-exports these at its crate root, so every
-//! existing `crate::<store>::…` reference keeps resolving unchanged.
+//! Stores:
+//! - Users, auth sessions, one-time login links, and admin bootstrap token (`auth`)
+//! - Chat sessions, messages (SQLite + JSONL mirror), and approval scopes (`session`)
+//! - Profiles, LLM routes, and external MCP connector configs (`config`)
+//! - Minimal team workspaces, invitations, and per-workspace seat grants (`team`)
 
-pub mod admin_audit_store;
-pub mod admin_token_store;
-pub mod approvals_audit;
-pub mod background_runs;
-pub mod im_group_bindings;
-pub mod login_allowlist;
-pub mod notification_outbox;
-pub mod private_file;
-pub mod resource_rules;
-pub mod setup_state_store;
-pub mod smtp_secret_store;
-pub mod snapshot_share_auth;
-pub mod team_audit;
-pub mod team_auth;
-pub mod team_auth_ops;
-pub mod team_ownership;
-pub mod team_spend;
-pub mod team_spend_ops;
-pub mod usage_ledger;
-pub mod user_store;
+pub mod auth;
+pub mod config;
+pub mod session;
+pub mod team;
+
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+
+use base64::Engine as _;
+use chrono::{DateTime, Utc};
+use eyre::{Result, WrapErr};
+use rand::RngCore;
+use rusqlite::Connection;
+use sha2::{Digest, Sha256};
+use subtle::ConstantTimeEq;
+
+pub use auth::{AuthSessionRecord, StoreError};
+pub use config::LlmRouteSecret;
+pub use team::{EffectiveGrant, TeamActor, TeamError};
+
+/// Single unified persistence handle backed by SQLite (WAL) + JSONL session transcripts.
+pub struct Store {
+    conn: Mutex<Connection>,
+    data_dir: PathBuf,
+}
+
+impl Store {
+    /// Open or create the store under `data_dir` (`<data_dir>/octos.db`).
+    pub fn open(data_dir: impl AsRef<Path>) -> Result<Self> {
+        let data_dir = data_dir.as_ref().to_path_buf();
+        ensure_private_dir(&data_dir)?;
+        ensure_private_dir(&data_dir.join("sessions"))?;
+        ensure_private_dir(&data_dir.join("uploads"))?;
+        ensure_private_dir(&data_dir.join("team-workspaces"))?;
+
+        let db_path = data_dir.join("octos.db");
+        let conn = Connection::open(&db_path)
+            .with_context(|| format!("failed to open sqlite db at {}", db_path.display()))?;
+        set_private_file_mode(&db_path);
+
+        conn.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             PRAGMA synchronous = NORMAL;
+             PRAGMA foreign_keys = ON;
+             PRAGMA busy_timeout = 5000;",
+        )?;
+
+        run_migrations(&conn)?;
+
+        Ok(Self {
+            conn: Mutex::new(conn),
+            data_dir,
+        })
+    }
+
+    pub fn data_dir(&self) -> &Path {
+        &self.data_dir
+    }
+
+    pub fn sessions_dir(&self) -> PathBuf {
+        self.data_dir.join("sessions")
+    }
+
+    pub fn uploads_dir(&self) -> PathBuf {
+        self.data_dir.join("uploads")
+    }
+
+    pub fn team_workspaces_dir(&self) -> PathBuf {
+        self.data_dir.join("team-workspaces")
+    }
+
+    pub(crate) fn lock_conn(&self) -> std::sync::MutexGuard<'_, Connection> {
+        self.conn
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+}
+
+fn run_migrations(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
+        "
+        CREATE TABLE IF NOT EXISTS kv_meta (
+            key TEXT PRIMARY KEY,
+            value TEXT NOT NULL,
+            updated_at_ms INTEGER NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS users (
+            id TEXT PRIMARY KEY,
+            email TEXT NOT NULL UNIQUE,
+            name TEXT NOT NULL,
+            role TEXT NOT NULL,
+            created_at_ms INTEGER NOT NULL,
+            last_login_at_ms INTEGER
+        );
+
+        CREATE TABLE IF NOT EXISTS auth_sessions (
+            token_hash TEXT PRIMARY KEY,
+            user_id TEXT NOT NULL,
+            role TEXT NOT NULL,
+            is_admin_token INTEGER NOT NULL DEFAULT 0,
+            created_at_ms INTEGER NOT NULL,
+            expires_at_ms INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_auth_sessions_user ON auth_sessions(user_id);
+
+        CREATE TABLE IF NOT EXISTS login_links (
+            token_hash TEXT PRIMARY KEY,
+            user_id TEXT NOT NULL,
+            created_at_ms INTEGER NOT NULL,
+            expires_at_ms INTEGER NOT NULL,
+            used_at_ms INTEGER,
+            FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+        );
+
+        CREATE TABLE IF NOT EXISTS profiles (
+            id TEXT PRIMARY KEY,
+            name TEXT NOT NULL,
+            default_model TEXT,
+            default_effort TEXT,
+            workspace_root TEXT,
+            created_at_ms INTEGER NOT NULL,
+            updated_at_ms INTEGER NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS llm_routes (
+            id TEXT PRIMARY KEY,
+            profile_id TEXT NOT NULL,
+            provider TEXT NOT NULL,
+            label TEXT NOT NULL,
+            base_url TEXT NOT NULL,
+            api_key TEXT,
+            models_json TEXT NOT NULL,
+            is_default INTEGER NOT NULL DEFAULT 0,
+            updated_at_ms INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_llm_routes_profile ON llm_routes(profile_id);
+
+        CREATE TABLE IF NOT EXISTS mcp_connectors (
+            id TEXT PRIMARY KEY,
+            profile_id TEXT NOT NULL,
+            name TEXT NOT NULL,
+            transport_json TEXT NOT NULL,
+            enabled INTEGER NOT NULL DEFAULT 1,
+            created_at_ms INTEGER NOT NULL,
+            updated_at_ms INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_mcp_connectors_profile ON mcp_connectors(profile_id);
+
+        CREATE TABLE IF NOT EXISTS sessions (
+            id TEXT PRIMARY KEY,
+            owner_user_id TEXT NOT NULL,
+            profile_id TEXT NOT NULL,
+            workspace_root TEXT NOT NULL,
+            team_workspace_id TEXT,
+            title TEXT NOT NULL,
+            permission_profile TEXT NOT NULL,
+            model TEXT,
+            effort TEXT,
+            created_at_ms INTEGER NOT NULL,
+            updated_at_ms INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_sessions_owner ON sessions(owner_user_id, updated_at_ms DESC);
+
+        CREATE TABLE IF NOT EXISTS messages (
+            id TEXT PRIMARY KEY,
+            session_id TEXT NOT NULL,
+            seq INTEGER NOT NULL,
+            turn_id TEXT,
+            role TEXT NOT NULL,
+            content TEXT NOT NULL,
+            reasoning TEXT,
+            tool_calls_json TEXT NOT NULL DEFAULT '[]',
+            media_json TEXT NOT NULL DEFAULT '[]',
+            usage_json TEXT,
+            created_at_ms INTEGER NOT NULL,
+            FOREIGN KEY (session_id) REFERENCES sessions(id) ON DELETE CASCADE,
+            UNIQUE (session_id, seq)
+        );
+        CREATE INDEX IF NOT EXISTS idx_messages_session_seq ON messages(session_id, seq);
+
+        CREATE TABLE IF NOT EXISTS approval_scopes (
+            session_id TEXT NOT NULL,
+            scope TEXT NOT NULL,
+            granted_at_ms INTEGER NOT NULL,
+            PRIMARY KEY (session_id, scope),
+            FOREIGN KEY (session_id) REFERENCES sessions(id) ON DELETE CASCADE
+        );
+
+        CREATE TABLE IF NOT EXISTS team_state (
+            singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+            owner_user_id TEXT NOT NULL,
+            updated_at_ms INTEGER NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS team_workspaces (
+            workspace_id TEXT PRIMARY KEY,
+            label TEXT NOT NULL,
+            root TEXT NOT NULL,
+            created_by TEXT NOT NULL,
+            created_at_ms INTEGER NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS team_members (
+            membership_id TEXT PRIMARY KEY,
+            user_id TEXT NOT NULL UNIQUE,
+            account_created_ms INTEGER NOT NULL,
+            revision INTEGER NOT NULL DEFAULT 1,
+            created_at_ms INTEGER NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS team_grants (
+            membership_id TEXT NOT NULL,
+            workspace_id TEXT NOT NULL,
+            seat TEXT NOT NULL,
+            revision INTEGER NOT NULL DEFAULT 1,
+            updated_at_ms INTEGER NOT NULL,
+            PRIMARY KEY (membership_id, workspace_id),
+            FOREIGN KEY (membership_id) REFERENCES team_members(membership_id) ON DELETE CASCADE,
+            FOREIGN KEY (workspace_id) REFERENCES team_workspaces(workspace_id) ON DELETE CASCADE
+        );
+
+        CREATE TABLE IF NOT EXISTS team_invitations (
+            invitation_id TEXT PRIMARY KEY,
+            token_hash TEXT NOT NULL UNIQUE,
+            email TEXT NOT NULL,
+            workspace_id TEXT NOT NULL,
+            seat TEXT NOT NULL,
+            invited_by TEXT NOT NULL,
+            created_at_ms INTEGER NOT NULL,
+            expires_at_ms INTEGER NOT NULL,
+            accepted_at_ms INTEGER,
+            revoked_at_ms INTEGER,
+            FOREIGN KEY (workspace_id) REFERENCES team_workspaces(workspace_id) ON DELETE CASCADE
+        );
+        ",
+    )?;
+    Ok(())
+}
+
+/// Generate a cryptographically random 32-byte URL-safe token.
+pub fn generate_token() -> String {
+    let mut bytes = [0u8; 32];
+    rand::rngs::OsRng.fill_bytes(&mut bytes);
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
+}
+
+/// Lowercase hex SHA-256 digest for storing tokens at rest.
+pub fn sha256_hex(input: &str) -> String {
+    let digest = Sha256::digest(input.as_bytes());
+    let mut out = String::with_capacity(64);
+    for b in digest {
+        use std::fmt::Write;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+/// Constant-time string comparison.
+pub fn ct_eq(a: &str, b: &str) -> bool {
+    a.as_bytes().ct_eq(b.as_bytes()).into()
+}
+
+pub fn now_ms() -> i64 {
+    Utc::now().timestamp_millis()
+}
+
+pub fn ms_to_utc(ms: i64) -> DateTime<Utc> {
+    DateTime::from_timestamp_millis(ms).unwrap_or_else(Utc::now)
+}
+
+pub fn normalize_email(raw: &str) -> Result<String> {
+    let email = raw.trim().to_ascii_lowercase();
+    let Some((local, domain)) = email.split_once('@') else {
+        eyre::bail!("valid email address is required");
+    };
+    if local.is_empty() || domain.is_empty() || domain.contains('@') || email.len() > 254 {
+        eyre::bail!("valid email address is required");
+    }
+    Ok(email)
+}
+
+pub fn mask_secret(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.len() <= 8 {
+        "••••••••".to_string()
+    } else {
+        format!("{}…{}", &trimmed[..4], &trimmed[trimmed.len() - 4..])
+    }
+}
+
+pub fn ensure_private_dir(path: &Path) -> Result<()> {
+    std::fs::create_dir_all(path)
+        .with_context(|| format!("failed to create directory {}", path.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700));
+    }
+    Ok(())
+}
+
+pub fn set_private_file_mode(path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if path.exists() {
+            let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use octos_ui_protocol::{McpTransport, TeamSeat, UserRole};
+
+    #[test]
+    fn end_to_end_store_lifecycle() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+
+        // Auth: users, sessions, one-time login links, admin token
+        let admin = store.create_user("admin@octos.local", "Admin", UserRole::Admin).unwrap();
+        let alice = store.create_user("alice@example.com", "Alice", UserRole::User).unwrap();
+        assert_eq!(store.list_users().unwrap().len(), 2);
+
+        let (link_tok, _exp) = store.create_login_link(&alice.id, 3600).unwrap();
+        let uid = store.consume_login_link(&link_tok).unwrap();
+        assert_eq!(uid.as_deref(), Some(alice.id.as_str()));
+        // Single-use: second consume returns None
+        assert_eq!(store.consume_login_link(&link_tok).unwrap(), None);
+
+        let sess_tok = store.create_auth_session(&alice.id, UserRole::User, false, 3600).unwrap();
+        let auth_sess = store.get_auth_session(&sess_tok).unwrap().unwrap();
+        assert_eq!(auth_sess.user_id, alice.id);
+        store.revoke_auth_session(&sess_tok).unwrap();
+        assert!(store.get_auth_session(&sess_tok).unwrap().is_none());
+
+        let admin_tok = store.rotate_admin_token().unwrap();
+        assert!(store.verify_admin_token(&admin_tok).unwrap());
+        assert!(!store.verify_admin_token("wrong-token").unwrap());
+
+        // Sessions + JSONL mirror + fork + rollback
+        let (sess, created) = store
+            .open_or_create_session(None, &alice.id, "default", "/tmp/ws", None, Some("Test"))
+            .unwrap();
+        assert!(created);
+        let m1 = store
+            .append_message(&sess.session_id, Some("t1"), "user", "hello", None, &[], &[], None)
+            .unwrap();
+        let m2 = store
+            .append_message(&sess.session_id, Some("t1"), "assistant", "world", Some("thinking"), &[], &[], None)
+            .unwrap();
+        assert_eq!(m1.seq, 1);
+        assert_eq!(m2.seq, 2);
+
+        let jsonl = std::fs::read_to_string(store.sessions_dir().join(format!("{}.jsonl", sess.session_id))).unwrap();
+        assert_eq!(jsonl.lines().count(), 2);
+
+        let forked = store.fork_session(&sess.session_id, &alice.id, Some(1), Some("Fork")).unwrap();
+        assert_eq!(store.list_messages_after(&forked.session_id, 0).unwrap().len(), 1);
+
+        store.rollback_session(&sess.session_id, 1).unwrap();
+        assert_eq!(store.list_messages_after(&sess.session_id, 0).unwrap().len(), 1);
+
+        // MCP connector persistence
+        let conn = store
+            .create_mcp_connector(
+                "default",
+                "web-tools",
+                &McpTransport::Stdio {
+                    command: "octos-web-tools".into(),
+                    args: vec!["--stdio".into()],
+                    env: Default::default(),
+                },
+                true,
+            )
+            .unwrap();
+        assert_eq!(store.list_mcp_connectors("default").unwrap().len(), 1);
+        store.set_mcp_connector_enabled(&conn.id, false).unwrap();
+        assert!(!store.get_mcp_connector(&conn.id).unwrap().unwrap().enabled);
+
+        // Team workspaces & conditional seat updates
+        store.set_team_owner(&admin.id).unwrap();
+        let ws = store
+            .create_team_workspace(&admin.id, "Core Repo", None)
+            .unwrap();
+        let (inv, inv_tok) = store
+            .create_invitation(&admin.id, "alice@example.com", &ws.workspace_id, TeamSeat::Editor)
+            .unwrap();
+        assert_eq!(inv.status, "pending");
+
+        let actor = TeamActor {
+            user_id: &alice.id,
+            created_ms: alice.created_at.timestamp_millis(),
+        };
+        store.accept_invitation(&inv_tok, actor, &alice.email).unwrap();
+        let grant = store
+            .effective_grant_for_user(actor, &ws.workspace_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(grant.seat, TeamSeat::Editor);
+
+        // Conditional write conflict check
+        let conflict = store.set_member_seat(&admin.id, &alice.id, &ws.workspace_id, TeamSeat::Reviewer, Some(999));
+        assert!(matches!(conflict, Err(TeamError::Conflict(_))));
+
+        store
+            .set_member_seat(&admin.id, &alice.id, &ws.workspace_id, TeamSeat::Reviewer, Some(grant.grant_revision))
+            .unwrap();
+        let grant2 = store
+            .effective_grant_for_user(actor, &ws.workspace_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(grant2.seat, TeamSeat::Reviewer);
+
+        // Removing member revokes access
+        store.remove_member(&admin.id, &alice.id, None).unwrap();
+        assert!(store.effective_grant_for_user(actor, &ws.workspace_id).unwrap().is_none());
+    }
+}

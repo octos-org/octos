@@ -4,217 +4,27 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "CLI interface for octos"
+description = "Minimal Octos CLI (chat, serve, init, mcp, user)"
 
 [[bin]]
 name = "octos"
 path = "src/main.rs"
 
 [dependencies]
-serde_norway = { workspace = true }
-office = { path = "../app-skills/office" }
-# In-process llama.cpp GGUF embedding provider. Deliberately NOT target-gated:
-# unlike octos-embed-mlx this builds on macOS, Linux and Windows, ARM and x86,
-# which is the entire reason it exists. Optional, so it costs nothing until
-# `embed-llama` is enabled.
-octos-embed-llama = { workspace = true, optional = true }
-octos-core = { workspace = true }
-octos-ui-protocol = { workspace = true }
-octos-runtime-support = { workspace = true }
-# `github` feature on for Stage 2: enables the shared GitHub Releases client so
-# `octos update --check` + `octos doctor`'s Network category can reach the public
-# Releases API. Self-update mutation stays on the existing `updater.rs` (Stage 3).
-octos-diagnostics = { workspace = true, features = ["github"] }
-octos-agent = { workspace = true }
-octos-ext-admin = { workspace = true }
-octos-memory = { workspace = true }
-octos-llm = { workspace = true }
-octos-drivers = { workspace = true, features = ["minimal"] }
-octos-bus = { workspace = true }
-octos-workflows = { workspace = true }
-octos-store = { workspace = true }
-octos-services = { workspace = true }
-octos-server = { workspace = true }
-rmcp = { version = "2.1", default-features = false, features = ["client", "auth", "transport-streamable-http-client-reqwest"] }
-oauth2 = "5"
-# RFC-2 (issue #1291): `octos skills install` runs the manifest schema
-# validator at install time so the operator sees the error before the
-# agent loop ever loads the broken manifest. The validator lives in
-# `octos-plugin::manifest_validator` and is reached through the
-# top-level re-exports.
-octos-plugin = { workspace = true }
-async-trait = { workspace = true }
 clap = { workspace = true }
-# unstable-dynamic: `CompleteEnv` in main answers COMPLETE=<shell> callbacks so
-# sourced scripts get live completions (#2413). No-op unless that env is set.
-clap_complete = { workspace = true, features = ["unstable-dynamic"] }
 dirs = { workspace = true }
-# Strip the `\\?\` prefix std::fs::canonicalize returns on Windows; the prefix
-# breaks downstream tools (git treats it as a URL). Same use as octos-agent.
-dunce = "1"
-serde = { workspace = true }
-# `preserve_order` keeps JSON object keys in insertion order across the
-# workspace (it used to arrive through agent-client-protocol).
-serde_json = { workspace = true, features = ["raw_value", "preserve_order"] }
-colored = { workspace = true }
-chrono = { workspace = true }
-chrono-tz = { workspace = true }
-iana-time-zone = { workspace = true }
-tokio = { workspace = true }
 eyre = { workspace = true }
-uuid = { workspace = true }
-color-eyre = { workspace = true }
+octos-server = { workspace = true }
+octos-store = { workspace = true }
+octos-ui-protocol = { workspace = true }
+serde_json = { workspace = true }
+tokio = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
-tracing-appender = { workspace = true }
-rustyline = { workspace = true }
-reqwest = { workspace = true }
-url = { workspace = true }
-sha2 = { workspace = true }
-hmac = "0.12"
-async-imap = { workspace = true, optional = true }
-tokio-rustls = { workspace = true, optional = true }
-semver = { workspace = true }
-fs2 = { workspace = true }
-cap-primitives = "4.0.3"
-subtle = { workspace = true, optional = true }
-getrandom = "0.2"
-# Issue #1010 — `extract_token` must percent-decode the `token=` query
-# param so a token containing `!`, `+`, `/`, `=`, `:` matches the value
-# stored on `AppState.auth_token` / the OTP session store. The
-# `Authorization: Bearer …` header path takes the bytes literally —
-# HTTP headers are NOT percent-encoded — so the WS path uses RFC 3986
-# percent-decode-only semantics (leaves `+` literal) to stay consistent
-# with REST.
-percent-encoding = "2"
-open = { workspace = true }
-zip = { workspace = true }
-quick-xml = { workspace = true }
-image = { workspace = true }
-regex = { workspace = true }
+uuid = { workspace = true }
+
+[dev-dependencies]
 tempfile = { workspace = true }
-base64 = { workspace = true }
-# #1057: `onboarding/workspace_probe` parses `workspace_policy.toml` to
-# surface presence + parse errors during TUI onboarding. The probe re-uses
-# `octos_agent::workspace_policy::WorkspacePolicy` as the canonical schema
-# and only needs the `toml` deserializer entry point here.
-toml = { workspace = true }
-flate2 = { workspace = true }
-qrcode = { workspace = true }
-chacha20poly1305 = { workspace = true }
-argon2 = { workspace = true }
-tar = { workspace = true }
-# Optional deps gated by feature flags (api, admin-bot)
-axum = { workspace = true, optional = true }
-tower-http = { workspace = true, optional = true }
-# CancellationToken shared with the rmcp streamable-HTTP service so Ctrl+C tears
-# down live SSE sessions instead of blocking graceful shutdown.
-tokio-util = { version = "0.7", optional = true }
-# `octos mcp-serve --transport http` accept loop (#1598): axum::serve sets no
-# hyper timer, so it cannot enforce a header read timeout. Already in the tree
-# via axum/reqwest; this only names the features the custom loop uses.
-hyper-util = { version = "0.1", features = ["server-auto", "server-graceful", "service", "tokio"], optional = true }
-futures = { workspace = true, optional = true }
-tokio-tungstenite = { workspace = true, optional = true }
-rustls = { workspace = true, optional = true }
-rustls-native-certs = { workspace = true, optional = true }
-metrics = { workspace = true }
-metrics-exporter-prometheus = { workspace = true, optional = true }
-lettre = { workspace = true, optional = true }
-rand = { workspace = true, optional = true }
-sysinfo = { version = "0.34", optional = true }
-octos-fleet.workspace = true
-
-[target.'cfg(unix)'.dependencies]
-# O_NOFOLLOW for the symlink-safe preview file serve in
-# `src/api/preview.rs`. Pinned by issue #996 BLOCKING #1: previously
-# `tokio::fs::read` followed symlinks between the canonical-descendant
-# check and the read, opening a TOCTOU window.
-libc = { workspace = true }
-rpassword = { workspace = true }
-# `rustix::fs::openat` for the component-by-component path walk in
-# `src/api/preview.rs::open_no_follow_walk`. Codex round-2 BLOCKING #1
-# (issue #996): the previous `symlink_metadata`-then-`open` ancestor
-# walk left a multi-syscall TOCTOU window — an attacker could swap
-# any ancestor for a symlink between the stat and the open. Rustix's
-# safe `openat` wrapper (workspace-wide `deny(unsafe_code)` rules out
-# raw `libc::openat`) anchors each step to a parent fd so the
-# relationship survives mid-walk swaps.
-# `fs` for the preview walk above; `process` adds
-# `rustix::process::test_kill_process` — the kill(pid, 0) liveness probe in
-# `src/build_cache/pool.rs` (review #3 D1). Unlike the `kill` binary, the
-# syscall returns a distinguishable errno (ESRCH vs EPERM), and unlike
-# `libc::kill` it is safe under the workspace-wide deny(unsafe_code).
-# `net` validates the listener `serve --host-managed --listen-fd` inherits
-# (socket type, listen) in `src/api/host_managed.rs`; `process` also sets its
-# Linux/Android parent-death signal.
-rustix = { version = "1.1", features = ["fs", "process", "net"] }
-
-[features]
-# chat, ACP and serve use one OUP dispatcher. Minimal library builds can opt
-# out, but never silently fall back to independent chat/ACP agent loops.
-# `embed-llama` is on by default: the in-process EmbeddingGemma embedder
-# behind memory search (docs/adr/personal-memory-tiers.md). Building it needs
-# cmake + a C++ toolchain; `--no-default-features --features api` opts out.
-default = ["api", "embed-llama", "impersonate", "browser", "mcp", "pdf", "pty", "web"]
-# The optional parts of octos-agent, each named as it is there and passed on
-# to it and to the server crate. All on by default, and `api` turns them on
-# too: the server uses them, and a `--no-default-features --features api`
-# build keeps every tool it had. A build without `api` can leave them out.
-browser = ["octos-agent/browser", "octos-server/browser"]
-mcp = ["octos-agent/mcp", "octos-server/mcp"]
-pdf = ["octos-agent/pdf", "octos-server/pdf"]
-pty = ["octos-agent/pty", "octos-server/pty"]
-web = ["octos-agent/web", "octos-server/web"]
-# Results-page engines that need a browser-like client (Google's page for
-# simple phones, as SearXNG does; octos-research `impersonate`, BoringSSL,
-# needs cmake). A choice of this binary, not a default of octos-agent: a
-# `--no-default-features` build (the Android kernel) cross-compiles no
-# BoringSSL and simply leaves those engines out.
-impersonate = ["octos-agent/impersonate", "octos-server/impersonate"]
-# In-process llama.cpp GGUF embedding provider. Wires
-# `embedding.provider = "llamacpp"` in create_embedder. Cross-platform — no
-# target gate — and defaults to the CPU backend; add an accelerator explicitly.
-embed-llama = ["dep:octos-embed-llama", "octos-embed-llama/embed-llama", "octos-server/embed-llama"]
-embed-llama-metal = ["embed-llama", "octos-embed-llama/metal", "octos-server/embed-llama-metal"]
-embed-llama-cuda = ["embed-llama", "octos-embed-llama/cuda", "octos-server/embed-llama-cuda"]
-# `matrix` is pulled in unconditionally: the `/api/my/profile/matrix/*`
-# handlers and the admin dashboard's Matrix invite UI reference matrix-only
-# types (e.g. `octos_bus::MatrixInviteStore`), so the API cannot compile
-# without it.
-api = ["dep:axum", "dep:tower-http", "dep:tokio-util", "dep:hyper-util", "dep:futures", "dep:tokio-tungstenite", "dep:rustls", "dep:rustls-native-certs", "dep:metrics-exporter-prometheus", "dep:lettre", "dep:rand", "dep:sysinfo", "dep:subtle", "dep:async-imap", "dep:tokio-rustls", "octos-bus/feishu", "octos-bus/wecom-bot", "octos-services/api", "octos-server/api", "matrix", "browser", "mcp", "pdf", "pty", "web"]
-# Deterministic AppUI protocol fixtures and evidence capture for explicit test
-# lanes only. Normal production binaries never enable this feature.
-transport-test-fixtures = ["api", "octos-server/transport-test-fixtures"]
-admin-bot = ["dep:futures", "api", "octos-server/admin-bot"]
-telegram = ["octos-bus/telegram", "octos-server/telegram"]
-discord = ["octos-bus/discord", "octos-server/discord"]
-email = ["octos-bus/email", "octos-server/email"]
-feishu = ["octos-bus/feishu", "octos-server/feishu"]
-wecom = ["octos-bus/wecom", "octos-server/wecom"]
-matrix = ["octos-bus/matrix", "octos-server/matrix"]
-wecom-bot = ["octos-bus/wecom-bot", "octos-server/wecom-bot"]
-git = ["octos-agent/git", "octos-server/git"]
-ast = ["octos-agent/ast", "octos-server/ast"]
-# Mp3 decode for the AudioNonSilent workspace-contract validator (.mp3 files).
-# Without it, validators on .mp3 artifacts return "feature not enabled" — see
-# `crates/octos-agent/src/validators.rs`. Fleet builds that ship the podcast
-# / fm_tts skills should enable this so the contract layer accepts the mp3
-# outputs they produce.
-audio_mp3 = ["octos-agent/audio_mp3", "octos-server/audio_mp3"]
 
 [lints]
 workspace = true
-
-[dev-dependencies]
-tokio = { workspace = true, features = ["test-util"] }
-octos-core = { workspace = true }
-tower = { workspace = true }
-axum = { workspace = true }
-# Exposes `octos-store`'s test-only helpers (e.g. `read_audit_lines`, reached via
-# the `api::ui_protocol_audit` alias) to octos-cli's tests. Production builds
-# don't see it; only `cargo test -p octos-cli`.
-octos-store = { workspace = true, features = ["test-util"] }
-octos-services = { workspace = true, features = ["test-util"] }
-octos-server = { workspace = true, features = ["test-util"] }
-tokio-tungstenite.workspace = true

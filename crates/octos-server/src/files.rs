@@ -1,0 +1,493 @@
+//! Safe workspace file browsing, text reading, git diff, 50 MiB blob upload, and HMAC-signed team previews.
+
+use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
+
+use axum::Json;
+use axum::body::Body;
+use axum::extract::{Multipart, Path as AxumPath, Query, State};
+use axum::http::header::{CONTENT_DISPOSITION, CONTENT_TYPE};
+use axum::http::{HeaderValue, StatusCode};
+use axum::response::Response;
+use base64::Engine as _;
+use chrono::{DateTime, Utc};
+use octos_ui_protocol::{
+    DiffResult, FileEntry, SessionFilesListResult, SessionFilesReadResult, WorkspaceCreateResult,
+    WorkspaceListResult,
+};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use subtle::ConstantTimeEq;
+use uuid::Uuid;
+
+use crate::AppState;
+use crate::auth::AuthIdentity;
+
+pub const MAX_UPLOAD_BYTES: usize = 50 * 1024 * 1024; // 50 MiB
+const DEFAULT_READ_LIMIT: usize = 512 * 1024; // 512 KiB
+const PREVIEW_TTL_SECS: i64 = 15 * 60; // 15 minutes
+
+/// Pure-Rust HMAC-SHA256 returning lowercase hex.
+pub fn hmac_sha256_hex(secret: &str, message: &str) -> String {
+    let mut key = [0u8; 64];
+    let sb = secret.as_bytes();
+    if sb.len() > 64 {
+        let digest = Sha256::digest(sb);
+        key[..32].copy_from_slice(&digest);
+    } else {
+        key[..sb.len()].copy_from_slice(sb);
+    }
+
+    let mut ipad = [0x36u8; 64];
+    let mut opad = [0x5cu8; 64];
+    for i in 0..64 {
+        ipad[i] ^= key[i];
+        opad[i] ^= key[i];
+    }
+
+    let mut inner = Sha256::new();
+    inner.update(ipad);
+    inner.update(message.as_bytes());
+    let inner_hash = inner.finalize();
+
+    let mut outer = Sha256::new();
+    outer.update(opad);
+    outer.update(inner_hash);
+    let mac = outer.finalize();
+
+    let mut hex = String::with_capacity(64);
+    for b in mac {
+        use std::fmt::Write;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    hex
+}
+
+/// Resolve `rel` strictly inside `root`, blocking `..` traversal and symlink escapes.
+pub fn resolve_under_root(root: &Path, rel: Option<&str>) -> eyre::Result<PathBuf> {
+    let canon_root = std::fs::canonicalize(root)?;
+    let rel_str = rel.unwrap_or("").trim().trim_start_matches('/');
+    if rel_str.is_empty() || rel_str == "." {
+        return Ok(canon_root);
+    }
+    let rel_path = Path::new(rel_str);
+    for comp in rel_path.components() {
+        match comp {
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                eyre::bail!("path escapes workspace root");
+            }
+            _ => {}
+        }
+    }
+    let joined = canon_root.join(rel_path);
+    let canon = std::fs::canonicalize(&joined)?;
+    if !canon.starts_with(&canon_root) {
+        eyre::bail!("path escapes workspace root");
+    }
+    Ok(canon)
+}
+
+pub fn list_dir_entries(
+    root: &Path,
+    rel: Option<&str>,
+    cursor: Option<&str>,
+    limit: usize,
+) -> eyre::Result<SessionFilesListResult> {
+    let canon_root = std::fs::canonicalize(root)?;
+    let target = resolve_under_root(&canon_root, rel)?;
+    if !target.is_dir() {
+        eyre::bail!("path is not a directory");
+    }
+
+    let mut entries = Vec::new();
+    for entry in std::fs::read_dir(&target)? {
+        let entry = entry?;
+        let name = entry.file_name().to_string_lossy().to_string();
+        let meta = std::fs::symlink_metadata(entry.path())?;
+        let kind = if meta.file_type().is_symlink() {
+            "symlink"
+        } else if meta.is_dir() {
+            "dir"
+        } else {
+            "file"
+        };
+        let rel_path = entry
+            .path()
+            .strip_prefix(&canon_root)
+            .unwrap_or(&entry.path())
+            .to_string_lossy()
+            .to_string();
+        entries.push(FileEntry {
+            name,
+            path: rel_path,
+            kind: kind.to_string(),
+            size_bytes: if meta.is_file() {
+                Some(meta.len())
+            } else {
+                None
+            },
+        });
+    }
+
+    entries.sort_by(|a, b| {
+        let a_dir = a.kind == "dir";
+        let b_dir = b.kind == "dir";
+        b_dir.cmp(&a_dir).then_with(|| a.name.cmp(&b.name))
+    });
+
+    let start = cursor
+        .and_then(|c| c.parse::<usize>().ok())
+        .unwrap_or(0)
+        .min(entries.len());
+    let limit = limit.clamp(1, 500);
+    let end = (start + limit).min(entries.len());
+    let next_cursor = if end < entries.len() {
+        Some(end.to_string())
+    } else {
+        None
+    };
+
+    Ok(SessionFilesListResult {
+        entries: entries[start..end].to_vec(),
+        next_cursor,
+    })
+}
+
+pub fn read_text_file(
+    root: &Path,
+    rel: &str,
+    max_bytes: Option<usize>,
+) -> eyre::Result<SessionFilesReadResult> {
+    let target = resolve_under_root(root, Some(rel))?;
+    if !target.is_file() {
+        eyre::bail!("path is not a regular file");
+    }
+    let meta = std::fs::metadata(&target)?;
+    let size_bytes = meta.len();
+    let cap = max_bytes.unwrap_or(DEFAULT_READ_LIMIT).min(2 * 1024 * 1024);
+    let raw = std::fs::read(&target)?;
+    let truncated = raw.len() > cap;
+    let slice = if truncated { &raw[..cap] } else { &raw[..] };
+    let content = String::from_utf8_lossy(slice).to_string();
+    Ok(SessionFilesReadResult {
+        path: rel.to_string(),
+        content,
+        truncated,
+        size_bytes,
+    })
+}
+
+pub async fn git_diff_workspace(root: &Path, file_path: Option<&str>) -> eyre::Result<DiffResult> {
+    let mut cmd = tokio::process::Command::new("git");
+    cmd.arg("-C").arg(root).arg("diff").arg("--no-color");
+    if let Some(p) = file_path.filter(|s| !s.trim().is_empty()) {
+        // Validate path is inside root before passing to git.
+        let _ = resolve_under_root(root, Some(p))?;
+        cmd.arg("--").arg(p);
+    }
+    let out = cmd.output().await?;
+    let diff = String::from_utf8_lossy(&out.stdout).to_string();
+
+    let mut name_cmd = tokio::process::Command::new("git");
+    name_cmd.arg("-C").arg(root).arg("diff").arg("--name-only");
+    if let Some(p) = file_path.filter(|s| !s.trim().is_empty()) {
+        name_cmd.arg("--").arg(p);
+    }
+    let names_out = name_cmd.output().await?;
+    let files_changed: Vec<String> = String::from_utf8_lossy(&names_out.stdout)
+        .lines()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .collect();
+
+    Ok(DiffResult {
+        diff,
+        files_changed,
+    })
+}
+
+pub fn browse_host_directory(requested: Option<&str>) -> eyre::Result<WorkspaceListResult> {
+    let base = match requested.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(p) => PathBuf::from(p),
+        None => dirs::home_dir().unwrap_or_else(|| PathBuf::from("/")),
+    };
+    let canon = std::fs::canonicalize(&base)?;
+    if !canon.is_dir() {
+        eyre::bail!("not a directory");
+    }
+    let mut entries = Vec::new();
+    for entry in std::fs::read_dir(&canon)? {
+        let entry = entry?;
+        let name = entry.file_name().to_string_lossy().to_string();
+        if name.starts_with('.') {
+            continue;
+        }
+        let meta = entry.metadata();
+        let is_dir = meta.as_ref().map(|m| m.is_dir()).unwrap_or(false);
+        if is_dir {
+            entries.push(FileEntry {
+                name,
+                path: entry.path().to_string_lossy().to_string(),
+                kind: "dir".to_string(),
+                size_bytes: None,
+            });
+        }
+    }
+    entries.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok(WorkspaceListResult {
+        current_path: canon.to_string_lossy().to_string(),
+        parent_path: canon.parent().map(|p| p.to_string_lossy().to_string()),
+        entries,
+    })
+}
+
+pub fn create_host_workspace(raw_path: &str) -> eyre::Result<WorkspaceCreateResult> {
+    let trimmed = raw_path.trim();
+    if trimmed.is_empty() {
+        eyre::bail!("workspace path is required");
+    }
+    let path = PathBuf::from(trimmed);
+    let existed = path.exists();
+    std::fs::create_dir_all(&path)?;
+    let canon = std::fs::canonicalize(&path)?;
+    Ok(WorkspaceCreateResult {
+        path: canon.to_string_lossy().to_string(),
+        created: !existed,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Blob Upload & Binary File Serving (HTTP)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Serialize)]
+pub struct UploadResponse {
+    pub handle: String,
+    pub filename: String,
+    pub size_bytes: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mime_type: Option<String>,
+}
+
+fn sanitize_filename(raw: &str) -> String {
+    let base = Path::new(raw)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("file.bin");
+    let clean: String = base
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if clean.is_empty() {
+        "file.bin".to_string()
+    } else {
+        clean
+    }
+}
+
+/// `POST /api/upload` — upload a session attachment (max 50 MiB), returning `up/<b64>/<name>`.
+pub async fn upload_file(
+    State(state): State<Arc<AppState>>,
+    axum::Extension(identity): axum::Extension<AuthIdentity>,
+    mut multipart: Multipart,
+) -> Result<Json<UploadResponse>, StatusCode> {
+    while let Some(field) = multipart
+        .next_field()
+        .await
+        .map_err(|_| StatusCode::BAD_REQUEST)?
+    {
+        let filename = sanitize_filename(field.file_name().unwrap_or("upload.bin"));
+        let mime_type = field.content_type().map(ToOwned::to_owned);
+        let bytes = field
+            .bytes()
+            .await
+            .map_err(|_| StatusCode::PAYLOAD_TOO_LARGE)?;
+        if bytes.len() > MAX_UPLOAD_BYTES {
+            return Err(StatusCode::PAYLOAD_TOO_LARGE);
+        }
+
+        let upload_id = Uuid::now_v7().simple().to_string();
+        let owner_dir = state
+            .store
+            .uploads_dir()
+            .join(&identity.user.id)
+            .join(&upload_id);
+        std::fs::create_dir_all(&owner_dir).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        let dest = owner_dir.join(&filename);
+        std::fs::write(&dest, &bytes).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+
+        let rel_key = format!("{}/{}/{}", identity.user.id, upload_id, filename);
+        let b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(rel_key.as_bytes());
+        let handle = format!("up/{b64}/{filename}");
+
+        return Ok(Json(UploadResponse {
+            handle,
+            filename,
+            size_bytes: bytes.len(),
+            mime_type,
+        }));
+    }
+    Err(StatusCode::BAD_REQUEST)
+}
+
+#[derive(Debug, Deserialize)]
+pub struct FileReadQuery {
+    #[serde(default)]
+    pub handle: Option<String>,
+    #[serde(default)]
+    pub session_id: Option<String>,
+    #[serde(default)]
+    pub path: Option<String>,
+}
+
+fn guess_mime(path: &Path) -> &'static str {
+    match path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("png") => "image/png",
+        Some("jpg" | "jpeg") => "image/jpeg",
+        Some("gif") => "image/gif",
+        Some("webp") => "image/webp",
+        Some("svg") => "image/svg+xml",
+        Some("pdf") => "application/pdf",
+        Some("json") => "application/json",
+        Some("txt" | "md" | "rs" | "ts" | "tsx" | "js" | "py" | "toml" | "yaml" | "yml") => {
+            "text/plain; charset=utf-8"
+        }
+        Some("html") => "text/html; charset=utf-8",
+        _ => "application/octet-stream",
+    }
+}
+
+fn binary_response(path: &Path, bytes: Vec<u8>) -> Result<Response, StatusCode> {
+    let mime = guess_mime(path);
+    let fname = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("file");
+    let disp = format!("inline; filename=\"{}\"", sanitize_filename(fname));
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(CONTENT_TYPE, HeaderValue::from_static(mime))
+        .header(
+            CONTENT_DISPOSITION,
+            HeaderValue::from_str(&disp).unwrap_or_else(|_| HeaderValue::from_static("inline")),
+        )
+        .body(Body::from(bytes))
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
+}
+
+/// `GET /api/files` — authenticated read of an uploaded handle (`?handle=up/...`) or workspace file (`?session_id=...&path=...`).
+pub async fn get_file(
+    State(state): State<Arc<AppState>>,
+    axum::Extension(identity): axum::Extension<AuthIdentity>,
+    Query(q): Query<FileReadQuery>,
+) -> Result<Response, StatusCode> {
+    if let Some(handle) = q.handle.as_deref().filter(|s| !s.is_empty()) {
+        let parts: Vec<&str> = handle.split('/').collect();
+        if parts.len() != 3 || parts[0] != "up" {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+        let decoded = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(parts[1])
+            .map_err(|_| StatusCode::BAD_REQUEST)?;
+        let rel = String::from_utf8(decoded).map_err(|_| StatusCode::BAD_REQUEST)?;
+        // Enforce profile/user ownership of uploaded handle unless admin.
+        let owner_prefix = format!("{}/", identity.user.id);
+        if !identity.is_admin() && !rel.starts_with(&owner_prefix) {
+            return Err(StatusCode::FORBIDDEN);
+        }
+        let target = resolve_under_root(&state.store.uploads_dir(), Some(&rel))
+            .map_err(|_| StatusCode::NOT_FOUND)?;
+        let bytes = std::fs::read(&target).map_err(|_| StatusCode::NOT_FOUND)?;
+        return binary_response(&target, bytes);
+    }
+
+    let Some(session_id) = q.session_id.as_deref().filter(|s| !s.is_empty()) else {
+        return Err(StatusCode::BAD_REQUEST);
+    };
+    let Some(rel_path) = q.path.as_deref().filter(|s| !s.is_empty()) else {
+        return Err(StatusCode::BAD_REQUEST);
+    };
+    let Some(sess) = state
+        .store
+        .get_session(session_id)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+    else {
+        return Err(StatusCode::NOT_FOUND);
+    };
+    crate::rpc::authorize_session_read(&state, &identity, &sess)
+        .map_err(|_| StatusCode::FORBIDDEN)?;
+    let target = resolve_under_root(Path::new(&sess.workspace_root), Some(rel_path))
+        .map_err(|_| StatusCode::NOT_FOUND)?;
+    let bytes = std::fs::read(&target).map_err(|_| StatusCode::NOT_FOUND)?;
+    binary_response(&target, bytes)
+}
+
+// ---------------------------------------------------------------------------
+// Signed Team Workspace Preview (`GET /api/team/{workspace_id}/{*path}`)
+// ---------------------------------------------------------------------------
+
+pub fn sign_team_preview(
+    state: &AppState,
+    workspace_id: &str,
+    rel_path: &str,
+) -> eyre::Result<(String, DateTime<Utc>)> {
+    let secret = state.store.get_or_create_signing_secret()?;
+    let exp = Utc::now().timestamp() + PREVIEW_TTL_SECS;
+    let clean_rel = rel_path.trim().trim_start_matches('/');
+    let payload = format!("{workspace_id}:{clean_rel}:{exp}");
+    let sig = hmac_sha256_hex(&secret, &payload);
+    let url = format!("/api/team/{workspace_id}/{clean_rel}?exp={exp}&sig={sig}");
+    let expires_at = DateTime::from_timestamp(exp, 0).unwrap_or_else(Utc::now);
+    Ok((url, expires_at))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct PreviewSigQuery {
+    pub exp: i64,
+    pub sig: String,
+}
+
+/// `GET /api/team/{workspace_id}/{*path}` — read a team workspace file via short-lived HMAC signature.
+pub async fn get_team_preview_file(
+    State(state): State<Arc<AppState>>,
+    AxumPath((workspace_id, rel_path)): AxumPath<(String, String)>,
+    Query(q): Query<PreviewSigQuery>,
+) -> Result<Response, StatusCode> {
+    if Utc::now().timestamp() > q.exp {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+    let secret = state
+        .store
+        .get_or_create_signing_secret()
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let clean_rel = rel_path.trim().trim_start_matches('/');
+    let payload = format!("{workspace_id}:{clean_rel}:{}", q.exp);
+    let expected = hmac_sha256_hex(&secret, &payload);
+    let ok: bool = expected.as_bytes().ct_eq(q.sig.as_bytes()).into();
+    if !ok {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+
+    let Some((_, _, root, _)) = state
+        .store
+        .get_team_workspace(&workspace_id)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+    else {
+        return Err(StatusCode::NOT_FOUND);
+    };
+    let target = resolve_under_root(&root, Some(clean_rel)).map_err(|_| StatusCode::NOT_FOUND)?;
+    let bytes = std::fs::read(&target).map_err(|_| StatusCode::NOT_FOUND)?;
+    binary_response(&target, bytes)
+}

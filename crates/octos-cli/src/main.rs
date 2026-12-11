@@ -1,310 +1,603 @@
-//! octos CLI entry point.
+//! Minimal `octos` CLI: `chat`, `serve`, `init`, `mcp`, `user`.
 
-use clap::{CommandFactory, FromArgMatches};
-use color_eyre::eyre::Result;
+use std::collections::BTreeMap;
+use std::io::{self, BufRead, Write};
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::Arc;
 
-#[cfg_attr(not(feature = "api"), allow(unused_imports))]
-use octos_cli::commands::{self, Args, Executable};
+use clap::{Parser, Subcommand};
+use eyre::{Result, eyre};
+use octos_server::{
+    DefaultTurnBackend, ServerConfig, TurnBackend, TurnEvent, TurnRequest,
+    auth::{LOGIN_LINK_TTL_SECS, SOLO_USER_ID},
+};
+use octos_store::Store;
+use octos_ui_protocol::{McpTransport, PermissionProfile, UserRole};
+use tokio::sync::mpsc;
+use tracing_subscriber::EnvFilter;
+use uuid::Uuid;
 
-/// Write a panic report to any `io::Write` without panicking on BrokenPipe.
-///
-/// Extracted as a standalone function so unit tests can inject writers that
-/// return `ErrorKind::BrokenPipe` or other I/O errors.
-pub fn write_panic_report(w: &mut impl std::io::Write, msg: &str) {
-    match w
-        .write_all(msg.as_bytes())
-        .and_then(|()| w.write_all(b"\n"))
-    {
-        Ok(()) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => {
-            // Observer left — nothing to report to, just continue.
+#[derive(Debug, Parser)]
+#[command(name = "octos", version, about = "Minimal Octos AI coding assistant")]
+struct Cli {
+    /// Override data directory (default: ~/.octos or $OCTOS_DATA_DIR).
+    #[arg(long, global = true)]
+    data_dir: Option<PathBuf>,
+
+    #[command(subcommand)]
+    command: Commands,
+}
+
+#[derive(Debug, Subcommand)]
+enum Commands {
+    /// Interactive terminal chat (or single-shot with --prompt).
+    Chat {
+        /// Optional one-shot prompt (exits after one turn).
+        #[arg(short, long)]
+        prompt: Option<String>,
+        /// Resume or create a specific session ID.
+        #[arg(long)]
+        session: Option<String>,
+        /// Workspace root directory (default: current directory).
+        #[arg(short, long)]
+        workspace: Option<PathBuf>,
+        /// Override model name.
+        #[arg(short, long)]
+        model: Option<String>,
+        /// Reasoning effort (low | medium | high).
+        #[arg(long)]
+        effort: Option<String>,
+    },
+
+    /// Start the thin HTTP + WebSocket server for octoscode-web.
+    Serve {
+        /// Bind host (default: 127.0.0.1).
+        #[arg(long, default_value = "127.0.0.1")]
+        host: String,
+        /// Bind port (default: 8080).
+        #[arg(short, long, default_value_t = 8080)]
+        port: u16,
+        /// Enable fail-closed local single-user solo mode (loopback, no reverse proxy; or $OCTOS_SOLO_LOGIN=1).
+        #[arg(long, default_value_t = false)]
+        solo: bool,
+        /// Optional static admin token (or $OCTOS_ADMIN_TOKEN; otherwise persisted in store).
+        #[arg(long)]
+        admin_token: Option<String>,
+        /// Default workspace root directory.
+        #[arg(short, long)]
+        workspace: Option<PathBuf>,
+    },
+
+    /// Initialize ~/.octos store, local profile, and optional LLM route.
+    Init {
+        /// Profile display name.
+        #[arg(long, default_value = "Local Owner")]
+        name: String,
+        /// Optional LLM provider (openai | anthropic | gemini | openai_compatible).
+        #[arg(long)]
+        provider: Option<String>,
+        /// Optional provider API base URL.
+        #[arg(long)]
+        base_url: Option<String>,
+        /// Optional default model name.
+        #[arg(long)]
+        model: Option<String>,
+        /// Optional API key (prefer environment variable in CI/scripts).
+        #[arg(long)]
+        api_key: Option<String>,
+    },
+
+    /// Manage external MCP plugin servers (add/remove/list/enable/disable).
+    Mcp {
+        /// Profile ID to configure (default: local).
+        #[arg(long, default_value = SOLO_USER_ID)]
+        profile: String,
+        #[command(subcommand)]
+        action: McpCommands,
+    },
+
+    /// Minimal multi-user administration (users, login links, team owner, admin token).
+    User {
+        #[command(subcommand)]
+        action: UserCommands,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum McpCommands {
+    /// Add an external MCP server (stdio command or HTTP URL).
+    Add {
+        /// Connector display name (e.g. octos-office, octos-web-tools).
+        name: String,
+        /// Stdio command executable.
+        #[arg(long)]
+        command: Option<String>,
+        /// Arguments for stdio command (repeatable).
+        #[arg(long = "arg", allow_hyphen_values = true)]
+        args: Vec<String>,
+        /// Environment variables KEY=VALUE for stdio command.
+        #[arg(long = "env")]
+        envs: Vec<String>,
+        /// Remote HTTP/SSE MCP server URL.
+        #[arg(long)]
+        url: Option<String>,
+        /// HTTP headers KEY=VALUE.
+        #[arg(long = "header")]
+        headers: Vec<String>,
+    },
+    /// Remove an MCP server by ID or name.
+    Remove { id_or_name: String },
+    /// List configured MCP servers.
+    List,
+    /// Enable an MCP server by ID or name.
+    Enable { id_or_name: String },
+    /// Disable an MCP server by ID or name.
+    Disable { id_or_name: String },
+}
+
+#[derive(Debug, Subcommand)]
+enum UserCommands {
+    /// List all users.
+    List,
+    /// Create a user account.
+    Create {
+        email: String,
+        #[arg(long, default_value = "")]
+        name: String,
+        #[arg(long, default_value_t = false)]
+        admin: bool,
+    },
+    /// Delete a user by ID or email.
+    Delete { id_or_email: String },
+    /// Mint a one-time 24h passwordless login link for a user.
+    CreateLoginLink {
+        id_or_email: String,
+        /// Base URL to format the clickable link (e.g. https://octos.example.com).
+        #[arg(long)]
+        base_url: Option<String>,
+    },
+    /// Designate the team owner user (by ID or email).
+    SetOwner { id_or_email: String },
+    /// Generate and persist a fresh admin bootstrap token.
+    RotateAdminToken,
+}
+
+fn default_data_dir() -> PathBuf {
+    dirs::home_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join(".octos")
+}
+
+fn parse_kv_pairs(items: &[String]) -> Result<BTreeMap<String, String>> {
+    let mut map = BTreeMap::new();
+    for item in items {
+        let Some((k, v)) = item.split_once('=') else {
+            return Err(eyre!("expected KEY=VALUE, got `{item}`"));
+        };
+        map.insert(k.trim().to_string(), v.trim().to_string());
+    }
+    Ok(map)
+}
+
+fn resolve_user_id(store: &Store, id_or_email: &str) -> Result<String> {
+    if let Some(u) = store.get_user(id_or_email)? {
+        return Ok(u.id);
+    }
+    if let Some(u) = store.get_user_by_email(id_or_email)? {
+        return Ok(u.id);
+    }
+    Err(eyre!("user not found: {id_or_email}"))
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
+        )
+        .with_target(false)
+        .init();
+
+    let cli = Cli::parse();
+    let data_dir = cli
+        .data_dir
+        .or_else(|| std::env::var_os("OCTOS_DATA_DIR").map(PathBuf::from))
+        .unwrap_or_else(default_data_dir);
+    let store = Arc::new(Store::open(&data_dir)?);
+
+    match cli.command {
+        Commands::Chat {
+            prompt,
+            session,
+            workspace,
+            model,
+            effort,
+        } => run_chat(store, prompt, session, workspace, model, effort).await,
+
+        Commands::Serve {
+            host,
+            port,
+            solo,
+            admin_token,
+            workspace,
+        } => {
+            let solo = solo
+                || matches!(
+                    std::env::var("OCTOS_SOLO_LOGIN").as_deref(),
+                    Ok("1" | "true" | "TRUE" | "yes")
+                );
+            let admin_token = admin_token.or_else(|| {
+                std::env::var("OCTOS_ADMIN_TOKEN")
+                    .ok()
+                    .filter(|s| !s.trim().is_empty())
+            });
+            let bind_addr: SocketAddr = format!("{host}:{port}").parse()?;
+            let default_ws = workspace
+                .or_else(|| std::env::current_dir().ok())
+                .unwrap_or_else(|| data_dir.clone());
+            let mut cfg = ServerConfig::new(bind_addr, solo, default_ws);
+            cfg.admin_token = admin_token;
+
+            if !solo && cfg.admin_token.is_none() && !store.has_admin_token()? {
+                let tok = store.rotate_admin_token()?;
+                eprintln!(
+                    "Initialized first-run admin token (store it safely; not shown again): {tok}"
+                );
+            }
+
+            let mode = if solo { "solo (local loopback)" } else { "multi-user" };
+            eprintln!("octos serve listening on http://{bind_addr} [{mode}]");
+            let backend = Arc::new(DefaultTurnBackend::new());
+            octos_server::serve(cfg, store, backend).await
         }
-        Err(_) => {
-            // Other I/O error — nothing more we can do.
+
+        Commands::Init {
+            name,
+            provider,
+            base_url,
+            model,
+            api_key,
+        } => {
+            let cwd = std::env::current_dir()
+                .unwrap_or_else(|_| data_dir.clone())
+                .to_string_lossy()
+                .to_string();
+            let user = store.ensure_user_with_id(
+                SOLO_USER_ID,
+                "local@octos.local",
+                &name,
+                UserRole::Admin,
+            )?;
+            let (profile, _) = store.upsert_profile(&user.id, &name, Some(&cwd))?;
+            if let Some(prov) = provider {
+                let url = base_url.unwrap_or_else(|| match prov.as_str() {
+                    "openai" => "https://api.openai.com/v1".into(),
+                    "anthropic" => "https://api.anthropic.com/v1".into(),
+                    "gemini" => "https://generativelanguage.googleapis.com/v1beta/openai".into(),
+                    _ => "http://127.0.0.1:8000/v1".into(),
+                });
+                let models = model.clone().into_iter().collect::<Vec<_>>();
+                store.upsert_llm_route(
+                    None,
+                    &profile.id,
+                    &prov,
+                    &prov,
+                    &url,
+                    api_key.as_deref(),
+                    &models,
+                    true,
+                )?;
+            }
+            if let Some(m) = model {
+                store.set_profile_default_model(&profile.id, &m, None)?;
+            }
+            println!(
+                "Initialized octos at {} (profile: {})",
+                data_dir.display(),
+                profile.id
+            );
+            Ok(())
         }
+
+        Commands::Mcp { profile, action } => run_mcp(&store, &profile, action),
+
+        Commands::User { action } => run_user(&store, action),
     }
 }
 
-/// Install the production error hooks: color-eyre EyreHook plus a panic
-/// hook whose stderr write goes through [`write_panic_report`] (fallible,
-/// BrokenPipe-swallowing). Shared by `main` and the `--test-panic` harness
-/// entry so integration tests exercise the REAL production hook path.
-pub fn install_error_hooks() -> color_eyre::Result<()> {
-    let (panic_hook, eyre_hook) = color_eyre::config::HookBuilder::default().into_hooks();
-    eyre_hook.install()?;
-    std::panic::set_hook(Box::new(move |pi| {
-        let report = panic_hook.panic_report(pi);
-        let msg = format!("{report}");
-        let mut err = std::io::stderr().lock();
-        write_panic_report(&mut err, &msg);
-    }));
+async fn run_chat(
+    store: Arc<Store>,
+    prompt: Option<String>,
+    session_id: Option<String>,
+    workspace: Option<PathBuf>,
+    model: Option<String>,
+    effort: Option<String>,
+) -> Result<()> {
+    let ws = workspace
+        .or_else(|| std::env::current_dir().ok())
+        .unwrap_or_else(|| store.data_dir().to_path_buf());
+    let ws_str = ws.to_string_lossy().to_string();
+
+    let user = store.ensure_user_with_id(
+        SOLO_USER_ID,
+        "local@octos.local",
+        "Local Owner",
+        UserRole::Admin,
+    )?;
+    let _ = store.upsert_profile(&user.id, &user.name, Some(&ws_str));
+    let (sess, _) = store.open_or_create_session(
+        session_id.as_deref(),
+        &user.id,
+        &user.id,
+        &ws_str,
+        None,
+        None,
+    )?;
+    let backend: Arc<dyn TurnBackend> = Arc::new(DefaultTurnBackend::new());
+
+    if let Some(single) = prompt {
+        execute_cli_turn(&store, &backend, &sess.session_id, &user.id, &ws_str, &single, model.as_deref(), effort.as_deref()).await?;
+        return Ok(());
+    }
+
+    eprintln!("octos chat (session: {}, workspace: {}) — type /exit to quit", sess.session_id, ws_str);
+    let stdin = io::stdin();
+    let mut stdout = io::stdout();
+    for line in stdin.lock().lines() {
+        let input = line?;
+        let trimmed = input.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if matches!(trimmed, "/exit" | "/quit") {
+            break;
+        }
+        execute_cli_turn(
+            &store,
+            &backend,
+            &sess.session_id,
+            &user.id,
+            &ws_str,
+            trimmed,
+            model.as_deref(),
+            effort.as_deref(),
+        )
+        .await?;
+        let _ = stdout.flush();
+    }
     Ok(())
 }
 
-fn main() -> Result<()> {
-    install_error_hooks()?;
+#[allow(clippy::too_many_arguments)]
+async fn execute_cli_turn(
+    store: &Store,
+    backend: &Arc<dyn TurnBackend>,
+    session_id: &str,
+    profile_id: &str,
+    workspace_root: &str,
+    input: &str,
+    model: Option<&str>,
+    effort: Option<&str>,
+) -> Result<()> {
+    let turn_id = format!("trn_{}", Uuid::now_v7().simple());
+    let history = store.list_messages_after(session_id, 0)?;
+    store.append_message(session_id, Some(&turn_id), "user", input, None, &[], &[], None)?;
 
-    // Hidden chaos-test switch (outer-loop blueprint step ②): when
-    // OCTOS_TEST_PANIC_AFTER_BOOT=1, panic immediately AFTER the production
-    // hooks are installed. Integration tests use this to drive the REAL
-    // production panic-hook path under a broken-pipe stderr and assert no
-    // second panic / no SIGABRT. Never set in normal operation.
-    if std::env::var("OCTOS_TEST_PANIC_AFTER_BOOT").as_deref() == Ok("1") {
-        panic!("__test_panic__: intentional panic for production hook verification");
-    }
+    let profile = store.get_profile(profile_id)?;
+    let llm_route = store
+        .list_llm_routes(profile_id)?
+        .into_iter()
+        .next();
+    let mcp_connectors = store.list_mcp_connectors(profile_id)?;
 
-    // Answer shell completion requests before argument parsing (#2413): with
-    // `OCTOS_COMPLETE=<shell>` set the shell sources the registration script
-    // and calls back into this binary on every tab; without it this is a
-    // no-op. The var is namespaced — a generic `COMPLETE` exported for some
-    // other tool must not brick every octos invocation. Must precede parsing —
-    // mid-edit arguments don't parse cleanly.
-    clap_complete::CompleteEnv::with_factory(<Args as clap::CommandFactory>::command)
-        .var("OCTOS_COMPLETE")
-        .complete();
+    let req = TurnRequest {
+        session_id: session_id.to_string(),
+        turn_id: turn_id.clone(),
+        workspace_root: workspace_root.to_string(),
+        input: input.to_string(),
+        media: Vec::new(),
+        history,
+        permission_profile: PermissionProfile::Sandbox,
+        model: model
+            .map(ToOwned::to_owned)
+            .or_else(|| profile.as_ref().and_then(|p| p.default_model.clone())),
+        effort: effort
+            .map(ToOwned::to_owned)
+            .or_else(|| profile.as_ref().and_then(|p| p.default_effort.clone())),
+        llm_route,
+        mcp_connectors,
+    };
 
-    // `octos --minimal` (or `--bare`) is octos with nothing attached: the
-    // kernel loop, a model and a shell tool. It branches off here, before
-    // configuration, profiles, tracing or any subsystem is set up.
-    if matches!(
-        std::env::args().nth(1).as_deref(),
-        Some("--minimal" | "--bare")
-    ) {
-        return octos_drivers::minimal::run(std::env::args().skip(2));
-    }
+    let (tx, mut rx) = mpsc::channel::<TurnEvent>(64);
+    let _handle = backend.start_turn(req, tx).await?;
 
-    // Parse into ArgMatches first (this preserves clap's --help/--version/error
-    // handling exactly as `Args::parse()` did), materialize the typed Args, then
-    // merge the layered `cli.<cmd>` startup defaults BEFORE any downstream reads
-    // of the subcommand. Precedence: explicit CLI flag > env var > config.json
-    // `cli.<cmd>` > built-in default (see `octos_cli::config_layer`).
-    let matches = Args::command().get_matches();
-    let mut args = Args::from_arg_matches(&matches).unwrap_or_else(|error| error.exit());
-    // Protected children must enter confinement before config, credentials,
-    // tracing workers or a Tokio runtime can acquire ambient authority.
-    if matches!(&args.command, commands::Command::HostPatch(_)) {
-        return args.command.execute();
-    }
-    octos_cli::config_layer::apply(&mut args, &matches)?;
-
-    // Determine log directory for serve command (enables rolling file logs)
-    #[allow(unused_mut)]
-    let mut log_dir: Option<std::path::PathBuf> = None;
-    #[cfg(feature = "api")]
-    if let commands::Command::Serve(ref cmd) = args.command {
-        let data_dir = commands::resolve_data_dir(cmd.data_dir.clone())?;
-        let dir = data_dir.join("logs");
-        std::fs::create_dir_all(&dir).ok();
-        log_dir = Some(dir);
-    }
-
-    // Initialize tracing (with optional rolling file output for serve). Some
-    // commands emit a machine-readable stream on STDOUT (ACP/MCP JSON-RPC,
-    // `profile` payloads, `chat --json`) and must keep it pure — one stray log
-    // line corrupts it — so their console logs are routed to stderr. See
-    // [`commands::reserve_stdout`] for the exact set.
-    let reserve_stdout = commands::reserve_stdout(&args.command);
-    let _log_guard = init_tracing(log_dir.as_deref(), reserve_stdout)?;
-
-    args.command.execute()
-}
-
-/// Suppress verbose wire-payload traces from WS/HTTP transport crates (even under
-/// `RUST_LOG=trace` or target-specific overrides) so raw JSON-RPC frames and auth
-/// headers containing single-use invitation or bearer secrets never enter log sinks.
-fn allow_tracing_target(meta: &tracing::Metadata<'_>) -> bool {
-    if *meta.level() <= tracing::Level::INFO {
-        return true;
-    }
-    let target = meta.target();
-    ![
-        "tungstenite",
-        "tokio_tungstenite",
-        "hyper",
-        "hyper_util",
-        "h2",
-    ]
-    .iter()
-    .any(|prefix| target == *prefix || target.starts_with(&format!("{prefix}::")))
-}
-
-fn is_token_byte(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~' | b'+' | b'/' | b'=')
-}
-
-/// Scrub bearer, invitation, preview, and query-param token values before any log
-/// byte reaches stdout, stderr, or daily rolling `logs/serve.*.log` files.
-fn redact_log_secrets(input: &str) -> String {
-    let bytes = input.as_bytes();
-    let mut out = String::with_capacity(input.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        let rest = &input[i..];
-        let lower_bearer = rest
-            .as_bytes()
-            .get(..7)
-            .is_some_and(|b| b.eq_ignore_ascii_case(b"bearer "));
-        if lower_bearer {
-            out.push_str(&rest[..7]);
-            i += 7;
-            let start = i;
-            while i < bytes.len() && is_token_byte(bytes[i]) {
-                i += 1;
+    let mut out = io::stdout();
+    let mut accumulated = String::new();
+    while let Some(ev) = rx.recv().await {
+        match ev {
+            TurnEvent::MessageDelta { delta } => {
+                accumulated.push_str(&delta);
+                let _ = write!(out, "{delta}");
+                let _ = out.flush();
             }
-            if i > start {
-                out.push_str("[REDACTED]");
+            TurnEvent::ToolStarted { name, .. } => {
+                eprintln!("[tool] {name}...");
             }
-            continue;
-        }
-        let mut matched_prefix: Option<&str> = None;
-        for prefix in [
-            "octos.bearer.",
-            "/api/team/preview/",
-            "/api/team/download/",
-            "\"token\":\"",
-            "\"token\": \"",
-            "\\\"token\\\":\\\"",
-            "\\\"token\\\": \\\"",
-            "?token=",
-            "&token=",
-            "?_token=",
-            "&_token=",
-        ] {
-            if rest.starts_with(prefix) {
-                matched_prefix = Some(prefix);
+            TurnEvent::Completed {
+                content,
+                reasoning,
+                tool_calls,
+                usage,
+            } => {
+                let final_text = if content.is_empty() {
+                    accumulated
+                } else {
+                    content
+                };
+                store.append_message(
+                    session_id,
+                    Some(&turn_id),
+                    "assistant",
+                    &final_text,
+                    reasoning.as_deref(),
+                    &tool_calls,
+                    &[],
+                    usage.as_ref(),
+                )?;
+                println!();
                 break;
             }
-        }
-        if let Some(prefix) = matched_prefix {
-            out.push_str(prefix);
-            i += prefix.len();
-            let start = i;
-            while i < bytes.len() && is_token_byte(bytes[i]) {
-                i += 1;
+            TurnEvent::Error { message } => {
+                eprintln!("\n[error] {message}");
+                break;
             }
-            if i > start {
-                out.push_str("[REDACTED]");
-            }
-            continue;
+            _ => {}
         }
-        let ch = rest.chars().next().unwrap();
-        out.push(ch);
-        i += ch.len_utf8();
     }
-    out
+    Ok(())
 }
 
-struct RedactingWriter<W>(W);
-
-impl<W: std::io::Write> std::io::Write for RedactingWriter<W> {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        let text = String::from_utf8_lossy(buf);
-        let scrubbed = redact_log_secrets(&text);
-        self.0.write_all(scrubbed.as_bytes())?;
-        Ok(buf.len())
+fn run_mcp(store: &Store, profile: &str, action: McpCommands) -> Result<()> {
+    match action {
+        McpCommands::Add {
+            name,
+            command,
+            args,
+            envs,
+            url,
+            headers,
+        } => {
+            let transport = match (command, url) {
+                (Some(cmd), None) => McpTransport::Stdio {
+                    command: cmd,
+                    args,
+                    env: parse_kv_pairs(&envs)?,
+                },
+                (None, Some(u)) => McpTransport::Http {
+                    url: u,
+                    headers: parse_kv_pairs(&headers)?,
+                },
+                _ => {
+                    return Err(eyre!(
+                        "provide exactly one of --command (stdio) or --url (http)"
+                    ));
+                }
+            };
+            let conn = store.create_mcp_connector(profile, &name, &transport, true)?;
+            println!("Added MCP connector {} ({})", conn.name, conn.id);
+        }
+        McpCommands::Remove { id_or_name } => {
+            let Some(conn) = store.find_mcp_connector_by_id_or_name(profile, &id_or_name)? else {
+                return Err(eyre!("MCP connector not found: {id_or_name}"));
+            };
+            store.delete_mcp_connector(&conn.id)?;
+            println!("Removed MCP connector {} ({})", conn.name, conn.id);
+        }
+        McpCommands::List => {
+            let list = store.list_mcp_connectors(profile)?;
+            if list.is_empty() {
+                println!("No MCP connectors configured for profile `{profile}`.");
+            } else {
+                for c in list {
+                    let state = if c.enabled { "enabled" } else { "disabled" };
+                    let target = match &c.transport {
+                        McpTransport::Stdio { command, args, .. } => {
+                            format!("stdio: {command} {}", args.join(" "))
+                        }
+                        McpTransport::Http { url, .. } => format!("http: {url}"),
+                    };
+                    println!("{}\t{}\t{}\t{}", c.id, c.name, state, target.trim());
+                }
+            }
+        }
+        McpCommands::Enable { id_or_name } => {
+            let Some(conn) = store.find_mcp_connector_by_id_or_name(profile, &id_or_name)? else {
+                return Err(eyre!("MCP connector not found: {id_or_name}"));
+            };
+            store.set_mcp_connector_enabled(&conn.id, true)?;
+            println!("Enabled MCP connector {}", conn.name);
+        }
+        McpCommands::Disable { id_or_name } => {
+            let Some(conn) = store.find_mcp_connector_by_id_or_name(profile, &id_or_name)? else {
+                return Err(eyre!("MCP connector not found: {id_or_name}"));
+            };
+            store.set_mcp_connector_enabled(&conn.id, false)?;
+            println!("Disabled MCP connector {}", conn.name);
+        }
     }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        self.0.flush()
-    }
+    Ok(())
 }
 
-struct RedactingMakeWriter<M>(M);
-
-impl<'a, M> tracing_subscriber::fmt::MakeWriter<'a> for RedactingMakeWriter<M>
-where
-    M: tracing_subscriber::fmt::MakeWriter<'a>,
-{
-    type Writer = RedactingWriter<M::Writer>;
-
-    fn make_writer(&'a self) -> Self::Writer {
-        RedactingWriter(self.0.make_writer())
+fn run_user(store: &Store, action: UserCommands) -> Result<()> {
+    match action {
+        UserCommands::List => {
+            let owner = store.get_team_owner()?;
+            for u in store.list_users()? {
+                let tag = if owner.as_deref() == Some(u.id.as_str()) {
+                    " [team-owner]"
+                } else {
+                    ""
+                };
+                println!("{}\t{}\t{}\t{}{}", u.id, u.email, u.name, u.role.as_str(), tag);
+            }
+        }
+        UserCommands::Create { email, name, admin } => {
+            let role = if admin { UserRole::Admin } else { UserRole::User };
+            let user = store.create_user(&email, &name, role)?;
+            let _ = store.upsert_profile(&user.id, &user.name, None);
+            println!("Created user {} ({}, role={})", user.id, user.email, user.role.as_str());
+        }
+        UserCommands::Delete { id_or_email } => {
+            let uid = resolve_user_id(store, &id_or_email)?;
+            store.delete_user(&uid)?;
+            println!("Deleted user {uid}");
+        }
+        UserCommands::CreateLoginLink {
+            id_or_email,
+            base_url,
+        } => {
+            let uid = resolve_user_id(store, &id_or_email)?;
+            let (token, expires_at) = store.create_login_link(&uid, LOGIN_LINK_TTL_SECS)?;
+            if let Some(base) = base_url {
+                println!(
+                    "{}/?login={token} (expires {})",
+                    base.trim_end_matches('/'),
+                    expires_at.to_rfc3339()
+                );
+            } else {
+                println!("login_token={token} (expires {})", expires_at.to_rfc3339());
+            }
+        }
+        UserCommands::SetOwner { id_or_email } => {
+            let uid = resolve_user_id(store, &id_or_email)?;
+            store.set_team_owner(&uid)?;
+            println!("Team owner set to {uid}");
+        }
+        UserCommands::RotateAdminToken => {
+            let token = store.rotate_admin_token()?;
+            println!("New admin token: {token}");
+        }
     }
-
-    fn make_writer_for(&'a self, meta: &tracing::Metadata<'_>) -> Self::Writer {
-        RedactingWriter(self.0.make_writer_for(meta))
-    }
+    Ok(())
 }
 
-/// Initialize tracing with console output and optional rolling file output.
-///
-/// When `log_dir` is `Some`, logs are also written to daily-rotated files
-/// under that directory (e.g. `~/.octos/logs/serve.2026-03-09.log`), keeping
-/// the last 7 days.  The returned guard must be held for the program lifetime.
-fn init_tracing(
-    log_dir: Option<&std::path::Path>,
-    reserve_stdout: bool,
-) -> Result<Option<tracing_appender::non_blocking::WorkerGuard>> {
-    use std::io::IsTerminal as _;
-    use tracing_subscriber::filter::filter_fn;
-    use tracing_subscriber::fmt::writer::{BoxMakeWriter, MakeWriterExt};
-    use tracing_subscriber::{EnvFilter, fmt, prelude::*};
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-    let filter = EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| EnvFilter::new("info"))
-        // Suppress noisy HTML5 parser warnings ("foster parenting not implemented")
-        .add_directive("html5ever=error".parse().unwrap())
-        .add_directive("tungstenite=warn".parse().unwrap())
-        .add_directive("tokio_tungstenite=warn".parse().unwrap())
-        .add_directive("hyper=warn".parse().unwrap())
-        .add_directive("hyper_util=warn".parse().unwrap())
-        .add_directive("h2=warn".parse().unwrap());
-
-    // Check if JSON format is requested via environment
-    let json_logs = std::env::var("OCTOS_LOG_JSON").is_ok();
-    let (writer, guard) = if let Some(dir) = log_dir {
-        // Rolling daily log file, keep last 7 days
-        let file_appender = tracing_appender::rolling::RollingFileAppender::builder()
-            .rotation(tracing_appender::rolling::Rotation::DAILY)
-            .filename_prefix("serve")
-            .filename_suffix("log")
-            .max_log_files(7)
-            .build(dir)
-            .map_err(|e| eyre::eyre!("failed to create log file appender: {e}"))?;
-
-        let (non_blocking, guard) = tracing_appender::non_blocking(file_appender);
-        // A daemon's stderr can point at the same log. Mirror to stderr only for a terminal.
-        let writer = if std::io::stderr().is_terminal() {
-            BoxMakeWriter::new(std::io::stderr.and(non_blocking))
-        } else {
-            BoxMakeWriter::new(non_blocking)
-        };
-
-        (writer, Some(guard))
-    } else if reserve_stdout {
-        (BoxMakeWriter::new(std::io::stderr), None)
-    } else {
-        (BoxMakeWriter::new(std::io::stdout), None)
-    };
-    let writer = RedactingMakeWriter(writer);
-
-    if json_logs {
-        tracing_subscriber::registry()
-            .with(
-                fmt::layer()
-                    .json()
-                    .with_target(true)
-                    .with_span_list(true)
-                    .with_current_span(true)
-                    .with_writer(writer)
-                    .with_filter(filter_fn(allow_tracing_target)),
-            )
-            .with(filter)
-            .init();
-    } else {
-        let layer = fmt::layer()
-            .with_target(false)
-            .compact()
-            .with_writer(writer);
-        let layer = if guard.is_some() {
-            layer.with_ansi(false)
-        } else {
-            layer
-        };
-        tracing_subscriber::registry()
-            .with(layer.with_filter(filter_fn(allow_tracing_target)))
-            .with(filter)
-            .init();
+    #[test]
+    fn cli_parses_five_subcommands() {
+        assert!(Cli::try_parse_from(["octos", "chat", "--prompt", "hi"]).is_ok());
+        assert!(Cli::try_parse_from(["octos", "serve", "--solo", "--port", "9090"]).is_ok());
+        assert!(Cli::try_parse_from(["octos", "init", "--provider", "openai"]).is_ok());
+        assert!(
+            Cli::try_parse_from(["octos", "mcp", "add", "office", "--command", "octos-office"])
+                .is_ok()
+        );
+        assert!(Cli::try_parse_from(["octos", "user", "list"]).is_ok());
+        // Removed legacy commands must not parse
+        assert!(Cli::try_parse_from(["octos", "gateway"]).is_err());
+        assert!(Cli::try_parse_from(["octos", "cron"]).is_err());
     }
-    Ok(guard)
 }
