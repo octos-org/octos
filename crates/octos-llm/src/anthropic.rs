@@ -188,7 +188,8 @@ impl AnthropicProvider {
     }
 
     // Messages requires max_tokens. For an unlisted model, obtain the
-    // serving endpoint's advertised maximum once, including concurrent calls.
+    // serving endpoint's advertised maximum once, including concurrent calls;
+    // with none advertised, use `UNLISTED_OUTPUT_TOKENS`.
     async fn output_budget(
         &self,
         messages: &[Message],
@@ -199,9 +200,9 @@ impl AnthropicProvider {
         self.request_output_tokens(&config, messages, tools)
             .unwrap_or_else(|| {
                 tracing::debug!(
-                    "Messages endpoint has no advertised output limit; using 4096 tokens"
+                    "Messages endpoint has no advertised output limit; using {UNLISTED_OUTPUT_TOKENS} tokens"
                 );
-                4096
+                UNLISTED_OUTPUT_TOKENS
             })
     }
 
@@ -314,14 +315,10 @@ impl AnthropicProvider {
     /// a first cut then over-corrected and forwarded them to every model,
     /// which 400s modern first-party Claude).
     ///
-    /// Which knobs a model accepts is decided by [`model_accepts_sampling`],
-    /// a default-DENY GLM allowlist: GLM via z.ai (`zai` / `zai-coding`)
-    /// accepts the standard sampler set — the repetition-collapse knobs this
-    /// change exists to deliver — while every other model accepts nothing on
-    /// this path, including first-party Claude (Opus 4.7+/Sonnet 5 REMOVED
-    /// `temperature`/`top_p`/`top_k` and 400 on them; we ship
-    /// `claude-opus-4-7`) and any custom endpoint pointed here. A model that
-    /// rejects a sampler never receives it.
+    /// Which knobs a model accepts is decided by [`model_accepts_sampling`]:
+    /// first-party Claude and models with server-pinned sampling get none,
+    /// every other model gets what is configured. A model that rejects a
+    /// sampler never receives it.
     ///
     /// Within an accepting model:
     /// - `temperature` rides through only when non-zero. `Some(0.0)` is the
@@ -376,8 +373,8 @@ impl AnthropicProvider {
                 dropped_keys = ?dropped,
                 accepts_sampling = accepts,
                 "sampling_params keys not accepted by this model on the \
-                 Anthropic Messages API were dropped (first-party Claude \
-                 accepts none; GLM via z.ai accepts only top_p / top_k)"
+                 Anthropic Messages API were dropped (only top_p / top_k \
+                 exist there, and first-party Claude accepts neither)"
             );
         }
 
@@ -399,42 +396,26 @@ impl AnthropicProvider {
     }
 }
 
+/// Max tokens of a request to a model with no listed or advertised output
+/// limit. A reasoning model can spend a smaller budget on thinking alone and
+/// answer with nothing.
+const UNLISTED_OUTPUT_TOKENS: u32 = 16_384;
+
 /// Whether `model` accepts the standard sampler set (`temperature`, `top_p`,
-/// `top_k`) on the Anthropic Messages API protocol (#2172).
+/// `top_k`) on the Anthropic Messages protocol (#2172).
 ///
-/// **Default-DENY with a GLM allowlist.** The only class reached by this
-/// provider that is known to accept sampling is GLM via z.ai (the `zai` /
-/// `zai-coding` families, bare model `glm-*` — the repetition-collapse knobs
-/// this change exists to deliver). Everything else returns `false`:
-/// - **first-party Claude** (`anthropic`, and `r9s` claude-* proxies).
-///   Modern Claude (Opus 4.7+, Sonnet 5, …) REMOVED `temperature`/`top_p`/
-///   `top_k` from the Messages API and returns a hard 400 on them; we ship
-///   `claude-opus-4-7` in `model_catalog.json`. Reverting Claude to the
-///   pre-#2172 no-sampling wire is the safe direction — this PR was never
-///   about tuning first-party sampling.
-/// - **any other model an operator might point at this provider** — a
-///   non-GLM OpenAI-path model, a self-hosted endpoint, the empty string.
-///   origin/main forwarded nothing to any of them, so default-deny keeps
-///   them no-worse-than-today (a default-ACCEPT gate would newly 400 a
-///   custom endpoint that rejects sampling).
+/// First-party Claude (Opus 4.7+, Sonnet 5, …) removed them and returns 400,
+/// and a model whose sampling is pinned server-side ([`ModelHints`]'
+/// `fixed_temperature`, e.g. Kimi K3) rejects overrides; neither gets them.
+/// Any other model behind this protocol (GLM via z.ai, self-hosted and gateway
+/// endpoints) receives what the configuration sets.
 ///
-/// Matched on the normalized last path segment (lowercased; the segment after
-/// the final `/`, since a custom base_url can pass a family-qualified
-/// `anthropic/claude-*` or `vendor/glm-*`). Default-deny closes the qualified
-/// bypass for free: only an affirmative `glm-` prefix accepts, so a
-/// `claude-*` anywhere in the string — prefix or after a `/` — gets nothing.
-/// The registry strips the catalog's `<family>/` prefix before construction
-/// (`registry::mod` `split_once('/')`), so in practice the model arrives bare;
-/// the segment split only guards the custom-base_url case.
-///
-/// Follow-ups deliberately out of scope (kept minimal and safe): a per-model
-/// Claude carve-out to re-enable sampling on ≤4.6, a broader allowlist for
-/// other Anthropic-compatible endpoints that accept sampling, and any
-/// narrowing of the GLM set under extended thinking (GLM is treated as
-/// accepting the full set; see the PR's stated assumption).
+/// Matched on the lowercased last path segment, since a custom base_url can
+/// pass a family-qualified `anthropic/claude-*`.
 fn model_accepts_sampling(model: &str) -> bool {
-    let leaf = model.rsplit('/').next().unwrap_or(model);
-    leaf.trim().to_ascii_lowercase().starts_with("glm-")
+    let leaf = model.rsplit('/').next().unwrap_or(model).trim();
+    !leaf.to_ascii_lowercase().starts_with("claude")
+        && !crate::openai::ModelHints::detect(model).fixed_temperature
 }
 
 impl ModelOutputDiscovery for AnthropicProvider {
@@ -1400,5 +1381,30 @@ fn map_anthropic_sse(
             ]
         }
         _ => vec![],
+    }
+}
+
+#[cfg(test)]
+mod sampling_tests {
+    use super::model_accepts_sampling;
+
+    #[test]
+    fn claude_and_pinned_models_get_no_sampling_and_the_rest_do() {
+        for model in [
+            "claude-opus-4-7",
+            "anthropic/claude-sonnet-5",
+            "kimi-k3",
+            "k3.1-pro",
+        ] {
+            assert!(!model_accepts_sampling(model), "{model}");
+        }
+        for model in [
+            "glm-5.2",
+            "Qwen4-35B-A3B-UD-Q6_K_XL",
+            "inkling/qwen4",
+            "deepseek-v4",
+        ] {
+            assert!(model_accepts_sampling(model), "{model}");
+        }
     }
 }
