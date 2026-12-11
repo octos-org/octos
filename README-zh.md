@@ -60,7 +60,7 @@ octos chat                      # 终端交互会话
 ```bash
 python3 scripts/export-minimal.py /tmp/octos-minimal-src     # 四个 crate，没有 git 依赖
 cd /tmp/octos-minimal-src && cargo build --release -p octos-drivers --features minimal
-install target/release/octos-kernel ~/.local/bin/octos-minimal
+mkdir -p ~/.local/bin && install target/release/octos-kernel ~/.local/bin/octos-minimal
 ```
 
 从下一个带标签的版本起，预编译包（`octos-minimal-<target>.tar.gz`，覆盖 Linux x86-64/ARM64 静态文件、
@@ -73,6 +73,9 @@ export OPENAI_API_KEY=... OPENAI_BASE_URL=https://your-endpoint/v1 OPENAI_MODEL=
 octos-minimal --tools bash,read,write,edit                   # 对话：每行一条消息
 octos-minimal --tools bash,read,write,edit -m "修复失败的测试"   # 回答一条消息后退出
 ```
+
+连接 Anthropic 端点时加 `--api-type anthropic`，对应的变量是 `ANTHROPIC_API_KEY`、`ANTHROPIC_BASE_URL`
+与 `ANTHROPIC_MODEL`。
 
 shell 工具在当前目录执行命令，不经审批、没有沙箱；加 `--ext approve` 可在每次工具调用前确认。
 其余选项见 `octos-minimal --help`。完整二进制里同一个入口是 `octos --minimal`。

@@ -65,7 +65,7 @@ Build it without the rest of this repository's dependencies:
 ```bash
 python3 scripts/export-minimal.py /tmp/octos-minimal-src     # four crates, no git dependency
 cd /tmp/octos-minimal-src && cargo build --release -p octos-drivers --features minimal
-install target/release/octos-kernel ~/.local/bin/octos-minimal
+mkdir -p ~/.local/bin && install target/release/octos-kernel ~/.local/bin/octos-minimal
 ```
 
 From the next tagged release on, prebuilt archives
@@ -80,6 +80,9 @@ export OPENAI_API_KEY=... OPENAI_BASE_URL=https://your-endpoint/v1 OPENAI_MODEL=
 octos-minimal --tools bash,read,write,edit                   # a conversation: one message per line
 octos-minimal --tools bash,read,write,edit -m "fix the failing test"   # one message, then exit
 ```
+
+For an Anthropic endpoint, add `--api-type anthropic`; the variables are then
+`ANTHROPIC_API_KEY`, `ANTHROPIC_BASE_URL` and `ANTHROPIC_MODEL`.
 
 The shell tool runs commands in the current directory without approval or
 sandbox; add `--ext approve` to confirm each tool call. `octos-minimal --help`
