@@ -3,6 +3,10 @@
 All notable changes to octos will be documented in this file.
 ## [Unreleased]
 
+### Highlights
+
+- `octos-minimal`: the kernel as one executable of about 3 MB (the loop, one model endpoint, a shell tool and three file tools), built from four crates with no git dependency and attached to tagged releases for five platforms. It is a separate executable: installing it adds one file and changes nothing in an existing `octos` installation, and the full `octos` keeps every command and feature (#4127, #4143, #4164, #4169, #4175–#4183).
+
 ## [2.1.0] - 2026-11-26
 
 ### Highlights
