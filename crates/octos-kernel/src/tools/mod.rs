@@ -4,5 +4,5 @@
 mod bash;
 mod files;
 
-pub use bash::Bash;
+pub use bash::{Bash, Jobs};
 pub use files::{Edit, Read, Write};

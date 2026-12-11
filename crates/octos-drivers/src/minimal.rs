@@ -12,6 +12,7 @@
 
 use std::io::Write;
 use std::sync::Arc;
+use std::time::Duration;
 
 use clap::Parser;
 use eyre::{Result, WrapErr, bail};
@@ -239,7 +240,17 @@ fn agent(args: &Args) -> Result<Agent<'static>> {
                     "approval or sandbox"
                 };
                 eprintln!("[minimal] bash runs without {without} in {}", cwd.display());
-                agent.tools.push(Arc::new(tools::Bash));
+                // A one-shot run that would end with commands still in the
+                // background first waits up to ten minutes for them and gives
+                // the model their results. In a conversation the user decides
+                // when to look again.
+                let jobs = Arc::new(tools::Jobs::new(Duration::from_secs(600)));
+                agent
+                    .tools
+                    .push(Arc::new(tools::Bash { jobs: jobs.clone() }));
+                if args.message.is_some() {
+                    agent.hooks.push(jobs);
+                }
             }
             "read" => agent.tools.push(Arc::new(tools::Read)),
             "write" => agent.tools.push(Arc::new(tools::Write)),
