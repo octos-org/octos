@@ -2277,10 +2277,11 @@ impl AdaptiveRouter {
     ) -> Result<ChatResponse> {
         let send_messages = self.prepare_route_messages(idx, messages, tools).await?;
         let start = Instant::now();
-        let result = self.slots[idx]
-            .provider
-            .chat(&send_messages, tools, config)
-            .await;
+        let result = crate::call_policy::on_lane(
+            self.slots.len(),
+            self.slots[idx].provider.chat(&send_messages, tools, config),
+        )
+        .await;
         let elapsed_us = start.elapsed().as_micros() as u64;
 
         match &result {
@@ -2361,10 +2362,13 @@ impl AdaptiveRouter {
         // (fit-or-refit-or-skip) as try_chat — see prepare_route_messages.
         let send_messages = self.prepare_route_messages(idx, messages, tools).await?;
         let start = Instant::now();
-        let result = self.slots[idx]
-            .provider
-            .chat_stream(&send_messages, tools, config)
-            .await;
+        let result = crate::call_policy::on_lane(
+            self.slots.len(),
+            self.slots[idx]
+                .provider
+                .chat_stream(&send_messages, tools, config),
+        )
+        .await;
         let elapsed_us = start.elapsed().as_micros() as u64;
 
         match &result {
