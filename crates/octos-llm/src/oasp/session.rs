@@ -12,8 +12,9 @@ use oasp_sdk::{
     Acl, CacheOnComplete, ClientInfo, CtxDropResult, CtxForkParams, CtxForkResult, CtxHintParams,
     CtxHintResult, CtxHintState, CtxInspectResult, CtxPinParams, CtxPinResult, CtxUnpinResult,
     DEFAULT_PROFILES, DeadlinePolicy, EngineState, HelloParams, KvResidencyEvent, KvTier,
-    OaspClient, OaspEndpoint, OaspError, PinSpec, Schedule, TaskCancelResult,
-    TaskReprioritizeParams, TaskReprioritizeResult, TelemetryConfig, WarmMode, WorkloadClass,
+    OaspClient, OaspEndpoint, OaspError, OaspHttpClient, OaspKvStatsResponse, PinSpec, Schedule,
+    TaskCancelResult, TaskReprioritizeParams, TaskReprioritizeResult, TelemetryConfig, WarmMode,
+    WorkloadClass,
 };
 use tokio::sync::{Mutex, broadcast};
 
@@ -81,8 +82,11 @@ pub(super) struct OaspConnector {
     pub(super) endpoint: OaspEndpoint,
     pub(super) model: Arc<str>,
     pub(super) rpc_timeout: Duration,
+    pub(super) telemetry: TelemetryConfig,
     pub(super) client: Arc<Mutex<Option<OaspClient>>>,
     pub(super) discovered_context_window: Arc<AtomicU32>,
+    pub(super) latest_engine_state: Arc<std::sync::Mutex<Option<EngineState>>>,
+    pub(super) latest_kv_residency: Arc<std::sync::Mutex<HashMap<String, KvResidencyEvent>>>,
 }
 
 type OaspResult<T> = std::result::Result<T, OaspError>;
@@ -103,10 +107,7 @@ impl OaspConnector {
             }),
             profiles: DEFAULT_PROFILES.iter().map(|s| (*s).to_string()).collect(),
             binary_transports: Vec::new(),
-            telemetry: Some(TelemetryConfig {
-                engine_state_interval_ms: Some(0),
-                kv_residency_push: None,
-            }),
+            telemetry: Some(self.telemetry.clone()),
         };
         let connected =
             OaspClient::connect_with_timeout(self.endpoint.clone(), hello, self.rpc_timeout)
@@ -123,8 +124,61 @@ impl OaspConnector {
             self.discovered_context_window
                 .store(win.min(u64::from(u32::MAX)) as u32, Ordering::Relaxed);
         }
+        if let Some(initial_state) = connected.hello().engine_state.clone() {
+            *self
+                .latest_engine_state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = Some(initial_state);
+        }
+        self.spawn_telemetry_watchers(&connected);
         *guard = Some(connected.clone());
         Ok(connected)
+    }
+
+    fn spawn_telemetry_watchers(&self, client: &OaspClient) {
+        let push_state = self
+            .telemetry
+            .engine_state_interval_ms
+            .is_some_and(|ms| ms > 0);
+        let push_kv = self.telemetry.kv_residency_push == Some(true);
+        if !push_state && !push_kv {
+            return;
+        }
+        let Ok(rt) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        if push_state {
+            let mut rx = client.subscribe_engine_state();
+            let slot = Arc::clone(&self.latest_engine_state);
+            rt.spawn(async move {
+                loop {
+                    match rx.recv().await {
+                        Ok(st) => *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(st),
+                        Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(broadcast::error::RecvError::Closed) => break,
+                    }
+                }
+            });
+        }
+        if push_kv {
+            let mut rx = client.subscribe_kv_residency();
+            let slot = Arc::clone(&self.latest_kv_residency);
+            rt.spawn(async move {
+                loop {
+                    match rx.recv().await {
+                        Ok(ev) => {
+                            let mut map = slot.lock().unwrap_or_else(|e| e.into_inner());
+                            if map.len() >= 256 && !map.contains_key(&ev.ctx_id) {
+                                map.clear();
+                            }
+                            map.insert(ev.ctx_id.clone(), ev);
+                        }
+                        Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(broadcast::error::RecvError::Closed) => break,
+                    }
+                }
+            });
+        }
     }
 }
 
@@ -443,7 +497,87 @@ impl OaspSessionHandle {
     }
 
     pub async fn engine_state(&self) -> OaspResult<EngineState> {
-        self.client().await?.engine_state().await
+        let st = self.client().await?.engine_state().await?;
+        *self
+            .connector
+            .latest_engine_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(st.clone());
+        Ok(st)
+    }
+
+    pub fn cached_engine_state(&self) -> Option<EngineState> {
+        self.connector
+            .latest_engine_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    pub fn is_overloaded(&self) -> bool {
+        let Some(state) = self.cached_engine_state() else {
+            return false;
+        };
+        let matching: Vec<_> = state
+            .replicas
+            .iter()
+            .filter(|r| r.models.is_empty() || r.models.iter().any(|m| m == self.model.as_ref()))
+            .collect();
+        !matching.is_empty() && matching.iter().all(|r| r.overload)
+    }
+
+    pub fn estimated_ttft_ms(&self, class: WorkloadClass) -> Option<u64> {
+        let key = match class {
+            WorkloadClass::Interactive => "interactive",
+            WorkloadClass::Control => "control",
+            WorkloadClass::Agent => "agent",
+            WorkloadClass::Batch => "batch",
+            WorkloadClass::Background => "background",
+        };
+        let state = self.cached_engine_state()?;
+        state
+            .replicas
+            .iter()
+            .filter(|r| r.models.is_empty() || r.models.iter().any(|m| m == self.model.as_ref()))
+            .filter_map(|r| r.estimated_ttft_ms.get(key).copied())
+            .min()
+    }
+
+    pub fn cached_kv_residency(&self, ctx_id: &str) -> Option<KvResidencyEvent> {
+        self.connector
+            .latest_kv_residency
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(ctx_id)
+            .cloned()
+    }
+
+    pub fn http_client(&self) -> OaspResult<Option<OaspHttpClient>> {
+        OaspHttpClient::from_endpoint(&self.connector.endpoint)
+    }
+
+    pub async fn kv_stats(&self) -> OaspResult<Option<OaspKvStatsResponse>> {
+        let Some(http) = self.http_client()? else {
+            return Ok(None);
+        };
+        Ok(Some(http.kv_stats().await?))
+    }
+
+    pub fn telemetry_metrics_json(&self) -> Option<serde_json::Value> {
+        let state = self.cached_engine_state()?;
+        let kv_tracked = self
+            .connector
+            .latest_kv_residency
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .len();
+        Some(serde_json::json!({
+            "protocol": "oasp",
+            "model": self.model.as_ref(),
+            "overloaded": self.is_overloaded(),
+            "tracked_kv_residency_contexts": kv_tracked,
+            "engine_state": state,
+        }))
     }
 
     pub async fn subscribe_engine_state(&self) -> OaspResult<broadcast::Receiver<EngineState>> {
