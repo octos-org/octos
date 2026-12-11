@@ -59,12 +59,17 @@ struct Args {
     tools: Vec<String>,
     /// Extensions to attach, comma separated. `approve` asks on the terminal
     /// before each tool call; `turns=N` ends a run after N turns; `save=FILE`
-    /// appends every message to FILE as JSON lines. None by default.
+    /// appends every message to FILE as JSON lines; `check=COMMAND` runs
+    /// COMMAND after each write or edit and adds what it prints on a non-zero
+    /// exit to the result (COMMAND may not contain a comma). None by default.
     #[arg(long, value_delimiter = ',')]
     ext: Vec<String>,
     /// Replaces the built-in system prompt.
     #[arg(long)]
     system: Option<String>,
+    /// Added to the end of the system prompt, built-in or given.
+    #[arg(long)]
+    append_system: Option<String>,
     /// Context window of the model in tokens; the session is summarised
     /// before a request that would not fit.
     #[arg(long, default_value_t = 128_000)]
@@ -244,13 +249,18 @@ fn agent(args: &Args) -> Result<Agent<'static>> {
 
 fn system(args: &Args) -> Result<Message> {
     let cwd = std::env::current_dir().wrap_err("no working directory")?;
-    Ok(Message::system(args.system.clone().unwrap_or_else(|| {
+    let mut prompt = args.system.clone().unwrap_or_else(|| {
         format!(
             "You are octos in minimal mode, working in {}. Use the tools you have to inspect \
              and change things; verify before you claim. Answer briefly.",
             cwd.display()
         )
-    })))
+    });
+    if let Some(more) = &args.append_system {
+        prompt.push_str("\n\n");
+        prompt.push_str(more);
+    }
+    Ok(Message::system(prompt))
 }
 
 /// The model endpoint, from the arguments and the environment alone.

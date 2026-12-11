@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use crate::{Event, Extension, Hook, ToolCall, ToolOutput, Turn, TurnDecision, async_trait};
 use eyre::{Result, WrapErr, bail};
 
-pub const NAMES: &str = "approve, turns=N, save=FILE";
+pub const NAMES: &str = "approve, turns=N, save=FILE, check=COMMAND";
 
 /// The extension `spec` names: `name` or `name=value`.
 pub fn load(spec: &str) -> Result<Box<dyn Extension>> {
@@ -36,6 +36,9 @@ pub fn load(spec: &str) -> Result<Box<dyn Extension>> {
                 .open(path);
             let file = file.wrap_err_with(|| format!("cannot open {path}"))?;
             Box::new(With(Arc::new(Save(std::sync::Mutex::new(file)))))
+        }
+        ("check", Some(command)) if !command.trim().is_empty() => {
+            Box::new(With(Arc::new(Check(command.to_string()))))
         }
         _ => bail!("unknown extension `{spec}`; available: {NAMES}"),
     })
@@ -148,4 +151,60 @@ impl Hook for Save {
             let _ = writeln!(file, "{line}");
         }
     }
+}
+
+/// Runs a command after each `write` or `edit` that succeeded, with the call
+/// on standard input as `{"tool_name", "arguments", "success", "cwd"}`. When
+/// the command exits non-zero, what it printed is added to the tool's result
+/// as `[hook] ...`, so the model sees it with the edit. A silent command, or
+/// one that cannot be started, changes nothing. This is the payload and the
+/// exit-code rule of an `after_tool_call` hook in the full octos.
+struct Check(String);
+
+#[async_trait]
+impl Hook for Check {
+    async fn after_tool_call(&self, call: &ToolCall, mut output: ToolOutput) -> ToolOutput {
+        if output.is_error || !matches!(call.name.as_str(), "write" | "edit") {
+            return output;
+        }
+        let cwd = std::env::current_dir().unwrap_or_default();
+        let payload = serde_json::json!({
+            "tool_name": call.name,
+            "arguments": call.arguments,
+            "success": true,
+            "cwd": cwd,
+        });
+        if let Some(found) = check(&self.0, payload.to_string()).await {
+            output
+                .content
+                .push_str(&format!("\n[hook] {}:\n{found}", self.0));
+        }
+        output
+    }
+}
+
+/// What `command` prints when it exits non-zero within 30 seconds, if anything.
+async fn check(command: &str, payload: String) -> Option<String> {
+    use std::process::Stdio;
+    use tokio::io::AsyncWriteExt;
+    let mut child = tokio::process::Command::new("bash")
+        .arg("-c")
+        .arg(command)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .ok()?;
+    let mut stdin = child.stdin.take()?;
+    // A command that does not read its input still runs.
+    let _ = stdin.write_all(payload.as_bytes()).await;
+    drop(stdin);
+    let limit = std::time::Duration::from_secs(30);
+    let output = tokio::time::timeout(limit, child.wait_with_output())
+        .await
+        .ok()?
+        .ok()?;
+    let text = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    (!output.status.success() && !text.is_empty()).then_some(text)
 }
