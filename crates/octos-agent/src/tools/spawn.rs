@@ -2643,7 +2643,7 @@ impl Tool for SpawnTool {
     }
 
     fn description(&self) -> &str {
-        "Spawn a subagent to work on a task. Use mode='sync' to wait for the result, or 'background' (default) for fire-and-forget."
+        "Spawn a subagent to work on a task. By default it runs in the background and its result arrives when it ends, so this turn goes on. mode='sync' holds the turn until the subagent ends."
     }
 
     fn tags(&self) -> &[&str] {
@@ -4295,7 +4295,7 @@ impl Tool for SpawnTool {
             Ok(ToolResult {
                 output: match response_task_id.as_deref() {
                     Some(task_id) => format!(
-                        "Spawned background task: {label}\nTask ID: {task_id}\nUse this task ID with wait_agent and read_task_output; the label is not a task handle."
+                        "Spawned background task: {label}\nTask ID: {task_id}\nIt runs in the background and its result arrives here when it ends; go on with other work. After it ends, read_task_output can page through its result. The label is not a task handle."
                     ),
                     None => format!("Spawned background task: {label}"),
                 },
