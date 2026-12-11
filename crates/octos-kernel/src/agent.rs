@@ -22,6 +22,9 @@ pub struct Agent<'a> {
     pub hooks: Vec<Arc<dyn Hook + 'a>>,
     pub chat: ChatConfig,
     pub compaction: Compaction,
+    /// Times a model request that fails partway through its stream is sent
+    /// again before the run fails. Nothing of a failed attempt is kept.
+    pub stream_retries: u32,
 }
 
 /// Why a run returned.
@@ -66,6 +69,7 @@ impl<'a> Agent<'a> {
             hooks: Vec::new(),
             chat: ChatConfig::default(),
             compaction: Compaction::default(),
+            stream_retries: 0,
         }
     }
 
@@ -135,7 +139,21 @@ impl<'a> Agent<'a> {
                     });
                 }
 
-                let streamed = self.stream(session, &specs, cancel, &mut turn_usage).await;
+                let mut attempt = 0;
+                let streamed = loop {
+                    match self.stream(session, &specs, cancel, &mut turn_usage).await {
+                        Err(error) if attempt < self.stream_retries => {
+                            attempt += 1;
+                            eprintln!("[model stream failed, attempt {attempt}: {error}]");
+                            let wait = std::time::Duration::from_secs(1 << attempt);
+                            tokio::select! {
+                                _ = cancel.cancelled() => break Err(error),
+                                _ = tokio::time::sleep(wait) => {}
+                            }
+                        }
+                        streamed => break streamed,
+                    }
+                };
                 add_usage(&mut out.usage, &turn_usage);
                 let streamed = streamed?;
                 if streamed.cancelled {

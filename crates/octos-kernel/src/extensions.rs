@@ -4,6 +4,7 @@
 
 use std::io::{BufRead, Write};
 use std::sync::Arc;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use crate::{Event, Extension, Hook, ToolCall, ToolOutput, Turn, TurnDecision, async_trait};
@@ -147,5 +148,90 @@ impl Hook for Save {
         if let Ok(line) = line {
             let _ = writeln!(file, "{line}");
         }
+    }
+}
+
+/// Breaks a run out of one tool call made again and again. A model that
+/// repeats a call and gets the same result back tends to repeat it once more.
+/// A call with the same arguments and the same result as the one before is a
+/// repeat: from the first repeat the result says so, a call that would be the
+/// fourth in a row is not run, and at the eighth the run ends. A command
+/// polled for a change is not a repeat while its output changes.
+#[derive(Default)]
+pub struct Repeats {
+    last: Mutex<Last>,
+}
+
+#[derive(Default)]
+struct Last {
+    /// Tool name and arguments.
+    call: String,
+    output: u64,
+    /// Calls in a row with this call and output.
+    count: u32,
+}
+
+const REPEAT_REFUSE: u32 = 4;
+const REPEAT_END: u32 = 8;
+
+impl Repeats {
+    fn last(&self) -> std::sync::MutexGuard<'_, Last> {
+        self.last.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+fn call_key(call: &ToolCall) -> String {
+    format!("{}{}", call.name, call.arguments)
+}
+
+#[async_trait]
+impl Hook for Repeats {
+    async fn before_tool_call(&self, call: &ToolCall) -> Option<ToolOutput> {
+        let mut last = self.last();
+        if last.count + 1 < REPEAT_REFUSE || last.call != call_key(call) {
+            return None;
+        }
+        last.count += 1;
+        Some(ToolOutput::error(format!(
+            "Not run: this exact call was made {} times in a row with the same result. Take \
+             a different step, or finish if the task is done.",
+            last.count - 1
+        )))
+    }
+
+    async fn after_tool_call(&self, call: &ToolCall, mut output: ToolOutput) -> ToolOutput {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        output.content.hash(&mut hasher);
+        let hash = hasher.finish();
+        let key = call_key(call);
+        let mut last = self.last();
+        if last.call == key && last.output == hash {
+            last.count += 1;
+        } else {
+            *last = Last {
+                call: key,
+                output: hash,
+                count: 1,
+            };
+        }
+        if last.count > 1 {
+            output.content.push_str(&format!(
+                "\n\n[The same call and result as the previous {}; running it again will not \
+                 change anything. Do something different, or finish if the task is done.]",
+                last.count - 1
+            ));
+        }
+        output
+    }
+
+    async fn after_turn(&self, _turn: &Turn<'_>) -> TurnDecision {
+        let mut last = self.last();
+        if last.count < REPEAT_END {
+            return TurnDecision::Natural;
+        }
+        *last = Last::default();
+        eprintln!("[stopped: the same tool call {REPEAT_END} times in a row]");
+        TurnDecision::End
     }
 }
