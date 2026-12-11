@@ -27,8 +27,10 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 use tokio::sync::Mutex;
 
+mod group;
 mod prefix;
 mod session;
+pub use group::OaspGroupHandle;
 use prefix::PrefixKey;
 use session::{OaspCancelGuard, OaspConnector, next_idempotency_key};
 pub use session::{

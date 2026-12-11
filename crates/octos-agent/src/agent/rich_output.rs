@@ -109,6 +109,7 @@ pub async fn author_html(llm: &dyn LlmProvider, ctx: &RichHtmlContext) -> eyre::
         // + spoken reply + brief), and the breakpoint lands on that block, so
         // a cache write is never read back.
         cache_retention: octos_llm::CacheRetention::None,
+        schedule: Some(octos_llm::CallSchedule::control()),
         ..Default::default()
     };
     let resp = llm.chat(&messages, &[], &config).await?;

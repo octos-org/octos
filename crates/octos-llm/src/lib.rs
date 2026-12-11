@@ -86,14 +86,16 @@ pub use local_context_probe::LocalContextProbe;
 pub use middleware::MiddlewareStack;
 #[cfg(feature = "oasp")]
 pub use oasp::{
-    OaspProvider, OaspSessionHandle, OaspTaskScope, current_oasp_task_scope, with_oasp_task_scope,
+    OaspGroupHandle, OaspProvider, OaspSessionHandle, OaspTaskScope, current_oasp_task_scope,
+    with_oasp_task_scope,
 };
 pub use ominix::{OminixClient, PlatformModels};
 pub use provider::{
     ApiStyle, DEFAULT_EMBEDDING_CONNECT_TIMEOUT_SECS, DEFAULT_EMBEDDING_TIMEOUT_SECS,
     DEFAULT_LLM_CONNECT_TIMEOUT_SECS, DEFAULT_LLM_TIMEOUT_SECS, LaneFailure, LlmProvider,
     OperationalStage, attribute_lane_failures, build_http_client, lane_failure_summary, lane_label,
-    operational_error_message, transport_error_message,
+    operational_error_message, run_correlated_batch, run_correlated_quorum, run_correlated_race,
+    transport_error_message,
 };
 pub use responsiveness::ResponsivenessObserver;
 pub use retry::{RetryConfig, RetryProvider};

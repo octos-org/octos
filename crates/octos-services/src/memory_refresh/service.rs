@@ -905,6 +905,7 @@ async fn extract_one_session(
         // pass is different: its corrective re-ask APPENDS to the original
         // messages, genuinely reusing the prefix, so it keeps caching.)
         cache_retention: octos_llm::CacheRetention::None,
+        schedule: Some(octos_llm::CallSchedule::background()),
         ..Default::default()
     };
     let response = provider.chat(&messages, &[], &config).await?;
