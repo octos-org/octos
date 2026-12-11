@@ -59,7 +59,7 @@ octos-diagnostics = { path = "crates/octos-diagnostics" }
 octos-research = { path = "crates/octos-research" }
 octos-memory = { path = "crates/octos-memory" }
 oasp-sdk = { git = "https://github.com/OminiX-ai/oasp-sdk-rs.git", tag = "v0.1.1" }
-octos-llm = { path = "crates/octos-llm" }
+octos-llm = { path = "crates/octos-llm", default-features = false }
 octos-kernel = { path = "crates/octos-kernel" }
 octos-drivers = { path = "crates/octos-drivers" }
 octos-agent = { path = "crates/octos-agent", default-features = false }

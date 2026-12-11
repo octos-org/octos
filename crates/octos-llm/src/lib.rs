@@ -37,6 +37,7 @@ pub mod middleware;
 
 pub mod anthropic;
 pub mod gemini;
+#[cfg(feature = "oasp")]
 pub mod oasp;
 pub mod ominix;
 pub mod openai;
@@ -83,6 +84,7 @@ pub use lane::{
 };
 pub use local_context_probe::LocalContextProbe;
 pub use middleware::MiddlewareStack;
+#[cfg(feature = "oasp")]
 pub use oasp::OaspProvider;
 pub use ominix::{OminixClient, PlatformModels};
 pub use provider::{
