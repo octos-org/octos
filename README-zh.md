@@ -48,6 +48,35 @@ octos chat                      # 终端交互会话
 若要嵌入而不是托管，直接依赖各 crate（全部固定到同一个修订版本），从
 `octos-kernel` 或 `octos-agent` 开始。
 
+## 只要内核：`octos-minimal`
+
+内核也可以单独使用：一个约 3 MB 的可执行文件，里面是主循环、一个模型端点、一个 shell 工具和三个文件工具。
+它不含服务端、控制台、MCP、浏览器、记忆和技能；安装它只是在机器上放一个文件，不注册服务、不建配置目录、
+不写 `~/.octos`。它是由同一批内核 crate 构建出的独立可执行文件，因此不改动已有的 `octos` 安装，
+完整的 `octos` 也保留原有的全部命令与功能。
+
+构建它不需要本仓库其余部分的依赖：
+
+```bash
+python3 scripts/export-minimal.py /tmp/octos-minimal-src     # 四个 crate，没有 git 依赖
+cd /tmp/octos-minimal-src && cargo build --release -p octos-drivers --features minimal
+install target/release/octos-kernel ~/.local/bin/octos-minimal
+```
+
+从下一个带标签的版本起，预编译包（`octos-minimal-<target>.tar.gz`，覆盖 Linux x86-64/ARM64 静态文件、
+macOS ARM64/x86-64 与 Windows x86-64）会附在 GitHub release 上。
+
+它可以连接任何 OpenAI 兼容或 Anthropic 端点，只通过命令行参数和环境变量配置：
+
+```bash
+export OPENAI_API_KEY=... OPENAI_BASE_URL=https://your-endpoint/v1 OPENAI_MODEL=your-model
+octos-minimal --tools bash,read,write,edit                   # 对话：每行一条消息
+octos-minimal --tools bash,read,write,edit -m "修复失败的测试"   # 回答一条消息后退出
+```
+
+shell 工具在当前目录执行命令，不经审批、没有沙箱；加 `--ext approve` 可在每次工具调用前确认。
+其余选项见 `octos-minimal --help`。完整二进制里同一个入口是 `octos --minimal`。
+
 ## 文档
 
 - [文档站](https://octos-org.github.io/octos/zh/)（源文件在 [book-zh/](book-zh) 和 [book/](book)）
