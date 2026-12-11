@@ -4786,12 +4786,7 @@ fn xml_escape_text(value: &str) -> String {
 fn estimate_messages_tokens(messages: &[Message]) -> usize {
     messages
         .iter()
-        .map(|message| {
-            octos_llm::context::estimate_message_tokens(message) as usize
-                + message.reasoning_content.as_deref().map_or(0, |reasoning| {
-                    octos_llm::context::estimate_tokens(reasoning) as usize
-                })
-        })
+        .map(|message| octos_llm::context::estimate_message_tokens(message) as usize)
         .sum::<usize>()
         .max(1)
 }

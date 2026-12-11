@@ -167,6 +167,10 @@ impl ModelHints {
             || m.contains("deepseek-reasoner")
             || m == "deepseek-flash"
             || m.ends_with("/deepseek-flash")
+            || m == "dsv41"
+            || m.starts_with("dsv41-")
+            || m.ends_with("/dsv41")
+            || m.contains("/dsv41-")
         {
             ReasoningStyle::EffortAndThinkingToggle
         } else if m.contains("kimi-k3")

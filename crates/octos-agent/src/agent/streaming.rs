@@ -405,12 +405,7 @@ impl Agent {
                     saw_done = true;
                 }
                 StreamEvent::Error(err) => {
-                    // Codex round (PR #1355): surface as typed Transport
-                    // error so `is_retryable_stream_error` / `LlmError`
-                    // bridge can route it through the existing retry
-                    // ladder. The previous `eyre::bail!` carried the same
-                    // semantics but without a typed downcast path.
-                    return Err(eyre::Report::new(StreamError::Transport { detail: err }));
+                    return Err(stream_event_error_to_report(err));
                 }
             }
         }
@@ -760,3 +755,21 @@ impl Agent {
 //
 // See `docs/STREAMING-TRANSACTIONAL-BOUNDARY-ADR.md` for the full
 // rationale.
+
+/// Convert an in-band `StreamEvent::Error` payload into a typed report.
+/// Context-window overflow errors (e.g. OASP `task.failed` `-32015` /
+/// `context_length_exceeded`) surface as `LlmErrorKind::ContextOverflow` so
+/// the agent loop runs `CompactAndRetry` immediately instead of burning
+/// transport retries on an oversized prompt.
+fn stream_event_error_to_report(err: String) -> eyre::Report {
+    if octos_llm::LlmError::is_context_overflow_message(&err) {
+        return eyre::Report::new(octos_llm::LlmError::new(
+            octos_llm::LlmErrorKind::ContextOverflow {
+                limit: None,
+                used: None,
+            },
+            err,
+        ));
+    }
+    eyre::Report::new(StreamError::Transport { detail: err })
+}
