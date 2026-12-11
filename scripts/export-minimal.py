@@ -7,7 +7,9 @@ OUT_DIR gets the four crates the minimal binary is built from and a root
 manifest that names only what they use, so `cargo build --release` there
 needs none of the other crates of this repository or their dependencies.
 The lock file is copied; cargo drops the entries the small workspace has no
-use for and keeps the versions of the rest.
+use for and keeps the versions of the rest. That first build rewrites the lock
+file, so it is refused under `--locked`. The repository's `[patch.crates-io]`
+is left out on purpose: it patches crates these four do not use.
 """
 import re
 import shutil
@@ -62,11 +64,9 @@ codegen-units = 1
 strip = true
 """
     )
-    shutil.copy(ROOT / "Cargo.lock", out / "Cargo.lock")
     # `model_catalog.json` is compiled into octos-llm from the repository root.
-    for name in ["LICENSE", "NOTICE", "model_catalog.json"]:
-        if (ROOT / name).exists():
-            shutil.copy(ROOT / name, out / name)
+    for name in ["Cargo.lock", "LICENSE", "model_catalog.json"]:
+        shutil.copy(ROOT / name, out / name)
 
 
 if __name__ == "__main__":
