@@ -13,7 +13,8 @@ octos-core = { workspace = true }
 octos-ui-protocol = { workspace = true }
 octos-runtime-support = { workspace = true }
 octos-memory = { workspace = true }
-octos-llm = { workspace = true }
+# Plugins that call Vertex AI get a token minted from a service account.
+octos-llm = { workspace = true, features = ["vertex"] }
 octos-kernel = { workspace = true, features = ["llm"] }
 octos-plugin = { workspace = true }
 # codex-execpolicy = { workspace = true }  # Enable when codex builds
