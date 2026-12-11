@@ -127,20 +127,39 @@ fn push_env_once(env: &mut Vec<(String, String)>, key: impl Into<String>, value:
     env.push((key, value));
 }
 
+/// The profile's primary-model credential, as chat resolves it. A skill
+/// receives it only if its manifest lists the name.
+const PROFILE_LLM_API_KEY_ENV: &str = "OCTOS_PROFILE_LLM_API_KEY";
+
 /// Export the immutable, resolved runtime route, replacing raw profile metadata.
+///
+/// The base URL is the profile's own, else the provider's registry default,
+/// and the key is the one chat uses ([`Config::get_api_key`]): a skill that
+/// calls the profile's model (Learning Coach's lessons) reaches the same
+/// endpoint with the same credential as chat, whatever the provider.
 pub(crate) fn apply_resolved_profile_llm_env(
     env: &mut Vec<(String, String)>,
     config: &Config,
     config_revision: &str,
 ) {
+    octos_agent::register_secret_env_names([PROFILE_LLM_API_KEY_ENV]);
+    let provider = crate::runtime::profile::configured_provider_name(config);
+    let base_url = config.base_url.clone().or_else(|| {
+        provider
+            .as_deref()
+            .and_then(octos_llm::registry::lookup)
+            .and_then(|entry| entry.default_base_url)
+            .map(String::from)
+    });
+    let api_key = provider
+        .as_deref()
+        .and_then(|name| config.get_api_key(name).ok());
     let values = [
-        (
-            "OCTOS_PROFILE_LLM_PROVIDER",
-            crate::runtime::profile::configured_provider_name(config),
-        ),
+        ("OCTOS_PROFILE_LLM_PROVIDER", provider),
         ("OCTOS_PROFILE_LLM_MODEL", config.model.clone()),
-        ("OCTOS_PROFILE_LLM_BASE_URL", config.base_url.clone()),
+        ("OCTOS_PROFILE_LLM_BASE_URL", base_url),
         ("OCTOS_PROFILE_LLM_API_TYPE", config.api_type.clone()),
+        (PROFILE_LLM_API_KEY_ENV, api_key),
         (
             "OCTOS_PROFILE_LLM_CONFIG_REVISION",
             Some(config_revision.to_string()),
@@ -323,4 +342,61 @@ pub(crate) fn build_synthesis_config(
         model,
         provider: provider_name.to_string(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn route_env(config: &Config) -> HashMap<String, String> {
+        let mut env = Vec::new();
+        apply_resolved_profile_llm_env(&mut env, config, "rev-1");
+        env.into_iter().collect()
+    }
+
+    #[test]
+    fn profile_route_carries_the_default_base_url_and_the_chat_key() {
+        let config = Config {
+            provider: Some("dashscope".into()),
+            model: Some("qwen3.8-flash".into()),
+            env_vars: HashMap::from([("DASHSCOPE_API_KEY".into(), "sk-profile".into())]),
+            ..Config::default()
+        };
+        let env = route_env(&config);
+        assert_eq!(env["OCTOS_PROFILE_LLM_PROVIDER"], "dashscope");
+        assert_eq!(env["OCTOS_PROFILE_LLM_MODEL"], "qwen3.8-flash");
+        assert_eq!(
+            env["OCTOS_PROFILE_LLM_BASE_URL"],
+            "https://dashscope.aliyuncs.com/compatible-mode/v1"
+        );
+        assert_eq!(env["OCTOS_PROFILE_LLM_API_KEY"], "sk-profile");
+    }
+
+    #[test]
+    fn profile_base_url_wins_over_the_registry_default() {
+        let config = Config {
+            provider: Some("dashscope".into()),
+            model: Some("qwen3.8-flash".into()),
+            base_url: Some("https://workspace.example/compatible-mode/v1".into()),
+            env_vars: HashMap::from([("DASHSCOPE_API_KEY".into(), "sk-profile".into())]),
+            ..Config::default()
+        };
+        assert_eq!(
+            route_env(&config)["OCTOS_PROFILE_LLM_BASE_URL"],
+            "https://workspace.example/compatible-mode/v1"
+        );
+    }
+
+    #[test]
+    fn gemini_profile_gets_the_native_base_url_lessons_already_use() {
+        let config = Config {
+            provider: Some("gemini".into()),
+            model: Some("gemini-3.6-flash".into()),
+            ..Config::default()
+        };
+        assert_eq!(
+            route_env(&config)["OCTOS_PROFILE_LLM_BASE_URL"],
+            "https://generativelanguage.googleapis.com/v1beta"
+        );
+    }
 }
