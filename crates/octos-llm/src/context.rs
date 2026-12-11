@@ -415,6 +415,9 @@ fn parse_token_estimate_scale(raw: Option<&str>) -> f64 {
 /// Estimate tokens for a message (content + serialized tool calls + overhead).
 pub fn estimate_message_tokens(msg: &Message) -> u32 {
     let mut tokens = estimate_tokens(&msg.content);
+    if let Some(ref reasoning) = msg.reasoning_content {
+        tokens += estimate_tokens(reasoning);
+    }
     if let Some(ref calls) = msg.tool_calls {
         for call in calls {
             tokens += estimate_tokens(&call.name);

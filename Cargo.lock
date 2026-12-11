@@ -5730,8 +5730,8 @@ dependencies = [
 
 [[package]]
 name = "oasp-sdk"
-version = "0.1.0"
-source = "git+https://github.com/OminiX-ai/oasp-sdk-rs.git?tag=v0.1.0#9324d8340cffd0cc1b971487db69647e9bb674dd"
+version = "0.1.1"
+source = "git+https://github.com/OminiX-ai/oasp-sdk-rs.git?tag=v0.1.1#c049c5cda34d5a84acf3439e01258138c78943ca"
 dependencies = [
  "futures",
  "reqwest 0.12.28",

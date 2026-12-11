@@ -18,8 +18,8 @@ use oasp_sdk::{
 };
 use octos_core::{Message, MessageRole, ToolCall};
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
-use std::collections::HashMap;
+use std::collections::{HashMap, hash_map::DefaultHasher};
+use std::hash::{Hash, Hasher};
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -46,14 +46,22 @@ struct ContinuationAnchor {
 #[derive(Clone)]
 struct PendingContinuation {
     client: OaspClient,
-    store: Arc<Mutex<HashMap<String, ContinuationAnchor>>>,
+    store: Arc<Mutex<HashMap<PrefixKey, ContinuationAnchor>>>,
     engine_epoch_id: String,
-    prefix_digest_before_assistant: String,
+    prefix_key_before_assistant: PrefixKey,
 }
 
 impl PendingContinuation {
-    async fn record(&self, output_ctx_id: &str, text: &str, tool_calls: &[ToolCall]) {
-        let key = chain_assistant_digest(&self.prefix_digest_before_assistant, text, tool_calls);
+    async fn record(
+        &self,
+        output_ctx_id: &str,
+        text: &str,
+        reasoning: Option<&str>,
+        tool_calls: &[ToolCall],
+    ) {
+        let key = self
+            .prefix_key_before_assistant
+            .chain_assistant(text, reasoning, tool_calls);
         {
             let mut map = self.store.lock().await;
             if map.len() >= MAX_CONTINUATION_ENTRIES
@@ -91,7 +99,7 @@ pub struct OaspProvider {
     default_class: WorkloadClass,
     default_priority: Option<u8>,
     client: Arc<Mutex<Option<OaspClient>>>,
-    continuations: Arc<Mutex<HashMap<String, ContinuationAnchor>>>,
+    continuations: Arc<Mutex<HashMap<PrefixKey, ContinuationAnchor>>>,
     discovered_context_window: AtomicU32,
 }
 
@@ -209,10 +217,13 @@ impl OaspProvider {
                         }
                     }
                     OaspErrorCode::DeadlineMissed => LlmErrorKind::Timeout,
+                    OaspErrorCode::ContextLengthExceeded => LlmErrorKind::ContextOverflow {
+                        limit: None,
+                        used: None,
+                    },
                     OaspErrorCode::UpstreamError | OaspErrorCode::InternalError => {
                         let lower = rpc.message.to_ascii_lowercase();
-                        if lower.contains("context_length")
-                            || lower.contains("payload_too_large")
+                        if LlmError::is_context_overflow_message(&rpc.message)
                             || lower.contains("too large")
                         {
                             LlmErrorKind::ContextOverflow {
@@ -252,7 +263,7 @@ impl OaspProvider {
         tools: &[ToolSpec],
         config: &ChatConfig,
         allow_continuation: bool,
-    ) -> (TaskSubmitParams, PendingContinuation, Option<String>) {
+    ) -> (TaskSubmitParams, PendingContinuation, Option<PrefixKey>) {
         let instructions = extract_instructions(messages);
         let wire_tools = build_wire_tools(tools);
         let tools_json = serde_json::to_string(&wire_tools).unwrap_or_default();
@@ -262,17 +273,17 @@ impl OaspProvider {
             .filter(|(_, m)| m.role != MessageRole::System)
             .collect();
 
-        // Compute rolling prefix digests over non-system messages.
-        let base_digest = init_prefix_digest(&self.model, instructions.as_deref(), &tools_json);
-        let mut prefix_digests = Vec::with_capacity(non_system.len() + 1);
-        prefix_digests.push(base_digest);
+        // Build exact structural prefix keys over non-system messages.
+        let base_key = PrefixKey::root(&self.model, instructions.as_deref(), &tools_json);
+        let mut prefix_keys = Vec::with_capacity(non_system.len() + 1);
+        prefix_keys.push(base_key);
         for (_, msg) in &non_system {
-            let next = extend_message_digest(prefix_digests.last().unwrap(), msg);
-            prefix_digests.push(next);
+            let next = prefix_keys.last().unwrap().extend(msg);
+            prefix_keys.push(next);
         }
 
         let epoch = client.engine_epoch_id().to_string();
-        let mut matched_ctx: Option<(String, usize, String)> = None;
+        let mut matched_ctx: Option<(String, usize, PrefixKey)> = None;
         if allow_continuation
             && config.cache_retention != CacheRetention::None
             && non_system.len() > 1
@@ -280,7 +291,7 @@ impl OaspProvider {
             let mut map = self.continuations.lock().await;
             // Search from longest strict prefix backwards for an active anchor.
             for split in (1..non_system.len()).rev() {
-                let key = &prefix_digests[split];
+                let key = &prefix_keys[split];
                 if let Some(anchor) = map.get_mut(key)
                     && anchor.engine_epoch_id == epoch
                 {
@@ -364,7 +375,7 @@ impl OaspProvider {
             client: client.clone(),
             store: Arc::clone(&self.continuations),
             engine_epoch_id: epoch,
-            prefix_digest_before_assistant: prefix_digests.last().cloned().unwrap_or_default(),
+            prefix_key_before_assistant: prefix_keys.pop().unwrap(),
         };
         (params, pending, matched_key)
     }
@@ -473,13 +484,21 @@ impl LlmProvider for OaspProvider {
         };
 
         if done.event_type != "task.completed" {
+            let msg = oasp_terminal_error_msg(&done);
             let kind = if done.event_type == "task.deadline_missed" {
                 LlmErrorKind::Timeout
+            } else if done.is_context_length_exceeded()
+                || LlmError::is_context_overflow_message(&msg)
+            {
+                LlmErrorKind::ContextOverflow {
+                    limit: None,
+                    used: None,
+                }
             } else {
                 LlmErrorKind::ServerError { status: 502 }
             };
             return Err(eyre::Report::new(
-                LlmError::new(kind, oasp_terminal_error_msg(&done))
+                LlmError::new(kind, msg)
                     .with_provider(self.lane_label())
                     .with_api_style(ApiStyle::Oasp),
             ));
@@ -508,7 +527,10 @@ impl LlmProvider for OaspProvider {
         }
 
         if let Some(out_ctx) = done.output_ctx_id.as_deref() {
-            pending.record(out_ctx, &final_text, &tool_calls).await;
+            let reasoning = (!final_reasoning.is_empty()).then_some(final_reasoning.as_str());
+            pending
+                .record(out_ctx, &final_text, reasoning, &tool_calls)
+                .await;
         }
 
         let stop_reason = oasp_stop_reason(!tool_calls.is_empty(), done.status.as_ref());
@@ -578,6 +600,7 @@ fn async_stream_from_task(
         let mut tool_index_by_item_id: HashMap<String, usize> = HashMap::new();
         let mut next_tool_index: usize = 0;
         let mut acc_text = String::new();
+        let mut acc_reasoning = String::new();
         let mut emitted_tools: Vec<(String, String, String)> = Vec::new();
         let mut finished = false;
 
@@ -597,9 +620,11 @@ fn async_stream_from_task(
                     Some("reasoning") => {
                         if let Some(delta) = ev.delta
                             && !delta.is_empty()
-                            && tx.send(StreamEvent::ReasoningDelta(delta)).is_err()
                         {
-                            return;
+                            acc_reasoning.push_str(&delta);
+                            if tx.send(StreamEvent::ReasoningDelta(delta)).is_err() {
+                                return;
+                            }
                         }
                     }
                     Some("tool_call_start") => {
@@ -697,13 +722,26 @@ fn async_stream_from_task(
                         }
                         fallback
                     };
+                    let final_reasoning = if !acc_reasoning.is_empty() {
+                        acc_reasoning.clone()
+                    } else {
+                        let fallback = ev.completed_reasoning();
+                        if !fallback.is_empty() {
+                            let _ = tx.send(StreamEvent::ReasoningDelta(fallback.clone()));
+                        }
+                        fallback
+                    };
                     let final_calls = if !output_calls.is_empty() {
                         output_calls
                     } else {
                         materialize_tool_calls(emitted_tools.into_iter())
                     };
                     if let Some(out_ctx) = ev.output_ctx_id.as_deref() {
-                        pending.record(out_ctx, &final_text, &final_calls).await;
+                        let reasoning =
+                            (!final_reasoning.is_empty()).then_some(final_reasoning.as_str());
+                        pending
+                            .record(out_ctx, &final_text, reasoning, &final_calls)
+                            .await;
                     }
                     if ev.usage.is_some() {
                         let _ = tx.send(StreamEvent::Usage(map_usage(ev.usage.as_ref())));
@@ -781,10 +819,16 @@ fn oasp_stop_reason(has_tool_calls: bool, status: Option<&Value>) -> StopReason 
 }
 
 fn oasp_terminal_error_msg(ev: &TaskEvent) -> String {
-    ev.message
+    let msg = ev
+        .message
         .clone()
         .or_else(|| ev.reason.clone())
-        .unwrap_or_else(|| format!("OASP task ended with {}", ev.event_type))
+        .unwrap_or_else(|| format!("OASP task ended with {}", ev.event_type));
+    if ev.is_context_length_exceeded() && !LlmError::is_context_overflow_message(&msg) {
+        format!("context_length_exceeded: {msg}")
+    } else {
+        msg
+    }
 }
 
 fn tokio_stream_from_rx(
@@ -968,6 +1012,13 @@ fn build_oasp_input_items(
                 }
             }
             MessageRole::Assistant => {
+                if let Some(reasoning) = msg.reasoning_content.as_deref().filter(|s| !s.is_empty())
+                {
+                    input.push(json!({
+                        "type": "reasoning",
+                        "content": [{"type": "reasoning_text", "text": reasoning}],
+                    }));
+                }
                 if !msg.content.is_empty() {
                     input.push(json!({
                         "type": "message",
@@ -1006,62 +1057,119 @@ fn media_turn_item(media: &mut Vec<Value>, notes: &mut Vec<String>) -> Value {
     json!({"role": "user", "content": parts})
 }
 
-fn init_prefix_digest(model: &str, instructions: Option<&str>, tools_json: &str) -> String {
-    let mut h = Sha256::new();
-    h.update(b"oasp-v1:");
-    h.update(model.as_bytes());
-    h.update(b"\x00");
-    if let Some(inst) = instructions {
-        h.update(inst.as_bytes());
-    }
-    h.update(b"\x00");
-    h.update(tools_json.as_bytes());
-    format!("{:x}", h.finalize())
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct MessageKey {
+    role: String,
+    content: String,
+    reasoning: Option<String>,
+    tool_call_id: Option<String>,
+    tool_calls: Vec<(String, String)>,
+    media: Vec<String>,
 }
 
-fn normalize_digest_id(id: &str) -> String {
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum PrefixNode {
+    Root {
+        model: String,
+        instructions: Option<String>,
+        tools_json: String,
+    },
+    Step {
+        prev: Arc<PrefixNode>,
+        message: MessageKey,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PrefixKey {
+    tag: u64,
+    node: Arc<PrefixNode>,
+}
+
+impl Hash for PrefixKey {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.tag.hash(state);
+    }
+}
+
+impl PrefixKey {
+    fn root(model: &str, instructions: Option<&str>, tools_json: &str) -> Self {
+        let mut hasher = DefaultHasher::new();
+        "oasp-v1".hash(&mut hasher);
+        model.hash(&mut hasher);
+        instructions.hash(&mut hasher);
+        tools_json.hash(&mut hasher);
+        Self {
+            tag: hasher.finish(),
+            node: Arc::new(PrefixNode::Root {
+                model: model.to_string(),
+                instructions: instructions.map(str::to_string),
+                tools_json: tools_json.to_string(),
+            }),
+        }
+    }
+
+    fn extend(&self, msg: &Message) -> Self {
+        // Align with octos-agent streaming normalization (strip_think_tags trims
+        // leading/trailing whitespace and removes inline <think> blocks before the
+        // assistant message is pushed back into `messages`).
+        let (normalized_content, extracted_think) = crate::types::strip_think_tags(&msg.content);
+        let reasoning = msg
+            .reasoning_content
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .or(extracted_think.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let message = MessageKey {
+            role: msg.role.as_str().to_string(),
+            content: normalized_content,
+            reasoning,
+            tool_call_id: msg.tool_call_id.as_deref().map(normalize_call_id),
+            tool_calls: msg
+                .tool_calls
+                .as_ref()
+                .map(|tcs| {
+                    tcs.iter()
+                        .map(|tc| (normalize_call_id(&tc.id), tc.name.clone()))
+                        .collect()
+                })
+                .unwrap_or_default(),
+            media: msg.media.clone(),
+        };
+        let mut hasher = DefaultHasher::new();
+        self.tag.hash(&mut hasher);
+        message.hash(&mut hasher);
+        Self {
+            tag: hasher.finish(),
+            node: Arc::new(PrefixNode::Step {
+                prev: Arc::clone(&self.node),
+                message,
+            }),
+        }
+    }
+
+    fn chain_assistant(
+        &self,
+        text: &str,
+        reasoning: Option<&str>,
+        tool_calls: &[ToolCall],
+    ) -> Self {
+        let mut msg = Message::assistant(text);
+        msg.reasoning_content = reasoning.filter(|r| !r.is_empty()).map(str::to_string);
+        if !tool_calls.is_empty() {
+            msg.tool_calls = Some(tool_calls.to_vec());
+        }
+        self.extend(&msg)
+    }
+}
+
+fn normalize_call_id(id: &str) -> String {
     id.chars()
         .map(|c| match c {
             'a'..='z' | 'A'..='Z' | '0'..='9' | '_' | '-' => c,
             _ => '_',
         })
         .collect()
-}
-
-fn extend_message_digest(prev: &str, msg: &Message) -> String {
-    let mut h = Sha256::new();
-    h.update(prev.as_bytes());
-    h.update(b"\x1e");
-    h.update(msg.role.as_str().as_bytes());
-    h.update(b"\x1f");
-    // Align with octos-agent streaming normalization (strip_think_tags trims
-    // leading/trailing whitespace and removes inline <think> blocks before the
-    // assistant message is pushed back into `messages`).
-    let (normalized_content, _) = crate::types::strip_think_tags(&msg.content);
-    h.update(normalized_content.as_bytes());
-    if let Some(cid) = msg.tool_call_id.as_deref() {
-        h.update(b"\x1f");
-        h.update(normalize_digest_id(cid).as_bytes());
-    }
-    if let Some(tcs) = msg.tool_calls.as_ref() {
-        for tc in tcs {
-            h.update(b"\x1dtc:");
-            h.update(normalize_digest_id(&tc.id).as_bytes());
-            h.update(b":");
-            h.update(tc.name.as_bytes());
-        }
-    }
-    for m in &msg.media {
-        h.update(b"\x1dm:");
-        h.update(m.as_bytes());
-    }
-    format!("{:x}", h.finalize())
-}
-
-fn chain_assistant_digest(prev: &str, text: &str, tool_calls: &[ToolCall]) -> String {
-    let mut msg = Message::assistant(text);
-    if !tool_calls.is_empty() {
-        msg.tool_calls = Some(tool_calls.to_vec());
-    }
-    extend_message_digest(prev, &msg)
 }

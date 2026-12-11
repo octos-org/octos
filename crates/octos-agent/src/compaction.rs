@@ -1224,6 +1224,29 @@ impl PromptContextManager for LocalPromptContext<'_> {
             compacted |= !age_rows_before(messages, raw_from, false, |_| false).is_empty();
         }
         if estimate_messages_tokens(messages) > hard_limit {
+            let stripped = strip_reasoning_content(messages, Some(hard_limit));
+            if stripped > 0 {
+                info!(
+                    reasoning_messages_stripped = stripped,
+                    hard_limit, "stripped historical reasoning_content under hard context pressure"
+                );
+                compacted = true;
+            }
+        } else if request.phase == PromptContextPhase::Retry && !aged && !compacted {
+            // The provider rejected the prompt for context overflow even though
+            // our byte-based estimate was below `hard_limit` (e.g. dense code
+            // tokenization or short history with heavy reasoning). Drop prior
+            // reasoning_content first before losing visible turns.
+            let stripped = strip_reasoning_content(messages, None);
+            if stripped > 0 {
+                info!(
+                    reasoning_messages_stripped = stripped,
+                    "stripped historical reasoning_content on ContextOverflow retry"
+                );
+                compacted = true;
+            }
+        }
+        if estimate_messages_tokens(messages) > hard_limit {
             let dropped = fallback_trim(messages, hard_limit);
             if dropped > 0 {
                 warn!(
@@ -1242,4 +1265,26 @@ impl PromptContextManager for LocalPromptContext<'_> {
             generation: None,
         })
     }
+}
+
+/// Strip `reasoning_content` from assistant rows oldest-first. When
+/// `target_budget` is `Some(limit)`, stops as soon as estimated prompt tokens
+/// fit within `limit` (preserving the newest turns' reasoning when possible).
+fn strip_reasoning_content(messages: &mut [Message], target_budget: Option<u32>) -> usize {
+    let mut stripped = 0usize;
+    let mut est = target_budget.map(|_| estimate_messages_tokens(messages));
+    for message in messages.iter_mut() {
+        if let (Some(limit), Some(cur)) = (target_budget, est)
+            && cur <= limit
+        {
+            break;
+        }
+        if let Some(reasoning) = message.reasoning_content.take_if(|r| !r.is_empty()) {
+            stripped += 1;
+            if let Some(cur) = est.as_mut() {
+                *cur = cur.saturating_sub(estimate_tokens(&reasoning));
+            }
+        }
+    }
+    stripped
 }

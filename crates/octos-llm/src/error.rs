@@ -288,11 +288,8 @@ impl LlmError {
                 used: None,
             },
             400 => {
-                if body_lower.contains("context_length")
+                if Self::is_context_overflow_message(&body_lower)
                     || body_lower.contains("max_tokens")
-                    || body_lower.contains("payload_too_large")
-                    || body_lower.contains("request entity too large")
-                    || body_lower.contains("length limit exceeded")
                 {
                     LlmErrorKind::ContextOverflow {
                         limit: None,
@@ -325,6 +322,26 @@ impl LlmError {
             rate_limit_retries_exhausted: false,
             source: None,
         }
+    }
+}
+
+impl LlmError {
+    /// True when an error message or HTTP body unambiguously signals prompt /
+    /// context-window overflow (OpenAI/vLLM/Ascend `context_length_exceeded`,
+    /// DeepSeek `payload_too_large`, Anthropic `prompt is too long`, OASP
+    /// `-32015` / `context_length_exceeded`).
+    pub fn is_context_overflow_message(msg: &str) -> bool {
+        let lower = msg.to_ascii_lowercase();
+        lower.contains("context_length_exceeded")
+            || lower.contains("context_length")
+            || lower.contains("maximum context length")
+            || lower.contains("exceeds max_model_len")
+            || lower.contains("exceeds maximum context")
+            || lower.contains("prompt is too long")
+            || lower.contains("context window exceeded")
+            || lower.contains("payload_too_large")
+            || lower.contains("request entity too large")
+            || lower.contains("length limit exceeded")
     }
 }
 
