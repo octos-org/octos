@@ -16,7 +16,7 @@ use clap::Parser;
 use eyre::{Result, WrapErr, bail};
 use octos_kernel::{
     Agent, AnthropicProvider, CancellationToken, LlmModel, LlmProvider, Message, OpenAIProvider,
-    extensions, tools,
+    ReasoningEffort, extensions, tools,
 };
 use tokio::io::AsyncBufReadExt;
 
@@ -68,6 +68,10 @@ struct Args {
     /// before a request that would not fit.
     #[arg(long, default_value_t = 128_000)]
     context_window: u32,
+    /// How much the model reasons before it answers, where the model has such
+    /// a setting. Default: the model's own.
+    #[arg(long, value_parser = ["none", "low", "medium", "high", "max"])]
+    effort: Option<String>,
     /// Print one JSON object with the answer and token counts instead of
     /// streaming text.
     #[arg(long)]
@@ -198,6 +202,13 @@ async fn chat(args: Args) -> Result<()> {
 fn agent(args: &Args) -> Result<Agent<'static>> {
     let mut agent = Agent::new(Arc::new(LlmModel(provider(args)?)));
     agent.compaction.context_tokens = args.context_window;
+    agent.chat.reasoning_effort = args.effort.as_deref().map(|effort| match effort {
+        "none" => ReasoningEffort::Disabled,
+        "low" => ReasoningEffort::Low,
+        "medium" => ReasoningEffort::Medium,
+        "high" => ReasoningEffort::High,
+        _ => ReasoningEffort::Max,
+    });
     // Each tool once, in the order given.
     let mut tools: Vec<&String> = Vec::new();
     for tool in &args.tools {
