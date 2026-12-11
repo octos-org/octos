@@ -196,6 +196,9 @@ enum McpCommands {
         /// HTTP headers KEY=VALUE.
         #[arg(long = "header")]
         headers: Vec<String>,
+        /// Optional trailing stdio command and args after `--` (e.g. `octos mcp add voice -- octos-voice`).
+        #[arg(last = true)]
+        trailing: Vec<String>,
     },
     /// Remove an MCP server by ID or name.
     Remove { id_or_name: String },
@@ -798,11 +801,21 @@ fn run_mcp(store: &Store, profile: &str, action: McpCommands) -> Result<()> {
             envs,
             url,
             headers,
+            trailing,
         } => {
-            let transport = match (command, url) {
+            let (resolved_cmd, resolved_args) = if command.is_none() && !trailing.is_empty() {
+                let mut iter = trailing.into_iter();
+                let cmd = iter.next();
+                let mut combined = args;
+                combined.extend(iter);
+                (cmd, combined)
+            } else {
+                (command, args)
+            };
+            let transport = match (resolved_cmd, url) {
                 (Some(cmd), None) => McpTransport::Stdio {
                     command: cmd,
-                    args,
+                    args: resolved_args,
                     env: parse_kv_pairs(&envs)?,
                 },
                 (None, Some(u)) => McpTransport::Http {
@@ -811,7 +824,7 @@ fn run_mcp(store: &Store, profile: &str, action: McpCommands) -> Result<()> {
                 },
                 _ => {
                     return Err(eyre!(
-                        "provide exactly one of --command (stdio) or --url (http)"
+                        "provide either `-- <command> [args...]`, `--command <cmd>`, or `--url <http-url>`"
                     ));
                 }
             };

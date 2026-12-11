@@ -51,32 +51,29 @@ impl McpManager {
         profile_id: &str,
     ) -> eyre::Result<Vec<McpConnectorStatus>> {
         let connectors = store.list_mcp_connectors(profile_id)?;
-        let cache = self.cache.read().await;
         let mut out = Vec::with_capacity(connectors.len());
         for c in connectors {
-            let status = if !c.enabled {
-                McpConnectorStatus {
+            if !c.enabled {
+                out.push(McpConnectorStatus {
                     connector: c,
                     state: "disabled".into(),
                     tools: Vec::new(),
                     error: None,
-                }
-            } else if let Some(hit) = cache.get(&c.id) {
-                McpConnectorStatus {
+                });
+                continue;
+            }
+            let cached = self.cache.read().await.get(&c.id).cloned();
+            if let Some(hit) = cached {
+                out.push(McpConnectorStatus {
                     connector: c,
-                    state: hit.state.clone(),
-                    tools: hit.tools.clone(),
-                    error: hit.error.clone(),
-                }
+                    state: hit.state,
+                    tools: hit.tools,
+                    error: hit.error,
+                });
             } else {
-                McpConnectorStatus {
-                    connector: c,
-                    state: "disconnected".into(),
-                    tools: Vec::new(),
-                    error: None,
-                }
-            };
-            out.push(status);
+                // Lazily probe newly added enabled connectors on first status query.
+                out.push(self.reconnect(c).await);
+            }
         }
         Ok(out)
     }
