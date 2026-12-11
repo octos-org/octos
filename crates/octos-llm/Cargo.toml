@@ -9,9 +9,12 @@ description = "LLM provider abstraction for octos"
 [features]
 # What this crate carries when it is built by itself. Other crates name the
 # parts they use: the workspace entry turns the defaults off.
-default = ["oasp", "vertex"]
+default = ["oasp", "responses", "vertex"]
 # The OASP provider (`oasp.rs`), with its git dependency.
 oasp = ["dep:oasp-sdk"]
+# The OpenAI Responses API provider (`openai_responses.rs`), which can run
+# over a WebSocket.
+responses = ["dep:tokio-tungstenite"]
 # Vertex AI: service-account tokens are signed with the JWT library.
 vertex = ["dep:jsonwebtoken"]
 # Exposes test-only helpers (e.g. `AdaptiveRouter::publish_failover_for_subscribers`)
@@ -27,7 +30,7 @@ octos-core = { workspace = true }
 async-trait = { workspace = true }
 reqwest = { workspace = true }
 tokio = { workspace = true }
-tokio-tungstenite = { workspace = true }
+tokio-tungstenite = { workspace = true, optional = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 eyre = { workspace = true }
