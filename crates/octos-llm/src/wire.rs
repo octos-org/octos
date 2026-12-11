@@ -61,7 +61,7 @@ pub(crate) fn request(protocol: Protocol, model: &str, input: &Request, official
             body
         }
         Protocol::Anthropic => {
-            let messages: Vec<_> = input
+            let mut messages: Vec<_> = input
                 .messages
                 .iter()
                 .filter_map(|m| {
@@ -69,13 +69,11 @@ pub(crate) fn request(protocol: Protocol, model: &str, input: &Request, official
                     (!content.is_empty()).then(|| json!({"role":role(m.role),"content":content}))
                 })
                 .collect();
+            mark_last_anthropic_cache_breakpoint(&mut messages);
             let mut body =
                 json!({"model":model,"stream":true,"max_tokens":max,"messages":messages});
             if !input.system.is_empty() {
-                body["system"] = json!([{"type":"text","text":input.system}]);
-                if official {
-                    body["system"][0]["cache_control"] = json!({"type":"ephemeral"});
-                }
+                body["system"] = json!([{"type":"text","text":input.system,"cache_control":{"type":"ephemeral"}}]);
             }
             let thinking = options.effort.filter(|e| *e != Effort::Off);
             if official
@@ -230,6 +228,29 @@ fn openai_message(message: &Message, out: &mut Vec<Value>) {
 
 fn image_url(media_type: &str, data: &str) -> Value {
     json!({"type":"image_url","image_url":{"url":format!("data:{media_type};base64,{data}")}})
+}
+
+fn mark_last_anthropic_cache_breakpoint(messages: &mut [Value]) {
+    let Some(content) = messages
+        .last_mut()
+        .and_then(|msg| msg.get_mut("content"))
+        .and_then(Value::as_array_mut)
+    else {
+        return;
+    };
+    for block in content.iter_mut().rev() {
+        let Some(obj) = block.as_object_mut() else {
+            continue;
+        };
+        if matches!(
+            obj.get("type").and_then(Value::as_str),
+            Some("thinking" | "redacted_thinking")
+        ) {
+            continue;
+        }
+        obj.insert("cache_control".into(), json!({"type": "ephemeral"}));
+        break;
+    }
 }
 
 fn anthropic_block(block: &Block) -> Option<Value> {
@@ -767,6 +788,53 @@ mod tests {
         assert_eq!(
             gemini_message(&message).unwrap()["parts"][0]["thoughtSignature"],
             "signature"
+        );
+    }
+
+    #[test]
+    fn anthropic_request_marks_system_and_last_message_cache_breakpoints() {
+        let req = Request {
+            system: "sys prompt".into(),
+            messages: vec![
+                Message::text(Role::User, "first turn"),
+                Message {
+                    role: Role::Assistant,
+                    blocks: vec![
+                        Block::Text {
+                            text: "reply".into(),
+                        },
+                        Block::Reasoning {
+                            text: "thought".into(),
+                            signature: Some("sig".into()),
+                        },
+                    ],
+                },
+            ],
+            tools: Vec::new(),
+            options: crate::Options {
+                max_output_tokens: 1024,
+                ..crate::Options::default()
+            },
+        };
+        let body = request(Protocol::Anthropic, "claude-sonnet-4-6", &req, true);
+        assert_eq!(
+            body["system"][0]["cache_control"],
+            json!({"type": "ephemeral"})
+        );
+        assert!(
+            body["messages"][0]["content"][0]
+                .get("cache_control")
+                .is_none()
+        );
+        // Thinking block at index 1 is skipped; text block at index 0 receives the breakpoint.
+        assert_eq!(
+            body["messages"][1]["content"][0]["cache_control"],
+            json!({"type": "ephemeral"})
+        );
+        assert!(
+            body["messages"][1]["content"][1]
+                .get("cache_control")
+                .is_none()
         );
     }
 }

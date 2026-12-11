@@ -238,6 +238,8 @@ impl Agent {
             let mut recovered_images = false;
             let mut recovered_context = false;
             let mut recovered_tokens = false;
+            let mut nudged_plan_only = false;
+            let mut tool_calls_executed = 0usize;
             let mut iteration = 0;
             while *remaining > 0 {
                 if cancel.is_cancelled() { return Err(cancelled()); }
@@ -323,9 +325,25 @@ impl Agent {
                     if text.trim().is_empty() {
                         return Err(("empty_response", "the model stopped without a response or tool call".into()));
                     }
+                    if !nudged_plan_only
+                        && tool_calls_executed == 0
+                        && !specs.is_empty()
+                        && *remaining > 0
+                        && looks_like_unexecuted_plan(&text)
+                    {
+                        nudged_plan_only = true;
+                        session.history.push(Message { role: Role::Assistant, blocks });
+                        session.history.push(Message::text(
+                            Role::User,
+                            "Proceed to execute your plan using the available tools instead of stopping after describing it. If no tool is needed, give the final answer directly.",
+                        ));
+                        if streamed { hook.event(TurnEvent::Reset); }
+                        continue;
+                    }
                     session.history.push(Message { role: Role::Assistant, blocks });
                     return Ok(text);
                 }
+                tool_calls_executed += calls.len();
                 // Malformed parameters are sent back as a tool error. Keep the paired call in history.
                 for block in &mut blocks {
                     if let Block::ToolCall(call) = block && !call.arguments.is_object() {
@@ -537,6 +555,22 @@ fn result_block(call: &ToolCall, output: tools::Output) -> Block {
     }
 }
 
+fn looks_like_unexecuted_plan(text: &str) -> bool {
+    let lower = text.trim().to_ascii_lowercase();
+    [
+        "i'll ",
+        "i will ",
+        "let me ",
+        "next,",
+        "first,",
+        "let's start",
+        "i'm going to ",
+        "i am going to ",
+    ]
+    .iter()
+    .any(|cue| lower.contains(cue))
+}
+
 fn cancelled() -> (&'static str, String) {
     ("cancelled", "turn cancelled".into())
 }
@@ -609,5 +643,84 @@ mod tests {
         assert!(repeated(&call, &mut history, &mut stop).unwrap().is_error);
         assert!(repeated(&call, &mut history, &mut stop).unwrap().is_error);
         assert!(stop);
+    }
+
+    struct Scripted(std::sync::Mutex<VecDeque<Vec<Block>>>);
+
+    impl LlmProvider for Scripted {
+        fn stream(
+            &self,
+            _request: Request,
+        ) -> futures::stream::BoxStream<'static, Result<Event, octos_llm::Error>> {
+            let blocks = self.0.lock().unwrap().pop_front().unwrap();
+            let reason = if blocks.iter().any(|b| matches!(b, Block::ToolCall(_))) {
+                StopReason::ToolUse
+            } else {
+                StopReason::EndTurn
+            };
+            Box::pin(futures::stream::iter(vec![Ok(Event::Done {
+                reason,
+                blocks,
+            })]))
+        }
+    }
+
+    #[tokio::test]
+    async fn plan_only_first_turn_nudges_once_and_direct_answers_exit_immediately() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("note.txt"), "hello").unwrap();
+        let cancel = CancellationToken::new();
+
+        // 1. Planning preface on turn 1 triggers 1 nudge -> model runs read_file -> final answer.
+        let p = Arc::new(Scripted(std::sync::Mutex::new(VecDeque::from([
+            vec![Block::Text {
+                text: "I'll start by exploring the repository structure.".into(),
+            }],
+            vec![Block::ToolCall(ToolCall {
+                id: "c1".into(),
+                name: "read_file".into(),
+                arguments: serde_json::json!({"path": "note.txt"}),
+                signature: None,
+                invalid_arguments: false,
+            })],
+            vec![Block::Text {
+                text: "Done reading note.txt.".into(),
+            }],
+        ]))));
+        let agent = Agent::new(p.clone(), AgentConfig::default());
+        let mut s = Session::new(dir.path()).unwrap();
+        let res = agent
+            .turn(&mut s, "inspect note", &(), &cancel)
+            .await
+            .unwrap();
+        assert_eq!(res.text, "Done reading note.txt.");
+        assert!(p.0.lock().unwrap().is_empty());
+
+        // 2. Direct Q&A exits immediately on iteration 1 without nudging.
+        let p2 = Arc::new(Scripted(std::sync::Mutex::new(VecDeque::from([vec![
+            Block::Text { text: "42".into() },
+        ]]))));
+        let mut s2 = Session::new(dir.path()).unwrap();
+        let res2 = Agent::new(p2, AgentConfig::default())
+            .turn(&mut s2, "6*7?", &(), &cancel)
+            .await
+            .unwrap();
+        assert_eq!(res2.text, "42");
+
+        // 3. Repeated planning text without tools exits cleanly after at most 1 nudge.
+        let p3 = Arc::new(Scripted(std::sync::Mutex::new(VecDeque::from([
+            vec![Block::Text {
+                text: "Let me check the files first.".into(),
+            }],
+            vec![Block::Text {
+                text: "First, no tool is needed: final answer.".into(),
+            }],
+        ]))));
+        let mut s3 = Session::new(dir.path()).unwrap();
+        let res3 = Agent::new(p3, AgentConfig::default())
+            .turn(&mut s3, "explain", &(), &cancel)
+            .await
+            .unwrap();
+        assert_eq!(res3.text, "First, no tool is needed: final answer.");
     }
 }
