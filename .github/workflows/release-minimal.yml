@@ -1,15 +1,18 @@
 name: Release minimal
 # The small `octos --minimal` executable for each platform, added to the
-# GitHub release of a version tag. Runs for a tag or by hand; no pull request
-# and no push to a branch starts it. Kept apart from release.yml so that a
-# failure here leaves the main release as it is.
+# GitHub release of a version tag once release.yml has published it. This
+# workflow never creates a release: before release.yml is done there is none
+# to add to, and one created here would become "latest" with none of the
+# files that links to the latest release expect. No pull request and no push
+# starts it; a failure here leaves the main release as it is.
 on:
-  push:
-    tags: ['v*']
+  workflow_run:
+    workflows: [Release]
+    types: [completed]
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Tag whose release gets the executables. Empty: build only, from the selected ref.'
+        description: 'Tag of a published release to add the executables to. Empty: build only, from the selected ref.'
         required: false
         type: string
 
@@ -17,16 +20,24 @@ permissions:
   contents: write
 
 concurrency:
-  group: release-minimal-${{ inputs.tag || github.ref }}
+  group: release-minimal-${{ inputs.tag || github.event.workflow_run.head_branch || github.ref }}
   cancel-in-progress: false
 
 env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
   RUST_VERSION: "1.97.1"
+  # For a run started by release.yml, the tag it was pushed for.
+  TAG: ${{ inputs.tag || github.event.workflow_run.head_branch }}
 
 jobs:
   build:
     name: ${{ matrix.target }}
+    # By hand, or after release.yml succeeded for a pushed version tag.
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.workflow_run.conclusion == 'success' &&
+       github.event.workflow_run.event == 'push' &&
+       startsWith(github.event.workflow_run.head_branch, 'v'))
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
     strategy:
@@ -42,7 +53,7 @@ jobs:
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
-          ref: ${{ inputs.tag || github.ref }}
+          ref: ${{ env.TAG || github.ref }}
       - uses: dtolnay/rust-toolchain@686976e191b89faba57d3206551f0f330d8cb249 # stable
         with:
           toolchain: ${{ env.RUST_VERSION }}
@@ -88,7 +99,7 @@ jobs:
   publish:
     name: Add to the release
     needs: build
-    if: github.event_name == 'push' || inputs.tag != ''
+    if: github.event_name == 'workflow_run' || inputs.tag != ''
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -96,9 +107,9 @@ jobs:
         with:
           path: artifacts
           merge-multiple: true
-      # Adds to the release of the tag, creating it when release.yml has not
-      # got that far; release.yml then fills in its own files and the notes.
-      - uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
-        with:
-          tag_name: ${{ inputs.tag || github.ref_name }}
-          files: artifacts/octos-minimal-*
+      # `gh release upload` adds to an existing release and fails when there
+      # is none.
+      - name: Upload to the release of the tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "$TAG" artifacts/octos-minimal-* --clobber --repo "$GITHUB_REPOSITORY"
