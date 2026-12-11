@@ -92,15 +92,14 @@ pub fn solo_login_allowed(
 
 /// Extract bearer token from `Authorization`, `Sec-WebSocket-Protocol`, or `Cookie`.
 pub fn extract_bearer_token(headers: &HeaderMap) -> Option<String> {
-    if let Some(raw) = headers.get(AUTHORIZATION).and_then(|v| v.to_str().ok()) {
-        if let Some(tok) = raw
+    if let Some(raw) = headers.get(AUTHORIZATION).and_then(|v| v.to_str().ok())
+        && let Some(tok) = raw
             .strip_prefix("Bearer ")
             .or_else(|| raw.strip_prefix("bearer "))
-        {
-            let tok = tok.trim();
-            if !tok.is_empty() {
-                return Some(tok.to_string());
-            }
+    {
+        let tok = tok.trim();
+        if !tok.is_empty() {
+            return Some(tok.to_string());
         }
     }
 
@@ -109,19 +108,20 @@ pub fn extract_bearer_token(headers: &HeaderMap) -> Option<String> {
         .and_then(|v| v.to_str().ok())
     {
         let parts: Vec<&str> = raw.split(',').map(str::trim).collect();
-        if let Some(idx) = parts.iter().position(|p| *p == "octos.bearer") {
-            if let Some(tok) = parts.get(idx + 1).filter(|s| !s.is_empty()) {
-                return Some((*tok).to_string());
-            }
+        if let Some(idx) = parts.iter().position(|p| *p == "octos.bearer")
+            && let Some(tok) = parts.get(idx + 1).filter(|s| !s.is_empty())
+        {
+            return Some((*tok).to_string());
         }
     }
 
     if let Some(cookie_hdr) = headers.get(COOKIE).and_then(|v| v.to_str().ok()) {
         for pair in cookie_hdr.split(';') {
-            if let Some((k, v)) = pair.trim().split_once('=') {
-                if k.trim() == "octos_session" && !v.trim().is_empty() {
-                    return Some(v.trim().to_string());
-                }
+            if let Some((k, v)) = pair.trim().split_once('=')
+                && k.trim() == "octos_session"
+                && !v.trim().is_empty()
+            {
+                return Some(v.trim().to_string());
             }
         }
     }
@@ -145,7 +145,12 @@ pub fn resolve_identity(state: &AppState, token: &str) -> Result<Option<AuthIden
     if matches_cli_admin || matches_db_admin {
         let user = state
             .store
-            .ensure_user_with_id(ADMIN_USER_ID, ADMIN_PLACEHOLDER_EMAIL, "Admin", UserRole::Admin)
+            .ensure_user_with_id(
+                ADMIN_USER_ID,
+                ADMIN_PLACEHOLDER_EMAIL,
+                "Admin",
+                UserRole::Admin,
+            )
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
         let _ = state.store.upsert_profile(&user.id, &user.name, None);
         return Ok(Some(AuthIdentity {
@@ -234,7 +239,9 @@ pub fn ensure_solo_user(
         .filter(|s| !s.is_empty())
         .map(ToOwned::to_owned)
         .unwrap_or_else(|| state.config.default_workspace.to_string_lossy().to_string());
-    let (profile, created) = state.store.upsert_profile(&user.id, display_name, Some(&ws))?;
+    let (profile, created) = state
+        .store
+        .upsert_profile(&user.id, display_name, Some(&ws))?;
     Ok(ProfileLocalCreateResult {
         profile,
         user,
@@ -288,13 +295,8 @@ pub async fn auth_me(
     State(state): State<Arc<AppState>>,
     axum::Extension(identity): axum::Extension<AuthIdentity>,
 ) -> Result<Json<MeResponse>, StatusCode> {
-    let is_team_owner = state
-        .store
-        .get_team_owner()
-        .ok()
-        .flatten()
-        .as_deref()
-        == Some(identity.user.id.as_str());
+    let is_team_owner =
+        state.store.get_team_owner().ok().flatten().as_deref() == Some(identity.user.id.as_str());
 
     Ok(Json(MeResponse {
         user_id: identity.user.id.clone(),
@@ -317,8 +319,8 @@ pub async fn solo_login(
         .get::<ConnectInfo<SocketAddr>>()
         .map(|c| c.0.ip());
     solo_login_allowed(&state, remote_ip, &headers)?;
-    let ensured = ensure_solo_user(&state, None, None)
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let ensured =
+        ensure_solo_user(&state, None, None).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     let token = state
         .store
         .create_auth_session(&ensured.user.id, ensured.user.role, false, SESSION_TTL_SECS)

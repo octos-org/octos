@@ -59,7 +59,13 @@ impl Store {
     fn jsonl_path(&self, session_id: &str) -> PathBuf {
         let safe: String = session_id
             .chars()
-            .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                    c
+                } else {
+                    '_'
+                }
+            })
             .collect();
         self.sessions_dir().join(format!("{safe}.jsonl"))
     }
@@ -100,10 +106,10 @@ impl Store {
         team_workspace_id: Option<&str>,
         title: Option<&str>,
     ) -> Result<(SessionSummary, bool)> {
-        if let Some(sid) = session_id.filter(|s| !s.trim().is_empty()) {
-            if let Some(existing) = self.get_session(sid)? {
-                return Ok((existing, false));
-            }
+        if let Some(sid) = session_id.filter(|s| !s.trim().is_empty())
+            && let Some(existing) = self.get_session(sid)?
+        {
+            return Ok((existing, false));
         }
         let sid = session_id
             .filter(|s| !s.trim().is_empty())
@@ -303,7 +309,11 @@ impl Store {
         Ok(record)
     }
 
-    pub fn list_messages_after(&self, session_id: &str, after_seq: i64) -> Result<Vec<MessageRecord>> {
+    pub fn list_messages_after(
+        &self,
+        session_id: &str,
+        after_seq: i64,
+    ) -> Result<Vec<MessageRecord>> {
         let conn = self.lock_conn();
         let mut stmt = conn.prepare(
             "SELECT id, session_id, seq, turn_id, role, content, reasoning, tool_calls_json, media_json, usage_json, created_at_ms
@@ -379,10 +389,10 @@ impl Store {
 
         let msgs = self.list_messages_after(source_session_id, 0)?;
         for msg in msgs {
-            if let Some(max_seq) = up_to_seq {
-                if msg.seq > max_seq {
-                    break;
-                }
+            if let Some(max_seq) = up_to_seq
+                && msg.seq > max_seq
+            {
+                break;
             }
             self.append_message(
                 &forked.session_id,

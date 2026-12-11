@@ -298,7 +298,7 @@ pub async fn upload_file(
     axum::Extension(identity): axum::Extension<AuthIdentity>,
     mut multipart: Multipart,
 ) -> Result<Json<UploadResponse>, StatusCode> {
-    while let Some(field) = multipart
+    if let Some(field) = multipart
         .next_field()
         .await
         .map_err(|_| StatusCode::BAD_REQUEST)?
@@ -371,10 +371,7 @@ fn guess_mime(path: &Path) -> &'static str {
 
 fn binary_response(path: &Path, bytes: Vec<u8>) -> Result<Response, StatusCode> {
     let mime = guess_mime(path);
-    let fname = path
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("file");
+    let fname = path.file_name().and_then(|s| s.to_str()).unwrap_or("file");
     let disp = format!("inline; filename=\"{}\"", sanitize_filename(fname));
     Response::builder()
         .status(StatusCode::OK)

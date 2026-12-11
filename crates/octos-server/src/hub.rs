@@ -78,7 +78,8 @@ impl SessionHub {
             event_type: event_type.to_string(),
             payload,
         };
-        let notif = RpcNotification::new(event_type, serde_json::to_value(env).unwrap_or(json!({})));
+        let notif =
+            RpcNotification::new(event_type, serde_json::to_value(env).unwrap_or(json!({})));
         let _ = self.event_tx.send(BroadcastEvent {
             session_id: session_id.to_string(),
             notification: notif,
@@ -93,10 +94,10 @@ impl SessionHub {
         handle: TurnHandle,
     ) -> Result<(), String> {
         let mut map = self.sessions.write().await;
-        if let Some(existing) = map.get(session_id) {
-            if existing.active_turn.is_some() {
-                return Err("a turn is already running in this session".into());
-            }
+        if let Some(existing) = map.get(session_id)
+            && existing.active_turn.is_some()
+        {
+            return Err("a turn is already running in this session".into());
         }
         map.insert(
             session_id.to_string(),
@@ -114,27 +115,26 @@ impl SessionHub {
 
     pub async fn finish_turn(&self, session_id: &str, turn_id: &str) {
         let mut map = self.sessions.write().await;
-        if let Some(st) = map.get_mut(session_id) {
-            if st
+        if let Some(st) = map.get_mut(session_id)
+            && st
                 .active_turn
                 .as_ref()
                 .is_some_and(|h| h.turn_id == turn_id)
-            {
-                st.active_turn = None;
-                st.started_at = None;
-                st.pending_approvals.clear();
-                st.pending_questions.clear();
-            }
+        {
+            st.active_turn = None;
+            st.started_at = None;
+            st.pending_approvals.clear();
+            st.pending_questions.clear();
         }
     }
 
     pub async fn interrupt_turn(&self, session_id: &str) -> bool {
         let map = self.sessions.read().await;
-        if let Some(st) = map.get(session_id) {
-            if let Some(handle) = &st.active_turn {
-                handle.cancel();
-                return true;
-            }
+        if let Some(st) = map.get(session_id)
+            && let Some(handle) = &st.active_turn
+        {
+            handle.cancel();
+            return true;
         }
         false
     }
@@ -197,12 +197,7 @@ impl SessionHub {
 
     /// Immediately interrupt any active turn owned by `user_id` (optionally scoped to a team workspace)
     /// and broadcast a `team/grant/revoked` event to connected WebSockets.
-    pub async fn revoke_user(
-        &self,
-        user_id: &str,
-        workspace_id: Option<&str>,
-        reason: &str,
-    ) {
+    pub async fn revoke_user(&self, user_id: &str, workspace_id: Option<&str>, reason: &str) {
         {
             let map = self.sessions.read().await;
             for st in map.values() {
@@ -213,10 +208,8 @@ impl SessionHub {
                     Some(ws) => st.team_workspace_id.as_deref() == Some(ws),
                     None => true,
                 };
-                if matches_ws {
-                    if let Some(handle) = &st.active_turn {
-                        handle.cancel();
-                    }
+                if matches_ws && let Some(handle) = &st.active_turn {
+                    handle.cancel();
                 }
             }
         }
@@ -227,7 +220,9 @@ impl SessionHub {
         });
     }
 
-    pub fn format_revocation_notification(payload: &TeamGrantRevokedPayload) -> RpcNotification<Value> {
+    pub fn format_revocation_notification(
+        payload: &TeamGrantRevokedPayload,
+    ) -> RpcNotification<Value> {
         RpcNotification::new(
             events::TEAM_GRANT_REVOKED,
             serde_json::to_value(payload).unwrap_or(json!({})),

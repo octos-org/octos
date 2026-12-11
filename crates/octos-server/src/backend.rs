@@ -196,7 +196,11 @@ impl TurnBackend for DefaultTurnBackend {
             let _ = events.send(TurnEvent::Started).await;
 
             // If an LLM route with a base URL is configured, call OpenAI-compatible `/chat/completions`.
-            if let Some(route) = req.llm_route.as_ref().filter(|r| !r.config.base_url.is_empty()) {
+            if let Some(route) = req
+                .llm_route
+                .as_ref()
+                .filter(|r| !r.config.base_url.is_empty())
+            {
                 let model = req
                     .model
                     .clone()
@@ -237,56 +241,54 @@ impl TurnBackend for DefaultTurnBackend {
                 };
 
                 match response {
-                    Ok(resp) if resp.status().is_success() => {
-                        match resp.json::<Value>().await {
-                            Ok(json_body) => {
-                                let content = json_body["choices"][0]["message"]["content"]
-                                    .as_str()
-                                    .unwrap_or("")
-                                    .to_string();
-                                let reasoning = json_body["choices"][0]["message"]["reasoning_content"]
-                                    .as_str()
-                                    .map(ToOwned::to_owned);
-                                let usage = json_body.get("usage").map(|u| TurnUsage {
-                                    input_tokens: u["prompt_tokens"].as_u64().unwrap_or(0),
-                                    output_tokens: u["completion_tokens"].as_u64().unwrap_or(0),
-                                    cache_read_tokens: u["prompt_tokens_details"]["cached_tokens"]
-                                        .as_u64()
-                                        .unwrap_or(0),
-                                    cache_write_tokens: 0,
-                                });
-                                if let Some(ref r) = reasoning {
-                                    let _ = events
-                                        .send(TurnEvent::ReasoningDelta { delta: r.clone() })
-                                        .await;
-                                }
-                                if !content.is_empty() {
-                                    let _ = events
-                                        .send(TurnEvent::MessageDelta {
-                                            delta: content.clone(),
-                                        })
-                                        .await;
-                                }
+                    Ok(resp) if resp.status().is_success() => match resp.json::<Value>().await {
+                        Ok(json_body) => {
+                            let content = json_body["choices"][0]["message"]["content"]
+                                .as_str()
+                                .unwrap_or("")
+                                .to_string();
+                            let reasoning = json_body["choices"][0]["message"]["reasoning_content"]
+                                .as_str()
+                                .map(ToOwned::to_owned);
+                            let usage = json_body.get("usage").map(|u| TurnUsage {
+                                input_tokens: u["prompt_tokens"].as_u64().unwrap_or(0),
+                                output_tokens: u["completion_tokens"].as_u64().unwrap_or(0),
+                                cache_read_tokens: u["prompt_tokens_details"]["cached_tokens"]
+                                    .as_u64()
+                                    .unwrap_or(0),
+                                cache_write_tokens: 0,
+                            });
+                            if let Some(ref r) = reasoning {
                                 let _ = events
-                                    .send(TurnEvent::Completed {
-                                        content,
-                                        reasoning,
-                                        tool_calls: Vec::new(),
-                                        usage,
+                                    .send(TurnEvent::ReasoningDelta { delta: r.clone() })
+                                    .await;
+                            }
+                            if !content.is_empty() {
+                                let _ = events
+                                    .send(TurnEvent::MessageDelta {
+                                        delta: content.clone(),
                                     })
                                     .await;
-                                return;
                             }
-                            Err(e) => {
-                                let _ = events
-                                    .send(TurnEvent::Error {
-                                        message: format!("invalid LLM response: {e}"),
-                                    })
-                                    .await;
-                                return;
-                            }
+                            let _ = events
+                                .send(TurnEvent::Completed {
+                                    content,
+                                    reasoning,
+                                    tool_calls: Vec::new(),
+                                    usage,
+                                })
+                                .await;
+                            return;
                         }
-                    }
+                        Err(e) => {
+                            let _ = events
+                                .send(TurnEvent::Error {
+                                    message: format!("invalid LLM response: {e}"),
+                                })
+                                .await;
+                            return;
+                        }
+                    },
                     Ok(resp) => {
                         let status = resp.status();
                         let text = resp.text().await.unwrap_or_default();

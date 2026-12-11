@@ -1,262 +1,38 @@
 name: CI
 on:
   push:
-    branches: [main]
+    branches: [v3-slim]
   pull_request:
-    branches: [main]
-  merge_group:
-  schedule:
-    - cron: "0 10 * * *"
+    branches: [v3-slim]
   workflow_dispatch:
 
-# PRs and the merge queue prove that Linux compiles, that the code is
-# formatted, and run the kept tests. Windows and
-# macOS compile only after merge (push to main) and nightly, so a PR waits
-# on Linux alone. Everything else is guarded by the compiler and by a daily
-# real-model run with coverage.
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}-${{ github.event_name }}
-  # Runs on main are not cancelled, so every merge gets its Windows and
-  # macOS compile result.
-  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+  cancel-in-progress: true
 
 permissions:
   contents: read
 
 env:
-  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
   CARGO_TERM_COLOR: always
   RUST_VERSION: "1.97.1"
-  FEATURES: "api,telegram,discord,feishu,wecom,wecom-bot,audio_mp3"
 
 jobs:
-  # Linux: formatting plus a full-workspace compile, default features and
-  # the octos-cli feature set the release ships.
   check:
-    runs-on: ${{ vars.OCTOS_CI_SELF_HOSTED == 'true' && (github.event_name == 'merge_group' || (github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)) && fromJSON('["self-hosted","linux","x64","octos-ci"]') || 'ubuntu-latest' }}
-    timeout-minutes: 10
-    env:
-      CARGO_BUILD_JOBS: ${{ vars.OCTOS_CI_SELF_HOSTED == 'true' && '16' || '4' }}
-      CARGO_PROFILE_DEV_DEBUG: line-tables-only
-    steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-      - uses: dtolnay/rust-toolchain@686976e191b89faba57d3206551f0f330d8cb249 # stable
-        with:
-          toolchain: ${{ env.RUST_VERSION }}
-          components: rustfmt
-      - name: Prepare pinned presentation fonts
-        run: source scripts/prepare-pptx-fonts.sh
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
-        if: runner.environment == 'github-hosted'
-        with:
-          shared-key: check
-          add-rust-environment-hash-key: false
-          cache-on-failure: true
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-      - name: Check formatting
-        run: cargo fmt --all -- --check
-      - name: Compile workspace
-        run: cargo check --workspace --all-targets --locked
-      - name: Check the kernel alone, without octos-llm
-        run: cargo check -p octos-kernel --all-targets --locked
-
-  check-features:
-    runs-on: ${{ vars.OCTOS_CI_SELF_HOSTED == 'true' && (github.event_name == 'merge_group' || (github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)) && fromJSON('["self-hosted","linux","x64","octos-ci"]') || 'ubuntu-latest' }}
-    timeout-minutes: 10
-    env:
-      CARGO_BUILD_JOBS: ${{ vars.OCTOS_CI_SELF_HOSTED == 'true' && '16' || '4' }}
-      CARGO_PROFILE_DEV_DEBUG: line-tables-only
-    steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-      - uses: dtolnay/rust-toolchain@686976e191b89faba57d3206551f0f330d8cb249 # stable
-        with:
-          toolchain: ${{ env.RUST_VERSION }}
-      - name: Prepare pinned presentation fonts
-        run: source scripts/prepare-pptx-fonts.sh
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
-        if: runner.environment == 'github-hosted'
-        with:
-          shared-key: check-features
-          add-rust-environment-hash-key: false
-          cache-on-failure: true
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-      - name: Compile octos-cli with release features
-        run: cargo check -p octos-cli --all-targets --features ${{ env.FEATURES }} --locked
-
-  check-no-default:
-    # After merge and nightly only; not part of CI required.
-    if: github.event_name == 'push' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
-    runs-on: ${{ vars.OCTOS_CI_SELF_HOSTED == 'true' && github.event_name == 'push' && fromJSON('["self-hosted","linux","x64","octos-ci"]') || 'ubuntu-latest' }}
-    timeout-minutes: 30
-    env:
-      CARGO_BUILD_JOBS: ${{ vars.OCTOS_CI_SELF_HOSTED == 'true' && github.event_name == 'push' && '16' || '4' }}
-      CARGO_PROFILE_DEV_DEBUG: line-tables-only
-    steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-      - uses: dtolnay/rust-toolchain@686976e191b89faba57d3206551f0f330d8cb249 # stable
-        with:
-          toolchain: ${{ env.RUST_VERSION }}
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
-        if: runner.environment == 'github-hosted'
-        with:
-          shared-key: no-default
-          add-rust-environment-hash-key: false
-          cache-on-failure: true
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-      - name: Compile octos-cli without default features
-        run: cargo check -p octos-cli --no-default-features --locked
-
-  check-windows:
-    # After merge and nightly only; not part of CI required.
-    if: github.event_name == 'push' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
-    runs-on: ${{ vars.OCTOS_CI_WINDOWS == 'true' && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && fromJSON('["self-hosted","windows","x64","octos-ci-win"]') || 'windows-latest' }}
-    timeout-minutes: 90
-    steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-      - name: Select preinstalled Rust toolchain (self-hosted)
-        if: runner.environment == 'self-hosted'
-        run: Add-Content $env:GITHUB_ENV "RUSTUP_TOOLCHAIN=$env:RUST_VERSION"
-      - uses: dtolnay/rust-toolchain@686976e191b89faba57d3206551f0f330d8cb249 # stable
-        if: runner.environment == 'github-hosted'
-        with:
-          toolchain: ${{ env.RUST_VERSION }}
-      - name: Prepare pinned presentation fonts
-        shell: bash
-        run: source scripts/prepare-pptx-fonts.sh
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
-        if: runner.environment == 'github-hosted'
-        with:
-          shared-key: windows
-          add-rust-environment-hash-key: false
-          cache-on-failure: true
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-      - name: Compile workspace
-        run: cargo check --workspace --all-targets --locked
-      - name: Compile octos-cli with release features
-        run: cargo check -p octos-cli --all-targets --features ${{ env.FEATURES }} --locked
-
-  check-darwin:
-    # After merge and nightly only; not part of CI required.
-    if: github.event_name == 'push' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
-    runs-on: ${{ github.event_name != 'pull_request' && vars.OCTOS_MAC_POOL == 'on' && fromJSON('["self-hosted","macOS","ARM64","octos-mac"]') || 'macos-15' }}
-    timeout-minutes: 60
-    steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-      - name: Reuse installed rustup on the self-hosted pool
-        if: runner.environment == 'self-hosted'
-        run: bash scripts/ci-ensure-rustup.sh
-      - uses: dtolnay/rust-toolchain@686976e191b89faba57d3206551f0f330d8cb249 # stable
-        with:
-          toolchain: ${{ env.RUST_VERSION }}
-      - name: Prepare pinned presentation fonts
-        shell: bash
-        run: source scripts/prepare-pptx-fonts.sh
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
-        if: runner.environment == 'github-hosted'
-        with:
-          shared-key: darwin
-          add-rust-environment-hash-key: false
-          cache-on-failure: true
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-      - name: Compile workspace
-        run: cargo check --workspace --all-targets --locked
-      - name: Compile octos-cli with release features
-        run: cargo check -p octos-cli --all-targets --features ${{ env.FEATURES }} --locked
-
-  # The kept Rust tests (keep_tests.md v2): the 12 tests that caught real
-  # regressions in the last 90 days. Each group must run exactly the listed
-  # number of tests, so a renamed or deleted kept test fails here instead of
-  # silently matching nothing.
-  kept-tests:
-    runs-on: ${{ vars.OCTOS_CI_SELF_HOSTED == 'true' && (github.event_name == 'merge_group' || (github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)) && fromJSON('["self-hosted","linux","x64","octos-ci"]') || 'ubuntu-latest' }}
-    timeout-minutes: 10
-    env:
-      CARGO_BUILD_JOBS: ${{ vars.OCTOS_CI_SELF_HOSTED == 'true' && '16' || '4' }}
-      CARGO_PROFILE_DEV_DEBUG: line-tables-only
-      CARGO_PROFILE_TEST_DEBUG: line-tables-only
-    steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-      - uses: dtolnay/rust-toolchain@686976e191b89faba57d3206551f0f330d8cb249 # stable
-        with:
-          toolchain: ${{ env.RUST_VERSION }}
-      - name: Prepare pinned presentation fonts
-        run: source scripts/prepare-pptx-fonts.sh
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
-        if: runner.environment == 'github-hosted'
-        with:
-          shared-key: kept-tests
-          add-rust-environment-hash-key: false
-          cache-on-failure: true
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-      - name: Run the kept tests
-        run: |
-          set -euo pipefail
-          # Budget: the tests themselves (not the build) run in at most
-          # 180 seconds. All targets go in one cargo call, so they build in
-          # parallel with one feature set.
-          run() {
-            local expected=$1; shift
-            local targets="-p octos-cli -p octos-llm -p voice -p octos-agent -p octos-services -p octos-research
-              -p octos-memory --lib --bins --test serve_host_managed --test serve_host_scoped --test serve_sigterm"
-            # shellcheck disable=SC2086
-            cargo test --locked $targets --no-run
-            # shellcheck disable=SC2086
-            timeout 180 cargo test --locked $targets -- --exact --test-threads=1 "$@" 2>&1 | tee kept.log
-            local passed
-            passed=$(grep -o "test result: ok. [0-9]* passed" kept.log | awk '{n += $4} END {print n + 0}')
-            if [ "$passed" != "$expected" ]; then
-              echo "::error::expected $expected passing kept tests, got $passed"
-              exit 1
-            fi
-          }
-          run 18 \
-            serve_host_managed::disable_query_token_rejects_url_token_but_bearer_works \
-            commands::office::tests::accept_changes_rejects_non_utf8_input_with_context \
-            api::ui_protocol_transport::im_bridge::tests::a_deleted_chat_runs_nothing_more \
-            api::ui_protocol_transport::file_mutation_diff_toctou_tests::untracked_preview_never_follows_a_parent_swapped_after_validation \
-            commands::mcp_serve::http_limit_tests::slow_clients_time_out_and_connections_are_capped \
-            serve_host_managed::serve_host_managed_gives_an_external_turn_only_the_allowlisted_tools \
-            should_confine_real_stdio_sessions_to_the_host_profile_and_workspace \
-            serve_sigterm::serve_sigterm_during_startup_reaps_gateways \
-            adaptive::tests::should_record_success_failure_attempts_with_run_attribution \
-            tests::validate_accepts_valid_wav \
-            sandbox::tests::deliverable_root_is_the_only_bwrap_and_macos_write_exception \
-            sandbox::macos::tests::should_never_widen_derived_read_grants_to_a_global_read \
-            sandbox::tests::should_treat_a_stalled_docker_probe_as_unavailable \
-            cli_agent_adapter::tests::argv_config_does_not_invoke_shell_metacharacters \
-            cli_agent_adapter::tests::blocked_env_vars_do_not_reach_child_via_config_env \
-            net::tests::should_block_private_urls_without_network \
-            memory_store::tests::should_guard_store_boundary_writers \
-            memory_store::tests::should_reject_injection_reconstructed_across_name_and_abstract
-
-  # One stable status for the merge queue and branch protection.
-  ci-required:
-    name: CI required
-    if: always()
-    needs: [check, check-features, kept-tests]
     runs-on: ubuntu-latest
-    timeout-minutes: 5
-    permissions:
-      contents: read
-      pull-requests: read
+    timeout-minutes: 10
     steps:
-      - name: Every required job succeeded
-        env:
-          RESULTS: ${{ toJSON(needs) }}
-        run: |
-          echo "$RESULTS" | jq -e 'to_entries | map(.value.result) | all(. == "success")'
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-        if: always()
+      - uses: dtolnay/rust-toolchain@686976e191b89faba57d3206551f0f330d8cb249 # stable
         with:
-          sparse-checkout: |
-            .github
-            scripts/ci-budget-check.py
-            crates/octos-kernel
-            crates/octos-core/Cargo.toml
-            crates/octos-llm/Cargo.toml
-          sparse-checkout-cone-mode: false
-      - name: CI budget and PR rules (docs/CI_POLICY.md)
-        if: always()
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: python3 scripts/ci-budget-check.py
+          toolchain: ${{ env.RUST_VERSION }}
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+      - name: Format check
+        run: cargo fmt --all -- --check
+      - name: Workspace check
+        run: cargo check --workspace --all-targets --locked
+      - name: Workspace clippy
+        run: cargo clippy --workspace --all-targets --locked
+      - name: Workspace tests
+        run: cargo test --workspace --locked

@@ -1,0 +1,714 @@
+//! Real [`TurnBackend`] backed by `octos-harness` and `octos-llm`.
+//!
+//! Keeps one `octos_harness::Session` per active session ID, forwards streaming text/reasoning/tool
+//! events to `octos-server`'s OUP event channel, bridges interactive tool approvals via
+//! `ApprovalSink`, and mounts enabled MCP connectors from `TurnRequest`.
+
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex as StdMutex};
+
+use async_trait::async_trait;
+use chrono::Utc;
+use eyre::{Result, eyre};
+use octos_harness::{
+    Agent, AgentConfig, ApprovalSink, CancellationToken, Effort, Hook, McpConfig, McpManager,
+    Message as HarnessMessage, Role as HarnessRole, Session as HarnessSession,
+    ToolCall as HarnessToolCall, TurnEvent as HarnessEvent, instructions,
+};
+use octos_llm::{HttpProvider, LlmProvider, Protocol};
+use octos_store::LlmRouteSecret;
+use octos_ui_protocol::{
+    ApprovalDecision, McpConnectorConfig, McpTransport, MessageRecord, PendingApproval,
+    PermissionProfile, ToolCallRecord, ToolStatusItem, TurnUsage,
+};
+use serde_json::Value;
+use tokio::sync::{Mutex as AsyncMutex, mpsc, oneshot};
+use uuid::Uuid;
+
+use crate::backend::{TurnBackend, TurnEvent, TurnHandle, TurnRequest};
+
+type PendingApprovalMap = Arc<StdMutex<HashMap<String, oneshot::Sender<ApprovalDecision>>>>;
+type SessionAllowedMap = Arc<StdMutex<HashMap<String, HashSet<String>>>>;
+type SessionPool = Arc<StdMutex<HashMap<String, Arc<AsyncMutex<HarnessSession>>>>>;
+
+/// Production [`TurnBackend`] driving `octos-harness`.
+pub struct HarnessTurnBackend {
+    sessions: SessionPool,
+    pending_approvals: PendingApprovalMap,
+    session_allowed_tools: SessionAllowedMap,
+    provider_override: Option<Arc<dyn LlmProvider>>,
+}
+
+impl Default for HarnessTurnBackend {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl HarnessTurnBackend {
+    pub fn new() -> Self {
+        Self {
+            sessions: Arc::new(StdMutex::new(HashMap::new())),
+            pending_approvals: Arc::new(StdMutex::new(HashMap::new())),
+            session_allowed_tools: Arc::new(StdMutex::new(HashMap::new())),
+            provider_override: None,
+        }
+    }
+
+    /// Construct a backend pinned to a caller-supplied [`LlmProvider`] (useful for tests or embedded hosts).
+    pub fn with_provider(provider: Arc<dyn LlmProvider>) -> Self {
+        Self {
+            provider_override: Some(provider),
+            ..Self::new()
+        }
+    }
+
+    fn get_or_open_session(
+        &self,
+        session_id: &str,
+        workspace_root: &str,
+        history: &[MessageRecord],
+    ) -> Result<Arc<AsyncMutex<HarnessSession>>> {
+        let mut pool = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = pool.get(session_id) {
+            return Ok(existing.clone());
+        }
+        let ws = PathBuf::from(workspace_root);
+        let inst = instructions(&ws, None).unwrap_or_default();
+        let converted = convert_history(history);
+        let session = HarnessSession::new(&ws)?
+            .with_history(converted)
+            .with_instructions(inst);
+        let arc = Arc::new(AsyncMutex::new(session));
+        pool.insert(session_id.to_string(), arc.clone());
+        Ok(arc)
+    }
+
+    fn resolve_provider(&self, req: &TurnRequest) -> Result<Arc<dyn LlmProvider>> {
+        if let Some(ref p) = self.provider_override {
+            return Ok(p.clone());
+        }
+        build_provider_from_request(req.llm_route.as_ref(), req.model.as_deref())
+    }
+}
+
+pub fn parse_protocol(provider: &str) -> (Protocol, &'static str, &'static [&'static str]) {
+    match provider.trim().to_ascii_lowercase().as_str() {
+        "anthropic" | "claude" => (
+            Protocol::Anthropic,
+            "https://api.anthropic.com",
+            &["ANTHROPIC_API_KEY"],
+        ),
+        "gemini" | "google" => (
+            Protocol::Gemini,
+            "https://generativelanguage.googleapis.com/v1beta",
+            &["GEMINI_API_KEY", "GOOGLE_API_KEY"],
+        ),
+        _ => (
+            Protocol::OpenAi,
+            "https://api.openai.com/v1",
+            &["OPENAI_API_KEY"],
+        ),
+    }
+}
+
+pub fn parse_effort(raw: Option<&str>) -> Option<Effort> {
+    match raw?.trim().to_ascii_lowercase().as_str() {
+        "off" | "none" => Some(Effort::Off),
+        "low" => Some(Effort::Low),
+        "medium" | "med" => Some(Effort::Medium),
+        "high" => Some(Effort::High),
+        "max" => Some(Effort::Max),
+        _ => None,
+    }
+}
+
+fn build_provider_from_request(
+    route: Option<&LlmRouteSecret>,
+    model_override: Option<&str>,
+) -> Result<Arc<dyn LlmProvider>> {
+    if let Some(route) = route {
+        let (protocol, default_url, env_keys) = parse_protocol(&route.config.provider);
+        let base_url = if route.config.base_url.trim().is_empty() {
+            default_url
+        } else {
+            route.config.base_url.trim()
+        };
+        let model = model_override
+            .filter(|m| !m.trim().is_empty())
+            .map(ToOwned::to_owned)
+            .or_else(|| route.config.models.first().cloned())
+            .ok_or_else(|| eyre!("no model configured for LLM route `{}`", route.config.label))?;
+        let api_key = route
+            .api_key
+            .clone()
+            .filter(|k| !k.trim().is_empty())
+            .or_else(|| resolve_env_key(env_keys));
+        let provider = HttpProvider::new(protocol, base_url, api_key, model)?;
+        return Ok(Arc::new(provider));
+    }
+
+    // Env fallback when no stored LLM route exists yet.
+    let provider_name = std::env::var("OCTOS_PROVIDER").unwrap_or_else(|_| "openai".into());
+    let (protocol, default_url, env_keys) = parse_protocol(&provider_name);
+    let base_url = std::env::var("OCTOS_BASE_URL")
+        .or_else(|_| std::env::var("OPENAI_BASE_URL"))
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| default_url.to_string());
+    let api_key = resolve_env_key(env_keys);
+    let model = model_override
+        .filter(|m| !m.trim().is_empty())
+        .map(ToOwned::to_owned)
+        .or_else(|| {
+            std::env::var("OCTOS_MODEL")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+        })
+        .ok_or_else(|| {
+            eyre!(
+                "no LLM route configured; add one via `octos init` / profile settings or set OCTOS_MODEL + API key"
+            )
+        })?;
+    let provider = HttpProvider::new(protocol, &base_url, api_key, model)?;
+    Ok(Arc::new(provider))
+}
+
+fn resolve_env_key(env_keys: &[&str]) -> Option<String> {
+    std::env::var("OCTOS_API_KEY")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .or_else(|| {
+            env_keys
+                .iter()
+                .find_map(|k| std::env::var(k).ok().filter(|v| !v.trim().is_empty()))
+        })
+}
+
+fn convert_history(records: &[MessageRecord]) -> Vec<HarnessMessage> {
+    records
+        .iter()
+        .filter_map(|m| {
+            let role = match m.role.as_str() {
+                "user" => HarnessRole::User,
+                "assistant" => HarnessRole::Assistant,
+                _ => return None,
+            };
+            if m.content.trim().is_empty() {
+                return None;
+            }
+            Some(HarnessMessage::text(role, m.content.clone()))
+        })
+        .collect()
+}
+
+async fn connect_mcp_connectors(
+    connectors: &[McpConnectorConfig],
+    workspace: &Path,
+    events: &mpsc::UnboundedSender<TurnEvent>,
+) -> McpManager {
+    let mut manager = McpManager::default();
+    for conn in connectors.iter().filter(|c| c.enabled) {
+        let cfg = match &conn.transport {
+            McpTransport::Stdio { command, args, env } => McpConfig::Stdio {
+                command: command.clone(),
+                args: args.clone(),
+                env: env.clone(),
+                cwd: Some(workspace.to_path_buf()),
+            },
+            McpTransport::Http { url, headers } => {
+                let bearer_token_env = headers
+                    .iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case("x-bearer-token-env"))
+                    .map(|(_, v)| v.clone());
+                McpConfig::Http {
+                    url: url.clone(),
+                    bearer_token_env,
+                }
+            }
+        };
+        if let Err(err) = manager.connect(&conn.name, cfg).await {
+            let _ = events.send(TurnEvent::Warning {
+                message: format!("MCP connector `{}` failed to connect: {err}", conn.name),
+            });
+        }
+    }
+    manager
+}
+
+struct HarnessHook {
+    session_id: String,
+    turn_id: String,
+    events: mpsc::UnboundedSender<TurnEvent>,
+    pending_approvals: PendingApprovalMap,
+    session_allowed_tools: SessionAllowedMap,
+    cancel: CancellationToken,
+    reasoning: StdMutex<String>,
+    tool_calls: StdMutex<Vec<ToolCallRecord>>,
+}
+
+#[async_trait]
+impl ApprovalSink for HarnessHook {
+    async fn approve(&self, call: &HarnessToolCall, workspace: &Path) -> bool {
+        let already_allowed = self
+            .session_allowed_tools
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&self.session_id)
+            .is_some_and(|set| set.contains(&call.name));
+        let request_id = format!("apr_{}", Uuid::now_v7().simple());
+        if already_allowed {
+            let _ = self.events.send(TurnEvent::ApprovalAutoResolved {
+                request_id,
+                scope: call.name.clone(),
+            });
+            return true;
+        }
+
+        let (tx, rx) = oneshot::channel();
+        self.pending_approvals
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(request_id.clone(), tx);
+
+        let approval = PendingApproval {
+            request_id: request_id.clone(),
+            session_id: self.session_id.clone(),
+            turn_id: self.turn_id.clone(),
+            tool_name: call.name.clone(),
+            summary: format!("Run `{}` in {}", call.name, workspace.display()),
+            input: call.arguments.clone(),
+            created_at: Utc::now(),
+        };
+        let _ = self.events.send(TurnEvent::ApprovalRequested(approval));
+
+        let decision = tokio::select! {
+            _ = self.cancel.cancelled() => {
+                self.pending_approvals
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&request_id);
+                let _ = self.events.send(TurnEvent::ApprovalCancelled { request_id });
+                return false;
+            }
+            res = rx => match res {
+                Ok(d) => d,
+                Err(_) => {
+                    let _ = self.events.send(TurnEvent::ApprovalCancelled { request_id });
+                    return false;
+                }
+            }
+        };
+
+        if matches!(decision, ApprovalDecision::AllowSession) {
+            self.session_allowed_tools
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .entry(self.session_id.clone())
+                .or_default()
+                .insert(call.name.clone());
+        }
+        let _ = self.events.send(TurnEvent::ApprovalDecided {
+            request_id,
+            decision,
+        });
+        !matches!(decision, ApprovalDecision::Deny)
+    }
+}
+
+impl Hook for HarnessHook {
+    fn approvals(&self) -> Option<&dyn ApprovalSink> {
+        Some(self)
+    }
+
+    fn event(&self, event: HarnessEvent) {
+        match event {
+            HarnessEvent::Text { text } => {
+                if !text.is_empty() {
+                    let _ = self.events.send(TurnEvent::MessageDelta { delta: text });
+                }
+            }
+            HarnessEvent::Reasoning { text } => {
+                if !text.is_empty() {
+                    if let Ok(mut buf) = self.reasoning.lock() {
+                        buf.push_str(&text);
+                    }
+                    let _ = self.events.send(TurnEvent::ReasoningDelta { delta: text });
+                }
+            }
+            HarnessEvent::Reset => {
+                if let Ok(mut buf) = self.reasoning.lock() {
+                    buf.clear();
+                }
+            }
+            HarnessEvent::ToolStarted { call } => {
+                if let Ok(mut list) = self.tool_calls.lock() {
+                    list.push(ToolCallRecord {
+                        tool_call_id: call.id.clone(),
+                        name: call.name.clone(),
+                        arguments: call.arguments.clone(),
+                        output: None,
+                        is_error: false,
+                    });
+                }
+                let _ = self.events.send(TurnEvent::ToolStarted {
+                    tool_call_id: call.id,
+                    name: call.name,
+                    arguments: call.arguments,
+                });
+            }
+            HarnessEvent::ToolFinished { id, name, is_error } => {
+                if let Ok(mut list) = self.tool_calls.lock()
+                    && let Some(rec) = list.iter_mut().rev().find(|r| r.tool_call_id == id)
+                {
+                    rec.is_error = is_error;
+                }
+                let _ = self.events.send(TurnEvent::ToolCompleted {
+                    tool_call_id: id,
+                    name,
+                    output: String::new(),
+                    is_error,
+                });
+            }
+            HarnessEvent::Compacted { messages } => {
+                let _ = self.events.send(TurnEvent::ProgressUpdated {
+                    message: format!("Compacted session context ({messages} messages retained)"),
+                    percent: None,
+                });
+            }
+            HarnessEvent::ModelResponse { .. } => {}
+            HarnessEvent::Terminal { result } => match result {
+                Ok(res) => {
+                    let reasoning = self
+                        .reasoning
+                        .lock()
+                        .ok()
+                        .map(|s| s.clone())
+                        .filter(|s| !s.is_empty());
+                    let tool_calls = self
+                        .tool_calls
+                        .lock()
+                        .ok()
+                        .map(|v| v.clone())
+                        .unwrap_or_default();
+                    let _ = self.events.send(TurnEvent::Completed {
+                        content: res.text,
+                        reasoning,
+                        tool_calls,
+                        usage: Some(TurnUsage {
+                            input_tokens: res.usage.input_tokens,
+                            output_tokens: res.usage.output_tokens,
+                            cache_read_tokens: res.usage.cache_read_tokens,
+                            cache_write_tokens: 0,
+                        }),
+                    });
+                }
+                Err(err) => {
+                    let _ = self.events.send(TurnEvent::Error {
+                        message: format!("[{}] {}", err.code, err.message),
+                    });
+                }
+            },
+        }
+    }
+}
+
+#[async_trait]
+impl TurnBackend for HarnessTurnBackend {
+    async fn start_turn(
+        &self,
+        req: TurnRequest,
+        events: mpsc::Sender<TurnEvent>,
+    ) -> Result<TurnHandle> {
+        let handle = TurnHandle::new(req.turn_id.clone());
+        let cancel = CancellationToken::new();
+
+        // Bridge TurnHandle cancellation to CancellationToken.
+        let handle_for_cancel = handle.clone();
+        let cancel_for_watch = cancel.clone();
+        tokio::spawn(async move {
+            handle_for_cancel.cancelled().await;
+            cancel_for_watch.cancel();
+        });
+
+        // Bridge unbounded hook sender into the bounded OUP TurnEvent channel.
+        let (raw_tx, mut raw_rx) = mpsc::unbounded_channel::<TurnEvent>();
+        let forwarder = tokio::spawn(async move {
+            while let Some(ev) = raw_rx.recv().await {
+                if events.send(ev).await.is_err() {
+                    break;
+                }
+            }
+        });
+
+        let provider_res = self.resolve_provider(&req);
+        let session_res =
+            self.get_or_open_session(&req.session_id, &req.workspace_root, &req.history);
+        let pending_approvals = self.pending_approvals.clone();
+        let session_allowed_tools = self.session_allowed_tools.clone();
+
+        tokio::spawn(async move {
+            let _ = raw_tx.send(TurnEvent::Started);
+
+            let provider = match provider_res {
+                Ok(p) => p,
+                Err(err) => {
+                    let _ = raw_tx.send(TurnEvent::Error {
+                        message: err.to_string(),
+                    });
+                    drop(raw_tx);
+                    let _ = forwarder.await;
+                    return;
+                }
+            };
+            let session_arc = match session_res {
+                Ok(s) => s,
+                Err(err) => {
+                    let _ = raw_tx.send(TurnEvent::Error {
+                        message: format!("failed to open workspace session: {err}"),
+                    });
+                    drop(raw_tx);
+                    let _ = forwarder.await;
+                    return;
+                }
+            };
+
+            let mut config = AgentConfig::default();
+            config.model.effort = parse_effort(req.effort.as_deref());
+            match req.permission_profile {
+                PermissionProfile::ReadOnly => {
+                    config.sandbox = true;
+                    config.require_approval = false;
+                    config.tools = Some(vec!["read_file".into(), "search".into()]);
+                }
+                PermissionProfile::Sandbox => {
+                    config.sandbox = true;
+                    config.require_approval = true;
+                }
+                PermissionProfile::Full => {
+                    config.sandbox = false;
+                    config.require_approval = false;
+                }
+            }
+
+            let ws_path = PathBuf::from(&req.workspace_root);
+            let mcp = connect_mcp_connectors(&req.mcp_connectors, &ws_path, &raw_tx).await;
+            let agent = Agent::new(provider, config).with_mcp(mcp);
+
+            let hook = HarnessHook {
+                session_id: req.session_id.clone(),
+                turn_id: req.turn_id.clone(),
+                events: raw_tx.clone(),
+                pending_approvals,
+                session_allowed_tools,
+                cancel: cancel.clone(),
+                reasoning: StdMutex::new(String::new()),
+                tool_calls: StdMutex::new(Vec::new()),
+            };
+
+            let mut session = session_arc.lock().await;
+            let _ = agent.turn(&mut session, req.input, &hook, &cancel).await;
+            drop(session);
+            drop(hook);
+            drop(raw_tx);
+            let _ = forwarder.await;
+        });
+
+        Ok(handle)
+    }
+
+    async fn respond_approval(
+        &self,
+        _session_id: &str,
+        request_id: &str,
+        decision: ApprovalDecision,
+    ) -> Result<()> {
+        let sender = self
+            .pending_approvals
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(request_id);
+        if let Some(tx) = sender {
+            let _ = tx.send(decision);
+        }
+        Ok(())
+    }
+
+    async fn respond_user_question(
+        &self,
+        _session_id: &str,
+        _request_id: &str,
+        _answers: Value,
+    ) -> Result<()> {
+        Ok(())
+    }
+
+    async fn list_builtin_tools(&self) -> Vec<ToolStatusItem> {
+        vec![
+            ToolStatusItem {
+                name: "exec_command".into(),
+                source: "builtin".into(),
+                description: Some("Run a shell command in the workspace".into()),
+                enabled: true,
+            },
+            ToolStatusItem {
+                name: "read_file".into(),
+                source: "builtin".into(),
+                description: Some("Read a file or list a directory".into()),
+                enabled: true,
+            },
+            ToolStatusItem {
+                name: "write_file".into(),
+                source: "builtin".into(),
+                description: Some("Create or replace a workspace file".into()),
+                enabled: true,
+            },
+            ToolStatusItem {
+                name: "edit_file".into(),
+                source: "builtin".into(),
+                description: Some("Replace exact text matches in a workspace file".into()),
+                enabled: true,
+            },
+            ToolStatusItem {
+                name: "apply_patch".into(),
+                source: "builtin".into(),
+                description: Some("Apply a Codex or unified diff patch".into()),
+                enabled: true,
+            },
+            ToolStatusItem {
+                name: "search".into(),
+                source: "builtin".into(),
+                description: Some("Search file contents or find paths with glob".into()),
+                enabled: true,
+            },
+            ToolStatusItem {
+                name: "subagent".into(),
+                source: "builtin".into(),
+                description: Some("Delegate a focused task to a child agent context".into()),
+                enabled: true,
+            },
+        ]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use futures::stream::{self, BoxStream};
+    use octos_llm::{Block, Event, Request, StopReason, ToolCall, Usage};
+    use serde_json::json;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct ScriptedProvider {
+        step: AtomicUsize,
+    }
+
+    impl LlmProvider for ScriptedProvider {
+        fn stream(&self, _request: Request) -> BoxStream<'static, Result<Event, octos_llm::Error>> {
+            let n = self.step.fetch_add(1, Ordering::SeqCst);
+            if n == 0 {
+                let call = ToolCall {
+                    id: "call_1".into(),
+                    name: "write_file".into(),
+                    arguments: json!({ "path": "hello.txt", "content": "hi from harness" }),
+                    signature: None,
+                    invalid_arguments: false,
+                };
+                Box::pin(stream::iter(vec![
+                    Ok(Event::Usage(Usage {
+                        input_tokens: 10,
+                        output_tokens: 5,
+                        cache_read_tokens: 0,
+                    })),
+                    Ok(Event::Done {
+                        reason: StopReason::ToolUse,
+                        blocks: vec![Block::ToolCall(call)],
+                    }),
+                ]))
+            } else {
+                Box::pin(stream::iter(vec![
+                    Ok(Event::TextDelta("Wrote hello.txt".into())),
+                    Ok(Event::Usage(Usage {
+                        input_tokens: 20,
+                        output_tokens: 4,
+                        cache_read_tokens: 5,
+                    })),
+                    Ok(Event::Done {
+                        reason: StopReason::EndTurn,
+                        blocks: vec![Block::Text {
+                            text: "Wrote hello.txt".into(),
+                        }],
+                    }),
+                ]))
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn harness_backend_streams_events_and_resolves_approval() {
+        let dir = tempfile::tempdir().unwrap();
+        let backend = Arc::new(HarnessTurnBackend::with_provider(Arc::new(
+            ScriptedProvider {
+                step: AtomicUsize::new(0),
+            },
+        )));
+        let (tx, mut rx) = mpsc::channel(64);
+        let req = TurnRequest {
+            session_id: "ses_test".into(),
+            turn_id: "trn_test".into(),
+            workspace_root: dir.path().to_string_lossy().to_string(),
+            input: "create hello.txt".into(),
+            media: Vec::new(),
+            history: Vec::new(),
+            permission_profile: PermissionProfile::Sandbox,
+            model: Some("test-model".into()),
+            effort: Some("medium".into()),
+            llm_route: None,
+            mcp_connectors: Vec::new(),
+        };
+
+        let _handle = backend.start_turn(req, tx).await.unwrap();
+
+        let mut saw_approval = false;
+        let mut completed_text = None;
+        let mut saw_tool_done = false;
+        while let Some(ev) = rx.recv().await {
+            match ev {
+                TurnEvent::ApprovalRequested(apr) => {
+                    saw_approval = true;
+                    assert_eq!(apr.tool_name, "write_file");
+                    backend
+                        .respond_approval(
+                            &apr.session_id,
+                            &apr.request_id,
+                            ApprovalDecision::AllowOnce,
+                        )
+                        .await
+                        .unwrap();
+                }
+                TurnEvent::ToolCompleted { name, is_error, .. } => {
+                    assert_eq!(name, "write_file");
+                    assert!(!is_error);
+                    saw_tool_done = true;
+                }
+                TurnEvent::Completed { content, usage, .. } => {
+                    completed_text = Some(content);
+                    let u = usage.expect("usage present");
+                    assert_eq!(u.cache_read_tokens, 5);
+                    break;
+                }
+                TurnEvent::Error { message } => panic!("unexpected error: {message}"),
+                _ => {}
+            }
+        }
+
+        assert!(saw_approval);
+        assert!(saw_tool_done);
+        assert_eq!(completed_text.as_deref(), Some("Wrote hello.txt"));
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("hello.txt")).unwrap(),
+            "hi from harness"
+        );
+    }
+}

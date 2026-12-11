@@ -12,7 +12,9 @@ use octos_ui_protocol::{
 use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
 use uuid::Uuid;
 
-use crate::{Store, ensure_private_dir, generate_token, ms_to_utc, normalize_email, now_ms, sha256_hex};
+use crate::{
+    Store, ensure_private_dir, generate_token, ms_to_utc, normalize_email, now_ms, sha256_hex,
+};
 
 const INVITE_TTL_MS: i64 = 7 * 24 * 3600 * 1000; // 7 days
 
@@ -86,7 +88,12 @@ fn require_owner_tx(tx: &Transaction<'_>, actor_user_id: &str) -> Result<(), Tea
     }
 }
 
-fn invitation_status(accepted_ms: Option<i64>, revoked_ms: Option<i64>, expires_ms: i64, now: i64) -> &'static str {
+fn invitation_status(
+    accepted_ms: Option<i64>,
+    revoked_ms: Option<i64>,
+    expires_ms: i64,
+    now: i64,
+) -> &'static str {
     if revoked_ms.is_some() {
         "revoked"
     } else if accepted_ms.is_some() {
@@ -155,7 +162,9 @@ impl Store {
     ) -> Result<TeamWorkspaceSummary, TeamError> {
         let label = label.trim();
         if label.is_empty() || label.len() > 120 {
-            return Err(TeamError::InvalidInput("workspace label must be 1..120 chars".into()));
+            return Err(TeamError::InvalidInput(
+                "workspace label must be 1..120 chars".into(),
+            ));
         }
         let ws_id = format!("tws_{}", Uuid::now_v7().simple());
         let root_path = match custom_root.map(str::trim).filter(|s| !s.is_empty()) {
@@ -190,7 +199,10 @@ impl Store {
         })
     }
 
-    pub fn get_team_workspace(&self, workspace_id: &str) -> Result<Option<(String, String, PathBuf, i64)>, TeamError> {
+    pub fn get_team_workspace(
+        &self,
+        workspace_id: &str,
+    ) -> Result<Option<(String, String, PathBuf, i64)>, TeamError> {
         let conn = self.lock_conn();
         conn.query_row(
             "SELECT workspace_id, label, root, created_at_ms FROM team_workspaces WHERE workspace_id = ?1",
@@ -223,7 +235,13 @@ impl Store {
                 .query_row(
                     "SELECT workspace_id, label, root FROM team_workspaces WHERE workspace_id = ?1",
                     params![workspace_id],
-                    |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)),
+                    |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, String>(2)?,
+                        ))
+                    },
                 )
                 .optional()
                 .map_err(map_sql)?;
@@ -471,8 +489,7 @@ impl Store {
                 "invitations can only grant editor or reviewer seats".into(),
             ));
         }
-        let email = normalize_email(email)
-            .map_err(|e| TeamError::InvalidInput(e.to_string()))?;
+        let email = normalize_email(email).map_err(|e| TeamError::InvalidInput(e.to_string()))?;
         let inv_id = format!("inv_{}", Uuid::now_v7().simple());
         let token = generate_token();
         let token_hash = sha256_hex(&token);
@@ -493,7 +510,9 @@ impl Store {
             .optional()
             .map_err(map_sql)?;
         let Some(workspace_label) = ws_label else {
-            return Err(TeamError::NotFound(format!("workspace not found: {workspace_id}")));
+            return Err(TeamError::NotFound(format!(
+                "workspace not found: {workspace_id}"
+            )));
         };
         tx.execute(
             "INSERT INTO team_invitations (invitation_id, token_hash, email, workspace_id, seat, invited_by, created_at_ms, expires_at_ms)
@@ -518,7 +537,10 @@ impl Store {
         ))
     }
 
-    pub fn preview_invitation(&self, token: &str) -> Result<TeamInvitationPreviewResult, TeamError> {
+    pub fn preview_invitation(
+        &self,
+        token: &str,
+    ) -> Result<TeamInvitationPreviewResult, TeamError> {
         let hash = sha256_hex(token.trim());
         let now = now_ms();
         let conn = self.lock_conn();
@@ -569,8 +591,8 @@ impl Store {
         actor_email: &str,
     ) -> Result<EffectiveGrant, TeamError> {
         let hash = sha256_hex(token.trim());
-        let actor_email = normalize_email(actor_email)
-            .map_err(|e| TeamError::InvalidInput(e.to_string()))?;
+        let actor_email =
+            normalize_email(actor_email).map_err(|e| TeamError::InvalidInput(e.to_string()))?;
         let now = now_ms();
 
         let mut conn = self.lock_conn();
@@ -578,7 +600,16 @@ impl Store {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(map_sql)?;
 
-        let row: Option<(String, String, String, String, i64, Option<i64>, Option<i64>)> = tx
+        type InvitationRow = (
+            String,
+            String,
+            String,
+            String,
+            i64,
+            Option<i64>,
+            Option<i64>,
+        );
+        let row: Option<InvitationRow> = tx
             .query_row(
                 "SELECT invitation_id, email, workspace_id, seat, expires_at_ms, accepted_at_ms, revoked_at_ms
                  FROM team_invitations WHERE token_hash = ?1",
@@ -720,7 +751,16 @@ impl Store {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(map_sql)?;
         require_owner_tx(&tx, actor_user_id)?;
-        let row: Option<(String, String, String, String, i64, Option<i64>, Option<i64>)> = tx
+        type InvitationRow = (
+            String,
+            String,
+            String,
+            String,
+            i64,
+            Option<i64>,
+            Option<i64>,
+        );
+        let row: Option<InvitationRow> = tx
             .query_row(
                 "SELECT i.email, i.workspace_id, w.label, i.seat, i.created_at_ms, i.accepted_at_ms, i.revoked_at_ms
                  FROM team_invitations i
@@ -782,7 +822,9 @@ impl Store {
         expected_revision: Option<i64>,
     ) -> Result<i64, TeamError> {
         if seat == TeamSeat::Owner {
-            return Err(TeamError::InvalidInput("use team/owner/set to change owner".into()));
+            return Err(TeamError::InvalidInput(
+                "use team/owner/set to change owner".into(),
+            ));
         }
         let now = now_ms();
         let mut conn = self.lock_conn();
@@ -812,13 +854,13 @@ impl Store {
             .optional()
             .map_err(map_sql)?;
 
-        if let Some(exp) = expected_revision {
-            if cur_rev.unwrap_or(0) != exp {
-                return Err(TeamError::Conflict(format!(
-                    "seat grant revision mismatch: expected {exp}, actual {}",
-                    cur_rev.unwrap_or(0)
-                )));
-            }
+        if let Some(exp) = expected_revision
+            && cur_rev.unwrap_or(0) != exp
+        {
+            return Err(TeamError::Conflict(format!(
+                "seat grant revision mismatch: expected {exp}, actual {}",
+                cur_rev.unwrap_or(0)
+            )));
         }
 
         let new_rev = cur_rev.unwrap_or(0) + 1;
@@ -867,12 +909,12 @@ impl Store {
         let Some((mid, rev)) = row else {
             return Err(TeamError::NotFound("member not found".into()));
         };
-        if let Some(exp) = expected_revision {
-            if rev != exp {
-                return Err(TeamError::Conflict(format!(
-                    "member revision mismatch: expected {exp}, actual {rev}"
-                )));
-            }
+        if let Some(exp) = expected_revision
+            && rev != exp
+        {
+            return Err(TeamError::Conflict(format!(
+                "member revision mismatch: expected {exp}, actual {rev}"
+            )));
         }
         tx.execute(
             "DELETE FROM team_members WHERE membership_id = ?1",

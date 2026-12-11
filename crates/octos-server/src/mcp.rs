@@ -45,7 +45,11 @@ impl McpManager {
         }
     }
 
-    pub async fn status_list(&self, store: &Store, profile_id: &str) -> eyre::Result<Vec<McpConnectorStatus>> {
+    pub async fn status_list(
+        &self,
+        store: &Store,
+        profile_id: &str,
+    ) -> eyre::Result<Vec<McpConnectorStatus>> {
         let connectors = store.list_mcp_connectors(profile_id)?;
         let cache = self.cache.read().await;
         let mut out = Vec::with_capacity(connectors.len());
@@ -90,7 +94,9 @@ impl McpManager {
 
         let probed = match &connector.transport {
             McpTransport::Http { url, headers } => self.probe_http(url, headers).await,
-            McpTransport::Stdio { command, args, env } => self.probe_stdio(command, args, env).await,
+            McpTransport::Stdio { command, args, env } => {
+                self.probe_stdio(command, args, env).await
+            }
         };
 
         let cached = match probed {

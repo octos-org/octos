@@ -1,241 +1,82 @@
-[profile.release.package.octos-pptx]
-# The skill loader caps the installed executable including its embedded fonts.
-strip = "symbols"
-
 [workspace]
 resolver = "2"
-exclude = ["patches/chromiumoxide_types"]
 members = [
-    "crates/octos-core",
-    "crates/octos-ui-protocol",
-    "crates/octos-runtime-support",
-    "crates/octos-diagnostics",
-    "crates/octos-research",
-    "crates/octos-memory",
     "crates/octos-llm",
-    "crates/octos-kernel",
-    "crates/octos-drivers",
-    "crates/octos-agent",
-    "crates/octos-ext-admin",
-    "crates/octos-ext-peers",
-    "crates/octos-ext-voice",
-    "crates/octos-bus",
-    "crates/octos-workflows",
+    "crates/octos-harness",
+    "crates/octos-ui-protocol",
     "crates/octos-store",
-    "crates/octos-services",
     "crates/octos-server",
     "crates/octos-cli",
-    "crates/app-skills/deep-search",
-    "crates/app-skills/deep-crawl",
-    "crates/app-skills/weather",
-    "crates/app-skills/office",
-    "crates/app-skills/pptx-runtime",
-    "crates/app-skills/smart-home",
-    "crates/platform-skills/voice",
-    "crates/octos-plugin",
-    "crates/octos-sandbox",
-    "crates/octos-fleet",
-    "crates/octos-fleet-worker",
-    "crates/octos-embed-llama",
 ]
+
 [workspace.package]
-version = "2.1.0"
+version = "3.0.0-slim"
 edition = "2024"
-rust-version = "1.85.0"
+rust-version = "1.88.0"
 authors = ["octos team"]
 license = "Apache-2.0"
 repository = "https://github.com/octos-org/octos"
+
 [workspace.lints.rust]
 unsafe_code = "deny"
+
+[workspace.lints.clippy]
+double_must_use = "allow"
+
 [workspace.dependencies]
-# #2234/45c — echo-free interactive secret input (safe termios wrapper; the workspace denies unsafe_code, blocking a hand-rolled termios arm)
-rpassword = "7"
-criterion = "0.5"
 # Internal crates
-octos-core = { path = "crates/octos-core" }
+octos-llm = { path = "crates/octos-llm" }
+octos-harness = { path = "crates/octos-harness" }
 octos-ui-protocol = { path = "crates/octos-ui-protocol" }
-octos-runtime-support = { path = "crates/octos-runtime-support" }
-octos-diagnostics = { path = "crates/octos-diagnostics" }
-octos-research = { path = "crates/octos-research" }
-octos-memory = { path = "crates/octos-memory" }
-oasp-sdk = { git = "https://github.com/OminiX-ai/oasp-sdk-rs.git", tag = "v0.1.1" }
-octos-llm = { path = "crates/octos-llm", default-features = false }
-octos-kernel = { path = "crates/octos-kernel" }
-octos-drivers = { path = "crates/octos-drivers" }
-octos-agent = { path = "crates/octos-agent", default-features = false }
-octos-ext-admin = { path = "crates/octos-ext-admin" }
-octos-ext-peers = { path = "crates/octos-ext-peers" }
-octos-ext-voice = { path = "crates/octos-ext-voice" }
-octos-bus = { path = "crates/octos-bus" }
-octos-workflows = { path = "crates/octos-workflows" }
 octos-store = { path = "crates/octos-store" }
-octos-services = { path = "crates/octos-services" }
-octos-server = { path = "crates/octos-server", default-features = false }
-octos-plugin = { path = "crates/octos-plugin" }
-octos-fleet = { path = "crates/octos-fleet" }
-octos-fleet-worker = { path = "crates/octos-fleet-worker" }
-octos-embed-llama = { path = "crates/octos-embed-llama" }
-# Async runtime
+octos-server = { path = "crates/octos-server" }
+
+# Async runtime & streams
 tokio = { version = "1", features = ["full"] }
+tokio-util = "0.7"
 async-trait = "0.1"
+futures = "0.3"
+
 # Serialization
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-serde_norway = "0.9"
-toml = "0.8"
 base64 = "0.22"
-# Crypto
-ed25519-dalek = "2.2.0"
-md-5 = "0.10"
-sha2 = "0.10"
-fs2 = "0.4"
-aes = "0.8"
-cbc = { version = "0.1", features = ["alloc"] }
-rand = "0.8"
-secrecy = { version = "0.10", features = ["serde"] }
-subtle = "2"
-# JWT signing for Google service-account (Vertex AI) auth. v10 moved the
-# crypto backends behind optional features — `rust_crypto` (pure-Rust
-# RustCrypto: the `rsa` crate) provides RS256; with no backend selected
-# `encode` panics at runtime (#2764 review). No OpenSSL.
-jsonwebtoken = { version = "10.3", features = ["rust_crypto"] }
-# Error handling (dora-rs pattern)
+
+# Error handling
 eyre = "0.6"
-color-eyre = "0.6"
+
 # CLI
 clap = { version = "4", features = ["derive"] }
-clap_complete = "4"
-colored = "2"
 dirs = "5"
-rustyline = "15"
-semver = "1"
-open = "5"
-# Keychain (platform-native secure credential storage)
-keyring = { version = "3", default-features = false }
-# HTTP client (using rustls for pure Rust, no OpenSSL)
-reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls", "blocking", "multipart"] }
-htmd = "0.5"
-# Match the parser already used by htmd for plain-text DOM extraction.
-html5ever = "0.35"
-markup5ever_rcdom = "0.35"
-# Database (pure Rust)
-redb = "2"
-# Keep the fleet ledger's checked u64/usize conversions on the 0.40 bindings.
-# This dependency requires Rust 1.88 or newer; the workspace MSRV is still stale.
-rusqlite = { version = "0.40.1", features = ["bundled", "fallible_uint"] }
-bincode = "1"
-# Vector search
-hnsw_rs = "0.3"
-# Git (native, feature-gated). `sha1` is explicit because gix-hash 0.25
-# flipped its default feature set to empty and gix 0.83 only reaches hashing
-# through its default-gated `sha1` facade — dropped by
-# `default-features = false` (#2764 review).
-gix = { version = "0.83", default-features = false, features = ["sha1", "max-performance-safe", "revision", "blob-diff"] }
-# AST parsing (feature-gated)
-tree-sitter = "0.24"
-tree-sitter-rust = "0.23"
-tree-sitter-python = "0.23"
-tree-sitter-javascript = "0.23"
-tree-sitter-typescript = "0.23"
-# Diff
-similar = "2"
-# Office file manipulation (DOCX/PPTX/XLSX are ZIP+XML)
-zip = "9.2.2"
-quick-xml = "0.37"
-image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
-# PDF text extraction (pure Rust; read_file auto-detects %PDF- magic)
-# Includes lopdf >=0.42's bounded object parser (RUSTSEC-2026-0187).
-pdf-extract = "0.12.1"
-# Audio decoding (pure Rust)
-# WAV: always-on (small dep, used by AudioNonSilent validator on .wav files).
-# MP3: gated behind the `audio_mp3` feature on octos-agent so non-audio
-# workspaces don't pay the symphonia dep cost. Without the feature, MP3
-# AudioNonSilent validators return an explicit "feature not enabled" error
-# rather than silently passing.
-hound = "3"
-symphonia = { version = "0.5", default-features = false, features = ["mp3"] }
-# Unix-specific (O_NOFOLLOW for symlink-safe file I/O)
-libc = "0.2"
-# Safe openat/mkdirat for the #1976 write-grant component-wise confined walk
-# (closes the ancestor-symlink TOCTOU under the workspace-wide deny(unsafe_code)
-# lint — rustix wraps the raw syscalls in a safe API). Already vendored
-# transitively; pinned here as a direct dep of octos-agent and octos-bus.
-rustix = { version = "1", features = ["fs"] }
-# LRU cache
-lru = "0.16"
-# File search
-glob = "0.3"
-globset = "0.4"
-regex = "1"
-ignore = "0.4"
-# Cron expressions
-cron = "0.15"
-# Time and IDs
-chrono = { version = "0.4", features = ["serde"] }
-chrono-tz = "0.10"
-iana-time-zone = "0.1"
-uuid = { version = "1", features = ["v4", "v7", "serde"] }
-# Async utilities
-futures = "0.3"
-# Browser automation
-chromiumoxide = "0.9"
-which = "7"
-# Channel integrations (optional, pulled in via feature flags)
-teloxide = { version = "0.17", default-features = false, features = ["rustls"] }
-# Pinned upstream PR #3599: the minimal Serenity backport to tokio-tungstenite
-# 0.23.1 / rustls 0.23. Octos does not expose Serenity's tungstenite error types.
-serenity = { git = "https://github.com/serenity-rs/serenity", rev = "72d99a7a477ac17618585dd306e0687b64d0070b", default-features = false, features = ["rustls_backend", "gateway", "client", "http", "model"] }
-tokio-tungstenite = { version = "0.26", default-features = false, features = ["connect", "rustls-tls-native-roots"] }
-# Email channel (optional)
-async-imap = { version = "0.11", default-features = false, features = ["runtime-tokio"] }
-tokio-rustls = { version = "0.26", default-features = false }
-rustls = { version = "0.23", default-features = false, features = ["std", "tls12", "ring"] }
-rustls-native-certs = "0.8"
-webpki-roots = "0.26"
-lettre = { version = "0.11", default-features = false, features = ["tokio1-rustls-tls", "smtp-transport", "builder"] }
-mailparse = "0.16"
-# Web API (optional)
+
+# HTTP / WebSocket / Server
 axum = { version = "0.8", features = ["multipart", "ws"] }
+tower = { version = "0.5", features = ["util"] }
 tower-http = { version = "0.6", features = ["cors", "trace"] }
-metrics = "0.24"
-metrics-exporter-prometheus = "0.16"
+reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls"] }
+tokio-tungstenite = { version = "0.26", default-features = false, features = ["connect", "rustls-tls-native-roots"] }
+url = "2"
+
+# Storage & crypto
+rusqlite = { version = "0.40.1", features = ["bundled", "fallible_uint"] }
+sha2 = "0.10"
+subtle = "2"
+rand = "0.8"
+
+# Search / OS / Time / IDs
+globset = "0.4"
+ignore = "0.4"
+regex = "1"
+libc = "0.2"
+chrono = { version = "0.4", features = ["serde"] }
+uuid = { version = "1", features = ["v4", "v7", "serde"] }
+
 # Tracing
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
-tracing-appender = "0.2"
-# Archive extraction
-flate2 = "1"
-qrcode = { version = "0.14", default-features = false }
-chacha20poly1305 = "0.10"
-argon2 = "0.5"
-tar = "0.4"
-tower = { version = "0.5", features = ["util"] }
-# URL parsing
-url = "2"
-# Testing
-tokio-test = "0.4"
-tempfile = "3"
-proptest = "1.11"
-wiremock = "0.6"
-# -- Release configuration --------------------------------------------------
-[workspace.metadata.release]
-shared-version = true
-consolidate-commits = true
-tag-name = "v{{version}}"
-tag-message = "Release {{version}}"
-pre-release-commit-message = "chore: release {{version}}"
-pre-release-hook = ["git-cliff", "-o", "CHANGELOG.md", "--tag", "v{{version}}"]
-publish = false
 
-# -- Build profiles -----------------------------------------------------------
-# Keep dev builds small: line tables are enough for backtraces, dependencies
-# get no debug info, and incremental caches are disabled (they grow unbounded).
-[patch.crates-io]
-krilla = { git = "https://github.com/storytold/craft-libs", rev = "c5a1cbfb5f9049f9270955caffb5bee5997aebf7", version = "=0.8.2" }
-# T-1165: decode CDP `Message<T>` via `serde_json::Value` instead of
-# `#[serde(untagged)]` so fractional timestamps (e.g. `Page.lifecycleEvent`)
-# keep decoding when `octoscript-schema` enables `serde_json/arbitrary_precision`.
-chromiumoxide_types = { path = "patches/chromiumoxide_types" }
+# Testing
+tempfile = "3"
 
 [profile.dev]
 debug = "line-tables-only"

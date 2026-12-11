@@ -1,0 +1,34 @@
+[package]
+name = "octos-harness"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "octos-chat"
+path = "src/main.rs"
+
+[dependencies]
+octos-llm.workspace = true
+eyre.workspace = true
+async-trait.workspace = true
+base64.workspace = true
+cap-primitives = "4.0.3"
+clap.workspace = true
+futures.workspace = true
+ignore.workspace = true
+globset.workspace = true
+regex.workspace = true
+rmcp = { version = "2.1.0", default-features = false, features = ["client", "transport-child-process", "transport-streamable-http-client-reqwest", "reqwest"] }
+serde.workspace = true
+serde_json.workspace = true
+tempfile = "3"
+tokio.workspace = true
+tokio-util = "0.7"
+
+[lints]
+workspace = true
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["process"] }
+libc.workspace = true

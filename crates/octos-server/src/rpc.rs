@@ -19,9 +19,9 @@ use octos_ui_protocol::{
     TeamInvitationIdParams, TeamMemberLoginLinkParams, TeamMemberRemoveParams,
     TeamMemberSeatSetParams, TeamOwnerSetParams, TeamPreviewSignParams, TeamPreviewSignResult,
     TeamSeat, TeamTokenParams, TeamWorkspaceCreateParams, TeamWorkspaceFilesListParams,
-    ToolStatusItem, TurnInterruptParams, TurnStartParams, TurnStartResult, UI_PROTOCOL_SCHEMA_VERSION,
-    UI_PROTOCOL_V1, UserQuestionRespondParams, WorkspaceCreateParams, WorkspaceListParams, events,
-    features, methods,
+    ToolStatusItem, TurnInterruptParams, TurnStartParams, TurnStartResult,
+    UI_PROTOCOL_SCHEMA_VERSION, UI_PROTOCOL_V1, UserQuestionRespondParams, WorkspaceCreateParams,
+    WorkspaceListParams, events, features, methods,
 };
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -102,16 +102,16 @@ pub fn authorize_session_write(
             }
             None if identity.is_admin() => return Ok(()),
             None => {
-                return Err(RpcError::permission_denied(
-                    "no access to team workspace",
-                ));
+                return Err(RpcError::permission_denied("no access to team workspace"));
             }
         }
     }
     if identity.is_admin() || session.owner_user_id == identity.user.id {
         return Ok(());
     }
-    Err(RpcError::permission_denied("write access to session denied"))
+    Err(RpcError::permission_denied(
+        "write access to session denied",
+    ))
 }
 
 fn load_session_for_read(
@@ -206,15 +206,15 @@ pub async fn dispatch(
         // -------------------------------------------------------------------
         methods::SESSION_OPEN => {
             let p: SessionOpenParams = parse_params(params)?;
-            if let Some(sid) = p.session_id.as_deref().filter(|s| !s.is_empty()) {
-                if let Some(existing) = state.store.get_session(sid).map_err(map_store_err)? {
-                    authorize_session_read(state, identity, &existing)?;
-                    return Ok(serde_json::to_value(SessionOpenResult {
-                        session: existing,
-                        created: false,
-                    })
-                    .unwrap_or(json!({})));
-                }
+            if let Some(sid) = p.session_id.as_deref().filter(|s| !s.is_empty())
+                && let Some(existing) = state.store.get_session(sid).map_err(map_store_err)?
+            {
+                authorize_session_read(state, identity, &existing)?;
+                return Ok(serde_json::to_value(SessionOpenResult {
+                    session: existing,
+                    created: false,
+                })
+                .unwrap_or(json!({})));
             }
             let (workspace_root, team_ws_id) = if let Some(tws_id) =
                 p.team_workspace_id.as_deref().filter(|s| !s.is_empty())
@@ -232,7 +232,9 @@ pub async fn dispatch(
                 let ws = p
                     .workspace_root
                     .filter(|s| !s.trim().is_empty())
-                    .unwrap_or_else(|| state.config.default_workspace.to_string_lossy().to_string());
+                    .unwrap_or_else(|| {
+                        state.config.default_workspace.to_string_lossy().to_string()
+                    });
                 (ws, None)
             };
 
@@ -347,7 +349,12 @@ pub async fn dispatch(
             let _ = load_session_for_read(state, identity, &p.session_id)?;
             let forked = state
                 .store
-                .fork_session(&p.session_id, &identity.user.id, p.up_to_seq, p.title.as_deref())
+                .fork_session(
+                    &p.session_id,
+                    &identity.user.id,
+                    p.up_to_seq,
+                    p.title.as_deref(),
+                )
                 .map_err(map_store_err)?;
             Ok(json!({ "session": forked }))
         }
@@ -365,7 +372,16 @@ pub async fn dispatch(
             let _ = load_session_for_write(state, identity, &p.session_id)?;
             let msg = state
                 .store
-                .append_message(&p.session_id, None, &p.role, &p.content, None, &[], &[], None)
+                .append_message(
+                    &p.session_id,
+                    None,
+                    &p.role,
+                    &p.content,
+                    None,
+                    &[],
+                    &[],
+                    None,
+                )
                 .map_err(map_store_err)?;
             Ok(json!({ "message": msg }))
         }
@@ -383,10 +399,10 @@ pub async fn dispatch(
         methods::APPROVAL_RESPOND => {
             let p: ApprovalRespondParams = parse_params(params)?;
             let _ = load_session_for_write(state, identity, &p.session_id)?;
-            if p.decision == octos_ui_protocol::ApprovalDecision::AllowSession {
-                if let Some(scope) = p.scope.as_deref().filter(|s| !s.trim().is_empty()) {
-                    let _ = state.store.add_approval_scope(&p.session_id, scope);
-                }
+            if p.decision == octos_ui_protocol::ApprovalDecision::AllowSession
+                && let Some(scope) = p.scope.as_deref().filter(|s| !s.trim().is_empty())
+            {
+                let _ = state.store.add_approval_scope(&p.session_id, scope);
             }
             state
                 .hub
@@ -573,10 +589,7 @@ pub async fn dispatch(
         }
         methods::PROFILE_LLM_DELETE => {
             let p: ProfileLlmDeleteParams = parse_params(params)?;
-            let deleted = state
-                .store
-                .delete_llm_route(&p.id)
-                .map_err(map_store_err)?;
+            let deleted = state.store.delete_llm_route(&p.id).map_err(map_store_err)?;
             Ok(json!({ "ok": deleted }))
         }
         methods::PROFILE_LLM_SELECT => {
@@ -696,7 +709,9 @@ pub async fn dispatch(
                 state.store.data_dir(),
             ]);
             if !allowed.iter().any(|s| s.path == raw_path) {
-                return Err(RpcError::permission_denied("skill path is not in allowed roots"));
+                return Err(RpcError::permission_denied(
+                    "skill path is not in allowed roots",
+                ));
             }
             let content = std::fs::read_to_string(raw_path)
                 .map_err(|e| RpcError::not_found(e.to_string()))?;
@@ -711,7 +726,10 @@ pub async fn dispatch(
                 return Err(RpcError::permission_denied("admin authority required"));
             }
             let p: TeamOwnerSetParams = parse_params(params)?;
-            state.store.set_team_owner(&p.user_id).map_err(map_team_err)?;
+            state
+                .store
+                .set_team_owner(&p.user_id)
+                .map_err(map_team_err)?;
             Ok(json!({ "ok": true, "owner_user_id": p.user_id }))
         }
         methods::TEAM_WORKSPACE_CREATE => {
@@ -750,9 +768,12 @@ pub async fn dispatch(
             // Ensure file exists and stays inside workspace root before signing.
             let _ = resolve_under_root(&grant.workspace_root, Some(&p.path))
                 .map_err(|e| RpcError::not_found(e.to_string()))?;
-            let (url, expires_at) = sign_team_preview(state, &p.workspace_id, &p.path)
-                .map_err(map_store_err)?;
-            Ok(serde_json::to_value(TeamPreviewSignResult { url, expires_at }).unwrap_or(json!({})))
+            let (url, expires_at) =
+                sign_team_preview(state, &p.workspace_id, &p.path).map_err(map_store_err)?;
+            Ok(
+                serde_json::to_value(TeamPreviewSignResult { url, expires_at })
+                    .unwrap_or(json!({})),
+            )
         }
         methods::TEAM_ROSTER_GET => {
             let roster = state
@@ -859,7 +880,11 @@ pub async fn dispatch(
             if !is_owner && !identity.is_admin() {
                 return Err(RpcError::permission_denied("team owner authority required"));
             }
-            if !state.store.is_team_member(&p.user_id).map_err(map_team_err)? {
+            if !state
+                .store
+                .is_team_member(&p.user_id)
+                .map_err(map_team_err)?
+            {
                 return Err(RpcError::not_found("target user is not a team member"));
             }
             let (token, expires_at) = state
@@ -884,12 +909,16 @@ async fn handle_turn_start(
         // ReadOnly permission is always allowed for editors/owners too.
     }
     if p.permission_profile.is_some() {
-        let _ = state.store.update_session_permission(&sess.session_id, perm);
-    }
-    if p.model.is_some() || p.effort.is_some() {
         let _ = state
             .store
-            .update_session_model(&sess.session_id, p.model.as_deref(), p.effort.as_deref());
+            .update_session_permission(&sess.session_id, perm);
+    }
+    if p.model.is_some() || p.effort.is_some() {
+        let _ = state.store.update_session_model(
+            &sess.session_id,
+            p.model.as_deref(),
+            p.effort.as_deref(),
+        );
     }
 
     let turn_id = format!("trn_{}", Uuid::now_v7().simple());
@@ -930,7 +959,13 @@ async fn handle_turn_start(
         .store
         .list_llm_routes(&sess.profile_id)
         .ok()
-        .and_then(|mut v| if v.is_empty() { None } else { Some(v.remove(0)) });
+        .and_then(|mut v| {
+            if v.is_empty() {
+                None
+            } else {
+                Some(v.remove(0))
+            }
+        });
     let mcp_connectors = state
         .store
         .list_mcp_connectors(&sess.profile_id)
@@ -1048,8 +1083,12 @@ async fn handle_turn_start(
                 TurnEvent::ApprovalRequested(approval) => {
                     let payload = serde_json::to_value(&approval).unwrap_or(json!({}));
                     st.hub.push_pending_approval(approval).await;
-                    st.hub
-                        .emit_session_event(&sid, Some(&tid), events::APPROVAL_REQUESTED, payload);
+                    st.hub.emit_session_event(
+                        &sid,
+                        Some(&tid),
+                        events::APPROVAL_REQUESTED,
+                        payload,
+                    );
                 }
                 TurnEvent::ApprovalAutoResolved { request_id, scope } => {
                     st.hub.emit_session_event(
@@ -1241,18 +1280,19 @@ async fn test_or_fetch_llm_models(
     identity: &AuthIdentity,
     p: ProfileLlmTestParams,
 ) -> ProfileLlmTestResult {
-    let saved = p
-        .id
-        .as_deref()
-        .and_then(|id| state.store.get_llm_route(id).ok().flatten())
-        .or_else(|| {
-            let pid = p.profile_id.as_deref().unwrap_or(&identity.user.id);
-            state
-                .store
-                .list_llm_routes(pid)
-                .ok()
-                .and_then(|mut v| if v.is_empty() { None } else { Some(v.remove(0)) })
-        });
+    let saved =
+        p.id.as_deref()
+            .and_then(|id| state.store.get_llm_route(id).ok().flatten())
+            .or_else(|| {
+                let pid = p.profile_id.as_deref().unwrap_or(&identity.user.id);
+                state.store.list_llm_routes(pid).ok().and_then(|mut v| {
+                    if v.is_empty() {
+                        None
+                    } else {
+                        Some(v.remove(0))
+                    }
+                })
+            });
 
     let base_url = p
         .base_url

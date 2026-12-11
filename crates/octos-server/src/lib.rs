@@ -4,6 +4,7 @@ pub mod admin;
 pub mod auth;
 pub mod backend;
 pub mod files;
+pub mod harness_backend;
 pub mod hub;
 pub mod mcp;
 pub mod rpc;
@@ -27,6 +28,7 @@ use uuid::Uuid;
 
 pub use auth::AuthIdentity;
 pub use backend::{DefaultTurnBackend, TurnBackend, TurnEvent, TurnHandle, TurnRequest};
+pub use harness_backend::HarnessTurnBackend;
 
 use crate::files::MAX_UPLOAD_BYTES;
 use crate::hub::{SessionHub, new_shared_hub};
@@ -130,7 +132,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             "/api/admin/users/{id}",
             patch(admin::patch_user).delete(admin::delete_user),
         )
-        .route("/api/admin/users/login-link", post(admin::create_login_link))
+        .route(
+            "/api/admin/users/login-link",
+            post(admin::create_login_link),
+        )
         .route(
             "/api/admin/profiles",
             get(admin::list_profiles).post(admin::create_profile),
@@ -339,7 +344,12 @@ mod tests {
             .unwrap();
         let (_inv, inv_tok) = state
             .store
-            .create_invitation(&alice_id, "bob@example.com", &ws.workspace_id, TeamSeat::Reviewer)
+            .create_invitation(
+                &alice_id,
+                "bob@example.com",
+                &ws.workspace_id,
+                TeamSeat::Reviewer,
+            )
             .unwrap();
 
         // Bob signs up and joins directly via POST /api/auth/invite
@@ -365,7 +375,10 @@ mod tests {
         )
         .await
         .unwrap();
-        let sid = opened["session"]["session_id"].as_str().unwrap().to_string();
+        let sid = opened["session"]["session_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
         let err = rpc::dispatch(
             &state,
             &bob_id,
@@ -374,7 +387,10 @@ mod tests {
         )
         .await
         .unwrap_err();
-        assert_eq!(err.code, octos_ui_protocol::rpc_error_codes::PERMISSION_DENIED);
+        assert_eq!(
+            err.code,
+            octos_ui_protocol::rpc_error_codes::PERMISSION_DENIED
+        );
     }
 
     #[tokio::test]
@@ -415,7 +431,10 @@ mod tests {
             .header("Upgrade", "websocket")
             .header("Sec-WebSocket-Version", "13")
             .header("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ==")
-            .header("Sec-WebSocket-Protocol", format!("octos.bearer, {admin_sess}"))
+            .header(
+                "Sec-WebSocket-Protocol",
+                format!("octos.bearer, {admin_sess}"),
+            )
             .body(())
             .unwrap();
 
@@ -432,7 +451,10 @@ mod tests {
         let msg = ws_stream.next().await.unwrap().unwrap();
         let val: Value = serde_json::from_str(msg.to_text().unwrap()).unwrap();
         assert_eq!(val["id"], "1");
-        assert_eq!(val["result"]["capabilities"]["protocol"], octos_ui_protocol::UI_PROTOCOL_V1);
+        assert_eq!(
+            val["result"]["capabilities"]["protocol"],
+            octos_ui_protocol::UI_PROTOCOL_V1
+        );
 
         // 2. Open session & run streaming turn
         let open_req = RpcRequest::new("2", methods::SESSION_OPEN, json!({}));
@@ -470,10 +492,14 @@ mod tests {
                 .unwrap()
                 .unwrap();
             let v: Value = serde_json::from_str(msg.to_text().unwrap()).unwrap();
-            if v.get("method").and_then(Value::as_str) == Some(octos_ui_protocol::events::MESSAGE_DELTA) {
+            if v.get("method").and_then(Value::as_str)
+                == Some(octos_ui_protocol::events::MESSAGE_DELTA)
+            {
                 saw_delta = true;
             }
-            if v.get("method").and_then(Value::as_str) == Some(octos_ui_protocol::events::TURN_COMPLETED) {
+            if v.get("method").and_then(Value::as_str)
+                == Some(octos_ui_protocol::events::TURN_COMPLETED)
+            {
                 saw_completed = true;
                 break;
             }
@@ -557,7 +583,10 @@ mod tests {
             .header("Upgrade", "websocket")
             .header("Sec-WebSocket-Version", "13")
             .header("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ==")
-            .header("Sec-WebSocket-Protocol", format!("octos.bearer, {dev_sess}"))
+            .header(
+                "Sec-WebSocket-Protocol",
+                format!("octos.bearer, {dev_sess}"),
+            )
             .body(())
             .unwrap();
         let (mut ws_stream, _) = tokio_tungstenite::connect_async(req).await.unwrap();

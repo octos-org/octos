@@ -11,12 +11,16 @@ name = "octos"
 path = "src/main.rs"
 
 [dependencies]
+async-trait = { workspace = true }
 clap = { workspace = true }
 dirs = { workspace = true }
 eyre = { workspace = true }
+octos-harness = { workspace = true }
+octos-llm = { workspace = true }
 octos-server = { workspace = true }
 octos-store = { workspace = true }
 octos-ui-protocol = { workspace = true }
+serde = { workspace = true }
 serde_json = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }

@@ -329,8 +329,12 @@ mod tests {
         let store = Store::open(dir.path()).unwrap();
 
         // Auth: users, sessions, one-time login links, admin token
-        let admin = store.create_user("admin@octos.local", "Admin", UserRole::Admin).unwrap();
-        let alice = store.create_user("alice@example.com", "Alice", UserRole::User).unwrap();
+        let admin = store
+            .create_user("admin@octos.local", "Admin", UserRole::Admin)
+            .unwrap();
+        let alice = store
+            .create_user("alice@example.com", "Alice", UserRole::User)
+            .unwrap();
         assert_eq!(store.list_users().unwrap().len(), 2);
 
         let (link_tok, _exp) = store.create_login_link(&alice.id, 3600).unwrap();
@@ -339,7 +343,9 @@ mod tests {
         // Single-use: second consume returns None
         assert_eq!(store.consume_login_link(&link_tok).unwrap(), None);
 
-        let sess_tok = store.create_auth_session(&alice.id, UserRole::User, false, 3600).unwrap();
+        let sess_tok = store
+            .create_auth_session(&alice.id, UserRole::User, false, 3600)
+            .unwrap();
         let auth_sess = store.get_auth_session(&sess_tok).unwrap().unwrap();
         assert_eq!(auth_sess.user_id, alice.id);
         store.revoke_auth_session(&sess_tok).unwrap();
@@ -355,22 +361,59 @@ mod tests {
             .unwrap();
         assert!(created);
         let m1 = store
-            .append_message(&sess.session_id, Some("t1"), "user", "hello", None, &[], &[], None)
+            .append_message(
+                &sess.session_id,
+                Some("t1"),
+                "user",
+                "hello",
+                None,
+                &[],
+                &[],
+                None,
+            )
             .unwrap();
         let m2 = store
-            .append_message(&sess.session_id, Some("t1"), "assistant", "world", Some("thinking"), &[], &[], None)
+            .append_message(
+                &sess.session_id,
+                Some("t1"),
+                "assistant",
+                "world",
+                Some("thinking"),
+                &[],
+                &[],
+                None,
+            )
             .unwrap();
         assert_eq!(m1.seq, 1);
         assert_eq!(m2.seq, 2);
 
-        let jsonl = std::fs::read_to_string(store.sessions_dir().join(format!("{}.jsonl", sess.session_id))).unwrap();
+        let jsonl = std::fs::read_to_string(
+            store
+                .sessions_dir()
+                .join(format!("{}.jsonl", sess.session_id)),
+        )
+        .unwrap();
         assert_eq!(jsonl.lines().count(), 2);
 
-        let forked = store.fork_session(&sess.session_id, &alice.id, Some(1), Some("Fork")).unwrap();
-        assert_eq!(store.list_messages_after(&forked.session_id, 0).unwrap().len(), 1);
+        let forked = store
+            .fork_session(&sess.session_id, &alice.id, Some(1), Some("Fork"))
+            .unwrap();
+        assert_eq!(
+            store
+                .list_messages_after(&forked.session_id, 0)
+                .unwrap()
+                .len(),
+            1
+        );
 
         store.rollback_session(&sess.session_id, 1).unwrap();
-        assert_eq!(store.list_messages_after(&sess.session_id, 0).unwrap().len(), 1);
+        assert_eq!(
+            store
+                .list_messages_after(&sess.session_id, 0)
+                .unwrap()
+                .len(),
+            1
+        );
 
         // MCP connector persistence
         let conn = store
@@ -395,7 +438,12 @@ mod tests {
             .create_team_workspace(&admin.id, "Core Repo", None)
             .unwrap();
         let (inv, inv_tok) = store
-            .create_invitation(&admin.id, "alice@example.com", &ws.workspace_id, TeamSeat::Editor)
+            .create_invitation(
+                &admin.id,
+                "alice@example.com",
+                &ws.workspace_id,
+                TeamSeat::Editor,
+            )
             .unwrap();
         assert_eq!(inv.status, "pending");
 
@@ -403,7 +451,9 @@ mod tests {
             user_id: &alice.id,
             created_ms: alice.created_at.timestamp_millis(),
         };
-        store.accept_invitation(&inv_tok, actor, &alice.email).unwrap();
+        store
+            .accept_invitation(&inv_tok, actor, &alice.email)
+            .unwrap();
         let grant = store
             .effective_grant_for_user(actor, &ws.workspace_id)
             .unwrap()
@@ -411,11 +461,23 @@ mod tests {
         assert_eq!(grant.seat, TeamSeat::Editor);
 
         // Conditional write conflict check
-        let conflict = store.set_member_seat(&admin.id, &alice.id, &ws.workspace_id, TeamSeat::Reviewer, Some(999));
+        let conflict = store.set_member_seat(
+            &admin.id,
+            &alice.id,
+            &ws.workspace_id,
+            TeamSeat::Reviewer,
+            Some(999),
+        );
         assert!(matches!(conflict, Err(TeamError::Conflict(_))));
 
         store
-            .set_member_seat(&admin.id, &alice.id, &ws.workspace_id, TeamSeat::Reviewer, Some(grant.grant_revision))
+            .set_member_seat(
+                &admin.id,
+                &alice.id,
+                &ws.workspace_id,
+                TeamSeat::Reviewer,
+                Some(grant.grant_revision),
+            )
             .unwrap();
         let grant2 = store
             .effective_grant_for_user(actor, &ws.workspace_id)
@@ -425,6 +487,11 @@ mod tests {
 
         // Removing member revokes access
         store.remove_member(&admin.id, &alice.id, None).unwrap();
-        assert!(store.effective_grant_for_user(actor, &ws.workspace_id).unwrap().is_none());
+        assert!(
+            store
+                .effective_grant_for_user(actor, &ws.workspace_id)
+                .unwrap()
+                .is_none()
+        );
     }
 }

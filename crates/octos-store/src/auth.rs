@@ -224,7 +224,13 @@ impl Store {
                     let is_admin_tok: i32 = r.get(2)?;
                     let created_ms: i64 = r.get(3)?;
                     let expires_ms: i64 = r.get(4)?;
-                    Ok((r.get::<_, String>(0)?, role_str, is_admin_tok != 0, created_ms, expires_ms))
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        role_str,
+                        is_admin_tok != 0,
+                        created_ms,
+                        expires_ms,
+                    ))
                 },
             )
             .optional()?;

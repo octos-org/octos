@@ -311,7 +311,10 @@ impl Store {
         let Some(existing) = self.get_mcp_connector(id)? else {
             return Ok(None);
         };
-        let new_name = name.map(str::trim).filter(|s| !s.is_empty()).unwrap_or(&existing.name);
+        let new_name = name
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&existing.name);
         let new_transport = transport.unwrap_or(&existing.transport);
         let new_enabled = enabled.unwrap_or(existing.enabled);
         let transport_json = serde_json::to_string(new_transport)?;

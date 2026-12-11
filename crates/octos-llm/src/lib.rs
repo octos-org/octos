@@ -1,104 +1,215 @@
-//! LLM provider abstraction for octos.
-//!
-//! This crate provides a unified interface for interacting with LLM providers:
-//! - Anthropic (Claude)
-//! - OpenAI (GPT-4)
-//! - Google Gemini
-//! - Ollama (local models)
+mod http;
+mod wire;
 
-pub mod adaptive;
-mod call_policy;
-mod config;
-pub mod content_classifier;
-pub mod context;
-mod context_override;
-pub mod credential_pool;
-pub mod discovery;
-pub mod embedding;
-mod failover;
-pub mod lane;
-mod local_context_probe;
-pub mod local_discovery;
-pub mod pricing;
-mod provider;
-pub mod responsiveness;
-mod retry;
-pub mod router;
-pub mod sse;
-mod swappable;
-pub mod tool_media;
-mod types;
-pub mod vision;
+use futures::stream::BoxStream;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::ops::AddAssign;
 
-mod cache_manifest;
-pub mod error;
-pub mod host;
-pub mod middleware;
+pub use http::HttpProvider;
 
-pub mod anthropic;
-pub mod gemini;
-#[cfg(feature = "oasp")]
-pub mod oasp;
-pub mod ominix;
-pub mod openai;
-#[cfg(feature = "responses")]
-pub mod openai_responses;
-pub mod openrouter;
-pub mod registry;
-pub mod vertex_auth;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Protocol {
+    OpenAi,
+    Anthropic,
+    Gemini,
+}
 
-pub use adaptive::{
-    AdaptiveConfig, AdaptiveMode, AdaptiveRouter, AdaptiveStatus, AutoEscalationCallback,
-    AutoEscalationConfig, AutoEscalationDecision, AutoEscalationEvent, BaselineEntry,
-    FailoverEvent, MetricsSnapshot, ModelCatalogEntry, ModelType, QosAttemptEvent, QosAttemptKind,
-    QosCatalog, QosHistoryRecorder, RouterContext, SharedMetrics, SharedPolicy,
-    SharedProviderMetrics, StatusCallback, current_router_context, derive_cold_start_catalog,
-    subscribe_failover_events, with_router_context,
-};
-pub use cache_manifest::{
-    SharedToolSpecs, ToolSpecCacheArtifacts, ToolSpecCacheSegment, cached_tool_spec_artifacts,
-    canonical_object_keys, register_tool_spec_cache,
-};
-pub use call_policy::{LlmCallPolicy, current_llm_call_policy, with_llm_call_policy};
-pub use config::{
-    CacheRetention, ChatConfig, PromptCacheContext, ReasoningEffort, ResponseFormat,
-    SemanticCheckpointHint, ToolChoice,
-};
-pub use content_classifier::{
-    ClassificationDecision, ContentClassifier, HarnessRoutingDecisionPayload, ModelTier,
-    RoutingConfig,
-};
-pub use context_override::ContextWindowOverride;
-pub use credential_pool::{
-    CREDENTIAL_POOL_SCHEMA_VERSION, Credential, CredentialPool, CredentialRotationEvent,
-    CredentialState, DEFAULT_COOLDOWN_US, DEFAULT_CREDENTIAL_POOL_DB_FILENAME, ErrorId,
-    InMemoryRotationEventSink, NullOAuthRefresher, NullRotationEventSink, OAuthRefresher,
-    PersistentCredentialPool, PersistentCredentialPoolOptions, RotationEventSink, RotationStrategy,
-    rotation_reason,
-};
-pub use embedding::{EmbedQueueFull, EmbeddingPriority, EmbeddingProvider, OpenAIEmbedder};
-pub use error::{LlmError, LlmErrorKind, StreamError};
-pub use failover::ProviderChain;
-pub use lane::{
-    LANE_CONTEXT, Lane, LaneContext, LaneRoutingConfig, current_lane_context,
-    default_lane_candidates, resolve_lane_for_topic, topic_prefix, with_lane_context,
-};
-pub use local_context_probe::LocalContextProbe;
-pub use middleware::MiddlewareStack;
-#[cfg(feature = "oasp")]
-pub use oasp::OaspProvider;
-pub use ominix::{OminixClient, PlatformModels};
-pub use provider::{
-    ApiStyle, DEFAULT_EMBEDDING_CONNECT_TIMEOUT_SECS, DEFAULT_EMBEDDING_TIMEOUT_SECS,
-    DEFAULT_LLM_CONNECT_TIMEOUT_SECS, DEFAULT_LLM_TIMEOUT_SECS, LaneFailure, LlmProvider,
-    OperationalStage, attribute_lane_failures, build_http_client, lane_failure_summary, lane_label,
-    operational_error_message, transport_error_message,
-};
-pub use responsiveness::ResponsivenessObserver;
-pub use retry::{RetryConfig, RetryProvider};
-pub use router::{ProviderRouter, SubProviderMeta};
-pub use swappable::SwappableProvider;
-pub use types::{
-    CacheLane, ChatResponse, ChatStream, ProviderMetadata, SemanticCheckpointReport, StopReason,
-    StreamEvent, ThinkTagStreamSplitter, TokenUsage, ToolSpec, strip_think_tags,
-};
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Effort {
+    #[serde(alias = "none")]
+    Off,
+    Low,
+    Medium,
+    High,
+    Max,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct Options {
+    pub max_output_tokens: u32,
+    pub temperature: Option<f64>,
+    pub top_p: Option<f64>,
+    pub top_k: Option<u32>,
+    pub effort: Option<Effort>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Role {
+    User,
+    Assistant,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Message {
+    pub role: Role,
+    pub blocks: Vec<Block>,
+}
+
+impl Message {
+    pub fn text(role: Role, text: impl Into<String>) -> Self {
+        Self {
+            role,
+            blocks: vec![Block::Text { text: text.into() }],
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum Block {
+    Text {
+        text: String,
+    },
+    Image {
+        media_type: String,
+        data: String,
+    },
+    Reasoning {
+        text: String,
+        signature: Option<String>,
+    },
+    RedactedReasoning {
+        data: String,
+    },
+    ToolCall(ToolCall),
+    ToolResult {
+        id: String,
+        name: String,
+        content: Vec<Block>,
+        is_error: bool,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ToolCall {
+    pub id: String,
+    pub name: String,
+    pub arguments: Value,
+    #[serde(default)]
+    pub signature: Option<String>,
+    #[serde(default)]
+    pub invalid_arguments: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ToolSpec {
+    pub name: String,
+    pub description: String,
+    pub parameters: Value,
+}
+
+#[derive(Debug, Clone)]
+pub struct Request {
+    pub system: String,
+    pub messages: Vec<Message>,
+    pub tools: Vec<ToolSpec>,
+    pub options: Options,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Usage {
+    /// Fresh input tokens, excluding cache hits.
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cache_read_tokens: u64,
+}
+
+impl AddAssign for Usage {
+    fn add_assign(&mut self, rhs: Self) {
+        self.input_tokens = self.input_tokens.saturating_add(rhs.input_tokens);
+        self.output_tokens = self.output_tokens.saturating_add(rhs.output_tokens);
+        self.cache_read_tokens = self.cache_read_tokens.saturating_add(rhs.cache_read_tokens);
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StopReason {
+    EndTurn,
+    ToolUse,
+    MaxTokens,
+    Refused,
+}
+
+#[derive(Debug)]
+pub enum Event {
+    TextDelta(String),
+    ReasoningDelta(String),
+    ToolCall(ToolCall),
+    /// Cumulative usage reported so far for this attempt.
+    Usage(Usage),
+    /// Restart the model draft after a transport failure.
+    Reset,
+    /// Complete assistant blocks in provider order for use in the next request.
+    Done {
+        reason: StopReason,
+        blocks: Vec<Block>,
+    },
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error("provider returned HTTP {status}: {message}")]
+    Http { status: u16, message: String },
+    #[error("provider stream interrupted: {0}")]
+    Interrupted(String),
+    #[error("provider protocol error: {0}")]
+    Protocol(String),
+}
+
+impl Error {
+    pub fn rejects_images(&self) -> bool {
+        let message = match self {
+            Self::Http {
+                status: 400 | 413 | 422,
+                message,
+            }
+            | Self::Protocol(message) => message,
+            _ => return false,
+        };
+        let message = message.to_ascii_lowercase();
+        message.contains("multimodal")
+            || message.contains("vision")
+            || (message.contains("image")
+                && [
+                    "at most",
+                    "too many",
+                    "unsupported",
+                    "limit",
+                    "not support",
+                    "invalid",
+                    "too large",
+                ]
+                .iter()
+                .any(|term| message.contains(term)))
+    }
+
+    pub fn context_overflow(&self) -> bool {
+        let message = match self {
+            Self::Http {
+                status: 400 | 413 | 422,
+                message,
+            }
+            | Self::Protocol(message) => message,
+            _ => return false,
+        };
+        let message = message.to_ascii_lowercase();
+        [
+            "context_length_exceeded",
+            "context window",
+            "context length",
+            "maximum context",
+            "prompt is too long",
+            "input is too long",
+        ]
+        .iter()
+        .any(|term| message.contains(term))
+    }
+}
+
+pub trait LlmProvider: Send + Sync {
+    fn stream(&self, request: Request) -> BoxStream<'static, Result<Event, Error>>;
+}

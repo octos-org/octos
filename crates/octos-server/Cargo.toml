@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "Thin Axum HTTP + OUP WebSocket server with minimal multi-user auth, team workspaces, and pluggable TurnBackend"
+description = "Thin Axum HTTP + OUP WebSocket server with minimal multi-user auth, team workspaces, and octos-harness TurnBackend"
 
 [dependencies]
 async-trait = { workspace = true }
@@ -14,6 +14,8 @@ chrono = { workspace = true }
 dirs = { workspace = true }
 eyre = { workspace = true }
 futures = { workspace = true }
+octos-harness = { workspace = true }
+octos-llm = { workspace = true }
 octos-store = { workspace = true }
 octos-ui-protocol = { workspace = true }
 reqwest = { workspace = true }
@@ -22,6 +24,7 @@ serde_json = { workspace = true }
 sha2 = { workspace = true }
 subtle = { workspace = true }
 tokio = { workspace = true }
+tokio-util = { workspace = true }
 tower = { workspace = true }
 tower-http = { workspace = true }
 tracing = { workspace = true }

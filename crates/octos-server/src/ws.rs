@@ -3,8 +3,8 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::State;
+use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::http::HeaderMap;
 use axum::http::header::SEC_WEBSOCKET_PROTOCOL;
 use axum::response::Response;
@@ -68,13 +68,11 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>, identity: AuthId
                 ev = event_rx.recv() => {
                     match ev {
                         Ok(be) => {
-                            if subs_for_events.read().await.contains(&be.session_id) {
-                                if let Ok(text) = to_compact_json(&be.notification) {
-                                    if out_for_events.send(text).await.is_err() {
+                            if subs_for_events.read().await.contains(&be.session_id)
+                                && let Ok(text) = to_compact_json(&be.notification)
+                                    && out_for_events.send(text).await.is_err() {
                                         break;
                                     }
-                                }
-                            }
                         }
                         Err(broadcast::error::RecvError::Lagged(skipped)) => {
                             let notif = RpcNotification::new(
@@ -129,10 +127,10 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>, identity: AuthId
         };
 
         // Track session subscriptions when the client opens, hydrates, or starts turns on a session.
-        if let Some(sid) = req.params.get("session_id").and_then(|v| v.as_str()) {
-            if !sid.is_empty() {
-                subscribed_sessions.write().await.insert(sid.to_string());
-            }
+        if let Some(sid) = req.params.get("session_id").and_then(|v| v.as_str())
+            && !sid.is_empty()
+        {
+            subscribed_sessions.write().await.insert(sid.to_string());
         }
 
         let state_cl = state.clone();
@@ -141,20 +139,21 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>, identity: AuthId
         let subs_cl = subscribed_sessions.clone();
 
         tokio::spawn(async move {
-            let reply_text = match crate::rpc::dispatch(&state_cl, &id_cl, &req.method, req.params).await {
-                Ok(result) => {
-                    // Auto-subscribe if session/open or session/fork created a new session.
-                    if let Some(sid) = result
-                        .get("session")
-                        .and_then(|s| s.get("session_id"))
-                        .and_then(|v| v.as_str())
-                    {
-                        subs_cl.write().await.insert(sid.to_string());
+            let reply_text =
+                match crate::rpc::dispatch(&state_cl, &id_cl, &req.method, req.params).await {
+                    Ok(result) => {
+                        // Auto-subscribe if session/open or session/fork created a new session.
+                        if let Some(sid) = result
+                            .get("session")
+                            .and_then(|s| s.get("session_id"))
+                            .and_then(|v| v.as_str())
+                        {
+                            subs_cl.write().await.insert(sid.to_string());
+                        }
+                        to_compact_json(&RpcResponse::new(req.id, result)).ok()
                     }
-                    to_compact_json(&RpcResponse::new(req.id, result)).ok()
-                }
-                Err(err) => to_compact_json(&RpcErrorResponse::new(Some(req.id), err)).ok(),
-            };
+                    Err(err) => to_compact_json(&RpcErrorResponse::new(Some(req.id), err)).ok(),
+                };
             if let Some(raw) = reply_text {
                 let _ = out_cl.send(raw).await;
             }
