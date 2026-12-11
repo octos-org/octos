@@ -88,6 +88,9 @@ impl Agent {
         let visible_tool_results = self.cached_tool_result_visibility(messages);
         match manager.prepare_prompt(request, messages) {
             Ok(report) => {
+                if report.compaction_performed {
+                    self.llm.drop_context_anchors();
+                }
                 if report.prompt_replaced || report.compaction_performed {
                     info!(
                         phase = phase.as_str(),

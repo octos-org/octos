@@ -2685,6 +2685,23 @@ impl LlmProvider for AdaptiveRouter {
             .any(|slot| slot.provider.supports_semantic_checkpoint_hints())
     }
 
+    fn hint_context_prefetch(&self) {
+        self.slots[self.served_or_last_slot()]
+            .provider
+            .hint_context_prefetch();
+    }
+
+    fn drop_context_anchors(&self) {
+        for slot in &self.slots {
+            slot.provider.drop_context_anchors();
+        }
+    }
+
+    #[cfg(feature = "oasp")]
+    fn oasp_session(&self) -> Option<crate::oasp::OaspSessionHandle> {
+        self.slots[self.identity_slot()].provider.oasp_session()
+    }
+
     fn export_metrics(&self) -> Option<serde_json::Value> {
         serde_json::to_value(self.export_model_catalog()).ok()
     }

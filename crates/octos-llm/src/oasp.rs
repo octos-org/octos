@@ -14,21 +14,26 @@ use async_trait::async_trait;
 use eyre::Result;
 use futures::StreamExt;
 use oasp_sdk::{
-    CachePolicy, ClientInfo, CtxHintParams, CtxHintState, DEFAULT_PROFILES, GenerationParams,
-    HelloParams, OaspClient, OaspEndpoint, OaspError, OaspErrorCode, ReasoningEffort as OaspEffort,
-    Schedule, TaskEvent, TaskSubmitParams, TelemetryConfig, WorkloadClass,
+    Acl, CachePolicy, CtxHintParams, CtxHintState, GenerationParams, KvTier, OaspClient,
+    OaspEndpoint, OaspError, OaspErrorCode, ReasoningEffort as OaspEffort, TaskEvent,
+    TaskSubmitParams, WorkloadClass,
 };
 use octos_core::{Message, MessageRole, ToolCall};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::path::Path;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::{Duration, Instant};
 use tokio::sync::Mutex;
 
 mod prefix;
+mod session;
 use prefix::PrefixKey;
+use session::{OaspCancelGuard, OaspConnector, next_idempotency_key};
+pub use session::{
+    OaspSessionHandle, OaspTaskScope, current_oasp_task_scope, with_oasp_task_scope,
+};
 
 use crate::config::{CacheRetention, ChatConfig, ReasoningEffort, ResponseFormat, ToolChoice};
 use crate::error::{LlmError, LlmErrorKind};
@@ -48,124 +53,9 @@ const OASP_CODE_CONTEXT_WINDOW_EXCEEDED: i32 = -32022;
 const OASP_CODE_CONSTRAINT_INVALID: i32 = -32031;
 const OASP_CODE_PREEMPTED_UNRECOVERABLE: i32 = -32040;
 
-fn next_idempotency_key() -> String {
-    static BOOT_MS: OnceLock<u128> = OnceLock::new();
-    static SEQ: AtomicU64 = AtomicU64::new(1);
-    let boot = *BOOT_MS.get_or_init(|| {
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_millis())
-            .unwrap_or(0)
-    });
-    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
-    format!("octos-{}-{boot}-{seq}", std::process::id())
-}
-
-/// RAII guard that sends `task.cancel` when an in-flight OASP task is dropped
-/// before reaching a terminal event (turn cancel, Ctrl+C, steering, timeout).
-struct OaspCancelGuard {
-    client: OaspClient,
-    task_id: String,
-    reason: &'static str,
-    armed: bool,
-}
-
-impl OaspCancelGuard {
-    fn new(client: OaspClient, task_id: String, reason: &'static str) -> Self {
-        Self {
-            client,
-            task_id,
-            reason,
-            armed: true,
-        }
-    }
-
-    fn update_client(&mut self, client: OaspClient) {
-        self.client = client;
-    }
-
-    fn disarm(&mut self) {
-        self.armed = false;
-    }
-}
-
-impl Drop for OaspCancelGuard {
-    fn drop(&mut self) {
-        if !self.armed {
-            return;
-        }
-        self.armed = false;
-        if self.client.is_closed() || self.task_id.is_empty() {
-            return;
-        }
-        let client = self.client.clone();
-        let task_id = self.task_id.clone();
-        let reason = self.reason;
-        if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            handle.spawn(async move {
-                if let Err(err) = client.task_cancel(&task_id, Some(reason)).await {
-                    tracing::debug!(task_id = %task_id, reason, error = %err, "OASP task.cancel failed");
-                }
-            });
-        }
-    }
-}
-
-/// Shared connection state enabling both `OaspProvider` and spawned stream tasks
-/// to reconnect and coalesce handshakes over one persistent `OaspClient`.
-#[derive(Clone)]
-struct OaspConnector {
-    endpoint: OaspEndpoint,
-    model: Arc<str>,
-    rpc_timeout: Duration,
-    client: Arc<Mutex<Option<OaspClient>>>,
-    discovered_context_window: Arc<AtomicU32>,
-}
-
-impl OaspConnector {
-    async fn client(&self) -> std::result::Result<OaspClient, OaspError> {
-        let mut guard = self.client.lock().await;
-        if let Some(existing) = guard.as_ref()
-            && !existing.is_closed()
-        {
-            return Ok(existing.clone());
-        }
-        let hello = HelloParams {
-            protocol: oasp_sdk::OASP_PROTOCOL_VERSION.to_string(),
-            client: Some(ClientInfo {
-                name: "octos-llm".to_string(),
-                version: env!("CARGO_PKG_VERSION").to_string(),
-            }),
-            profiles: DEFAULT_PROFILES.iter().map(|s| (*s).to_string()).collect(),
-            binary_transports: Vec::new(),
-            telemetry: Some(TelemetryConfig {
-                engine_state_interval_ms: Some(0),
-                kv_residency_push: None,
-            }),
-        };
-        let connected =
-            OaspClient::connect_with_timeout(self.endpoint.clone(), hello, self.rpc_timeout)
-                .await?;
-        if let Some(win) = connected
-            .hello()
-            .models
-            .iter()
-            .find(|m| m.id == self.model.as_ref())
-            .or_else(|| connected.hello().models.first())
-            .and_then(|m| m.context_window)
-            && win > 0
-        {
-            self.discovered_context_window
-                .store(win.min(u64::from(u32::MAX)) as u32, Ordering::Relaxed);
-        }
-        *guard = Some(connected.clone());
-        Ok(connected)
-    }
-}
-
 #[derive(Clone, Debug)]
-struct ContinuationAnchor {
-    ctx_id: String,
+pub(super) struct ContinuationAnchor {
+    pub(super) ctx_id: String,
     engine_epoch_id: String,
     touched: Instant,
 }
@@ -174,6 +64,7 @@ struct ContinuationAnchor {
 struct PendingContinuation {
     client: OaspClient,
     store: Arc<Mutex<HashMap<PrefixKey, ContinuationAnchor>>>,
+    latest_ctx_id: Arc<std::sync::Mutex<Option<String>>>,
     engine_epoch_id: String,
     prefix_key_before_assistant: PrefixKey,
 }
@@ -219,6 +110,8 @@ impl PendingContinuation {
                 },
             );
         }
+        *self.latest_ctx_id.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some(output_ctx_id.to_string());
         // Zero-RTT KV residency hint: when the turn ended with tool calls, tell
         // the OASP engine this context will be resumed after tool execution.
         if !tool_calls.is_empty() {
@@ -235,7 +128,9 @@ pub struct OaspProvider {
     provider_label: String,
     default_class: WorkloadClass,
     default_priority: Option<u8>,
+    default_acl: Option<Acl>,
     continuations: Arc<Mutex<HashMap<PrefixKey, ContinuationAnchor>>>,
+    latest_ctx_id: Arc<std::sync::Mutex<Option<String>>>,
 }
 
 impl OaspProvider {
@@ -254,7 +149,9 @@ impl OaspProvider {
             provider_label: "oasp".to_string(),
             default_class: WorkloadClass::Agent,
             default_priority: None,
+            default_acl: None,
             continuations: Arc::new(Mutex::new(HashMap::new())),
+            latest_ctx_id: Arc::new(std::sync::Mutex::new(None)),
         }
     }
 
@@ -282,6 +179,33 @@ impl OaspProvider {
         self.default_class = class;
         self.default_priority = priority;
         self
+    }
+
+    pub fn with_principal(
+        mut self,
+        principal: impl Into<String>,
+        max_priority: Option<u8>,
+    ) -> Self {
+        self.connector.endpoint = self
+            .connector
+            .endpoint
+            .with_principal(principal, max_priority);
+        self
+    }
+
+    pub fn with_default_acl(mut self, acl: Acl) -> Self {
+        self.default_acl = Some(acl);
+        self
+    }
+
+    pub fn session_handle(&self) -> OaspSessionHandle {
+        OaspSessionHandle {
+            connector: self.connector.clone(),
+            model: Arc::clone(&self.connector.model),
+            continuations: Arc::clone(&self.continuations),
+            latest_ctx_id: Arc::clone(&self.latest_ctx_id),
+            default_acl: self.default_acl.clone(),
+        }
     }
 
     pub fn endpoint(&self) -> &OaspEndpoint {
@@ -443,6 +367,7 @@ impl OaspProvider {
             }
         }
 
+        let scope = current_oasp_task_scope();
         let scope_root = config.media_scope_root.as_deref();
         let (ctx_id, delta_items, matched_key) = if let Some((cid, split, key)) = matched_ctx {
             let start_orig_idx = non_system[split].0;
@@ -454,12 +379,27 @@ impl OaspProvider {
                 "OASP incremental continuation active"
             );
             (Some(cid), items, Some(key))
+        } else if allow_continuation
+            && let Some(scoped_ctx) = scope.as_ref().and_then(|s| s.ctx_id.as_ref())
+        {
+            let skip = scope.as_ref().map_or(0, |s| s.skip_prefix_messages);
+            let start_orig_idx = non_system
+                .get(skip)
+                .map_or(messages.len(), |(orig_idx, _)| *orig_idx);
+            let items = build_oasp_input_items(messages, start_orig_idx, scope_root);
+            (Some(scoped_ctx.clone()), items, None)
         } else {
             let items = build_oasp_input_items(messages, 0, scope_root);
             (None, items, None)
         };
 
-        let cache_write = config.cache_retention != CacheRetention::None;
+        let schedule = session::resolve_schedule(
+            config.schedule.as_ref(),
+            scope.as_ref(),
+            self.default_class,
+            self.default_priority,
+        );
+        let cache_write = session::should_write_cache(config, schedule.class);
         let semantic_boundaries = config
             .prompt_cache_context
             .as_ref()
@@ -499,26 +439,26 @@ impl OaspProvider {
             ctx_id,
             instructions,
             delta: Some(Value::Array(delta_items)),
-            group_id: None,
-            schedule: Some(Schedule {
-                class: Some(self.default_class),
-                priority: self.default_priority,
-                ..Default::default()
-            }),
+            group_id: scope.as_ref().and_then(|s| s.group_id.clone()),
+            schedule: Some(schedule),
             cache: Some(CachePolicy {
                 read: Some(cache_write),
                 write: Some(cache_write),
-                pin_ttl_ms: None,
-                on_complete: None,
+                pin_ttl_ms: scope.as_ref().and_then(|s| s.pin_ttl_ms),
+                on_complete: scope.as_ref().and_then(|s| s.on_complete),
                 semantic_boundaries,
             }),
             generation: Some(generation),
-            acl: None,
+            acl: scope
+                .as_ref()
+                .and_then(|s| s.acl.clone())
+                .or_else(|| self.default_acl.clone()),
         };
 
         let pending = PendingContinuation {
             client: client.clone(),
             store: Arc::clone(&self.continuations),
+            latest_ctx_id: Arc::clone(&self.latest_ctx_id),
             engine_epoch_id: epoch,
             prefix_key_before_assistant: prefix_keys.pop().unwrap(),
         };
@@ -549,7 +489,7 @@ impl OaspProvider {
             .await;
         match self.submit_and_finalize(&client, params.clone()).await {
             Ok(handle) => Ok((handle, pending, client)),
-            Err(err) if err.is_context_not_found() && matched_key.is_some() => {
+            Err(err) if err.is_context_not_found() && params.ctx_id.is_some() => {
                 if let Some(key) = matched_key {
                     self.continuations.lock().await.remove(&key);
                 }
@@ -828,6 +768,19 @@ impl LlmProvider for OaspProvider {
 
     fn supports_semantic_checkpoint_hints(&self) -> bool {
         true
+    }
+
+    fn hint_context_prefetch(&self) {
+        self.session_handle()
+            .spawn_hint_latest(CtxHintState::Prefetch, Some(0), Some(KvTier::L1));
+    }
+
+    fn drop_context_anchors(&self) {
+        self.session_handle().spawn_drop_all_anchors_cascade();
+    }
+
+    fn oasp_session(&self) -> Option<OaspSessionHandle> {
+        Some(self.session_handle())
     }
 
     fn api_style(&self) -> Option<ApiStyle> {

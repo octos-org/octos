@@ -106,6 +106,104 @@ pub struct ChatConfig {
     /// pipelines, history replay) keeps the leaf-only guard.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub media_scope_root: Option<std::path::PathBuf>,
+    /// Optional provider-neutral workload class and deadline hints. Consumed
+    /// by schedulable runtimes (such as OASP) and ignored by providers without
+    /// request-level scheduling so existing wire bodies remain byte-identical.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schedule: Option<CallSchedule>,
+}
+
+/// Provider-neutral workload priority band for schedulable inference runtimes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkloadClassHint {
+    Interactive,
+    Control,
+    Agent,
+    Batch,
+    Background,
+}
+
+/// Action a schedulable runtime should take when a request misses its deadline.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CallDeadlinePolicy {
+    #[default]
+    BestEffort,
+    DropIfMissed,
+    AbortIfMissed,
+}
+
+/// Optional per-request scheduling and deadline hints on [`ChatConfig`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CallSchedule {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub class: Option<WorkloadClassHint>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub priority: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ttft_deadline_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completion_deadline_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deadline_policy: Option<CallDeadlinePolicy>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preemptible: Option<bool>,
+}
+
+impl CallSchedule {
+    fn for_class(class: WorkloadClassHint, preemptible: bool) -> Self {
+        Self {
+            class: Some(class),
+            preemptible: Some(preemptible),
+            ..Self::default()
+        }
+    }
+
+    pub fn interactive() -> Self {
+        Self::for_class(WorkloadClassHint::Interactive, false)
+    }
+
+    pub fn control() -> Self {
+        Self::for_class(WorkloadClassHint::Control, false)
+    }
+
+    pub fn agent() -> Self {
+        Self::for_class(WorkloadClassHint::Agent, false)
+    }
+
+    pub fn batch() -> Self {
+        Self::for_class(WorkloadClassHint::Batch, true)
+    }
+
+    pub fn background() -> Self {
+        Self::for_class(WorkloadClassHint::Background, true)
+    }
+
+    pub fn with_priority(mut self, priority: u8) -> Self {
+        self.priority = Some(priority);
+        self
+    }
+
+    pub fn with_ttft_deadline_ms(mut self, ms: u64) -> Self {
+        self.ttft_deadline_ms = Some(ms);
+        self
+    }
+
+    pub fn with_completion_deadline_ms(mut self, ms: u64) -> Self {
+        self.completion_deadline_ms = Some(ms);
+        self
+    }
+
+    pub fn with_deadline_policy(mut self, policy: CallDeadlinePolicy) -> Self {
+        self.deadline_policy = Some(policy);
+        self
+    }
+
+    pub fn with_preemptible(mut self, preemptible: bool) -> Self {
+        self.preemptible = Some(preemptible);
+        self
+    }
 }
 
 /// Prompt-cache retention for a single request. See
@@ -184,6 +282,7 @@ impl Default for ChatConfig {
             cache_retention: CacheRetention::Default,
             prompt_cache_context: None,
             media_scope_root: None,
+            schedule: None,
         }
     }
 }

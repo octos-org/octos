@@ -499,6 +499,23 @@ impl LlmProvider for ProviderRouter {
             .is_ok_and(|provider| provider.supports_semantic_checkpoint_hints())
     }
 
+    fn hint_context_prefetch(&self) {
+        if let Ok(p) = self.active_provider() {
+            p.hint_context_prefetch();
+        }
+    }
+
+    fn drop_context_anchors(&self) {
+        if let Ok(p) = self.active_provider() {
+            p.drop_context_anchors();
+        }
+    }
+
+    #[cfg(feature = "oasp")]
+    fn oasp_session(&self) -> Option<crate::oasp::OaspSessionHandle> {
+        self.active_provider().ok().and_then(|p| p.oasp_session())
+    }
+
     fn report_late_failure(&self) {
         if let Ok(p) = self.active_provider() {
             p.report_late_failure();

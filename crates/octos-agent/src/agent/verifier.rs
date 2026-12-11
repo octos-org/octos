@@ -494,6 +494,7 @@ fn verifier_chat_config() -> ChatConfig {
         // block carries the rolling TurnLedger, which differs every round —
         // a cache write here is never read back.
         cache_retention: octos_llm::CacheRetention::None,
+        schedule: Some(octos_llm::CallSchedule::control()),
         ..Default::default()
     }
 }

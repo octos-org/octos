@@ -4740,6 +4740,7 @@ objective is fully met, or `NOT_DONE: <short reason>` otherwise."
         cache_retention: octos_llm::CacheRetention::None,
         prompt_cache_context: None,
         media_scope_root: None,
+        schedule: Some(octos_llm::CallSchedule::control()),
     };
     let messages = vec![octos_core::Message::user(prompt)];
     match provider.chat(&messages, &[], &config).await {

@@ -135,6 +135,18 @@ impl Agent {
         let mut retry_spend: Option<f64> = None;
 
         let fail_fast = octos_llm::current_llm_call_policy() == LlmCallPolicy::FailFast;
+        if fail_fast && provider_config.schedule.is_none() {
+            let deadline_ms = self
+                .config
+                .voice_overall_deadline
+                .as_millis()
+                .min(u128::from(u64::MAX)) as u64;
+            provider_config.schedule = Some(
+                octos_llm::CallSchedule::interactive()
+                    .with_completion_deadline_ms(deadline_ms)
+                    .with_deadline_policy(octos_llm::CallDeadlinePolicy::AbortIfMissed),
+            );
+        }
         let retry_max = if fail_fast { 0 } else { Self::LLM_RETRY_MAX };
 
         // #1712: after a truncated tool call (the turn hit the output cap

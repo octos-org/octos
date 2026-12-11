@@ -210,6 +210,21 @@ pub trait LlmProvider: Send + Sync {
     /// Used by the adaptive router to update throughput scoring.
     fn report_stream_metrics(&self, _output_tokens: u32, _stream_duration_us: u64) {}
 
+    /// Best-effort hint that the current conversation's KV prefix is about to
+    /// be resumed (e.g. after a tool batch finishes). No-op on stateless APIs.
+    fn hint_context_prefetch(&self) {}
+
+    /// Release any server-side KV continuation anchors tracked by this provider
+    /// (e.g. after compaction replaces the prefix or when a session closes).
+    fn drop_context_anchors(&self) {}
+
+    /// Optional OASP session handle for stateful context-tree (`ctx.*`),
+    /// task reprioritization, and correlated group operations.
+    #[cfg(feature = "oasp")]
+    fn oasp_session(&self) -> Option<crate::oasp::OaspSessionHandle> {
+        None
+    }
+
     /// Wire protocol this provider speaks, rendered into lane-attributed
     /// transport errors and failover summaries (`api_style=…`). `None` for
     /// opaque third-party implementations; transparent wrappers delegate to
@@ -673,6 +688,18 @@ macro_rules! delegate_llm_method {
     ($self:ident => $inner:expr; supports_semantic_checkpoint_hints) => {
         fn supports_semantic_checkpoint_hints(&$self) -> bool {
             ($inner).supports_semantic_checkpoint_hints()
+        }
+    };
+    ($self:ident => $inner:expr; hint_context_prefetch) => {
+        fn hint_context_prefetch(&$self) { ($inner).hint_context_prefetch(); }
+    };
+    ($self:ident => $inner:expr; drop_context_anchors) => {
+        fn drop_context_anchors(&$self) { ($inner).drop_context_anchors(); }
+    };
+    ($self:ident => $inner:expr; oasp_session) => {
+        #[cfg(feature = "oasp")]
+        fn oasp_session(&$self) -> Option<crate::oasp::OaspSessionHandle> {
+            ($inner).oasp_session()
         }
     };
     ($self:ident => $inner:expr; export_metrics) => {
