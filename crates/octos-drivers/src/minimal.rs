@@ -16,7 +16,7 @@ use clap::Parser;
 use eyre::{Result, WrapErr, bail};
 use octos_kernel::{
     Agent, AnthropicProvider, CancellationToken, LlmModel, LlmProvider, Message, OpenAIProvider,
-    ReasoningEffort, extensions, tools,
+    ReasoningEffort, RetryProvider, extensions, tools,
 };
 use tokio::io::AsyncBufReadExt;
 
@@ -69,9 +69,9 @@ struct Args {
     #[arg(long, default_value_t = 128_000)]
     context_window: u32,
     /// How much the model reasons before it answers, where the model has such
-    /// a setting. Default: the model's own.
-    #[arg(long, value_parser = ["none", "low", "medium", "high", "max"])]
-    effort: Option<String>,
+    /// a setting: none, low, medium, high or max. Default: the model's own.
+    #[arg(long, value_parser = effort)]
+    effort: Option<ReasoningEffort>,
     /// Print one JSON object with the answer and token counts instead of
     /// streaming text.
     #[arg(long)]
@@ -79,6 +79,11 @@ struct Args {
     /// One message to answer. Without it, each line of standard input is a message.
     #[arg(short, long, allow_hyphen_values = true)]
     message: Option<String>,
+}
+
+/// Reads `--effort` by the names the request configuration itself uses.
+fn effort(name: &str) -> Result<ReasoningEffort, serde_json::Error> {
+    serde_json::from_value(name.into())
 }
 
 /// Prints a session as it happens: answer text to stdout, the rest to stderr.
@@ -202,13 +207,7 @@ async fn chat(args: Args) -> Result<()> {
 fn agent(args: &Args) -> Result<Agent<'static>> {
     let mut agent = Agent::new(Arc::new(LlmModel(provider(args)?)));
     agent.compaction.context_tokens = args.context_window;
-    agent.chat.reasoning_effort = args.effort.as_deref().map(|effort| match effort {
-        "none" => ReasoningEffort::Disabled,
-        "low" => ReasoningEffort::Low,
-        "medium" => ReasoningEffort::Medium,
-        "high" => ReasoningEffort::High,
-        _ => ReasoningEffort::Max,
-    });
+    agent.chat.reasoning_effort = args.effort;
     // Each tool once, in the order given.
     let mut tools: Vec<&String> = Vec::new();
     for tool in &args.tools {
@@ -277,7 +276,7 @@ fn provider(args: &Args) -> Result<Arc<dyn LlmProvider>> {
         bail!("no model: pass --model or set $OCTOS_MODEL or ${standard}_MODEL");
     };
     let base_url = args.base_url.clone().or_else(|| from_env("BASE_URL"));
-    Ok(if anthropic {
+    let provider: Arc<dyn LlmProvider> = if anthropic {
         let provider = AnthropicProvider::new(key, model);
         Arc::new(match base_url {
             Some(url) => provider.with_base_url(url),
@@ -293,5 +292,8 @@ fn provider(args: &Args) -> Result<Arc<dyn LlmProvider>> {
             None => provider,
         };
         Arc::new(provider.without_model_lookup())
-    })
+    };
+    // A rate limit, a server error or a dropped connection is tried again
+    // a few times before the run gives up.
+    Ok(Arc::new(RetryProvider::new(provider)))
 }
