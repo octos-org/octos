@@ -1,0 +1,104 @@
+name: Release minimal
+# The small `octos --minimal` executable for each platform, added to the
+# GitHub release of a version tag. Runs for a tag or by hand; no pull request
+# and no push to a branch starts it. Kept apart from release.yml so that a
+# failure here leaves the main release as it is.
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Tag whose release gets the executables. Empty: build only, from the selected ref.'
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-minimal-${{ inputs.tag || github.ref }}
+  cancel-in-progress: false
+
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+  RUST_VERSION: "1.97.1"
+
+jobs:
+  build:
+    name: ${{ matrix.target }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # musl: one file with no shared library to match on the host.
+          - { target: x86_64-unknown-linux-musl, runner: ubuntu-22.04, exe: octos-kernel }
+          - { target: aarch64-unknown-linux-musl, runner: ubuntu-22.04-arm, exe: octos-kernel }
+          - { target: aarch64-apple-darwin, runner: macos-15, exe: octos-kernel }
+          - { target: x86_64-apple-darwin, runner: macos-15, exe: octos-kernel }
+          - { target: x86_64-pc-windows-msvc, runner: windows-latest, exe: octos-kernel.exe }
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+      - uses: dtolnay/rust-toolchain@686976e191b89faba57d3206551f0f330d8cb249 # stable
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+          targets: ${{ matrix.target }}
+      - name: Install the musl C compiler
+        if: endsWith(matrix.target, '-musl')
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
+
+      # The four crates of the minimal binary as a workspace of their own: the
+      # build below resolves and compiles nothing else of this repository.
+      - name: Export the minimal workspace
+        shell: bash
+        run: python3 scripts/export-minimal.py minimal-src
+
+      - name: Build
+        shell: bash
+        working-directory: minimal-src
+        run: cargo build --release --target ${{ matrix.target }} -p octos-drivers --features minimal
+
+      - name: Package
+        shell: bash
+        run: |
+          set -euo pipefail
+          name=octos-minimal-${{ matrix.target }}
+          mkdir "$name"
+          cp "minimal-src/target/${{ matrix.target }}/release/${{ matrix.exe }}" minimal-src/LICENSE "$name/"
+          tar -czf "$name.tar.gz" "$name"
+          if command -v sha256sum >/dev/null 2>&1; then
+            sha256sum "$name.tar.gz" > "$name.tar.gz.sha256"
+          else
+            shasum -a 256 "$name.tar.gz" > "$name.tar.gz.sha256"
+          fi
+          ls -l "$name" "$name.tar.gz"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: octos-minimal-${{ matrix.target }}
+          if-no-files-found: error
+          path: |
+            octos-minimal-${{ matrix.target }}.tar.gz
+            octos-minimal-${{ matrix.target }}.tar.gz.sha256
+
+  publish:
+    name: Add to the release
+    needs: build
+    if: github.event_name == 'push' || inputs.tag != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          path: artifacts
+          merge-multiple: true
+      # Adds to the release of the tag, creating it when release.yml has not
+      # got that far; release.yml then fills in its own files and the notes.
+      - uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
+        with:
+          tag_name: ${{ inputs.tag || github.ref_name }}
+          files: artifacts/octos-minimal-*
