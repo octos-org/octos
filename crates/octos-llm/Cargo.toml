@@ -9,9 +9,11 @@ description = "LLM provider abstraction for octos"
 [features]
 # What this crate carries when it is built by itself. Other crates name the
 # parts they use: the workspace entry turns the defaults off.
-default = ["oasp"]
+default = ["oasp", "vertex"]
 # The OASP provider (`oasp.rs`), with its git dependency.
 oasp = ["dep:oasp-sdk"]
+# Vertex AI: service-account tokens are signed with the JWT library.
+vertex = ["dep:jsonwebtoken"]
 # Exposes test-only helpers (e.g. `AdaptiveRouter::publish_failover_for_subscribers`)
 # for downstream crates' integration tests. Production builds must NOT enable
 # this — synthetic failover broadcasts would otherwise be visible on the
@@ -36,7 +38,7 @@ base64 = { workspace = true }
 chrono = { workspace = true }
 redb = { workspace = true }
 metrics = { workspace = true }
-jsonwebtoken = { workspace = true }
+jsonwebtoken = { workspace = true, optional = true }
 sha2 = { workspace = true }
 tempfile = { workspace = true }
 dirs = { workspace = true }

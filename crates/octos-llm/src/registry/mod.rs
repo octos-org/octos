@@ -76,6 +76,7 @@ mod ollama;
 mod openai;
 mod openrouter;
 pub(crate) mod r9s;
+#[cfg(feature = "vertex")]
 mod vertex;
 mod vllm;
 
@@ -308,6 +309,7 @@ static ALL: &[ProviderEntry] = &[
     anthropic::ENTRY,
     openai::ENTRY,
     gemini::ENTRY,
+    #[cfg(feature = "vertex")]
     vertex::ENTRY,
     r9s::ENTRY,
     openrouter::ENTRY,

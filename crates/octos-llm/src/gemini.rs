@@ -12,7 +12,9 @@ use serde::{Deserialize, Serialize};
 use secrecy::{ExposeSecret, SecretString};
 use std::sync::Arc;
 
-use crate::vertex_auth::{ServiceAccount, TokenSource, VertexTokenProvider};
+use crate::vertex_auth::TokenSource;
+#[cfg(feature = "vertex")]
+use crate::vertex_auth::{ServiceAccount, VertexTokenProvider};
 use crate::vision;
 
 use crate::config::ChatConfig;
@@ -133,6 +135,7 @@ impl GeminiProvider {
     /// token fetcher uses an unbounded `reqwest::Client`, so a stalled token
     /// endpoint would block a Vertex chat past the configured LLM timeout before
     /// `generateContent` is ever reached.
+    #[cfg(feature = "vertex")]
     pub fn vertex_from_service_account_with_timeout(
         sa: ServiceAccount,
         model: impl Into<String>,
