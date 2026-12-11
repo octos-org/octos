@@ -55,12 +55,11 @@ octos chat                      # 终端交互会话
 不写 `~/.octos`。它是由同一批内核 crate 构建出的独立可执行文件，因此不改动已有的 `octos` 安装，
 完整的 `octos` 也保留原有的全部命令与功能。
 
-构建它不需要本仓库其余部分的依赖：
+在本仓库的检出目录中构建。Cargo 只编译四个内核 crate 及其依赖，不编译仓库中的其他 crate：
 
 ```bash
-python3 scripts/export-minimal.py /tmp/octos-minimal-src     # 四个 crate，没有 git 依赖
-cd /tmp/octos-minimal-src && cargo build --release -p octos-drivers --features minimal
-mkdir -p ~/.local/bin && install target/release/octos-kernel ~/.local/bin/octos-minimal
+cargo build --locked --profile minimal -p octos-drivers --features minimal
+mkdir -p ~/.local/bin && install target/minimal/octos-kernel ~/.local/bin/octos-minimal
 ```
 
 从下一个带标签的版本起，预编译包（`octos-minimal-<target>.tar.gz`，覆盖 Linux x86-64/ARM64 静态文件、

@@ -60,12 +60,12 @@ file on the machine: no service, no configuration directory, nothing in
 it leaves an existing `octos` installation as it is, and the full `octos`
 keeps every command and feature it has.
 
-Build it without the rest of this repository's dependencies:
+Build it from a checkout of this repository. Cargo compiles the four kernel
+crates and what they depend on, and none of the other crates:
 
 ```bash
-python3 scripts/export-minimal.py /tmp/octos-minimal-src     # four crates, no git dependency
-cd /tmp/octos-minimal-src && cargo build --release -p octos-drivers --features minimal
-mkdir -p ~/.local/bin && install target/release/octos-kernel ~/.local/bin/octos-minimal
+cargo build --locked --profile minimal -p octos-drivers --features minimal
+mkdir -p ~/.local/bin && install target/minimal/octos-kernel ~/.local/bin/octos-minimal
 ```
 
 From the next tagged release on, prebuilt archives
