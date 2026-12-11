@@ -4,6 +4,7 @@ pub mod admin;
 pub mod auth;
 pub mod backend;
 pub mod files;
+pub mod goal;
 pub mod harness_backend;
 pub mod hub;
 pub mod mcp;
@@ -33,6 +34,7 @@ pub use backend::{DefaultTurnBackend, TurnBackend, TurnEvent, TurnHandle, TurnRe
 pub use harness_backend::HarnessTurnBackend;
 
 use crate::files::MAX_UPLOAD_BYTES;
+use crate::goal::GoalRunner;
 use crate::hub::{SessionHub, new_shared_hub};
 use crate::mcp::{McpManager, new_shared_mcp_manager};
 
@@ -67,6 +69,7 @@ pub struct AppState {
     pub backend: Arc<dyn TurnBackend>,
     pub mcp: Arc<McpManager>,
     pub hub: Arc<SessionHub>,
+    pub goals: Arc<GoalRunner>,
     pub shutdown_tx: Option<watch::Sender<bool>>,
 }
 
@@ -83,6 +86,7 @@ impl AppState {
             backend,
             mcp: new_shared_mcp_manager(),
             hub: new_shared_hub(),
+            goals: Arc::new(GoalRunner::new()),
             shutdown_tx: None,
         })
     }
@@ -100,6 +104,7 @@ impl AppState {
             backend,
             mcp: new_shared_mcp_manager(),
             hub: new_shared_hub(),
+            goals: Arc::new(GoalRunner::new()),
             shutdown_tx: Some(shutdown_tx),
         })
     }
@@ -201,6 +206,7 @@ pub async fn serve(
     let bind = config.bind_addr;
     let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
     let state = AppState::with_shutdown(config, store, backend, shutdown_tx);
+    GoalRunner::spawn(state.clone(), shutdown_rx.clone());
     let app = build_router(state);
 
     let listener = TcpListener::bind(bind).await?;

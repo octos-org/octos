@@ -36,13 +36,17 @@ use crate::files::{
     browse_host_directory, create_host_workspace, git_diff_workspace, list_dir_entries,
     read_text_file, resolve_under_root, sign_team_preview,
 };
+use crate::goal::{
+    handle_goal_create, handle_goal_delete, handle_goal_get, handle_goal_list, handle_goal_run_now,
+    handle_goal_update,
+};
 use crate::mcp::list_local_skills;
 
 fn parse_params<T: DeserializeOwned>(params: Value) -> Result<T, RpcError> {
     serde_json::from_value(params).map_err(|e| RpcError::invalid_params(e.to_string()))
 }
 
-fn map_team_err(err: TeamError) -> RpcError {
+pub(crate) fn map_team_err(err: TeamError) -> RpcError {
     match err {
         TeamError::NotOwner | TeamError::CannotRemoveOwner | TeamError::WrongAccount => {
             RpcError::permission_denied(err.to_string())
@@ -740,6 +744,16 @@ pub async fn dispatch(
                 .map_err(|e| RpcError::not_found(e.to_string()))?;
             Ok(json!({ "path": raw_path, "content": content }))
         }
+
+        // -------------------------------------------------------------------
+        // 2.6b Minimal persistent goals
+        // -------------------------------------------------------------------
+        methods::GOAL_LIST => handle_goal_list(state, identity, parse_params(params)?).await,
+        methods::GOAL_CREATE => handle_goal_create(state, identity, parse_params(params)?).await,
+        methods::GOAL_GET => handle_goal_get(state, identity, parse_params(params)?).await,
+        methods::GOAL_UPDATE => handle_goal_update(state, identity, parse_params(params)?).await,
+        methods::GOAL_RUN_NOW => handle_goal_run_now(state, identity, parse_params(params)?).await,
+        methods::GOAL_DELETE => handle_goal_delete(state, identity, parse_params(params)?).await,
 
         // -------------------------------------------------------------------
         // 2.7 Minimal team workspaces & RBAC

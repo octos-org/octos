@@ -8,6 +8,7 @@
 
 pub mod auth;
 pub mod config;
+pub mod goal;
 pub mod session;
 pub mod team;
 
@@ -24,6 +25,7 @@ use subtle::ConstantTimeEq;
 
 pub use auth::{AuthSessionRecord, StoreError};
 pub use config::LlmRouteSecret;
+pub use goal::{DEFAULT_GOAL_MAX_TURNS, GoalPatch, cron_is_due, validate_cron_expr};
 pub use team::{EffectiveGrant, TeamActor, TeamError};
 
 /// Single unified persistence handle backed by SQLite (WAL) + JSONL session transcripts.
@@ -241,6 +243,27 @@ fn run_migrations(conn: &Connection) -> Result<()> {
             revoked_at_ms INTEGER,
             FOREIGN KEY (workspace_id) REFERENCES team_workspaces(workspace_id) ON DELETE CASCADE
         );
+
+        CREATE TABLE IF NOT EXISTS goals (
+            id TEXT PRIMARY KEY,
+            profile_id TEXT NOT NULL,
+            workspace_root TEXT NOT NULL,
+            title TEXT NOT NULL,
+            prompt TEXT NOT NULL,
+            status TEXT NOT NULL,
+            session_id TEXT NOT NULL,
+            max_turns INTEGER NOT NULL,
+            turns_run INTEGER NOT NULL DEFAULT 0,
+            interval_secs INTEGER,
+            cron_expr TEXT,
+            last_summary TEXT,
+            last_error TEXT,
+            last_run_at_ms INTEGER,
+            created_at_ms INTEGER NOT NULL,
+            updated_at_ms INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_goals_profile ON goals(profile_id, updated_at_ms DESC);
+        CREATE INDEX IF NOT EXISTS idx_goals_status ON goals(status, updated_at_ms ASC);
         ",
     )?;
     Ok(())

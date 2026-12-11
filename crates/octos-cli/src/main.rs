@@ -1,4 +1,6 @@
-//! Minimal `octos` CLI: `chat`, `serve`, `init`, `mcp`, `user`.
+//! Minimal `octos` CLI: `chat`, `serve`, `init`, `mcp`, `user`, `goal`, `cron`.
+
+mod goal_cli;
 
 use std::collections::BTreeMap;
 use std::io::{self, IsTerminal, Read, Write};
@@ -6,6 +8,7 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use crate::goal_cli::{CronCommands, GoalCommands, run_cron, run_goal};
 use async_trait::async_trait;
 use clap::{ArgAction, Parser, Subcommand, ValueEnum};
 use eyre::{Result, WrapErr, bail, eyre};
@@ -172,6 +175,30 @@ enum Commands {
     User {
         #[command(subcommand)]
         action: UserCommands,
+    },
+
+    /// Persistent autonomous goals (create/list/status/pause/resume/run/delete).
+    Goal {
+        /// Optional remote `octos serve` URL (e.g. http://127.0.0.1:8080).
+        #[arg(long)]
+        server: Option<String>,
+        /// Optional Bearer token for --server (or $OCTOS_TOKEN).
+        #[arg(long)]
+        token: Option<String>,
+        #[command(subcommand)]
+        action: GoalCommands,
+    },
+
+    /// Scheduled cron jobs (unified alias backed by the goals table & GoalRunner).
+    Cron {
+        /// Optional remote `octos serve` URL (e.g. http://127.0.0.1:8080).
+        #[arg(long)]
+        server: Option<String>,
+        /// Optional Bearer token for --server (or $OCTOS_TOKEN).
+        #[arg(long)]
+        token: Option<String>,
+        #[command(subcommand)]
+        action: CronCommands,
     },
 }
 
@@ -492,6 +519,18 @@ async fn dispatch(command: Commands, data_dir: PathBuf) -> Result<()> {
             let store = Store::open(&data_dir)?;
             run_user(&store, action)
         }
+
+        Commands::Goal {
+            server,
+            token,
+            action,
+        } => run_goal(data_dir, server, token, action).await,
+
+        Commands::Cron {
+            server,
+            token,
+            action,
+        } => run_cron(data_dir, server, token, action).await,
     }
 }
 
@@ -1020,8 +1059,43 @@ mod tests {
                 .is_ok()
         );
         assert!(Cli::try_parse_from(["octos", "user", "list"]).is_ok());
+        assert!(
+            Cli::try_parse_from([
+                "octos",
+                "goal",
+                "create",
+                "--title",
+                "Nightly",
+                "--prompt",
+                "Run checks",
+                "--cron",
+                "0 9 * * *",
+            ])
+            .is_ok()
+        );
+        assert!(Cli::try_parse_from(["octos", "goal", "list"]).is_ok());
+        assert!(Cli::try_parse_from(["octos", "goal", "status", "gol_1"]).is_ok());
+        assert!(Cli::try_parse_from(["octos", "goal", "pause", "gol_1"]).is_ok());
+        assert!(Cli::try_parse_from(["octos", "goal", "resume", "gol_1"]).is_ok());
+        assert!(Cli::try_parse_from(["octos", "goal", "run", "gol_1"]).is_ok());
+        assert!(Cli::try_parse_from(["octos", "goal", "delete", "gol_1"]).is_ok());
+        assert!(
+            Cli::try_parse_from([
+                "octos",
+                "cron",
+                "create",
+                "--cron",
+                "0 9 * * 1-5",
+                "--title",
+                "Standup",
+                "--prompt",
+                "Summarize PRs",
+            ])
+            .is_ok()
+        );
+        assert!(Cli::try_parse_from(["octos", "cron", "list"]).is_ok());
+        assert!(Cli::try_parse_from(["octos", "cron", "delete", "gol_1"]).is_ok());
         // Removed legacy commands must not parse
         assert!(Cli::try_parse_from(["octos", "gateway"]).is_err());
-        assert!(Cli::try_parse_from(["octos", "cron"]).is_err());
     }
 }

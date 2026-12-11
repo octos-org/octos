@@ -1023,3 +1023,118 @@ pub struct SessionSearchResult {
     pub query: String,
     pub hits: Vec<SessionSearchHit>,
 }
+
+// ---------------------------------------------------------------------------
+// Goals (Minimal Persistent Autonomous Goals)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GoalStatus {
+    Active,
+    Paused,
+    Completed,
+    Failed,
+    Cancelled,
+}
+
+impl GoalStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Active => "active",
+            Self::Paused => "paused",
+            Self::Completed => "completed",
+            Self::Failed => "failed",
+            Self::Cancelled => "cancelled",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "active" => Some(Self::Active),
+            "paused" => Some(Self::Paused),
+            "completed" => Some(Self::Completed),
+            "failed" => Some(Self::Failed),
+            "cancelled" | "canceled" => Some(Self::Cancelled),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GoalRecord {
+    pub id: String,
+    pub profile_id: String,
+    pub workspace_root: String,
+    pub title: String,
+    pub prompt: String,
+    pub status: GoalStatus,
+    pub session_id: String,
+    pub max_turns: u32,
+    pub turns_run: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interval_secs: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cron_expr: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_summary: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct GoalListParams {
+    #[serde(default)]
+    pub profile_id: Option<String>,
+    #[serde(default)]
+    pub status: Option<GoalStatus>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GoalListResult {
+    pub goals: Vec<GoalRecord>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GoalCreateParams {
+    #[serde(default)]
+    pub profile_id: Option<String>,
+    #[serde(default)]
+    pub workspace_root: Option<String>,
+    #[serde(default)]
+    pub team_workspace_id: Option<String>,
+    pub title: String,
+    pub prompt: String,
+    #[serde(default)]
+    pub max_turns: Option<u32>,
+    #[serde(default)]
+    pub interval_secs: Option<u64>,
+    #[serde(default)]
+    pub cron_expr: Option<String>,
+    #[serde(default)]
+    pub session_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GoalIdParams {
+    pub goal_id: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GoalUpdateParams {
+    pub goal_id: String,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub prompt: Option<String>,
+    #[serde(default)]
+    pub status: Option<GoalStatus>,
+    #[serde(default)]
+    pub max_turns: Option<u32>,
+    #[serde(default)]
+    pub interval_secs: Option<Option<u64>>,
+    #[serde(default)]
+    pub cron_expr: Option<Option<String>>,
+}

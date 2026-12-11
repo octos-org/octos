@@ -32,6 +32,7 @@ pub mod features {
     pub const PLAN_TODOS_V1: &str = "plan.todos.v1";
     pub const ONBOARDING_WORKSPACE_BROWSE_V1: &str = "onboarding.workspace_browse.v1";
     pub const MCP_CONNECTOR_MANAGE_V1: &str = "mcp.connector.manage.v1";
+    pub const GOALS_V1: &str = "goals.v1";
     pub const TEAM_WORKSPACES_V1: &str = "team.workspaces.v1";
     pub const TEAM_CONDITIONAL_WRITES_V1: &str = "team.conditional-writes.v1";
 
@@ -46,6 +47,7 @@ pub mod features {
         PLAN_TODOS_V1,
         ONBOARDING_WORKSPACE_BROWSE_V1,
         MCP_CONNECTOR_MANAGE_V1,
+        GOALS_V1,
     ];
 }
 
@@ -109,6 +111,14 @@ pub mod methods {
     pub const SKILL_LIST: &str = "skill/list";
     pub const SKILL_READ: &str = "skill/read";
 
+    // Goals
+    pub const GOAL_LIST: &str = "goal/list";
+    pub const GOAL_CREATE: &str = "goal/create";
+    pub const GOAL_GET: &str = "goal/get";
+    pub const GOAL_UPDATE: &str = "goal/update";
+    pub const GOAL_RUN_NOW: &str = "goal/run_now";
+    pub const GOAL_DELETE: &str = "goal/delete";
+
     // Team workspaces
     pub const TEAM_OWNER_SET: &str = "team/owner/set";
     pub const TEAM_WORKSPACE_CREATE: &str = "team/workspace/create";
@@ -171,6 +181,12 @@ pub mod methods {
         TOOL_STATUS_LIST,
         SKILL_LIST,
         SKILL_READ,
+        GOAL_LIST,
+        GOAL_CREATE,
+        GOAL_GET,
+        GOAL_UPDATE,
+        GOAL_RUN_NOW,
+        GOAL_DELETE,
     ];
 
     pub const TEAM_METHODS: &[&str] = &[
@@ -212,4 +228,5 @@ pub mod events {
     pub const WARNING: &str = "warning";
     pub const PROTOCOL_REPLAY_LOSSY: &str = "protocol/replay_lossy";
     pub const TEAM_GRANT_REVOKED: &str = "team/grant/revoked";
+    pub const GOAL_UPDATED: &str = "goal/updated";
 }
