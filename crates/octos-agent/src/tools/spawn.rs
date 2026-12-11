@@ -4295,7 +4295,7 @@ impl Tool for SpawnTool {
             Ok(ToolResult {
                 output: match response_task_id.as_deref() {
                     Some(task_id) => format!(
-                        "Spawned background task: {label}\nTask ID: {task_id}\nIt runs in the background and its result arrives here when it ends; go on with other work. read_task_output shows its output so far. The label is not a task handle."
+                        "Spawned background task: {label}\nTask ID: {task_id}\nIt runs in the background and its result arrives here when it ends; go on with other work. After it ends, read_task_output can page through its result. The label is not a task handle."
                     ),
                     None => format!("Spawned background task: {label}"),
                 },
