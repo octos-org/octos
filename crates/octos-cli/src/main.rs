@@ -1,5 +1,6 @@
-//! Minimal `octos` CLI: `chat`, `serve`, `init`, `mcp`, `user`, `goal`, `cron`.
+//! Minimal `octos` CLI: `chat`, `serve`, `init`, `ext`, `skill`, `mcp`, `goal`, `cron`, `user`.
 
+mod ext;
 mod goal_cli;
 
 use std::collections::BTreeMap;
@@ -28,6 +29,8 @@ use serde::Deserialize;
 use serde_json::json;
 use tracing_subscriber::EnvFilter;
 use uuid::Uuid;
+
+use crate::ext::{ExtCommands, SkillCommands, run_ext, run_skill};
 
 #[derive(Debug, Parser)]
 #[command(name = "octos", version, about = "Minimal Octos AI coding assistant")]
@@ -169,6 +172,21 @@ enum Commands {
         profile: String,
         #[command(subcommand)]
         action: McpCommands,
+    },
+
+    /// Manage official on-demand extensions (web-tools, office, voice, channels).
+    Ext {
+        /// Profile ID for automatic MCP registration (default: local).
+        #[arg(long, default_value = SOLO_USER_ID)]
+        profile: String,
+        #[command(subcommand)]
+        action: ExtCommands,
+    },
+
+    /// Manage local SKILL.md instruction packages (list/install/remove).
+    Skill {
+        #[command(subcommand)]
+        action: SkillCommands,
     },
 
     /// Minimal multi-user administration (users, login links, team owner, admin token).
@@ -514,6 +532,13 @@ async fn dispatch(command: Commands, data_dir: PathBuf) -> Result<()> {
             let store = Store::open(&data_dir)?;
             run_mcp(&store, &profile, action)
         }
+
+        Commands::Ext { profile, action } => {
+            let store = Store::open(&data_dir)?;
+            run_ext(&data_dir, &store, &profile, action).await
+        }
+
+        Commands::Skill { action } => run_skill(&data_dir, action).await,
 
         Commands::User { action } => {
             let store = Store::open(&data_dir)?;
@@ -1058,6 +1083,22 @@ mod tests {
             Cli::try_parse_from(["octos", "mcp", "add", "office", "--command", "octos-office"])
                 .is_ok()
         );
+        assert!(Cli::try_parse_from(["octos", "ext", "list"]).is_ok());
+        assert!(Cli::try_parse_from(["octos", "ext", "install", "web-tools", "office"]).is_ok());
+        assert!(Cli::try_parse_from(["octos", "ext", "remove", "voice"]).is_ok());
+        assert!(Cli::try_parse_from(["octos", "skill", "list"]).is_ok());
+        assert!(
+            Cli::try_parse_from([
+                "octos",
+                "skill",
+                "install",
+                "https://github.com/octos-org/octos-office",
+                "--name",
+                "office"
+            ])
+            .is_ok()
+        );
+        assert!(Cli::try_parse_from(["octos", "skill", "remove", "office"]).is_ok());
         assert!(Cli::try_parse_from(["octos", "user", "list"]).is_ok());
         assert!(
             Cli::try_parse_from([

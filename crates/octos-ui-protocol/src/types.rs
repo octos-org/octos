@@ -760,6 +760,18 @@ pub struct SkillSummary {
     pub description: Option<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SkillInstallParams {
+    pub source: String,
+    #[serde(default)]
+    pub name: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SkillRemoveParams {
+    pub name: String,
+}
+
 // ---------------------------------------------------------------------------
 // Minimal Team Workspaces & RBAC
 // ---------------------------------------------------------------------------

@@ -16,13 +16,13 @@ use octos_ui_protocol::{
     SessionIdParams, SessionListParams, SessionListResult, SessionMessagesPageParams,
     SessionMessagesPageResult, SessionOpenParams, SessionOpenResult, SessionRollbackParams,
     SessionSearchParams, SessionSearchResult, SessionSummary, SessionTitleSetParams,
-    TeamInvitationCreateParams, TeamInvitationCreateResult, TeamInvitationIdParams,
-    TeamMemberLoginLinkParams, TeamMemberRemoveParams, TeamMemberSeatSetParams, TeamOwnerSetParams,
-    TeamPreviewSignParams, TeamPreviewSignResult, TeamSeat, TeamTokenParams,
-    TeamWorkspaceCreateParams, TeamWorkspaceFilesListParams, ToolStatusItem, TurnInterruptParams,
-    TurnStartParams, TurnStartResult, UI_PROTOCOL_SCHEMA_VERSION, UI_PROTOCOL_V1,
-    UsageSummaryParams, UserQuestionRespondParams, WorkspaceCreateParams, WorkspaceListParams,
-    events, features, methods,
+    SkillInstallParams, SkillRemoveParams, TeamInvitationCreateParams, TeamInvitationCreateResult,
+    TeamInvitationIdParams, TeamMemberLoginLinkParams, TeamMemberRemoveParams,
+    TeamMemberSeatSetParams, TeamOwnerSetParams, TeamPreviewSignParams, TeamPreviewSignResult,
+    TeamSeat, TeamTokenParams, TeamWorkspaceCreateParams, TeamWorkspaceFilesListParams,
+    ToolStatusItem, TurnInterruptParams, TurnStartParams, TurnStartResult,
+    UI_PROTOCOL_SCHEMA_VERSION, UI_PROTOCOL_V1, UsageSummaryParams, UserQuestionRespondParams,
+    WorkspaceCreateParams, WorkspaceListParams, events, features, methods,
 };
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -40,7 +40,7 @@ use crate::goal::{
     handle_goal_create, handle_goal_delete, handle_goal_get, handle_goal_list, handle_goal_run_now,
     handle_goal_update,
 };
-use crate::mcp::list_local_skills;
+use crate::mcp::{install_skill, list_local_skills, remove_skill};
 
 fn parse_params<T: DeserializeOwned>(params: Value) -> Result<T, RpcError> {
     serde_json::from_value(params).map_err(|e| RpcError::invalid_params(e.to_string()))
@@ -743,6 +743,29 @@ pub async fn dispatch(
             let content = std::fs::read_to_string(raw_path)
                 .map_err(|e| RpcError::not_found(e.to_string()))?;
             Ok(json!({ "path": raw_path, "content": content }))
+        }
+        methods::SKILL_INSTALL => {
+            if !state.config.solo_mode && !identity.is_admin() {
+                return Err(RpcError::permission_denied(
+                    "admin authority or solo mode required to install skills",
+                ));
+            }
+            let p: SkillInstallParams = parse_params(params)?;
+            let skill = install_skill(state.store.data_dir(), &p.source, p.name.as_deref())
+                .await
+                .map_err(|e| RpcError::invalid_params(e.to_string()))?;
+            Ok(json!({ "skill": skill }))
+        }
+        methods::SKILL_REMOVE => {
+            if !state.config.solo_mode && !identity.is_admin() {
+                return Err(RpcError::permission_denied(
+                    "admin authority or solo mode required to remove skills",
+                ));
+            }
+            let p: SkillRemoveParams = parse_params(params)?;
+            let removed = remove_skill(state.store.data_dir(), &p.name)
+                .map_err(|e| RpcError::invalid_params(e.to_string()))?;
+            Ok(json!({ "ok": removed, "name": p.name }))
         }
 
         // -------------------------------------------------------------------

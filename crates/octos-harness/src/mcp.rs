@@ -60,10 +60,21 @@ impl McpManager {
                         .args(args)
                         .env_clear()
                         .envs(std::env::vars_os().filter(|(key, _)| {
-                            key == "PATH"
-                                || key == "HOME"
-                                || key == "USERPROFILE"
-                                || key == "SYSTEMROOT"
+                            matches!(
+                                key.to_str(),
+                                Some(
+                                    "PATH"
+                                        | "HOME"
+                                        | "USERPROFILE"
+                                        | "SYSTEMROOT"
+                                        | "HTTP_PROXY"
+                                        | "HTTPS_PROXY"
+                                        | "NO_PROXY"
+                                        | "http_proxy"
+                                        | "https_proxy"
+                                        | "no_proxy"
+                                )
+                            )
                         }))
                         .envs(env);
                     if let Some(cwd) = cwd {

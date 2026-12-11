@@ -1,28 +1,35 @@
 # octos (`v3-slim`)
 
+> **Looking for legacy modules (`octos-bus`, `browser`, `research`, `office`, `voice`, `oasp`)?**  
+> They were extracted into standalone opt-in repos or simplified. See **[`docs/EXTENSIONS.md`](docs/EXTENSIONS.md)** for the migration map and one-line `octos ext install`. The full pre-split codebase remains intact on the `main` branch.
+
 Minimal, fast Rust coding agent harness, thin WebSocket/HTTP server, and CLI.
 
-`v3-slim` strips the legacy 490K-line monolith down to **6 focused crates (~13.5K LOC)** with a single agent loop, minimal multi-user auth, and opt-in external tools over MCP / OUP.
+`v3-slim` trims the legacy 490K-line monolith down to **6 focused crates (~14K LOC)** with a single agent loop, minimal multi-user auth, and opt-in external extensions over MCP / OUP.
 
 ## Architecture (6 crates)
 
 | Crate | Role |
 |---|---|
-| `crates/octos-llm` | Unified streaming client for OpenAI, Anthropic, and Gemini with retry, prompt caching telemetry (`cache_read_tokens`), and `effort` passthrough. |
+| `crates/octos-llm` | Unified streaming client for OpenAI, OpenAI-compatible, Anthropic, and Gemini with retry, prompt caching telemetry (`cache_read_tokens`), and `effort` passthrough. |
 | `crates/octos-harness` | Single agent loop, context compaction, core coding tools (`exec_command`, `read_file`, `write_file`, `edit_file`, `apply_patch`, `search`, `subagent`), workspace sandbox, approval hook, and MCP client (`stdio` + Streamable HTTP). |
 | `crates/octos-ui-protocol` | Minimal Octos UI Protocol (OUP) JSON-RPC 2.0 wire types and frame codec. |
 | `crates/octos-store` | Unified SQLite + JSONL persistence for sessions, messages, users, one-time login links, team workspace grants, LLM routes, and MCP connectors. |
 | `crates/octos-server` | Thin Axum HTTP + `/api/ui-protocol/ws` server driving `octos-harness` via `HarnessTurnBackend`, supporting solo loopback mode and minimal multi-user / team workspaces. |
-| `crates/octos-cli` | Thin `octos` binary with 5 subcommands: `chat`, `serve`, `init`, `mcp`, `user`. |
+| `crates/octos-cli` | Thin `octos` binary: `chat`, `serve`, `init`, `ext`, `skill`, `mcp`, `goal`, `cron`, `user`. |
 
 ## Quick Start
 
 ```bash
 # Build and test the workspace
-cargo test --workspace
+cargo test --workspace --locked
 
 # Initialize local profile & default LLM route
 octos init --provider openai --base-url https://api.openai.com/v1 --model gpt-5
+
+# Install official on-demand extensions (builds binary, registers MCP, installs SKILL.md)
+octos ext list
+octos ext install web-tools office voice
 
 # Terminal coding agent (interactive or single-shot)
 octos chat --prompt "Inspect this repo and run tests"
@@ -36,11 +43,13 @@ octos user create-login-link alice@example.com --base-url https://octos.example.
 octos serve --host 0.0.0.0 --port 8080
 ```
 
-## Opt-In External Ecosystem
+## Official Opt-In Extensions (Migrated Peripheral Features)
 
-Peripheral features live in standalone repositories and attach on demand via `octos mcp add` or OUP HTTP/WS:
+| Extension | Replaces (legacy `main`) | Standalone Repo | Install |
+|---|---|---|---|
+| `web-tools` | `tools/browser`, `octos-research`, `deep-search`, `deep-crawl` | [`octos-org/octos-web-tools`](https://github.com/octos-org/octos-web-tools) | `octos ext install web-tools` |
+| `office` | `app-skills/office`, `pptx-runtime` | [`octos-org/octos-office`](https://github.com/octos-org/octos-office) | `octos ext install office` |
+| `voice` | `octos-ext-voice`, `platform-skills/voice` | [`octos-org/octos-voice`](https://github.com/octos-org/octos-voice) | `octos ext install voice` |
+| `channels` | `octos-bus` (Telegram, Discord, Feishu, WeCom, Matrix) | [`octos-org/octos-channels`](https://github.com/octos-org/octos-channels) | `octos ext install channels` |
 
-- **`octos-org/octos-channels`** — Standalone IM bridge (Telegram, Discord, Feishu, WeCom, Matrix) connecting to `octos serve` over OUP HTTP/WS.
-- **`octos-org/octos-web-tools`** — Standalone MCP server for headless browser automation, web search, and web extraction (`octos mcp add web-tools --command octos-web-tools`).
-- **`octos-org/octos-office`** — Standalone CLI / MCP server for DOCX, PPTX, and XLSX workflows (`octos mcp add office --command octos-office`).
-- **`octos-org/octos-voice`** — Standalone voice / ASR / TTS MCP server (`octos mcp add voice --command octos-voice`).
+See **[`docs/EXTENSIONS.md`](docs/EXTENSIONS.md)** for full migration notes, `octos skill install`, and custom MCP attachment.

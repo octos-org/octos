@@ -110,6 +110,8 @@ pub mod methods {
     pub const TOOL_STATUS_LIST: &str = "tool/status/list";
     pub const SKILL_LIST: &str = "skill/list";
     pub const SKILL_READ: &str = "skill/read";
+    pub const SKILL_INSTALL: &str = "skill/install";
+    pub const SKILL_REMOVE: &str = "skill/remove";
 
     // Goals
     pub const GOAL_LIST: &str = "goal/list";
@@ -181,6 +183,8 @@ pub mod methods {
         TOOL_STATUS_LIST,
         SKILL_LIST,
         SKILL_READ,
+        SKILL_INSTALL,
+        SKILL_REMOVE,
         GOAL_LIST,
         GOAL_CREATE,
         GOAL_GET,
