@@ -5,39 +5,8 @@ strip = "symbols"
 [workspace]
 resolver = "2"
 exclude = ["patches/chromiumoxide_types"]
-members = [
-    "crates/octos-core",
-    "crates/octos-ui-protocol",
-    "crates/octos-runtime-support",
-    "crates/octos-diagnostics",
-    "crates/octos-research",
-    "crates/octos-memory",
-    "crates/octos-llm",
-    "crates/octos-kernel",
-    "crates/octos-drivers",
-    "crates/octos-agent",
-    "crates/octos-ext-admin",
-    "crates/octos-ext-peers",
-    "crates/octos-ext-voice",
-    "crates/octos-bus",
-    "crates/octos-workflows",
-    "crates/octos-store",
-    "crates/octos-services",
-    "crates/octos-server",
-    "crates/octos-cli",
-    "crates/app-skills/deep-search",
-    "crates/app-skills/deep-crawl",
-    "crates/app-skills/weather",
-    "crates/app-skills/office",
-    "crates/app-skills/pptx-runtime",
-    "crates/app-skills/smart-home",
-    "crates/platform-skills/voice",
-    "crates/octos-plugin",
-    "crates/octos-sandbox",
-    "crates/octos-fleet",
-    "crates/octos-fleet-worker",
-    "crates/octos-embed-llama",
-]
+members = ["crates/octos-llm", "crates/octos-harness"]
+
 [workspace.package]
 version = "2.1.0"
 edition = "2024"
