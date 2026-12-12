@@ -25,6 +25,10 @@ use tokio::io::AsyncBufReadExt;
 use crate::{Event, Failed, KernelSession, Session, Sink, Start};
 
 /// octos with nothing attached: the loop, a model and a shell tool.
+///
+/// Options you always pass can go in ~/.octos/minimal.args, one a line as
+/// on the command line (`--model NAME`); `#` starts a comment. An option
+/// given on the command line replaces the same option of the file.
 #[derive(Parser)]
 #[command(name = "octos --minimal", version)]
 struct Args {
@@ -135,7 +139,9 @@ fn end_thinking(thinking: &AtomicBool) {
 /// Run the bare loop with these command-line arguments (without the program
 /// name and without `--minimal`).
 pub fn run(args: impl IntoIterator<Item = String>) -> Result<()> {
-    let args = Args::parse_from(std::iter::once("octos --minimal".to_string()).chain(args));
+    let given: Vec<String> = args.into_iter().collect();
+    let name = std::iter::once("octos --minimal".to_string());
+    let args = Args::parse_from(name.chain(defaults(&given)?).chain(given.clone()));
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
@@ -143,6 +149,39 @@ pub fn run(args: impl IntoIterator<Item = String>) -> Result<()> {
     // A read of standard input may still be waiting on its own thread.
     runtime.shutdown_background();
     done
+}
+
+/// The options in `~/.octos/minimal.args`, if there is such a file: on each
+/// line an option and, after the first space, its value. Options that are
+/// among `given`, the command line's own, are left out.
+fn defaults(given: &[String]) -> Result<Vec<String>> {
+    let Some(home) = std::env::var_os("HOME") else {
+        return Ok(Vec::new());
+    };
+    let path = std::path::Path::new(&home).join(".octos/minimal.args");
+    let text = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => {
+            return Err(error).wrap_err_with(|| format!("cannot read {}", path.display()));
+        }
+    };
+    let mut options = Vec::new();
+    for line in text.lines().map(str::trim) {
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let (option, value) = line.split_once(char::is_whitespace).unwrap_or((line, ""));
+        let same = |arg: &String| arg.split('=').next() == Some(option);
+        if given.iter().any(same) {
+            continue;
+        }
+        options.push(option.to_string());
+        if !value.trim().is_empty() {
+            options.push(value.trim().to_string());
+        }
+    }
+    Ok(options)
 }
 
 async fn chat(args: Args) -> Result<()> {
