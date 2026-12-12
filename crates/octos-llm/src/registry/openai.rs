@@ -3,6 +3,7 @@ use std::sync::Arc;
 use eyre::Result;
 
 use crate::local_context_probe::LocalContextProbe;
+#[cfg(feature = "responses")]
 use crate::openai_responses::{OpenAIResponsesProvider, is_responses_capable};
 use crate::provider::LlmProvider;
 
@@ -30,10 +31,12 @@ fn create(p: CreateParams) -> Result<Arc<dyn LlmProvider>> {
 
     // Auto-detect: use Responses API for capable models when talking to OpenAI directly
     // (no custom base_url set, or base_url explicitly set to the official OpenAI endpoint).
+    #[cfg(feature = "responses")]
     let is_openai_direct = p
         .base_url
         .as_deref()
         .is_none_or(|url| Some(url.trim_end_matches('/')) == ENTRY.default_base_url);
+    #[cfg(feature = "responses")]
     if is_openai_direct && is_responses_capable(&model) {
         let mut provider =
             OpenAIResponsesProvider::new(&key, &model).with_response_continuation(true);

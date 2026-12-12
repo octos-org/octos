@@ -1480,7 +1480,7 @@ pub(super) async fn wire_turn_tools(
             .await;
             if let Some((message, seq)) = persisted {
                 {
-                    record_appui_context_manager_background_message(
+                    record_appui_context_manager_send_file_delivery(
                         &consumer_server_runtime,
                         &consumer_context_dir,
                         &consumer_context_manager,

@@ -41,6 +41,7 @@ pub mod gemini;
 pub mod oasp;
 pub mod ominix;
 pub mod openai;
+#[cfg(feature = "responses")]
 pub mod openai_responses;
 pub mod openrouter;
 pub mod registry;

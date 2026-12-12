@@ -10,9 +10,48 @@ pub(super) fn record_appui_context_manager_background_message(
     message: &Message,
     seq: usize,
 ) {
+    record_appui_context_manager_out_of_band_message(
+        runtime,
+        data_dir,
+        fallback_context_manager,
+        session_id,
+        message,
+        seq,
+        "background_result",
+    );
+}
+
+pub(super) fn record_appui_context_manager_send_file_delivery(
+    runtime: &ServerRuntime,
+    data_dir: &Path,
+    fallback_context_manager: &Arc<StdMutex<ContextManager>>,
+    session_id: &SessionKey,
+    message: &Message,
+    seq: usize,
+) {
+    record_appui_context_manager_out_of_band_message(
+        runtime,
+        data_dir,
+        fallback_context_manager,
+        session_id,
+        message,
+        seq,
+        crate::context_manager::SEND_FILE_DELIVERY_EVENT_KIND,
+    );
+}
+
+fn record_appui_context_manager_out_of_band_message(
+    runtime: &ServerRuntime,
+    data_dir: &Path,
+    fallback_context_manager: &Arc<StdMutex<ContextManager>>,
+    session_id: &SessionKey,
+    message: &Message,
+    seq: usize,
+    source_event_kind: &str,
+) {
     if let Some(live) = live_appui_session_context_manager(runtime, session_id) {
         let mut manager = live.lock().unwrap_or_else(|error| error.into_inner());
-        merge_appui_out_of_band_row(&mut manager, session_id, message, seq, "background_result");
+        merge_appui_out_of_band_row(&mut manager, session_id, message, seq, source_event_kind);
         publish_appui_context_status(runtime, session_id, &manager);
         if let Err(error) = persist_appui_context_snapshot(runtime, data_dir, session_id, &manager)
         {
@@ -37,7 +76,7 @@ pub(super) fn record_appui_context_manager_background_message(
                     session_id,
                     message,
                     seq,
-                    "background_result",
+                    source_event_kind,
                 );
                 publish_appui_context_status(runtime, session_id, &manager);
                 if let Err(error) =
@@ -65,7 +104,7 @@ pub(super) fn record_appui_context_manager_background_message(
     let mut manager = fallback_context_manager
         .lock()
         .unwrap_or_else(|error| error.into_inner());
-    merge_appui_out_of_band_row(&mut manager, session_id, message, seq, "background_result");
+    merge_appui_out_of_band_row(&mut manager, session_id, message, seq, source_event_kind);
     publish_appui_context_status(runtime, session_id, &manager);
     if let Err(error) = persist_appui_context_snapshot(runtime, data_dir, session_id, &manager) {
         warn!(
@@ -195,14 +234,20 @@ pub(super) fn merge_appui_out_of_band_row(
     seq: usize,
     source_event_kind: &str,
 ) {
-    // An external record is not a turn boundary: unlike background rows it
-    // must never close the receiving ledger's open tool interactions.
-    let ids = if source_event_kind == EXTERNAL_RECORD_EVENT_KIND {
-        manager.record_external_message_merging_prompt_equivalent(message, seq)
+    // An external record or `send_file` delivery is not a turn boundary:
+    // neither closes open tool interactions, and `send_file` deliveries stay
+    // out of model prompt projection.
+    let ids = if source_event_kind == crate::context_manager::SEND_FILE_DELIVERY_EVENT_KIND {
+        manager.record_send_file_delivery_message(message, seq)
     } else {
-        manager.record_persisted_message_merging_prompt_equivalent(message, seq)
+        let ids = if source_event_kind == EXTERNAL_RECORD_EVENT_KIND {
+            manager.record_external_message_merging_prompt_equivalent(message, seq)
+        } else {
+            manager.record_persisted_message_merging_prompt_equivalent(message, seq)
+        };
+        manager.mark_source_event_kind(&ids, source_event_kind);
+        ids
     };
-    manager.mark_source_event_kind(&ids, source_event_kind);
     debug!(
         session = %session_id.0,
         seq,
