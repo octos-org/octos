@@ -10,8 +10,9 @@
 //! binary; this is what is left when none of it is loaded. `octos --minimal`
 //! (or `--bare`) hands over to [`run`] before anything else is set up.
 
-use std::io::Write;
+use std::io::{IsTerminal, Write};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use clap::Parser;
 use eyre::{Result, WrapErr, bail};
@@ -97,7 +98,19 @@ fn effort(name: &str) -> Result<ReasoningEffort, serde_json::Error> {
 }
 
 /// Prints a session as it happens: answer text to stdout, the rest to stderr.
-fn print(event: Event, text: bool) {
+/// On a terminal the model's reasoning is shown too, dimmed; `thinking` tells
+/// whether the dimmed text is still open.
+fn print(event: Event, text: bool, thinking: &AtomicBool) {
+    if let Event::Reasoning(delta) = &event {
+        if text && std::io::stderr().is_terminal() {
+            if !thinking.swap(true, Ordering::Relaxed) {
+                eprint!("\x1b[2m");
+            }
+            eprint!("{delta}");
+        }
+        return;
+    }
+    end_thinking(thinking);
     match event {
         Event::Text(delta) if text => {
             print!("{delta}");
@@ -109,6 +122,13 @@ fn print(event: Event, text: bool) {
         },
         Event::Notice(notice) => eprintln!("[{notice}]"),
         _ => {}
+    }
+}
+
+/// Close the dimmed reasoning text, if it is open.
+fn end_thinking(thinking: &AtomicBool) {
+    if thinking.swap(false, Ordering::Relaxed) {
+        eprintln!("\x1b[0m");
     }
 }
 
@@ -127,7 +147,13 @@ pub fn run(args: impl IntoIterator<Item = String>) -> Result<()> {
 
 async fn chat(args: Args) -> Result<()> {
     let text = !args.json;
-    let sink: Sink = Arc::new(move |event| print(event, text));
+    let thinking = Arc::new(AtomicBool::new(false));
+    let shown = thinking.clone();
+    let sink: Sink = Arc::new(move |event| print(event, text, &shown));
+    // A person typing messages gets a prompt, where they will see it; a pipe
+    // gets none.
+    let asks =
+        args.message.is_none() && std::io::stdin().is_terminal() && std::io::stderr().is_terminal();
     let mut session: Box<dyn Session> = match args.driver.as_str() {
         "kernel" => {
             let mut agent = agent(&args)?;
@@ -156,6 +182,9 @@ async fn chat(args: Args) -> Result<()> {
     // work while a message is being answered.
     let mut lines = tokio::io::BufReader::new(tokio::io::stdin()).lines();
     loop {
+        if asks {
+            eprint!("> ");
+        }
         let prompt = match &args.message {
             Some(message) => message.clone(),
             None => tokio::select! {
@@ -192,6 +221,7 @@ async fn chat(args: Args) -> Result<()> {
                 }
             }
         };
+        end_thinking(&thinking);
         let reply = match reply {
             Ok(reply) => reply,
             Err(error) => {
