@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use eyre::{Result, eyre};
 use futures::StreamExt;
-use octos_core::chat_config::ChatConfig;
+use octos_core::chat_config::{ChatConfig, ReasoningEffort};
 use octos_core::llm_types::{StopReason, StreamEvent, TokenUsage, ToolSpec};
 use octos_core::{Message, MessageRole, ToolCall};
 
@@ -114,6 +114,9 @@ impl<'a> Agent<'a> {
         let specs: Vec<ToolSpec> = self.tools.iter().map(|tool| tool.spec()).collect();
         let mut pending = prompts;
         pending.extend(self.steering().await);
+        // Changed at most once per run, when a reply is cut off; see `reply`.
+        let mut chat = self.chat.clone();
+        let mut enlarged = false;
         loop {
             let mut more_tools = true;
             let mut continue_once = false;
@@ -135,7 +138,16 @@ impl<'a> Agent<'a> {
                     });
                 }
 
-                let streamed = self.stream(session, &specs, cancel, &mut turn_usage).await;
+                let streamed = self
+                    .reply(
+                        session,
+                        &specs,
+                        &mut chat,
+                        &mut enlarged,
+                        cancel,
+                        &mut turn_usage,
+                    )
+                    .await;
                 add_usage(&mut out.usage, &turn_usage);
                 let streamed = streamed?;
                 if streamed.cancelled {
@@ -238,11 +250,52 @@ impl<'a> Agent<'a> {
         decision
     }
 
+    /// One assistant message that holds an answer or a tool call. A reply the
+    /// output limit cut off before any text, leaving no call or a call with
+    /// broken arguments, is asked for again with reasoning off and twice the
+    /// limit, up to a quarter of the context. That happens once per run.
+    async fn reply(
+        &self,
+        session: &[Message],
+        specs: &[ToolSpec],
+        chat: &mut ChatConfig,
+        enlarged: &mut bool,
+        cancel: &CancellationToken,
+        usage: &mut TokenUsage,
+    ) -> Result<Streamed> {
+        loop {
+            let streamed = self.stream(session, specs, chat, cancel, usage).await?;
+            let message = &streamed.message;
+            let cut_off = streamed.stop == StopReason::MaxTokens
+                && message.content.is_empty()
+                && (message.tool_calls.is_none() || !streamed.bad_arguments.is_empty());
+            if cut_off && !*enlarged {
+                let cap = (self.compaction.context_tokens / 4).clamp(1024, 32768);
+                let larger = chat.max_tokens.map(|n| n.saturating_mul(2).min(cap).max(n));
+                let off = Some(ReasoningEffort::Disabled);
+                if larger != chat.max_tokens || chat.reasoning_effort != off {
+                    chat.max_tokens = larger;
+                    chat.reasoning_effort = off;
+                    *enlarged = true;
+                    continue;
+                }
+            }
+            if streamed.cancelled || !message.content.is_empty() || message.tool_calls.is_some() {
+                return Ok(streamed);
+            }
+            return Err(match streamed.stop {
+                StopReason::MaxTokens => eyre!("the reply hit the output token limit"),
+                _ => eyre!("the model returned an empty response"),
+            });
+        }
+    }
+
     /// Stream one assistant message. Deltas are emitted as they arrive.
     async fn stream(
         &self,
         session: &[Message],
         specs: &[ToolSpec],
+        chat: &ChatConfig,
         cancel: &CancellationToken,
         usage: &mut TokenUsage,
     ) -> Result<Streamed> {
@@ -253,7 +306,7 @@ impl<'a> Agent<'a> {
         let mut stream = tokio::select! {
             biased;
             _ = cancel.cancelled() => return Ok(Streamed::cancelled(String::new())),
-            stream = self.model.stream(&request, specs, &self.chat) => stream?,
+            stream = self.model.stream(&request, specs, chat) => stream?,
         };
 
         let mut text = String::new();
@@ -339,9 +392,6 @@ impl<'a> Agent<'a> {
                 arguments,
                 metadata,
             });
-        }
-        if text.is_empty() && calls.is_empty() {
-            return Err(eyre!("the model returned an empty response"));
         }
         Ok(Streamed {
             message: Message {
