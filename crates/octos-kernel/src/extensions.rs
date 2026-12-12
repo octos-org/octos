@@ -45,7 +45,8 @@ pub fn load(spec: &str) -> Result<Box<dyn Extension>> {
 
 /// The messages a `save=FILE` file holds, compactions applied: what a session
 /// continues from, after its system messages. A file that is not there yet
-/// holds none.
+/// holds none. A program stopped while its tools ran leaves calls without
+/// results in the file; those are left out, as a model would refuse them.
 pub fn saved(path: &str) -> Result<Vec<Message>> {
     let mut messages = Vec::new();
     if !std::path::Path::new(path).exists() {
@@ -61,12 +62,33 @@ pub fn saved(path: &str) -> Result<Vec<Message>> {
                 let replaced = replaced.filter(|count| *count <= messages.len());
                 let replaced = replaced.ok_or_else(|| eyre::eyre!(broken()))?;
                 let summary = serde_json::from_value(compacted["summary"].take());
+                // The count is of the session as the run that compacted held it.
+                answered(&mut messages);
                 messages.splice(..replaced, [summary.wrap_err_with(broken)?]);
             }
             None => messages.push(serde_json::from_value(line).wrap_err_with(broken)?),
         }
     }
+    answered(&mut messages);
     Ok(messages)
+}
+
+/// Drop each assistant message whose tool calls did not all get a result,
+/// together with the results it did get.
+fn answered(messages: &mut Vec<Message>) {
+    let mut at = 0;
+    while at < messages.len() {
+        let calls = messages[at].tool_calls.as_deref().unwrap_or_default();
+        let results = messages[at + 1..]
+            .iter()
+            .map_while(|m| m.tool_call_id.as_ref());
+        let results: Vec<&String> = results.collect();
+        let end = at + 1 + results.len();
+        match calls.iter().all(|call| results.contains(&&call.id)) {
+            true => at = end,
+            false => drop(messages.drain(at..end)),
+        }
+    }
 }
 
 /// An extension that is one hook.
