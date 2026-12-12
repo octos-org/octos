@@ -133,6 +133,8 @@ pub enum TurnEvent {
         reason: StopReason,
         usage: Usage,
         tool_calls: usize,
+        /// The names of the tools called, in order.
+        tool_names: Vec<String>,
     },
     /// A reply ran into the output limit before it held anything usable:
     /// what was done about it (`retry` or `stop`), with the output limit and
@@ -321,6 +323,7 @@ impl Agent<'_> {
                 reason,
                 usage: attempt,
                 tool_calls: calls.len(),
+                tool_names: calls.iter().map(|call| call.name.clone()).collect(),
             });
             if reason == StopReason::Refused {
                 let message = if text.trim().is_empty() {

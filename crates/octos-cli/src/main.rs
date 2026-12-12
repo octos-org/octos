@@ -321,6 +321,7 @@ struct ToolPolicyConfig {
 struct ConsoleHook {
     json: bool,
     ask: bool,
+    record: octos_harness::Record,
 }
 
 #[async_trait]
@@ -350,15 +351,20 @@ impl Hook for ConsoleHook {
     }
 
     fn event(&self, event: HarnessEvent) {
+        self.record.event(&event);
         match event {
             HarnessEvent::ModelResponse {
                 iteration,
                 reason,
                 usage,
                 tool_calls,
+                tool_names,
             } => eprintln!(
-                "LLM response received iteration={iteration} stop_reason={reason:?} tool_calls={tool_calls} input_tokens={} output_tokens={} cache_read_tokens={}",
-                usage.input_tokens, usage.output_tokens, usage.cache_read_tokens,
+                "LLM response received iteration={iteration} stop_reason={reason:?} tool_calls={tool_calls} tool_names={} input_tokens={} output_tokens={} cache_read_tokens={}",
+                tool_names.join(","),
+                usage.input_tokens,
+                usage.output_tokens,
+                usage.cache_read_tokens,
             ),
             HarnessEvent::Truncated {
                 how,
@@ -724,6 +730,7 @@ async fn run_chat(data_dir: PathBuf, args: ChatArgs) -> Result<()> {
     let console = ConsoleHook {
         json: args.json,
         ask,
+        record: octos_harness::Record::from_env()?,
     };
 
     let mut agent_config = AgentConfig::default();

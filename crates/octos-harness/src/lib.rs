@@ -3,6 +3,7 @@ mod context;
 mod exec;
 mod mcp;
 mod patch;
+mod record;
 pub mod sandbox;
 mod summary;
 mod tools;
@@ -13,5 +14,6 @@ pub use agent::{
 };
 pub use mcp::{McpConfig, McpManager};
 pub use octos_llm::{Block, Effort, Message, Options, Role, ToolCall, Usage};
+pub use record::Record;
 pub use tokio_util::sync::CancellationToken;
 pub use workspace::instructions;
