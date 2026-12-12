@@ -87,8 +87,8 @@ pub use local_context_probe::LocalContextProbe;
 pub use middleware::MiddlewareStack;
 #[cfg(feature = "oasp")]
 pub use oasp::{
-    OaspGroupHandle, OaspProvider, OaspSessionHandle, OaspTaskScope, current_oasp_task_scope,
-    with_oasp_task_scope,
+    OaspAsrResult, OaspEmbedder, OaspGroupHandle, OaspProvider, OaspSessionHandle, OaspTaskScope,
+    OaspTtsResult, current_oasp_task_scope, with_oasp_task_scope,
 };
 pub use ominix::{OminixClient, PlatformModels};
 pub use provider::{

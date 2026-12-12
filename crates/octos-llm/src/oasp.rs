@@ -16,7 +16,7 @@ use futures::StreamExt;
 use oasp_sdk::{
     Acl, CachePolicy, CtxHintParams, CtxHintState, GenerationParams, KvTier, OaspClient,
     OaspEndpoint, OaspError, OaspErrorCode, ReasoningEffort as OaspEffort, TaskEvent,
-    TaskSubmitParams, WorkloadClass,
+    TaskSubmitParams, TelemetryConfig, WorkloadClass,
 };
 use octos_core::{Message, MessageRole, ToolCall};
 use serde_json::{Value, json};
@@ -28,9 +28,11 @@ use std::time::{Duration, Instant};
 use tokio::sync::Mutex;
 
 mod group;
+mod multimodal;
 mod prefix;
 mod session;
 pub use group::OaspGroupHandle;
+pub use multimodal::{OaspAsrResult, OaspEmbedder, OaspTtsResult};
 use prefix::PrefixKey;
 use session::{OaspCancelGuard, OaspConnector, next_idempotency_key};
 pub use session::{
@@ -50,7 +52,7 @@ const MAX_MID_STREAM_REATTACHES: usize = 2;
 const ENSURE_READY_TIMEOUT: Duration = Duration::from_secs(5);
 
 // OASP/1.0-draft §13 error codes not yet named as variants in oasp-sdk v0.1.1.
-const OASP_CODE_OVERLOADED_SHED: i32 = -32021;
+pub(super) const OASP_CODE_OVERLOADED_SHED: i32 = -32021;
 const OASP_CODE_CONTEXT_WINDOW_EXCEEDED: i32 = -32022;
 const OASP_CODE_CONSTRAINT_INVALID: i32 = -32031;
 const OASP_CODE_PREEMPTED_UNRECOVERABLE: i32 = -32040;
@@ -142,8 +144,14 @@ impl OaspProvider {
             endpoint,
             model: Arc::from(model.as_str()),
             rpc_timeout: Duration::from_secs(300),
+            telemetry: TelemetryConfig {
+                engine_state_interval_ms: Some(0),
+                kv_residency_push: None,
+            },
             client: Arc::new(Mutex::new(None)),
             discovered_context_window: Arc::new(AtomicU32::new(0)),
+            latest_engine_state: Arc::new(std::sync::Mutex::new(None)),
+            latest_kv_residency: Arc::new(std::sync::Mutex::new(HashMap::new())),
         };
         Self {
             connector,
@@ -197,6 +205,11 @@ impl OaspProvider {
 
     pub fn with_default_acl(mut self, acl: Acl) -> Self {
         self.default_acl = Some(acl);
+        self
+    }
+
+    pub fn with_telemetry(mut self, telemetry: TelemetryConfig) -> Self {
+        self.connector.telemetry = telemetry;
         self
     }
 
@@ -783,6 +796,10 @@ impl LlmProvider for OaspProvider {
 
     fn oasp_session(&self) -> Option<OaspSessionHandle> {
         Some(self.session_handle())
+    }
+
+    fn export_metrics(&self) -> Option<Value> {
+        self.session_handle().telemetry_metrics_json()
     }
 
     fn api_style(&self) -> Option<ApiStyle> {
