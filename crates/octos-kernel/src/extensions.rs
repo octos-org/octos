@@ -6,7 +6,9 @@ use std::io::{BufRead, Write};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use crate::{Event, Extension, Hook, ToolCall, ToolOutput, Turn, TurnDecision, async_trait};
+use crate::{
+    Event, Extension, Hook, Message, ToolCall, ToolOutput, Turn, TurnDecision, async_trait,
+};
 use eyre::{Result, WrapErr, bail};
 
 pub const NAMES: &str = "approve, turns=N, save=FILE";
@@ -39,6 +41,32 @@ pub fn load(spec: &str) -> Result<Box<dyn Extension>> {
         }
         _ => bail!("unknown extension `{spec}`; available: {NAMES}"),
     })
+}
+
+/// The messages a `save=FILE` file holds, compactions applied: what a session
+/// continues from, after its system messages. A file that is not there yet
+/// holds none.
+pub fn saved(path: &str) -> Result<Vec<Message>> {
+    let mut messages = Vec::new();
+    if !std::path::Path::new(path).exists() {
+        return Ok(messages);
+    }
+    let file = std::fs::File::open(path).wrap_err_with(|| format!("cannot open {path}"))?;
+    for (number, line) in std::io::BufReader::new(file).lines().enumerate() {
+        let broken = || format!("{path}, line {}: not a saved message", number + 1);
+        let mut line: serde_json::Value = serde_json::from_str(&line?).wrap_err_with(broken)?;
+        match line.get_mut("compacted").map(serde_json::Value::take) {
+            Some(mut compacted) => {
+                let replaced = compacted["replaced"].as_u64().map(|count| count as usize);
+                let replaced = replaced.filter(|count| *count <= messages.len());
+                let replaced = replaced.ok_or_else(|| eyre::eyre!(broken()))?;
+                let summary = serde_json::from_value(compacted["summary"].take());
+                messages.splice(..replaced, [summary.wrap_err_with(broken)?]);
+            }
+            None => messages.push(serde_json::from_value(line).wrap_err_with(broken)?),
+        }
+    }
+    Ok(messages)
 }
 
 /// An extension that is one hook.
