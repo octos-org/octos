@@ -134,7 +134,12 @@ pub enum TurnEvent {
         usage: Usage,
         tool_calls: usize,
     },
+    /// The session was cut down to fit: by which way, its estimated tokens
+    /// before and after, and the messages it has now.
     Compacted {
+        how: &'static str,
+        tokens_before: usize,
+        tokens_after: usize,
         messages: usize,
     },
     Terminal {

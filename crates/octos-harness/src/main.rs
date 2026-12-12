@@ -194,6 +194,14 @@ impl Hook for Console {
                 "LLM response received iteration={iteration} stop_reason={reason:?} tool_calls={tool_calls} input_tokens={} output_tokens={} cache_read_tokens={}",
                 usage.input_tokens, usage.output_tokens, usage.cache_read_tokens,
             ),
+            TurnEvent::Compacted {
+                how,
+                tokens_before,
+                tokens_after,
+                messages,
+            } => eprintln!(
+                "Context compacted how={how} tokens_before={tokens_before} tokens_after={tokens_after} messages={messages}"
+            ),
             TurnEvent::Text { text } if !self.json => {
                 print!("{text}");
                 let _ = io::stdout().flush();
