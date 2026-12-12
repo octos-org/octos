@@ -452,7 +452,8 @@ impl octos_kernel::Hook for Policy<'_> {
         // or the whole session when no summary could be written.
         let state = &mut *self.state.lock().unwrap();
         let tokens_before = context::estimate(history);
-        let trimmed = context::compact(history, &mut state.task, state.budget);
+        // Down to half, so that the next trim is some way off.
+        let trimmed = context::compact(history, &mut state.task, state.budget, state.budget / 2);
         match failed {
             Some(usage) => self
                 .host
@@ -484,7 +485,8 @@ impl octos_kernel::Hook for Policy<'_> {
         if !state.recovered_context && error.context_overflow() {
             state.recovered_context = true;
             let tokens_before = context::estimate(history);
-            if context::compact(history, &mut state.task, (state.budget / 2).max(512)) {
+            let half = (state.budget / 2).max(512);
+            if context::compact(history, &mut state.task, half, half) {
                 self.host
                     .event(compacted("trim", tokens_before, history, Usage::default()));
                 return Recover::Retry;
