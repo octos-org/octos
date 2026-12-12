@@ -28,7 +28,8 @@ use crate::{Event, Failed, KernelSession, Session, Sink, Start};
 ///
 /// Options you always pass can go in ~/.octos/minimal.args, one a line as
 /// on the command line (`--model NAME`); `#` starts a comment. An option
-/// given on the command line replaces the same option of the file.
+/// given on the command line replaces the same option of the file; a switch
+/// of the file, such as `--json`, stays on.
 #[derive(Parser)]
 #[command(name = "octos --minimal", version)]
 struct Args {
@@ -161,7 +162,7 @@ pub fn run(args: impl IntoIterator<Item = String>) -> Result<()> {
 }
 
 /// The options in `~/.octos/minimal.args`, if there is such a file: on each
-/// line an option and, after the first space, its value. Options that are
+/// line an option and, after the first space or `=`, its value. Options that are
 /// among `given`, the command line's own, are left out.
 fn defaults(given: &[String]) -> Result<Vec<String>> {
     let Some(home) = std::env::var_os("HOME") else {
@@ -180,7 +181,8 @@ fn defaults(given: &[String]) -> Result<Vec<String>> {
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
-        let (option, value) = line.split_once(char::is_whitespace).unwrap_or((line, ""));
+        let ends = |c: char| c.is_whitespace() || c == '=';
+        let (option, value) = line.split_once(ends).unwrap_or((line, ""));
         let same = |arg: &String| arg.split('=').next() == Some(option);
         if given.iter().any(same) {
             continue;
@@ -207,6 +209,11 @@ async fn chat(args: Args) -> Result<()> {
             let mut agent = agent(&args)?;
             let mut messages = vec![system(&args)?];
             if let Some(file) = &args.session {
+                if args.ext.contains(&format!("save={file}")) {
+                    bail!(
+                        "--session {file} already saves to that file; leave out --ext save={file}"
+                    );
+                }
                 messages.extend(extensions::saved(file)?);
                 agent = agent.with_extension(&*extensions::load(&format!("save={file}"))?);
             }
