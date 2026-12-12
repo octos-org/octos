@@ -11,7 +11,7 @@ members = [
 ]
 
 [workspace.package]
-version = "3.0.0-slim"
+version = "3.0.0"
 edition = "2024"
 rust-version = "1.88.0"
 authors = ["octos team"]

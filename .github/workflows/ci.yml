@@ -1,9 +1,9 @@
 name: CI
 on:
   push:
-    branches: [v3-slim]
+    branches: [next]
   pull_request:
-    branches: [v3-slim]
+    branches: [next]
   workflow_dispatch:
 
 concurrency:

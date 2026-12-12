@@ -1,10 +1,10 @@
-# Octos `v3-slim` Scope, Extensions & Migration Status
+# Octos (`next` Branch) Scope, Extensions & Migration Status
 
-> **Status (`v3-slim` working branch — `main` is untouched):** `v3-slim` is an aggressive slimming branch (~17.6K LOC across 6 crates). **`main` will not be modified or replaced until maintainer alignment on [octos#4091](https://github.com/octos-org/octos/issues/4091) and benchmark/acceptance gates pass.** All legacy code remains intact on `main`.
+> **Status (`next` working branch — `main` is untouched):** `next` consolidates Octos into ~20K LOC across 7 crates (`octos-llm`, `octos-kernel`, `octos-harness`, `octos-ui-protocol`, `octos-store`, `octos-server`, `octos-cli`). **`main` will not be modified or replaced until maintainer alignment on [octos#4091](https://github.com/octos-org/octos/issues/4091) and benchmark/acceptance gates pass.** All legacy code remains intact on `main`.
 
 ## Legacy Feature Accounting (Honest Classification)
 
-Each legacy module on `main` falls into one of three categories: **Extracted (core parity)**, **Simplified Replacement (reduced scope)**, or **Removed (not in `v3-slim` or split repos)**.
+Each legacy module on `main` falls into one of three categories: **Extracted (core parity)**, **Simplified Replacement (reduced scope)**, or **Removed (not in `next` or split repos)**.
 
 ### 1. Extracted / Simplified into Standalone Repos (Install On Demand)
 
@@ -15,14 +15,14 @@ Each legacy module on `main` falls into one of three categories: **Extracted (co
 | `crates/app-skills/office`, `crates/app-skills/pptx-runtime` | **Simplified replacement** | [`octos-org/octos-office`](https://github.com/octos-org/octos-office) | Pure-Rust OOXML CLI + MCP Server (`create_docx/xlsx/pptx`, `extract`, `unpack`/`pack` with zip-slip/zip-bomb checks; runtime system font discovery). **Omitted:** `pptx-runtime` DeckCraft 19K-LOC layout/visual renderer, QA/proof wrappers, embedded font build scripts. |
 | `crates/octos-ext-voice`, `crates/platform-skills/voice` | **Simplified replacement** | [`octos-org/octos-voice`](https://github.com/octos-org/octos-voice) | Standalone MCP Server: `voice_synthesize`, `voice_transcribe`, `voice_status` (OpenAI-compatible TTS/STT + local fallback). **Omitted:** real-time full-duplex voice turns, OminiX voice model management. |
 
-### 2. Kept in `v3-slim` Core (Minimal Form)
+### 2. Kept in `next` Core (Minimal Form)
 
-- **Harness & LLM** (`octos-llm`, `octos-harness`): Single agent loop, 7 core coding tools (`exec_command`, `read_file`, `write_file`, `edit_file`, `apply_patch`, `search`, `subagent`), MCP client, `AGENTS.md`/`SKILL.md`/`MEMORY.md` loading, OpenAI/Anthropic/Gemini/OpenAI-compatible providers + `FallbackProvider` failover. *(Note: macOS Seatbelt / bwrap sandbox fine-grained isolation is lighter than `main` and tracked in `#4091`.)*
+- **LLM, Kernel & Harness** (`octos-llm`, `octos-kernel`, `octos-harness`): L1 policy-free loop (`octos-kernel`) + L2 policy hooks, 7 core coding tools (`exec_command`, `read_file`, `write_file`, `edit_file`, `apply_patch`, `search`, `subagent`), MCP client, `AGENTS.md`/`SKILL.md`/`MEMORY.md` loading, Linux `bwrap` / macOS Seatbelt sandbox, OpenAI/Anthropic/Gemini/OpenAI-compatible/OASP providers + `FallbackProvider` failover.
 - **Server, Store & CLI** (`octos-store`, `octos-ui-protocol`, `octos-server`, `octos-cli`): Thin Axum HTTP + OUP WS, SQLite WAL + JSONL store, solo mode + minimal multi-user (one-time login links, team invite links, `owner`/`editor`/`reviewer` RBAC), minimal unified `goal` + 5-field `cron`, `usage/summary`, `session/search`, `octos ext` & `octos skill`.
 
-### 3. Removed (Not Carried Forward in `v3-slim`)
+### 3. Removed (Not Carried Forward in `next`)
 
-- `octos-llm`: `oasp`, `vertex`, `openai_responses`, `credential_pool`, `adaptive`, `ominix`, billing/quota enforcement.
+- `octos-llm`: `vertex`, `openai_responses`, `credential_pool`, `adaptive`, `ominix`, billing/quota enforcement.
 - `octos-server` / `octos-agent` / extra crates: `octos-fleet` & `octos-fleet-worker`, `peers` / `octos-ext-peers`, `octos-memory` vector/entity store & `octos-embed-llama`, `octos-plugin` legacy SDK, `octos-services`, `octos-workflows`, `octos-diagnostics`, `weather`, `smart-home`, `ominix_runtime`, mandatory SMTP OTP login, heavy admin audit/metrics dashboards, `scripts/export-minimal.py`, and runtime legacy data recovery layers. *(Offline one-shot migration tool proposal is tracked in [octos#4091](https://github.com/octos-org/octos/issues/4091).)*
 
 ---

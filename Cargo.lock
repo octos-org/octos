@@ -1294,7 +1294,7 @@ dependencies = [
 
 [[package]]
 name = "octos-cli"
-version = "3.0.0-slim"
+version = "3.0.0"
 dependencies = [
  "async-trait",
  "clap",
@@ -1318,7 +1318,7 @@ dependencies = [
 
 [[package]]
 name = "octos-harness"
-version = "3.0.0-slim"
+version = "3.0.0"
 dependencies = [
  "async-trait",
  "base64",
@@ -1343,7 +1343,7 @@ dependencies = [
 
 [[package]]
 name = "octos-kernel"
-version = "3.0.0-slim"
+version = "3.0.0"
 dependencies = [
  "async-trait",
  "futures",
@@ -1356,7 +1356,7 @@ dependencies = [
 
 [[package]]
 name = "octos-llm"
-version = "3.0.0-slim"
+version = "3.0.0"
 dependencies = [
  "futures",
  "reqwest 0.13.2",
@@ -1372,7 +1372,7 @@ dependencies = [
 
 [[package]]
 name = "octos-server"
-version = "3.0.0-slim"
+version = "3.0.0"
 dependencies = [
  "async-trait",
  "axum",
@@ -1403,7 +1403,7 @@ dependencies = [
 
 [[package]]
 name = "octos-store"
-version = "3.0.0-slim"
+version = "3.0.0"
 dependencies = [
  "base64",
  "chrono",
@@ -1422,7 +1422,7 @@ dependencies = [
 
 [[package]]
 name = "octos-ui-protocol"
-version = "3.0.0-slim"
+version = "3.0.0"
 dependencies = [
  "chrono",
  "serde",
