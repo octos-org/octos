@@ -14,7 +14,7 @@ use rmcp::{
 use serde::Deserialize;
 use tokio::process::Command;
 
-use crate::{context, tools::Output};
+use crate::{context, tools, tools::Output};
 
 #[derive(Clone, Deserialize)]
 #[serde(tag = "transport", rename_all = "snake_case")]
@@ -146,10 +146,6 @@ impl McpManager {
         self.tools.values().map(|tool| tool.spec.clone()).collect()
     }
 
-    pub(crate) fn contains(&self, name: &str) -> bool {
-        self.tools.contains_key(name)
-    }
-
     pub(crate) async fn call(&self, call: &ToolCall) -> Result<Output> {
         let tool = self
             .tools
@@ -201,5 +197,20 @@ impl McpManager {
             content,
             is_error: result.is_error.unwrap_or(false),
         })
+    }
+}
+
+#[async_trait::async_trait]
+impl octos_kernel::Tools for McpManager {
+    fn specs(&self) -> Vec<ToolSpec> {
+        self.specs()
+    }
+
+    async fn run(
+        &self,
+        call: &ToolCall,
+        _: &octos_kernel::CancellationToken,
+    ) -> octos_kernel::Output {
+        tools::output(self.call(call).await)
     }
 }

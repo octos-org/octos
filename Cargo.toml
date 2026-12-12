@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/octos-llm",
+    "crates/octos-kernel",
     "crates/octos-harness",
     "crates/octos-ui-protocol",
     "crates/octos-store",
@@ -26,6 +27,7 @@ double_must_use = "allow"
 [workspace.dependencies]
 # Internal crates
 octos-llm = { path = "crates/octos-llm" }
+octos-kernel = { path = "crates/octos-kernel" }
 octos-harness = { path = "crates/octos-harness" }
 octos-ui-protocol = { path = "crates/octos-ui-protocol" }
 octos-store = { path = "crates/octos-store" }

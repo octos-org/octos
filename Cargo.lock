@@ -1329,6 +1329,7 @@ dependencies = [
  "globset",
  "ignore",
  "libc",
+ "octos-kernel",
  "octos-llm",
  "regex",
  "rmcp",
@@ -1336,6 +1337,19 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
+ "tokio",
+ "tokio-util",
+]
+
+[[package]]
+name = "octos-kernel"
+version = "3.0.0-slim"
+dependencies = [
+ "async-trait",
+ "futures",
+ "octos-llm",
+ "serde",
+ "serde_json",
  "tokio",
  "tokio-util",
 ]

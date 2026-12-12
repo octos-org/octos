@@ -7,7 +7,7 @@ use octos_llm::{Block, ToolCall, ToolSpec};
 use regex::Regex;
 use serde_json::{Value, json};
 
-use crate::{Session, context, patch, workspace::Workspace};
+use crate::{context, exec::Commands, patch, workspace::Workspace};
 
 const OUTPUT_LIMIT: usize = 24_000;
 
@@ -30,6 +30,22 @@ impl Output {
         Self {
             is_error: true,
             ..Self::text(text)
+        }
+    }
+}
+
+/// What a tool run gave, as the loop takes it.
+pub(crate) fn output(result: Result<Output>) -> octos_kernel::Output {
+    result
+        .unwrap_or_else(|error| Output::error(error.to_string()))
+        .into()
+}
+
+impl From<Output> for octos_kernel::Output {
+    fn from(output: Output) -> Self {
+        Self {
+            content: output.content,
+            is_error: output.is_error,
         }
     }
 }
@@ -101,7 +117,8 @@ pub(crate) fn read_only(call: &ToolCall) -> bool {
 }
 
 pub(crate) async fn run(
-    session: &Session,
+    workspace: &Workspace,
+    commands: &Commands,
     call: &ToolCall,
     confined: bool,
     images: bool,
@@ -116,23 +133,22 @@ pub(crate) async fn run(
                 .min(120_000),
         );
         let (text, error) = if let Some(id) = args["job_id"].as_u64() {
-            session.commands.poll(id, wait).await?
+            commands.poll(id, wait).await?
         } else {
             let cmd = args["cmd"]
                 .as_str()
                 .or_else(|| args["command"].as_str())
                 .ok_or_else(|| eyre!("cmd is required"))?;
-            let cwd = session.workspace().join(
+            let cwd = workspace.root().join(
                 args["cwd"]
                     .as_str()
                     .or_else(|| args["workdir"].as_str())
                     .unwrap_or("."),
             );
-            session
-                .commands
+            commands
                 .exec(
                     cmd,
-                    session.workspace(),
+                    workspace.root(),
                     &cwd,
                     confined,
                     wait,
@@ -144,7 +160,7 @@ pub(crate) async fn run(
         output.is_error = error;
         return Ok(output);
     }
-    let workspace = session.workspace.clone();
+    let workspace = workspace.clone();
     let args = args.clone();
     let name = call.name.clone();
     tokio::task::spawn_blocking(move || {
