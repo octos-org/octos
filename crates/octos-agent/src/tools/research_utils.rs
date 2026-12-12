@@ -158,6 +158,7 @@ async fn one_shot_chat(llm: &dyn LlmProvider, prompt: String) -> Result<(String,
         // One-shot: each map-reduce prompt is unique and sent exactly once —
         // opt out of the 1.25x cache-write premium.
         cache_retention: octos_llm::CacheRetention::None,
+        schedule: Some(octos_llm::CallSchedule::batch()),
         ..Default::default()
     };
 

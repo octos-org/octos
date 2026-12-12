@@ -109,6 +109,7 @@ fn one_shot_chat_config(max_tokens: u32, temperature: f32) -> ChatConfig {
         // One-shot background generation; never replayed within a cache TTL,
         // so skip cache writes.
         cache_retention: octos_llm::CacheRetention::None,
+        schedule: Some(octos_llm::CallSchedule::control()),
         ..ChatConfig::default()
     }
 }

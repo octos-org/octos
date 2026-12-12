@@ -740,3 +740,101 @@ pub(crate) fn stream_with_lane_offset(
             })),
     )
 }
+
+/// Run `tasks` concurrently in order; when `provider` is backed by an OASP
+/// runtime, binds them to a correlated `GroupPolicy::All` group with
+/// `straggler_boost = true` and `Batch` scheduling.
+pub async fn run_correlated_batch<F, T>(
+    provider: &dyn LlmProvider,
+    max_concurrency: Option<usize>,
+    tasks: Vec<F>,
+) -> Vec<T>
+where
+    F: std::future::Future<Output = T>,
+{
+    #[cfg(feature = "oasp")]
+    if let Some(session) = provider.oasp_session() {
+        return session.run_all_batch(max_concurrency, None, 0, tasks).await;
+    }
+    #[cfg(not(feature = "oasp"))]
+    let _ = provider;
+    use futures::StreamExt;
+    let limit = max_concurrency.unwrap_or(tasks.len()).max(1);
+    futures::stream::iter(tasks).buffered(limit).collect().await
+}
+
+/// Run `tasks` concurrently and return the first `Ok(T)`; when `provider` is
+/// backed by an OASP runtime, binds them to a `GroupPolicy::Race` group so the
+/// engine cancels losing siblings in-slot.
+pub async fn run_correlated_race<F, T, E>(
+    provider: &dyn LlmProvider,
+    tasks: Vec<F>,
+) -> std::result::Result<T, Vec<E>>
+where
+    F: std::future::Future<Output = std::result::Result<T, E>>,
+{
+    #[cfg(feature = "oasp")]
+    if let Some(session) = provider.oasp_session() {
+        return session.run_race(None, 0, tasks).await;
+    }
+    #[cfg(not(feature = "oasp"))]
+    let _ = provider;
+    use futures::stream::{FuturesUnordered, StreamExt};
+    let mut pending: FuturesUnordered<F> = tasks.into_iter().collect();
+    let mut errors = Vec::new();
+    while let Some(res) = pending.next().await {
+        match res {
+            Ok(val) => return Ok(val),
+            Err(err) => errors.push(err),
+        }
+    }
+    Err(errors)
+}
+
+/// Run `tasks` concurrently until `quorum` succeed (or quorum becomes
+/// unreachable); when `provider` is backed by an OASP runtime, binds them to a
+/// `GroupPolicy::Quorum(quorum)` group with `cancel_on_fail = true`.
+pub async fn run_correlated_quorum<F, T, E>(
+    provider: &dyn LlmProvider,
+    quorum: usize,
+    tasks: Vec<F>,
+) -> std::result::Result<Vec<T>, Vec<E>>
+where
+    F: std::future::Future<Output = std::result::Result<T, E>>,
+{
+    #[cfg(feature = "oasp")]
+    if let Some(session) = provider.oasp_session() {
+        return session.run_quorum(quorum, None, 0, tasks).await;
+    }
+    #[cfg(not(feature = "oasp"))]
+    let _ = provider;
+    use futures::stream::{FuturesUnordered, StreamExt};
+    if quorum == 0 {
+        return Ok(Vec::new());
+    }
+    let mut remaining = tasks.len();
+    if remaining < quorum {
+        return Err(Vec::new());
+    }
+    let mut pending: FuturesUnordered<F> = tasks.into_iter().collect();
+    let mut winners = Vec::with_capacity(quorum);
+    let mut errors = Vec::new();
+    while let Some(res) = pending.next().await {
+        remaining -= 1;
+        match res {
+            Ok(val) => {
+                winners.push(val);
+                if winners.len() >= quorum {
+                    return Ok(winners);
+                }
+            }
+            Err(err) => {
+                errors.push(err);
+                if winners.len() + remaining < quorum {
+                    break;
+                }
+            }
+        }
+    }
+    Err(errors)
+}

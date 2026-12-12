@@ -156,29 +156,46 @@ impl Tool for SynthesizeResearchTool {
             });
         }
 
-        // Step 3: Map phase — extract findings from each batch
+        // Step 3: Map phase — extract findings from each batch concurrently
+        // (bound to an OASP `all` group with `straggler_boost` when backed by
+        // an OASP provider).
         let total_batches = batches.len();
         let mut partials = Vec::with_capacity(total_batches);
-
-        for (i, batch) in batches.iter().enumerate() {
-            info!(
-                batch = i + 1,
-                total = total_batches,
-                files_in_batch = batch.len(),
-                "extracting findings from batch"
-            );
-
-            match research_utils::extract_findings(
-                self.llm.as_ref(),
-                &input.query,
-                input.focus.as_deref(),
-                &files,
-                batch,
-                i + 1,
-                total_batches,
-            )
-            .await
-            {
+        let batch_futures: Vec<_> = batches
+            .iter()
+            .enumerate()
+            .map(|(i, batch)| {
+                let llm = self.llm.as_ref();
+                let query = input.query.as_str();
+                let focus = input.focus.as_deref();
+                let files_ref = &files;
+                async move {
+                    info!(
+                        batch = i + 1,
+                        total = total_batches,
+                        files_in_batch = batch.len(),
+                        "extracting findings from batch"
+                    );
+                    (
+                        i + 1,
+                        research_utils::extract_findings(
+                            llm,
+                            query,
+                            focus,
+                            files_ref,
+                            batch,
+                            i + 1,
+                            total_batches,
+                        )
+                        .await,
+                    )
+                }
+            })
+            .collect();
+        for (batch_num, outcome) in
+            octos_llm::run_correlated_batch(self.llm.as_ref(), Some(4), batch_futures).await
+        {
+            match outcome {
                 Ok((findings, usage)) => {
                     total_tokens.input_tokens += usage.input_tokens;
                     total_tokens.output_tokens += usage.output_tokens;
@@ -187,7 +204,7 @@ impl Tool for SynthesizeResearchTool {
                     }
                 }
                 Err(e) => {
-                    tracing::warn!(batch = i + 1, error = %e, "batch extraction failed");
+                    tracing::warn!(batch = batch_num, error = %e, "batch extraction failed");
                 }
             }
         }
