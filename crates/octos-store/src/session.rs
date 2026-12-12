@@ -460,6 +460,17 @@ impl Store {
     // -----------------------------------------------------------------------
 
     /// Aggregate token usage & turn counts (total and per UTC day) for `profile_id`.
+    /// Record what a turn used when it ended without an assistant message:
+    /// the usage goes on the turn's user message, so `usage_summary` counts it.
+    pub fn set_turn_usage(&self, session_id: &str, turn_id: &str, usage: &TurnUsage) -> Result<()> {
+        self.lock_conn().execute(
+            "UPDATE messages SET usage_json = ?3
+             WHERE session_id = ?1 AND turn_id = ?2 AND role = 'user'",
+            params![session_id, turn_id, serde_json::to_string(usage)?],
+        )?;
+        Ok(())
+    }
+
     pub fn usage_summary(
         &self,
         profile_id: &str,

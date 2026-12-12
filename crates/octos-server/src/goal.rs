@@ -348,12 +348,15 @@ async fn execute_goal_turn(
                 outcome = Some(Ok(text));
                 break;
             }
-            TurnEvent::Error { message } => {
+            TurnEvent::Error { message, usage } => {
+                if let Some(usage) = &usage {
+                    let _ = state.store.set_turn_usage(&sess.session_id, &turn_id, usage);
+                }
                 state.hub.emit_session_event(
                     &sess.session_id,
                     Some(&turn_id),
                     events::TURN_ERROR,
-                    json!({ "turn_id": turn_id, "message": message }),
+                    json!({ "turn_id": turn_id, "message": message, "usage": usage }),
                 );
                 outcome = Some(Err(message));
                 break;

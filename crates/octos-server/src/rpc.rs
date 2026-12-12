@@ -1262,13 +1262,16 @@ async fn handle_turn_start(
                     );
                     break;
                 }
-                TurnEvent::Error { message } => {
+                TurnEvent::Error { message, usage } => {
                     completed = true;
+                    if let Some(usage) = &usage {
+                        let _ = st.store.set_turn_usage(&sid, &tid, usage);
+                    }
                     st.hub.emit_session_event(
                         &sid,
                         Some(&tid),
                         events::TURN_ERROR,
-                        json!({ "message": message }),
+                        json!({ "message": message, "usage": usage }),
                     );
                     break;
                 }

@@ -129,6 +129,8 @@ pub enum TurnEvent {
     },
     Error {
         message: String,
+        /// Tokens the turn used before it failed, when the backend counted them.
+        usage: Option<TurnUsage>,
     },
 }
 
@@ -235,7 +237,7 @@ impl TurnBackend for DefaultTurnBackend {
 
                 let response = tokio::select! {
                     _ = task_handle.cancelled() => {
-                        let _ = events.send(TurnEvent::Error { message: "turn interrupted".into() }).await;
+                        let _ = events.send(TurnEvent::Error { message: "turn interrupted".into(), usage: None }).await;
                         return;
                     }
                     res = builder.send() => res,
@@ -285,6 +287,7 @@ impl TurnBackend for DefaultTurnBackend {
                             let _ = events
                                 .send(TurnEvent::Error {
                                     message: format!("invalid LLM response: {e}"),
+                                    usage: None,
                                 })
                                 .await;
                             return;
@@ -296,6 +299,7 @@ impl TurnBackend for DefaultTurnBackend {
                         let _ = events
                             .send(TurnEvent::Error {
                                 message: format!("LLM request failed ({status}): {text}"),
+                                usage: None,
                             })
                             .await;
                         return;
@@ -304,6 +308,7 @@ impl TurnBackend for DefaultTurnBackend {
                         let _ = events
                             .send(TurnEvent::Error {
                                 message: format!("LLM network error: {e}"),
+                                usage: None,
                             })
                             .await;
                         return;
@@ -316,6 +321,7 @@ impl TurnBackend for DefaultTurnBackend {
                 let _ = events
                     .send(TurnEvent::Error {
                         message: "turn interrupted".into(),
+                        usage: None,
                     })
                     .await;
                 return;
