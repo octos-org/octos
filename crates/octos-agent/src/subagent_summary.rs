@@ -434,6 +434,7 @@ async fn fetch_summary(
         cache_retention: octos_llm::CacheRetention::None,
         prompt_cache_context: None,
         media_scope_root: None,
+        schedule: Some(octos_llm::CallSchedule::background()),
     };
     let messages = vec![Message::user(prompt)];
     let fut = async move { provider.chat(&messages, &[], &config).await };

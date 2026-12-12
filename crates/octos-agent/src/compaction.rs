@@ -863,6 +863,7 @@ fn compaction_chat_config(model_max_output: u32, summary_budget: u32) -> ChatCon
         reasoning_effort: Some(octos_llm::ReasoningEffort::Low),
         temperature: Some(0.2),
         cache_retention: octos_llm::CacheRetention::None,
+        schedule: Some(octos_llm::CallSchedule::background()),
         ..Default::default()
     }
 }

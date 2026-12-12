@@ -2876,6 +2876,7 @@ impl Agent {
             tool_success.extend(batch_success);
             tool_mutations.extend(batch_mutations);
         }
+        self.llm.hint_context_prefetch();
         turn.observe_mutations(tool_mutations);
         if let Some(terminal_tools) = terminal_tools_for_turn {
             let tool_name_by_id: HashMap<&str, &str> = limited_response

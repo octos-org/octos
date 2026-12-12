@@ -328,7 +328,8 @@ impl LlmProvider for ProviderChain {
     }
 
     crate::provider::delegate_llm_methods!(self => self.slots[self.pick_start()].provider;
-        model_id, provider_name, provider_metadata, api_style
+        model_id, provider_name, provider_metadata, api_style,
+        hint_context_prefetch, drop_context_anchors, oasp_session
     );
 
     fn provider_metadata_for_index(&self, provider_index: Option<usize>) -> ProviderMetadata {

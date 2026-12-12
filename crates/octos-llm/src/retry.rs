@@ -469,6 +469,7 @@ impl LlmProvider for RetryProvider {
         context_window, estimate_request_tokens, probed_model_limits, max_output_tokens,
         accepts_image_input, model_id, provider_name, provider_metadata,
         provider_metadata_for_index, provider_lane_count, api_style,
-        supports_semantic_checkpoint_hints, report_late_failure
+        supports_semantic_checkpoint_hints, hint_context_prefetch,
+        drop_context_anchors, oasp_session, report_late_failure
     );
 }

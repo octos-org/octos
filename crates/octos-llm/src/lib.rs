@@ -61,8 +61,8 @@ pub use cache_manifest::{
 };
 pub use call_policy::{LlmCallPolicy, current_llm_call_policy, with_llm_call_policy};
 pub use config::{
-    CacheRetention, ChatConfig, PromptCacheContext, ReasoningEffort, ResponseFormat,
-    SemanticCheckpointHint, ToolChoice,
+    CacheRetention, CallDeadlinePolicy, CallSchedule, ChatConfig, PromptCacheContext,
+    ReasoningEffort, ResponseFormat, SemanticCheckpointHint, ToolChoice, WorkloadClassHint,
 };
 pub use content_classifier::{
     ClassificationDecision, ContentClassifier, HarnessRoutingDecisionPayload, ModelTier,
@@ -86,7 +86,9 @@ pub use lane::{
 pub use local_context_probe::LocalContextProbe;
 pub use middleware::MiddlewareStack;
 #[cfg(feature = "oasp")]
-pub use oasp::OaspProvider;
+pub use oasp::{
+    OaspProvider, OaspSessionHandle, OaspTaskScope, current_oasp_task_scope, with_oasp_task_scope,
+};
 pub use ominix::{OminixClient, PlatformModels};
 pub use provider::{
     ApiStyle, DEFAULT_EMBEDDING_CONNECT_TIMEOUT_SECS, DEFAULT_EMBEDDING_TIMEOUT_SECS,

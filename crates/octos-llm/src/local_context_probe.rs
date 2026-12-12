@@ -755,7 +755,8 @@ impl LlmProvider for LocalContextProbe {
         max_output_tokens, estimate_request_tokens, accepts_image_input,
         model_id, provider_name, api_style, provider_metadata,
         provider_metadata_for_index, provider_lane_count,
-        supports_semantic_checkpoint_hints, export_metrics,
+        supports_semantic_checkpoint_hints, hint_context_prefetch,
+        drop_context_anchors, oasp_session, export_metrics,
         report_late_failure, report_stream_metrics
     );
 }
