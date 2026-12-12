@@ -2,7 +2,9 @@
 //!
 //! Features:
 //! - Persistent full-duplex multiplexed connection via [`oasp_sdk::OaspClient`]
-//! - Transparent reconnect on closed socket or engine epoch rollover
+//! - Transparent reconnect on closed socket or engine epoch rollover, with
+//!   idempotent `task.submit` and `task.attach` replay recovery
+//! - Automatic in-flight `task.cancel` when a stream or chat future is dropped
 //! - Multi-peer-safe stateful prefix continuation (`ctx_id` + incremental `delta`)
 //!   with automatic full-history fallback on `-32010` (`ContextNotFound`)
 //! - Native streaming of text, reasoning, and tool calls (`tool_call_start`/
@@ -18,15 +20,17 @@ use oasp_sdk::{
 };
 use octos_core::{Message, MessageRole, ToolCall};
 use serde_json::{Value, json};
-use std::collections::{HashMap, hash_map::DefaultHasher};
-use std::hash::{Hash, Hasher};
+use std::collections::HashMap;
 use std::path::Path;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, Ordering};
-use std::time::{Duration, Instant};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::Mutex;
 
-use crate::config::{CacheRetention, ChatConfig, ReasoningEffort, ToolChoice};
+mod prefix;
+use prefix::PrefixKey;
+
+use crate::config::{CacheRetention, ChatConfig, ReasoningEffort, ResponseFormat, ToolChoice};
 use crate::error::{LlmError, LlmErrorKind};
 use crate::provider::{ApiStyle, LlmProvider};
 use crate::types::{
@@ -35,6 +39,129 @@ use crate::types::{
 };
 
 const MAX_CONTINUATION_ENTRIES: usize = 128;
+const MAX_MID_STREAM_REATTACHES: usize = 2;
+const ENSURE_READY_TIMEOUT: Duration = Duration::from_secs(5);
+
+// OASP/1.0-draft §13 error codes not yet named as variants in oasp-sdk v0.1.1.
+const OASP_CODE_OVERLOADED_SHED: i32 = -32021;
+const OASP_CODE_CONTEXT_WINDOW_EXCEEDED: i32 = -32022;
+const OASP_CODE_CONSTRAINT_INVALID: i32 = -32031;
+const OASP_CODE_PREEMPTED_UNRECOVERABLE: i32 = -32040;
+
+fn next_idempotency_key() -> String {
+    static BOOT_MS: OnceLock<u128> = OnceLock::new();
+    static SEQ: AtomicU64 = AtomicU64::new(1);
+    let boot = *BOOT_MS.get_or_init(|| {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0)
+    });
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    format!("octos-{}-{boot}-{seq}", std::process::id())
+}
+
+/// RAII guard that sends `task.cancel` when an in-flight OASP task is dropped
+/// before reaching a terminal event (turn cancel, Ctrl+C, steering, timeout).
+struct OaspCancelGuard {
+    client: OaspClient,
+    task_id: String,
+    reason: &'static str,
+    armed: bool,
+}
+
+impl OaspCancelGuard {
+    fn new(client: OaspClient, task_id: String, reason: &'static str) -> Self {
+        Self {
+            client,
+            task_id,
+            reason,
+            armed: true,
+        }
+    }
+
+    fn update_client(&mut self, client: OaspClient) {
+        self.client = client;
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for OaspCancelGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        self.armed = false;
+        if self.client.is_closed() || self.task_id.is_empty() {
+            return;
+        }
+        let client = self.client.clone();
+        let task_id = self.task_id.clone();
+        let reason = self.reason;
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                if let Err(err) = client.task_cancel(&task_id, Some(reason)).await {
+                    tracing::debug!(task_id = %task_id, reason, error = %err, "OASP task.cancel failed");
+                }
+            });
+        }
+    }
+}
+
+/// Shared connection state enabling both `OaspProvider` and spawned stream tasks
+/// to reconnect and coalesce handshakes over one persistent `OaspClient`.
+#[derive(Clone)]
+struct OaspConnector {
+    endpoint: OaspEndpoint,
+    model: Arc<str>,
+    rpc_timeout: Duration,
+    client: Arc<Mutex<Option<OaspClient>>>,
+    discovered_context_window: Arc<AtomicU32>,
+}
+
+impl OaspConnector {
+    async fn client(&self) -> std::result::Result<OaspClient, OaspError> {
+        let mut guard = self.client.lock().await;
+        if let Some(existing) = guard.as_ref()
+            && !existing.is_closed()
+        {
+            return Ok(existing.clone());
+        }
+        let hello = HelloParams {
+            protocol: oasp_sdk::OASP_PROTOCOL_VERSION.to_string(),
+            client: Some(ClientInfo {
+                name: "octos-llm".to_string(),
+                version: env!("CARGO_PKG_VERSION").to_string(),
+            }),
+            profiles: DEFAULT_PROFILES.iter().map(|s| (*s).to_string()).collect(),
+            binary_transports: Vec::new(),
+            telemetry: Some(TelemetryConfig {
+                engine_state_interval_ms: Some(0),
+                kv_residency_push: None,
+            }),
+        };
+        let connected =
+            OaspClient::connect_with_timeout(self.endpoint.clone(), hello, self.rpc_timeout)
+                .await?;
+        if let Some(win) = connected
+            .hello()
+            .models
+            .iter()
+            .find(|m| m.id == self.model.as_ref())
+            .or_else(|| connected.hello().models.first())
+            .and_then(|m| m.context_window)
+            && win > 0
+        {
+            self.discovered_context_window
+                .store(win.min(u64::from(u32::MAX)) as u32, Ordering::Relaxed);
+        }
+        *guard = Some(connected.clone());
+        Ok(connected)
+    }
+}
 
 #[derive(Clone, Debug)]
 struct ContinuationAnchor {
@@ -52,6 +179,17 @@ struct PendingContinuation {
 }
 
 impl PendingContinuation {
+    async fn invalidate_epoch(&self, stale_epoch: &str) {
+        self.store
+            .lock()
+            .await
+            .retain(|_, anchor| anchor.engine_epoch_id != stale_epoch);
+    }
+
+    fn update_client(&mut self, client: OaspClient) {
+        self.client = client;
+    }
+
     async fn record(
         &self,
         output_ctx_id: &str,
@@ -92,29 +230,31 @@ impl PendingContinuation {
 /// LLM provider speaking `OASP/1.0-draft` over WebSocket (`ws://.../v1/oasp/ws`)
 /// or Unix Domain Socket (`unix://~/.ominix/oasp.sock`).
 pub struct OaspProvider {
-    endpoint: OaspEndpoint,
+    connector: OaspConnector,
     model: String,
     provider_label: String,
-    rpc_timeout: Duration,
     default_class: WorkloadClass,
     default_priority: Option<u8>,
-    client: Arc<Mutex<Option<OaspClient>>>,
     continuations: Arc<Mutex<HashMap<PrefixKey, ContinuationAnchor>>>,
-    discovered_context_window: AtomicU32,
 }
 
 impl OaspProvider {
     pub fn new(endpoint: OaspEndpoint, model: impl Into<String>) -> Self {
-        Self {
+        let model = model.into();
+        let connector = OaspConnector {
             endpoint,
-            model: model.into(),
-            provider_label: "oasp".to_string(),
+            model: Arc::from(model.as_str()),
             rpc_timeout: Duration::from_secs(300),
+            client: Arc::new(Mutex::new(None)),
+            discovered_context_window: Arc::new(AtomicU32::new(0)),
+        };
+        Self {
+            connector,
+            model,
+            provider_label: "oasp".to_string(),
             default_class: WorkloadClass::Agent,
             default_priority: None,
-            client: Arc::new(Mutex::new(None)),
             continuations: Arc::new(Mutex::new(HashMap::new())),
-            discovered_context_window: AtomicU32::new(0),
         }
     }
 
@@ -134,7 +274,7 @@ impl OaspProvider {
     }
 
     pub fn with_rpc_timeout(mut self, timeout: Duration) -> Self {
-        self.rpc_timeout = timeout;
+        self.connector.rpc_timeout = timeout;
         self
     }
 
@@ -145,47 +285,12 @@ impl OaspProvider {
     }
 
     pub fn endpoint(&self) -> &OaspEndpoint {
-        &self.endpoint
+        &self.connector.endpoint
     }
 
     /// Return an active multiplexed `OaspClient`, connecting or reconnecting as needed.
     pub async fn client(&self) -> std::result::Result<OaspClient, OaspError> {
-        let mut guard = self.client.lock().await;
-        if let Some(existing) = guard.as_ref()
-            && !existing.is_closed()
-        {
-            return Ok(existing.clone());
-        }
-        let hello = HelloParams {
-            protocol: oasp_sdk::OASP_PROTOCOL_VERSION.to_string(),
-            client: Some(ClientInfo {
-                name: "octos-llm".to_string(),
-                version: env!("CARGO_PKG_VERSION").to_string(),
-            }),
-            profiles: DEFAULT_PROFILES.iter().map(|s| (*s).to_string()).collect(),
-            binary_transports: Vec::new(),
-            telemetry: Some(TelemetryConfig {
-                engine_state_interval_ms: Some(0),
-                kv_residency_push: None,
-            }),
-        };
-        let connected =
-            OaspClient::connect_with_timeout(self.endpoint.clone(), hello, self.rpc_timeout)
-                .await?;
-        if let Some(win) = connected
-            .hello()
-            .models
-            .iter()
-            .find(|m| m.id == self.model)
-            .or_else(|| connected.hello().models.first())
-            .and_then(|m| m.context_window)
-            && win > 0
-        {
-            self.discovered_context_window
-                .store(win.min(u64::from(u32::MAX)) as u32, Ordering::Relaxed);
-        }
-        *guard = Some(connected.clone());
-        Ok(connected)
+        self.connector.client().await
     }
 
     /// Emit a best-effort `ctx.hint(tool_wait)` notification on any active
@@ -209,18 +314,54 @@ impl OaspProvider {
         let (kind, msg) = match err {
             OaspError::HttpStatus { .. } => unreachable!(),
             OaspError::Rpc(rpc) => {
+                let mut msg = format!("OASP RPC {}: {}", rpc.code, rpc.message);
                 let kind = match rpc.kind() {
                     OaspErrorCode::PermissionDenied => LlmErrorKind::Authentication,
-                    OaspErrorCode::InvalidParams | OaspErrorCode::UnsupportedModality => {
+                    OaspErrorCode::InvalidParams
+                    | OaspErrorCode::UnsupportedModality
+                    | OaspErrorCode::GroupClosed
+                    | OaspErrorCode::Other(OASP_CODE_CONSTRAINT_INVALID) => {
                         LlmErrorKind::InvalidRequest {
                             detail: rpc.message.chars().take(200).collect(),
                         }
                     }
                     OaspErrorCode::DeadlineMissed => LlmErrorKind::Timeout,
-                    OaspErrorCode::ContextLengthExceeded => LlmErrorKind::ContextOverflow {
-                        limit: None,
-                        used: None,
-                    },
+                    OaspErrorCode::ReplayCursorExpired => {
+                        if let Some((earliest, latest)) = rpc.replay_bounds() {
+                            msg.push_str(&format!(
+                                " (earliest_seq={earliest}, latest_seq={latest})"
+                            ));
+                        }
+                        LlmErrorKind::StreamError
+                    }
+                    OaspErrorCode::Other(OASP_CODE_OVERLOADED_SHED) => {
+                        let retry_after_secs = rpc
+                            .data
+                            .as_ref()
+                            .and_then(|d| d.get("retry_after_ms"))
+                            .and_then(Value::as_u64)
+                            .map(|ms| ms.div_ceil(1000).max(1));
+                        LlmErrorKind::RateLimited { retry_after_secs }
+                    }
+                    OaspErrorCode::ContextLengthExceeded
+                    | OaspErrorCode::Other(OASP_CODE_CONTEXT_WINDOW_EXCEEDED) => {
+                        let limit = rpc
+                            .data
+                            .as_ref()
+                            .and_then(|d| d.get("context_window"))
+                            .and_then(Value::as_u64)
+                            .and_then(|v| u32::try_from(v).ok());
+                        let used = rpc
+                            .data
+                            .as_ref()
+                            .and_then(|d| d.get("token_count"))
+                            .and_then(Value::as_u64)
+                            .and_then(|v| u32::try_from(v).ok());
+                        LlmErrorKind::ContextOverflow { limit, used }
+                    }
+                    OaspErrorCode::Other(OASP_CODE_PREEMPTED_UNRECOVERABLE) => {
+                        LlmErrorKind::ServerError { status: 503 }
+                    }
                     OaspErrorCode::UpstreamError | OaspErrorCode::InternalError => {
                         let lower = rpc.message.to_ascii_lowercase();
                         if LlmError::is_context_overflow_message(&rpc.message)
@@ -238,7 +379,7 @@ impl OaspProvider {
                         code: Some(rpc.code.to_string()),
                     },
                 };
-                (kind, format!("OASP RPC {}: {}", rpc.code, rpc.message))
+                (kind, msg)
             }
             OaspError::Timeout => (LlmErrorKind::Timeout, "OASP request timed out".into()),
             OaspError::Closed => (LlmErrorKind::Network, "OASP connection closed".into()),
@@ -339,16 +480,20 @@ impl OaspProvider {
                 .and_then(|s| s.get("top_p"))
                 .and_then(Value::as_f64)
                 .map(|v| v as f32),
-            seed: None,
+            seed: config
+                .sampling_params
+                .as_ref()
+                .and_then(|s| s.get("seed"))
+                .and_then(Value::as_i64),
             stop: (!config.stop_sequences.is_empty()).then(|| config.stop_sequences.clone()),
             reasoning_effort: config.reasoning_effort.map(map_effort),
             tools: (!wire_tools.is_empty()).then_some(wire_tools),
             tool_choice: map_tool_choice(&config.tool_choice),
-            output_constraint: None,
+            output_constraint: map_response_format(config.response_format.as_ref()),
         };
 
         let params = TaskSubmitParams {
-            idempotency_key: None,
+            idempotency_key: Some(next_idempotency_key()),
             modality: Some(oasp_sdk::Modality::Llm),
             model: Some(self.model.clone()),
             ctx_id,
@@ -380,12 +525,21 @@ impl OaspProvider {
         (params, pending, matched_key)
     }
 
+    async fn submit_and_finalize(
+        &self,
+        client: &OaspClient,
+        params: TaskSubmitParams,
+    ) -> std::result::Result<oasp_sdk::TaskHandle, OaspError> {
+        let handle = client.task_submit(params).await?;
+        finalize_submitted_handle(client, handle, &self.model).await
+    }
+
     async fn submit_with_recovery(
         &self,
         messages: &[Message],
         tools: &[ToolSpec],
         config: &ChatConfig,
-    ) -> Result<(oasp_sdk::TaskHandle, PendingContinuation)> {
+    ) -> Result<(oasp_sdk::TaskHandle, PendingContinuation, OaspClient)> {
         let client = self
             .client()
             .await
@@ -393,8 +547,8 @@ impl OaspProvider {
         let (params, pending, matched_key) = self
             .build_submit_plan(&client, messages, tools, config, true)
             .await;
-        match client.task_submit(params).await {
-            Ok(handle) => Ok((handle, pending)),
+        match self.submit_and_finalize(&client, params.clone()).await {
+            Ok(handle) => Ok((handle, pending, client)),
             Err(err) if err.is_context_not_found() && matched_key.is_some() => {
                 if let Some(key) = matched_key {
                     self.continuations.lock().await.remove(&key);
@@ -406,11 +560,34 @@ impl OaspProvider {
                 let (full_params, full_pending, _) = self
                     .build_submit_plan(&client, messages, tools, config, false)
                     .await;
-                let handle = client
-                    .task_submit(full_params)
+                let handle = self
+                    .submit_and_finalize(&client, full_params)
                     .await
                     .map_err(|e| eyre::Report::new(self.map_oasp_error(e)))?;
-                Ok((handle, full_pending))
+                Ok((handle, full_pending, client))
+            }
+            Err(OaspError::Closed | OaspError::Transport(_)) => {
+                let reconnected = self
+                    .client()
+                    .await
+                    .map_err(|e| eyre::Report::new(self.map_oasp_error(e)))?;
+                let (retry_params, retry_pending) =
+                    if reconnected.engine_epoch_id() == pending.engine_epoch_id {
+                        let mut p = pending;
+                        p.update_client(reconnected.clone());
+                        (params, p)
+                    } else {
+                        pending.invalidate_epoch(&pending.engine_epoch_id).await;
+                        let (full_params, full_pending, _) = self
+                            .build_submit_plan(&reconnected, messages, tools, config, false)
+                            .await;
+                        (full_params, full_pending)
+                    };
+                let handle = self
+                    .submit_and_finalize(&reconnected, retry_params)
+                    .await
+                    .map_err(|e| eyre::Report::new(self.map_oasp_error(e)))?;
+                Ok((handle, retry_pending, reconnected))
             }
             Err(err) => Err(eyre::Report::new(self.map_oasp_error(err))),
         }
@@ -425,57 +602,94 @@ impl LlmProvider for OaspProvider {
         tools: &[ToolSpec],
         config: &ChatConfig,
     ) -> Result<ChatResponse> {
-        let (mut handle, pending) = self.submit_with_recovery(messages, tools, config).await?;
+        let (handle, mut pending, mut active_client) =
+            self.submit_with_recovery(messages, tools, config).await?;
+        let task_id = handle.task_id().to_string();
+        let mut events = handle.events;
+        let mut cancel_guard =
+            OaspCancelGuard::new(active_client.clone(), task_id.clone(), "client_cancelled");
         let mut streamed_text = String::new();
         let mut streamed_reasoning = String::new();
         let mut tool_calls_map: Vec<(String, String, String, String)> = Vec::new();
         let mut terminal: Option<TaskEvent> = None;
+        let mut last_seq: u64 = 0;
+        let mut reattaches: usize = 0;
 
-        while let Some(ev) = handle.events.next_event().await {
-            match ev.event_type.as_str() {
-                "task.delta" => match ev.kind.as_deref() {
-                    Some("text") => {
-                        if let Some(d) = ev.delta.as_deref() {
-                            streamed_text.push_str(d);
-                        }
+        loop {
+            while let Some(ev) = events.next_event().await {
+                if ev.seq > 0 {
+                    if ev.seq <= last_seq {
+                        continue;
                     }
-                    Some("reasoning") => {
-                        if let Some(d) = ev.delta.as_deref() {
-                            streamed_reasoning.push_str(d);
+                    last_seq = ev.seq;
+                }
+                match ev.event_type.as_str() {
+                    "task.delta" => match ev.kind.as_deref() {
+                        Some("text") => {
+                            if let Some(d) = ev.delta.as_deref() {
+                                streamed_text.push_str(d);
+                            }
                         }
-                    }
-                    Some("tool_call_start") => {
-                        if let Some(fc) = ev.item.as_ref().and_then(parse_function_call_start) {
-                            tool_calls_map.push(fc);
+                        Some("reasoning") => {
+                            if let Some(d) = ev.delta.as_deref() {
+                                streamed_reasoning.push_str(d);
+                            }
                         }
-                    }
-                    Some("tool_call_args") => {
-                        if let Some(item_id) = ev.item_id.as_deref()
-                            && let Some(delta) = ev.delta.as_deref()
-                            && let Some(entry) = tool_calls_map
-                                .iter_mut()
-                                .find(|(iid, _, _, _)| iid == item_id)
-                        {
-                            entry.3.push_str(delta);
+                        Some("tool_call_start") => {
+                            if let Some(fc) = ev.item.as_ref().and_then(parse_function_call_start) {
+                                tool_calls_map.push(fc);
+                            }
                         }
-                    }
-                    Some("tool_call") => {
-                        let item_id = ev.item_id.unwrap_or_default();
-                        let call_id = ev.call_id.unwrap_or_else(|| item_id.clone());
-                        tool_calls_map.push((
-                            item_id,
-                            call_id,
-                            ev.name.unwrap_or_default(),
-                            ev.arguments.unwrap_or_default(),
-                        ));
+                        Some("tool_call_args") => {
+                            if let Some(item_id) = ev.item_id.as_deref()
+                                && let Some(delta) = ev.delta.as_deref()
+                                && let Some(entry) = tool_calls_map
+                                    .iter_mut()
+                                    .find(|(iid, _, _, _)| iid == item_id)
+                            {
+                                entry.3.push_str(delta);
+                            }
+                        }
+                        Some("tool_call") => {
+                            let item_id = ev.item_id.unwrap_or_default();
+                            let call_id = ev.call_id.unwrap_or_else(|| item_id.clone());
+                            tool_calls_map.push((
+                                item_id,
+                                call_id,
+                                ev.name.unwrap_or_default(),
+                                ev.arguments.unwrap_or_default(),
+                            ));
+                        }
+                        _ => {}
+                    },
+                    "task.completed"
+                    | "task.failed"
+                    | "task.cancelled"
+                    | "task.deadline_missed" => {
+                        cancel_guard.disarm();
+                        terminal = Some(ev);
+                        break;
                     }
                     _ => {}
-                },
-                "task.completed" | "task.failed" | "task.cancelled" | "task.deadline_missed" => {
-                    terminal = Some(ev);
-                    break;
                 }
-                _ => {}
+            }
+            if terminal.is_some() {
+                break;
+            }
+            if !active_client.is_closed() || reattaches >= MAX_MID_STREAM_REATTACHES {
+                break;
+            }
+            reattaches += 1;
+            match try_reattach_task(&self.connector, &mut pending, &task_id, last_seq).await {
+                Ok((new_client, attached)) => {
+                    active_client = new_client.clone();
+                    cancel_guard.update_client(new_client);
+                    events = attached;
+                }
+                Err(err) => {
+                    cancel_guard.disarm();
+                    return Err(eyre::Report::new(self.map_oasp_error(err)));
+                }
             }
         }
 
@@ -485,24 +699,15 @@ impl LlmProvider for OaspProvider {
 
         if done.event_type != "task.completed" {
             let msg = oasp_terminal_error_msg(&done);
-            let kind = if done.event_type == "task.deadline_missed" {
-                LlmErrorKind::Timeout
-            } else if done.is_context_length_exceeded()
-                || LlmError::is_context_overflow_message(&msg)
-            {
-                LlmErrorKind::ContextOverflow {
-                    limit: None,
-                    used: None,
-                }
-            } else {
-                LlmErrorKind::ServerError { status: 502 }
-            };
+            let kind = classify_terminal_error_kind(&done, &msg);
             return Err(eyre::Report::new(
                 LlmError::new(kind, msg)
                     .with_provider(self.lane_label())
                     .with_api_style(ApiStyle::Oasp),
             ));
         }
+
+        log_completed_telemetry(&self.model, &task_id, &done);
 
         let from_text = done.completed_text();
         let final_text = if !from_text.is_empty() {
@@ -551,13 +756,52 @@ impl LlmProvider for OaspProvider {
         tools: &[ToolSpec],
         config: &ChatConfig,
     ) -> Result<ChatStream> {
-        let (handle, pending) = self.submit_with_recovery(messages, tools, config).await?;
-        let stream = async_stream_from_task(handle.events, pending);
+        let (handle, pending, active_client) =
+            self.submit_with_recovery(messages, tools, config).await?;
+        let task_id = handle.task_id().to_string();
+        let stream = async_stream_from_task(
+            task_id,
+            handle.events,
+            pending,
+            self.connector.clone(),
+            active_client,
+        );
         Ok(Box::pin(stream))
     }
 
+    async fn ensure_ready(&self) {
+        if self
+            .connector
+            .discovered_context_window
+            .load(Ordering::Relaxed)
+            > 0
+        {
+            return;
+        }
+        match tokio::time::timeout(ENSURE_READY_TIMEOUT, self.connector.client()).await {
+            Ok(Ok(_)) => {}
+            Ok(Err(err)) => {
+                tracing::debug!(
+                    model = %self.model,
+                    error = %err,
+                    "OASP ensure_ready handshake deferred"
+                );
+            }
+            Err(_) => {
+                tracing::debug!(
+                    model = %self.model,
+                    timeout_secs = ENSURE_READY_TIMEOUT.as_secs(),
+                    "OASP ensure_ready handshake timed out"
+                );
+            }
+        }
+    }
+
     fn context_window(&self) -> u32 {
-        let discovered = self.discovered_context_window.load(Ordering::Relaxed);
+        let discovered = self
+            .connector
+            .discovered_context_window
+            .load(Ordering::Relaxed);
         if discovered > 0 {
             return discovered;
         }
@@ -577,7 +821,7 @@ impl LlmProvider for OaspProvider {
     }
 
     fn provider_metadata(&self) -> ProviderMetadata {
-        let endpoint = self.endpoint.http_origin();
+        let endpoint = self.connector.endpoint.http_origin();
         ProviderMetadata::new(self.provider_label.clone(), self.model.clone(), endpoint)
             .with_cache_lane(CacheLane::Residual)
     }
@@ -591,20 +835,173 @@ impl LlmProvider for OaspProvider {
     }
 }
 
+async fn finalize_submitted_handle(
+    client: &OaspClient,
+    mut handle: oasp_sdk::TaskHandle,
+    model: &str,
+) -> std::result::Result<oasp_sdk::TaskHandle, OaspError> {
+    if handle.submit.effective_schedule.clamped {
+        tracing::warn!(
+            model,
+            task_id = %handle.submit.task_id,
+            class = ?handle.submit.effective_schedule.class,
+            priority = handle.submit.effective_schedule.priority,
+            "OASP server clamped task schedule to principal ceiling"
+        );
+    }
+    if handle.submit.deduplicated {
+        let attached = client.task_attach(&handle.submit.task_id, 0).await?;
+        tracing::info!(
+            model,
+            task_id = %handle.submit.task_id,
+            replayed = attached.attach.replayed,
+            "OASP deduplicated task.submit; attached stream from seq 0"
+        );
+        handle.events = attached.events;
+    }
+    Ok(handle)
+}
+
+async fn try_reattach_task(
+    connector: &OaspConnector,
+    pending: &mut PendingContinuation,
+    task_id: &str,
+    last_seq: u64,
+) -> std::result::Result<(OaspClient, oasp_sdk::TaskStream), OaspError> {
+    let reconnected = connector.client().await?;
+    if reconnected.engine_epoch_id() != pending.engine_epoch_id {
+        let old_epoch = pending.engine_epoch_id.clone();
+        pending.invalidate_epoch(&old_epoch).await;
+        return Err(OaspError::Transport(format!(
+            "OASP engine restarted (epoch {old_epoch} -> {}); cannot reattach task {task_id}",
+            reconnected.engine_epoch_id()
+        )));
+    }
+    let attached = reconnected.task_attach(task_id, last_seq).await?;
+    pending.update_client(reconnected.clone());
+    tracing::info!(
+        task_id,
+        after_seq = last_seq,
+        replayed = attached.attach.replayed,
+        state = %attached.attach.state,
+        "OASP stream reattached after transport disconnect"
+    );
+    Ok((reconnected, attached.events))
+}
+
+fn log_completed_telemetry(model: &str, task_id: &str, ev: &TaskEvent) {
+    let kv_tier = ev.usage.as_ref().and_then(|u| u.kv_tier.as_ref());
+    if let Some(timing) = ev.timing.as_ref() {
+        tracing::debug!(
+            model,
+            task_id,
+            ttft_ms = timing.ttft_ms,
+            decode_ms = timing.decode_ms,
+            total_ms = timing.total_ms,
+            tok_per_s = timing.tok_per_s,
+            kv_tier = ?kv_tier,
+            "OASP task completed"
+        );
+    } else if kv_tier.is_some() {
+        tracing::debug!(model, task_id, kv_tier = ?kv_tier, "OASP task completed");
+    }
+}
+
+fn classify_terminal_error_kind(done: &TaskEvent, msg: &str) -> LlmErrorKind {
+    if done.event_type == "task.deadline_missed" {
+        LlmErrorKind::Timeout
+    } else if done.is_context_length_exceeded()
+        || done.code == Some(OASP_CODE_CONTEXT_WINDOW_EXCEEDED)
+        || LlmError::is_context_overflow_message(msg)
+    {
+        LlmErrorKind::ContextOverflow {
+            limit: None,
+            used: None,
+        }
+    } else if done.code == Some(OASP_CODE_OVERLOADED_SHED) {
+        LlmErrorKind::RateLimited {
+            retry_after_secs: None,
+        }
+    } else if done.code == Some(OASP_CODE_CONSTRAINT_INVALID) {
+        LlmErrorKind::InvalidRequest {
+            detail: msg.chars().take(200).collect(),
+        }
+    } else if done.code == Some(OASP_CODE_PREEMPTED_UNRECOVERABLE) {
+        LlmErrorKind::ServerError { status: 503 }
+    } else {
+        LlmErrorKind::ServerError { status: 502 }
+    }
+}
+
 fn async_stream_from_task(
+    task_id: String,
     mut events: oasp_sdk::TaskStream,
-    pending: PendingContinuation,
+    mut pending: PendingContinuation,
+    connector: OaspConnector,
+    mut active_client: OaspClient,
 ) -> impl futures::Stream<Item = StreamEvent> + Send {
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<StreamEvent>();
     tokio::spawn(async move {
+        let mut cancel_guard = OaspCancelGuard::new(
+            active_client.clone(),
+            task_id.clone(),
+            "client_stream_dropped",
+        );
         let mut tool_index_by_item_id: HashMap<String, usize> = HashMap::new();
         let mut next_tool_index: usize = 0;
         let mut acc_text = String::new();
         let mut acc_reasoning = String::new();
         let mut emitted_tools: Vec<(String, String, String)> = Vec::new();
         let mut finished = false;
+        let mut last_seq: u64 = 0;
+        let mut reattaches: usize = 0;
 
-        while let Some(ev) = events.next().await {
+        loop {
+            let maybe_ev = tokio::select! {
+                biased;
+                _ = tx.closed() => return,
+                ev = events.next() => ev,
+            };
+
+            let Some(ev) = maybe_ev else {
+                if finished {
+                    break;
+                }
+                if active_client.is_closed() && reattaches < MAX_MID_STREAM_REATTACHES {
+                    reattaches += 1;
+                    let reattach_fut =
+                        try_reattach_task(&connector, &mut pending, &task_id, last_seq);
+                    let reattach_res = tokio::select! {
+                        biased;
+                        _ = tx.closed() => return,
+                        res = reattach_fut => res,
+                    };
+                    match reattach_res {
+                        Ok((new_client, attached)) => {
+                            active_client = new_client.clone();
+                            cancel_guard.update_client(new_client);
+                            events = attached;
+                            continue;
+                        }
+                        Err(err) => {
+                            cancel_guard.disarm();
+                            let _ = tx.send(StreamEvent::Error(format!(
+                                "OASP stream closed before task.completed (reattach failed: {err})"
+                            )));
+                            return;
+                        }
+                    }
+                }
+                break;
+            };
+
+            if ev.seq > 0 {
+                if ev.seq <= last_seq {
+                    continue;
+                }
+                last_seq = ev.seq;
+            }
+
             match ev.event_type.as_str() {
                 "task.delta" => match ev.kind.as_deref() {
                     Some("text") => {
@@ -697,6 +1094,8 @@ fn async_stream_from_task(
                 },
                 "task.completed" => {
                     finished = true;
+                    cancel_guard.disarm();
+                    log_completed_telemetry(&connector.model, &task_id, &ev);
                     // Fallback: emit any function_call present in `output` that wasn't streamed.
                     let output_calls = parse_output_tool_calls(ev.output.as_deref());
                     if emitted_tools.is_empty() && !output_calls.is_empty() {
@@ -752,6 +1151,7 @@ fn async_stream_from_task(
                 }
                 "task.failed" | "task.cancelled" | "task.deadline_missed" => {
                     finished = true;
+                    cancel_guard.disarm();
                     let _ = tx.send(StreamEvent::Error(oasp_terminal_error_msg(&ev)));
                     break;
                 }
@@ -759,6 +1159,7 @@ fn async_stream_from_task(
             }
         }
         if !finished {
+            cancel_guard.disarm();
             let _ = tx.send(StreamEvent::Error(
                 "OASP stream closed before task.completed".into(),
             ));
@@ -824,10 +1225,29 @@ fn oasp_terminal_error_msg(ev: &TaskEvent) -> String {
         .clone()
         .or_else(|| ev.reason.clone())
         .unwrap_or_else(|| format!("OASP task ended with {}", ev.event_type));
-    if ev.is_context_length_exceeded() && !LlmError::is_context_overflow_message(&msg) {
+    if (ev.is_context_length_exceeded() || ev.code == Some(OASP_CODE_CONTEXT_WINDOW_EXCEEDED))
+        && !LlmError::is_context_overflow_message(&msg)
+    {
         format!("context_length_exceeded: {msg}")
     } else {
         msg
+    }
+}
+
+fn map_response_format(rf: Option<&ResponseFormat>) -> Option<Value> {
+    match rf? {
+        ResponseFormat::Text => None,
+        ResponseFormat::JsonObject => Some(json!({ "type": "json_object" })),
+        ResponseFormat::JsonSchema {
+            name,
+            schema,
+            strict,
+        } => Some(json!({
+            "type": "json_schema",
+            "name": name,
+            "schema": schema,
+            "strict": strict,
+        })),
     }
 }
 
@@ -1055,121 +1475,4 @@ fn media_turn_item(media: &mut Vec<Value>, notes: &mut Vec<String>) -> Value {
         "text": std::mem::take(notes).join("\n"),
     }));
     json!({"role": "user", "content": parts})
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-struct MessageKey {
-    role: String,
-    content: String,
-    reasoning: Option<String>,
-    tool_call_id: Option<String>,
-    tool_calls: Vec<(String, String)>,
-    media: Vec<String>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-enum PrefixNode {
-    Root {
-        model: String,
-        instructions: Option<String>,
-        tools_json: String,
-    },
-    Step {
-        prev: Arc<PrefixNode>,
-        message: MessageKey,
-    },
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct PrefixKey {
-    tag: u64,
-    node: Arc<PrefixNode>,
-}
-
-impl Hash for PrefixKey {
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        self.tag.hash(state);
-    }
-}
-
-impl PrefixKey {
-    fn root(model: &str, instructions: Option<&str>, tools_json: &str) -> Self {
-        let mut hasher = DefaultHasher::new();
-        "oasp-v1".hash(&mut hasher);
-        model.hash(&mut hasher);
-        instructions.hash(&mut hasher);
-        tools_json.hash(&mut hasher);
-        Self {
-            tag: hasher.finish(),
-            node: Arc::new(PrefixNode::Root {
-                model: model.to_string(),
-                instructions: instructions.map(str::to_string),
-                tools_json: tools_json.to_string(),
-            }),
-        }
-    }
-
-    fn extend(&self, msg: &Message) -> Self {
-        // Align with octos-agent streaming normalization (strip_think_tags trims
-        // leading/trailing whitespace and removes inline <think> blocks before the
-        // assistant message is pushed back into `messages`).
-        let (normalized_content, extracted_think) = crate::types::strip_think_tags(&msg.content);
-        let reasoning = msg
-            .reasoning_content
-            .as_deref()
-            .filter(|s| !s.is_empty())
-            .or(extracted_think.as_deref())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string);
-        let message = MessageKey {
-            role: msg.role.as_str().to_string(),
-            content: normalized_content,
-            reasoning,
-            tool_call_id: msg.tool_call_id.as_deref().map(normalize_call_id),
-            tool_calls: msg
-                .tool_calls
-                .as_ref()
-                .map(|tcs| {
-                    tcs.iter()
-                        .map(|tc| (normalize_call_id(&tc.id), tc.name.clone()))
-                        .collect()
-                })
-                .unwrap_or_default(),
-            media: msg.media.clone(),
-        };
-        let mut hasher = DefaultHasher::new();
-        self.tag.hash(&mut hasher);
-        message.hash(&mut hasher);
-        Self {
-            tag: hasher.finish(),
-            node: Arc::new(PrefixNode::Step {
-                prev: Arc::clone(&self.node),
-                message,
-            }),
-        }
-    }
-
-    fn chain_assistant(
-        &self,
-        text: &str,
-        reasoning: Option<&str>,
-        tool_calls: &[ToolCall],
-    ) -> Self {
-        let mut msg = Message::assistant(text);
-        msg.reasoning_content = reasoning.filter(|r| !r.is_empty()).map(str::to_string);
-        if !tool_calls.is_empty() {
-            msg.tool_calls = Some(tool_calls.to_vec());
-        }
-        self.extend(&msg)
-    }
-}
-
-fn normalize_call_id(id: &str) -> String {
-    id.chars()
-        .map(|c| match c {
-            'a'..='z' | 'A'..='Z' | '0'..='9' | '_' | '-' => c,
-            _ => '_',
-        })
-        .collect()
 }
