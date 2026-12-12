@@ -124,9 +124,10 @@ fn print(event: Event, text: bool, thinking: &AtomicBool) {
             print!("{delta}");
             let _ = std::io::stdout().flush();
         }
-        Event::ToolStart { name, input } => match input["command"].as_str() {
-            Some(command) => eprintln!("$ {command}"),
-            None => eprintln!("[{name}]"),
+        Event::ToolStart { name, input } => match (input["command"].as_str(), &input["job"]) {
+            (Some(command), _) => eprintln!("$ {command}"),
+            (None, serde_json::Value::Number(job)) => eprintln!("[job {job}]"),
+            (None, _) => eprintln!("[{name}]"),
         },
         Event::Notice(notice) => eprintln!("[{notice}]"),
         _ => {}
