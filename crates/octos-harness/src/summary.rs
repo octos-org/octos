@@ -6,7 +6,9 @@
 
 use futures::StreamExt;
 use octos_kernel::{Budget, CancellationToken};
-use octos_llm::{Block, Effort, Event, LlmProvider, Message, Options, Request, Role, Usage};
+use octos_llm::{
+    Block, Effort, Event, LlmProvider, Message, Options, Request, Role, StopReason, Usage,
+};
 
 use crate::context;
 
@@ -44,10 +46,15 @@ pub(crate) fn cut(history: &[Message], budget: usize) -> Option<usize> {
     None
 }
 
-/// Ask the model for a summary of `older`. None when the call fails, is
-/// cancelled, returns nothing or would leave the run no model call for the
-/// request it is making room for; the caller then trims instead. The call
-/// is one of the run's and its tokens count; they are returned as well.
+/// Ask the model for a summary of `older`. No summary comes back when the
+/// call fails, is cancelled, returns nothing or would leave the run no
+/// model call for the request it is making room for; the caller then trims
+/// instead. A reply the output limit emptied, as happens where reasoning
+/// cannot be turned off, is asked for once more with up to four times the
+/// limit: no more than an eighth of the window, so that the older messages
+/// still fit the request beside it.
+/// Each call is one of the run's and its tokens count; they are returned,
+/// summary or not.
 pub(crate) async fn write(
     provider: &dyn LlmProvider,
     older: &[Message],
@@ -55,49 +62,69 @@ pub(crate) async fn write(
     budget: usize,
     spent: &Budget,
     cancel: &CancellationToken,
-) -> Option<(String, Usage)> {
+) -> (Option<String>, Usage) {
     use std::sync::atomic::Ordering::Relaxed;
-    let (_, length) = sizes(budget);
-    let take = |calls: usize| (calls >= 2).then(|| calls - 1);
-    spent.calls.fetch_update(Relaxed, Relaxed, take).ok()?;
-    // The summary request has to fit the window like any other.
-    let room = window.saturating_sub(length as usize + context::estimate_text(SYSTEM) + 1000);
-    let request = Request {
-        system: SYSTEM.into(),
-        messages: vec![Message::text(Role::User, transcript(older, room))],
-        tools: Vec::new(),
-        options: Options {
-            max_output_tokens: length,
-            effort: Some(Effort::Off),
-            ..Options::default()
-        },
-    };
-    let mut stream = provider.stream(request);
-    let mut usage = Usage::default();
-    let mut text = String::new();
-    loop {
-        let next = tokio::select! {
-            _ = cancel.cancelled() => break,
-            next = stream.next() => next,
-        };
-        match next {
-            Some(Ok(Event::Usage(total))) => usage = total,
-            Some(Ok(Event::Reset)) => spent.add(std::mem::take(&mut usage)),
-            Some(Ok(Event::Done { blocks, .. })) => {
-                let texts = blocks.iter().filter_map(|block| match block {
-                    Block::Text { text } => Some(text.as_str()),
-                    _ => None,
-                });
-                text = texts.collect();
-                break;
-            }
-            Some(Ok(_)) => {}
-            Some(Err(_)) | None => break,
+    let (_, mut length) = sizes(budget);
+    let mut used = Usage::default();
+    for last in [false, true] {
+        let take = |calls: usize| (calls >= 2).then(|| calls - 1);
+        if spent.calls.fetch_update(Relaxed, Relaxed, take).is_err() {
+            break;
         }
+        // The summary request has to fit the window like any other.
+        let fixed = length as usize + context::estimate_text(SYSTEM) + 1000;
+        let request = Request {
+            system: SYSTEM.into(),
+            messages: vec![Message::text(
+                Role::User,
+                transcript(older, window.saturating_sub(fixed)),
+            )],
+            tools: Vec::new(),
+            options: Options {
+                max_output_tokens: length,
+                effort: Some(Effort::Off),
+                ..Options::default()
+            },
+        };
+        let mut stream = provider.stream(request);
+        let mut usage = Usage::default();
+        let mut text = String::new();
+        let mut cut_off = false;
+        loop {
+            let next = tokio::select! {
+                _ = cancel.cancelled() => break,
+                next = stream.next() => next,
+            };
+            match next {
+                Some(Ok(Event::Usage(total))) => usage = total,
+                Some(Ok(Event::Reset)) => used += std::mem::take(&mut usage),
+                Some(Ok(Event::Done { reason, blocks })) => {
+                    let texts = blocks.iter().filter_map(|block| match block {
+                        Block::Text { text } => Some(text.as_str()),
+                        _ => None,
+                    });
+                    text = texts.collect();
+                    cut_off = reason == StopReason::MaxTokens;
+                    break;
+                }
+                Some(Ok(_)) => {}
+                Some(Err(_)) | None => break,
+            }
+        }
+        used += usage;
+        let text = text.trim();
+        if !text.is_empty() {
+            spent.add(used);
+            return (Some(text.to_string()), used);
+        }
+        let larger = length.saturating_mul(4).min(16384).min((window / 8) as u32);
+        if last || !cut_off || larger <= length || cancel.is_cancelled() {
+            break;
+        }
+        length = larger;
     }
-    spent.add(usage);
-    let text = text.trim();
-    (!text.is_empty()).then(|| (text.to_string(), usage))
+    spent.add(used);
+    (None, used)
 }
 
 /// Put `summary` in place of the first `cut` messages. When the task of the
