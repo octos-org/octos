@@ -419,6 +419,8 @@ impl octos_kernel::Hook for Policy<'_> {
             (Compaction::Summary, true) => summary::cut(history, budget),
             _ => None,
         };
+        // What a summary that did not come used; the trim that follows says it.
+        let mut failed = None;
         if let Some(cut) = cut {
             let window = self.config.context_window;
             let written = summary::write(
@@ -429,26 +431,37 @@ impl octos_kernel::Hook for Policy<'_> {
                 self.budget,
                 self.cancel,
             );
-            if let Some((written, usage)) = written.await {
-                let tokens_before = context::estimate(history);
-                let state = &mut *self.state.lock().unwrap();
-                // The task stays word for word, above the summary. A task
-                // that begins in the part that is kept needs no copy.
-                let first = || summary::first_text(&history[task]);
-                let text = (task < cut).then(|| state.task_text.get_or_insert_with(first).clone());
-                summary::apply(history, cut, text.as_deref(), &written);
-                state.task = task.saturating_sub(cut - 1);
-                self.host
-                    .event(compacted("summary", tokens_before, history, usage));
+            match written.await {
+                (Some(written), usage) => {
+                    let tokens_before = context::estimate(history);
+                    let state = &mut *self.state.lock().unwrap();
+                    // The task stays word for word, above the summary. A task
+                    // that begins in the part that is kept needs no copy.
+                    let first = || summary::first_text(&history[task]);
+                    let text =
+                        (task < cut).then(|| state.task_text.get_or_insert_with(first).clone());
+                    summary::apply(history, cut, text.as_deref(), &written);
+                    state.task = task.saturating_sub(cut - 1);
+                    self.host
+                        .event(compacted("summary", tokens_before, history, usage));
+                }
+                (None, usage) => failed = Some(usage),
             }
         }
         // Whatever still does not fit is trimmed: a single long tool result,
         // or the whole session when no summary could be written.
         let state = &mut *self.state.lock().unwrap();
         let tokens_before = context::estimate(history);
-        if context::compact(history, &mut state.task, state.budget) {
-            self.host
-                .event(compacted("trim", tokens_before, history, Usage::default()));
+        let trimmed = context::compact(history, &mut state.task, state.budget);
+        match failed {
+            Some(usage) => self
+                .host
+                .event(compacted("fallback", tokens_before, history, usage)),
+            None if trimmed => {
+                self.host
+                    .event(compacted("trim", tokens_before, history, Usage::default()))
+            }
+            None => {}
         }
         context::limit_images(history, state.image_limit);
         options.clone_from(&state.model);
