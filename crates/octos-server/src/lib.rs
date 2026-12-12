@@ -212,6 +212,9 @@ pub async fn serve(
     let listener = TcpListener::bind(bind).await?;
     tracing::info!(addr = %listener.local_addr()?, "octos-server listening");
 
+    #[cfg(unix)]
+    let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+
     axum::serve(
         listener,
         app.into_make_service_with_connect_info::<SocketAddr>(),
@@ -220,6 +223,10 @@ pub async fn serve(
         let ctrl_c = async {
             let _ = tokio::signal::ctrl_c().await;
         };
+        #[cfg(unix)]
+        let terminate = terminate.recv();
+        #[cfg(not(unix))]
+        let terminate = std::future::pending::<Option<()>>();
         let rpc_shutdown = async {
             while !*shutdown_rx.borrow() {
                 if shutdown_rx.changed().await.is_err() {
@@ -229,6 +236,7 @@ pub async fn serve(
         };
         tokio::select! {
             _ = ctrl_c => {}
+            _ = terminate => {}
             _ = rpc_shutdown => {}
         }
     })

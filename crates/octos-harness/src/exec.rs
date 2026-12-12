@@ -89,6 +89,9 @@ impl Commands {
         });
         self.jobs.lock().unwrap().insert(id, job);
         tokio::spawn(async move {
+            // The command runs in a process group of its own. When this task is
+            // dropped with the runtime, nothing else would stop what the shell started.
+            let _group = Group(child_id);
             let mut out = tokio::spawn(capture(stdout, output.clone()));
             let mut err = tokio::spawn(capture(stderr, output));
             let status = tokio::select! {
@@ -154,6 +157,14 @@ impl Commands {
 impl Drop for Commands {
     fn drop(&mut self) {
         self.stop_all();
+    }
+}
+
+struct Group(Option<u32>);
+
+impl Drop for Group {
+    fn drop(&mut self) {
+        stop_group(self.0);
     }
 }
 
