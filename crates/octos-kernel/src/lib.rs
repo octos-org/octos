@@ -135,8 +135,9 @@ pub enum TurnEvent {
         tool_calls: usize,
     },
     /// A reply ran into the output limit before it held anything usable:
-    /// what was done about it (`retry` or `stop`), and the limit and whether
-    /// reasoning is off in the request that follows a retry.
+    /// what was done about it (`retry` or `stop`), with the output limit and
+    /// whether reasoning is off. On a retry these are of the request that
+    /// follows; on a stop, of the request that was cut off.
     Truncated {
         how: &'static str,
         max_output_tokens: u32,
