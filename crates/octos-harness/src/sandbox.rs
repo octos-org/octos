@@ -6,7 +6,9 @@
 //! - `sandbox = false`: direct pass-through with zero sandbox overhead (for SWE-bench / `--dangerously-bypass-*`).
 
 use std::path::{Path, PathBuf};
+#[cfg(target_os = "linux")]
 use std::process::Command as StdCommand;
+#[cfg(target_os = "linux")]
 use std::sync::OnceLock;
 
 use eyre::{Result, bail, ensure};
