@@ -75,7 +75,7 @@ pub trait Hook: Send + Sync {
     fn event(&self, _event: TurnEvent) {}
 
     /// Before each request: trim the session, set the options of this request.
-    fn before_request(&self, _history: &mut Vec<Message>, _options: &mut Options) {}
+    async fn before_request(&self, _history: &mut Vec<Message>, _options: &mut Options) {}
 
     fn on_error(&self, _error: &Error, _history: &mut Vec<Message>) -> Recover {
         Recover::No
@@ -134,7 +134,12 @@ pub enum TurnEvent {
         usage: Usage,
         tool_calls: usize,
     },
+    /// The session was cut down to fit: by which way, its estimated tokens
+    /// before and after, and the messages it has now.
     Compacted {
+        how: &'static str,
+        tokens_before: usize,
+        tokens_after: usize,
         messages: usize,
     },
     Terminal {
@@ -231,7 +236,7 @@ impl Agent<'_> {
                 return Err(cancelled());
             }
             for hook in &self.hooks {
-                hook.before_request(history, &mut options);
+                hook.before_request(history, &mut options).await;
             }
             let request = Request {
                 system: self.system.clone(),

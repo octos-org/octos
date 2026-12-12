@@ -13,7 +13,7 @@ use octos_llm::{
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
-use crate::{McpManager, context, exec::Commands, tools, workspace::Workspace};
+use crate::{McpManager, context, exec::Commands, summary, tools, workspace::Workspace};
 
 const DEFAULT_PROMPT: &str = "You are a coding agent working in the supplied repository. Inspect the code, make focused changes, and run the relevant checks. Finish the task before responding. Keep working through ordinary command and test failures. Give a concise final answer.";
 
@@ -28,6 +28,17 @@ pub struct AgentConfig {
     pub require_approval: bool,
     /// None enables every built-in tool. MCP tools are opt-in through the manager.
     pub tools: Option<Vec<String>>,
+    pub compaction: Compaction,
+}
+
+/// What is done about a session that no longer fits the context window.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub enum Compaction {
+    /// Older messages are cut down in place; no model call.
+    #[default]
+    Trim,
+    /// The model writes a summary of the older part; see `summary`.
+    Summary,
 }
 
 impl Default for AgentConfig {
@@ -44,6 +55,11 @@ impl Default for AgentConfig {
             sandbox: true,
             require_approval: true,
             tools: None,
+            // For comparing the two on the same build: OCTOS_COMPACTION=summary.
+            compaction: match std::env::var("OCTOS_COMPACTION").as_deref() {
+                Ok("summary") => Compaction::Summary,
+                _ => Compaction::Trim,
+            },
         }
     }
 }
@@ -219,6 +235,9 @@ impl Agent {
             workspace: workspace.root(),
             vision,
             fixed,
+            provider: &*self.provider,
+            budget,
+            cancel,
             state: Mutex::new(State {
                 task: history.len(),
                 model: self.config.model.clone(),
@@ -356,6 +375,10 @@ struct Policy<'a> {
     vision: &'a Mutex<Option<usize>>,
     /// Estimated tokens of the system prompt and the tool declarations.
     fixed: usize,
+    /// For the summary call of [`Compaction::Summary`].
+    provider: &'a dyn LlmProvider,
+    budget: &'a Budget,
+    cancel: &'a CancellationToken,
     state: Mutex<State>,
 }
 
@@ -363,6 +386,8 @@ struct Policy<'a> {
 struct State {
     /// Where the current task starts in the session; compaction keeps it.
     task: usize,
+    /// The task as first given, once a summary has taken its message's place.
+    task_text: Option<String>,
     /// The options of the next request; a cut-off reply changes them.
     model: Options,
     image_limit: usize,
@@ -382,14 +407,47 @@ impl octos_kernel::Hook for Policy<'_> {
         self.host.event(event);
     }
 
-    fn before_request(&self, history: &mut Vec<Message>, options: &mut Options) {
+    async fn before_request(&self, history: &mut Vec<Message>, options: &mut Options) {
+        let (budget, task) = {
+            let state = &mut *self.state.lock().unwrap();
+            let reserved = self.fixed + state.model.max_output_tokens as usize;
+            state.budget = self.config.context_window.saturating_sub(reserved).max(768);
+            (state.budget, state.task)
+        };
+        let over = context::estimate(history) > budget;
+        let cut = match (self.config.compaction, over) {
+            (Compaction::Summary, true) => summary::cut(history, budget),
+            _ => None,
+        };
+        if let Some(cut) = cut {
+            let window = self.config.context_window;
+            let written = summary::write(
+                self.provider,
+                &history[..cut],
+                window,
+                budget,
+                self.budget,
+                self.cancel,
+            );
+            if let Some(written) = written.await {
+                let tokens_before = context::estimate(history);
+                let state = &mut *self.state.lock().unwrap();
+                // The task stays word for word, above the summary. A task
+                // that begins in the part that is kept needs no copy.
+                let first = || summary::first_text(&history[task]);
+                let text = (task < cut).then(|| state.task_text.get_or_insert_with(first).clone());
+                summary::apply(history, cut, text.as_deref(), &written);
+                state.task = task.saturating_sub(cut - 1);
+                self.host
+                    .event(compacted("summary", tokens_before, history));
+            }
+        }
+        // Whatever still does not fit is trimmed: a single long tool result,
+        // or the whole session when no summary could be written.
         let state = &mut *self.state.lock().unwrap();
-        let reserved = self.fixed + state.model.max_output_tokens as usize;
-        state.budget = self.config.context_window.saturating_sub(reserved).max(768);
+        let tokens_before = context::estimate(history);
         if context::compact(history, &mut state.task, state.budget) {
-            self.host.event(TurnEvent::Compacted {
-                messages: history.len(),
-            });
+            self.host.event(compacted("trim", tokens_before, history));
         }
         context::limit_images(history, state.image_limit);
         options.clone_from(&state.model);
@@ -411,10 +469,9 @@ impl octos_kernel::Hook for Policy<'_> {
         }
         if !state.recovered_context && error.context_overflow() {
             state.recovered_context = true;
+            let tokens_before = context::estimate(history);
             if context::compact(history, &mut state.task, (state.budget / 2).max(512)) {
-                self.host.event(TurnEvent::Compacted {
-                    messages: history.len(),
-                });
+                self.host.event(compacted("trim", tokens_before, history));
                 return Recover::Retry;
             }
             return Recover::Fail(("context_exhausted", error.to_string()));
@@ -493,6 +550,15 @@ impl octos_kernel::Hook for Policy<'_> {
             .unwrap()
             .stop
             .then(|| ("tool_loop", message.into()))
+    }
+}
+
+fn compacted(how: &'static str, tokens_before: usize, history: &[Message]) -> TurnEvent {
+    TurnEvent::Compacted {
+        how,
+        tokens_before,
+        tokens_after: context::estimate(history),
+        messages: history.len(),
     }
 }
 

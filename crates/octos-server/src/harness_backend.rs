@@ -465,7 +465,21 @@ impl Hook for HarnessHook {
                     is_error,
                 });
             }
-            HarnessEvent::Compacted { messages } => {
+            HarnessEvent::Compacted {
+                how,
+                tokens_before,
+                tokens_after,
+                messages,
+            } => {
+                tracing::info!(
+                    session_id = %self.session_id,
+                    turn_id = %self.turn_id,
+                    how,
+                    tokens_before,
+                    tokens_after,
+                    messages,
+                    "Context compacted"
+                );
                 let _ = self.events.send(TurnEvent::ProgressUpdated {
                     message: format!("Compacted session context ({messages} messages retained)"),
                     percent: None,
