@@ -1,22 +1,68 @@
 //! The one tool the minimal entry loads by default: run a shell command.
 
-use std::process::Stdio;
+use std::collections::HashMap;
+use std::process::{ExitStatus, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use crate::{CancellationToken, Tool, ToolCall, ToolOutput, ToolSpec, async_trait};
+use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::Command;
+use tokio::sync::watch;
 
 /// Seconds a command may run when the call does not say.
 const DEFAULT_TIMEOUT_SECS: u64 = 120;
+/// The same for a command that may be left running as a job.
+const JOB_TIMEOUT_SECS: u64 = 1800;
 /// Bytes of output the model is given; the middle of longer output is cut.
 const OUTPUT_LIMIT: usize = 30_000;
+/// Bytes of output kept for a job between two reads; the oldest go first.
+const KEPT: usize = 1 << 20;
 
-pub struct Bash;
+/// Runs shell commands. By default a call returns when its command ends.
+/// [`Bash::yielding`] makes a command that takes longer a job instead: the
+/// call returns, the command keeps running, and later calls read its output
+/// or stop it.
+#[derive(Default)]
+pub struct Bash {
+    after: Option<Duration>,
+    last: AtomicU64,
+    jobs: Mutex<HashMap<u64, Job>>,
+}
+
+/// A running command. Dropping it stops the command, unless it has ended.
+struct Job {
+    /// Output not read yet: stdout, stderr.
+    output: Arc<Mutex<[Vec<u8>; 2]>>,
+    /// How the command ended, once it has.
+    ended: watch::Receiver<Option<End>>,
+    stop: CancellationToken,
+    group: Arc<Group>,
+}
+
+#[derive(Clone)]
+enum End {
+    Exit(ExitStatus),
+    Failed(String),
+    TimedOut(u64),
+    Stopped,
+}
+
+impl Bash {
+    /// A command still running `after` this long is left running as a job.
+    pub fn yielding(after: Duration) -> Self {
+        Self {
+            after: Some(after),
+            ..Self::default()
+        }
+    }
+}
 
 #[async_trait]
 impl Tool for Bash {
     fn spec(&self) -> ToolSpec {
-        ToolSpec {
+        let mut spec = ToolSpec {
             name: "bash".into(),
             description: "Run a shell command in the working directory and return its output \
                           (stdout, then stderr) and exit code."
@@ -29,56 +75,178 @@ impl Tool for Bash {
                 },
                 "required": ["command"]
             }),
+        };
+        if let Some(after) = self.after {
+            spec.description.push_str(&format!(
+                " A command still running after {} seconds keeps running as a job: the call \
+                 returns the output so far and the job's number. Do other work meanwhile; \
+                 call again with `job` to read what it wrote since.",
+                after.as_secs()
+            ));
+            let schema = &mut spec.input_schema;
+            schema["properties"]["timeout_secs"]["description"] =
+                "Seconds before the command is stopped. Default 1800.".into();
+            schema["properties"]["background"] = serde_json::json!(
+                {"type": "boolean", "description": "Make the command a job at once."});
+            schema["properties"]["job"] = serde_json::json!(
+                {"type": "integer", "description": "Instead of `command`: the number of a job to read."});
+            schema["properties"]["stop"] = serde_json::json!(
+                {"type": "boolean", "description": "With `job`: stop it."});
+            schema["required"] = serde_json::json!([]);
         }
+        spec
     }
 
     async fn execute(&self, call: &ToolCall, cancel: &CancellationToken) -> ToolOutput {
-        let Some(command) = call.arguments["command"].as_str() else {
-            return ToolOutput::error("bash needs a string argument `command`.");
-        };
-        let secs = call.arguments["timeout_secs"].as_u64();
-        let limit = Duration::from_secs(secs.unwrap_or(DEFAULT_TIMEOUT_SECS).max(1));
-        let mut shell = Command::new("bash");
-        shell.arg("-c").arg(command).stdin(Stdio::null());
-        shell.stdout(Stdio::piped()).stderr(Stdio::piped());
-        // The shell leads a process group of its own, so that stopping it
-        // stops what it started as well.
-        #[cfg(unix)]
-        shell.process_group(0);
-        shell.kill_on_drop(true);
-        let child = match shell.spawn() {
-            Ok(child) => child,
-            Err(error) => return ToolOutput::error(format!("Could not start bash: {error}")),
-        };
-        let group = child.id();
-        let output = tokio::select! {
-            output = child.wait_with_output() => output,
-            () = tokio::time::sleep(limit) => {
-                stop_group(group);
-                return ToolOutput::error(format!("Stopped after {} seconds.", limit.as_secs()));
+        let args = &call.arguments;
+        let job = args["job"].as_u64().filter(|_| self.after.is_some());
+        let (number, job) = match (job, args["command"].as_str()) {
+            (Some(number), _) => match self.jobs.lock().unwrap().remove(&number) {
+                Some(job) => (number, job),
+                None => return ToolOutput::error(format!("There is no job {number}.")),
+            },
+            (None, Some(command)) => {
+                let default = match self.after {
+                    Some(_) => JOB_TIMEOUT_SECS,
+                    None => DEFAULT_TIMEOUT_SECS,
+                };
+                let secs = args["timeout_secs"].as_u64().unwrap_or(default).max(1);
+                match start(command, Duration::from_secs(secs)) {
+                    Ok(job) => (self.last.fetch_add(1, Ordering::Relaxed) + 1, job),
+                    Err(error) => {
+                        return ToolOutput::error(format!("Could not start bash: {error}"));
+                    }
+                }
             }
-            () = cancel.cancelled() => {
-                stop_group(group);
-                return ToolOutput::error("Operation aborted");
-            }
+            (None, None) => return ToolOutput::error("bash needs a string argument `command`."),
         };
-        let output = match output {
-            Ok(output) => output,
-            Err(error) => return ToolOutput::error(format!("bash failed: {error}")),
-        };
-        let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
-        text.push_str(&String::from_utf8_lossy(&output.stderr));
-        let mut text = shorten(text);
-        if output.status.success() {
-            return ToolOutput::ok(text);
+        if args["stop"].as_bool() == Some(true) {
+            job.stop.cancel();
         }
-        let code = output.status.code();
-        let code = code.map_or_else(
-            || "none (killed by a signal)".into(),
-            |code| code.to_string(),
-        );
-        text.push_str(&format!("\n[exit code: {code}]"));
-        ToolOutput::error(text)
+        let wait = match args["background"].as_bool() {
+            Some(true) => self.after.map(|_| Duration::ZERO),
+            _ => self.after,
+        };
+        let pause = async {
+            match wait {
+                Some(wait) => tokio::time::sleep(wait).await,
+                None => std::future::pending().await,
+            }
+        };
+        let mut ended = job.ended.clone();
+        let end = tokio::select! {
+            // The sender is gone only when the runtime is, and with it this call.
+            end = ended.wait_for(Option::is_some) => end.ok().and_then(|end| end.clone()),
+            () = pause => None,
+            () = cancel.cancelled() => return ToolOutput::error("Operation aborted"),
+        };
+        let [stdout, stderr] = std::mem::take(&mut *job.output.lock().unwrap());
+        let mut text = String::from_utf8_lossy(&stdout).into_owned();
+        text.push_str(&String::from_utf8_lossy(&stderr));
+        let mut text = shorten(text);
+        match end {
+            None => {
+                self.jobs.lock().unwrap().insert(number, job);
+                ToolOutput::ok(format!("{text}\n[still running: job {number}]"))
+            }
+            Some(End::Exit(status)) if status.success() => ToolOutput::ok(text),
+            Some(End::Exit(status)) => {
+                let code = status.code().map_or_else(
+                    || "none (killed by a signal)".into(),
+                    |code| code.to_string(),
+                );
+                text.push_str(&format!("\n[exit code: {code}]"));
+                ToolOutput::error(text)
+            }
+            Some(End::Failed(error)) => ToolOutput::error(format!("bash failed: {error}")),
+            Some(End::TimedOut(secs)) => {
+                ToolOutput::error(format!("Stopped after {secs} seconds."))
+            }
+            Some(End::Stopped) => ToolOutput::ok(format!("{text}\n[stopped]")),
+        }
+    }
+}
+
+/// Start `command` and the task that follows it to its end.
+fn start(command: &str, limit: Duration) -> std::io::Result<Job> {
+    let mut shell = Command::new("bash");
+    shell.arg("-c").arg(command).stdin(Stdio::null());
+    shell.stdout(Stdio::piped()).stderr(Stdio::piped());
+    // The shell leads a process group of its own, so that stopping it
+    // stops what it started as well.
+    #[cfg(unix)]
+    shell.process_group(0);
+    shell.kill_on_drop(true);
+    let mut child = shell.spawn()?;
+    let output = Arc::new(Mutex::new([Vec::new(), Vec::new()]));
+    let copies = [
+        tokio::spawn(copy(child.stdout.take(), output.clone(), 0)),
+        tokio::spawn(copy(child.stderr.take(), output.clone(), 1)),
+    ];
+    let group = Arc::new(Group {
+        id: child.id(),
+        live: AtomicBool::new(true),
+    });
+    let (report, ended) = watch::channel(None);
+    let stop = CancellationToken::new();
+    let (stopped, running) = (stop.clone(), group.clone());
+    tokio::spawn(async move {
+        let end = tokio::select! {
+            status = child.wait() => match status {
+                Ok(status) => End::Exit(status),
+                Err(error) => End::Failed(error.to_string()),
+            },
+            () = tokio::time::sleep(limit) => End::TimedOut(limit.as_secs()),
+            () = stopped.cancelled() => End::Stopped,
+        };
+        match end {
+            // What a command that ended by itself left running stays, and
+            // its output is read to the end, as it always was.
+            End::Exit(_) => {
+                running.live.store(false, Ordering::Relaxed);
+                for copy in copies {
+                    let _ = copy.await;
+                }
+            }
+            _ => {
+                running.stop();
+                let rest = async {
+                    for copy in copies {
+                        let _ = copy.await;
+                    }
+                };
+                let _ = tokio::time::timeout(Duration::from_secs(2), rest).await;
+            }
+        }
+        let _ = report.send(Some(end));
+    });
+    Ok(Job {
+        output,
+        ended,
+        stop,
+        group,
+    })
+}
+
+/// Append what `pipe` yields to one of the two streams of `output`.
+async fn copy(
+    pipe: Option<impl AsyncRead + Unpin>,
+    output: Arc<Mutex<[Vec<u8>; 2]>>,
+    stream: usize,
+) {
+    let Some(mut pipe) = pipe else { return };
+    let mut chunk = [0; 4096];
+    while let Ok(read @ 1..) = pipe.read(&mut chunk).await {
+        let kept = &mut output.lock().unwrap()[stream];
+        kept.extend_from_slice(&chunk[..read]);
+        let extra = kept.len().saturating_sub(KEPT);
+        kept.drain(..extra);
+    }
+}
+
+impl Drop for Job {
+    fn drop(&mut self) {
+        self.group.stop();
     }
 }
 
@@ -104,13 +272,25 @@ pub(super) fn shorten(text: String) -> String {
     )
 }
 
-/// Kill the process group the shell leads: the shell is killed when its
-/// handle is dropped, but the pipelines and background jobs it started are
-/// not. Unix only; elsewhere the shell alone is stopped.
-fn stop_group(group: Option<u32>) {
-    if let (true, Some(group)) = (cfg!(unix), group) {
-        let group = format!("-{group}");
-        let mut kill = std::process::Command::new("kill");
-        let _ = kill.args(["-KILL", "--", &group]).status();
+/// The process group a shell leads: the shell is killed when its handle is
+/// dropped, but the pipelines and background jobs it started are not.
+struct Group {
+    id: Option<u32>,
+    /// Cleared once the group has been stopped or its shell has ended.
+    live: AtomicBool,
+}
+
+impl Group {
+    /// Kill the group. Unix only; elsewhere the shell alone is stopped.
+    fn stop(&self) {
+        if let (true, true, Some(id)) = (
+            cfg!(unix),
+            self.live.swap(false, Ordering::Relaxed),
+            self.id,
+        ) {
+            let group = format!("-{id}");
+            let mut kill = std::process::Command::new("kill");
+            let _ = kill.args(["-KILL", "--", &group]).status();
+        }
     }
 }

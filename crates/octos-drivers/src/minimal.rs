@@ -250,7 +250,12 @@ fn agent(args: &Args) -> Result<Agent<'static>> {
                     "approval or sandbox"
                 };
                 eprintln!("[minimal] bash runs without {without} in {}", cwd.display());
-                agent.tools.push(Arc::new(tools::Bash));
+                // Someone at the keyboard is not kept waiting for a long
+                // command; a single message has nothing else to do meanwhile.
+                agent.tools.push(Arc::new(match args.message {
+                    Some(_) => tools::Bash::default(),
+                    None => tools::Bash::yielding(std::time::Duration::from_secs(10)),
+                }));
             }
             "read" => agent.tools.push(Arc::new(tools::Read)),
             "write" => agent.tools.push(Arc::new(tools::Write)),
