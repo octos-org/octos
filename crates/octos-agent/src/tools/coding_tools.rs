@@ -2223,7 +2223,7 @@ impl Tool for WaitAgentTool {
         "wait_agent"
     }
     fn description(&self) -> &str {
-        "Wait for exact task IDs. With include_output=true, return status, artifacts and bounded final output together; avoid separate polling and result calls. Unknown IDs are not completed tasks."
+        "Report the status of exact task IDs. A background task delivers its result by itself when it ends, so call this only when the next step cannot start without that result; unfinished tasks are waited for up to timeout_ms. With include_output=true, return status, artifacts and bounded final output together. Unknown IDs are not completed tasks."
     }
     fn tags(&self) -> &[&str] {
         &["code"]
@@ -2500,7 +2500,7 @@ impl Tool for DelegateAliasTool {
     }
 
     fn description(&self) -> &str {
-        "Spawn a supervised Codex-compatible subagent, wait for it to finish, and return the result + artifacts. One-call wrapper around `spawn_agent` + `wait_agent`. `role` resolves through the M14-C role template registry (reviewer / implementer / test_worker / explorer)."
+        "Spawn a supervised Codex-compatible subagent and return its result + artifacts. This holds the turn until the child ends; for work that can run alongside, use `spawn_agent`, whose result arrives when it ends. `role` resolves through the M14-C role template registry (reviewer / implementer / test_worker / explorer)."
     }
 
     fn tags(&self) -> &[&str] {
