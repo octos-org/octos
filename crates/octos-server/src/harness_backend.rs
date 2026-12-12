@@ -426,7 +426,22 @@ impl Hook for HarnessHook {
                     percent: None,
                 });
             }
-            HarnessEvent::ModelResponse { .. } => {}
+            HarnessEvent::ModelResponse {
+                iteration,
+                reason,
+                usage,
+                tool_calls,
+            } => tracing::info!(
+                session_id = %self.session_id,
+                turn_id = %self.turn_id,
+                iteration,
+                stop_reason = ?reason,
+                tool_calls,
+                input_tokens = usage.input_tokens,
+                output_tokens = usage.output_tokens,
+                cache_read_tokens = usage.cache_read_tokens,
+                "LLM response received"
+            ),
             HarnessEvent::Terminal { result } => match result {
                 Ok(res) => {
                     let reasoning = self
