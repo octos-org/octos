@@ -465,6 +465,18 @@ impl Hook for HarnessHook {
                     is_error,
                 });
             }
+            HarnessEvent::Truncated {
+                how,
+                max_output_tokens,
+                reasoning_off,
+            } => tracing::info!(
+                session_id = %self.session_id,
+                turn_id = %self.turn_id,
+                how,
+                max_output_tokens,
+                reasoning_off,
+                "Output truncated"
+            ),
             HarnessEvent::Compacted {
                 how,
                 usage,

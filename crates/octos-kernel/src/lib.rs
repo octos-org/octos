@@ -134,6 +134,14 @@ pub enum TurnEvent {
         usage: Usage,
         tool_calls: usize,
     },
+    /// A reply ran into the output limit before it held anything usable:
+    /// what was done about it (`retry` or `stop`), and the limit and whether
+    /// reasoning is off in the request that follows a retry.
+    Truncated {
+        how: &'static str,
+        max_output_tokens: u32,
+        reasoning_off: bool,
+    },
     /// The session was cut down to fit: by which way, its estimated tokens
     /// before and after, the messages it has now, and what a model call
     /// made for it used.

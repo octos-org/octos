@@ -490,7 +490,15 @@ impl octos_kernel::Hook for Policy<'_> {
             return Recover::No;
         }
         let state = &mut *self.state.lock().unwrap();
+        let said = |how, model: &Options| {
+            self.host.event(TurnEvent::Truncated {
+                how,
+                max_output_tokens: model.max_output_tokens,
+                reasoning_off: model.effort == Some(Effort::Off),
+            });
+        };
         if state.recovered_tokens {
+            said("stop", &state.model);
             let message = "model output ran out of tokens after the recovery attempt";
             return Recover::Fail(("output_truncated", message.into()));
         }
@@ -502,11 +510,13 @@ impl octos_kernel::Hook for Policy<'_> {
             .min(cap)
             .max(model.max_output_tokens);
         if model.effort == Some(Effort::Off) && larger == model.max_output_tokens {
+            said("stop", model);
             let message = "model output ran out of tokens before completing";
             return Recover::Fail(("output_truncated", message.into()));
         }
         model.effort = Some(Effort::Off);
         model.max_output_tokens = larger;
+        said("retry", model);
         state.recovered_tokens = true;
         Recover::Retry
     }

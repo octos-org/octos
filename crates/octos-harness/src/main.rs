@@ -194,6 +194,13 @@ impl Hook for Console {
                 "LLM response received iteration={iteration} stop_reason={reason:?} tool_calls={tool_calls} input_tokens={} output_tokens={} cache_read_tokens={}",
                 usage.input_tokens, usage.output_tokens, usage.cache_read_tokens,
             ),
+            TurnEvent::Truncated {
+                how,
+                max_output_tokens,
+                reasoning_off,
+            } => eprintln!(
+                "Output truncated how={how} max_output_tokens={max_output_tokens} reasoning_off={reasoning_off}"
+            ),
             TurnEvent::Compacted {
                 how,
                 usage,
