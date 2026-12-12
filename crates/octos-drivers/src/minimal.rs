@@ -1,7 +1,8 @@
 //! octos with nothing attached.
 //!
 //! The kernel loop, one model and a shell tool: no profile, no stored
-//! sessions or memory, no skills, no MCP, no approval, budgets or retries.
+//! sessions or memory, no skills, no MCP, no approval and no budgets. A model
+//! request that fails for a passing reason is tried again a few times.
 //! `--tools` and `--ext` attach the few optional pieces `octos-kernel` has.
 //! `--driver` hands the session to an external agent program instead of the
 //! loop here; see the rest of this crate.

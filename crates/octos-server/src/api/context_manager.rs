@@ -23,6 +23,7 @@ const DEFAULT_TOOL_OUTPUT_POLICY_ID: &str = "tool-output-v2";
 const TOOL_OUTPUT_UI_PREVIEW_MAX_BYTES: usize = 512;
 const SYNTHETIC_MISSING_TOOL_OUTPUT: &str =
     "[tool output missing: aborted before result was recorded]";
+pub(crate) const SEND_FILE_DELIVERY_EVENT_KIND: &str = "send_file_delivery";
 
 /// Compare every model-visible prompt field before treating durable history as
 /// covering a runtime message. SessionActor and AppUI must use the same rule so
@@ -2334,7 +2335,7 @@ impl ContextManager {
         // stamping/splicing below clears it. This is the path production takes
         // for every durable row, so the chain lives or dies here.
         let advanced = self.advanced_source_history(source_seq, message);
-        let recorded = self.record_merged_prompt_equivalent_inner(message, source_seq, true);
+        let recorded = self.record_merged_prompt_equivalent_inner(message, source_seq, true, true);
         self.source_history = advanced;
         recorded
     }
@@ -2351,7 +2352,22 @@ impl ContextManager {
         source_seq: usize,
     ) -> Vec<TranscriptItemId> {
         let advanced = self.advanced_source_history(source_seq, message);
-        let recorded = self.record_merged_prompt_equivalent_inner(message, source_seq, false);
+        let recorded = self.record_merged_prompt_equivalent_inner(message, source_seq, false, true);
+        self.source_history = advanced;
+        recorded
+    }
+
+    /// Record a persisted `send_file` delivery row (non-prompt-visible).
+    #[cfg(feature = "api")]
+    pub(crate) fn record_send_file_delivery_message(
+        &mut self,
+        message: &Message,
+        source_seq: usize,
+    ) -> Vec<TranscriptItemId> {
+        let advanced = self.advanced_source_history(source_seq, message);
+        let recorded =
+            self.record_merged_prompt_equivalent_inner(message, source_seq, false, false);
+        self.mark_source_event_kind(&recorded, SEND_FILE_DELIVERY_EVENT_KIND);
         self.source_history = advanced;
         recorded
     }
@@ -2361,6 +2377,7 @@ impl ContextManager {
         message: &Message,
         source_seq: usize,
         close_open_tool_interactions: bool,
+        match_in_flight_twin: bool,
     ) -> Vec<TranscriptItemId> {
         if close_open_tool_interactions && message.role == MessageRole::User {
             self.close_open_tool_interactions_as_aborted();
@@ -2397,8 +2414,9 @@ impl ContextManager {
         let mut ids = Vec::new();
         let mut remapped_groups = HashMap::<String, String>::new();
         for probe_item in probe.items {
-            if let Some(existing_id) =
-                self.stamp_prompt_equivalent_twin(&probe_item.kind, &source_ref)
+            if match_in_flight_twin
+                && let Some(existing_id) =
+                    self.stamp_prompt_equivalent_twin(&probe_item.kind, &source_ref)
             {
                 ids.push(existing_id);
             } else {
@@ -2547,18 +2565,13 @@ impl ContextManager {
             })
             .map_or(0, |index| index + 1);
         let mut ledger_index = after_ordered.max(after_summary);
-        // A turn records its runtime notes (team roster, memory snapshot)
-        // before it commits its prompt, and hands the agent history, notes,
-        // prompt in that order. A durable prompt followed only by such notes
-        // therefore goes behind them. Placed ahead, the ledger no longer
-        // matches the agent's list and the turn-start coverage check records
-        // every row again. With in-flight conversation rows present the
-        // durable order alone still decides.
-        if matches!(item.kind, TranscriptItemKind::UserInput { .. })
-            && self.ledger_items[ledger_index..].iter().all(|later| {
-                later.source_ref.is_none()
-                    && matches!(later.kind, TranscriptItemKind::ContextEvent { .. })
-            })
+        // Never splice a newly persisted row ahead of uncommitted in-flight
+        // rows or runtime notes: splicing shifts every later prompt message
+        // and invalidates the prompt cache. When any later row already has a
+        // durable sequence (`existing > seq`), durable order still decides.
+        if self.ledger_items[ledger_index..]
+            .iter()
+            .all(|later| later.source_ref.is_none())
         {
             ledger_index = self.ledger_items.len();
         }
@@ -2669,7 +2682,9 @@ impl ContextManager {
                 continue;
             }
             present_seqs.insert(seq);
-            if let Some(id) = self.stamp_prompt_equivalent_twin(&item.kind, source_ref) {
+            if source_ref.source_event_kind != SEND_FILE_DELIVERY_EVENT_KIND
+                && let Some(id) = self.stamp_prompt_equivalent_twin(&item.kind, source_ref)
+            {
                 adopted.push(id);
                 continue;
             }
@@ -3618,6 +3633,14 @@ impl ContextManager {
                         repaired_item_ids.push(item.id.clone());
                     }
                     entries.push(PromptMessageEntry::new(msg, item.id.clone()));
+                    index += 1;
+                }
+                TranscriptItemKind::AssistantFinal { .. }
+                    if item.source_ref.as_ref().is_some_and(|source| {
+                        source.source_event_kind == SEND_FILE_DELIVERY_EVENT_KIND
+                    }) =>
+                {
+                    dropped_item_ids.push(item.id.clone());
                     index += 1;
                 }
                 TranscriptItemKind::AssistantFinal { content } => {
@@ -4882,10 +4905,12 @@ fn rebuild_semantic_tool_groups(items: &mut [TranscriptItem]) {
                     .or_else(|| Some(format!("semgrp_{}", items[index].id.as_str())));
             }
             TranscriptItemKind::AssistantFinal { .. } => {
-                let is_background = items[index]
-                    .source_ref
-                    .as_ref()
-                    .is_some_and(|source| source.source_event_kind == "background_result");
+                let is_background = items[index].source_ref.as_ref().is_some_and(|source| {
+                    matches!(
+                        source.source_event_kind.as_str(),
+                        "background_result" | SEND_FILE_DELIVERY_EVENT_KIND
+                    )
+                });
                 if !is_background {
                     items[index].semantic_group_id = index.checked_sub(1).and_then(|previous| {
                         if matches!(
@@ -5121,10 +5146,12 @@ fn visit_semantic_blocks<'a>(
                     (SemanticBlockKind::AssistantReasoning, true)
                 }
                 TranscriptItemKind::AssistantFinal { .. }
-                    if items[index]
-                        .source_ref
-                        .as_ref()
-                        .is_some_and(|source| source.source_event_kind == "background_result") =>
+                    if items[index].source_ref.as_ref().is_some_and(|source| {
+                        matches!(
+                            source.source_event_kind.as_str(),
+                            "background_result" | SEND_FILE_DELIVERY_EVENT_KIND
+                        )
+                    }) =>
                 {
                     index += 1;
                     (SemanticBlockKind::BackgroundResult, true)
