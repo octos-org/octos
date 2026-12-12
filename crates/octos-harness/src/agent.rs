@@ -432,10 +432,11 @@ impl octos_kernel::Hook for Policy<'_> {
             if let Some(written) = written.await {
                 let tokens_before = context::estimate(history);
                 let state = &mut *self.state.lock().unwrap();
-                // The task stays word for word, above the summary.
-                let first = || summary::first_text(&history[task.min(cut - 1)]);
-                let text = state.task_text.get_or_insert_with(first).clone();
-                summary::apply(history, cut, &text, &written);
+                // The task stays word for word, above the summary. A task
+                // that begins in the part that is kept needs no copy.
+                let first = || summary::first_text(&history[task]);
+                let text = (task < cut).then(|| state.task_text.get_or_insert_with(first).clone());
+                summary::apply(history, cut, text.as_deref(), &written);
                 state.task = task.saturating_sub(cut - 1);
                 self.host
                     .event(compacted("summary", tokens_before, history));

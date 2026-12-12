@@ -44,8 +44,9 @@ pub(crate) fn cut(history: &[Message], budget: usize) -> Option<usize> {
 }
 
 /// Ask the model for a summary of `older`. None when the call fails, is
-/// cancelled, returns nothing or the run has no model call left; the caller
-/// then trims instead. The call is one of the run's and its tokens count.
+/// cancelled, returns nothing or would leave the run no model call for the
+/// request it is making room for; the caller then trims instead. The call
+/// is one of the run's and its tokens count.
 pub(crate) async fn write(
     provider: &dyn LlmProvider,
     older: &[Message],
@@ -56,7 +57,7 @@ pub(crate) async fn write(
 ) -> Option<String> {
     use std::sync::atomic::Ordering::Relaxed;
     let (_, length) = sizes(budget);
-    let take = |calls: usize| calls.checked_sub(1);
+    let take = |calls: usize| (calls >= 2).then(|| calls - 1);
     spent.calls.fetch_update(Relaxed, Relaxed, take).ok()?;
     // The summary request has to fit the window like any other.
     let room = window.saturating_sub(length as usize + context::estimate_text(SYSTEM) + 1000);
@@ -98,11 +99,14 @@ pub(crate) async fn write(
     (!text.is_empty()).then(|| text.to_string())
 }
 
-/// Put `summary` in place of the first `cut` messages, under the task as it
-/// was first given.
-pub(crate) fn apply(history: &mut Vec<Message>, cut: usize, task: &str, summary: &str) {
-    let head = Message::text(Role::User, format!("{task}\n\n{PREFIX}{summary}"));
-    history.splice(..cut, [head]);
+/// Put `summary` in place of the first `cut` messages. When the task of the
+/// run is among them, it goes above the summary as it was first given.
+pub(crate) fn apply(history: &mut Vec<Message>, cut: usize, task: Option<&str>, summary: &str) {
+    let text = match task {
+        Some(task) => format!("{task}\n\n{PREFIX}{summary}"),
+        None => format!("{PREFIX}{summary}"),
+    };
+    history.splice(..cut, [Message::text(Role::User, text)]);
 }
 
 /// The first text of a message: of the message a task starts with, the task.
