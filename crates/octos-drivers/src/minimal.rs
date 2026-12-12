@@ -75,6 +75,10 @@ struct Args {
     /// are named mcp__NAME__TOOL. Repeatable.
     #[arg(long, value_name = "NAME=COMMAND")]
     mcp: Vec<String>,
+    /// A directory of skills: each subdirectory with a SKILL.md is listed
+    /// to the model by name and description, to read when it applies.
+    #[arg(long, value_name = "DIR")]
+    skills: Option<std::path::PathBuf>,
     /// Replaces the built-in system prompt.
     #[arg(long)]
     system: Option<String>,
@@ -375,7 +379,39 @@ fn system(args: &Args) -> Result<Message> {
             path.display()
         ));
     }
+    if let Some(dir) = &args.skills {
+        prompt.push_str(&skills(dir)?);
+    }
     Ok(Message::system(prompt))
+}
+
+/// The skills under `dir`, one line each: the name and description from the
+/// head of its SKILL.md, and where the file is.
+fn skills(dir: &std::path::Path) -> Result<String> {
+    let entries = std::fs::read_dir(dir).wrap_err_with(|| format!("no {}", dir.display()))?;
+    let mut files: Vec<_> = entries
+        .filter_map(|entry| Some(entry.ok()?.path().join("SKILL.md")))
+        .filter(|file| file.is_file())
+        .collect();
+    files.sort();
+    let mut list =
+        String::from("\n\nSkills. When a task matches one, read its file first and follow it:\n");
+    for file in files {
+        let text = std::fs::read_to_string(&file)
+            .wrap_err_with(|| format!("cannot read {}", file.display()))?;
+        let field = |name: &str| {
+            let head = text.lines().skip(1).take_while(|line| line.trim() != "---");
+            let value = head.filter_map(|line| line.strip_prefix(name)).next();
+            value.unwrap_or_default().trim().to_string()
+        };
+        list.push_str(&format!(
+            "- {}: {} ({})\n",
+            field("name:"),
+            field("description:"),
+            file.display()
+        ));
+    }
+    Ok(list)
 }
 
 /// The model endpoint, from the arguments and the environment alone.
