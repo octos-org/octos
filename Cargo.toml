@@ -237,6 +237,15 @@ krilla = { git = "https://github.com/storytold/craft-libs", rev = "c5a1cbfb5f904
 # keep decoding when `octoscript-schema` enables `serde_json/arbitrary_precision`.
 chromiumoxide_types = { path = "patches/chromiumoxide_types" }
 
+# The `octos --minimal` executable by itself, built for size:
+# `cargo build --locked --profile minimal -p octos-drivers --features minimal`.
+[profile.minimal]
+inherits = "release"
+opt-level = "z"
+lto = true
+codegen-units = 1
+strip = true
+
 [profile.dev]
 debug = "line-tables-only"
 incremental = false

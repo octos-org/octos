@@ -62,16 +62,11 @@ jobs:
         if: endsWith(matrix.target, '-musl')
         run: sudo apt-get update && sudo apt-get install -y musl-tools
 
-      # The four crates of the minimal binary as a workspace of their own: the
-      # build below resolves and compiles nothing else of this repository.
-      - name: Export the minimal workspace
-        shell: bash
-        run: python3 scripts/export-minimal.py minimal-src
-
+      # `-p octos-drivers` compiles the four crates of the minimal binary and
+      # nothing else of the workspace; the profile is in the root Cargo.toml.
       - name: Build
         shell: bash
-        working-directory: minimal-src
-        run: cargo build --release --target ${{ matrix.target }} -p octos-drivers --features minimal
+        run: cargo build --locked --profile minimal --target ${{ matrix.target }} -p octos-drivers --features minimal
 
       - name: Package
         shell: bash
@@ -79,7 +74,7 @@ jobs:
           set -euo pipefail
           name=octos-minimal-${{ matrix.target }}
           mkdir "$name"
-          cp "minimal-src/target/${{ matrix.target }}/release/${{ matrix.exe }}" minimal-src/LICENSE "$name/"
+          cp "target/${{ matrix.target }}/minimal/${{ matrix.exe }}" LICENSE "$name/"
           tar -czf "$name.tar.gz" "$name"
           if command -v sha256sum >/dev/null 2>&1; then
             sha256sum "$name.tar.gz" > "$name.tar.gz.sha256"
