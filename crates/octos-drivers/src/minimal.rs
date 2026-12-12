@@ -386,30 +386,58 @@ fn system(args: &Args) -> Result<Message> {
 }
 
 /// The skills under `dir`, one line each: the name and description from the
-/// head of its SKILL.md, and where the file is.
+/// front matter of its SKILL.md, and where the file is.
 fn skills(dir: &std::path::Path) -> Result<String> {
-    let entries = std::fs::read_dir(dir).wrap_err_with(|| format!("no {}", dir.display()))?;
-    let mut files: Vec<_> = entries
-        .filter_map(|entry| Some(entry.ok()?.path().join("SKILL.md")))
-        .filter(|file| file.is_file())
-        .collect();
+    let mut files = Vec::new();
+    for entry in std::fs::read_dir(dir).wrap_err_with(|| format!("no {}", dir.display()))? {
+        let file = entry?.path().join("SKILL.md");
+        if file.is_file() {
+            files.push(file);
+        }
+    }
+    if files.is_empty() {
+        bail!(
+            "no skill (a directory with a SKILL.md) in {}",
+            dir.display()
+        );
+    }
     files.sort();
     let mut list =
         String::from("\n\nSkills. When a task matches one, read its file first and follow it:\n");
     for file in files {
         let text = std::fs::read_to_string(&file)
             .wrap_err_with(|| format!("cannot read {}", file.display()))?;
+        // The front matter: the lines between a first line `---` and the next.
+        let mut lines = text.lines();
+        let opened = lines.next().map(str::trim) == Some("---");
+        let head: Vec<&str> = lines
+            .by_ref()
+            .take_while(|line| line.trim() != "---")
+            .collect();
+        let closed = opened && text.lines().skip(1).any(|line| line.trim() == "---");
         let field = |name: &str| {
-            let head = text.lines().skip(1).take_while(|line| line.trim() != "---");
-            let value = head.filter_map(|line| line.strip_prefix(name)).next();
-            value.unwrap_or_default().trim().to_string()
+            let at = head.iter().position(|line| line.starts_with(name))?;
+            let value = head[at][name.len()..].trim();
+            // A block (`>-`, `|`) has its text on the indented lines below.
+            let value = match value.starts_with(['>', '|']) {
+                true => {
+                    let below = head[at + 1..]
+                        .iter()
+                        .take_while(|line| line.starts_with(' '));
+                    below.map(|line| line.trim()).collect::<Vec<_>>().join(" ")
+                }
+                false => value.trim_matches(['"', '\'']).to_string(),
+            };
+            (!value.is_empty()).then_some(value)
         };
-        list.push_str(&format!(
-            "- {}: {} ({})\n",
-            field("name:"),
-            field("description:"),
-            file.display()
-        ));
+        let (true, Some(name), Some(description)) = (closed, field("name:"), field("description:"))
+        else {
+            bail!(
+                "{} needs front matter with a name and a description",
+                file.display()
+            );
+        };
+        list.push_str(&format!("- {name}: {description} ({})\n", file.display()));
     }
     Ok(list)
 }
