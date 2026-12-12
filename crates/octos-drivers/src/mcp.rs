@@ -71,8 +71,13 @@ pub async fn start(spec: &str) -> Result<Mcp> {
     let listed = listed.await.map_err(|_| eyre!("timed out"));
     let listed = listed.and_then(|listed| listed);
     let listed = listed.wrap_err_with(|| format!("MCP server {name} did not list its tools"))?;
-    let tools = listed.into_iter().map(|tool| {
-        let remote = tool["name"].as_str().unwrap_or_default().to_string();
+    let mut tools: Vec<Arc<dyn Tool>> = Vec::new();
+    for tool in listed {
+        // A declaration the model's endpoint would refuse fails here, not on
+        // every request of the session.
+        let (Some(remote), true) = (tool["name"].as_str(), tool["inputSchema"].is_object()) else {
+            bail!("MCP server {name} lists a tool without a name or an input schema: {tool}");
+        };
         let local: String = format!("mcp__{name}__{remote}")
             .chars()
             .map(|c| match c {
@@ -81,17 +86,17 @@ pub async fn start(spec: &str) -> Result<Mcp> {
             })
             .take(64)
             .collect();
-        Arc::new(Remote {
+        tools.push(Arc::new(Remote {
             server: server.clone(),
-            name: remote,
+            name: remote.to_string(),
             spec: ToolSpec {
                 name: local,
                 description: tool["description"].as_str().unwrap_or_default().into(),
                 input_schema: tool["inputSchema"].clone(),
             },
-        }) as Arc<dyn Tool>
-    });
-    Ok(Mcp(tools.collect()))
+        }));
+    }
+    Ok(Mcp(tools))
 }
 
 /// Greet the server and read all pages of its tool list.
@@ -146,7 +151,8 @@ impl Server {
             let Ok(mut reply) = serde_json::from_str::<Value>(&line) else {
                 continue;
             };
-            if reply["id"].as_u64() != Some(id) {
+            // A request of the server's own may carry the same number.
+            if reply["id"].as_u64() != Some(id) || reply.get("method").is_some() {
                 continue;
             }
             if let Some(error) = reply.get("error") {
