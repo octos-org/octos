@@ -20,6 +20,8 @@
 pub mod cli;
 mod kernel;
 #[cfg(feature = "minimal")]
+mod mcp;
+#[cfg(feature = "minimal")]
 pub mod minimal;
 
 use std::sync::Arc;

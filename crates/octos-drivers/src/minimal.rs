@@ -71,6 +71,10 @@ struct Args {
     /// follows is appended to it, one JSON object a line.
     #[arg(long, value_name = "FILE")]
     session: Option<String>,
+    /// An MCP server to start and take tools from, as NAME=COMMAND; its tools
+    /// are named mcp__NAME__TOOL. Repeatable.
+    #[arg(long, value_name = "NAME=COMMAND")]
+    mcp: Vec<String>,
     /// Replaces the built-in system prompt.
     #[arg(long)]
     system: Option<String>,
@@ -200,6 +204,9 @@ async fn chat(args: Args) -> Result<()> {
             if let Some(file) = &args.session {
                 messages.extend(extensions::saved(file)?);
                 agent = agent.with_extension(&*extensions::load(&format!("save={file}"))?);
+            }
+            for server in &args.mcp {
+                agent = agent.with_extension(&crate::mcp::start(server).await?);
             }
             Box::new(KernelSession::new(agent, messages, sink))
         }
