@@ -1,5 +1,7 @@
 //! A file of what a run did, one JSON object a line, written as it happens
-//! so that a run stopped from outside still leaves what it did so far.
+//! so that a run stopped from outside still leaves what it did so far: the
+//! replies that were complete, and the tool calls and results. Of a reply
+//! still arriving when the run stops, nothing is written.
 //! Off unless `OCTOS_RECORD` names the file.
 
 use std::{fs::File, io::Write, sync::Mutex};
@@ -11,7 +13,14 @@ use crate::TurnEvent;
 /// The events of a run, appended to a file. Text and reasoning arrive in
 /// pieces; they are written whole, before the reply they belong to.
 pub struct Record {
-    file: Option<Mutex<(File, String, String)>>,
+    file: Option<Mutex<Open>>,
+}
+
+struct Open {
+    /// None once a write has failed: the record ends there, and says so.
+    file: Option<File>,
+    text: String,
+    reasoning: String,
 }
 
 impl Record {
@@ -21,34 +30,49 @@ impl Record {
         let Some(path) = std::env::var_os("OCTOS_RECORD") else {
             return Ok(Self { file: None });
         };
-        let file = File::options().create(true).append(true).open(path)?;
+        let open = Open {
+            file: Some(File::options().create(true).append(true).open(path)?),
+            text: String::new(),
+            reasoning: String::new(),
+        };
         Ok(Self {
-            file: Some(Mutex::new((file, String::new(), String::new()))),
+            file: Some(Mutex::new(open)),
         })
     }
 
     pub fn event(&self, event: &TurnEvent) {
-        let Some(file) = &self.file else { return };
-        let (file, text, reasoning) = &mut *file.lock().unwrap();
+        let Some(open) = &self.file else { return };
+        let open = &mut *open.lock().unwrap();
         match event {
-            TurnEvent::Text { text: piece } => text.push_str(piece),
-            TurnEvent::Reasoning { text: piece } => reasoning.push_str(piece),
+            TurnEvent::Text { text } => open.text.push_str(text),
+            TurnEvent::Reasoning { text } => open.reasoning.push_str(text),
             // The draft is being replaced; what was written of it is dropped.
             TurnEvent::Reset => {
-                text.clear();
-                reasoning.clear();
+                open.text.clear();
+                open.reasoning.clear();
             }
             event => {
                 if matches!(event, TurnEvent::ModelResponse { .. }) {
-                    let said = json!({"type": "assistant", "text": text, "reasoning": reasoning});
-                    let _ = writeln!(file, "{said}");
-                    text.clear();
-                    reasoning.clear();
+                    let said = json!({
+                        "type": "assistant",
+                        "text": std::mem::take(&mut open.text),
+                        "reasoning": std::mem::take(&mut open.reasoning),
+                    });
+                    open.line(&said.to_string());
                 }
-                if let Ok(line) = serde_json::to_string(event) {
-                    let _ = writeln!(file, "{line}");
-                }
+                let line = serde_json::to_string(event).expect("an event is plain data");
+                open.line(&line);
             }
+        }
+    }
+}
+
+impl Open {
+    fn line(&mut self, line: &str) {
+        let Some(file) = &mut self.file else { return };
+        if let Err(error) = writeln!(file, "{line}") {
+            eprintln!("OCTOS_RECORD: the record ends here, a write failed: {error}");
+            self.file = None;
         }
     }
 }
