@@ -17,7 +17,8 @@ const DEFAULT_TIMEOUT_SECS: u64 = 120;
 const JOB_TIMEOUT_SECS: u64 = 1800;
 /// Bytes of output the model is given; the middle of longer output is cut.
 const OUTPUT_LIMIT: usize = 30_000;
-/// Bytes of output kept for a job between two reads; the oldest go first.
+/// Bytes of output kept between two reads where commands may become jobs;
+/// the oldest go first. Without jobs all of it is kept, as it always was.
 const KEPT: usize = 1 << 20;
 
 /// Runs shell commands. By default a call returns when its command ends.
@@ -111,7 +112,8 @@ impl Tool for Bash {
                     None => DEFAULT_TIMEOUT_SECS,
                 };
                 let secs = args["timeout_secs"].as_u64().unwrap_or(default).max(1);
-                match start(command, Duration::from_secs(secs)) {
+                let kept = self.after.map_or(usize::MAX, |_| KEPT);
+                match start(command, Duration::from_secs(secs), kept) {
                     Ok(job) => (self.last.fetch_add(1, Ordering::Relaxed) + 1, job),
                     Err(error) => {
                         return ToolOutput::error(format!("Could not start bash: {error}"));
@@ -168,7 +170,7 @@ impl Tool for Bash {
 }
 
 /// Start `command` and the task that follows it to its end.
-fn start(command: &str, limit: Duration) -> std::io::Result<Job> {
+fn start(command: &str, limit: Duration, kept: usize) -> std::io::Result<Job> {
     let mut shell = Command::new("bash");
     shell.arg("-c").arg(command).stdin(Stdio::null());
     shell.stdout(Stdio::piped()).stderr(Stdio::piped());
@@ -180,8 +182,8 @@ fn start(command: &str, limit: Duration) -> std::io::Result<Job> {
     let mut child = shell.spawn()?;
     let output = Arc::new(Mutex::new([Vec::new(), Vec::new()]));
     let copies = [
-        tokio::spawn(copy(child.stdout.take(), output.clone(), 0)),
-        tokio::spawn(copy(child.stderr.take(), output.clone(), 1)),
+        tokio::spawn(copy(child.stdout.take(), output.clone(), 0, kept)),
+        tokio::spawn(copy(child.stderr.take(), output.clone(), 1, kept)),
     ];
     let group = Arc::new(Group {
         id: child.id(),
@@ -191,31 +193,39 @@ fn start(command: &str, limit: Duration) -> std::io::Result<Job> {
     let stop = CancellationToken::new();
     let (stopped, running) = (stop.clone(), group.clone());
     tokio::spawn(async move {
+        // One time limit for the whole command, its output included.
+        let late = tokio::time::sleep(limit);
+        tokio::pin!(late);
+        let read = async {
+            for copy in copies {
+                let _ = copy.await;
+            }
+        };
+        tokio::pin!(read);
         let end = tokio::select! {
             status = child.wait() => match status {
                 Ok(status) => End::Exit(status),
                 Err(error) => End::Failed(error.to_string()),
             },
-            () = tokio::time::sleep(limit) => End::TimedOut(limit.as_secs()),
+            () = &mut late => End::TimedOut(limit.as_secs()),
             () = stopped.cancelled() => End::Stopped,
         };
+        // The shell has ended, but what it started may still hold the pipes:
+        // the output is read to its end, within the same limit.
+        let end = match end {
+            End::Exit(status) => tokio::select! {
+                () = &mut read => End::Exit(status),
+                () = &mut late => End::TimedOut(limit.as_secs()),
+                () = stopped.cancelled() => End::Stopped,
+            },
+            end => end,
+        };
         match end {
-            // What a command that ended by itself left running stays, and
-            // its output is read to the end, as it always was.
-            End::Exit(_) => {
-                running.live.store(false, Ordering::Relaxed);
-                for copy in copies {
-                    let _ = copy.await;
-                }
-            }
+            // What a command that ended by itself left running stays.
+            End::Exit(_) => running.live.store(false, Ordering::Relaxed),
             _ => {
                 running.stop();
-                let rest = async {
-                    for copy in copies {
-                        let _ = copy.await;
-                    }
-                };
-                let _ = tokio::time::timeout(Duration::from_secs(2), rest).await;
+                let _ = tokio::time::timeout(Duration::from_secs(2), read).await;
             }
         }
         let _ = report.send(Some(end));
@@ -233,14 +243,15 @@ async fn copy(
     pipe: Option<impl AsyncRead + Unpin>,
     output: Arc<Mutex<[Vec<u8>; 2]>>,
     stream: usize,
+    kept: usize,
 ) {
     let Some(mut pipe) = pipe else { return };
     let mut chunk = [0; 4096];
     while let Ok(read @ 1..) = pipe.read(&mut chunk).await {
-        let kept = &mut output.lock().unwrap()[stream];
-        kept.extend_from_slice(&chunk[..read]);
-        let extra = kept.len().saturating_sub(KEPT);
-        kept.drain(..extra);
+        let bytes = &mut output.lock().unwrap()[stream];
+        bytes.extend_from_slice(&chunk[..read]);
+        let extra = bytes.len().saturating_sub(kept);
+        bytes.drain(..extra);
     }
 }
 
