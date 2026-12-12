@@ -265,15 +265,28 @@ fn agent(args: &Args) -> Result<Agent<'static>> {
     Ok(agent)
 }
 
+/// The system message: the prompt, then the project's own instructions. They
+/// are the nearest `AGENTS.md`, from the working directory upwards.
 fn system(args: &Args) -> Result<Message> {
     let cwd = std::env::current_dir().wrap_err("no working directory")?;
-    Ok(Message::system(args.system.clone().unwrap_or_else(|| {
+    let mut prompt = args.system.clone().unwrap_or_else(|| {
         format!(
             "You are octos in minimal mode, working in {}. Use the tools you have to inspect \
              and change things; verify before you claim. Answer briefly.",
             cwd.display()
         )
-    })))
+    });
+    let mut found = cwd.ancestors().map(|dir| dir.join("AGENTS.md"));
+    if let Some(path) = found.find(|path| path.is_file()) {
+        let rules = std::fs::read_to_string(&path)
+            .wrap_err_with(|| format!("cannot read {}", path.display()))?;
+        eprintln!("[minimal] project instructions from {}", path.display());
+        prompt.push_str(&format!(
+            "\n\nProject instructions, from {}:\n\n{rules}",
+            path.display()
+        ));
+    }
+    Ok(Message::system(prompt))
 }
 
 /// The model endpoint, from the arguments and the environment alone.
