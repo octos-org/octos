@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use octos_kernel::{Agent, CancellationToken, Hook, Message, MessageRole, RunEnd};
 
-use crate::{Event, Reply, Session, Sink, async_trait};
+use crate::{Event, Failed, Reply, Session, Sink, async_trait};
 
 /// A session run by an [`Agent`] the caller has set up with its model, tools
 /// and extensions. It lives as long as this value; it has no id to resume.
@@ -56,20 +56,22 @@ impl Session for KernelSession {
     async fn send(&mut self, prompt: &str, cancel: &CancellationToken) -> eyre::Result<Reply> {
         let prompts = vec![Message::user(prompt)];
         let out = self.agent.run(&mut self.messages, prompts, cancel).await;
-        if let Some(error) = out.error {
-            return Err(error);
-        }
         let mut answers = out.messages.iter().rev();
         let answer = answers.find(|message| message.role == MessageRole::Assistant);
-        Ok(Reply {
+        let reply = Reply {
             text: answer.map(|m| m.content.clone()).unwrap_or_default(),
             // Everything sent to the model, cached or not, as the other drivers count it.
             input_tokens: u64::from(out.usage.input_tokens)
                 + u64::from(out.usage.cache_read_tokens)
                 + u64::from(out.usage.cache_write_tokens),
+            cache_read_tokens: out.usage.cache_read_tokens.into(),
             output_tokens: out.usage.output_tokens.into(),
             cancelled: out.end == RunEnd::Cancelled,
-        })
+        };
+        match out.error {
+            Some(error) => Err(Failed { error, reply }.into()),
+            None => Ok(reply),
+        }
     }
 
     fn id(&self) -> Option<&str> {
