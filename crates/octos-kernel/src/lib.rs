@@ -45,6 +45,12 @@ pub type Failure = (&'static str, String);
 pub trait Tools: Send + Sync {
     fn specs(&self) -> Vec<ToolSpec>;
 
+    /// Whether a call to a name none of the sets declares comes here. The
+    /// first set that says so answers it.
+    fn accepts(&self, _name: &str) -> bool {
+        false
+    }
+
     /// Neighbouring calls that only read run together; any other call runs alone.
     fn read_only(&self, _call: &ToolCall) -> bool {
         false
@@ -208,7 +214,13 @@ impl Agent<'_> {
         let specs: Vec<ToolSpec> = table.iter().map(|(spec, _)| spec.clone()).collect();
         let owner = |call: &ToolCall| {
             let found = table.iter().find(|(spec, _)| spec.name == call.name);
-            found.map(|(_, tools)| *tools)
+            let named = found.map(|(_, tools)| *tools);
+            named.or_else(|| {
+                self.tools
+                    .iter()
+                    .copied()
+                    .find(|tools| tools.accepts(&call.name))
+            })
         };
         let reads = |call: &ToolCall| owner(call).is_some_and(|tools| tools.read_only(call));
         let mut options = self.options.clone();

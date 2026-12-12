@@ -256,6 +256,12 @@ impl Tools for Builtin<'_> {
         self.specs.clone()
     }
 
+    /// With no tool list configured, a name nothing declares is still asked
+    /// about and then reported as unknown, as it was before the split.
+    fn accepts(&self, name: &str) -> bool {
+        self.config.tools.is_none() && name != "subagent"
+    }
+
     fn read_only(&self, call: &ToolCall) -> bool {
         tools::read_only(call)
     }
@@ -317,19 +323,23 @@ impl Tools for Subagent<'_> {
             Ok(session) => session.with_instructions(self.instructions),
             Err(error) => return Output::error(error.to_string()),
         };
+        // What the child used goes to the parent when this is dropped, which
+        // on a cancelled turn is before the child has returned.
+        struct Share<'a>(&'a Budget, Budget, usize);
+        impl Drop for Share<'_> {
+            fn drop(&mut self) {
+                let unused = self.1.calls.load(Ordering::Relaxed);
+                self.0.calls.fetch_sub(self.2 - unused, Ordering::Relaxed);
+                self.0.add(self.1.usage());
+            }
+        }
         let share = self.budget.calls.load(Ordering::Relaxed).min(24);
-        let budget = Budget::new(share);
+        let share = Share(self.budget, Budget::new(share), share);
         let host = ChildHook(self.host);
         let run = self
             .agent
-            .run(&mut session, task.into(), &host, cancel, true, &budget);
-        let result = run.await;
-        let unused = budget.calls.load(Ordering::Relaxed);
-        self.budget
-            .calls
-            .fetch_sub(share - unused, Ordering::Relaxed);
-        self.budget.add(budget.usage());
-        match result {
+            .run(&mut session, task.into(), &host, cancel, true, &share.1);
+        match run.await {
             Ok(text) => tools::Output::text(text).into(),
             Err((_, message)) => Output::error(message),
         }
