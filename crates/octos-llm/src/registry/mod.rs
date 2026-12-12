@@ -179,6 +179,16 @@ macro_rules! openai_compat_entry {
 /// `api_type: "anthropic"` (see [`anthropic_api_type_default_root`]).
 const ZAI_ANTHROPIC_ROOT: &str = "https://api.z.ai/api/anthropic";
 
+fn nodecode_default_hints(model: &str) -> ModelHints {
+    // Nodecode Cyber v1 supports standard OpenAI `reasoning_effort`
+    // (`none|low|medium|high`, server default when omitted).
+    let mut hints = ModelHints::detect(model);
+    if model.to_lowercase().starts_with("nodecode-cyber") {
+        hints.reasoning_style = crate::openai::ReasoningStyle::Effort;
+    }
+    hints
+}
+
 fn orcarouter_default_hints(model: &str) -> ModelHints {
     // #2219 review — hints must be derived from the UPSTREAM model name
     // (`gpt-5`), not the full provider-prefixed id (`openai/gpt-5`):
@@ -333,6 +343,21 @@ static ALL: &[ProviderEntry] = &[
         detect_patterns: &[],
         missing_key: "ORCAROUTER_API_KEY not set",
         default_hints: orcarouter_default_hints,
+    },
+    // Nodecode (Foresight Labs): OpenAI-compatible Chat Completions endpoint
+    // serving Cyber v1 (`nodecode-cyber-v1`). Docs: <https://nodecode.ai/docs/cyber>.
+    // `/v1/models` follows the standard OpenAI list schema, so model discovery
+    // reuses OPENAI_MODELS. Only the chat-completions surface is wired here -
+    // image generation (`nodecode-image-v1`) and embeddings are not exposed.
+    openai_compat_entry! {
+        name: "nodecode",
+        aliases: &[],
+        api_key_env: "NODECODE_API_KEY",
+        key_env_aliases: &[],
+        default_base_url: "https://api.nodecode.ai/v1",
+        detect_patterns: &["nodecode-"],
+        missing_key: "NODECODE_API_KEY not set",
+        default_hints: nodecode_default_hints,
     },
     openai_compat_entry! {
         name: "deepseek",

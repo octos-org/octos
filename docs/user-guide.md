@@ -281,7 +281,7 @@ Full walkthrough (including a minimal Python client): `docs/OCTOS_WORK_SECRET_SE
 
 ## 3. Setting Up LLM Providers
 
-Octos supports 18 LLM provider families out of the box. Cloud providers require an API key set as an environment variable; local servers (see [3.6](#36-local-models-llamacpp-ollama-vllm-lm-studio)) need none.
+Octos supports 19 LLM provider families out of the box. Cloud providers require an API key set as an environment variable; local servers (see [3.6](#36-local-models-llamacpp-ollama-vllm-lm-studio)) need none.
 
 ### 3.1 Supported Providers
 
@@ -292,6 +292,7 @@ Octos supports 18 LLM provider families out of the box. Cloud providers require 
 | `gemini` | `GEMINI_API_KEY` | gemini-2.5-flash | Native Gemini | — |
 | `openrouter` | `OPENROUTER_API_KEY` | anthropic/claude-sonnet-4-20250514 | Native OpenRouter | — |
 | `orcarouter` | `ORCAROUTER_API_KEY` | openai/gpt-4o-mini | OpenAI-compatible (`https://api.orcarouter.ai/v1`) | — |
+| `nodecode` | `NODECODE_API_KEY` | nodecode-cyber-v1 | OpenAI-compatible (`https://api.nodecode.ai/v1`, [docs](https://nodecode.ai/docs/cyber)) | - |
 | `r9s` | `R9S_API_KEY` | claude-sonnet-4-6 | Anthropic / OpenAI auto-detected | `r9s.ai` |
 | `deepseek` | `DEEPSEEK_API_KEY` | deepseek-chat | OpenAI-compatible | — |
 | `groq` | `GROQ_API_KEY` | llama-3.3-70b-versatile | OpenAI-compatible | — |
@@ -397,6 +398,11 @@ Octos supports 18 LLM provider families out of the box. Cloud providers require 
 4. Copy the key
 5. Set it: `export OPENROUTER_API_KEY="your-key"`
 6. Note: OpenRouter is a multi-model aggregator — use model names like `anthropic/claude-sonnet-4-20250514`, `openai/gpt-4o`, etc.
+
+**Nodecode:**
+1. Create an API key on [Nodecode](https://nodecode.ai/docs/cyber)
+2. Set it: `export NODECODE_API_KEY="sk-nc-..."`
+3. Default model: `nodecode-cyber-v1` (OpenAI-compatible at `https://api.nodecode.ai/v1`)
 
 ### 3.2 Configuration Methods
 
@@ -2070,6 +2076,7 @@ Bot: [uses translate tool with text="Hello world", target_lang="JA"]
 | `GEMINI_API_KEY` | Google Gemini API key |
 | `OPENROUTER_API_KEY` | OpenRouter API key |
 | `ORCAROUTER_API_KEY` | OrcaRouter API key (`sk-orca-…`) |
+| `NODECODE_API_KEY` | Nodecode API key (`sk-nc-...`) |
 | `DEEPSEEK_API_KEY` | DeepSeek API key |
 | `GROQ_API_KEY` | Groq API key |
 | `MOONSHOT_API_KEY` | Moonshot/Kimi API key |

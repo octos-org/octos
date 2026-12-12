@@ -801,6 +801,22 @@
       "max_output": 131072
     },
     {
+      "provider": "nodecode/nodecode-cyber-v1",
+      "supports_vision": true,
+      "supports_tools": true,
+      "type": "strong",
+      "stability": 1.0,
+      "tool_avg_ms": 0,
+      "p95_ms": 0,
+      "score": 0.0,
+      "ds_output": 0,
+      "cost_in": 0.33,
+      "cost_out": 1.32,
+      "context_window": 1048576,
+      "max_output": 131072,
+      "default": true
+    },
+    {
       "provider": "nvidia/deepseek-ai/deepseek-v3.2",
       "type": "fast",
       "cost_in": 0.0,
