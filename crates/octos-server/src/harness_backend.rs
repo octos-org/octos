@@ -506,6 +506,7 @@ impl Hook for HarnessHook {
                 reason,
                 usage,
                 tool_calls,
+                tool_names,
             } => {
                 tracing::info!(
                     session_id = %self.session_id,
@@ -513,6 +514,7 @@ impl Hook for HarnessHook {
                     iteration,
                     stop_reason = ?reason,
                     tool_calls,
+                    tool_names = %tool_names.join(","),
                     input_tokens = usage.input_tokens,
                     output_tokens = usage.output_tokens,
                     cache_read_tokens = usage.cache_read_tokens,
