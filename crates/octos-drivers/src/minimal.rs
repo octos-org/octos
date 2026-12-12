@@ -75,6 +75,10 @@ struct Args {
     /// are named mcp__NAME__TOOL. Repeatable.
     #[arg(long, value_name = "NAME=COMMAND")]
     mcp: Vec<String>,
+    /// A directory of skills: each subdirectory with a SKILL.md is listed
+    /// to the model by name and description, to read when it applies.
+    #[arg(long, value_name = "DIR")]
+    skills: Option<std::path::PathBuf>,
     /// Replaces the built-in system prompt.
     #[arg(long)]
     system: Option<String>,
@@ -376,7 +380,67 @@ fn system(args: &Args) -> Result<Message> {
             path.display()
         ));
     }
+    if let Some(dir) = &args.skills {
+        prompt.push_str(&skills(dir)?);
+    }
     Ok(Message::system(prompt))
+}
+
+/// The skills under `dir`, one line each: the name and description from the
+/// front matter of its SKILL.md, and where the file is.
+fn skills(dir: &std::path::Path) -> Result<String> {
+    let mut files = Vec::new();
+    for entry in std::fs::read_dir(dir).wrap_err_with(|| format!("no {}", dir.display()))? {
+        let file = entry?.path().join("SKILL.md");
+        if file.is_file() {
+            files.push(file);
+        }
+    }
+    if files.is_empty() {
+        bail!(
+            "no skill (a directory with a SKILL.md) in {}",
+            dir.display()
+        );
+    }
+    files.sort();
+    let mut list =
+        String::from("\n\nSkills. When a task matches one, read its file first and follow it:\n");
+    for file in files {
+        let text = std::fs::read_to_string(&file)
+            .wrap_err_with(|| format!("cannot read {}", file.display()))?;
+        // The front matter: the lines between a first line `---` and the next.
+        let mut lines = text.lines();
+        let opened = lines.next().map(str::trim) == Some("---");
+        let head: Vec<&str> = lines
+            .by_ref()
+            .take_while(|line| line.trim() != "---")
+            .collect();
+        let closed = opened && text.lines().skip(1).any(|line| line.trim() == "---");
+        let field = |name: &str| {
+            let at = head.iter().position(|line| line.starts_with(name))?;
+            let value = head[at][name.len()..].trim();
+            // A block (`>-`, `|`) has its text on the indented lines below.
+            let value = match value.starts_with(['>', '|']) {
+                true => {
+                    let below = head[at + 1..]
+                        .iter()
+                        .take_while(|line| line.starts_with(' '));
+                    below.map(|line| line.trim()).collect::<Vec<_>>().join(" ")
+                }
+                false => value.trim_matches(['"', '\'']).to_string(),
+            };
+            (!value.is_empty()).then_some(value)
+        };
+        let (true, Some(name), Some(description)) = (closed, field("name:"), field("description:"))
+        else {
+            bail!(
+                "{} needs front matter with a name and a description",
+                file.display()
+            );
+        };
+        list.push_str(&format!("- {name}: {description} ({})\n", file.display()));
+    }
+    Ok(list)
 }
 
 /// The model endpoint, from the arguments and the environment alone.
