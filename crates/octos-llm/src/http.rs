@@ -27,6 +27,23 @@ impl HttpProvider {
         model: impl Into<String>,
     ) -> Result<Self, Error> {
         let model = model.into();
+        if protocol == Protocol::Oasp {
+            let endpoint = crate::oasp::normalize_ws_url(base_url)?;
+            let client = Client::builder()
+                .connect_timeout(Duration::from_secs(20))
+                .read_timeout(Duration::from_secs(300))
+                .redirect(redirect::Policy::none())
+                .build()
+                .map_err(http_error)?;
+            return Ok(Self {
+                client,
+                protocol,
+                endpoint,
+                model: model.into(),
+                api_key: api_key.map(Into::into),
+                official: false,
+            });
+        }
         let mut endpoint = Url::parse(base_url).map_err(|err| Error::Protocol(err.to_string()))?;
         if !matches!(endpoint.scheme(), "http" | "https") {
             return Err(Error::Protocol(
@@ -109,6 +126,7 @@ impl HttpProvider {
                     request
                 }
             }
+            Protocol::Oasp => unreachable!("OASP uses WebSocket transport in run()"),
         };
         let mut response = request.send().await.map_err(http_error)?;
         let status = response.status();
@@ -178,6 +196,32 @@ impl HttpProvider {
     }
 
     async fn run(&self, request: Request, tx: &mpsc::Sender<Result<Event, Error>>) {
+        if self.protocol == Protocol::Oasp {
+            for n in 0..4 {
+                let result = crate::oasp::run_ws_attempt(
+                    &self.endpoint,
+                    self.api_key.as_deref(),
+                    &self.model,
+                    &request,
+                    tx,
+                )
+                .await
+                .map_err(|e| self.redact_error(e));
+                let error = match result {
+                    Ok(()) => return,
+                    Err(error) => error,
+                };
+                if n == 3 || !error.is_retryable() {
+                    let _ = tx.send(Err(error)).await;
+                    return;
+                }
+                if tx.send(Ok(Event::Reset)).await.is_err() {
+                    return;
+                }
+                sleep(Duration::from_secs(1 << n)).await;
+            }
+            return;
+        }
         let mut body = wire::request(self.protocol, &self.model, &request, self.official);
         for n in 0..4 {
             let mut result = self.attempt(&body, tx).await;

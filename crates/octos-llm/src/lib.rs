@@ -1,5 +1,6 @@
 mod fallback;
 mod http;
+pub mod oasp;
 mod wire;
 
 use futures::stream::BoxStream;
@@ -15,6 +16,7 @@ pub enum Protocol {
     OpenAi,
     Anthropic,
     Gemini,
+    Oasp,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -189,6 +191,29 @@ impl Error {
                 .any(|term| message.contains(term)))
     }
 
+    /// True when an error message unambiguously signals prompt/context-window overflow
+    /// (OpenAI/vLLM/Ascend `context_length_exceeded`, DeepSeek `payload_too_large`,
+    /// Anthropic `prompt is too long`, OASP `-32015`/`-32022`).
+    pub fn is_context_overflow_message(message: &str) -> bool {
+        let lower = message.to_ascii_lowercase();
+        [
+            "context_length_exceeded",
+            "context_length",
+            "context window",
+            "context length",
+            "maximum context",
+            "exceeds max_model_len",
+            "exceeds maximum context",
+            "prompt is too long",
+            "input is too long",
+            "payload_too_large",
+            "request entity too large",
+            "length limit exceeded",
+        ]
+        .iter()
+        .any(|term| lower.contains(term))
+    }
+
     pub fn context_overflow(&self) -> bool {
         let message = match self {
             Self::Http {
@@ -198,17 +223,7 @@ impl Error {
             | Self::Protocol(message) => message,
             _ => return false,
         };
-        let message = message.to_ascii_lowercase();
-        [
-            "context_length_exceeded",
-            "context window",
-            "context length",
-            "maximum context",
-            "prompt is too long",
-            "input is too long",
-        ]
-        .iter()
-        .any(|term| message.contains(term))
+        Self::is_context_overflow_message(message)
     }
 
     /// True when the error is transient (408/429/5xx/529 or interrupted/network failure)

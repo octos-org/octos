@@ -55,6 +55,8 @@ enum ApiType {
     Anthropic,
     #[value(alias = "google")]
     Gemini,
+    #[value(alias = "oasp-ws")]
+    Oasp,
 }
 
 impl ApiType {
@@ -74,6 +76,11 @@ impl ApiType {
                 Protocol::Gemini,
                 "https://generativelanguage.googleapis.com/v1beta",
                 &["GEMINI_API_KEY", "GOOGLE_API_KEY"],
+            ),
+            Self::Oasp => (
+                Protocol::Oasp,
+                "ws://127.0.0.1:8000/v1/oasp/ws",
+                &["OASP_API_KEY", "OPENAI_API_KEY"],
             ),
         }
     }
@@ -96,7 +103,7 @@ struct ChatArgs {
     /// Override provider base URL.
     #[arg(long)]
     base_url: Option<String>,
-    /// Wire API type (openai | anthropic | gemini).
+    /// Wire API type (openai | anthropic | gemini | oasp).
     #[arg(long, value_enum)]
     api_type: Option<ApiType>,
     /// Override model name.
@@ -584,9 +591,17 @@ async fn run_chat(data_dir: PathBuf, args: ChatArgs) -> Result<()> {
     let (protocol, default_url, env_keys) = if let Some(api_type) = args.api_type {
         api_type.settings()
     } else if let Some(prov) = args.provider.as_deref() {
-        parse_protocol(prov)
+        if prov.eq_ignore_ascii_case("oasp") {
+            ApiType::Oasp.settings()
+        } else {
+            parse_protocol(prov)
+        }
     } else if let Some(ref route) = stored_route {
-        parse_protocol(&route.config.provider)
+        if route.config.provider.eq_ignore_ascii_case("oasp") {
+            ApiType::Oasp.settings()
+        } else {
+            parse_protocol(&route.config.provider)
+        }
     } else {
         ApiType::Openai.settings()
     };

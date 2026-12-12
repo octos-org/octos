@@ -12,7 +12,6 @@ use std::{
 use eyre::{Result, bail, eyre};
 use tokio::{
     io::{AsyncRead, AsyncReadExt},
-    process::Command,
     sync::watch,
 };
 use tokio_util::sync::CancellationToken;
@@ -91,7 +90,7 @@ impl Commands {
         if self.jobs.lock().unwrap().len() >= 64 {
             bail!("too many background commands");
         }
-        let mut command = shell(script, root, cwd, sandbox)?;
+        let mut command = crate::sandbox::build_command(script, root, cwd, sandbox)?;
         command
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -227,62 +226,4 @@ async fn capture(mut reader: impl AsyncRead + Unpin, output: Arc<Mutex<Buffer>>)
             buffer.truncated = true;
         }
     }
-}
-
-fn shell(script: &str, root: &Path, cwd: &Path, sandbox: bool) -> Result<Command> {
-    if !sandbox {
-        let mut command = Command::new(if cfg!(target_os = "linux") {
-            "/bin/bash"
-        } else {
-            "sh"
-        });
-        command.arg("-c").arg(script).current_dir(cwd);
-        for key in [
-            "ANTHROPIC_API_KEY",
-            "OPENAI_API_KEY",
-            "GEMINI_API_KEY",
-            "GOOGLE_API_KEY",
-            "OCTOS_API_KEY",
-        ] {
-            command.env_remove(key);
-        }
-        return Ok(command);
-    }
-    if !cfg!(target_os = "linux") {
-        bail!("isolated shell requires Linux and bubblewrap");
-    }
-    let cwd = cwd.canonicalize()?;
-    if !cwd.starts_with(root) {
-        bail!("shell working directory is outside the workspace");
-    }
-    let mut cmd = Command::new("bwrap");
-    cmd.env_clear().env("PATH", "/usr/bin:/bin").args([
-        "--unshare-all",
-        "--die-with-parent",
-        "--new-session",
-        "--dev",
-        "/dev",
-        "--proc",
-        "/proc",
-        "--tmpfs",
-        "/tmp",
-        "--setenv",
-        "HOME",
-        "/tmp",
-        "--setenv",
-        "PATH",
-        "/usr/local/bin:/usr/bin:/bin",
-    ]);
-    for path in ["/usr", "/bin", "/lib", "/lib64", "/etc/ld.so.cache"] {
-        if Path::new(path).exists() {
-            cmd.args(["--ro-bind", path, path]);
-        }
-    }
-    cmd.arg("--bind")
-        .arg(root)
-        .arg("/workspace")
-        .arg("--chdir")
-        .arg(Path::new("/workspace").join(cwd.strip_prefix(root)?))
-        .args(["--", "/bin/bash", "-c", script]);
-    Ok(cmd)
 }

@@ -70,6 +70,8 @@ enum ApiType {
     Anthropic,
     #[value(alias = "google")]
     Gemini,
+    #[value(alias = "oasp-ws")]
+    Oasp,
 }
 
 impl ApiType {
@@ -89,6 +91,11 @@ impl ApiType {
                 Protocol::Gemini,
                 "https://generativelanguage.googleapis.com/v1beta",
                 &["GEMINI_API_KEY", "GOOGLE_API_KEY"],
+            ),
+            Self::Oasp => (
+                Protocol::Oasp,
+                "ws://127.0.0.1:8000/v1/oasp/ws",
+                &["OASP_API_KEY", "OPENAI_API_KEY"],
             ),
         }
     }

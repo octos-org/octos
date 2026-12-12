@@ -3,6 +3,7 @@ mod context;
 mod exec;
 mod mcp;
 mod patch;
+pub mod sandbox;
 mod tools;
 mod workspace;
 

@@ -164,6 +164,7 @@ pub(crate) fn request(protocol: Protocol, model: &str, input: &Request, official
             }
             body
         }
+        Protocol::Oasp => crate::oasp::build_submit_params(model, input),
     }
 }
 
@@ -379,6 +380,7 @@ impl Decoder {
             Protocol::OpenAi => self.openai(value, &mut events),
             Protocol::Anthropic => self.anthropic(value, &mut events),
             Protocol::Gemini => self.gemini(value, &mut events),
+            Protocol::Oasp => return Err(Error::Protocol("use oasp::OaspDecoder for OASP".into())),
         }
         Ok(events)
     }

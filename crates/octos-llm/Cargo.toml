@@ -13,6 +13,8 @@ sse-stream = "0.2.4"
 thiserror = "2"
 tokio.workspace = true
 tokio-stream = "0.1"
+tokio-tungstenite.workspace = true
+url.workspace = true
 
 [lints]
 workspace = true
