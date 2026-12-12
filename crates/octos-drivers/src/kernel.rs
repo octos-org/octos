@@ -20,7 +20,8 @@ impl KernelSession {
         agent.hooks.push(Arc::new(Forward(sink)));
         // A model that keeps making one call is stopped, whatever else is attached.
         let repeats = Arc::new(Repeats::new(&["write", "edit"]));
-        agent.hooks.push(repeats.clone());
+        // First, so a call it skips is never put to an approval hook.
+        agent.hooks.insert(0, repeats.clone());
         Self {
             agent,
             messages,
