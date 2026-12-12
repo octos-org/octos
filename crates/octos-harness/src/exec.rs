@@ -91,7 +91,7 @@ impl Commands {
         tokio::spawn(async move {
             // The command runs in a process group of its own. When this task is
             // dropped with the runtime, nothing else would stop what the shell started.
-            let _group = Group(child_id);
+            let group = Group(child_id);
             let mut out = tokio::spawn(capture(stdout, output.clone()));
             let mut err = tokio::spawn(capture(stderr, output));
             let status = tokio::select! {
@@ -99,7 +99,7 @@ impl Commands {
                 _ = cancel.cancelled() => "cancelled".into(),
                 _ = tokio::time::sleep(Duration::from_secs(1800)) => "time limit exceeded".into(),
             };
-            stop_group(child_id);
+            drop(group);
             let _ = child.start_kill();
             let _ = child.wait().await;
             if tokio::time::timeout(Duration::from_secs(2), async {
