@@ -322,6 +322,22 @@ async fn execute_goal_turn(
                 events::TOOL_COMPLETED,
                 json!({ "tool_call_id": tool_call_id, "name": name, "output": output, "is_error": is_error }),
             ),
+            TurnEvent::ModelResponse {
+                iteration,
+                stop_reason,
+                tool_calls,
+                usage,
+            } => state.hub.emit_session_event(
+                &sess.session_id,
+                Some(&turn_id),
+                events::MODEL_RESPONSE,
+                json!({
+                    "iteration": iteration,
+                    "stop_reason": stop_reason,
+                    "tool_calls": tool_calls,
+                    "usage": usage,
+                }),
+            ),
             TurnEvent::Completed {
                 content,
                 reasoning,
@@ -348,8 +364,23 @@ async fn execute_goal_turn(
                 outcome = Some(Ok(text));
                 break;
             }
-            TurnEvent::Error { message, usage } => {
-                if let Some(usage) = &usage {
+            TurnEvent::Error {
+                message,
+                tool_calls,
+                usage,
+            } => {
+                if !tool_calls.is_empty() || !acc.trim().is_empty() {
+                    let _ = state.store.append_message(
+                        &sess.session_id,
+                        Some(&turn_id),
+                        "assistant",
+                        &acc,
+                        None,
+                        &tool_calls,
+                        &[],
+                        usage.as_ref(),
+                    );
+                } else if let Some(usage) = &usage {
                     let _ = state.store.set_turn_usage(&sess.session_id, &turn_id, usage);
                 }
                 state.hub.emit_session_event(

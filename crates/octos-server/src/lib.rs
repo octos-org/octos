@@ -205,13 +205,14 @@ pub async fn serve(
 ) -> Result<()> {
     let bind = config.bind_addr;
     let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
-    let state = AppState::with_shutdown(config, store, backend, shutdown_tx);
+    let state = AppState::with_shutdown(config, store, backend, shutdown_tx.clone());
     GoalRunner::spawn(state.clone(), shutdown_rx.clone());
-    let app = build_router(state);
+    let app = build_router(state.clone());
 
     let listener = TcpListener::bind(bind).await?;
     tracing::info!(addr = %listener.local_addr()?, "octos-server listening");
 
+    let shutdown_state = state.clone();
     axum::serve(
         listener,
         app.into_make_service_with_connect_info::<SocketAddr>(),
@@ -220,6 +221,17 @@ pub async fn serve(
         let ctrl_c = async {
             let _ = tokio::signal::ctrl_c().await;
         };
+        #[cfg(unix)]
+        let terminate = async {
+            match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+                Ok(mut sig) => {
+                    let _ = sig.recv().await;
+                }
+                Err(_) => std::future::pending::<()>().await,
+            }
+        };
+        #[cfg(not(unix))]
+        let terminate = std::future::pending::<()>();
         let rpc_shutdown = async {
             while !*shutdown_rx.borrow() {
                 if shutdown_rx.changed().await.is_err() {
@@ -228,12 +240,18 @@ pub async fn serve(
             }
         };
         tokio::select! {
-            _ = ctrl_c => {}
-            _ = rpc_shutdown => {}
+            _ = ctrl_c => { tracing::info!("received SIGINT; shutting down octos-server"); }
+            _ = terminate => { tracing::info!("received SIGTERM; shutting down octos-server"); }
+            _ = rpc_shutdown => { tracing::info!("received RPC shutdown; shutting down octos-server"); }
         }
+        let _ = shutdown_tx.send(true);
+        shutdown_state.hub.interrupt_all_turns().await;
+        shutdown_state.backend.shutdown().await;
     })
     .await?;
 
+    state.hub.interrupt_all_turns().await;
+    state.backend.shutdown().await;
     Ok(())
 }
 

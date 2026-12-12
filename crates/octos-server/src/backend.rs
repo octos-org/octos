@@ -121,6 +121,12 @@ pub enum TurnEvent {
     Warning {
         message: String,
     },
+    ModelResponse {
+        iteration: usize,
+        stop_reason: String,
+        tool_calls: usize,
+        usage: TurnUsage,
+    },
     Completed {
         content: String,
         reasoning: Option<String>,
@@ -129,6 +135,7 @@ pub enum TurnEvent {
     },
     Error {
         message: String,
+        tool_calls: Vec<ToolCallRecord>,
         /// Tokens the turn used before it failed, when the backend counted them.
         usage: Option<TurnUsage>,
     },
@@ -162,6 +169,12 @@ pub trait TurnBackend: Send + Sync + 'static {
 
     /// Advertise built-in tools supported by this backend for `tool/status/list`.
     async fn list_builtin_tools(&self) -> Vec<ToolStatusItem>;
+
+    /// Tear down a deleted session and reap any background commands it owns.
+    async fn close_session(&self, _session_id: &str) {}
+
+    /// Gracefully tear down all sessions and reap every background command process group.
+    async fn shutdown(&self) {}
 }
 
 /// Default lightweight backend: forwards to any configured OpenAI-compatible endpoint if available,
@@ -237,7 +250,11 @@ impl TurnBackend for DefaultTurnBackend {
 
                 let response = tokio::select! {
                     _ = task_handle.cancelled() => {
-                        let _ = events.send(TurnEvent::Error { message: "turn interrupted".into(), usage: None }).await;
+                        let _ = events.send(TurnEvent::Error {
+                            message: "turn interrupted".into(),
+                            tool_calls: Vec::new(),
+                            usage: None,
+                        }).await;
                         return;
                     }
                     res = builder.send() => res,
@@ -287,6 +304,7 @@ impl TurnBackend for DefaultTurnBackend {
                             let _ = events
                                 .send(TurnEvent::Error {
                                     message: format!("invalid LLM response: {e}"),
+                                    tool_calls: Vec::new(),
                                     usage: None,
                                 })
                                 .await;
@@ -299,6 +317,7 @@ impl TurnBackend for DefaultTurnBackend {
                         let _ = events
                             .send(TurnEvent::Error {
                                 message: format!("LLM request failed ({status}): {text}"),
+                                tool_calls: Vec::new(),
                                 usage: None,
                             })
                             .await;
@@ -308,6 +327,7 @@ impl TurnBackend for DefaultTurnBackend {
                         let _ = events
                             .send(TurnEvent::Error {
                                 message: format!("LLM network error: {e}"),
+                                tool_calls: Vec::new(),
                                 usage: None,
                             })
                             .await;
@@ -321,6 +341,7 @@ impl TurnBackend for DefaultTurnBackend {
                 let _ = events
                     .send(TurnEvent::Error {
                         message: "turn interrupted".into(),
+                        tool_calls: Vec::new(),
                         usage: None,
                     })
                     .await;

@@ -103,8 +103,25 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>, identity: AuthId
         }
     });
 
-    // Reader loop: handle incoming JSON-RPC 2.0 requests.
-    while let Some(Ok(msg)) = ws_rx.next().await {
+    // Reader loop: handle incoming JSON-RPC 2.0 requests (exit cleanly on server shutdown).
+    let mut shutdown_rx = state.shutdown_tx.as_ref().map(|tx| tx.subscribe());
+    loop {
+        let next_msg = if let Some(ref mut rx) = shutdown_rx {
+            tokio::select! {
+                msg = ws_rx.next() => msg,
+                changed = rx.changed() => {
+                    if changed.is_err() || *rx.borrow() {
+                        break;
+                    }
+                    continue;
+                }
+            }
+        } else {
+            ws_rx.next().await
+        };
+        let Some(Ok(msg)) = next_msg else {
+            break;
+        };
         let text = match msg {
             Message::Text(t) => t.to_string(),
             Message::Close(_) => break,

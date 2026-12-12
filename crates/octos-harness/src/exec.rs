@@ -4,7 +4,7 @@ use std::{
     process::Stdio,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::Duration,
 };
@@ -26,6 +26,8 @@ pub(crate) struct Commands {
 }
 
 struct Job {
+    child_id: Option<u32>,
+    backgrounded: AtomicBool,
     done: watch::Receiver<Option<String>>,
     output: Arc<Mutex<Buffer>>,
     cancel: CancellationToken,
@@ -39,9 +41,38 @@ struct Buffer {
 
 impl Commands {
     pub(crate) fn stop_all(&self) {
-        for job in self.jobs.lock().unwrap().values() {
+        let jobs: Vec<_> = {
+            let mut map = self.jobs.lock().unwrap_or_else(|e| e.into_inner());
+            map.drain().map(|(_, job)| job).collect()
+        };
+        for job in jobs {
+            stop_group(job.child_id);
             job.cancel.cancel();
         }
+    }
+
+    pub(crate) async fn stop_all_and_wait(&self) {
+        let jobs: Vec<_> = {
+            let mut map = self.jobs.lock().unwrap_or_else(|e| e.into_inner());
+            map.drain().map(|(_, job)| job).collect()
+        };
+        wait_jobs_stopped(jobs).await;
+    }
+
+    pub(crate) async fn stop_foreground_and_wait(&self) {
+        let jobs: Vec<_> = {
+            let mut map = self.jobs.lock().unwrap_or_else(|e| e.into_inner());
+            let fg_ids: Vec<u64> = map
+                .iter()
+                .filter(|(_, job)| !job.backgrounded.load(Ordering::SeqCst))
+                .map(|(&id, _)| id)
+                .collect();
+            fg_ids
+                .into_iter()
+                .filter_map(|id| map.remove(&id))
+                .collect()
+        };
+        wait_jobs_stopped(jobs).await;
     }
 
     pub(crate) async fn exec(
@@ -83,6 +114,8 @@ impl Commands {
         let output = Arc::new(Mutex::new(Buffer::default()));
         let cancel = CancellationToken::new();
         let job = Arc::new(Job {
+            child_id,
+            backgrounded: AtomicBool::new(background),
             done,
             output: output.clone(),
             cancel: cancel.clone(),
@@ -141,12 +174,15 @@ impl Commands {
                 self.jobs.lock().unwrap().remove(&id);
                 Ok((format!("Exit: {status}\n{prefix}{text}"), status != "0"))
             }
-            None => Ok((
-                format!(
-                    "Running in background. job_id={id}. Poll exec_command with job_id={id}.\n{prefix}{text}"
-                ),
-                false,
-            )),
+            None => {
+                job.backgrounded.store(true, Ordering::SeqCst);
+                Ok((
+                    format!(
+                        "Running in background. job_id={id}. Poll exec_command with job_id={id}.\n{prefix}{text}"
+                    ),
+                    false,
+                ))
+            }
         }
     }
 }
@@ -154,6 +190,19 @@ impl Commands {
 impl Drop for Commands {
     fn drop(&mut self) {
         self.stop_all();
+    }
+}
+
+async fn wait_jobs_stopped(jobs: Vec<Arc<Job>>) {
+    for job in &jobs {
+        stop_group(job.child_id);
+        job.cancel.cancel();
+    }
+    for job in jobs {
+        let mut done = job.done.clone();
+        if done.borrow().is_none() {
+            let _ = tokio::time::timeout(Duration::from_secs(2), done.changed()).await;
+        }
     }
 }
 

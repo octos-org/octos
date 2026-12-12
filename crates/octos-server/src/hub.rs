@@ -139,6 +139,15 @@ impl SessionHub {
         false
     }
 
+    pub async fn interrupt_all_turns(&self) {
+        let map = self.sessions.read().await;
+        for st in map.values() {
+            if let Some(handle) = &st.active_turn {
+                handle.cancel();
+            }
+        }
+    }
+
     pub async fn push_pending_approval(&self, approval: PendingApproval) {
         let mut map = self.sessions.write().await;
         if let Some(st) = map.get_mut(&approval.session_id) {

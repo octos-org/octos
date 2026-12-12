@@ -153,6 +153,16 @@ impl Session {
     pub fn workspace(&self) -> &Path {
         self.workspace.root()
     }
+
+    /// Synchronously kill all command process groups spawned in this session.
+    pub fn stop_all_commands(&self) {
+        self.commands.stop_all();
+    }
+
+    /// Kill all command process groups spawned in this session and wait briefly for reaping.
+    pub async fn stop_all_commands_and_wait(&self) {
+        self.commands.stop_all_and_wait().await;
+    }
 }
 
 pub struct Agent {
@@ -196,7 +206,7 @@ impl Agent {
             )
             .await;
         if cancel.is_cancelled() {
-            session.commands.stop_all();
+            session.commands.stop_foreground_and_wait().await;
         }
         session.usage += usage;
         let result = result

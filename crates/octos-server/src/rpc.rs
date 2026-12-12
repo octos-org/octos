@@ -343,6 +343,7 @@ pub async fn dispatch(
             let p: SessionIdParams = parse_params(params)?;
             let _ = load_session_for_write(state, identity, &p.session_id)?;
             state.hub.interrupt_turn(&p.session_id).await;
+            state.backend.close_session(&p.session_id).await;
             state
                 .store
                 .delete_session(&p.session_id)
@@ -1225,6 +1226,24 @@ async fn handle_turn_start(
                         json!({ "message": message }),
                     );
                 }
+                TurnEvent::ModelResponse {
+                    iteration,
+                    stop_reason,
+                    tool_calls,
+                    usage,
+                } => {
+                    st.hub.emit_session_event(
+                        &sid,
+                        Some(&tid),
+                        events::MODEL_RESPONSE,
+                        json!({
+                            "iteration": iteration,
+                            "stop_reason": stop_reason,
+                            "tool_calls": tool_calls,
+                            "usage": usage,
+                        }),
+                    );
+                }
                 TurnEvent::Completed {
                     content,
                     reasoning,
@@ -1262,9 +1281,32 @@ async fn handle_turn_start(
                     );
                     break;
                 }
-                TurnEvent::Error { message, usage } => {
+                TurnEvent::Error {
+                    message,
+                    tool_calls,
+                    usage,
+                } => {
                     completed = true;
-                    if let Some(usage) = &usage {
+                    let has_partial = !tool_calls.is_empty()
+                        || !streamed_text.trim().is_empty()
+                        || !streamed_reasoning.trim().is_empty();
+                    if has_partial {
+                        let partial_reasoning = if streamed_reasoning.is_empty() {
+                            None
+                        } else {
+                            Some(streamed_reasoning.as_str())
+                        };
+                        let _ = st.store.append_message(
+                            &sid,
+                            Some(&tid),
+                            "assistant",
+                            &streamed_text,
+                            partial_reasoning,
+                            &tool_calls,
+                            &[],
+                            usage.as_ref(),
+                        );
+                    } else if let Some(usage) = &usage {
                         let _ = st.store.set_turn_usage(&sid, &tid, usage);
                     }
                     st.hub.emit_session_event(

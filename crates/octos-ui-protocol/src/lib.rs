@@ -216,6 +216,7 @@ pub mod events {
     pub const TURN_STARTED: &str = "turn/started";
     pub const TURN_COMPLETED: &str = "turn/completed";
     pub const TURN_ERROR: &str = "turn/error";
+    pub const MODEL_RESPONSE: &str = "model/response";
     pub const MESSAGE_DELTA: &str = "message/delta";
     pub const MESSAGE_REASONING_DELTA: &str = "message/reasoning_delta";
     pub const TOOL_STARTED: &str = "tool/started";

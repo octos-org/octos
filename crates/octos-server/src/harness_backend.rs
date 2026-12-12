@@ -31,10 +31,12 @@ use crate::backend::{TurnBackend, TurnEvent, TurnHandle, TurnRequest};
 type PendingApprovalMap = Arc<StdMutex<HashMap<String, oneshot::Sender<ApprovalDecision>>>>;
 type SessionAllowedMap = Arc<StdMutex<HashMap<String, HashSet<String>>>>;
 type SessionPool = Arc<StdMutex<HashMap<String, Arc<AsyncMutex<HarnessSession>>>>>;
+type ActiveCancelMap = Arc<StdMutex<HashMap<String, (String, CancellationToken)>>>;
 
 /// Production [`TurnBackend`] driving `octos-harness`.
 pub struct HarnessTurnBackend {
     sessions: SessionPool,
+    active_cancels: ActiveCancelMap,
     pending_approvals: PendingApprovalMap,
     session_allowed_tools: SessionAllowedMap,
     data_dir: Option<PathBuf>,
@@ -51,6 +53,7 @@ impl HarnessTurnBackend {
     pub fn new() -> Self {
         Self {
             sessions: Arc::new(StdMutex::new(HashMap::new())),
+            active_cancels: Arc::new(StdMutex::new(HashMap::new())),
             pending_approvals: Arc::new(StdMutex::new(HashMap::new())),
             session_allowed_tools: Arc::new(StdMutex::new(HashMap::new())),
             data_dir: None,
@@ -230,20 +233,62 @@ fn resolve_env_key(env_keys: &[&str]) -> Option<String> {
 }
 
 fn convert_history(records: &[MessageRecord]) -> Vec<HarnessMessage> {
-    records
-        .iter()
-        .filter_map(|m| {
-            let role = match m.role.as_str() {
-                "user" => HarnessRole::User,
-                "assistant" => HarnessRole::Assistant,
-                _ => return None,
-            };
-            if m.content.trim().is_empty() {
-                return None;
+    let mut out = Vec::new();
+    for m in records {
+        match m.role.as_str() {
+            "user" => {
+                if !m.content.trim().is_empty() {
+                    out.push(HarnessMessage::text(HarnessRole::User, m.content.clone()));
+                }
             }
-            Some(HarnessMessage::text(role, m.content.clone()))
-        })
-        .collect()
+            "assistant" => {
+                let has_text = !m.content.trim().is_empty();
+                if !m.tool_calls.is_empty() {
+                    let mut calls = Vec::with_capacity(m.tool_calls.len());
+                    let mut results = Vec::with_capacity(m.tool_calls.len());
+                    for tc in &m.tool_calls {
+                        calls.push(octos_llm::Block::ToolCall(HarnessToolCall {
+                            id: tc.tool_call_id.clone(),
+                            name: tc.name.clone(),
+                            arguments: if tc.arguments.is_object() {
+                                tc.arguments.clone()
+                            } else {
+                                serde_json::json!({})
+                            },
+                            signature: None,
+                            invalid_arguments: false,
+                        }));
+                        let output = tc
+                            .output
+                            .clone()
+                            .unwrap_or_else(|| "tool did not finish before turn failed".into());
+                        results.push(octos_llm::Block::ToolResult {
+                            id: tc.tool_call_id.clone(),
+                            name: tc.name.clone(),
+                            content: vec![octos_llm::Block::Text { text: output }],
+                            is_error: tc.is_error || tc.output.is_none(),
+                        });
+                    }
+                    out.push(HarnessMessage {
+                        role: HarnessRole::Assistant,
+                        blocks: calls,
+                    });
+                    out.push(HarnessMessage {
+                        role: HarnessRole::User,
+                        blocks: results,
+                    });
+                }
+                if has_text {
+                    out.push(HarnessMessage::text(
+                        HarnessRole::Assistant,
+                        m.content.clone(),
+                    ));
+                }
+            }
+            _ => {}
+        }
+    }
+    out
 }
 
 async fn connect_mcp_connectors(
@@ -426,7 +471,35 @@ impl Hook for HarnessHook {
                     percent: None,
                 });
             }
-            HarnessEvent::ModelResponse { .. } => {}
+            HarnessEvent::ModelResponse {
+                iteration,
+                reason,
+                usage,
+                tool_calls,
+            } => {
+                tracing::info!(
+                    session_id = %self.session_id,
+                    turn_id = %self.turn_id,
+                    iteration,
+                    stop_reason = ?reason,
+                    tool_calls,
+                    input_tokens = usage.input_tokens,
+                    output_tokens = usage.output_tokens,
+                    cache_read_tokens = usage.cache_read_tokens,
+                    "LLM response received"
+                );
+                let _ = self.events.send(TurnEvent::ModelResponse {
+                    iteration,
+                    stop_reason: format!("{reason:?}"),
+                    tool_calls,
+                    usage: TurnUsage {
+                        input_tokens: usage.input_tokens,
+                        output_tokens: usage.output_tokens,
+                        cache_read_tokens: usage.cache_read_tokens,
+                        cache_write_tokens: 0,
+                    },
+                });
+            }
             HarnessEvent::Terminal { result } => match result {
                 Ok(res) => {
                     let reasoning = self
@@ -454,8 +527,15 @@ impl Hook for HarnessHook {
                     });
                 }
                 Err(err) => {
+                    let tool_calls = self
+                        .tool_calls
+                        .lock()
+                        .ok()
+                        .map(|v| v.clone())
+                        .unwrap_or_default();
                     let _ = self.events.send(TurnEvent::Error {
                         message: format!("[{}] {}", err.code, err.message),
+                        tool_calls,
                         usage: Some(TurnUsage {
                             input_tokens: err.usage.input_tokens,
                             output_tokens: err.usage.output_tokens,
@@ -502,6 +582,14 @@ impl TurnBackend for HarnessTurnBackend {
             self.get_or_open_session(&req.session_id, &req.workspace_root, &req.history);
         let pending_approvals = self.pending_approvals.clone();
         let session_allowed_tools = self.session_allowed_tools.clone();
+        let active_cancels = self.active_cancels.clone();
+        active_cancels
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(
+                req.session_id.clone(),
+                (req.turn_id.clone(), cancel.clone()),
+            );
 
         tokio::spawn(async move {
             let _ = raw_tx.send(TurnEvent::Started);
@@ -509,8 +597,10 @@ impl TurnBackend for HarnessTurnBackend {
             let provider = match provider_res {
                 Ok(p) => p,
                 Err(err) => {
+                    clear_active_cancel(&active_cancels, &req.session_id, &req.turn_id);
                     let _ = raw_tx.send(TurnEvent::Error {
                         message: err.to_string(),
+                        tool_calls: Vec::new(),
                         usage: None,
                     });
                     drop(raw_tx);
@@ -521,8 +611,10 @@ impl TurnBackend for HarnessTurnBackend {
             let session_arc = match session_res {
                 Ok(s) => s,
                 Err(err) => {
+                    clear_active_cancel(&active_cancels, &req.session_id, &req.turn_id);
                     let _ = raw_tx.send(TurnEvent::Error {
                         message: format!("failed to open workspace session: {err}"),
+                        tool_calls: Vec::new(),
                         usage: None,
                     });
                     drop(raw_tx);
@@ -567,6 +659,7 @@ impl TurnBackend for HarnessTurnBackend {
             let mut session = session_arc.lock().await;
             let _ = agent.turn(&mut session, req.input, &hook, &cancel).await;
             drop(session);
+            clear_active_cancel(&active_cancels, &req.session_id, &req.turn_id);
             drop(hook);
             drop(raw_tx);
             let _ = forwarder.await;
@@ -646,6 +739,67 @@ impl TurnBackend for HarnessTurnBackend {
                 enabled: true,
             },
         ]
+    }
+
+    async fn close_session(&self, session_id: &str) {
+        if let Some((_, cancel)) = self
+            .active_cancels
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(session_id)
+        {
+            cancel.cancel();
+        }
+        self.session_allowed_tools
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(session_id);
+        let session_arc = self
+            .sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(session_id);
+        if let Some(arc) = session_arc
+            && let Ok(session) =
+                tokio::time::timeout(std::time::Duration::from_secs(3), arc.lock()).await
+        {
+            session.stop_all_commands_and_wait().await;
+        }
+    }
+
+    async fn shutdown(&self) {
+        let cancels: Vec<CancellationToken> = {
+            let mut map = self
+                .active_cancels
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            map.drain().map(|(_, (_, c))| c).collect()
+        };
+        for cancel in cancels {
+            cancel.cancel();
+        }
+        self.pending_approvals
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        let sessions: Vec<Arc<AsyncMutex<HarnessSession>>> = {
+            let mut pool = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+            pool.drain().map(|(_, s)| s).collect()
+        };
+        for arc in sessions {
+            if let Ok(session) =
+                tokio::time::timeout(std::time::Duration::from_secs(3), arc.lock()).await
+            {
+                session.stop_all_commands_and_wait().await;
+            }
+        }
+    }
+}
+
+fn clear_active_cancel(active_cancels: &ActiveCancelMap, session_id: &str, turn_id: &str) {
+    let mut map = active_cancels.lock().unwrap_or_else(|e| e.into_inner());
+    if map.get(session_id).is_some_and(|(tid, _)| tid == turn_id) {
+        map.remove(session_id);
     }
 }
 
@@ -862,5 +1016,419 @@ mod tests {
                 message: "overloaded".into(),
             })]))
         }
+    }
+
+    #[cfg(unix)]
+    fn pid_is_alive(pid: u32) -> bool {
+        if Path::new("/proc").is_dir() {
+            let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
+                return false;
+            };
+            // /proc/<pid>/stat format: "<pid> (<comm>) <state> ..."
+            if let Some(rest) = stat.rsplit_once(')') {
+                let state = rest.1.trim_start().chars().next();
+                return !matches!(state, Some('Z' | 'X'));
+            }
+            return true;
+        }
+        std::process::Command::new("kill")
+            .args(["-0", &pid.to_string()])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    }
+
+    #[cfg(unix)]
+    async fn wait_for_pid_file(path: &Path) -> u32 {
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            if let Ok(raw) = std::fs::read_to_string(path)
+                && let Ok(pid) = raw.trim().parse::<u32>()
+            {
+                return pid;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for pid file {}",
+                path.display()
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+    }
+
+    #[cfg(unix)]
+    async fn wait_until_pid_dead(pid: u32) -> bool {
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+        while tokio::time::Instant::now() < deadline {
+            if !pid_is_alive(pid) {
+                return true;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        }
+        !pid_is_alive(pid)
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn turn_interrupt_preserves_prior_background_jobs_and_close_or_shutdown_reaps_them() {
+        struct ExecSequenceProvider {
+            step: AtomicUsize,
+            bg_a_script: String,
+            fg_a_script: String,
+            bg_b_script: String,
+        }
+
+        impl LlmProvider for ExecSequenceProvider {
+            fn stream(
+                &self,
+                _request: Request,
+            ) -> BoxStream<'static, Result<Event, octos_llm::Error>> {
+                let n = self.step.fetch_add(1, Ordering::SeqCst);
+                match n {
+                    // Session A, Turn 1: start background process group
+                    0 => {
+                        let call = ToolCall {
+                            id: "call_bg_a".into(),
+                            name: "exec_command".into(),
+                            arguments: json!({
+                                "command": self.bg_a_script,
+                                "background": true
+                            }),
+                            signature: None,
+                            invalid_arguments: false,
+                        };
+                        Box::pin(stream::iter(vec![Ok(Event::Done {
+                            reason: StopReason::ToolUse,
+                            blocks: vec![Block::ToolCall(call)],
+                        })]))
+                    }
+                    1 => Box::pin(stream::iter(vec![Ok(Event::Done {
+                        reason: StopReason::EndTurn,
+                        blocks: vec![Block::Text {
+                            text: "bg_a started".into(),
+                        }],
+                    })])),
+                    // Session B, Turn 1: start background process group
+                    2 => {
+                        let call = ToolCall {
+                            id: "call_bg_b".into(),
+                            name: "exec_command".into(),
+                            arguments: json!({
+                                "command": self.bg_b_script,
+                                "background": true
+                            }),
+                            signature: None,
+                            invalid_arguments: false,
+                        };
+                        Box::pin(stream::iter(vec![Ok(Event::Done {
+                            reason: StopReason::ToolUse,
+                            blocks: vec![Block::ToolCall(call)],
+                        })]))
+                    }
+                    3 => Box::pin(stream::iter(vec![Ok(Event::Done {
+                        reason: StopReason::EndTurn,
+                        blocks: vec![Block::Text {
+                            text: "bg_b started".into(),
+                        }],
+                    })])),
+                    // Session A, Turn 2: start a long foreground command that will be interrupted
+                    _ => {
+                        let call = ToolCall {
+                            id: "call_fg_a".into(),
+                            name: "exec_command".into(),
+                            arguments: json!({
+                                "command": self.fg_a_script,
+                                "background": false,
+                                "timeout_ms": 30_000
+                            }),
+                            signature: None,
+                            invalid_arguments: false,
+                        };
+                        Box::pin(stream::iter(vec![Ok(Event::Done {
+                            reason: StopReason::ToolUse,
+                            blocks: vec![Block::ToolCall(call)],
+                        })]))
+                    }
+                }
+            }
+        }
+
+        let ws = tempfile::tempdir().unwrap();
+        let ws_str = ws.path().to_string_lossy().to_string();
+        let bg_a_shell = ws.path().join("bg_a_shell.pid");
+        let bg_a_child = ws.path().join("bg_a_child.pid");
+        let fg_a_pid_file = ws.path().join("fg_a.pid");
+        let bg_b_shell = ws.path().join("bg_b_shell.pid");
+        let bg_b_child = ws.path().join("bg_b_child.pid");
+
+        let provider = Arc::new(ExecSequenceProvider {
+            step: AtomicUsize::new(0),
+            bg_a_script: format!(
+                "sleep 60 & echo $! > {} && echo $$ > {} && wait",
+                bg_a_child.display(),
+                bg_a_shell.display()
+            ),
+            fg_a_script: format!("echo $$ > {} && exec sleep 60", fg_a_pid_file.display()),
+            bg_b_script: format!(
+                "sleep 60 & echo $! > {} && echo $$ > {} && wait",
+                bg_b_child.display(),
+                bg_b_shell.display()
+            ),
+        });
+        let backend = Arc::new(HarnessTurnBackend::with_provider(provider));
+
+        let make_req = |sid: &str, tid: &str, input: &str| TurnRequest {
+            session_id: sid.into(),
+            turn_id: tid.into(),
+            workspace_root: ws_str.clone(),
+            input: input.into(),
+            media: Vec::new(),
+            history: Vec::new(),
+            permission_profile: PermissionProfile::Full,
+            model: None,
+            effort: None,
+            llm_route: None,
+            fallback_routes: Vec::new(),
+            mcp_connectors: Vec::new(),
+        };
+
+        // Start persistent background process group in session A (Turn 1)
+        let (tx1, mut rx1) = mpsc::channel(32);
+        let _h1 = backend
+            .start_turn(make_req("ses_a", "trn_a1", "start bg a"), tx1)
+            .await
+            .unwrap();
+        while let Some(ev) = rx1.recv().await {
+            if matches!(ev, TurnEvent::Completed { .. }) {
+                break;
+            }
+        }
+        let pid_bg_a_shell = wait_for_pid_file(&bg_a_shell).await;
+        let pid_bg_a_child = wait_for_pid_file(&bg_a_child).await;
+        assert!(pid_is_alive(pid_bg_a_shell));
+        assert!(pid_is_alive(pid_bg_a_child));
+
+        // Start persistent background process group in session B (Turn 1)
+        let (tx2, mut rx2) = mpsc::channel(32);
+        let _h2 = backend
+            .start_turn(make_req("ses_b", "trn_b1", "start bg b"), tx2)
+            .await
+            .unwrap();
+        while let Some(ev) = rx2.recv().await {
+            if matches!(ev, TurnEvent::Completed { .. }) {
+                break;
+            }
+        }
+        let pid_bg_b_shell = wait_for_pid_file(&bg_b_shell).await;
+        let pid_bg_b_child = wait_for_pid_file(&bg_b_child).await;
+        assert!(pid_is_alive(pid_bg_b_shell));
+        assert!(pid_is_alive(pid_bg_b_child));
+
+        // Session A, Turn 2: start foreground command and interrupt via turn/interrupt
+        let (tx3, mut rx3) = mpsc::channel(32);
+        let h3 = backend
+            .start_turn(make_req("ses_a", "trn_a2", "run foreground"), tx3)
+            .await
+            .unwrap();
+        let pid_fg_a = wait_for_pid_file(&fg_a_pid_file).await;
+        assert!(pid_is_alive(pid_fg_a));
+
+        h3.cancel();
+        let mut saw_error = false;
+        while let Some(ev) = rx3.recv().await {
+            if matches!(ev, TurnEvent::Error { .. }) {
+                saw_error = true;
+                break;
+            }
+        }
+        assert!(saw_error, "interrupted turn should emit TurnEvent::Error");
+        assert!(
+            wait_until_pid_dead(pid_fg_a).await,
+            "foreground command should be killed on turn/interrupt"
+        );
+        assert!(
+            pid_is_alive(pid_bg_a_shell) && pid_is_alive(pid_bg_a_child),
+            "prior-turn background process group must survive turn/interrupt"
+        );
+
+        // Deleting session A reaps session A's background process group without affecting session B
+        backend.close_session("ses_a").await;
+        assert!(wait_until_pid_dead(pid_bg_a_shell).await);
+        assert!(wait_until_pid_dead(pid_bg_a_child).await);
+        assert!(pid_is_alive(pid_bg_b_shell) && pid_is_alive(pid_bg_b_child));
+
+        // Server shutdown reaps all remaining session background process groups
+        backend.shutdown().await;
+        assert!(wait_until_pid_dead(pid_bg_b_shell).await);
+        assert!(wait_until_pid_dead(pid_bg_b_child).await);
+    }
+
+    #[tokio::test]
+    async fn failed_turn_persists_tool_calls_and_emits_model_response_usage() {
+        struct ToolThenFailProvider {
+            step: AtomicUsize,
+        }
+        impl LlmProvider for ToolThenFailProvider {
+            fn stream(
+                &self,
+                _request: Request,
+            ) -> BoxStream<'static, Result<Event, octos_llm::Error>> {
+                let n = self.step.fetch_add(1, Ordering::SeqCst);
+                if n == 0 {
+                    let call = ToolCall {
+                        id: "call_fail_1".into(),
+                        name: "write_file".into(),
+                        arguments: json!({ "path": "step1.txt", "content": "persisted" }),
+                        signature: None,
+                        invalid_arguments: false,
+                    };
+                    Box::pin(stream::iter(vec![
+                        Ok(Event::Usage(Usage {
+                            input_tokens: 42,
+                            output_tokens: 13,
+                            cache_read_tokens: 7,
+                        })),
+                        Ok(Event::Done {
+                            reason: StopReason::ToolUse,
+                            blocks: vec![Block::ToolCall(call)],
+                        }),
+                    ]))
+                } else {
+                    Box::pin(stream::iter(vec![
+                        Ok(Event::TextDelta("Halfway through...".into())),
+                        Err(octos_llm::Error::Interrupted(
+                            "simulated stream drop".into(),
+                        )),
+                    ]))
+                }
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("workspace");
+        std::fs::create_dir_all(&ws).unwrap();
+        let store = Arc::new(octos_store::Store::open(dir.path()).unwrap());
+        let mut cfg = crate::ServerConfig::new("127.0.0.1:0".parse().unwrap(), true, ws.clone());
+        cfg.allow_missing_connect_info_for_tests = true;
+        let backend = Arc::new(HarnessTurnBackend::with_provider(Arc::new(
+            ToolThenFailProvider {
+                step: AtomicUsize::new(0),
+            },
+        )));
+        let state = crate::AppState::new(cfg, store, backend);
+
+        let user = state
+            .store
+            .ensure_user_with_id(
+                "usr_test",
+                "test@octos.local",
+                "Tester",
+                octos_ui_protocol::UserRole::Admin,
+            )
+            .unwrap();
+        let identity = crate::AuthIdentity {
+            user: user.clone(),
+            is_admin_token: false,
+            raw_token: None,
+        };
+        let (sess, _) = state
+            .store
+            .open_or_create_session(
+                None,
+                &user.id,
+                &user.id,
+                &ws.to_string_lossy(),
+                None,
+                Some("Failed turn persistence"),
+            )
+            .unwrap();
+        state
+            .store
+            .update_session_permission(&sess.session_id, PermissionProfile::Full)
+            .unwrap();
+
+        let mut events_rx = state.hub.subscribe_events();
+        crate::rpc::dispatch(
+            &state,
+            &identity,
+            octos_ui_protocol::methods::TURN_START,
+            json!({ "session_id": sess.session_id, "input": "write step1.txt then fail" }),
+        )
+        .await
+        .unwrap();
+
+        let mut saw_model_response = false;
+        let mut saw_turn_error = false;
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        while tokio::time::Instant::now() < deadline {
+            let ev = tokio::time::timeout(std::time::Duration::from_secs(2), events_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            if ev.session_id != sess.session_id {
+                continue;
+            }
+            if ev.notification.method == octos_ui_protocol::events::MODEL_RESPONSE {
+                let payload = &ev.notification.params["payload"];
+                assert_eq!(payload["iteration"], 1);
+                assert_eq!(payload["tool_calls"], 1);
+                assert_eq!(payload["usage"]["input_tokens"], 42);
+                assert_eq!(payload["usage"]["output_tokens"], 13);
+                assert_eq!(payload["usage"]["cache_read_tokens"], 7);
+                saw_model_response = true;
+            } else if ev.notification.method == octos_ui_protocol::events::TURN_ERROR {
+                let payload = &ev.notification.params["payload"];
+                assert_eq!(payload["usage"]["input_tokens"], 42);
+                saw_turn_error = true;
+                break;
+            }
+        }
+        assert!(
+            saw_model_response,
+            "should emit per-response model/response usage"
+        );
+        assert!(saw_turn_error, "should emit turn/error");
+
+        // Wait briefly for turn cleanup to finish
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+
+        let messages = state
+            .store
+            .list_messages_after(&sess.session_id, 0)
+            .unwrap();
+        assert_eq!(
+            messages.len(),
+            2,
+            "failed turn should persist partial assistant message"
+        );
+        let assistant = &messages[1];
+        assert_eq!(assistant.role, "assistant");
+        assert_eq!(assistant.content, "Halfway through...");
+        assert_eq!(assistant.tool_calls.len(), 1);
+        assert_eq!(assistant.tool_calls[0].name, "write_file");
+        assert!(assistant.tool_calls[0].output.is_some());
+        assert!(!assistant.tool_calls[0].is_error);
+
+        // Usage must be recorded exactly once (no double counting).
+        let totals = state.store.usage_summary(&user.id, None).unwrap().totals;
+        assert_eq!(totals.input_tokens, 42);
+        assert_eq!(totals.output_tokens, 13);
+        assert_eq!(totals.cache_read_tokens, 7);
+        assert_eq!(totals.turns, 1);
+
+        // Rehydrating history across server restart preserves tool_call + tool_result + partial text.
+        let restored = convert_history(&messages);
+        assert_eq!(restored.len(), 4);
+        assert_eq!(restored[0].role, HarnessRole::User);
+        assert_eq!(restored[1].role, HarnessRole::Assistant);
+        assert!(matches!(restored[1].blocks[0], Block::ToolCall(_)));
+        assert_eq!(restored[2].role, HarnessRole::User);
+        assert!(matches!(restored[2].blocks[0], Block::ToolResult { .. }));
+        assert_eq!(restored[3].role, HarnessRole::Assistant);
+        assert!(matches!(
+            &restored[3].blocks[0],
+            Block::Text { text } if text == "Halfway through..."
+        ));
     }
 }
