@@ -271,6 +271,11 @@ impl ChatCommand {
                         model: result.model.unwrap_or(model),
                         input_tokens: result.usage.input_tokens.try_into().unwrap_or(u32::MAX),
                         output_tokens: result.usage.output_tokens.try_into().unwrap_or(u32::MAX),
+                        cache_read_tokens: result
+                            .usage
+                            .cache_read_tokens
+                            .try_into()
+                            .unwrap_or(u32::MAX),
                     }
                     .to_json_line()
                 );

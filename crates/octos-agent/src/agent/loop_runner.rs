@@ -1503,38 +1503,7 @@ impl Agent {
                         content: response.content.clone().unwrap_or_default(),
                         iteration,
                     });
-                    {
-                        let tool_names: Vec<&str> = response
-                            .tool_calls
-                            .iter()
-                            .map(|tc| tc.name.as_str())
-                            .collect();
-                        let tool_ids: Vec<&str> = response
-                            .tool_calls
-                            .iter()
-                            .map(|tc| tc.id.as_str())
-                            .collect();
-                        tracing::info!(
-                            iteration,
-                            stop_reason = ?response.stop_reason,
-                            tool_calls = response.tool_calls.len(),
-                            tool_names = %tool_names.join(", "),
-                            tool_ids = %tool_ids.join(", "),
-                            response_content_len = response.content.as_ref().map(|c| c.len()).unwrap_or(0),
-                            input_tokens = response.usage.input_tokens,
-                            output_tokens = response.usage.output_tokens,
-                            // Prompt caching is the largest single cost lever
-                            // and is on by default, but it was unobservable
-                            // from the logs: these two were already parsed and
-                            // handed to `record_usage` below, just never
-                            // printed. `input_tokens` alone is misleading —
-                            // it EXCLUDES the cached portion, so a warm turn
-                            // looks like a tiny prompt rather than a cheap one.
-                            cache_read_tokens = response.usage.cache_read_tokens,
-                            cache_write_tokens = response.usage.cache_write_tokens,
-                            "LLM response received"
-                        );
-                    }
+                    super::llm_call::log_reply(iteration, &response);
                     turn.record_llm_usage(
                         &response.usage,
                         tracker,
