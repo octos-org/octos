@@ -73,9 +73,10 @@ struct Args {
     /// a setting: none, low, medium, high or max. Default: the model's own.
     #[arg(long, value_parser = effort)]
     effort: Option<ReasoningEffort>,
-    /// The most tokens one reply may take.
-    #[arg(long, default_value_t = 8192)]
-    max_output_tokens: u32,
+    /// The most tokens one reply may take. Default: 8192 on the OpenAI
+    /// protocol, the model's own limit on the Anthropic one.
+    #[arg(long)]
+    max_output_tokens: Option<u32>,
     /// Print one JSON object with the answer and token counts instead of
     /// streaming text. A message that fails prints one with the error and the
     /// tokens it used.
@@ -229,7 +230,8 @@ fn agent(args: &Args) -> Result<Agent<'static>> {
     let mut agent = Agent::new(Arc::new(LlmModel(provider(args)?)));
     agent.compaction.context_tokens = args.context_window;
     agent.chat.reasoning_effort = args.effort;
-    agent.chat.max_tokens = Some(args.max_output_tokens);
+    let anthropic = args.api_type == "anthropic";
+    agent.chat.max_tokens = args.max_output_tokens.or((!anthropic).then_some(8192));
     // Each tool once, in the order given.
     let mut tools: Vec<&String> = Vec::new();
     for tool in &args.tools {
