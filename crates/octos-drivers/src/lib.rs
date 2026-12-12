@@ -52,11 +52,29 @@ pub type Sink = Arc<dyn Fn(Event) + Send + Sync>;
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Reply {
     pub text: String,
+    /// Everything sent to the model, cached or not.
     pub input_tokens: u64,
+    /// The part of `input_tokens` the provider read from its cache.
+    pub cache_read_tokens: u64,
     pub output_tokens: u64,
     /// The message was cancelled before the answer was complete.
     pub cancelled: bool,
 }
+
+/// A message that was not answered, with what it had used by then.
+#[derive(Debug)]
+pub struct Failed {
+    pub error: eyre::Report,
+    pub reply: Reply,
+}
+
+impl std::fmt::Display for Failed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{:#}", self.error)
+    }
+}
+
+impl std::error::Error for Failed {}
 
 /// How to start a session on an external driver.
 #[derive(Debug, Clone, Default)]

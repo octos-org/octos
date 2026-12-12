@@ -21,7 +21,7 @@ use octos_kernel::{
 };
 use tokio::io::AsyncBufReadExt;
 
-use crate::{Event, KernelSession, Session, Sink, Start};
+use crate::{Event, Failed, KernelSession, Session, Sink, Start};
 
 /// octos with nothing attached: the loop, a model and a shell tool.
 #[derive(Parser)]
@@ -73,8 +73,12 @@ struct Args {
     /// a setting: none, low, medium, high or max. Default: the model's own.
     #[arg(long, value_parser = effort)]
     effort: Option<ReasoningEffort>,
+    /// The most tokens one reply may take.
+    #[arg(long, default_value_t = 8192)]
+    max_output_tokens: u32,
     /// Print one JSON object with the answer and token counts instead of
-    /// streaming text.
+    /// streaming text. A message that fails prints one with the error and the
+    /// tokens it used.
     #[arg(long)]
     json: bool,
     /// One message to answer. Without it, each line of standard input is a message.
@@ -178,7 +182,22 @@ async fn chat(args: Args) -> Result<()> {
                     }
                 }
             }
-        }?;
+        };
+        let reply = match reply {
+            Ok(reply) => reply,
+            Err(error) => {
+                if let (true, Some(failed)) = (args.json, error.downcast_ref::<Failed>()) {
+                    let line = serde_json::json!({
+                        "error": failed.to_string(),
+                        "input_tokens": failed.reply.input_tokens,
+                        "cache_read_tokens": failed.reply.cache_read_tokens,
+                        "output_tokens": failed.reply.output_tokens,
+                    });
+                    println!("{line}");
+                }
+                return Err(error);
+            }
+        };
         answered = true;
         total.0 += reply.input_tokens;
         total.1 += reply.output_tokens;
@@ -186,6 +205,7 @@ async fn chat(args: Args) -> Result<()> {
             let line = serde_json::json!({
                 "text": reply.text,
                 "input_tokens": reply.input_tokens,
+                "cache_read_tokens": reply.cache_read_tokens,
                 "output_tokens": reply.output_tokens,
                 "session": session.id(),
             });
@@ -209,6 +229,7 @@ fn agent(args: &Args) -> Result<Agent<'static>> {
     let mut agent = Agent::new(Arc::new(LlmModel(provider(args)?)));
     agent.compaction.context_tokens = args.context_window;
     agent.chat.reasoning_effort = args.effort;
+    agent.chat.max_tokens = Some(args.max_output_tokens);
     // Each tool once, in the order given.
     let mut tools: Vec<&String> = Vec::new();
     for tool in &args.tools {
