@@ -456,6 +456,12 @@ impl Hook for HarnessHook {
                 Err(err) => {
                     let _ = self.events.send(TurnEvent::Error {
                         message: format!("[{}] {}", err.code, err.message),
+                        usage: Some(TurnUsage {
+                            input_tokens: err.usage.input_tokens,
+                            output_tokens: err.usage.output_tokens,
+                            cache_read_tokens: err.usage.cache_read_tokens,
+                            cache_write_tokens: 0,
+                        }),
                     });
                 }
             },
@@ -505,6 +511,7 @@ impl TurnBackend for HarnessTurnBackend {
                 Err(err) => {
                     let _ = raw_tx.send(TurnEvent::Error {
                         message: err.to_string(),
+                        usage: None,
                     });
                     drop(raw_tx);
                     let _ = forwarder.await;
@@ -516,6 +523,7 @@ impl TurnBackend for HarnessTurnBackend {
                 Err(err) => {
                     let _ = raw_tx.send(TurnEvent::Error {
                         message: format!("failed to open workspace session: {err}"),
+                        usage: None,
                     });
                     drop(raw_tx);
                     let _ = forwarder.await;
@@ -757,7 +765,7 @@ mod tests {
                     assert_eq!(u.cache_read_tokens, 5);
                     break;
                 }
-                TurnEvent::Error { message } => panic!("unexpected error: {message}"),
+                TurnEvent::Error { message, .. } => panic!("unexpected error: {message}"),
                 _ => {}
             }
         }

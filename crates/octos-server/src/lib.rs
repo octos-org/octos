@@ -854,6 +854,32 @@ mod tests {
         let http_usage = body_json(resp).await;
         assert_eq!(http_usage["totals"]["turns"], 1);
 
+        // A turn that failed after using tokens is counted too.
+        let store = &state.store;
+        let user = store.append_message(
+            &sess.session_id,
+            Some("t2"),
+            "user",
+            "again",
+            None,
+            &[],
+            &[],
+            None,
+        );
+        user.unwrap();
+        let used = octos_ui_protocol::TurnUsage {
+            input_tokens: 200,
+            output_tokens: 100,
+            cache_read_tokens: 1800,
+            cache_write_tokens: 0,
+        };
+        store.set_turn_usage(&sess.session_id, "t2", &used).unwrap();
+        let totals = store.usage_summary(&alice.id, None).unwrap().totals;
+        assert_eq!(
+            (totals.input_tokens, totals.cache_read_tokens, totals.turns),
+            (320, 1880, 2)
+        );
+
         // RPC session/search
         let search = rpc::dispatch(
             &state,
