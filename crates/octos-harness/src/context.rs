@@ -53,18 +53,27 @@ pub(crate) fn estimate_text(text: &str) -> usize {
     text.len().div_ceil(3)
 }
 
-pub(crate) fn compact(messages: &mut Vec<Message>, task_index: &mut usize, budget: usize) -> bool {
+/// Cut a session that is over `budget` down to `keep`: the task, a few lines
+/// about what is dropped, and the newest messages. With `keep` well under
+/// `budget` the session can grow for a while before it is cut again, and the
+/// requests in between share a prefix.
+pub(crate) fn compact(
+    messages: &mut Vec<Message>,
+    task_index: &mut usize,
+    budget: usize,
+    keep: usize,
+) -> bool {
     if messages.len() < 3 || estimate(messages) <= budget {
         return false;
     }
     let mut task = messages[*task_index].clone();
     task.blocks.truncate(1);
-    let reserved = 12 + cost(&task.blocks) + (budget / 8).min(1500);
+    let reserved = 12 + cost(&task.blocks) + (keep / 8).min(1500);
     let mut tail = messages.len();
     let mut used = 0;
     while tail > *task_index + 1 {
         let next = 12 + cost(&messages[tail - 1].blocks);
-        if used + next + reserved > budget && tail < messages.len() - 1 {
+        if used + next + reserved > keep && tail < messages.len() - 1 {
             break;
         }
         used += next;
@@ -79,7 +88,7 @@ pub(crate) fn compact(messages: &mut Vec<Message>, task_index: &mut usize, budge
         return shorten_outputs(messages);
     }
     let mut summary = String::new();
-    let summary_limit = (budget / 3).clamp(128, 3600);
+    let summary_limit = (keep / 3).clamp(128, 3600);
     for previous in messages[..tail].iter().rev() {
         if std::ptr::eq(previous, &messages[*task_index]) {
             continue;
@@ -213,7 +222,7 @@ mod tests {
             result("2"),
         ];
         let mut task = 0;
-        assert!(compact(&mut messages, &mut task, 1200));
+        assert!(compact(&mut messages, &mut task, 1200, 600));
         assert!(
             matches!(&messages[task].blocks[0], Block::Text { text } if text == "original task")
         );
