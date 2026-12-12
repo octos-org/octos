@@ -75,7 +75,7 @@ pub trait Hook: Send + Sync {
     fn event(&self, _event: TurnEvent) {}
 
     /// Before each request: trim the session, set the options of this request.
-    fn before_request(&self, _history: &mut Vec<Message>, _options: &mut Options) {}
+    async fn before_request(&self, _history: &mut Vec<Message>, _options: &mut Options) {}
 
     fn on_error(&self, _error: &Error, _history: &mut Vec<Message>) -> Recover {
         Recover::No
@@ -231,7 +231,7 @@ impl Agent<'_> {
                 return Err(cancelled());
             }
             for hook in &self.hooks {
-                hook.before_request(history, &mut options);
+                hook.before_request(history, &mut options).await;
             }
             let request = Request {
                 system: self.system.clone(),
