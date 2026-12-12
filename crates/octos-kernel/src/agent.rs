@@ -494,17 +494,17 @@ impl<'a> Agent<'a> {
                 "Tool call \"{}\" was not executed: its arguments are not valid JSON ({error}).",
                 call.name
             ))
+        } else if let Some(answered) = self.before_tool_call(call).await {
+            answered
         } else if let Some(tool) = self.tool(specs, &call.name) {
-            match self.before_tool_call(call).await {
-                Some(answered) => answered,
-                None if cancel.is_cancelled() => ToolOutput::error("Operation aborted"),
-                None => {
-                    let mut output = tool.execute(call, cancel).await;
-                    for hook in &self.hooks {
-                        output = hook.after_tool_call(call, output).await;
-                    }
-                    output
+            if cancel.is_cancelled() {
+                ToolOutput::error("Operation aborted")
+            } else {
+                let mut output = tool.execute(call, cancel).await;
+                for hook in &self.hooks {
+                    output = hook.after_tool_call(call, output).await;
                 }
+                output
             }
         } else {
             ToolOutput::error(format!("Tool {} not found", call.name))

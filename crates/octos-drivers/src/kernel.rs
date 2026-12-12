@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use octos_kernel::{Agent, CancellationToken, Hook, Message, MessageRole, RunEnd};
+use octos_kernel::{Agent, CancellationToken, Hook, Message, MessageRole, Repeats, RunEnd};
 
 use crate::{Event, Failed, Reply, Session, Sink, async_trait};
 
@@ -11,13 +11,22 @@ use crate::{Event, Failed, Reply, Session, Sink, async_trait};
 pub struct KernelSession {
     agent: Agent<'static>,
     messages: Vec<Message>,
+    repeats: Arc<Repeats>,
 }
 
 impl KernelSession {
     /// `messages` is what the session starts from, usually the system prompt.
     pub fn new(mut agent: Agent<'static>, messages: Vec<Message>, sink: Sink) -> Self {
         agent.hooks.push(Arc::new(Forward(sink)));
-        Self { agent, messages }
+        // A model that keeps making one call is stopped, whatever else is attached.
+        let repeats = Arc::new(Repeats::new(&["write", "edit"]));
+        // First, so a call it skips is never put to an approval hook.
+        agent.hooks.insert(0, repeats.clone());
+        Self {
+            agent,
+            messages,
+            repeats,
+        }
     }
 }
 
@@ -68,7 +77,12 @@ impl Session for KernelSession {
             output_tokens: out.usage.output_tokens.into(),
             cancelled: out.end == RunEnd::Cancelled,
         };
-        match out.error {
+        let looped = self.repeats.take_stopped().then(|| {
+            eyre::eyre!(
+                "stopped after repeated identical tool calls; change the command or approach"
+            )
+        });
+        match out.error.or(looped) {
             Some(error) => Err(Failed { error, reply }.into()),
             None => Ok(reply),
         }

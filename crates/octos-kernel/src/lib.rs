@@ -19,6 +19,7 @@ mod compact;
 pub mod extensions;
 #[cfg(feature = "llm")]
 mod llm;
+mod repeats;
 #[cfg(feature = "tools")]
 pub mod tools;
 
@@ -32,6 +33,7 @@ pub use llm::{AnthropicProvider, LlmModel, LlmProvider, OpenAIProvider, RetryPro
 pub use octos_core::chat_config::{ChatConfig, ReasoningEffort};
 pub use octos_core::llm_types::{StopReason, StreamEvent, TokenUsage, ToolSpec};
 pub use octos_core::{Message, MessageRole, ToolCall};
+pub use repeats::Repeats;
 pub use tokio_util::sync::CancellationToken;
 
 /// The events of one streamed assistant message.
