@@ -148,7 +148,8 @@ pub enum TurnEvent {
     /// The session was cut down to fit: by which way, its estimated tokens
     /// before and after, the messages it has now, and what the model calls
     /// made for it used. The ways are `trim`, `summary` and, for a trim made
-    /// because no summary came back, `fallback`.
+    /// because no summary came back, `fallback`; a `fallback` is reported
+    /// even when the trim found nothing to cut, for the calls it stands for.
     Compacted {
         how: &'static str,
         usage: Usage,

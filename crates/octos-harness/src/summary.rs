@@ -50,7 +50,9 @@ pub(crate) fn cut(history: &[Message], budget: usize) -> Option<usize> {
 /// call fails, is cancelled, returns nothing or would leave the run no
 /// model call for the request it is making room for; the caller then trims
 /// instead. A reply the output limit emptied, as happens where reasoning
-/// cannot be turned off, is asked for once more with four times the limit.
+/// cannot be turned off, is asked for once more with up to four times the
+/// limit: no more than an eighth of the window, so that the older messages
+/// still fit the request beside it.
 /// Each call is one of the run's and its tokens count; they are returned,
 /// summary or not.
 pub(crate) async fn write(
@@ -115,10 +117,11 @@ pub(crate) async fn write(
             spent.add(used);
             return (Some(text.to_string()), used);
         }
-        if last || !cut_off {
+        let larger = length.saturating_mul(4).min(16384).min((window / 8) as u32);
+        if last || !cut_off || larger <= length || cancel.is_cancelled() {
             break;
         }
-        length = length.saturating_mul(4).min(16384);
+        length = larger;
     }
     spent.add(used);
     (None, used)
