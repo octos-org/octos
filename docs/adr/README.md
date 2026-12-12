@@ -13,6 +13,7 @@ gate — no lint enforces it (deliberate, per the no-other-lint-gates rule).
 | [automatic-workspace-peer-teams](automatic-workspace-peer-teams.md) | Accepted | Implemented in backend and TUI source; not yet released |
 | [m12-phase-d-auxiliary-rest-to-ws](m12-phase-d-auxiliary-rest-to-ws.md) | Accepted | Implementation landed across #912 (server frames) and follow-ups |
 | [mcp-rmcp-oauth-migration](mcp-rmcp-oauth-migration.md) | Implemented | All four increments landed (branch `feat/mcp-rmcp-oauth`) |
+| [oasp-protocol-support](oasp-protocol-support.md) | Accepted | Phases 1–4 landed across #4196–#4199; live `OminiX-API` E2E and upstream `oasp-sdk-rs` v0.2 remain |
 | [octos-diagnostics-extraction-scope](octos-diagnostics-extraction-scope.md) | Scope record | Defines the shared `octos-diagnostics` crate boundary (octoscode#182 "Sharing") |
 | [oup-backend-validation-2026-09-14](oup-backend-validation-2026-09-14.md) | Validation record | Dated OUP/backend integration validation snapshot |
 | [oup-semantic-boundary-context-cache](oup-semantic-boundary-context-cache.md) | Implemented | OUP/OctosCode and chat paths implemented; soak limits noted in the record |
