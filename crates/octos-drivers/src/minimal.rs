@@ -146,8 +146,10 @@ async fn chat(args: Args) -> Result<()> {
     let thinking = Arc::new(AtomicBool::new(false));
     let shown = thinking.clone();
     let sink: Sink = Arc::new(move |event| print(event, text, &shown));
-    // A person typing messages gets a prompt; a pipe gets none.
-    let asks = args.message.is_none() && std::io::stdin().is_terminal();
+    // A person typing messages gets a prompt, where they will see it; a pipe
+    // gets none.
+    let asks =
+        args.message.is_none() && std::io::stdin().is_terminal() && std::io::stderr().is_terminal();
     let mut session: Box<dyn Session> = match args.driver.as_str() {
         "kernel" => Box::new(KernelSession::new(
             agent(&args)?,
