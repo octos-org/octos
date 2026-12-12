@@ -247,6 +247,9 @@ struct Input {
     /// `auto` (default), `news`, `general`, `science`, `it` or `social`.
     #[serde(default)]
     category: Option<String>,
+    /// What the search is for, written by the model. Sent to Keenable only.
+    #[serde(default)]
+    objective: Option<String>,
 }
 
 /// Parsed free-tier controls.
@@ -648,6 +651,10 @@ impl Tool for WebSearchTool {
                         "type": "string",
                         "enum": ["auto", "news", "general", "science", "it", "social"],
                         "description": "Metasearch engines to use: news (GDELT, Hacker News, Mastodon), general (DuckDuckGo, Bing, Brave and Google results pages, Wikipedia, Wikidata), science (arXiv, OpenAlex), it (Hacker News, GitHub, Stack Exchange), social (Mastodon). auto (default) = news when since <= 31 days or the query mentions news/latest/today, else general."
+                    },
+                    "objective": {
+                        "type": "string",
+                        "description": "Strongly encouraged: always fill this in. Write 2-3 natural sentences, with no field labels and no line breaks, that cover: the facts, figures, dates or names a useful page would state (only ones you actually know; never guess); task context the query does not state (who, where, when, eligibility, date window); which kinds of sources count or must be excluded; what is already established from earlier steps; and what is still unknown. Do not paste the conversation. At most 1,000 characters."
                     }
                 },
                 "required": ["query"]
@@ -760,7 +767,9 @@ impl Tool for WebSearchTool {
             .filter(|key| !key.trim().is_empty())
             .filter(|_| !octos_research::serp::is_bare_url_query(&input.query))
         {
-            let result = self.keenable_search(&input.query, count, &api_key).await;
+            let result = self
+                .keenable_search(&input.query, count, input.objective.as_deref(), &api_key)
+                .await;
             if let Some(ok) = accept_or_log_keyed("keenable", &input.query, result, true, true) {
                 return ok;
             }
@@ -1222,17 +1231,18 @@ impl WebSearchTool {
 
     // --- Keenable ---
 
-    async fn keenable_search(&self, query: &str, count: u8, api_key: &str) -> Result<ToolResult> {
+    async fn keenable_search(
+        &self,
+        query: &str,
+        count: u8,
+        objective: Option<&str>,
+        api_key: &str,
+    ) -> Result<ToolResult> {
         let response = self
             .client
             .post("https://api.keenable.ai/v1/search")
             .header("X-API-Key", api_key)
-            .json(&serde_json::json!({
-                "query": query,
-                "max_results": count.min(20),
-                // Keenable snippets default to ~2 KB; the output keeps 300 bytes.
-                "snippet_max_length": 300,
-            }))
+            .json(&keenable_request_body(query, count, objective))
             .send()
             .await
             .wrap_err("failed to call Keenable Search API")?;
@@ -1684,6 +1694,29 @@ struct KeenableResult {
     snippet: String,
 }
 
+/// Longest `objective` sent to Keenable, in characters.
+const KEENABLE_OBJECTIVE_MAX_CHARS: usize = 1000;
+
+/// The Keenable request body. `objective` is trimmed and capped, and left out when blank.
+fn keenable_request_body(query: &str, count: u8, objective: Option<&str>) -> serde_json::Value {
+    let mut body = serde_json::json!({
+        "query": query,
+        "max_results": count.min(20),
+        // Keenable snippets default to ~2 KB; the output keeps 300 bytes.
+        "snippet_max_length": 300,
+    });
+    let objective: String = objective
+        .unwrap_or_default()
+        .trim()
+        .chars()
+        .take(KEENABLE_OBJECTIVE_MAX_CHARS)
+        .collect();
+    if !objective.is_empty() {
+        body["objective"] = objective.into();
+    }
+    body
+}
+
 /// Error text for a non-2xx Keenable answer: the status and the error `code` only. The body
 /// text of a 401 mentions per-IP rate limits, which `is_quota_or_rate_limit_error` would read
 /// as quota, so a bad or missing key must not carry it.
@@ -1769,4 +1802,63 @@ fn format_keenable_results(query: &str, response: KeenableResponse) -> ToolResul
                 entry
             }),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keenable_body_without_objective_is_unchanged() {
+        let expected = serde_json::json!({
+            "query": "q",
+            "max_results": 5,
+            "snippet_max_length": 300,
+        });
+        assert_eq!(keenable_request_body("q", 5, None), expected);
+        assert_eq!(keenable_request_body("q", 5, Some("")), expected);
+        assert_eq!(keenable_request_body("q", 5, Some("  \n\t ")), expected);
+    }
+
+    #[test]
+    fn keenable_body_carries_trimmed_capped_objective() {
+        let body = keenable_request_body("q", 5, Some("  why I search  "));
+        assert_eq!(body["objective"], "why I search");
+
+        let long = "é".repeat(KEENABLE_OBJECTIVE_MAX_CHARS + 50);
+        let body = keenable_request_body("q", 5, Some(&long));
+        assert_eq!(
+            body["objective"].as_str().unwrap().chars().count(),
+            KEENABLE_OBJECTIVE_MAX_CHARS
+        );
+    }
+
+    #[test]
+    fn schema_has_optional_objective() {
+        let schema = WebSearchTool::new().input_schema();
+        assert_eq!(schema["properties"]["objective"]["type"], "string");
+        assert!(
+            schema["properties"]["objective"]["description"]
+                .as_str()
+                .unwrap()
+                .starts_with("Strongly encouraged: always fill this in.")
+        );
+        assert_eq!(
+            schema["properties"]["requests"]["items"]["properties"]["objective"]["type"],
+            "string"
+        );
+        assert_eq!(
+            schema["properties"]["requests"]["items"]["required"],
+            serde_json::json!(["query"])
+        );
+    }
+
+    #[test]
+    fn objective_is_parsed_but_other_inputs_unchanged() {
+        let input: Input = serde_json::from_value(serde_json::json!({"query": "q"})).unwrap();
+        assert!(input.objective.is_none());
+        let input: Input =
+            serde_json::from_value(serde_json::json!({"query": "q", "objective": "o"})).unwrap();
+        assert_eq!(input.objective.as_deref(), Some("o"));
+    }
 }
