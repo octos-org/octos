@@ -62,6 +62,10 @@ struct Args {
     /// appends every message to FILE as JSON lines. None by default.
     #[arg(long, value_delimiter = ',')]
     ext: Vec<String>,
+    /// Keep the session in FILE: what the file holds is continued, and what
+    /// follows is appended to it, one JSON object a line.
+    #[arg(long, value_name = "FILE")]
+    session: Option<String>,
     /// Replaces the built-in system prompt.
     #[arg(long)]
     system: Option<String>,
@@ -125,11 +129,15 @@ async fn chat(args: Args) -> Result<()> {
     let text = !args.json;
     let sink: Sink = Arc::new(move |event| print(event, text));
     let mut session: Box<dyn Session> = match args.driver.as_str() {
-        "kernel" => Box::new(KernelSession::new(
-            agent(&args)?,
-            vec![system(&args)?],
-            sink,
-        )),
+        "kernel" => {
+            let mut agent = agent(&args)?;
+            let mut messages = vec![system(&args)?];
+            if let Some(file) = &args.session {
+                messages.extend(extensions::saved(file)?);
+                agent = agent.with_extension(&*extensions::load(&format!("save={file}"))?);
+            }
+            Box::new(KernelSession::new(agent, messages, sink))
+        }
         // Another program's agent: it brings its own model, tools and rules.
         driver => {
             let start = Start {
