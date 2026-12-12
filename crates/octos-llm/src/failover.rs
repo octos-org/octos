@@ -162,7 +162,9 @@ impl ProviderChain {
                 {
                     return Ok(None);
                 }
-                call(Arc::clone(&slot.provider)).await.map(Some)
+                crate::call_policy::on_lane(self.slots.len(), call(Arc::clone(&slot.provider)))
+                    .await
+                    .map(Some)
             })
             .await;
 

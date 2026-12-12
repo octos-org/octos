@@ -190,15 +190,13 @@ impl RetryProvider {
                 if let Some(status) = reqwest_err.status() {
                     return matches!(status.as_u16(), 429 | 500 | 502 | 503 | 504 | 529);
                 }
-                // Timeout errors should NOT be retried on the same provider —
-                // if a provider is unresponsive, retrying wastes the
-                // per-request budget × retries. Timeouts trigger failover to a
-                // different provider instead. Checked BEFORE `is_connect`: a
-                // connect *timeout* is BOTH `is_timeout()` and `is_connect()`,
-                // and must fail over rather than hammer the same unreachable
-                // lane (empirically confirmed against a black-holed address).
+                // A timeout is left to the next lane when there is one
+                // (retrying would spend the per-request budget again before
+                // failing over); with no other lane it is retried like any
+                // transient fault. Checked BEFORE `is_connect`: a connect
+                // *timeout* is BOTH `is_timeout()` and `is_connect()`.
                 if reqwest_err.is_timeout() {
-                    return false;
+                    return !crate::call_policy::other_lanes();
                 }
                 // Connection *establishment* errors with no timeout (refused,
                 // DNS, TLS handshake) are transient — retry on the same
@@ -260,11 +258,10 @@ impl RetryProvider {
         // reused-keepalive drop; "error sending request" / "broken pipe" cover
         // the same transport family surfaced as plain text.
         let lower = error_str.to_lowercase();
-        // Timeout takes negative precedence over generic flat transport text
-        // such as "error sending request": an unresponsive lane must not be
-        // retried merely because another retryable substring is also present.
+        // Timeout takes precedence over generic flat transport text such as
+        // "error sending request", under the same rule as a typed timeout.
         if lower.contains("timed out") {
-            return false;
+            return !crate::call_policy::other_lanes();
         }
         if lower.contains("connection refused")
             || lower.contains("connection reset")

@@ -31,3 +31,24 @@ where
 pub fn current_llm_call_policy() -> LlmCallPolicy {
     CALL_POLICY.try_with(|p| *p).unwrap_or_default()
 }
+
+tokio::task_local! {
+    /// Set while a wrapper with more than one lane (`ProviderChain`,
+    /// `AdaptiveRouter`) calls one of them: a lane that does not answer in
+    /// time is then left to the next lane instead of being retried.
+    static OTHER_LANES: ();
+}
+
+/// Run one lane's call of a wrapper that has `lanes` lanes.
+pub(crate) async fn on_lane<F: std::future::Future>(lanes: usize, fut: F) -> F::Output {
+    if lanes > 1 {
+        OTHER_LANES.scope((), fut).await
+    } else {
+        fut.await
+    }
+}
+
+/// Whether another lane would take this call if the current one fails.
+pub(crate) fn other_lanes() -> bool {
+    OTHER_LANES.try_with(|_| ()).is_ok()
+}
