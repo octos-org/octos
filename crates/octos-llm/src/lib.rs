@@ -226,14 +226,15 @@ impl Error {
         Self::is_context_overflow_message(message)
     }
 
-    /// True when the error is transient (408/429/5xx/529 or interrupted/network failure)
-    /// and eligible for retry or provider failover.
+    /// True when the error is transient (408/429/499/5xx/529 or interrupted/network failure)
+    /// and eligible for retry or provider failover. 499 is what a relay answers when the
+    /// connection behind it was closed before a reply.
     pub fn is_retryable(&self) -> bool {
         matches!(
             self,
             Self::Interrupted(_)
                 | Self::Http {
-                    status: 408 | 429 | 500..=599,
+                    status: 408 | 429 | 499..=599,
                     ..
                 }
         )

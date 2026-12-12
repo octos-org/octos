@@ -1,6 +1,6 @@
 //! Minimal primary/backup LLM provider failover wrapper.
 //!
-//! When the primary [`LlmProvider`] fails with a retryable error (408/429/5xx/529/timeout/network
+//! When the primary [`LlmProvider`] fails with a retryable error (408/429/499/5xx/529/timeout/network
 //! interruption) after its own internal retries, [`FallbackProvider`] transparently switches to
 //! each configured backup provider in order and invokes an optional failover callback.
 
