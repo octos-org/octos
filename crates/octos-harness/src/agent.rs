@@ -429,7 +429,7 @@ impl octos_kernel::Hook for Policy<'_> {
                 self.budget,
                 self.cancel,
             );
-            if let Some(written) = written.await {
+            if let Some((written, usage)) = written.await {
                 let tokens_before = context::estimate(history);
                 let state = &mut *self.state.lock().unwrap();
                 // The task stays word for word, above the summary. A task
@@ -439,7 +439,7 @@ impl octos_kernel::Hook for Policy<'_> {
                 summary::apply(history, cut, text.as_deref(), &written);
                 state.task = task.saturating_sub(cut - 1);
                 self.host
-                    .event(compacted("summary", tokens_before, history));
+                    .event(compacted("summary", tokens_before, history, usage));
             }
         }
         // Whatever still does not fit is trimmed: a single long tool result,
@@ -447,7 +447,8 @@ impl octos_kernel::Hook for Policy<'_> {
         let state = &mut *self.state.lock().unwrap();
         let tokens_before = context::estimate(history);
         if context::compact(history, &mut state.task, state.budget) {
-            self.host.event(compacted("trim", tokens_before, history));
+            self.host
+                .event(compacted("trim", tokens_before, history, Usage::default()));
         }
         context::limit_images(history, state.image_limit);
         options.clone_from(&state.model);
@@ -471,7 +472,8 @@ impl octos_kernel::Hook for Policy<'_> {
             state.recovered_context = true;
             let tokens_before = context::estimate(history);
             if context::compact(history, &mut state.task, (state.budget / 2).max(512)) {
-                self.host.event(compacted("trim", tokens_before, history));
+                self.host
+                    .event(compacted("trim", tokens_before, history, Usage::default()));
                 return Recover::Retry;
             }
             return Recover::Fail(("context_exhausted", error.to_string()));
@@ -553,9 +555,15 @@ impl octos_kernel::Hook for Policy<'_> {
     }
 }
 
-fn compacted(how: &'static str, tokens_before: usize, history: &[Message]) -> TurnEvent {
+fn compacted(
+    how: &'static str,
+    tokens_before: usize,
+    history: &[Message],
+    usage: Usage,
+) -> TurnEvent {
     TurnEvent::Compacted {
         how,
+        usage,
         tokens_before,
         tokens_after: context::estimate(history),
         messages: history.len(),

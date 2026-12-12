@@ -6,7 +6,7 @@
 
 use futures::StreamExt;
 use octos_kernel::{Budget, CancellationToken};
-use octos_llm::{Block, Effort, Event, LlmProvider, Message, Options, Request, Role};
+use octos_llm::{Block, Effort, Event, LlmProvider, Message, Options, Request, Role, Usage};
 
 use crate::context;
 
@@ -29,14 +29,15 @@ fn sizes(budget: usize) -> (usize, u32) {
 }
 
 /// Where the part that stays begins: the newest messages worth the kept
-/// size, never starting on tool results, which stay with their calls. None
-/// when less than two messages would be summarized.
+/// size, starting on a message of the assistant. Tool results so stay with
+/// their calls, and the summary, a user message, is not followed by another
+/// user message. None when less than two messages would be summarized.
 pub(crate) fn cut(history: &[Message], budget: usize) -> Option<usize> {
     let (keep, _) = sizes(budget);
     let mut kept = 0;
     for index in (0..history.len()).rev() {
         kept += context::estimate(&history[index..=index]);
-        if kept >= keep && !context::is_results(&history[index]) {
+        if kept >= keep && history[index].role == Role::Assistant {
             return (index >= 2).then_some(index);
         }
     }
@@ -46,7 +47,7 @@ pub(crate) fn cut(history: &[Message], budget: usize) -> Option<usize> {
 /// Ask the model for a summary of `older`. None when the call fails, is
 /// cancelled, returns nothing or would leave the run no model call for the
 /// request it is making room for; the caller then trims instead. The call
-/// is one of the run's and its tokens count.
+/// is one of the run's and its tokens count; they are returned as well.
 pub(crate) async fn write(
     provider: &dyn LlmProvider,
     older: &[Message],
@@ -54,7 +55,7 @@ pub(crate) async fn write(
     budget: usize,
     spent: &Budget,
     cancel: &CancellationToken,
-) -> Option<String> {
+) -> Option<(String, Usage)> {
     use std::sync::atomic::Ordering::Relaxed;
     let (_, length) = sizes(budget);
     let take = |calls: usize| (calls >= 2).then(|| calls - 1);
@@ -72,7 +73,7 @@ pub(crate) async fn write(
         },
     };
     let mut stream = provider.stream(request);
-    let mut usage = octos_llm::Usage::default();
+    let mut usage = Usage::default();
     let mut text = String::new();
     loop {
         let next = tokio::select! {
@@ -96,7 +97,7 @@ pub(crate) async fn write(
     }
     spent.add(usage);
     let text = text.trim();
-    (!text.is_empty()).then(|| text.to_string())
+    (!text.is_empty()).then(|| (text.to_string(), usage))
 }
 
 /// Put `summary` in place of the first `cut` messages. When the task of the

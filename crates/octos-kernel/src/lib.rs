@@ -135,9 +135,11 @@ pub enum TurnEvent {
         tool_calls: usize,
     },
     /// The session was cut down to fit: by which way, its estimated tokens
-    /// before and after, and the messages it has now.
+    /// before and after, the messages it has now, and what a model call
+    /// made for it used.
     Compacted {
         how: &'static str,
+        usage: Usage,
         tokens_before: usize,
         tokens_after: usize,
         messages: usize,

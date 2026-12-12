@@ -467,6 +467,7 @@ impl Hook for HarnessHook {
             }
             HarnessEvent::Compacted {
                 how,
+                usage,
                 tokens_before,
                 tokens_after,
                 messages,
@@ -478,6 +479,9 @@ impl Hook for HarnessHook {
                     tokens_before,
                     tokens_after,
                     messages,
+                    input_tokens = usage.input_tokens,
+                    output_tokens = usage.output_tokens,
+                    cache_read_tokens = usage.cache_read_tokens,
                     "Context compacted"
                 );
                 let _ = self.events.send(TurnEvent::ProgressUpdated {

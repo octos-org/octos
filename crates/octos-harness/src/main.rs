@@ -196,11 +196,13 @@ impl Hook for Console {
             ),
             TurnEvent::Compacted {
                 how,
+                usage,
                 tokens_before,
                 tokens_after,
                 messages,
             } => eprintln!(
-                "Context compacted how={how} tokens_before={tokens_before} tokens_after={tokens_after} messages={messages}"
+                "Context compacted how={how} tokens_before={tokens_before} tokens_after={tokens_after} messages={messages} input_tokens={} output_tokens={} cache_read_tokens={}",
+                usage.input_tokens, usage.output_tokens, usage.cache_read_tokens,
             ),
             TurnEvent::Text { text } if !self.json => {
                 print!("{text}");
