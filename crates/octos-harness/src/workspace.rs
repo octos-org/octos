@@ -227,7 +227,7 @@ pub fn instructions(workspace: &Path, data_dir: Option<&Path>) -> Result<String>
         "Workspace AGENTS.md",
         &mut text,
     )?;
-    load_memory(
+    let mut has_memory = load_memory(
         &workspace,
         Path::new(".octos/MEMORY.md"),
         "Project MEMORY.md",
@@ -243,21 +243,23 @@ pub fn instructions(workspace: &Path, data_dir: Option<&Path>) -> Result<String>
             "Operator AGENTS.md",
             &mut text,
         )?;
-        load_memory(&data, Path::new("MEMORY.md"), "User MEMORY.md", &mut text);
+        has_memory |= load_memory(&data, Path::new("MEMORY.md"), "User MEMORY.md", &mut text);
         add_skills(&data, Path::new("skills"), &mut text)?;
     }
-    text.push_str(
-        "\nLong-term Memory\nYou may maintain concise persistent project memory in `.octos/MEMORY.md` (and global user memory in `<data_dir>/MEMORY.md` when available) directly with `edit_file` or `write_file`.\n",
-    );
+    if has_memory {
+        text.push_str(
+            "\nLong-term Memory\nYou may maintain concise persistent project memory in `.octos/MEMORY.md` (and global user memory in `<data_dir>/MEMORY.md` when available) directly with `edit_file` or `write_file`.\n",
+        );
+    }
     Ok(text)
 }
 
-fn load_memory(workspace: &Workspace, path: &Path, label: &str, text: &mut String) {
+fn load_memory(workspace: &Workspace, path: &Path, label: &str, text: &mut String) -> bool {
     let Ok(file) = workspace.locate(path, true) else {
-        return;
+        return false;
     };
     if !matches!(file.exists(), Ok(true)) {
-        return;
+        return false;
     }
     if let Ok(body) = file.text() {
         let trimmed = body.trim();
@@ -266,8 +268,10 @@ fn load_memory(workspace: &Workspace, path: &Path, label: &str, text: &mut Strin
                 "\n{label}\n{}\n",
                 crate::context::shorten(trimmed, MAX_MEMORY_BYTES)
             ));
+            return true;
         }
     }
+    false
 }
 
 fn load_instruction(
@@ -326,13 +330,13 @@ mod tests {
         let ws = tempfile::tempdir().unwrap();
         let data = tempfile::tempdir().unwrap();
 
-        // Missing MEMORY.md files are silently skipped.
+        // Missing MEMORY.md files are silently skipped without prompting unsolicited writes.
         let base = instructions(ws.path(), Some(data.path())).unwrap();
-        assert!(base.contains("Long-term Memory"));
+        assert!(!base.contains("Long-term Memory"));
         assert!(!base.contains("Project MEMORY.md"));
         assert!(!base.contains("User MEMORY.md"));
 
-        // Present files are loaded and truncated to 16 KiB.
+        // Present files are loaded, truncated to 16 KiB, and include the maintenance hint.
         std::fs::create_dir_all(ws.path().join(".octos")).unwrap();
         std::fs::write(
             ws.path().join(".octos/MEMORY.md"),
@@ -343,6 +347,7 @@ mod tests {
         std::fs::write(data.path().join("MEMORY.md"), &big_global).unwrap();
 
         let loaded = instructions(ws.path(), Some(data.path())).unwrap();
+        assert!(loaded.contains("Long-term Memory"));
         assert!(loaded.contains("Project MEMORY.md\nRemember: run cargo clippy"));
         assert!(loaded.contains("User MEMORY.md"));
         assert!(loaded.len() < MAX_MEMORY_BYTES + 2048);
