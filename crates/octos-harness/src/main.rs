@@ -285,9 +285,8 @@ async fn chat(args: Chat) -> Result<()> {
         key,
         args.model.clone(),
     )?;
-    let ask = args.message.is_none()
-        && io::stdin().is_terminal()
-        && !args.dangerously_bypass_approvals_and_sandbox;
+    let interactive = args.message.is_none() && io::stdin().is_terminal();
+    let ask = interactive && !args.dangerously_bypass_approvals_and_sandbox;
     let console = Console {
         json: args.json,
         ask,
@@ -357,7 +356,7 @@ async fn chat(args: Chat) -> Result<()> {
             .map_err(|error| eyre!("MCP server {name}: {error}"))?;
     }
     let agent = Agent::new(Arc::new(provider), agent_config).with_mcp(mcp);
-    let inst = if ask {
+    let inst = if interactive {
         instructions(&cwd, Some(&data_dir))?
     } else {
         instructions_without_memory_hint(&cwd, Some(&data_dir))?
@@ -370,7 +369,7 @@ async fn chat(args: Chat) -> Result<()> {
             signal.cancel();
         }
     });
-    if ask {
+    if interactive {
         loop {
             eprint!("octos> ");
             io::stderr().flush()?;
