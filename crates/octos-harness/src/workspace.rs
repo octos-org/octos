@@ -218,7 +218,25 @@ impl Location {
 }
 
 /// Load root instructions, optional `MEMORY.md` files, and a bounded catalog of skills.
+/// Always includes the long-term memory maintenance hint (for interactive REPL and `octos serve`).
 pub fn instructions(workspace: &Path, data_dir: Option<&Path>) -> Result<String> {
+    build_instructions(workspace, data_dir, true)
+}
+
+/// Same as [`instructions`], but omits the long-term memory write hint unless an existing
+/// `MEMORY.md` file was loaded (for one-shot/headless runs to avoid unsolicited `.octos/MEMORY.md` files).
+pub fn instructions_without_memory_hint(
+    workspace: &Path,
+    data_dir: Option<&Path>,
+) -> Result<String> {
+    build_instructions(workspace, data_dir, false)
+}
+
+fn build_instructions(
+    workspace: &Path,
+    data_dir: Option<&Path>,
+    hint_when_absent: bool,
+) -> Result<String> {
     let mut text = String::new();
     let workspace = Workspace::new(workspace)?;
     load_instruction(
@@ -246,7 +264,7 @@ pub fn instructions(workspace: &Path, data_dir: Option<&Path>) -> Result<String>
         has_memory |= load_memory(&data, Path::new("MEMORY.md"), "User MEMORY.md", &mut text);
         add_skills(&data, Path::new("skills"), &mut text)?;
     }
-    if has_memory {
+    if hint_when_absent || has_memory {
         text.push_str(
             "\nLong-term Memory\nYou may maintain concise persistent project memory in `.octos/MEMORY.md` (and global user memory in `<data_dir>/MEMORY.md` when available) directly with `edit_file` or `write_file`.\n",
         );
@@ -330,13 +348,19 @@ mod tests {
         let ws = tempfile::tempdir().unwrap();
         let data = tempfile::tempdir().unwrap();
 
-        // Missing MEMORY.md files are silently skipped without prompting unsolicited writes.
+        // Interactive/serve default preserves the Long-term Memory hint even before any file exists.
         let base = instructions(ws.path(), Some(data.path())).unwrap();
-        assert!(!base.contains("Long-term Memory"));
+        assert!(base.contains("Long-term Memory"));
         assert!(!base.contains("Project MEMORY.md"));
         assert!(!base.contains("User MEMORY.md"));
 
-        // Present files are loaded, truncated to 16 KiB, and include the maintenance hint.
+        // One-shot mode skips the Long-term Memory write hint when no MEMORY.md file exists.
+        let one_shot_base = instructions_without_memory_hint(ws.path(), Some(data.path())).unwrap();
+        assert!(!one_shot_base.contains("Long-term Memory"));
+        assert!(!one_shot_base.contains("Project MEMORY.md"));
+        assert!(!one_shot_base.contains("User MEMORY.md"));
+
+        // Present files are loaded, truncated to 16 KiB, and include the maintenance hint in both modes.
         std::fs::create_dir_all(ws.path().join(".octos")).unwrap();
         std::fs::write(
             ws.path().join(".octos/MEMORY.md"),
@@ -346,10 +370,14 @@ mod tests {
         let big_global = "x".repeat(MAX_MEMORY_BYTES + 2048);
         std::fs::write(data.path().join("MEMORY.md"), &big_global).unwrap();
 
-        let loaded = instructions(ws.path(), Some(data.path())).unwrap();
-        assert!(loaded.contains("Long-term Memory"));
-        assert!(loaded.contains("Project MEMORY.md\nRemember: run cargo clippy"));
-        assert!(loaded.contains("User MEMORY.md"));
-        assert!(loaded.len() < MAX_MEMORY_BYTES + 2048);
+        for loaded in [
+            instructions(ws.path(), Some(data.path())).unwrap(),
+            instructions_without_memory_hint(ws.path(), Some(data.path())).unwrap(),
+        ] {
+            assert!(loaded.contains("Long-term Memory"));
+            assert!(loaded.contains("Project MEMORY.md\nRemember: run cargo clippy"));
+            assert!(loaded.contains("User MEMORY.md"));
+            assert!(loaded.len() < MAX_MEMORY_BYTES + 2048);
+        }
     }
 }

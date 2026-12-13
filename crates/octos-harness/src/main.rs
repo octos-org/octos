@@ -10,7 +10,7 @@ use clap::{ArgAction, Parser, Subcommand, ValueEnum};
 use eyre::{Result, WrapErr, bail, eyre};
 use octos_harness::{
     Agent, AgentConfig, ApprovalSink, CancellationToken, Effort, Hook, McpConfig, McpManager,
-    Session, ToolCall, TurnEvent, instructions,
+    Session, ToolCall, TurnEvent, instructions, instructions_without_memory_hint,
 };
 use octos_llm::{HttpProvider, Protocol};
 use serde::Deserialize;
@@ -357,7 +357,12 @@ async fn chat(args: Chat) -> Result<()> {
             .map_err(|error| eyre!("MCP server {name}: {error}"))?;
     }
     let agent = Agent::new(Arc::new(provider), agent_config).with_mcp(mcp);
-    let mut session = Session::new(&cwd)?.with_instructions(instructions(&cwd, Some(&data_dir))?);
+    let inst = if ask {
+        instructions(&cwd, Some(&data_dir))?
+    } else {
+        instructions_without_memory_hint(&cwd, Some(&data_dir))?
+    };
+    let mut session = Session::new(&cwd)?.with_instructions(inst);
     let cancel = CancellationToken::new();
     let signal = cancel.clone();
     let signal_task = tokio::spawn(async move {
