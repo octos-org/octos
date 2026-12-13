@@ -678,7 +678,7 @@ async fn run_chat(data_dir: PathBuf, args: ChatArgs) -> Result<()> {
         });
 
     let primary_provider = HttpProvider::new(protocol, &base_url, api_key, model.clone())?;
-    let backups: Vec<octos_llm::NamedProvider> = fallback_routes
+    let raw_backups: Vec<(String, HttpProvider)> = fallback_routes
         .iter()
         .filter_map(|route| {
             let (fb_proto, fb_default_url, fb_env_keys) = parse_protocol(&route.config.provider);
@@ -698,22 +698,36 @@ async fn run_chat(data_dir: PathBuf, args: ChatArgs) -> Result<()> {
                         .find_map(|k| std::env::var(k).ok().filter(|v| !v.is_empty()))
                 });
             let p = HttpProvider::new(fb_proto, fb_url, fb_key, fb_model.clone()).ok()?;
-            Some(octos_llm::NamedProvider::new(
-                format!("{}/{fb_model}", route.config.label),
-                Arc::new(p),
-            ))
+            Some((format!("{}/{fb_model}", route.config.label), p))
         })
         .collect();
-    let provider: Arc<dyn octos_llm::LlmProvider> = if backups.is_empty() {
+    let provider: Arc<dyn octos_llm::LlmProvider> = if raw_backups.is_empty() {
         Arc::new(primary_provider)
     } else {
+        // Fail over non-last routes faster on 429/529; keep full overload retries on the final route.
         let primary_label = stored_route
             .as_ref()
             .map(|r| format!("{}/{model}", r.config.label))
             .unwrap_or_else(|| model.clone());
+        let backup_count = raw_backups.len();
+        let backups: Vec<octos_llm::NamedProvider> = raw_backups
+            .into_iter()
+            .enumerate()
+            .map(|(idx, (label, p))| {
+                let p = if idx + 1 == backup_count {
+                    p
+                } else {
+                    p.with_overload_retries(2)
+                };
+                octos_llm::NamedProvider::new(label, Arc::new(p))
+            })
+            .collect();
         Arc::new(
             octos_llm::FallbackProvider::new(
-                octos_llm::NamedProvider::new(primary_label, Arc::new(primary_provider)),
+                octos_llm::NamedProvider::new(
+                    primary_label,
+                    Arc::new(primary_provider.with_overload_retries(2)),
+                ),
                 backups,
             )
             .with_on_failover(|ev| {

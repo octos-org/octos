@@ -104,21 +104,40 @@ impl HarnessTurnBackend {
         if let Some(ref p) = self.provider_override {
             return Ok(p.clone());
         }
-        let primary = build_named_provider(req.llm_route.as_ref(), req.model.as_deref())?;
-        let backups: Vec<NamedProvider> = req
+        let (primary_label, primary_http) =
+            build_http_provider(req.llm_route.as_ref(), req.model.as_deref())?;
+        let raw_backups: Vec<(String, HttpProvider)> = req
             .fallback_routes
             .iter()
-            .filter_map(|route| match build_named_provider(Some(route), None) {
-                Ok(named) => Some(named),
+            .filter_map(|route| match build_http_provider(Some(route), None) {
+                Ok(pair) => Some(pair),
                 Err(err) => {
                     tracing::debug!(route = %route.config.label, %err, "skipping incomplete fallback route");
                     None
                 }
             })
             .collect();
-        if backups.is_empty() {
-            return Ok(primary.provider);
+        if raw_backups.is_empty() {
+            return Ok(Arc::new(primary_http));
         }
+        // Fail over non-last routes faster on 429/529; keep full overload retries on the final route.
+        let primary = NamedProvider::new(
+            primary_label,
+            Arc::new(primary_http.with_overload_retries(2)),
+        );
+        let backup_count = raw_backups.len();
+        let backups: Vec<NamedProvider> = raw_backups
+            .into_iter()
+            .enumerate()
+            .map(|(idx, (label, http))| {
+                let http = if idx + 1 == backup_count {
+                    http
+                } else {
+                    http.with_overload_retries(2)
+                };
+                NamedProvider::new(label, Arc::new(http))
+            })
+            .collect();
         let fp = FallbackProvider::new(primary, backups).with_on_failover(move |ev| {
             tracing::warn!(
                 from = %ev.from,
@@ -168,10 +187,10 @@ pub fn parse_effort(raw: Option<&str>) -> Option<Effort> {
     }
 }
 
-fn build_named_provider(
+fn build_http_provider(
     route: Option<&LlmRouteSecret>,
     model_override: Option<&str>,
-) -> Result<NamedProvider> {
+) -> Result<(String, HttpProvider)> {
     if let Some(route) = route {
         let (protocol, default_url, env_keys) = parse_protocol(&route.config.provider);
         let base_url = if route.config.base_url.trim().is_empty() {
@@ -191,7 +210,7 @@ fn build_named_provider(
             .or_else(|| resolve_env_key(env_keys));
         let label = format!("{}/{model}", route.config.label);
         let provider = HttpProvider::new(protocol, base_url, api_key, model)?;
-        return Ok(NamedProvider::new(label, Arc::new(provider)));
+        return Ok((label, provider));
     }
 
     // Env fallback when no stored LLM route exists yet.
@@ -218,7 +237,7 @@ fn build_named_provider(
         })?;
     let label = format!("{provider_name}/{model}");
     let provider = HttpProvider::new(protocol, &base_url, api_key, model)?;
-    Ok(NamedProvider::new(label, Arc::new(provider)))
+    Ok((label, provider))
 }
 
 fn resolve_env_key(env_keys: &[&str]) -> Option<String> {

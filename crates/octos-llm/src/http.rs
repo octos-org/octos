@@ -49,6 +49,7 @@ pub struct HttpProvider {
     model: Arc<str>,
     api_key: Option<Arc<str>>,
     official: bool,
+    overload_retries: usize,
     retry_base_delay: Duration,
 }
 
@@ -75,6 +76,7 @@ impl HttpProvider {
                 model: model.into(),
                 api_key: api_key.map(Into::into),
                 official: false,
+                overload_retries: OVERLOAD_MAX_RETRIES,
                 retry_base_delay: Duration::from_secs(1),
             });
         }
@@ -128,8 +130,15 @@ impl HttpProvider {
             model: model.into(),
             api_key: api_key.map(Into::into),
             official,
+            overload_retries: OVERLOAD_MAX_RETRIES,
             retry_base_delay: Duration::from_secs(1),
         })
+    }
+
+    /// Override the maximum number of retries on HTTP 429/529 overload responses (default: 7).
+    pub fn with_overload_retries(mut self, retries: usize) -> Self {
+        self.overload_retries = retries;
+        self
     }
 
     #[cfg(test)]
@@ -257,7 +266,7 @@ impl HttpProvider {
                     Ok(()) => return,
                     Err(error) => error,
                 };
-                if !error.is_retryable() || n >= max_retries_for(&error) {
+                if !error.is_retryable() || n >= max_retries_for(&error, self.overload_retries) {
                     let _ = tx.send(Err(error)).await;
                     return;
                 }
@@ -297,7 +306,7 @@ impl HttpProvider {
                 Ok(()) => return,
                 Err(attempt_err) => attempt_err,
             };
-            if !error.is_retryable() || n >= max_retries_for(&error) {
+            if !error.is_retryable() || n >= max_retries_for(&error, self.overload_retries) {
                 let _ = tx.send(Err(error)).await;
                 return;
             }
@@ -346,9 +355,9 @@ fn is_overload(error: &Error) -> bool {
     )
 }
 
-fn max_retries_for(error: &Error) -> usize {
+fn max_retries_for(error: &Error, overload_retries: usize) -> usize {
     if is_overload(error) {
-        OVERLOAD_MAX_RETRIES
+        overload_retries
     } else {
         TRANSIENT_MAX_RETRIES
     }
@@ -442,34 +451,49 @@ mod tests {
         assert_eq!(parse_retry_after(&h), Some(Duration::from_secs(30)));
 
         assert_eq!(
-            max_retries_for(&Error::Http {
-                status: 429,
-                message: "rate limited".into()
-            }),
+            max_retries_for(
+                &Error::Http {
+                    status: 429,
+                    message: "rate limited".into()
+                },
+                OVERLOAD_MAX_RETRIES,
+            ),
             7
         );
         assert_eq!(
-            max_retries_for(&Error::Http {
-                status: 529,
-                message: "overloaded".into()
-            }),
-            7
+            max_retries_for(
+                &Error::Http {
+                    status: 529,
+                    message: "overloaded".into()
+                },
+                2,
+            ),
+            2
         );
         assert_eq!(
-            max_retries_for(&Error::Http {
-                status: 500,
-                message: "internal".into()
-            }),
+            max_retries_for(
+                &Error::Http {
+                    status: 500,
+                    message: "internal".into()
+                },
+                OVERLOAD_MAX_RETRIES,
+            ),
             3
         );
         assert_eq!(
-            max_retries_for(&Error::Http {
-                status: 499,
-                message: "closed".into()
-            }),
+            max_retries_for(
+                &Error::Http {
+                    status: 499,
+                    message: "closed".into()
+                },
+                OVERLOAD_MAX_RETRIES,
+            ),
             3
         );
-        assert_eq!(max_retries_for(&Error::Interrupted("eof".into())), 3);
+        assert_eq!(
+            max_retries_for(&Error::Interrupted("eof".into()), OVERLOAD_MAX_RETRIES),
+            3
+        );
     }
 
     async fn spawn_mock_http_server(
@@ -569,5 +593,54 @@ mod tests {
             events_403.last(),
             Some(Err(Error::Http { status: 403, .. }))
         ));
+    }
+
+    #[tokio::test]
+    async fn with_overload_retries_fails_over_primary_fast_into_backup() {
+        let overload_body = r#"{"type":"error","error":{"type":"overloaded"}}"#;
+        let overload = format!(
+            "HTTP/1.1 529 Overloaded\r\nRetry-After: 0\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            overload_body.len(),
+            overload_body
+        );
+        let sse_body = concat!(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"from-backup\"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: [DONE]\n\n"
+        );
+        let ok_resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            sse_body.len(),
+            sse_body
+        );
+
+        // Primary returns 529 on all 3 attempts (1 initial + 2 retries), then FallbackProvider switches.
+        let (primary_url, primary_hits, primary_srv) =
+            spawn_mock_http_server(vec![overload; 3]).await;
+        let (backup_url, backup_hits, backup_srv) = spawn_mock_http_server(vec![ok_resp]).await;
+
+        let primary = HttpProvider::new(Protocol::OpenAi, &primary_url, None, "primary-model")
+            .unwrap()
+            .with_overload_retries(2)
+            .with_retry_base_delay(Duration::from_millis(1));
+        let backup = HttpProvider::new(Protocol::OpenAi, &backup_url, None, "backup-model")
+            .unwrap()
+            .with_retry_base_delay(Duration::from_millis(1));
+
+        let fallback = crate::FallbackProvider::new(
+            crate::NamedProvider::new("primary", Arc::new(primary)),
+            vec![crate::NamedProvider::new("backup", Arc::new(backup))],
+        );
+
+        let events: Vec<_> = fallback.stream(sample_request()).collect().await;
+        primary_srv.await.unwrap();
+        backup_srv.await.unwrap();
+
+        assert_eq!(primary_hits.load(Ordering::SeqCst), 3);
+        assert_eq!(backup_hits.load(Ordering::SeqCst), 1);
+        assert!(events.iter().any(|e| matches!(
+            e,
+            Ok(Event::TextDelta(text)) if text == "from-backup"
+        )));
     }
 }
