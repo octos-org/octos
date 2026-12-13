@@ -410,7 +410,8 @@ impl octos_kernel::Hook for Policy<'_> {
     async fn before_request(&self, history: &mut Vec<Message>, options: &mut Options) {
         let (budget, task) = {
             let state = &mut *self.state.lock().unwrap();
-            let reserved = self.fixed + state.model.max_output_tokens as usize;
+            let output_reserve = (state.model.max_output_tokens as usize).min(16_384);
+            let reserved = self.fixed + output_reserve;
             state.budget = self.config.context_window.saturating_sub(reserved).max(768);
             (state.budget, state.task)
         };
@@ -499,12 +500,16 @@ impl octos_kernel::Hook for Policy<'_> {
     /// A reply cut off before it said anything usable gets one more try, with
     /// more room and no reasoning.
     fn on_reply(&self, reason: StopReason, calls: &[ToolCall]) -> Recover {
+        let state = &mut *self.state.lock().unwrap();
         if reason != StopReason::MaxTokens
             || !(calls.is_empty() || calls.iter().any(|c| c.invalid_arguments))
         {
+            if state.recovered_tokens {
+                state.recovered_tokens = false;
+                state.model = self.config.model.clone();
+            }
             return Recover::No;
         }
-        let state = &mut *self.state.lock().unwrap();
         let said = |how, model: &Options| {
             self.host.event(TurnEvent::Truncated {
                 how,
@@ -759,5 +764,185 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(res3.text, "First, no tool is needed: final answer.");
+    }
+
+    #[tokio::test]
+    async fn large_max_output_tokens_does_not_halve_compaction_budget() {
+        struct RecordHook(Mutex<Vec<TurnEvent>>);
+        impl Hook for RecordHook {
+            fn event(&self, event: TurnEvent) {
+                self.0.lock().unwrap().push(event);
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let cancel = CancellationToken::new();
+
+        // Build ~80K estimated tokens of prior conversation (10 messages * ~8K tokens each).
+        let chunk = "a".repeat(24_000);
+        let history: Vec<Message> = (0..10)
+            .map(|i| {
+                Message::text(
+                    if i % 2 == 0 {
+                        octos_llm::Role::User
+                    } else {
+                        octos_llm::Role::Assistant
+                    },
+                    chunk.clone(),
+                )
+            })
+            .collect();
+        let estimated = context::estimate(&history);
+        assert!(
+            (79_000..=82_000).contains(&estimated),
+            "expected ~80K tokens, got {estimated}"
+        );
+
+        let provider = Arc::new(Scripted(std::sync::Mutex::new(VecDeque::from([vec![
+            Block::Text {
+                text: "done".into(),
+            },
+        ]]))));
+        let config = AgentConfig {
+            context_window: 131_072,
+            model: Options {
+                max_output_tokens: 65_536,
+                ..Options::default()
+            },
+            compaction: Compaction::Trim,
+            ..AgentConfig::default()
+        };
+
+        let hook = RecordHook(Mutex::new(Vec::new()));
+        let mut session = Session::new(dir.path()).unwrap().with_history(history);
+        let before_len = session.history().len();
+        let res = Agent::new(provider, config)
+            .turn(&mut session, "short follow-up", &hook, &cancel)
+            .await
+            .unwrap();
+        assert_eq!(res.text, "done");
+
+        let events = hook.0.lock().unwrap();
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e, TurnEvent::Compacted { .. })),
+            "80K conversation inside 131K window with 65K max_output_tokens must not prematurely compact"
+        );
+        // Prior 10 + user prompt + assistant answer = 12 (none dropped).
+        assert_eq!(session.history().len(), before_len + 2);
+    }
+
+    #[tokio::test]
+    async fn max_tokens_recovery_resets_after_normal_reply_and_stops_on_consecutive_truncation() {
+        struct ReplyScript {
+            replies: Mutex<VecDeque<(StopReason, Vec<Block>)>>,
+            seen_options: Mutex<Vec<Options>>,
+        }
+
+        impl LlmProvider for ReplyScript {
+            fn stream(
+                &self,
+                request: Request,
+            ) -> futures::stream::BoxStream<'static, Result<Event, octos_llm::Error>> {
+                self.seen_options.lock().unwrap().push(request.options);
+                let (reason, blocks) = self.replies.lock().unwrap().pop_front().unwrap();
+                Box::pin(futures::stream::iter(vec![Ok(Event::Done {
+                    reason,
+                    blocks,
+                })]))
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.txt"), "alpha").unwrap();
+        std::fs::write(dir.path().join("b.txt"), "beta").unwrap();
+        let cancel = CancellationToken::new();
+
+        // (a) Iter 1 hits MaxTokens -> retries with Effort::Off -> succeeds with tool call ->
+        //     Iter 2 restores original Effort::High -> succeeds with tool call ->
+        //     Iter 3 hits MaxTokens again -> allowed 1 retry with Effort::Off -> final answer.
+        let read_a = ToolCall {
+            id: "c1".into(),
+            name: "read_file".into(),
+            arguments: serde_json::json!({"path": "a.txt"}),
+            signature: None,
+            invalid_arguments: false,
+        };
+        let read_b = ToolCall {
+            id: "c2".into(),
+            name: "read_file".into(),
+            arguments: serde_json::json!({"path": "b.txt"}),
+            signature: None,
+            invalid_arguments: false,
+        };
+        let script = Arc::new(ReplyScript {
+            replies: Mutex::new(VecDeque::from([
+                (StopReason::MaxTokens, vec![]),
+                (StopReason::ToolUse, vec![Block::ToolCall(read_a)]),
+                (StopReason::ToolUse, vec![Block::ToolCall(read_b)]),
+                (StopReason::MaxTokens, vec![]),
+                (
+                    StopReason::EndTurn,
+                    vec![Block::Text {
+                        text: "recovered twice".into(),
+                    }],
+                ),
+            ])),
+            seen_options: Mutex::new(Vec::new()),
+        });
+
+        let config = AgentConfig {
+            context_window: 131_072,
+            model: Options {
+                effort: Some(Effort::High),
+                max_output_tokens: 8192,
+                ..Options::default()
+            },
+            ..AgentConfig::default()
+        };
+
+        let mut session = Session::new(dir.path()).unwrap();
+        let res = Agent::new(script.clone(), config.clone())
+            .turn(&mut session, "read files", &(), &cancel)
+            .await
+            .unwrap();
+        assert_eq!(res.text, "recovered twice");
+
+        {
+            let seen = script.seen_options.lock().unwrap();
+            assert_eq!(seen.len(), 5);
+            // Call 0 (iter 1 initial): High, 8192
+            assert_eq!(seen[0].effort, Some(Effort::High));
+            assert_eq!(seen[0].max_output_tokens, 8192);
+            // Call 1 (iter 1 retry): Off, 16384
+            assert_eq!(seen[1].effort, Some(Effort::Off));
+            assert_eq!(seen[1].max_output_tokens, 16384);
+            // Call 2 (iter 2 after normal reply): restored to High, 8192
+            assert_eq!(seen[2].effort, Some(Effort::High));
+            assert_eq!(seen[2].max_output_tokens, 8192);
+            // Call 3 (iter 3 initial): still High, 8192
+            assert_eq!(seen[3].effort, Some(Effort::High));
+            assert_eq!(seen[3].max_output_tokens, 8192);
+            // Call 4 (iter 3 retry): Off, 16384
+            assert_eq!(seen[4].effort, Some(Effort::Off));
+            assert_eq!(seen[4].max_output_tokens, 16384);
+        }
+
+        // (b) Consecutive MaxTokens within the same iteration fails immediately with output_truncated.
+        let consecutive = Arc::new(ReplyScript {
+            replies: Mutex::new(VecDeque::from([
+                (StopReason::MaxTokens, vec![]),
+                (StopReason::MaxTokens, vec![]),
+            ])),
+            seen_options: Mutex::new(Vec::new()),
+        });
+        let mut session2 = Session::new(dir.path()).unwrap();
+        let err = Agent::new(consecutive.clone(), config)
+            .turn(&mut session2, "still too long", &(), &cancel)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, "output_truncated");
+        assert_eq!(consecutive.seen_options.lock().unwrap().len(), 2);
     }
 }

@@ -76,7 +76,16 @@ pub(crate) fn request(protocol: Protocol, model: &str, input: &Request, official
                 body["system"] = json!([{"type":"text","text":input.system,"cache_control":{"type":"ephemeral"}}]);
             }
             let thinking = options.effort.filter(|e| *e != Effort::Off);
-            if official
+            let is_qwen4 = model.to_ascii_lowercase().starts_with("qwen4");
+            if is_qwen4 && let Some(effort) = thinking {
+                body["thinking"] = json!({"type":"adaptive"});
+                body["output_config"] = json!({"effort":match effort {
+                    Effort::Low => "low",
+                    Effort::Medium | Effort::High => "high",
+                    Effort::Max => "xhigh",
+                    Effort::Off => unreachable!(),
+                }});
+            } else if official
                 && (model.starts_with("claude-opus-4-6")
                     || model.starts_with("claude-sonnet-4-6")
                     || model.starts_with("claude-opus-4-7")
@@ -708,7 +717,12 @@ mod tests {
             let body = request(Protocol::OpenAi, "Qwen4-35B-A3B", &input, false);
             assert_eq!(body["reasoning_effort"], wire);
             assert_eq!(body["temperature"], 0.37);
-            let body = request(Protocol::Anthropic, "Qwen4-35B-A3B", &input, false);
+            let body = request(
+                Protocol::Anthropic,
+                "custom-compatible-model",
+                &input,
+                false,
+            );
             assert_eq!(body["temperature"], 0.37);
             assert_eq!(body["top_p"], 0.8);
             assert_eq!(body["top_k"], 24);
@@ -718,6 +732,45 @@ mod tests {
                 assert!(
                     (1024..=3072).contains(&body["thinking"]["budget_tokens"].as_u64().unwrap())
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn anthropic_qwen4_encodes_adaptive_thinking_and_output_config_effort() {
+        let mut input = Request {
+            system: "system".into(),
+            messages: vec![Message::text(Role::User, "task")],
+            tools: Vec::new(),
+            options: crate::Options {
+                max_output_tokens: 4096,
+                temperature: Some(0.37),
+                top_p: Some(0.8),
+                top_k: Some(24),
+                effort: None,
+            },
+        };
+        for (effort, expected_effort) in [
+            (Effort::Off, None),
+            (Effort::Low, Some("low")),
+            (Effort::Medium, Some("high")),
+            (Effort::High, Some("high")),
+            (Effort::Max, Some("xhigh")),
+        ] {
+            input.options.effort = Some(effort);
+            let body = request(Protocol::Anthropic, "qwen4-35b-a3b", &input, false);
+            assert_eq!(body["temperature"], 0.37);
+            assert_eq!(body["top_p"], 0.8);
+            assert_eq!(body["top_k"], 24);
+            match expected_effort {
+                None => {
+                    assert_eq!(body["thinking"], json!({"type": "disabled"}));
+                    assert!(body.get("output_config").is_none());
+                }
+                Some(level) => {
+                    assert_eq!(body["thinking"], json!({"type": "adaptive"}));
+                    assert_eq!(body["output_config"], json!({"effort": level}));
+                }
             }
         }
     }
