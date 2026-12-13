@@ -133,6 +133,10 @@ pub struct OaspProvider {
     default_class: WorkloadClass,
     default_priority: Option<u8>,
     default_acl: Option<Acl>,
+    default_group_id: Option<String>,
+    shared_ctx_id: Option<String>,
+    default_seed: Option<i64>,
+    temperature_override: Option<f32>,
     continuations: Arc<Mutex<HashMap<PrefixKey, ContinuationAnchor>>>,
     latest_ctx_id: Arc<std::sync::Mutex<Option<String>>>,
 }
@@ -160,6 +164,10 @@ impl OaspProvider {
             default_class: WorkloadClass::Agent,
             default_priority: None,
             default_acl: None,
+            default_group_id: None,
+            shared_ctx_id: None,
+            default_seed: None,
+            temperature_override: None,
             continuations: Arc::new(Mutex::new(HashMap::new())),
             latest_ctx_id: Arc::new(std::sync::Mutex::new(None)),
         }
@@ -188,6 +196,78 @@ impl OaspProvider {
     pub fn with_schedule(mut self, class: WorkloadClass, priority: Option<u8>) -> Self {
         self.default_class = class;
         self.default_priority = priority;
+        self
+    }
+
+    pub fn with_group_id(mut self, group_id: impl Into<String>) -> Self {
+        let gid = group_id.into();
+        self.default_group_id = (!gid.trim().is_empty()).then_some(gid);
+        self
+    }
+
+    pub fn with_shared_ctx_id(mut self, ctx_id: impl Into<String>) -> Self {
+        let cid = ctx_id.into();
+        self.shared_ctx_id = (!cid.trim().is_empty()).then_some(cid);
+        self
+    }
+
+    pub fn with_seed(mut self, seed: i64) -> Self {
+        self.default_seed = Some(seed);
+        self
+    }
+
+    pub fn with_temperature_override(mut self, temperature: f32) -> Self {
+        self.temperature_override = Some(temperature);
+        self
+    }
+
+    /// Apply optional process-level OASP group-racing & scheduling overrides from env vars:
+    /// - `OASP_GROUP_ID`: fallback `group_id` when no in-process `OaspTaskScope` specifies one
+    /// - `OASP_SHARED_CTX_ID`: pre-warmed Turn-1 root `ctx_id` (falls back to full history on `-32010`)
+    /// - `OASP_SEED`: default sampling seed (`i64`) when `sampling_params.seed` is unset
+    /// - `OASP_TEMPERATURE`: sampling temperature override (`f32`)
+    /// - `OASP_SCHEDULE_CLASS`: `control` | `interactive` | `agent` | `batch` | `background`
+    /// - `OASP_PRIORITY`: scheduling priority (`0..=255`)
+    pub fn with_env_overrides(mut self) -> Self {
+        if let Ok(v) = std::env::var("OASP_GROUP_ID") {
+            let trimmed = v.trim();
+            if !trimmed.is_empty() {
+                self.default_group_id = Some(trimmed.to_string());
+            }
+        }
+        if let Ok(v) = std::env::var("OASP_SHARED_CTX_ID") {
+            let trimmed = v.trim();
+            if !trimmed.is_empty() {
+                self.shared_ctx_id = Some(trimmed.to_string());
+            }
+        }
+        if let Ok(v) = std::env::var("OASP_SEED")
+            && let Ok(seed) = v.trim().parse::<i64>()
+        {
+            self.default_seed = Some(seed);
+        }
+        if let Ok(v) = std::env::var("OASP_TEMPERATURE")
+            && let Ok(temp) = v.trim().parse::<f32>()
+            && temp.is_finite()
+            && temp >= 0.0
+        {
+            self.temperature_override = Some(temp);
+        }
+        if let Ok(v) = std::env::var("OASP_SCHEDULE_CLASS") {
+            match v.trim().to_ascii_lowercase().as_str() {
+                "control" => self.default_class = WorkloadClass::Control,
+                "interactive" => self.default_class = WorkloadClass::Interactive,
+                "agent" => self.default_class = WorkloadClass::Agent,
+                "batch" => self.default_class = WorkloadClass::Batch,
+                "background" => self.default_class = WorkloadClass::Background,
+                _ => {}
+            }
+        }
+        if let Ok(v) = std::env::var("OASP_PRIORITY")
+            && let Ok(prio) = v.trim().parse::<u8>()
+        {
+            self.default_priority = Some(prio);
+        }
         self
     }
 
@@ -384,29 +464,40 @@ impl OaspProvider {
 
         let scope = current_oasp_task_scope();
         let scope_root = config.media_scope_root.as_deref();
-        let (ctx_id, delta_items, matched_key) = if let Some((cid, split, key)) = matched_ctx {
-            let start_orig_idx = non_system[split].0;
-            let items = build_oasp_input_items(messages, start_orig_idx, scope_root);
-            tracing::debug!(
-                ctx_id = %cid,
-                delta_messages = non_system.len() - split,
-                total_messages = non_system.len(),
-                "OASP incremental continuation active"
-            );
-            (Some(cid), items, Some(key))
-        } else if allow_continuation
-            && let Some(scoped_ctx) = scope.as_ref().and_then(|s| s.ctx_id.as_ref())
-        {
-            let skip = scope.as_ref().map_or(0, |s| s.skip_prefix_messages);
-            let start_orig_idx = non_system
-                .get(skip)
-                .map_or(messages.len(), |(orig_idx, _)| *orig_idx);
-            let items = build_oasp_input_items(messages, start_orig_idx, scope_root);
-            (Some(scoped_ctx.clone()), items, None)
-        } else {
-            let items = build_oasp_input_items(messages, 0, scope_root);
-            (None, items, None)
-        };
+        let (ctx_id, delta_items, matched_key, effective_instructions) =
+            if let Some((cid, split, key)) = matched_ctx {
+                let start_orig_idx = non_system[split].0;
+                let items = build_oasp_input_items(messages, start_orig_idx, scope_root);
+                tracing::debug!(
+                    ctx_id = %cid,
+                    delta_messages = non_system.len() - split,
+                    total_messages = non_system.len(),
+                    "OASP incremental continuation active"
+                );
+                (Some(cid), items, Some(key), instructions)
+            } else if allow_continuation
+                && let Some(scoped_ctx) = scope.as_ref().and_then(|s| s.ctx_id.as_ref())
+            {
+                let skip = scope.as_ref().map_or(0, |s| s.skip_prefix_messages);
+                let start_orig_idx = non_system
+                    .get(skip)
+                    .map_or(messages.len(), |(orig_idx, _)| *orig_idx);
+                let items = build_oasp_input_items(messages, start_orig_idx, scope_root);
+                (Some(scoped_ctx.clone()), items, None, instructions)
+            } else if allow_continuation
+                && let Some(ref shared_cid) = self.shared_ctx_id
+            {
+                let items = build_oasp_input_items(messages, 0, scope_root);
+                tracing::debug!(
+                    shared_ctx_id = %shared_cid,
+                    delta_messages = items.len(),
+                    "OASP chaining Turn 1 off shared_ctx_id"
+                );
+                (Some(shared_cid.clone()), items, None, None)
+            } else {
+                let items = build_oasp_input_items(messages, 0, scope_root);
+                (None, items, None, instructions)
+            };
 
         let schedule = session::resolve_schedule(
             config.schedule.as_ref(),
@@ -428,7 +519,7 @@ impl OaspProvider {
 
         let generation = GenerationParams {
             max_output_tokens: config.max_tokens,
-            temperature: config.temperature,
+            temperature: self.temperature_override.or(config.temperature),
             top_p: config
                 .sampling_params
                 .as_ref()
@@ -439,7 +530,8 @@ impl OaspProvider {
                 .sampling_params
                 .as_ref()
                 .and_then(|s| s.get("seed"))
-                .and_then(Value::as_i64),
+                .and_then(Value::as_i64)
+                .or(self.default_seed),
             stop: (!config.stop_sequences.is_empty()).then(|| config.stop_sequences.clone()),
             reasoning_effort: config.reasoning_effort.map(map_effort),
             tools: (!wire_tools.is_empty()).then_some(wire_tools),
@@ -452,9 +544,12 @@ impl OaspProvider {
             modality: Some(oasp_sdk::Modality::Llm),
             model: Some(self.model.clone()),
             ctx_id,
-            instructions,
+            instructions: effective_instructions,
             delta: Some(Value::Array(delta_items)),
-            group_id: scope.as_ref().and_then(|s| s.group_id.clone()),
+            group_id: scope
+                .as_ref()
+                .and_then(|s| s.group_id.clone())
+                .or_else(|| self.default_group_id.clone()),
             schedule: Some(schedule),
             cache: Some(CachePolicy {
                 read: Some(cache_write),
@@ -882,6 +977,10 @@ fn log_completed_telemetry(model: &str, task_id: &str, ev: &TaskEvent) {
 fn classify_terminal_error_kind(done: &TaskEvent, msg: &str) -> LlmErrorKind {
     if done.event_type == "task.deadline_missed" {
         LlmErrorKind::Timeout
+    } else if done.event_type == "task.cancelled" {
+        LlmErrorKind::Provider {
+            code: Some("task_cancelled".to_string()),
+        }
     } else if done.is_context_length_exceeded()
         || done.code == Some(OASP_CODE_CONTEXT_WINDOW_EXCEEDED)
         || LlmError::is_context_overflow_message(msg)
@@ -1447,4 +1546,154 @@ fn media_turn_item(media: &mut Vec<Value>, notes: &mut Vec<String>) -> Value {
         "text": std::mem::take(notes).join("\n"),
     }));
     json!({"role": "user", "content": parts})
+}
+
+#[cfg(test)]
+mod group_override_tests {
+    use super::*;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    #[tokio::test]
+    async fn oasp_provider_propagates_group_shared_ctx_seed_and_non_retriable_cancel() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("oasp_group_overrides.sock");
+        let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+        let captured_submits: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let submits_bg = Arc::clone(&captured_submits);
+
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (r, mut w) = stream.into_split();
+            let mut lines = BufReader::new(r).lines();
+            let mut turn = 0usize;
+            while let Ok(Some(line)) = lines.next_line().await {
+                let req: Value = serde_json::from_str(&line).unwrap();
+                let id = req.get("id").cloned().unwrap_or(Value::Null);
+                match req["method"].as_str().unwrap_or("") {
+                    "oasp/hello" => {
+                        let resp = json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "protocol": "oasp/1.0-draft",
+                                "engine_epoch_id": "ep_group_override",
+                                "principal_id": "unix:test",
+                                "accepted_profiles": ["oasp.core.v1", "oasp.group.v1"],
+                                "limits": {
+                                    "replay_capacity_events": 128,
+                                    "replay_ttl_ms": 300000,
+                                    "idempotency_ttl_ms": 900000,
+                                    "max_class": "interactive",
+                                    "max_priority": 255
+                                },
+                                "models": [{"id": "glm-5.3", "modality": "llm", "context_window": 92800}]
+                            }
+                        });
+                        w.write_all(format!("{resp}\n").as_bytes()).await.unwrap();
+                    }
+                    "task.submit" => {
+                        turn += 1;
+                        submits_bg.lock().await.push(req["params"].clone());
+                        if turn == 3 {
+                            let err = json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "error": {"code": -32014, "message": "group 'grp_race_1' is closed"}
+                            });
+                            w.write_all(format!("{err}\n").as_bytes()).await.unwrap();
+                            continue;
+                        }
+                        let tid = format!("tsk_ov_{turn}");
+                        let out_ctx = format!("ctx_ov_{turn}");
+                        let ack = json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "task_id": tid,
+                                "state": "queued",
+                                "deduplicated": false,
+                                "effective_schedule": {
+                                    "class": "interactive",
+                                    "priority": 210,
+                                    "preemptible": false,
+                                    "clamped": false
+                                }
+                            }
+                        });
+                        w.write_all(format!("{ack}\n").as_bytes()).await.unwrap();
+                        let done = json!({
+                            "jsonrpc": "2.0",
+                            "method": "task/event",
+                            "params": {
+                                "task_id": tid,
+                                "seq": 1,
+                                "type": "task.completed",
+                                "status": "completed",
+                                "output_ctx_id": out_ctx,
+                                "output": [{
+                                    "type": "message",
+                                    "role": "assistant",
+                                    "content": [{"type": "output_text", "text": format!("reply {turn}")}]
+                                }]
+                            }
+                        });
+                        w.write_all(format!("{done}\n").as_bytes()).await.unwrap();
+                    }
+                    _ => {}
+                }
+            }
+        });
+
+        let endpoint =
+            OaspEndpoint::parse(&format!("unix://{}", sock.display()), None).unwrap();
+        let provider = OaspProvider::new(endpoint, "glm-5.3")
+            .with_group_id("grp_race_1")
+            .with_shared_ctx_id("ctx_shared_root")
+            .with_seed(777)
+            .with_temperature_override(0.65)
+            .with_schedule(WorkloadClass::Interactive, Some(210));
+
+        let mut messages = vec![
+            Message::system("system instructions already in shared_ctx"),
+            Message::user("solve benchmark"),
+        ];
+
+        let r1 = provider
+            .chat(&messages, &[], &ChatConfig::default())
+            .await
+            .unwrap();
+        assert_eq!(r1.content.as_deref(), Some("reply 1"));
+
+        messages.push(Message::assistant("reply 1"));
+        messages.push(Message::user("follow up"));
+        let r2 = provider
+            .chat(&messages, &[], &ChatConfig::default())
+            .await
+            .unwrap();
+        assert_eq!(r2.content.as_deref(), Some("reply 2"));
+
+        messages.push(Message::assistant("reply 2"));
+        messages.push(Message::user("late turn"));
+        let err = provider
+            .chat(&messages, &[], &ChatConfig::default())
+            .await
+            .unwrap_err();
+        let llm_err = err.downcast_ref::<LlmError>().expect("LlmError");
+        assert!(matches!(llm_err.kind, LlmErrorKind::InvalidRequest { .. }));
+
+        let submits = captured_submits.lock().await;
+        assert_eq!(submits.len(), 3);
+        assert_eq!(submits[0]["group_id"], "grp_race_1");
+        assert_eq!(submits[0]["ctx_id"], "ctx_shared_root");
+        assert!(submits[0].get("instructions").is_none());
+        assert_eq!(submits[0]["generation"]["seed"], 777);
+        assert!((submits[0]["generation"]["temperature"].as_f64().unwrap() - 0.65).abs() < 1e-4);
+        assert_eq!(submits[0]["schedule"]["class"], "interactive");
+        assert_eq!(submits[0]["schedule"]["priority"], 210);
+
+        assert_eq!(submits[1]["group_id"], "grp_race_1");
+        assert_eq!(submits[1]["ctx_id"], "ctx_ov_1");
+
+        server.abort();
+    }
 }
