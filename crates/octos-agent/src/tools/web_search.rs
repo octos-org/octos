@@ -247,6 +247,9 @@ struct Input {
     /// `auto` (default), `news`, `general`, `science`, `it` or `social`.
     #[serde(default)]
     category: Option<String>,
+    /// What the search is for, written by the model. Sent to Keenable only.
+    #[serde(default)]
+    objective: Option<String>,
 }
 
 /// Parsed free-tier controls.
@@ -648,6 +651,10 @@ impl Tool for WebSearchTool {
                         "type": "string",
                         "enum": ["auto", "news", "general", "science", "it", "social"],
                         "description": "Metasearch engines to use: news (GDELT, Hacker News, Mastodon), general (DuckDuckGo, Bing, Brave and Google results pages, Wikipedia, Wikidata), science (arXiv, OpenAlex), it (Hacker News, GitHub, Stack Exchange), social (Mastodon). auto (default) = news when since <= 31 days or the query mentions news/latest/today, else general."
+                    },
+                    "objective": {
+                        "type": "string",
+                        "description": "Optional. One to three sentences on what the search is for, which some search providers use to rank results: facts or names a useful page would state (never guess), context the query leaves out, and sources to prefer or avoid. At most 1,000 characters."
                     }
                 },
                 "required": ["query"]
@@ -760,7 +767,7 @@ impl Tool for WebSearchTool {
             .filter(|key| !key.trim().is_empty())
             .filter(|_| !octos_research::serp::is_bare_url_query(&input.query))
         {
-            let result = self.keenable_search(&input.query, count, &api_key).await;
+            let result = self.keenable_search(&input, count, &api_key).await;
             if let Some(ok) = accept_or_log_keyed("keenable", &input.query, result, true, true) {
                 return ok;
             }
@@ -1222,17 +1229,17 @@ impl WebSearchTool {
 
     // --- Keenable ---
 
-    async fn keenable_search(&self, query: &str, count: u8, api_key: &str) -> Result<ToolResult> {
+    async fn keenable_search(&self, input: &Input, count: u8, api_key: &str) -> Result<ToolResult> {
+        let query = input.query.as_str();
         let response = self
             .client
             .post("https://api.keenable.ai/v1/search")
             .header("X-API-Key", api_key)
-            .json(&serde_json::json!({
-                "query": query,
-                "max_results": count.min(20),
-                // Keenable snippets default to ~2 KB; the output keeps 300 bytes.
-                "snippet_max_length": 300,
-            }))
+            .json(&keenable_request_body(
+                query,
+                count,
+                input.objective.as_deref(),
+            ))
             .send()
             .await
             .wrap_err("failed to call Keenable Search API")?;
@@ -1684,6 +1691,22 @@ struct KeenableResult {
     snippet: String,
 }
 
+/// The Keenable request body; `objective` is trimmed, capped at 1,000 characters, left out when blank.
+fn keenable_request_body(query: &str, count: u8, objective: Option<&str>) -> serde_json::Value {
+    // Keenable snippets default to ~2 KB; the output keeps 300 bytes.
+    let mut body = serde_json::json!({"query": query, "max_results": count.min(20), "snippet_max_length": 300});
+    let objective: String = objective
+        .unwrap_or_default()
+        .trim()
+        .chars()
+        .take(1000)
+        .collect();
+    if !objective.is_empty() {
+        body["objective"] = objective.into();
+    }
+    body
+}
+
 /// Error text for a non-2xx Keenable answer: the status and the error `code` only. The body
 /// text of a 401 mentions per-IP rate limits, which `is_quota_or_rate_limit_error` would read
 /// as quota, so a bad or missing key must not carry it.
@@ -1770,3 +1793,7 @@ fn format_keenable_results(query: &str, response: KeenableResponse) -> ToolResul
             }),
     )
 }
+
+#[cfg(test)]
+#[path = "web_search_objective_tests.rs"]
+mod objective_tests;
