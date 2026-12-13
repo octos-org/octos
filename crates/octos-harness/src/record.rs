@@ -2,9 +2,10 @@
 //! so that a run stopped from outside still leaves what it did so far: the
 //! replies that were complete, and the tool calls and results. Of a reply
 //! still arriving when the run stops, nothing is written.
+//! Every line has `ms`, the milliseconds since the record was opened.
 //! Off unless `OCTOS_RECORD` names the file.
 
-use std::{fs::File, io::Write, sync::Mutex};
+use std::{fs::File, io::Write, sync::Mutex, time::Instant};
 
 use serde_json::json;
 
@@ -19,6 +20,7 @@ pub struct Record {
 struct Open {
     /// None once a write has failed: the record ends there, and says so.
     file: Option<File>,
+    opened: Instant,
     text: String,
     reasoning: String,
 }
@@ -32,6 +34,7 @@ impl Record {
         };
         let open = Open {
             file: Some(File::options().create(true).append(true).open(path)?),
+            opened: Instant::now(),
             text: String::new(),
             reasoning: String::new(),
         };
@@ -58,17 +61,17 @@ impl Record {
                         "text": std::mem::take(&mut open.text),
                         "reasoning": std::mem::take(&mut open.reasoning),
                     });
-                    open.line(&said.to_string());
+                    open.line(said);
                 }
-                let line = serde_json::to_string(event).expect("an event is plain data");
-                open.line(&line);
+                open.line(serde_json::to_value(event).expect("an event is plain data"));
             }
         }
     }
 }
 
 impl Open {
-    fn line(&mut self, line: &str) {
+    fn line(&mut self, mut line: serde_json::Value) {
+        line["ms"] = json!(self.opened.elapsed().as_millis() as u64);
         let Some(file) = &mut self.file else { return };
         if let Err(error) = writeln!(file, "{line}") {
             eprintln!("OCTOS_RECORD: the record ends here, a write failed: {error}");
