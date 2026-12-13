@@ -1,13 +1,45 @@
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
 
 use futures::{StreamExt, stream::BoxStream};
-use reqwest::{Client, Url, redirect};
+use reqwest::{
+    Client, Url,
+    header::{HeaderMap, RETRY_AFTER},
+    redirect,
+};
 use serde_json::Value;
 use sse_stream::SseStream;
 use tokio::{sync::mpsc, time::sleep};
 use tokio_stream::wrappers::ReceiverStream;
 
 use crate::{Error, Event, LlmProvider, Protocol, Request, wire};
+
+const MAX_RETRY_AFTER_SECS: f64 = 30.0;
+const MAX_RETRY_AFTER: Duration = Duration::from_secs(30);
+const OVERLOAD_MAX_RETRIES: usize = 7;
+const TRANSIENT_MAX_RETRIES: usize = 3;
+const OVERLOAD_MAX_BACKOFF_FACTOR: u32 = 20;
+
+static JITTER_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+struct AttemptError {
+    error: Error,
+    retry_after: Option<Duration>,
+}
+
+impl From<Error> for AttemptError {
+    fn from(error: Error) -> Self {
+        Self {
+            error,
+            retry_after: None,
+        }
+    }
+}
 
 #[derive(Clone)]
 pub struct HttpProvider {
@@ -17,6 +49,7 @@ pub struct HttpProvider {
     model: Arc<str>,
     api_key: Option<Arc<str>>,
     official: bool,
+    retry_base_delay: Duration,
 }
 
 impl HttpProvider {
@@ -42,6 +75,7 @@ impl HttpProvider {
                 model: model.into(),
                 api_key: api_key.map(Into::into),
                 official: false,
+                retry_base_delay: Duration::from_secs(1),
             });
         }
         let mut endpoint = Url::parse(base_url).map_err(|err| Error::Protocol(err.to_string()))?;
@@ -94,14 +128,21 @@ impl HttpProvider {
             model: model.into(),
             api_key: api_key.map(Into::into),
             official,
+            retry_base_delay: Duration::from_secs(1),
         })
+    }
+
+    #[cfg(test)]
+    fn with_retry_base_delay(mut self, delay: Duration) -> Self {
+        self.retry_base_delay = delay;
+        self
     }
 
     async fn attempt(
         &self,
         body: &Value,
         tx: &mpsc::Sender<Result<Event, Error>>,
-    ) -> Result<(), Error> {
+    ) -> Result<(), AttemptError> {
         let mut request = self.client.post(self.endpoint.clone()).json(body);
         request = match self.protocol {
             Protocol::OpenAi => {
@@ -131,6 +172,7 @@ impl HttpProvider {
         let mut response = request.send().await.map_err(http_error)?;
         let status = response.status();
         if !status.is_success() {
+            let retry_after = parse_retry_after(response.headers());
             let mut body = Vec::new();
             while body.len() < 8192 {
                 let Some(chunk) = response.chunk().await.map_err(http_error)? else {
@@ -139,9 +181,12 @@ impl HttpProvider {
                 body.extend_from_slice(&chunk[..chunk.len().min(8192 - body.len())]);
             }
             let message = String::from_utf8_lossy(&body);
-            return Err(Error::Http {
-                status: status.as_u16(),
-                message: self.redact(&message),
+            return Err(AttemptError {
+                error: Error::Http {
+                    status: status.as_u16(),
+                    message: self.redact(&message),
+                },
+                retry_after,
             });
         }
 
@@ -197,7 +242,8 @@ impl HttpProvider {
 
     async fn run(&self, request: Request, tx: &mpsc::Sender<Result<Event, Error>>) {
         if self.protocol == Protocol::Oasp {
-            for n in 0..4 {
+            let mut n = 0usize;
+            loop {
                 let result = crate::oasp::run_ws_attempt(
                     &self.endpoint,
                     self.api_key.as_deref(),
@@ -211,24 +257,33 @@ impl HttpProvider {
                     Ok(()) => return,
                     Err(error) => error,
                 };
-                if n == 3 || !error.is_retryable() {
+                if !error.is_retryable() || n >= max_retries_for(&error) {
                     let _ = tx.send(Err(error)).await;
                     return;
                 }
                 if tx.send(Ok(Event::Reset)).await.is_err() {
                     return;
                 }
-                sleep(Duration::from_secs(1 << n)).await;
+                let delay = retry_delay(&error, n, None, self.retry_base_delay);
+                tokio::select! {
+                    _ = tx.closed() => return,
+                    _ = sleep(delay) => {}
+                }
+                n += 1;
             }
-            return;
         }
         let mut body = wire::request(self.protocol, &self.model, &request, self.official);
-        for n in 0..4 {
+        let mut n = 0usize;
+        loop {
             let mut result = self.attempt(&body, tx).await;
             if body["reasoning_effort"] == "medium"
-                && let Err(Error::Http {
-                    status: 400 | 422,
-                    message,
+                && let Err(AttemptError {
+                    error:
+                        Error::Http {
+                            status: 400 | 422,
+                            message,
+                        },
+                    ..
                 }) = &result
                 && message.contains("reasoning effort")
                 && message.contains("xhigh")
@@ -238,18 +293,23 @@ impl HttpProvider {
                 body["reasoning_effort"] = Value::from("high");
                 result = self.attempt(&body, tx).await;
             }
-            let error = match result {
+            let AttemptError { error, retry_after } = match result {
                 Ok(()) => return,
-                Err(error) => error,
+                Err(attempt_err) => attempt_err,
             };
-            if n == 3 || !error.is_retryable() {
+            if !error.is_retryable() || n >= max_retries_for(&error) {
                 let _ = tx.send(Err(error)).await;
                 return;
             }
             if tx.send(Ok(Event::Reset)).await.is_err() {
                 return;
             }
-            sleep(Duration::from_secs(1 << n)).await;
+            let delay = retry_delay(&error, n, retry_after, self.retry_base_delay);
+            tokio::select! {
+                _ = tx.closed() => return,
+                _ = sleep(delay) => {}
+            }
+            n += 1;
         }
     }
 }
@@ -273,5 +333,241 @@ fn http_error(error: reqwest::Error) -> Error {
         Error::Protocol(error.without_url().to_string())
     } else {
         Error::Interrupted(error.without_url().to_string())
+    }
+}
+
+fn is_overload(error: &Error) -> bool {
+    matches!(
+        error,
+        Error::Http {
+            status: 429 | 529,
+            ..
+        }
+    )
+}
+
+fn max_retries_for(error: &Error) -> usize {
+    if is_overload(error) {
+        OVERLOAD_MAX_RETRIES
+    } else {
+        TRANSIENT_MAX_RETRIES
+    }
+}
+
+fn parse_retry_after(headers: &HeaderMap) -> Option<Duration> {
+    if let Some(raw) = headers.get("retry-after-ms").and_then(|v| v.to_str().ok())
+        && let Ok(ms) = raw.trim().parse::<f64>()
+        && ms.is_finite()
+        && ms >= 0.0
+    {
+        return Some(Duration::from_secs_f64(
+            (ms / 1000.0).min(MAX_RETRY_AFTER_SECS),
+        ));
+    }
+    let raw = headers.get(RETRY_AFTER)?.to_str().ok()?;
+    let secs = raw.trim().parse::<f64>().ok()?;
+    if !secs.is_finite() || secs < 0.0 {
+        return None;
+    }
+    Some(Duration::from_secs_f64(secs.min(MAX_RETRY_AFTER_SECS)))
+}
+
+fn jitter_permille() -> u64 {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.subsec_nanos() as u64)
+        .unwrap_or(0);
+    let step = JITTER_COUNTER.fetch_add(1, Ordering::Relaxed);
+    // +0..=25% jitter (0..=250 permille) without external RNG dependencies.
+    nanos.wrapping_add(step.wrapping_mul(131)) % 251
+}
+
+fn retry_delay(
+    error: &Error,
+    attempt: usize,
+    retry_after: Option<Duration>,
+    base_delay: Duration,
+) -> Duration {
+    let factor = if is_overload(error) {
+        (1u32 << attempt.min(5)).min(OVERLOAD_MAX_BACKOFF_FACTOR)
+    } else {
+        1u32 << attempt.min(2)
+    };
+    let base = base_delay.saturating_mul(factor);
+    let jitter_ns = (base.as_nanos() * u128::from(jitter_permille())) / 1000;
+    let jittered = base + Duration::from_nanos(jitter_ns as u64);
+    jittered
+        .max(retry_after.unwrap_or(Duration::ZERO))
+        .min(MAX_RETRY_AFTER)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::AtomicUsize;
+
+    use reqwest::header::{HeaderName, HeaderValue};
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::TcpListener,
+    };
+
+    use super::*;
+    use crate::{Message, Options, Role, StopReason};
+
+    #[test]
+    fn parse_retry_after_and_max_retries_policy() {
+        let mut h = HeaderMap::new();
+        assert_eq!(parse_retry_after(&h), None);
+
+        h.insert(RETRY_AFTER, HeaderValue::from_static("5"));
+        assert_eq!(parse_retry_after(&h), Some(Duration::from_secs(5)));
+
+        h.insert(RETRY_AFTER, HeaderValue::from_static("1.5"));
+        assert_eq!(parse_retry_after(&h), Some(Duration::from_millis(1500)));
+
+        h.insert(RETRY_AFTER, HeaderValue::from_static("120"));
+        assert_eq!(parse_retry_after(&h), Some(Duration::from_secs(30)));
+
+        h.insert(RETRY_AFTER, HeaderValue::from_static("not-a-number"));
+        assert_eq!(parse_retry_after(&h), None);
+
+        h.insert(RETRY_AFTER, HeaderValue::from_static("-3"));
+        assert_eq!(parse_retry_after(&h), None);
+
+        let ms_header = HeaderName::from_static("retry-after-ms");
+        h.insert(ms_header.clone(), HeaderValue::from_static("250"));
+        assert_eq!(parse_retry_after(&h), Some(Duration::from_millis(250)));
+
+        h.insert(ms_header, HeaderValue::from_static("99999"));
+        assert_eq!(parse_retry_after(&h), Some(Duration::from_secs(30)));
+
+        assert_eq!(
+            max_retries_for(&Error::Http {
+                status: 429,
+                message: "rate limited".into()
+            }),
+            7
+        );
+        assert_eq!(
+            max_retries_for(&Error::Http {
+                status: 529,
+                message: "overloaded".into()
+            }),
+            7
+        );
+        assert_eq!(
+            max_retries_for(&Error::Http {
+                status: 500,
+                message: "internal".into()
+            }),
+            3
+        );
+        assert_eq!(
+            max_retries_for(&Error::Http {
+                status: 499,
+                message: "closed".into()
+            }),
+            3
+        );
+        assert_eq!(max_retries_for(&Error::Interrupted("eof".into())), 3);
+    }
+
+    async fn spawn_mock_http_server(
+        responses: Vec<String>,
+    ) -> (String, Arc<AtomicUsize>, tokio::task::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_cl = hits.clone();
+        let server = tokio::spawn(async move {
+            for resp in responses {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                hits_cl.fetch_add(1, Ordering::SeqCst);
+                let mut buf = vec![0u8; 4096];
+                let _ = socket.read(&mut buf).await;
+                let _ = socket.write_all(resp.as_bytes()).await;
+                let _ = socket.shutdown().await;
+            }
+        });
+        (format!("http://{addr}"), hits, server)
+    }
+
+    fn sample_request() -> Request {
+        Request {
+            system: "sys".into(),
+            messages: vec![Message::text(Role::User, "hi")],
+            tools: Vec::new(),
+            options: Options {
+                max_output_tokens: 128,
+                ..Options::default()
+            },
+        }
+    }
+
+    #[tokio::test]
+    async fn http_provider_survives_five_consecutive_529_and_fails_fast_on_403() {
+        let overload_body = r#"{"type":"error","error":{"type":"overloaded"}}"#;
+        let overload = format!(
+            "HTTP/1.1 529 Overloaded\r\nRetry-After: 0\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            overload_body.len(),
+            overload_body
+        );
+        let sse_body = concat!(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"survived\"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: [DONE]\n\n"
+        );
+        let ok_resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            sse_body.len(),
+            sse_body
+        );
+
+        let mut responses = vec![overload.to_owned(); 5];
+        responses.push(ok_resp);
+        let (base_url, hits, server) = spawn_mock_http_server(responses).await;
+
+        let provider = HttpProvider::new(Protocol::OpenAi, &base_url, None, "test-model")
+            .unwrap()
+            .with_retry_base_delay(Duration::from_millis(1));
+        let events: Vec<_> = provider.stream(sample_request()).collect().await;
+        server.await.unwrap();
+
+        assert_eq!(hits.load(Ordering::SeqCst), 6);
+        let resets = events
+            .iter()
+            .filter(|e| matches!(e, Ok(Event::Reset)))
+            .count();
+        assert_eq!(resets, 5);
+        assert!(events.iter().any(|e| matches!(
+            e,
+            Ok(Event::Done {
+                reason: StopReason::EndTurn,
+                ..
+            })
+        )));
+
+        // Non-retryable 403 must fail immediately on the first attempt.
+        let forbidden = concat!(
+            "HTTP/1.1 403 Forbidden\r\n",
+            "Content-Length: 9\r\n",
+            "Connection: close\r\n\r\n",
+            "forbidden"
+        );
+        let (base_url_403, hits_403, server_403) =
+            spawn_mock_http_server(vec![forbidden.to_owned()]).await;
+        let provider_403 = HttpProvider::new(Protocol::OpenAi, &base_url_403, None, "test-model")
+            .unwrap()
+            .with_retry_base_delay(Duration::from_millis(1));
+        let events_403: Vec<_> = provider_403.stream(sample_request()).collect().await;
+        server_403.await.unwrap();
+
+        assert_eq!(hits_403.load(Ordering::SeqCst), 1);
+        assert!(matches!(
+            events_403.last(),
+            Some(Err(Error::Http { status: 403, .. }))
+        ));
     }
 }
