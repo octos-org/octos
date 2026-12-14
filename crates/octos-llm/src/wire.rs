@@ -705,6 +705,7 @@ mod tests {
                 top_k: Some(24),
                 effort: Some(Effort::Off),
             },
+            context_id: None,
         };
         for (effort, wire) in [
             (Effort::Off, "off"),
@@ -749,6 +750,7 @@ mod tests {
                 top_k: Some(24),
                 effort: None,
             },
+            context_id: None,
         };
         for (effort, expected_effort) in [
             (Effort::Off, None),
@@ -870,6 +872,7 @@ mod tests {
                 max_output_tokens: 1024,
                 ..crate::Options::default()
             },
+            context_id: None,
         };
         let body = request(Protocol::Anthropic, "claude-sonnet-4-6", &req, true);
         assert_eq!(

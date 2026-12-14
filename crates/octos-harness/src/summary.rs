@@ -85,6 +85,7 @@ pub(crate) async fn write(
                 effort: Some(Effort::Off),
                 ..Options::default()
             },
+            context_id: None,
         };
         let mut stream = provider.stream(request);
         let mut usage = Usage::default();

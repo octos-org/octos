@@ -2,16 +2,35 @@
 //!
 //! Speaks `oasp/hello` -> `task.submit` -> `task/event` (`task.delta`, `task.completed`,
 //! `task.failed`, `task.cancelled`, `task.deadline_missed`) over `ws://.../v1/oasp/ws`.
+//! One connection carries every task of a provider. A caller that asks for a
+//! context ([`SessionControl`]) has later requests sent as that context plus
+//! what is new (`ctx_id` + `delta`); `ctx.fork`, `ctx.pin`, `ctx.hint`,
+//! `ctx.drop`, `task.cancel` and `task.attach` are used on its behalf.
 
-use std::time::Duration;
+use std::{
+    collections::HashMap,
+    hash::{Hash, Hasher},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::Duration,
+};
 
-use futures::{SinkExt, StreamExt};
+use futures::{
+    SinkExt, StreamExt,
+    future::BoxFuture,
+    stream::{SplitSink, SplitStream},
+};
 use serde_json::{Value, json};
-use tokio::sync::mpsc;
+use tokio::sync::{Mutex as AsyncMutex, mpsc, oneshot};
 use tokio_tungstenite::tungstenite::{Message as WsMessage, client::IntoClientRequest};
 use url::Url;
 
-use crate::{Block, Effort, Error, Event, Message, Request, Role, StopReason, ToolCall, Usage};
+use crate::{
+    Block, Effort, Error, Event, Message, Request, Role, SessionControl, StopReason, ToolCall,
+    Usage,
+};
 
 pub const OASP_PROTOCOL_VERSION: &str = "oasp/1.0-draft";
 pub const OASP_CODE_PERMISSION_DENIED: i64 = -32012;
@@ -523,58 +542,341 @@ fn parse_usage(v: Option<&Value>) -> Option<Usage> {
 }
 
 /// Execute one OASP WebSocket turn (`oasp/hello` -> `task.submit` -> `task/event` stream).
-pub(crate) async fn run_ws_attempt(
-    endpoint: &Url,
-    api_key: Option<&str>,
-    model: &str,
-    request: &Request,
-    tx: &mpsc::Sender<Result<Event, Error>>,
-) -> Result<(), Error> {
-    let mut ws_req = endpoint
-        .as_str()
-        .into_client_request()
-        .map_err(|e| Error::Protocol(e.to_string()))?;
-    if let Some(key) = api_key.filter(|k| !k.trim().is_empty()) {
-        let hv = format!("Bearer {}", key.trim())
-            .parse()
-            .map_err(|_| Error::Protocol("invalid API key header".into()))?;
-        ws_req.headers_mut().insert("Authorization", hv);
+type Socket =
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+
+/// One connection, shared by every call and task of a provider. A reader task
+/// hands each reply to the call that waits for it and each `task/event` to
+/// the stream of its task.
+struct Link {
+    sink: AsyncMutex<SplitSink<Socket, WsMessage>>,
+    next_id: AtomicU64,
+    routes: Mutex<Routes>,
+}
+
+#[derive(Default)]
+struct Routes {
+    replies: HashMap<u64, oneshot::Sender<Result<Value, Error>>>,
+    /// The events of a task go here from the moment the reply to the call
+    /// that started or attached it names the task.
+    starting: HashMap<u64, mpsc::UnboundedSender<Value>>,
+    tasks: HashMap<String, mpsc::UnboundedSender<Value>>,
+    closed: bool,
+}
+
+impl Link {
+    async fn open(endpoint: &Url, api_key: Option<&str>) -> Result<Arc<Self>, Error> {
+        let mut request = endpoint
+            .as_str()
+            .into_client_request()
+            .map_err(|e| Error::Protocol(e.to_string()))?;
+        if let Some(key) = api_key.filter(|k| !k.trim().is_empty()) {
+            let value = format!("Bearer {}", key.trim())
+                .parse()
+                .map_err(|_| Error::Protocol("invalid API key header".into()))?;
+            request.headers_mut().insert("Authorization", value);
+        }
+        let connect = tokio_tungstenite::connect_async(request);
+        let (socket, _) = tokio::time::timeout(Duration::from_secs(20), connect)
+            .await
+            .map_err(|_| Error::Interrupted("OASP WebSocket connect timed out".into()))?
+            .map_err(|e| Error::Interrupted(format!("OASP WebSocket connect failed: {e}")))?;
+        let (sink, source) = socket.split();
+        let link = Arc::new(Self {
+            sink: AsyncMutex::new(sink),
+            next_id: AtomicU64::new(1),
+            routes: Mutex::default(),
+        });
+        tokio::spawn(link.clone().read(source));
+        let hello = json!({
+            "protocol": OASP_PROTOCOL_VERSION,
+            "client": {"name": "octos-llm", "version": env!("CARGO_PKG_VERSION")},
+            "profiles": ["core/v1", "llm/v1"],
+        });
+        link.call("oasp/hello", hello, None).await?;
+        Ok(link)
     }
-    let (mut ws, _) = tokio::time::timeout(
-        Duration::from_secs(20),
-        tokio_tungstenite::connect_async(ws_req),
-    )
-    .await
-    .map_err(|_| Error::Interrupted("OASP WebSocket connect timed out".into()))?
-    .map_err(|e| Error::Interrupted(format!("OASP WebSocket connect failed: {e}")))?;
 
-    let hello = json!({"jsonrpc": "2.0", "id": 1, "method": "oasp/hello", "params": {
-        "protocol": OASP_PROTOCOL_VERSION,
-        "client": {"name": "octos-llm", "version": env!("CARGO_PKG_VERSION")},
-        "profiles": ["core/v1", "llm/v1"],
-    }});
-    ws.send(WsMessage::Text(hello.to_string().into()))
-        .await
-        .map_err(|e| Error::Interrupted(e.to_string()))?;
-    let mut early = Vec::new();
-    wait_rpc_result(&mut ws, 1, &mut early).await?;
+    async fn read(self: Arc<Self>, mut source: SplitStream<Socket>) {
+        while let Some(Ok(frame)) = source.next().await {
+            let text = match frame {
+                WsMessage::Text(text) => text,
+                WsMessage::Ping(payload) => {
+                    let _ = self.sink.lock().await.send(WsMessage::Pong(payload)).await;
+                    continue;
+                }
+                WsMessage::Close(_) => break,
+                _ => continue,
+            };
+            let Ok(message) = serde_json::from_str::<Value>(&text) else {
+                break;
+            };
+            let routes = &mut *self.routes.lock().unwrap();
+            if message.get("method").and_then(Value::as_str) == Some("task/event") {
+                let task = str_field(&message["params"], "task_id");
+                if let Some(events) = routes.tasks.get(task)
+                    && events.send(message["params"].clone()).is_err()
+                {
+                    routes.tasks.remove(task);
+                }
+            } else if let Some(id) = message.get("id").and_then(Value::as_u64) {
+                let reply = match message.get("error") {
+                    Some(error) => Err(map_rpc_error(
+                        error.get("code").and_then(Value::as_i64).unwrap_or(-32603),
+                        error
+                            .get("message")
+                            .and_then(Value::as_str)
+                            .unwrap_or("OASP RPC error"),
+                    )),
+                    None => Ok(message.get("result").cloned().unwrap_or(Value::Null)),
+                };
+                if let (Some(events), Ok(result)) = (routes.starting.remove(&id), &reply) {
+                    routes
+                        .tasks
+                        .insert(str_field(result, "task_id").to_string(), events);
+                }
+                if let Some(waiting) = routes.replies.remove(&id) {
+                    let _ = waiting.send(reply);
+                }
+            }
+        }
+        // Dropping the senders tells every call and task that the link is gone.
+        let routes = &mut *self.routes.lock().unwrap();
+        routes.closed = true;
+        routes.replies.clear();
+        routes.starting.clear();
+        routes.tasks.clear();
+    }
 
-    let submit = json!({"jsonrpc": "2.0", "id": 2, "method": "task.submit", "params": build_submit_params(model, request)});
-    ws.send(WsMessage::Text(submit.to_string().into()))
-        .await
-        .map_err(|e| Error::Interrupted(e.to_string()))?;
-    let submit_res = wait_rpc_result(&mut ws, 2, &mut early).await?;
-    let task_id = submit_res
-        .get("task_id")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_string();
+    fn closed(&self) -> bool {
+        self.routes.lock().unwrap().closed
+    }
 
-    let (mut decoder, mut emitted) = (OaspDecoder::default(), Vec::new());
-    for ev in early {
-        if matches_task(&ev, &task_id) {
-            let done = decoder.push(&ev, &mut emitted)?;
-            for item in emitted.drain(..) {
+    /// Call a method and wait for its result. `events` receives the events
+    /// of the task the call starts or attaches.
+    async fn call(
+        &self,
+        method: &str,
+        params: Value,
+        events: Option<mpsc::UnboundedSender<Value>>,
+    ) -> Result<Value, Error> {
+        let gone = || Error::Interrupted("OASP connection closed".into());
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let (reply, waiting) = oneshot::channel();
+        {
+            let routes = &mut *self.routes.lock().unwrap();
+            if routes.closed {
+                return Err(gone());
+            }
+            routes.replies.insert(id, reply);
+            if let Some(events) = events {
+                routes.starting.insert(id, events);
+            }
+        }
+        let frame = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
+        let sent = self
+            .sink
+            .lock()
+            .await
+            .send(WsMessage::Text(frame.to_string().into()))
+            .await;
+        sent.map_err(|e| Error::Interrupted(e.to_string()))?;
+        match tokio::time::timeout(RPC_TIMEOUT, waiting).await {
+            Ok(Ok(reply)) => reply,
+            Ok(Err(_)) => Err(gone()),
+            Err(_) => Err(Error::Interrupted("OASP RPC timed out".into())),
+        }
+    }
+}
+
+/// A server-side context as the caller holds it: the context the last reply
+/// left, and the request that reply answered. A request that continues from
+/// there is sent as that context plus what is new.
+#[derive(Clone, Default)]
+struct Held {
+    server: Option<String>,
+    system: u64,
+    sent: Vec<u64>,
+}
+
+fn digest(value: &impl serde::Serialize) -> u64 {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    serde_json::to_string(value)
+        .expect("a message is plain data")
+        .hash(&mut hasher);
+    hasher.finish()
+}
+
+/// OASP over one long-lived connection: tasks, and the contexts a caller
+/// asks to keep between them. [`HttpProvider`](crate::HttpProvider) owns one
+/// for `Protocol::Oasp` and adds its retries around [`OaspProvider::attempt`].
+pub struct OaspProvider {
+    endpoint: Url,
+    api_key: Option<Arc<str>>,
+    model: Arc<str>,
+    link: AsyncMutex<Option<Arc<Link>>>,
+    held: Mutex<HashMap<String, Held>>,
+}
+
+impl OaspProvider {
+    pub(crate) fn new(endpoint: Url, api_key: Option<Arc<str>>, model: Arc<str>) -> Self {
+        Self {
+            endpoint,
+            api_key,
+            model,
+            link: AsyncMutex::default(),
+            held: Mutex::default(),
+        }
+    }
+
+    /// The connection, opened again when the last one has closed.
+    async fn link(&self) -> Result<Arc<Link>, Error> {
+        let slot = &mut *self.link.lock().await;
+        if let Some(link) = slot.as_ref().filter(|link| !link.closed()) {
+            return Ok(link.clone());
+        }
+        let link = Link::open(&self.endpoint, self.api_key.as_deref()).await?;
+        *slot = Some(link.clone());
+        Ok(link)
+    }
+
+    /// The server context this request continues and how many of its
+    /// messages that context already holds: the ones sent last time and the
+    /// reply to them.
+    fn continues(&self, request: &Request) -> Option<(String, usize)> {
+        let held = self.held.lock().unwrap();
+        let held = held.get(request.context_id.as_ref()?)?;
+        let server = held.server.clone()?;
+        let known = held.sent.len();
+        let same = held.system == digest(&request.system)
+            && request.messages.len() > known + 1
+            && request.messages[known].role == Role::Assistant
+            && request.messages[..known]
+                .iter()
+                .map(digest)
+                .eq(held.sent.iter().copied());
+        same.then_some((server, known + 1))
+    }
+
+    /// Run one task to its end, forwarding what it yields. A request that
+    /// continues a held context is sent as that context and the new
+    /// messages; when the server will not take it that way, it is sent whole.
+    pub(crate) async fn attempt(
+        &self,
+        request: &Request,
+        tx: &mpsc::Sender<Result<Event, Error>>,
+    ) -> Result<(), Error> {
+        let Some(reuse) = self.continues(request) else {
+            return self
+                .run(request, None, tx)
+                .await
+                .map_err(|(error, _)| error);
+        };
+        let (error, forwarded) = match self.run(request, Some(reuse), tx).await {
+            Ok(()) => return Ok(()),
+            Err(failed) => failed,
+        };
+        if forwarded {
+            return Err(error);
+        }
+        // Whatever the reason, the next try does not lean on that context.
+        if let Some(id) = &request.context_id
+            && let Some(held) = self.held.lock().unwrap().get_mut(id)
+        {
+            *held = Held::default();
+        }
+        if error.is_retryable() {
+            return Err(error);
+        }
+        self.run(request, None, tx)
+            .await
+            .map_err(|(error, _)| error)
+    }
+
+    /// The error comes with whether anything had been forwarded before it.
+    async fn run(
+        &self,
+        request: &Request,
+        reuse: Option<(String, usize)>,
+        tx: &mpsc::Sender<Result<Event, Error>>,
+    ) -> Result<(), (Error, bool)> {
+        let before = |error| (error, false);
+        let mut link = self.link().await.map_err(before)?;
+        let mut params = build_submit_params(&self.model, request);
+        if let Some((server, known)) = &reuse {
+            let mut delta = Vec::new();
+            for message in &request.messages[*known..] {
+                encode_message(message, &mut delta);
+            }
+            params["ctx_id"] = json!(server);
+            params["delta"] = json!(delta);
+        }
+        let (events, mut incoming) = mpsc::unbounded_channel();
+        let submitted = link.call("task.submit", params, Some(events)).await;
+        let task = str_field(&submitted.map_err(before)?, "task_id").to_string();
+        // Stops the task when this future is dropped before the task ended,
+        // as it is when nobody listens to the stream any more.
+        let mut running = Running {
+            link: link.clone(),
+            task: task.clone(),
+            live: true,
+        };
+
+        let (mut decoder, mut out, mut forwarded, mut attached) =
+            (OaspDecoder::default(), Vec::new(), false, false);
+        loop {
+            let next = tokio::time::timeout(RPC_TIMEOUT, incoming.recv()).await;
+            let event = match next {
+                Err(_) => {
+                    let error = Error::Interrupted("OASP stream read timed out".into());
+                    return Err((error, forwarded));
+                }
+                Ok(Some(event)) => event,
+                // The connection went away. The task may still be running:
+                // ask once, on a new connection, for the events after the last.
+                Ok(None) if !attached && !task.is_empty() => {
+                    attached = true;
+                    let (events, again) = mpsc::unbounded_channel();
+                    incoming = again;
+                    let position = json!({"task_id": task, "after_seq": decoder.last_seq});
+                    link = self.link().await.map_err(|error| (error, forwarded))?;
+                    running.link = link.clone();
+                    let reply = link.call("task.attach", position, Some(events)).await;
+                    reply.map_err(|error| (error, forwarded))?;
+                    continue;
+                }
+                Ok(None) => {
+                    let message = "OASP stream closed before task.completed";
+                    return Err((Error::Interrupted(message.into()), forwarded));
+                }
+            };
+            if str_field(&event, "type") == "task.completed" {
+                let context = event.get("output_ctx_id").and_then(Value::as_str);
+                if let (Some(id), Some(server)) = (&request.context_id, context)
+                    && let Some(held) = self.held.lock().unwrap().get_mut(id)
+                {
+                    held.server = Some(server.to_string());
+                    held.system = digest(&request.system);
+                    held.sent = request.messages.iter().map(digest).collect();
+                }
+                let telemetry = json!({
+                    "task_id": task,
+                    "output_ctx_id": context,
+                    "continued_ctx_id": reuse.as_ref().map(|(server, _)| server),
+                    "messages_sent": request.messages.len() - reuse.as_ref().map_or(0, |r| r.1),
+                    "reattached": attached,
+                    "timing": event.get("timing"),
+                });
+                if tx.send(Ok(Event::Telemetry(telemetry))).await.is_err() {
+                    return Ok(());
+                }
+            }
+            let pushed = decoder.push(&event, &mut out);
+            // An event the decoder ends on, well or badly, ended the task.
+            running.live = !matches!(pushed, Ok(true) | Err(_));
+            let done = pushed.map_err(|e| (e, forwarded))?;
+            for item in out.drain(..) {
+                forwarded = true;
                 if tx.send(Ok(item)).await.is_err() {
                     return Ok(());
                 }
@@ -584,92 +886,108 @@ pub(crate) async fn run_ws_attempt(
             }
         }
     }
-
-    while let Some(frame) = tokio::time::timeout(RPC_TIMEOUT, ws.next())
-        .await
-        .map_err(|_| Error::Interrupted("OASP stream read timed out".into()))?
-    {
-        let text = match frame.map_err(|e| Error::Interrupted(e.to_string()))? {
-            WsMessage::Text(t) => t,
-            WsMessage::Ping(p) => {
-                let _ = ws.send(WsMessage::Pong(p)).await;
-                continue;
-            }
-            WsMessage::Close(_) => break,
-            _ => continue,
-        };
-        let val: Value = serde_json::from_str(&text)
-            .map_err(|e| Error::Interrupted(format!("invalid OASP JSON: {e}")))?;
-        if val.get("method").and_then(Value::as_str) == Some("task/event")
-            && let Some(params) = val.get("params")
-            && matches_task(params, &task_id)
-        {
-            let done = decoder.push(params, &mut emitted)?;
-            for item in emitted.drain(..) {
-                if tx.send(Ok(item)).await.is_err() {
-                    return Ok(());
-                }
-            }
-            if done {
-                let _ = ws.close(None).await;
-                return Ok(());
-            }
-        }
-    }
-    Err(Error::Interrupted(
-        "OASP stream closed before task.completed".into(),
-    ))
 }
 
-fn matches_task(ev: &Value, task_id: &str) -> bool {
-    task_id.is_empty() || ev.get("task_id").and_then(Value::as_str) == Some(task_id)
+/// A task in flight. Dropped while still live, it asks the server to stop it.
+struct Running {
+    link: Arc<Link>,
+    task: String,
+    live: bool,
 }
 
-async fn wait_rpc_result<S>(
-    ws: &mut S,
-    expected_id: u64,
-    early: &mut Vec<Value>,
-) -> Result<Value, Error>
-where
-    S: futures::Stream<Item = Result<WsMessage, tokio_tungstenite::tungstenite::Error>>
-        + futures::Sink<WsMessage, Error = tokio_tungstenite::tungstenite::Error>
-        + Unpin,
-{
-    while let Some(frame) = tokio::time::timeout(RPC_TIMEOUT, ws.next())
-        .await
-        .map_err(|_| Error::Interrupted("OASP RPC timed out".into()))?
-    {
-        let text = match frame.map_err(|e| Error::Interrupted(e.to_string()))? {
-            WsMessage::Text(t) => t,
-            WsMessage::Ping(p) => {
-                let _ = ws.send(WsMessage::Pong(p)).await;
-                continue;
-            }
-            WsMessage::Close(_) => break,
-            _ => continue,
-        };
-        let val: Value = serde_json::from_str(&text)
-            .map_err(|e| Error::Interrupted(format!("invalid OASP RPC: {e}")))?;
-        if val.get("id").and_then(Value::as_u64) == Some(expected_id) {
-            if let Some(err) = val.get("error") {
-                return Err(map_rpc_error(
-                    err.get("code").and_then(Value::as_i64).unwrap_or(-32603),
-                    err.get("message")
-                        .and_then(Value::as_str)
-                        .unwrap_or("OASP RPC error"),
-                ));
-            }
-            return Ok(val.get("result").cloned().unwrap_or(Value::Null));
+impl Drop for Running {
+    fn drop(&mut self) {
+        if !self.live || self.task.is_empty() {
+            return;
         }
-        if val.get("method").and_then(Value::as_str) == Some("task/event")
-            && let Some(params) = val.get("params")
-        {
-            early.push(params.clone());
+        let (link, task) = (self.link.clone(), std::mem::take(&mut self.task));
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            runtime.spawn(async move {
+                let _ = link
+                    .call("task.cancel", json!({"task_id": task}), None)
+                    .await;
+            });
         }
     }
-    Err(Error::Interrupted(format!(
-        "OASP closed waiting for RPC id={expected_id}"
-    )))
+}
+
+impl OaspProvider {
+    /// The server context a caller's context stands for, once a reply has left one.
+    fn server(&self, id: &str) -> Option<String> {
+        self.held.lock().unwrap().get(id)?.server.clone()
+    }
+}
+
+impl SessionControl for OaspProvider {
+    fn create_context<'a>(
+        &'a self,
+        parent: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<String, Error>> {
+        Box::pin(async move {
+            // Unique across providers, so a context is never mistaken for
+            // one of another route.
+            static NEXT: AtomicU64 = AtomicU64::new(1);
+            let id = format!("ctx-{}", NEXT.fetch_add(1, Ordering::Relaxed));
+            let parent = parent.and_then(|parent| self.held.lock().unwrap().get(parent).cloned());
+            let mut held = Held::default();
+            // A fresh context needs no call: the first reply creates it.
+            if let Some(Held {
+                server: Some(server),
+                system,
+                sent,
+            }) = parent
+            {
+                let link = self.link().await?;
+                let forked = link
+                    .call("ctx.fork", json!({"parent_ctx_id": server}), None)
+                    .await?;
+                held = Held {
+                    server: Some(str_field(&forked, "ctx_id").to_string()),
+                    system,
+                    sent,
+                };
+            }
+            self.held.lock().unwrap().insert(id.clone(), held);
+            Ok(id)
+        })
+    }
+
+    fn drop_context<'a>(&'a self, id: &'a str) -> BoxFuture<'a, Result<(), Error>> {
+        Box::pin(async move {
+            let held = self.held.lock().unwrap().remove(id);
+            if let Some(server) = held.and_then(|held| held.server) {
+                let params = json!({"ctx_id": server, "cascade": false});
+                self.link().await?.call("ctx.drop", params, None).await?;
+            }
+            Ok(())
+        })
+    }
+
+    fn pin_context<'a>(&'a self, id: &'a str, ttl: Duration) -> BoxFuture<'a, Result<(), Error>> {
+        Box::pin(async move {
+            if let Some(server) = self.server(id) {
+                let params = json!({"ctx_id": server, "ttl_ms": ttl.as_millis() as u64});
+                self.link().await?.call("ctx.pin", params, None).await?;
+            }
+            Ok(())
+        })
+    }
+
+    fn hint_tool_wait<'a>(
+        &'a self,
+        id: &'a str,
+        eta: Duration,
+    ) -> BoxFuture<'a, Result<(), Error>> {
+        Box::pin(async move {
+            if let Some(server) = self.server(id) {
+                let params = json!({
+                    "ctx_id": server, "state": "tool_wait", "eta_ms": eta.as_millis() as u64,
+                });
+                self.link().await?.call("ctx.hint", params, None).await?;
+            }
+            Ok(())
+        })
+    }
 }
 
 #[cfg(test)]
@@ -741,6 +1059,7 @@ mod tests {
                 effort: Some(Effort::High),
                 ..Options::default()
             },
+            context_id: None,
         };
         let p = build_submit_params("deepseek-r1", &req);
         assert_eq!(p["model"], "deepseek-r1");
@@ -841,6 +1160,7 @@ mod tests {
             messages: vec![Message::text(Role::User, "hello")],
             tools: Vec::new(),
             options: Options::default(),
+            context_id: None,
         };
         let evs: Vec<_> = provider.stream(req).collect().await;
         assert!(
@@ -856,5 +1176,291 @@ mod tests {
             })
         )));
         server.await.unwrap();
+    }
+
+    /// What a scripted server does about a call.
+    enum Do {
+        Send(Value),
+        Close,
+    }
+
+    type Calls = Arc<Mutex<Vec<(usize, Value)>>>;
+
+    fn result(call: &Value, result: Value) -> Do {
+        Do::Send(json!({"jsonrpc": "2.0", "id": call["id"], "result": result}))
+    }
+
+    fn event(params: Value) -> Do {
+        Do::Send(json!({"jsonrpc": "2.0", "method": "task/event", "params": params}))
+    }
+
+    fn text(task: &str, seq: u64, text: &str) -> Do {
+        event(
+            json!({"type": "task.delta", "task_id": task, "seq": seq, "kind": "text", "delta": text}),
+        )
+    }
+
+    fn completed(task: &str, seq: u64, context: &str) -> Do {
+        event(
+            json!({"type": "task.completed", "task_id": task, "seq": seq, "status": "completed",
+            "output_ctx_id": context, "timing": {"queue_ms": 3},
+            "usage": {"input_tokens": 5, "output_tokens": 1}}),
+        )
+    }
+
+    /// A server that greets, records every call with the number of the
+    /// connection it came on, and answers the rest as `script` says.
+    async fn serve(
+        script: impl Fn(usize, &Value) -> Vec<Do> + Send + Sync + 'static,
+    ) -> (HttpProvider, Calls) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let calls = Calls::default();
+        let (seen, script) = (calls.clone(), Arc::new(script));
+        tokio::spawn(async move {
+            for connection in 0.. {
+                let (tcp, _) = listener.accept().await.unwrap();
+                let (seen, script) = (seen.clone(), script.clone());
+                tokio::spawn(async move {
+                    let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+                    while let Some(Ok(WsMessage::Text(frame))) = ws.next().await {
+                        let call: Value = serde_json::from_str(&frame).unwrap();
+                        seen.lock().unwrap().push((connection, call.clone()));
+                        let replies = match call["method"].as_str() {
+                            Some("oasp/hello") => vec![result(&call, json!({}))],
+                            _ => script(connection, &call),
+                        };
+                        for reply in replies {
+                            match reply {
+                                Do::Send(frame) => {
+                                    let frame = WsMessage::Text(frame.to_string().into());
+                                    ws.send(frame).await.unwrap();
+                                }
+                                Do::Close => return,
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        let provider =
+            HttpProvider::new(Protocol::Oasp, &format!("http://{address}"), None, "qwen4");
+        (provider.unwrap(), calls)
+    }
+
+    fn ask(context: Option<&str>, messages: &[(Role, &str)]) -> Request {
+        Request {
+            system: "sys".into(),
+            messages: messages
+                .iter()
+                .map(|(role, text)| Message::text(*role, *text))
+                .collect(),
+            tools: Vec::new(),
+            options: Options::default(),
+            context_id: context.map(str::to_string),
+        }
+    }
+
+    fn called(calls: &Calls, method: &str) -> Vec<(usize, Value)> {
+        let calls = calls.lock().unwrap();
+        let of_method = calls.iter().filter(|(_, call)| call["method"] == method);
+        of_method
+            .map(|(connection, call)| (*connection, call["params"].clone()))
+            .collect()
+    }
+
+    /// Answers the nth submit as task `tN` leaving context `srvN`.
+    fn answering() -> impl Fn(usize, &Value) -> Vec<Do> + Send + Sync + 'static {
+        let submits = AtomicU64::new(0);
+        move |_, call| match call["method"].as_str() {
+            Some("task.submit") => {
+                let n = submits.fetch_add(1, Ordering::Relaxed) + 1;
+                let task = format!("t{n}");
+                vec![
+                    result(call, json!({"task_id": task})),
+                    text(&task, 1, "ok"),
+                    completed(&task, 2, &format!("srv{n}")),
+                ]
+            }
+            Some("ctx.fork") => vec![result(call, json!({"ctx_id": "forked"}))],
+            _ => vec![result(call, json!({"ok": true}))],
+        }
+    }
+
+    const USER: Role = Role::User;
+    const ASSISTANT: Role = Role::Assistant;
+
+    #[tokio::test]
+    async fn a_request_that_continues_a_context_sends_only_what_is_new() {
+        let (provider, calls) = serve(answering()).await;
+        let control = provider.control().unwrap();
+        let context = control.create_context(None).await.unwrap();
+        let context = Some(context.as_str());
+
+        let first: Vec<_> = provider
+            .stream(ask(context, &[(USER, "one")]))
+            .collect()
+            .await;
+        assert!(first.iter().any(|e| matches!(e, Ok(Event::Done { .. }))));
+        let turns = [(USER, "one"), (ASSISTANT, "ok"), (USER, "two")];
+        let second: Vec<_> = provider.stream(ask(context, &turns)).collect().await;
+        let telemetry = second.iter().find_map(|e| match e {
+            Ok(Event::Telemetry(telemetry)) => Some(telemetry.clone()),
+            _ => None,
+        });
+        let telemetry = telemetry.unwrap();
+        assert_eq!(telemetry["continued_ctx_id"], "srv1");
+        assert_eq!(telemetry["messages_sent"], 1);
+        assert_eq!(telemetry["timing"]["queue_ms"], 3);
+        // A history that is not the one the context holds is sent whole.
+        let other = [(USER, "other"), (ASSISTANT, "ok"), (USER, "two")];
+        let _: Vec<_> = provider.stream(ask(context, &other)).collect().await;
+        // So is a request that names no context.
+        let _: Vec<_> = provider.stream(ask(None, &turns)).collect().await;
+
+        let submits = called(&calls, "task.submit");
+        assert!(submits.iter().all(|(connection, _)| *connection == 0));
+        assert_eq!(called(&calls, "oasp/hello").len(), 1);
+        assert!(submits[0].1.get("ctx_id").is_none());
+        assert_eq!(submits[1].1["ctx_id"], "srv1");
+        let delta = submits[1].1["delta"].as_array().unwrap();
+        assert_eq!(delta.len(), 1);
+        assert!(delta[0].to_string().contains("two") && !delta[0].to_string().contains("one"));
+        assert!(submits[2].1.get("ctx_id").is_none());
+        assert_eq!(submits[2].1["delta"].as_array().unwrap().len(), 3);
+        assert!(submits[3].1.get("ctx_id").is_none());
+    }
+
+    #[tokio::test]
+    async fn contexts_are_forked_pinned_hinted_and_dropped_on_the_server() {
+        let (provider, calls) = serve(answering()).await;
+        let control = provider.control().unwrap();
+        let wait = Duration::from_secs(2);
+        // A context no reply has filled yet is known to the client alone.
+        let fresh = control.create_context(None).await.unwrap();
+        control.pin_context(&fresh, wait).await.unwrap();
+        control.hint_tool_wait(&fresh, wait).await.unwrap();
+        control.drop_context(&fresh).await.unwrap();
+        assert!(calls.lock().unwrap().is_empty());
+
+        let parent = control.create_context(None).await.unwrap();
+        let request = ask(Some(&parent), &[(USER, "one")]);
+        let _: Vec<_> = provider.stream(request).collect().await;
+        let child = control.create_context(Some(&parent)).await.unwrap();
+        control.pin_context(&parent, wait).await.unwrap();
+        control.hint_tool_wait(&parent, wait).await.unwrap();
+        control.drop_context(&parent).await.unwrap();
+        assert_eq!(
+            called(&calls, "ctx.fork")[0].1,
+            json!({"parent_ctx_id": "srv1"})
+        );
+        assert_eq!(
+            called(&calls, "ctx.pin")[0].1,
+            json!({"ctx_id": "srv1", "ttl_ms": 2000})
+        );
+        let hint = json!({"ctx_id": "srv1", "state": "tool_wait", "eta_ms": 2000});
+        assert_eq!(called(&calls, "ctx.hint")[0].1, hint);
+        assert_eq!(
+            called(&calls, "ctx.drop")[0].1,
+            json!({"ctx_id": "srv1", "cascade": false})
+        );
+
+        // The child continues from where the parent was.
+        let turns = [(USER, "one"), (ASSISTANT, "ok"), (USER, "two")];
+        let _: Vec<_> = provider.stream(ask(Some(&child), &turns)).collect().await;
+        assert_eq!(called(&calls, "task.submit")[1].1["ctx_id"], "forked");
+    }
+
+    #[tokio::test]
+    async fn a_stream_nobody_listens_to_cancels_its_task() {
+        let (provider, calls) = serve(|_, call| match call["method"].as_str() {
+            Some("task.submit") => vec![result(call, json!({"task_id": "t1"})), text("t1", 1, "a")],
+            _ => vec![result(call, json!({"ok": true}))],
+        })
+        .await;
+        let mut stream = provider.stream(ask(None, &[(USER, "one")]));
+        assert!(matches!(stream.next().await, Some(Ok(Event::TextDelta(_)))));
+        drop(stream);
+        let cancelled = async {
+            while called(&calls, "task.cancel").is_empty() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(5), cancelled)
+            .await
+            .unwrap();
+        assert_eq!(called(&calls, "task.cancel")[0].1, json!({"task_id": "t1"}));
+    }
+
+    #[tokio::test]
+    async fn a_context_the_server_refuses_is_replaced_by_the_whole_request() {
+        let answer = answering();
+        let (provider, calls) = serve(move |connection, call| {
+            if call["method"] == "task.submit" && call["params"].get("ctx_id").is_some() {
+                let error = json!({"code": -32602, "message": "unknown ctx"});
+                return vec![Do::Send(
+                    json!({"jsonrpc": "2.0", "id": call["id"], "error": error}),
+                )];
+            }
+            answer(connection, call)
+        })
+        .await;
+        let context = provider
+            .control()
+            .unwrap()
+            .create_context(None)
+            .await
+            .unwrap();
+        let context = Some(context.as_str());
+        let _: Vec<_> = provider
+            .stream(ask(context, &[(USER, "one")]))
+            .collect()
+            .await;
+        let turns = [(USER, "one"), (ASSISTANT, "ok"), (USER, "two")];
+        let second: Vec<_> = provider.stream(ask(context, &turns)).collect().await;
+        assert!(second.iter().all(Result::is_ok));
+        assert!(second.iter().any(|e| matches!(e, Ok(Event::Done { .. }))));
+        let submits = called(&calls, "task.submit");
+        assert_eq!(submits.len(), 3);
+        assert_eq!(submits[1].1["ctx_id"], "srv1");
+        assert!(submits[2].1.get("ctx_id").is_none());
+        assert_eq!(submits[2].1["delta"].as_array().unwrap().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn a_task_cut_off_by_a_lost_connection_is_attached_again() {
+        let (provider, calls) = serve(|connection, call| match call["method"].as_str() {
+            Some("task.submit") => vec![
+                result(call, json!({"task_id": "t1"})),
+                text("t1", 1, "par"),
+                Do::Close,
+            ],
+            Some("task.attach") => {
+                assert_eq!(connection, 1);
+                vec![
+                    result(call, json!({"task_id": "t1"})),
+                    text("t1", 2, "tial"),
+                    completed("t1", 3, "srv1"),
+                ]
+            }
+            _ => vec![result(call, json!({"ok": true}))],
+        })
+        .await;
+        let events: Vec<_> = provider.stream(ask(None, &[(USER, "one")])).collect().await;
+        let said: String = events
+            .iter()
+            .filter_map(|e| match e {
+                Ok(Event::TextDelta(text)) => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(said, "partial");
+        assert!(events.iter().all(Result::is_ok));
+        assert!(events.iter().any(|e| matches!(e, Ok(Event::Done { .. }))));
+        assert_eq!(
+            called(&calls, "task.attach")[0].1,
+            json!({"task_id": "t1", "after_seq": 1})
+        );
+        assert!(called(&calls, "task.cancel").is_empty());
     }
 }

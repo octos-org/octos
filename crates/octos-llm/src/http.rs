@@ -51,6 +51,8 @@ pub struct HttpProvider {
     official: bool,
     overload_retries: usize,
     retry_base_delay: Duration,
+    /// The long-lived connection of `Protocol::Oasp`.
+    oasp: Option<Arc<crate::oasp::OaspProvider>>,
 }
 
 impl HttpProvider {
@@ -69,15 +71,20 @@ impl HttpProvider {
                 .redirect(redirect::Policy::none())
                 .build()
                 .map_err(http_error)?;
+            let model: Arc<str> = model.into();
+            let api_key: Option<Arc<str>> = api_key.map(Into::into);
+            let oasp =
+                crate::oasp::OaspProvider::new(endpoint.clone(), api_key.clone(), model.clone());
             return Ok(Self {
                 client,
                 protocol,
                 endpoint,
-                model: model.into(),
-                api_key: api_key.map(Into::into),
+                model,
+                api_key,
                 official: false,
                 overload_retries: OVERLOAD_MAX_RETRIES,
                 retry_base_delay: Duration::from_secs(1),
+                oasp: Some(Arc::new(oasp)),
             });
         }
         let mut endpoint = Url::parse(base_url).map_err(|err| Error::Protocol(err.to_string()))?;
@@ -132,6 +139,7 @@ impl HttpProvider {
             official,
             overload_retries: OVERLOAD_MAX_RETRIES,
             retry_base_delay: Duration::from_secs(1),
+            oasp: None,
         })
     }
 
@@ -250,18 +258,11 @@ impl HttpProvider {
     }
 
     async fn run(&self, request: Request, tx: &mpsc::Sender<Result<Event, Error>>) {
-        if self.protocol == Protocol::Oasp {
+        if let Some(oasp) = &self.oasp {
             let mut n = 0usize;
             loop {
-                let result = crate::oasp::run_ws_attempt(
-                    &self.endpoint,
-                    self.api_key.as_deref(),
-                    &self.model,
-                    &request,
-                    tx,
-                )
-                .await
-                .map_err(|e| self.redact_error(e));
+                let result = oasp.attempt(&request, tx).await;
+                let result = result.map_err(|e| self.redact_error(e));
                 let error = match result {
                     Ok(()) => return,
                     Err(error) => error,
@@ -334,6 +335,11 @@ impl LlmProvider for HttpProvider {
             }
         });
         ReceiverStream::new(receive).boxed()
+    }
+
+    fn control(&self) -> Option<&dyn crate::SessionControl> {
+        let oasp = self.oasp.as_deref()?;
+        Some(oasp)
     }
 }
 
@@ -527,6 +533,7 @@ mod tests {
                 max_output_tokens: 128,
                 ..Options::default()
             },
+            context_id: None,
         }
     }
 
