@@ -33,6 +33,9 @@ pub struct AgentConfig {
     /// Ask a provider that keeps contexts between requests for one a
     /// session. Other providers have none to ask for.
     pub contexts: bool,
+    /// Have the context kept ready after a turn, for the next one. Of use
+    /// only where the next turn runs on the same provider.
+    pub keep_between_turns: bool,
 }
 
 /// What is done about a session that no longer fits the context window.
@@ -66,6 +69,7 @@ impl Default for AgentConfig {
             },
             // OCTOS_CONTEXTS=0 sends every request whole, as before.
             contexts: std::env::var("OCTOS_CONTEXTS").as_deref() != Ok("0"),
+            keep_between_turns: true,
         }
     }
 }
@@ -215,7 +219,7 @@ impl Agent {
             session.commands.stop_foreground_and_wait().await;
         }
         // Another turn may follow after a while.
-        if let Some(context) = &session.context {
+        if let (true, Some(context)) = (self.config.keep_between_turns, &session.context) {
             context.tell(Told::Idle);
         }
         let usage = budget.usage();

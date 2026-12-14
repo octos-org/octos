@@ -682,6 +682,9 @@ impl TurnBackend for HarnessTurnBackend {
 
             let mut config = AgentConfig::default();
             config.model.effort = parse_effort(req.effort.as_deref());
+            // Each turn has a provider of its own, so a context is of use
+            // within the turn only and is not kept ready after it.
+            config.keep_between_turns = false;
             match req.permission_profile {
                 PermissionProfile::ReadOnly => {
                     config.sandbox = true;

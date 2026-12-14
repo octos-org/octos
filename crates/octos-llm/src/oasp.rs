@@ -838,7 +838,11 @@ impl OaspProvider {
         if let Some(id) = &request.context_id
             && let Some(held) = self.held.lock().unwrap().get_mut(id)
         {
-            *held = Held::default();
+            // Its line is kept by name, to be freed when a reply replaces it.
+            *held = Held {
+                root: held.root.take(),
+                ..Held::default()
+            };
         }
         if error.is_retryable() {
             return Err(error);
@@ -1572,6 +1576,10 @@ mod tests {
         assert_eq!(submits[1].1["ctx_id"], "srv1");
         assert!(submits[2].1.get("ctx_id").is_none());
         assert_eq!(submits[2].1["delta"].as_array().unwrap().len(), 3);
+        // The line the server would not continue is freed by the new reply.
+        until(&calls, "ctx.drop").await;
+        let freed = json!({"ctx_id": "srv1", "cascade": true});
+        assert_eq!(called(&calls, "ctx.drop")[0].1, freed);
     }
 
     #[tokio::test]
