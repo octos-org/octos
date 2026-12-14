@@ -15,7 +15,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{McpManager, context, exec::Commands, summary, tools, workspace::Workspace};
 
-const DEFAULT_PROMPT: &str = "You are a coding agent working in the supplied repository. Inspect the code, make focused changes, and run the relevant checks. Finish the task before responding. Keep working through ordinary command and test failures. Give a concise final answer.";
+const DEFAULT_PROMPT: &str = "You are a coding agent working in the supplied repository. Before editing, write a plan of 3-6 short steps once. Inspect the code, make focused changes, and run the relevant checks. Keep the change small and focused on what the task asks. Finish the task before responding. Keep working through ordinary command and test failures. Give a concise final answer.";
 
 #[derive(Clone)]
 pub struct AgentConfig {
