@@ -34,7 +34,9 @@ fn create(p: CreateParams) -> Result<Arc<dyn LlmProvider>> {
         .unwrap_or_else(|| "default".to_string());
     let url = p.base_url.unwrap_or_else(|| DEFAULT_OASP_URL.to_string());
     let probe_key = p.api_key.clone();
-    let mut provider = OaspProvider::from_url(&url, p.api_key, model)?.with_provider_label("oasp");
+    let mut provider = OaspProvider::from_url(&url, p.api_key, model)?
+        .with_provider_label("oasp")
+        .with_env_overrides();
     if let Some((t, _)) = http_timeout {
         provider = provider.with_rpc_timeout(Duration::from_secs(t));
     }
