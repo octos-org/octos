@@ -3,10 +3,10 @@ mod http;
 pub mod oasp;
 mod wire;
 
-use futures::stream::BoxStream;
+use futures::{future::BoxFuture, stream::BoxStream};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::ops::AddAssign;
+use std::{ops::AddAssign, time::Duration};
 
 pub use fallback::{FallbackEvent, FallbackProvider, NamedProvider};
 pub use http::HttpProvider;
@@ -46,7 +46,7 @@ pub enum Role {
     Assistant,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Message {
     pub role: Role,
     pub blocks: Vec<Block>,
@@ -61,7 +61,7 @@ impl Message {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Block {
     Text {
@@ -87,7 +87,7 @@ pub enum Block {
     },
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ToolCall {
     pub id: String,
     pub name: String,
@@ -111,6 +111,9 @@ pub struct Request {
     pub messages: Vec<Message>,
     pub tools: Vec<ToolSpec>,
     pub options: Options,
+    /// A context from [`SessionControl::create_context`] that this request
+    /// continues. A provider that keeps none ignores it.
+    pub context_id: Option<String>,
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -147,6 +150,8 @@ pub enum Event {
     Usage(Usage),
     /// Restart the model draft after a transport failure.
     Reset,
+    /// What the provider measured about this attempt, as it reports it.
+    Telemetry(Value),
     /// Complete assistant blocks in provider order for use in the next request.
     Done {
         reason: StopReason,
@@ -243,4 +248,33 @@ impl Error {
 
 pub trait LlmProvider: Send + Sync {
     fn stream(&self, request: Request) -> BoxStream<'static, Result<Event, Error>>;
+
+    /// Control over contexts the provider keeps on its side between
+    /// requests. A provider that keeps none has none.
+    fn control(&self) -> Option<&dyn SessionControl> {
+        None
+    }
+}
+
+/// Contexts a provider keeps between requests, for a caller that knows when
+/// a session begins and ends. A context is named in [`Request::context_id`].
+/// Nothing a caller does may depend on these succeeding: a request with a
+/// context the provider no longer has is answered all the same.
+pub trait SessionControl: Send + Sync {
+    /// A new context, or one that continues from where `parent` is.
+    fn create_context<'a>(
+        &'a self,
+        parent: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<String, Error>>;
+
+    /// The context is no longer needed.
+    fn drop_context<'a>(&'a self, id: &'a str) -> BoxFuture<'a, Result<(), Error>>;
+
+    /// Keep the context ready for this long although nothing uses it.
+    fn pin_context<'a>(&'a self, id: &'a str, ttl: Duration) -> BoxFuture<'a, Result<(), Error>>;
+
+    /// The context will be used again once the tools of the last reply
+    /// have run, in about `eta`.
+    fn hint_tool_wait<'a>(&'a self, id: &'a str, eta: Duration)
+    -> BoxFuture<'a, Result<(), Error>>;
 }

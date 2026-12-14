@@ -258,6 +258,7 @@ impl Agent<'_> {
                 messages: history.clone(),
                 tools: specs.clone(),
                 options: options.clone(),
+                context_id: None,
             };
             budget.calls.fetch_sub(1, Ordering::Relaxed);
             iteration += 1;
@@ -285,7 +286,7 @@ impl Agent<'_> {
                         self.reset(&mut streamed);
                     }
                     Some(Ok(Event::Done { reason, blocks })) => break Ok((reason, blocks)),
-                    Some(Ok(Event::ToolCall(_))) => {}
+                    Some(Ok(Event::ToolCall(_) | Event::Telemetry(_))) => {}
                     Some(Err(error)) => break Err(error),
                     None => {
                         break Err(Error::Interrupted(

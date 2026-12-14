@@ -124,6 +124,12 @@ impl LlmProvider for FallbackProvider {
         });
         ReceiverStream::new(rx).boxed()
     }
+
+    /// The contexts of the primary route. A backup does not know them and
+    /// answers a request that names one as if it named none.
+    fn control(&self) -> Option<&dyn crate::SessionControl> {
+        self.providers.first()?.provider.control()
+    }
 }
 
 #[cfg(test)]
@@ -167,6 +173,7 @@ mod tests {
             messages: Vec::new(),
             tools: Vec::new(),
             options: Options::default(),
+            context_id: None,
         }
     }
 
