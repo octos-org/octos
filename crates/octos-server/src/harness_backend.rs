@@ -484,6 +484,12 @@ impl Hook for HarnessHook {
                     is_error,
                 });
             }
+            HarnessEvent::Telemetry { data } => tracing::info!(
+                session_id = %self.session_id,
+                turn_id = %self.turn_id,
+                %data,
+                "LLM telemetry"
+            ),
             HarnessEvent::Truncated {
                 how,
                 max_output_tokens,

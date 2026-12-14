@@ -101,6 +101,9 @@ pub trait Hook: Send + Sync {
         true
     }
 
+    /// The tools of a reply are about to run.
+    fn before_batch(&self, _calls: &[ToolCall]) {}
+
     fn after_tool(&self, _call: &ToolCall, _output: &Output) {}
 
     /// After the results of a batch are in the session: end the run or go on.
@@ -114,6 +117,10 @@ pub trait Hook: Send + Sync {
 pub enum TurnEvent {
     Text {
         text: String,
+    },
+    /// What the provider measured about a model call, as it reports it.
+    Telemetry {
+        data: serde_json::Value,
     },
     Reasoning {
         text: String,
@@ -214,6 +221,8 @@ pub struct Agent<'a> {
     pub options: Options,
     pub tools: Vec<&'a dyn Tools>,
     pub hooks: Vec<&'a dyn Hook>,
+    /// A context the provider keeps for this session; every request names it.
+    pub context: Option<String>,
 }
 
 impl Agent<'_> {
@@ -258,7 +267,7 @@ impl Agent<'_> {
                 messages: history.clone(),
                 tools: specs.clone(),
                 options: options.clone(),
-                context_id: None,
+                context_id: self.context.clone(),
             };
             budget.calls.fetch_sub(1, Ordering::Relaxed);
             iteration += 1;
@@ -286,7 +295,8 @@ impl Agent<'_> {
                         self.reset(&mut streamed);
                     }
                     Some(Ok(Event::Done { reason, blocks })) => break Ok((reason, blocks)),
-                    Some(Ok(Event::ToolCall(_) | Event::Telemetry(_))) => {}
+                    Some(Ok(Event::Telemetry(data))) => self.emit(TurnEvent::Telemetry { data }),
+                    Some(Ok(Event::ToolCall(_))) => {}
                     Some(Err(error)) => break Err(error),
                     None => {
                         break Err(Error::Interrupted(
@@ -382,6 +392,9 @@ impl Agent<'_> {
                 role: Role::Assistant,
                 blocks,
             });
+            for hook in &self.hooks {
+                hook.before_batch(&calls);
+            }
             let mut results = Vec::with_capacity(calls.len());
             let mut at = 0;
             while at < calls.len() {

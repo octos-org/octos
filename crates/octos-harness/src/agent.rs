@@ -2,6 +2,7 @@ use std::{
     collections::{BTreeMap, VecDeque},
     path::Path,
     sync::{Arc, Mutex, atomic::Ordering},
+    time::Duration,
 };
 
 use async_trait::async_trait;
@@ -29,6 +30,9 @@ pub struct AgentConfig {
     /// None enables every built-in tool. MCP tools are opt-in through the manager.
     pub tools: Option<Vec<String>>,
     pub compaction: Compaction,
+    /// Ask a provider that keeps contexts between requests for one a
+    /// session. Other providers have none to ask for.
+    pub contexts: bool,
 }
 
 /// What is done about a session that no longer fits the context window.
@@ -60,6 +64,8 @@ impl Default for AgentConfig {
                 Ok("summary") => Compaction::Summary,
                 _ => Compaction::Trim,
             },
+            // OCTOS_CONTEXTS=0 sends every request whole, as before.
+            contexts: std::env::var("OCTOS_CONTEXTS").as_deref() != Ok("0"),
         }
     }
 }
@@ -86,6 +92,51 @@ pub struct Session {
     instructions: String,
     /// How many images the model has turned out to accept, once it refused some.
     vision: Mutex<Option<usize>>,
+    context: Option<Context>,
+}
+
+/// A context a provider keeps for a session. The provider is told to drop
+/// it when the session ends.
+struct Context {
+    provider: Arc<dyn LlmProvider>,
+    id: String,
+}
+
+impl Context {
+    /// Tell the provider something about the context, without waiting for it.
+    fn tell(&self, what: Told) {
+        let (provider, id) = (self.provider.clone(), self.id.clone());
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        runtime.spawn(async move {
+            let Some(control) = provider.control() else {
+                return;
+            };
+            let _ = match what {
+                Told::ToolsRun => control.hint_tool_wait(&id, TOOL_WAIT).await,
+                Told::Idle => control.pin_context(&id, IDLE).await,
+                Told::Over => control.drop_context(&id).await,
+            };
+        });
+    }
+}
+
+enum Told {
+    ToolsRun,
+    Idle,
+    Over,
+}
+
+/// How long the tools of a reply are taken to run, for a provider that asks.
+const TOOL_WAIT: Duration = Duration::from_secs(15);
+/// How long a session's context is kept ready between turns.
+const IDLE: Duration = Duration::from_secs(600);
+
+impl Drop for Context {
+    fn drop(&mut self) {
+        self.tell(Told::Over);
+    }
 }
 
 impl Session {
@@ -97,6 +148,7 @@ impl Session {
             usage: Usage::default(),
             instructions: String::new(),
             vision: Mutex::new(None),
+            context: None,
         })
     }
 
@@ -162,6 +214,10 @@ impl Agent {
         if cancel.is_cancelled() {
             session.commands.stop_foreground_and_wait().await;
         }
+        // Another turn may follow after a while.
+        if let Some(context) = &session.context {
+            context.tell(Told::Idle);
+        }
         let usage = budget.usage();
         session.usage += usage;
         let result = result
@@ -189,14 +245,30 @@ impl Agent {
         child: bool,
         budget: &Budget,
     ) -> Result<String, Failure> {
+        // A context of this provider, for a provider that keeps contexts.
+        let held = session.context.as_ref();
+        if !held.is_some_and(|held| Arc::ptr_eq(&held.provider, &self.provider)) {
+            session.context = None;
+            let control = self.provider.control().filter(|_| self.config.contexts);
+            if let Some(control) = control
+                && let Ok(id) = control.create_context(None).await
+            {
+                session.context = Some(Context {
+                    provider: self.provider.clone(),
+                    id,
+                });
+            }
+        }
         let Session {
             workspace,
             commands,
             history,
             instructions,
             vision,
+            context,
             ..
         } = session;
+        let context = &*context;
         let vision = &*vision;
         let system = if instructions.is_empty() {
             self.config.system_prompt.clone()
@@ -236,6 +308,7 @@ impl Agent {
             vision,
             fixed,
             provider: &*self.provider,
+            context: context.as_ref(),
             budget,
             cancel,
             state: Mutex::new(State {
@@ -255,6 +328,7 @@ impl Agent {
             options: self.config.model.clone(),
             tools,
             hooks: vec![&policy],
+            context: context.as_ref().map(|context| context.id.clone()),
         };
         kernel.run(history, prompt, cancel, budget).await
     }
@@ -377,6 +451,7 @@ struct Policy<'a> {
     fixed: usize,
     /// For the summary call of [`Compaction::Summary`].
     provider: &'a dyn LlmProvider,
+    context: Option<&'a Context>,
     budget: &'a Budget,
     cancel: &'a CancellationToken,
     state: Mutex<State>,
@@ -405,6 +480,13 @@ struct State {
 impl octos_kernel::Hook for Policy<'_> {
     fn event(&self, event: TurnEvent) {
         self.host.event(event);
+    }
+
+    /// The provider may keep the context ready while the tools run.
+    fn before_batch(&self, _calls: &[ToolCall]) {
+        if let Some(context) = self.context {
+            context.tell(Told::ToolsRun);
+        }
     }
 
     async fn before_request(&self, history: &mut Vec<Message>, options: &mut Options) {
@@ -705,6 +787,156 @@ mod tests {
                 blocks,
             })]))
         }
+    }
+
+    /// A provider that keeps contexts, and notes what it is asked.
+    struct Keeping {
+        replies: Scripted,
+        asked: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl Keeping {
+        fn note<'a, T: Send + 'a>(
+            &'a self,
+            what: String,
+            answer: T,
+        ) -> futures::future::BoxFuture<'a, Result<T, octos_llm::Error>> {
+            self.asked.lock().unwrap().push(what);
+            Box::pin(async move { Ok(answer) })
+        }
+    }
+
+    impl octos_llm::SessionControl for Keeping {
+        fn create_context<'a>(
+            &'a self,
+            parent: Option<&'a str>,
+        ) -> futures::future::BoxFuture<'a, Result<String, octos_llm::Error>> {
+            self.note(format!("create {parent:?}"), "kept".to_string())
+        }
+        fn drop_context<'a>(
+            &'a self,
+            id: &'a str,
+        ) -> futures::future::BoxFuture<'a, Result<(), octos_llm::Error>> {
+            self.note(format!("drop {id}"), ())
+        }
+        fn pin_context<'a>(
+            &'a self,
+            id: &'a str,
+            _ttl: Duration,
+        ) -> futures::future::BoxFuture<'a, Result<(), octos_llm::Error>> {
+            self.note(format!("pin {id}"), ())
+        }
+        fn hint_tool_wait<'a>(
+            &'a self,
+            id: &'a str,
+            _eta: Duration,
+        ) -> futures::future::BoxFuture<'a, Result<(), octos_llm::Error>> {
+            self.note(format!("hint {id}"), ())
+        }
+    }
+
+    impl LlmProvider for Keeping {
+        fn stream(
+            &self,
+            request: Request,
+        ) -> futures::stream::BoxStream<'static, Result<Event, octos_llm::Error>> {
+            let asked = format!("request {:?}", request.context_id);
+            self.asked.lock().unwrap().push(asked);
+            self.replies.stream(request)
+        }
+        fn control(&self) -> Option<&dyn octos_llm::SessionControl> {
+            Some(self)
+        }
+    }
+
+    /// What the provider was asked, once `last` is among it.
+    async fn asked_until(asked: &Arc<Mutex<Vec<String>>>, last: &str) -> Vec<String> {
+        let seen = async {
+            while !asked.lock().unwrap().iter().any(|what| what == last) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(5), seen)
+            .await
+            .unwrap();
+        asked.lock().unwrap().clone()
+    }
+
+    #[tokio::test]
+    async fn a_session_keeps_one_context_with_a_provider_that_has_them() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("note.txt"), "hello").unwrap();
+        let cancel = CancellationToken::new();
+        let read = Block::ToolCall(ToolCall {
+            id: "c1".into(),
+            name: "read_file".into(),
+            arguments: serde_json::json!({"path": "note.txt"}),
+            signature: None,
+            invalid_arguments: false,
+        });
+        let done = || {
+            vec![Block::Text {
+                text: "done".into(),
+            }]
+        };
+        let run = |contexts: bool| {
+            let asked = Arc::new(Mutex::new(Vec::new()));
+            let replies = VecDeque::from([vec![read.clone()], done(), done()]);
+            let provider = Arc::new(Keeping {
+                replies: Scripted(Mutex::new(replies)),
+                asked: asked.clone(),
+            });
+            let config = AgentConfig {
+                require_approval: false,
+                contexts,
+                ..AgentConfig::default()
+            };
+            (Agent::new(provider, config), asked)
+        };
+
+        let (agent, asked) = run(true);
+        let mut session = Session::new(dir.path()).unwrap();
+        agent
+            .turn(&mut session, "read it", &(), &cancel)
+            .await
+            .unwrap();
+        agent
+            .turn(&mut session, "again", &(), &cancel)
+            .await
+            .unwrap();
+        drop(session);
+        let asked = asked_until(&asked, "drop kept").await;
+        // Created once, named in every request of both turns, hinted at
+        // while the tool ran, kept ready after each turn, dropped at the end.
+        assert_eq!(
+            asked
+                .iter()
+                .filter(|what| what.starts_with("create"))
+                .count(),
+            1
+        );
+        assert_eq!(asked[0], "create None");
+        let requests = asked.iter().filter(|what| what.starts_with("request"));
+        assert_eq!(requests.clone().count(), 3);
+        assert!(
+            requests
+                .clone()
+                .all(|what| what == "request Some(\"kept\")")
+        );
+        assert_eq!(asked.iter().filter(|what| *what == "hint kept").count(), 1);
+        assert_eq!(asked.iter().filter(|what| *what == "pin kept").count(), 2);
+        assert_eq!(asked.last().unwrap(), "drop kept");
+
+        // Switched off, the provider is asked for nothing but replies.
+        let (agent, asked) = run(false);
+        let mut session = Session::new(dir.path()).unwrap();
+        agent
+            .turn(&mut session, "read it", &(), &cancel)
+            .await
+            .unwrap();
+        drop(session);
+        let asked = asked.lock().unwrap().clone();
+        assert_eq!(asked, ["request None", "request None"]);
     }
 
     #[tokio::test]
