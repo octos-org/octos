@@ -8,9 +8,9 @@
 //! `ctx.drop`, `task.cancel` and `task.attach` are used on its behalf.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, Weak,
         atomic::{AtomicU64, Ordering},
     },
     time::Duration,
@@ -551,6 +551,8 @@ struct Link {
     sink: AsyncMutex<SplitSink<Socket, WsMessage>>,
     next_id: AtomicU64,
     routes: Mutex<Routes>,
+    /// Dropped with the link, which ends the reader and with it the connection.
+    _owned: oneshot::Sender<()>,
 }
 
 #[derive(Default)]
@@ -560,6 +562,8 @@ struct Routes {
     /// that started or attached it names the task.
     starting: HashMap<u64, mpsc::UnboundedSender<Value>>,
     tasks: HashMap<String, mpsc::UnboundedSender<Value>>,
+    /// Calls that would have started a task but whose caller left before the reply.
+    abandoned: HashSet<u64>,
     closed: bool,
 }
 
@@ -581,12 +585,14 @@ impl Link {
             .map_err(|_| Error::Interrupted("OASP WebSocket connect timed out".into()))?
             .map_err(|e| Error::Interrupted(format!("OASP WebSocket connect failed: {e}")))?;
         let (sink, source) = socket.split();
+        let (owned, dropped) = oneshot::channel();
         let link = Arc::new(Self {
             sink: AsyncMutex::new(sink),
             next_id: AtomicU64::new(1),
             routes: Mutex::default(),
+            _owned: owned,
         });
-        tokio::spawn(link.clone().read(source));
+        tokio::spawn(Self::read(Arc::downgrade(&link), source, dropped));
         let hello = json!({
             "protocol": OASP_PROTOCOL_VERSION,
             "client": {"name": "octos-llm", "version": env!("CARGO_PKG_VERSION")},
@@ -596,12 +602,25 @@ impl Link {
         Ok(link)
     }
 
-    async fn read(self: Arc<Self>, mut source: SplitStream<Socket>) {
-        while let Some(Ok(frame)) = source.next().await {
+    /// Runs until the server closes the connection or nothing holds the
+    /// link any more; the connection ends with it either way.
+    async fn read(
+        link: Weak<Self>,
+        mut source: SplitStream<Socket>,
+        mut dropped: oneshot::Receiver<()>,
+    ) {
+        loop {
+            let frame = tokio::select! {
+                _ = &mut dropped => return,
+                frame = source.next() => frame,
+            };
+            let (Some(Ok(frame)), Some(link)) = (frame, link.upgrade()) else {
+                break;
+            };
             let text = match frame {
                 WsMessage::Text(text) => text,
                 WsMessage::Ping(payload) => {
-                    let _ = self.sink.lock().await.send(WsMessage::Pong(payload)).await;
+                    let _ = link.sink.lock().await.send(WsMessage::Pong(payload)).await;
                     continue;
                 }
                 WsMessage::Close(_) => break,
@@ -610,41 +629,58 @@ impl Link {
             let Ok(message) = serde_json::from_str::<Value>(&text) else {
                 break;
             };
-            let routes = &mut *self.routes.lock().unwrap();
-            if message.get("method").and_then(Value::as_str) == Some("task/event") {
-                let task = str_field(&message["params"], "task_id");
-                if let Some(events) = routes.tasks.get(task)
-                    && events.send(message["params"].clone()).is_err()
-                {
-                    routes.tasks.remove(task);
+            // A task whose starter has left is stopped as soon as it is named.
+            let mut orphan = None;
+            {
+                let routes = &mut *link.routes.lock().unwrap();
+                if message.get("method").and_then(Value::as_str) == Some("task/event") {
+                    let task = str_field(&message["params"], "task_id");
+                    if let Some(events) = routes.tasks.get(task)
+                        && events.send(message["params"].clone()).is_err()
+                    {
+                        routes.tasks.remove(task);
+                    }
+                } else if let Some(id) = message.get("id").and_then(Value::as_u64) {
+                    let reply = match message.get("error") {
+                        Some(error) => Err(map_rpc_error(
+                            error.get("code").and_then(Value::as_i64).unwrap_or(-32603),
+                            error
+                                .get("message")
+                                .and_then(Value::as_str)
+                                .unwrap_or("OASP RPC error"),
+                        )),
+                        None => Ok(message.get("result").cloned().unwrap_or(Value::Null)),
+                    };
+                    let task = reply
+                        .as_ref()
+                        .ok()
+                        .map(|result| str_field(result, "task_id"));
+                    if let (Some(events), Some(task)) = (routes.starting.remove(&id), task) {
+                        routes.tasks.insert(task.to_string(), events);
+                    } else if let (true, Some(task)) = (routes.abandoned.remove(&id), task) {
+                        orphan = Some(task.to_string());
+                    }
+                    if let Some(waiting) = routes.replies.remove(&id) {
+                        let _ = waiting.send(reply);
+                    }
                 }
-            } else if let Some(id) = message.get("id").and_then(Value::as_u64) {
-                let reply = match message.get("error") {
-                    Some(error) => Err(map_rpc_error(
-                        error.get("code").and_then(Value::as_i64).unwrap_or(-32603),
-                        error
-                            .get("message")
-                            .and_then(Value::as_str)
-                            .unwrap_or("OASP RPC error"),
-                    )),
-                    None => Ok(message.get("result").cloned().unwrap_or(Value::Null)),
-                };
-                if let (Some(events), Ok(result)) = (routes.starting.remove(&id), &reply) {
-                    routes
-                        .tasks
-                        .insert(str_field(result, "task_id").to_string(), events);
-                }
-                if let Some(waiting) = routes.replies.remove(&id) {
-                    let _ = waiting.send(reply);
-                }
+            }
+            if let Some(task) = orphan {
+                tokio::spawn(async move {
+                    let _ = link
+                        .call("task.cancel", json!({"task_id": task}), None)
+                        .await;
+                });
             }
         }
         // Dropping the senders tells every call and task that the link is gone.
-        let routes = &mut *self.routes.lock().unwrap();
-        routes.closed = true;
-        routes.replies.clear();
-        routes.starting.clear();
-        routes.tasks.clear();
+        if let Some(link) = link.upgrade() {
+            let routes = &mut *link.routes.lock().unwrap();
+            routes.closed = true;
+            routes.replies.clear();
+            routes.starting.clear();
+            routes.tasks.clear();
+        }
     }
 
     fn closed(&self) -> bool {
@@ -659,6 +695,19 @@ impl Link {
         params: Value,
         events: Option<mpsc::UnboundedSender<Value>>,
     ) -> Result<Value, Error> {
+        /// Takes the call's entries back when the caller stops waiting,
+        /// whether it returned, gave up or was dropped. A task the reply
+        /// would have started is then stopped when the reply names it.
+        struct Waiting<'a>(&'a Link, u64);
+        impl Drop for Waiting<'_> {
+            fn drop(&mut self) {
+                let routes = &mut *self.0.routes.lock().unwrap();
+                routes.replies.remove(&self.1);
+                if routes.starting.remove(&self.1).is_some() && !routes.closed {
+                    routes.abandoned.insert(self.1);
+                }
+            }
+        }
         let gone = || Error::Interrupted("OASP connection closed".into());
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (reply, waiting) = oneshot::channel();
@@ -672,6 +721,7 @@ impl Link {
                 routes.starting.insert(id, events);
             }
         }
+        let _waiting = Waiting(self, id);
         let frame = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
         let sent = self
             .sink
@@ -689,8 +739,9 @@ impl Link {
 }
 
 /// A server-side context as the caller holds it: the context the last reply
-/// left, and the request that reply answered. A request that continues from
-/// there is sent as that context plus what is new.
+/// left, and the messages it holds, which are the request that reply
+/// answered and the reply. A request that begins with exactly those is sent
+/// as that context plus what is new.
 #[derive(Clone, Default)]
 struct Held {
     server: Option<String>,
@@ -732,18 +783,16 @@ impl OaspProvider {
     }
 
     /// The server context this request continues and how many of its
-    /// messages that context already holds: the ones sent last time and the
-    /// reply to them.
+    /// messages that context already holds.
     fn continues(&self, request: &Request) -> Option<(String, usize)> {
         let held = self.held.lock().unwrap();
         let held = held.get(request.context_id.as_ref()?)?;
         let server = held.server.clone()?;
         let known = held.sent.len();
         let same = held.system == request.system
-            && request.messages.len() > known + 1
-            && request.messages[known].role == Role::Assistant
+            && request.messages.len() > known
             && request.messages[..known] == held.sent[..];
-        same.then_some((server, known + 1))
+        same.then_some((server, known))
     }
 
     /// Run one task to its end, forwarding what it yields. A request that
@@ -812,6 +861,8 @@ impl OaspProvider {
 
         let (mut decoder, mut out, mut forwarded, mut attached) =
             (OaspDecoder::default(), Vec::new(), false, false);
+        // The context the task left, from its last event.
+        let mut left = None;
         loop {
             let next = tokio::time::timeout(RPC_TIMEOUT, incoming.recv()).await;
             let event = match next {
@@ -840,13 +891,7 @@ impl OaspProvider {
             };
             if str_field(&event, "type") == "task.completed" {
                 let context = event.get("output_ctx_id").and_then(Value::as_str);
-                if let (Some(id), Some(server)) = (&request.context_id, context)
-                    && let Some(held) = self.held.lock().unwrap().get_mut(id)
-                {
-                    held.server = Some(server.to_string());
-                    held.system.clone_from(&request.system);
-                    held.sent.clone_from(&request.messages);
-                }
+                left = context.map(str::to_string);
                 let telemetry = json!({
                     "task_id": task,
                     "output_ctx_id": context,
@@ -864,6 +909,19 @@ impl OaspProvider {
             running.live = !matches!(pushed, Ok(true) | Err(_));
             let done = pushed.map_err(|e| (e, forwarded))?;
             for item in out.drain(..) {
+                // The context now holds the request and this reply.
+                if let (Event::Done { blocks, .. }, Some(id)) = (&item, &request.context_id)
+                    && let Some(server) = left.take()
+                    && let Some(held) = self.held.lock().unwrap().get_mut(id)
+                {
+                    held.server = Some(server);
+                    held.system.clone_from(&request.system);
+                    held.sent.clone_from(&request.messages);
+                    held.sent.push(Message {
+                        role: Role::Assistant,
+                        blocks: blocks.clone(),
+                    });
+                }
                 forwarded = true;
                 if tx.send(Ok(item)).await.is_err() {
                     return Ok(());
@@ -1169,6 +1227,7 @@ mod tests {
     /// What a scripted server does about a call.
     enum Do {
         Send(Value),
+        Pause(Duration),
         Close,
     }
 
@@ -1210,6 +1269,15 @@ mod tests {
                 let (tcp, _) = listener.accept().await.unwrap();
                 let (seen, script) = (seen.clone(), script.clone());
                 tokio::spawn(async move {
+                    // Says so when the client is gone, however the task ends.
+                    struct Gone(Calls, usize);
+                    impl Drop for Gone {
+                        fn drop(&mut self) {
+                            let gone = json!({"method": "(closed)"});
+                            self.0.lock().unwrap().push((self.1, gone));
+                        }
+                    }
+                    let _gone = Gone(seen.clone(), connection);
                     let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
                     while let Some(Ok(WsMessage::Text(frame))) = ws.next().await {
                         let call: Value = serde_json::from_str(&frame).unwrap();
@@ -1224,6 +1292,7 @@ mod tests {
                                     let frame = WsMessage::Text(frame.to_string().into());
                                     ws.send(frame).await.unwrap();
                                 }
+                                Do::Pause(time) => tokio::time::sleep(time).await,
                                 Do::Close => return,
                             }
                         }
@@ -1300,8 +1369,15 @@ mod tests {
         assert_eq!(telemetry["continued_ctx_id"], "srv1");
         assert_eq!(telemetry["messages_sent"], 1);
         assert_eq!(telemetry["timing"]["queue_ms"], 3);
-        // A history that is not the one the context holds is sent whole.
-        let other = [(USER, "other"), (ASSISTANT, "ok"), (USER, "two")];
+        // A history that is not the one the context holds is sent whole:
+        // here the second reply is not the one the server gave.
+        let other = [
+            (USER, "one"),
+            (ASSISTANT, "ok"),
+            (USER, "two"),
+            (ASSISTANT, "no"),
+            (USER, "x"),
+        ];
         let _: Vec<_> = provider.stream(ask(context, &other)).collect().await;
         // So is a request that names no context.
         let _: Vec<_> = provider.stream(ask(None, &turns)).collect().await;
@@ -1315,8 +1391,48 @@ mod tests {
         assert_eq!(delta.len(), 1);
         assert!(delta[0].to_string().contains("two") && !delta[0].to_string().contains("one"));
         assert!(submits[2].1.get("ctx_id").is_none());
-        assert_eq!(submits[2].1["delta"].as_array().unwrap().len(), 3);
+        assert_eq!(submits[2].1["delta"].as_array().unwrap().len(), 5);
         assert!(submits[3].1.get("ctx_id").is_none());
+    }
+
+    async fn until(calls: &Calls, method: &str) {
+        let seen = async {
+            while called(calls, method).is_empty() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(5), seen)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn the_connection_ends_with_the_provider() {
+        let (provider, calls) = serve(answering()).await;
+        let _: Vec<_> = provider.stream(ask(None, &[(USER, "one")])).collect().await;
+        assert!(called(&calls, "(closed)").is_empty());
+        drop(provider);
+        until(&calls, "(closed)").await;
+    }
+
+    #[tokio::test]
+    async fn a_task_whose_starter_left_before_it_was_named_is_cancelled() {
+        let (provider, calls) = serve(|_, call| match call["method"].as_str() {
+            Some("task.submit") => vec![
+                Do::Pause(Duration::from_millis(200)),
+                result(call, json!({"task_id": "late"})),
+            ],
+            _ => vec![result(call, json!({"ok": true}))],
+        })
+        .await;
+        let stream = provider.stream(ask(None, &[(USER, "one")]));
+        until(&calls, "task.submit").await;
+        drop(stream);
+        until(&calls, "task.cancel").await;
+        assert_eq!(
+            called(&calls, "task.cancel")[0].1,
+            json!({"task_id": "late"})
+        );
     }
 
     #[tokio::test]
