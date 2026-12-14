@@ -1546,11 +1546,11 @@ fn media_turn_item(media: &mut Vec<Value>, notes: &mut Vec<String>) -> Value {
     json!({"role": "user", "content": parts})
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
+#[cfg(unix)]
 mod group_override_tests {
     use super::*;
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-
     #[tokio::test]
     async fn oasp_provider_propagates_group_shared_ctx_seed_and_non_retriable_cancel() {
         let dir = tempfile::tempdir().unwrap();
