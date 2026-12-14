@@ -1546,7 +1546,7 @@ fn media_turn_item(media: &mut Vec<Value>, notes: &mut Vec<String>) -> Value {
     json!({"role": "user", "content": parts})
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod group_override_tests {
     use super::*;
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
