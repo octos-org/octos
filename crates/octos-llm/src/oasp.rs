@@ -1001,13 +1001,19 @@ impl OaspProvider {
         });
     }
 
-    /// Drop the contexts of a line, the newest first.
+    /// Drop the contexts of a line, the newest first. One the server will
+    /// not drop does not keep the older ones: each is asked for, and the
+    /// first refusal is what the caller is told.
     async fn drop_line(link: &Link, line: Vec<String>) -> Result<(), Error> {
+        let mut refused = Ok(());
         for context in line.into_iter().rev() {
             let params = json!({"ctx_id": context, "cascade": false});
-            link.call("ctx.drop", params, None).await?;
+            let dropped = link.call("ctx.drop", params, None).await;
+            if refused.is_ok() {
+                refused = dropped.map(|_| ());
+            }
         }
-        Ok(())
+        refused
     }
 
     /// The server context a caller's context stands for, once a reply has left one.
@@ -1603,6 +1609,37 @@ mod tests {
         until(&calls, "ctx.drop").await;
         let freed = json!({"ctx_id": "srv1", "cascade": false});
         assert_eq!(called(&calls, "ctx.drop")[0].1, freed);
+    }
+
+    #[tokio::test]
+    async fn a_context_the_server_will_not_drop_does_not_keep_the_older_ones() {
+        let answer = answering();
+        let (provider, calls) = serve(move |connection, call| {
+            if call["method"] == "ctx.drop" && call["params"]["ctx_id"] == "srv2" {
+                let error = json!({"code": -32602, "message": "ctx has children"});
+                return vec![Do::Send(
+                    json!({"jsonrpc": "2.0", "id": call["id"], "error": error}),
+                )];
+            }
+            answer(connection, call)
+        })
+        .await;
+        let control = provider.control().unwrap();
+        let context = control.create_context(None).await.unwrap();
+        let _: Vec<_> = provider
+            .stream(ask(Some(&context), &[(USER, "one")]))
+            .collect()
+            .await;
+        let turns = [(USER, "one"), (ASSISTANT, "ok"), (USER, "two")];
+        let _: Vec<_> = provider.stream(ask(Some(&context), &turns)).collect().await;
+        // The refusal is reported, and the older context was still asked for.
+        assert!(control.drop_context(&context).await.is_err());
+        let freed: Vec<_> = called(&calls, "ctx.drop")
+            .into_iter()
+            .map(|c| c.1)
+            .collect();
+        let dropped = |context: &str| json!({"ctx_id": context, "cascade": false});
+        assert_eq!(freed, [dropped("srv2"), dropped("srv1")]);
     }
 
     #[tokio::test]
