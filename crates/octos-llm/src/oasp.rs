@@ -1001,19 +1001,18 @@ impl OaspProvider {
         });
     }
 
-    /// Drop the contexts of a line, the newest first. One the server will
-    /// not drop does not keep the older ones: each is asked for, and the
+    /// Drop the contexts of a line. They are asked for together, so a
+    /// caller about to end does not leave the older ones waiting on the
+    /// reply for a newer one, and one the server will not drop does not
+    /// keep the others. The newest is sent first as far as that can be
+    /// arranged: nothing holds a server to taking them in that order. The
     /// first refusal is what the caller is told.
     async fn drop_line(link: &Link, line: Vec<String>) -> Result<(), Error> {
-        let mut refused = Ok(());
-        for context in line.into_iter().rev() {
+        let drops = line.into_iter().rev().map(|context| async move {
             let params = json!({"ctx_id": context, "cascade": false});
-            let dropped = link.call("ctx.drop", params, None).await;
-            if refused.is_ok() {
-                refused = dropped.map(|_| ());
-            }
-        }
-        refused
+            link.call("ctx.drop", params, None).await.map(|_| ())
+        });
+        futures::future::join_all(drops).await.into_iter().collect()
     }
 
     /// The server context a caller's context stands for, once a reply has left one.

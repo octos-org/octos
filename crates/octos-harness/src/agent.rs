@@ -912,24 +912,22 @@ mod tests {
         let asked = asked_until(&asked, "drop kept").await;
         // Created once, named in every request of both turns, hinted at
         // while the tool ran, kept ready after each turn, dropped at the end.
-        assert_eq!(
-            asked
-                .iter()
-                .filter(|what| what.starts_with("create"))
-                .count(),
-            1
-        );
-        assert_eq!(asked[0], "create None");
-        let requests = asked.iter().filter(|what| what.starts_with("request"));
-        assert_eq!(requests.clone().count(), 3);
-        assert!(
-            requests
-                .clone()
-                .all(|what| what == "request Some(\"kept\")")
-        );
-        assert_eq!(asked.iter().filter(|what| *what == "hint kept").count(), 1);
-        assert_eq!(asked.iter().filter(|what| *what == "pin kept").count(), 2);
-        assert_eq!(asked.last().unwrap(), "drop kept");
+        // What the provider is told happens in the background, when the
+        // session next waits: the first turn's pin follows the second's
+        // request. That order is the one of this test's single-threaded
+        // runtime, with nothing to wait for before a turn's first request.
+        let request = "request Some(\"kept\")";
+        let all = [
+            "create None",
+            request,
+            "hint kept",
+            request,
+            request,
+            "pin kept",
+            "pin kept",
+            "drop kept",
+        ];
+        assert_eq!(asked, all);
 
         // Switched off, the provider is asked for nothing but replies.
         let (agent, asked) = run(false);

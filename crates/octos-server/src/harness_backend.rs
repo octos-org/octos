@@ -32,10 +32,35 @@ type PendingApprovalMap = Arc<StdMutex<HashMap<String, oneshot::Sender<ApprovalD
 type SessionAllowedMap = Arc<StdMutex<HashMap<String, HashSet<String>>>>;
 type SessionPool = Arc<StdMutex<HashMap<String, Arc<AsyncMutex<HarnessSession>>>>>;
 type ActiveCancelMap = Arc<StdMutex<HashMap<String, (String, CancellationToken)>>>;
+type ProviderPool = Arc<StdMutex<HashMap<String, Kept>>>;
+/// Where a provider's failover warnings go: the events of the turn it is serving.
+type Warnings = Arc<StdMutex<Option<mpsc::WeakUnboundedSender<TurnEvent>>>>;
+
+/// All the provider of one route is made from.
+#[derive(Clone, PartialEq)]
+struct Route {
+    label: String,
+    protocol: Protocol,
+    base_url: String,
+    api_key: Option<String>,
+    model: String,
+}
+
+/// The provider a session keeps from turn to turn, so that what a provider
+/// holds between requests (a connection, a context on the server) is still
+/// there for the next turn. A turn whose routes are not the ones it was
+/// made from gets a new one.
+struct Kept {
+    primary: Route,
+    backups: Vec<Route>,
+    provider: Arc<dyn LlmProvider>,
+    warnings: Warnings,
+}
 
 /// Production [`TurnBackend`] driving `octos-harness`.
 pub struct HarnessTurnBackend {
     sessions: SessionPool,
+    providers: ProviderPool,
     active_cancels: ActiveCancelMap,
     pending_approvals: PendingApprovalMap,
     session_allowed_tools: SessionAllowedMap,
@@ -53,6 +78,7 @@ impl HarnessTurnBackend {
     pub fn new() -> Self {
         Self {
             sessions: Arc::new(StdMutex::new(HashMap::new())),
+            providers: Arc::new(StdMutex::new(HashMap::new())),
             active_cancels: Arc::new(StdMutex::new(HashMap::new())),
             pending_approvals: Arc::new(StdMutex::new(HashMap::new())),
             session_allowed_tools: Arc::new(StdMutex::new(HashMap::new())),
@@ -96,64 +122,101 @@ impl HarnessTurnBackend {
         Ok(arc)
     }
 
+    /// The provider of this turn and, when it is one the session keeps,
+    /// where its failover warnings are to be sent.
     fn resolve_provider(
         &self,
         req: &TurnRequest,
-        events: mpsc::UnboundedSender<TurnEvent>,
-    ) -> Result<Arc<dyn LlmProvider>> {
+    ) -> Result<(Arc<dyn LlmProvider>, Option<Warnings>)> {
         if let Some(ref p) = self.provider_override {
-            return Ok(p.clone());
+            return Ok((p.clone(), None));
         }
-        let (primary_label, primary_http) =
-            build_http_provider(req.llm_route.as_ref(), req.model.as_deref())?;
-        let raw_backups: Vec<(String, HttpProvider)> = req
+        let primary = resolve_route(req.llm_route.as_ref(), req.model.as_deref())?;
+        let backups: Vec<Route> = req
             .fallback_routes
             .iter()
-            .filter_map(|route| match build_http_provider(Some(route), None) {
-                Ok(pair) => Some(pair),
+            .filter_map(|route| match resolve_route(Some(route), None) {
+                Ok(route) => Some(route),
                 Err(err) => {
                     tracing::debug!(route = %route.config.label, %err, "skipping incomplete fallback route");
                     None
                 }
             })
             .collect();
-        if raw_backups.is_empty() {
-            return Ok(Arc::new(primary_http));
+        let mut pool = self.providers.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(kept) = pool
+            .get(&req.session_id)
+            .filter(|kept| kept.primary == primary && kept.backups == backups)
+        {
+            return Ok((kept.provider.clone(), Some(kept.warnings.clone())));
         }
-        // Fail over non-last routes faster on 429/529; keep full overload retries on the final route.
-        let primary = NamedProvider::new(
-            primary_label,
-            Arc::new(primary_http.with_overload_retries(2)),
+        let warnings = Warnings::default();
+        let provider = build_provider(&primary, &backups, warnings.clone())?;
+        let kept = Kept {
+            primary,
+            backups,
+            provider: provider.clone(),
+            warnings: warnings.clone(),
+        };
+        pool.insert(req.session_id.clone(), kept);
+        Ok((provider, Some(warnings)))
+    }
+}
+
+fn build_provider(
+    primary: &Route,
+    backups: &[Route],
+    warnings: Warnings,
+) -> Result<Arc<dyn LlmProvider>> {
+    let http = |route: &Route| {
+        HttpProvider::new(
+            route.protocol,
+            &route.base_url,
+            route.api_key.clone(),
+            route.model.clone(),
+        )
+    };
+    let primary_http = http(primary)?;
+    if backups.is_empty() {
+        return Ok(Arc::new(primary_http));
+    }
+    // Fail over non-last routes faster on 429/529; keep full overload retries on the final route.
+    let primary = NamedProvider::new(
+        primary.label.clone(),
+        Arc::new(primary_http.with_overload_retries(2)),
+    );
+    let mut named = Vec::with_capacity(backups.len());
+    for (idx, route) in backups.iter().enumerate() {
+        let provider = http(route)?;
+        let provider = if idx + 1 == backups.len() {
+            provider
+        } else {
+            provider.with_overload_retries(2)
+        };
+        named.push(NamedProvider::new(route.label.clone(), Arc::new(provider)));
+    }
+    let fp = FallbackProvider::new(primary, named).with_on_failover(move |ev| {
+        tracing::warn!(
+            from = %ev.from,
+            to = %ev.to,
+            reason = %ev.reason,
+            "LLM primary route failed; switching to backup"
         );
-        let backup_count = raw_backups.len();
-        let backups: Vec<NamedProvider> = raw_backups
-            .into_iter()
-            .enumerate()
-            .map(|(idx, (label, http))| {
-                let http = if idx + 1 == backup_count {
-                    http
-                } else {
-                    http.with_overload_retries(2)
-                };
-                NamedProvider::new(label, Arc::new(http))
-            })
-            .collect();
-        let fp = FallbackProvider::new(primary, backups).with_on_failover(move |ev| {
-            tracing::warn!(
-                from = %ev.from,
-                to = %ev.to,
-                reason = %ev.reason,
-                "LLM primary route failed; switching to backup"
-            );
+        let events = warnings
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .and_then(mpsc::WeakUnboundedSender::upgrade);
+        if let Some(events) = events {
             let _ = events.send(TurnEvent::Warning {
                 message: format!(
                     "Model route `{}` failed ({}); switched to backup `{}`",
                     ev.from, ev.reason, ev.to
                 ),
             });
-        });
-        Ok(Arc::new(fp))
-    }
+        }
+    });
+    Ok(Arc::new(fp))
 }
 
 pub fn parse_protocol(provider: &str) -> (Protocol, &'static str, &'static [&'static str]) {
@@ -167,6 +230,13 @@ pub fn parse_protocol(provider: &str) -> (Protocol, &'static str, &'static [&'st
             Protocol::Gemini,
             "https://generativelanguage.googleapis.com/v1beta",
             &["GEMINI_API_KEY", "GOOGLE_API_KEY"],
+        ),
+        // Only its own key: the key of another service is not sent to
+        // whatever address an OASP route names.
+        "oasp" => (
+            Protocol::Oasp,
+            "ws://127.0.0.1:8000/v1/oasp/ws",
+            &["OASP_API_KEY"],
         ),
         _ => (
             Protocol::OpenAi,
@@ -187,10 +257,7 @@ pub fn parse_effort(raw: Option<&str>) -> Option<Effort> {
     }
 }
 
-fn build_http_provider(
-    route: Option<&LlmRouteSecret>,
-    model_override: Option<&str>,
-) -> Result<(String, HttpProvider)> {
+fn resolve_route(route: Option<&LlmRouteSecret>, model_override: Option<&str>) -> Result<Route> {
     if let Some(route) = route {
         let (protocol, default_url, env_keys) = parse_protocol(&route.config.provider);
         let base_url = if route.config.base_url.trim().is_empty() {
@@ -208,9 +275,13 @@ fn build_http_provider(
             .clone()
             .filter(|k| !k.trim().is_empty())
             .or_else(|| resolve_env_key(env_keys));
-        let label = format!("{}/{model}", route.config.label);
-        let provider = HttpProvider::new(protocol, base_url, api_key, model)?;
-        return Ok((label, provider));
+        return Ok(Route {
+            label: format!("{}/{model}", route.config.label),
+            protocol,
+            base_url: base_url.to_string(),
+            api_key,
+            model,
+        });
     }
 
     // Env fallback when no stored LLM route exists yet.
@@ -235,9 +306,13 @@ fn build_http_provider(
                 "no LLM route configured; add one via `octos init` / profile settings or set OCTOS_MODEL + API key"
             )
         })?;
-    let label = format!("{provider_name}/{model}");
-    let provider = HttpProvider::new(protocol, &base_url, api_key, model)?;
-    Ok((label, provider))
+    Ok(Route {
+        label: format!("{provider_name}/{model}"),
+        protocol,
+        base_url,
+        api_key,
+        model,
+    })
 }
 
 fn resolve_env_key(env_keys: &[&str]) -> Option<String> {
@@ -634,7 +709,7 @@ impl TurnBackend for HarnessTurnBackend {
             }
         });
 
-        let provider_res = self.resolve_provider(&req, raw_tx.clone());
+        let provider_res = self.resolve_provider(&req);
         let session_res =
             self.get_or_open_session(&req.session_id, &req.workspace_root, &req.history);
         let pending_approvals = self.pending_approvals.clone();
@@ -651,7 +726,7 @@ impl TurnBackend for HarnessTurnBackend {
         tokio::spawn(async move {
             let _ = raw_tx.send(TurnEvent::Started);
 
-            let provider = match provider_res {
+            let (provider, warnings) = match provider_res {
                 Ok(p) => p,
                 Err(err) => {
                     clear_active_cancel(&active_cancels, &req.session_id, &req.turn_id);
@@ -682,9 +757,6 @@ impl TurnBackend for HarnessTurnBackend {
 
             let mut config = AgentConfig::default();
             config.model.effort = parse_effort(req.effort.as_deref());
-            // Each turn has a provider of its own, so a context is of use
-            // within the turn only and is not kept ready after it.
-            config.keep_between_turns = false;
             match req.permission_profile {
                 PermissionProfile::ReadOnly => {
                     config.sandbox = true;
@@ -717,6 +789,11 @@ impl TurnBackend for HarnessTurnBackend {
             };
 
             let mut session = session_arc.lock().await;
+            // The session's provider now serves this turn: its failover
+            // warnings go to this turn's events for as long as they are open.
+            if let Some(warnings) = warnings {
+                *warnings.lock().unwrap_or_else(|e| e.into_inner()) = Some(raw_tx.downgrade());
+            }
             let _ = agent.turn(&mut session, req.input, &hook, &cancel).await;
             drop(session);
             clear_active_cancel(&active_cancels, &req.session_id, &req.turn_id);
@@ -814,6 +891,10 @@ impl TurnBackend for HarnessTurnBackend {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(session_id);
+        self.providers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(session_id);
         let session_arc = self
             .sessions
             .lock()
@@ -839,6 +920,10 @@ impl TurnBackend for HarnessTurnBackend {
             cancel.cancel();
         }
         self.pending_approvals
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        self.providers
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clear();
@@ -1066,6 +1151,52 @@ mod tests {
         let failover = warn_rx.try_recv().expect("failover event emitted");
         assert_eq!(failover.from, "primary/429");
         assert_eq!(failover.to, "backup/ok");
+    }
+
+    #[tokio::test]
+    async fn a_session_keeps_its_provider_while_its_routes_stay_the_same() {
+        let backend = HarnessTurnBackend::new();
+        let ask = |session: &str, model: &str| TurnRequest {
+            session_id: session.into(),
+            turn_id: "trn".into(),
+            workspace_root: ".".into(),
+            input: "hello".into(),
+            media: Vec::new(),
+            history: Vec::new(),
+            permission_profile: PermissionProfile::Full,
+            model: None,
+            effort: None,
+            llm_route: Some(LlmRouteSecret {
+                config: octos_ui_protocol::LlmRouteConfig {
+                    id: "route".into(),
+                    profile_id: "profile".into(),
+                    provider: "oasp".into(),
+                    label: "local".into(),
+                    base_url: "ws://127.0.0.1:9/ws".into(),
+                    api_key_masked: None,
+                    has_api_key: false,
+                    models: vec![model.into()],
+                    is_default: true,
+                },
+                api_key: None,
+            }),
+            fallback_routes: Vec::new(),
+            mcp_connectors: Vec::new(),
+        };
+        let provider = |request: &TurnRequest| backend.resolve_provider(request).unwrap().0;
+
+        let first = provider(&ask("a", "one"));
+        // An `oasp` route is one whose provider has contexts to keep.
+        assert!(first.control().is_some());
+        assert!(Arc::ptr_eq(&first, &provider(&ask("a", "one"))));
+        // Another session has its own, and so has a turn on another model.
+        assert!(!Arc::ptr_eq(&first, &provider(&ask("b", "one"))));
+        let other = provider(&ask("a", "two"));
+        assert!(!Arc::ptr_eq(&first, &other));
+        assert!(Arc::ptr_eq(&other, &provider(&ask("a", "two"))));
+        // A closed session keeps nothing.
+        backend.close_session("a").await;
+        assert!(!Arc::ptr_eq(&other, &provider(&ask("a", "two"))));
     }
 
     struct FailingPrimary;
