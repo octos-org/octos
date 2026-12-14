@@ -114,7 +114,8 @@ fn build_oasp_provider(
 ) -> Result<Arc<dyn LlmProvider>> {
     let probe_key = api_key.clone();
     let mut provider = octos_llm::oasp::OaspProvider::from_url(base_url, api_key, model)?
-        .with_provider_label(label);
+        .with_provider_label(label)
+        .with_env_overrides();
     if let Some(t) = timeouts.0 {
         provider = provider.with_rpc_timeout(std::time::Duration::from_secs(t));
     }
