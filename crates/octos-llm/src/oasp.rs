@@ -9,7 +9,6 @@
 
 use std::{
     collections::HashMap,
-    hash::{Hash, Hasher},
     sync::{
         Arc, Mutex,
         atomic::{AtomicU64, Ordering},
@@ -695,16 +694,8 @@ impl Link {
 #[derive(Clone, Default)]
 struct Held {
     server: Option<String>,
-    system: u64,
-    sent: Vec<u64>,
-}
-
-fn digest(value: &impl serde::Serialize) -> u64 {
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    serde_json::to_string(value)
-        .expect("a message is plain data")
-        .hash(&mut hasher);
-    hasher.finish()
+    system: String,
+    sent: Vec<Message>,
 }
 
 /// OASP over one long-lived connection: tasks, and the contexts a caller
@@ -748,13 +739,10 @@ impl OaspProvider {
         let held = held.get(request.context_id.as_ref()?)?;
         let server = held.server.clone()?;
         let known = held.sent.len();
-        let same = held.system == digest(&request.system)
+        let same = held.system == request.system
             && request.messages.len() > known + 1
             && request.messages[known].role == Role::Assistant
-            && request.messages[..known]
-                .iter()
-                .map(digest)
-                .eq(held.sent.iter().copied());
+            && request.messages[..known] == held.sent[..];
         same.then_some((server, known + 1))
     }
 
@@ -856,8 +844,8 @@ impl OaspProvider {
                     && let Some(held) = self.held.lock().unwrap().get_mut(id)
                 {
                     held.server = Some(server.to_string());
-                    held.system = digest(&request.system);
-                    held.sent = request.messages.iter().map(digest).collect();
+                    held.system.clone_from(&request.system);
+                    held.sent.clone_from(&request.messages);
                 }
                 let telemetry = json!({
                     "task_id": task,
