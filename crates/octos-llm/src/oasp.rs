@@ -484,9 +484,7 @@ impl OaspProvider {
                     .map_or(messages.len(), |(orig_idx, _)| *orig_idx);
                 let items = build_oasp_input_items(messages, start_orig_idx, scope_root);
                 (Some(scoped_ctx.clone()), items, None, instructions)
-            } else if allow_continuation
-                && let Some(ref shared_cid) = self.shared_ctx_id
-            {
+            } else if allow_continuation && let Some(ref shared_cid) = self.shared_ctx_id {
                 let items = build_oasp_input_items(messages, 0, scope_root);
                 tracing::debug!(
                     shared_ctx_id = %shared_cid,
@@ -1644,8 +1642,7 @@ mod group_override_tests {
             }
         });
 
-        let endpoint =
-            OaspEndpoint::parse(&format!("unix://{}", sock.display()), None).unwrap();
+        let endpoint = OaspEndpoint::parse(&format!("unix://{}", sock.display()), None).unwrap();
         let provider = OaspProvider::new(endpoint, "glm-5.3")
             .with_group_id("grp_race_1")
             .with_shared_ctx_id("ctx_shared_root")
