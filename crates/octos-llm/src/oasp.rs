@@ -555,12 +555,16 @@ struct Link {
     _owned: oneshot::Sender<()>,
 }
 
+/// Where the events of a task a call starts will go, and the task's name
+/// when the caller knows it already, as it does when attaching.
+type Starting = (Option<String>, mpsc::UnboundedSender<Value>);
+
 #[derive(Default)]
 struct Routes {
     replies: HashMap<u64, oneshot::Sender<Result<Value, Error>>>,
     /// The events of a task go here from the moment the reply to the call
     /// that started or attached it names the task.
-    starting: HashMap<u64, mpsc::UnboundedSender<Value>>,
+    starting: HashMap<u64, Starting>,
     tasks: HashMap<String, mpsc::UnboundedSender<Value>>,
     /// Calls that would have started a task but whose caller left before the reply.
     abandoned: HashSet<u64>,
@@ -651,14 +655,25 @@ impl Link {
                         )),
                         None => Ok(message.get("result").cloned().unwrap_or(Value::Null)),
                     };
-                    let task = reply
+                    let named = reply
                         .as_ref()
                         .ok()
-                        .map(|result| str_field(result, "task_id"));
-                    if let (Some(events), Some(task)) = (routes.starting.remove(&id), task) {
-                        routes.tasks.insert(task.to_string(), events);
-                    } else if let (true, Some(task)) = (routes.abandoned.remove(&id), task) {
-                        orphan = Some(task.to_string());
+                        .map(|result| str_field(result, "task_id"))
+                        .filter(|task| !task.is_empty());
+                    match routes.starting.remove(&id) {
+                        // A reply that does not name the task leaves the
+                        // name the caller gave.
+                        Some((known, events)) if reply.is_ok() => {
+                            if let Some(task) = named.map(str::to_string).or(known) {
+                                routes.tasks.insert(task, events);
+                            }
+                        }
+                        Some(_) => {}
+                        None => {
+                            if let (true, Some(task)) = (routes.abandoned.remove(&id), named) {
+                                orphan = Some(task.to_string());
+                            }
+                        }
                     }
                     if let Some(waiting) = routes.replies.remove(&id) {
                         let _ = waiting.send(reply);
@@ -693,7 +708,7 @@ impl Link {
         &self,
         method: &str,
         params: Value,
-        events: Option<mpsc::UnboundedSender<Value>>,
+        events: Option<Starting>,
     ) -> Result<Value, Error> {
         /// Takes the call's entries back when the caller stops waiting,
         /// whether it returned, gave up or was dropped. A task the reply
@@ -852,7 +867,7 @@ impl OaspProvider {
             params["delta"] = json!(delta);
         }
         let (events, mut incoming) = mpsc::unbounded_channel();
-        let submitted = link.call("task.submit", params, Some(events)).await;
+        let submitted = link.call("task.submit", params, Some((None, events))).await;
         let task = str_field(&submitted.map_err(before)?, "task_id").to_string();
         // Stops the task when this future is dropped before the task ended,
         // as it is when nobody listens to the stream any more.
@@ -883,7 +898,8 @@ impl OaspProvider {
                     let position = json!({"task_id": task, "after_seq": decoder.last_seq});
                     link = self.link().await.map_err(|error| (error, forwarded))?;
                     running.link = link.clone();
-                    let reply = link.call("task.attach", position, Some(events)).await;
+                    let known = Some((Some(task.clone()), events));
+                    let reply = link.call("task.attach", position, known).await;
                     reply.map_err(|error| (error, forwarded))?;
                     continue;
                 }
@@ -893,6 +909,8 @@ impl OaspProvider {
                 }
             };
             if str_field(&event, "type") == "task.completed" {
+                // The task is over, whoever is still listening.
+                running.live = false;
                 let context = event.get("output_ctx_id").and_then(Value::as_str);
                 left = context.map(str::to_string);
                 let telemetry = json!({
@@ -1566,8 +1584,9 @@ mod tests {
             ],
             Some("task.attach") => {
                 assert_eq!(connection, 1);
+                // The reply does not name the task; the events still arrive.
                 vec![
-                    result(call, json!({"task_id": "t1"})),
+                    result(call, json!({"state": "running"})),
                     text("t1", 2, "tial"),
                     completed("t1", 3, "srv1"),
                 ]
