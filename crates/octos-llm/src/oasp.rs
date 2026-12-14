@@ -555,12 +555,16 @@ struct Link {
     _owned: oneshot::Sender<()>,
 }
 
+/// Where the events of a task a call starts will go, and the task's name
+/// when the caller knows it already, as it does when attaching.
+type Starting = (Option<String>, mpsc::UnboundedSender<Value>);
+
 #[derive(Default)]
 struct Routes {
     replies: HashMap<u64, oneshot::Sender<Result<Value, Error>>>,
     /// The events of a task go here from the moment the reply to the call
     /// that started or attached it names the task.
-    starting: HashMap<u64, mpsc::UnboundedSender<Value>>,
+    starting: HashMap<u64, Starting>,
     tasks: HashMap<String, mpsc::UnboundedSender<Value>>,
     /// Calls that would have started a task but whose caller left before the reply.
     abandoned: HashSet<u64>,
@@ -651,14 +655,25 @@ impl Link {
                         )),
                         None => Ok(message.get("result").cloned().unwrap_or(Value::Null)),
                     };
-                    let task = reply
+                    let named = reply
                         .as_ref()
                         .ok()
-                        .map(|result| str_field(result, "task_id"));
-                    if let (Some(events), Some(task)) = (routes.starting.remove(&id), task) {
-                        routes.tasks.insert(task.to_string(), events);
-                    } else if let (true, Some(task)) = (routes.abandoned.remove(&id), task) {
-                        orphan = Some(task.to_string());
+                        .map(|result| str_field(result, "task_id"))
+                        .filter(|task| !task.is_empty());
+                    match routes.starting.remove(&id) {
+                        // A reply that does not name the task leaves the
+                        // name the caller gave.
+                        Some((known, events)) if reply.is_ok() => {
+                            if let Some(task) = named.map(str::to_string).or(known) {
+                                routes.tasks.insert(task, events);
+                            }
+                        }
+                        Some(_) => {}
+                        None => {
+                            if let (true, Some(task)) = (routes.abandoned.remove(&id), named) {
+                                orphan = Some(task.to_string());
+                            }
+                        }
                     }
                     if let Some(waiting) = routes.replies.remove(&id) {
                         let _ = waiting.send(reply);
@@ -693,7 +708,7 @@ impl Link {
         &self,
         method: &str,
         params: Value,
-        events: Option<mpsc::UnboundedSender<Value>>,
+        events: Option<Starting>,
     ) -> Result<Value, Error> {
         /// Takes the call's entries back when the caller stops waiting,
         /// whether it returned, gave up or was dropped. A task the reply
@@ -745,6 +760,10 @@ impl Link {
 #[derive(Clone, Default)]
 struct Held {
     server: Option<String>,
+    /// The contexts of the line `server` ends, oldest first: one a reply.
+    /// They are dropped one by one, so that a context someone forked from
+    /// this line is left alone.
+    line: Vec<String>,
     system: String,
     sent: Vec<Message>,
 }
@@ -820,7 +839,11 @@ impl OaspProvider {
         if let Some(id) = &request.context_id
             && let Some(held) = self.held.lock().unwrap().get_mut(id)
         {
-            *held = Held::default();
+            // Its line is kept by name, to be freed when a reply replaces it.
+            *held = Held {
+                line: std::mem::take(&mut held.line),
+                ..Held::default()
+            };
         }
         if error.is_retryable() {
             return Err(error);
@@ -849,7 +872,7 @@ impl OaspProvider {
             params["delta"] = json!(delta);
         }
         let (events, mut incoming) = mpsc::unbounded_channel();
-        let submitted = link.call("task.submit", params, Some(events)).await;
+        let submitted = link.call("task.submit", params, Some((None, events))).await;
         let task = str_field(&submitted.map_err(before)?, "task_id").to_string();
         // Stops the task when this future is dropped before the task ended,
         // as it is when nobody listens to the stream any more.
@@ -880,7 +903,8 @@ impl OaspProvider {
                     let position = json!({"task_id": task, "after_seq": decoder.last_seq});
                     link = self.link().await.map_err(|error| (error, forwarded))?;
                     running.link = link.clone();
-                    let reply = link.call("task.attach", position, Some(events)).await;
+                    let known = Some((Some(task.clone()), events));
+                    let reply = link.call("task.attach", position, known).await;
                     reply.map_err(|error| (error, forwarded))?;
                     continue;
                 }
@@ -890,6 +914,8 @@ impl OaspProvider {
                 }
             };
             if str_field(&event, "type") == "task.completed" {
+                // The task is over, whoever is still listening.
+                running.live = false;
                 let context = event.get("output_ctx_id").and_then(Value::as_str);
                 left = context.map(str::to_string);
                 let telemetry = json!({
@@ -914,6 +940,12 @@ impl OaspProvider {
                     && let Some(server) = left.take()
                     && let Some(held) = self.held.lock().unwrap().get_mut(id)
                 {
+                    // A reply to a whole request starts a new line; the one
+                    // it replaces, as after a rewritten history, is freed.
+                    if reuse.is_none() {
+                        self.free(link.clone(), std::mem::take(&mut held.line));
+                    }
+                    held.line.push(server.clone());
                     held.server = Some(server);
                     held.system.clone_from(&request.system);
                     held.sent.clone_from(&request.messages);
@@ -958,6 +990,32 @@ impl Drop for Running {
 }
 
 impl OaspProvider {
+    /// Drop a line of contexts on the server, without waiting for the
+    /// answer; a request does not wait for it and does not fail with it.
+    fn free(&self, link: Arc<Link>, line: Vec<String>) {
+        if line.is_empty() {
+            return;
+        }
+        tokio::spawn(async move {
+            let _ = Self::drop_line(&link, line).await;
+        });
+    }
+
+    /// Drop the contexts of a line, the newest first. One the server will
+    /// not drop does not keep the older ones: each is asked for, and the
+    /// first refusal is what the caller is told.
+    async fn drop_line(link: &Link, line: Vec<String>) -> Result<(), Error> {
+        let mut refused = Ok(());
+        for context in line.into_iter().rev() {
+            let params = json!({"ctx_id": context, "cascade": false});
+            let dropped = link.call("ctx.drop", params, None).await;
+            if refused.is_ok() {
+                refused = dropped.map(|_| ());
+            }
+        }
+        refused
+    }
+
     /// The server context a caller's context stands for, once a reply has left one.
     fn server(&self, id: &str) -> Option<String> {
         self.held.lock().unwrap().get(id)?.server.clone()
@@ -981,14 +1039,17 @@ impl SessionControl for OaspProvider {
                 server: Some(server),
                 system,
                 sent,
+                ..
             }) = parent
             {
                 let link = self.link().await?;
                 let forked = link
                     .call("ctx.fork", json!({"parent_ctx_id": server}), None)
                     .await?;
+                let forked = str_field(&forked, "ctx_id").to_string();
                 held = Held {
-                    server: Some(str_field(&forked, "ctx_id").to_string()),
+                    server: Some(forked.clone()),
+                    line: vec![forked],
                     system,
                     sent,
                 };
@@ -1001,9 +1062,8 @@ impl SessionControl for OaspProvider {
     fn drop_context<'a>(&'a self, id: &'a str) -> BoxFuture<'a, Result<(), Error>> {
         Box::pin(async move {
             let held = self.held.lock().unwrap().remove(id);
-            if let Some(server) = held.and_then(|held| held.server) {
-                let params = json!({"ctx_id": server, "cascade": false});
-                self.link().await?.call("ctx.drop", params, None).await?;
+            if let Some(held) = held.filter(|held| !held.line.is_empty()) {
+                Self::drop_line(&*self.link().await?, held.line).await?;
             }
             Ok(())
         })
@@ -1393,6 +1453,22 @@ mod tests {
         assert!(submits[2].1.get("ctx_id").is_none());
         assert_eq!(submits[2].1["delta"].as_array().unwrap().len(), 5);
         assert!(submits[3].1.get("ctx_id").is_none());
+        // The line that whole request replaced is freed: its two
+        // contexts, the newer first, and nothing that descends from them.
+        let freed = async {
+            while called(&calls, "ctx.drop").len() < 2 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(5), freed)
+            .await
+            .unwrap();
+        let freed: Vec<_> = called(&calls, "ctx.drop")
+            .into_iter()
+            .map(|c| c.1)
+            .collect();
+        let dropped = |context: &str| json!({"ctx_id": context, "cascade": false});
+        assert_eq!(freed[..2], [dropped("srv2"), dropped("srv1")]);
     }
 
     async fn until(calls: &Calls, method: &str) {
@@ -1529,6 +1605,41 @@ mod tests {
         assert_eq!(submits[1].1["ctx_id"], "srv1");
         assert!(submits[2].1.get("ctx_id").is_none());
         assert_eq!(submits[2].1["delta"].as_array().unwrap().len(), 3);
+        // The line the server would not continue is freed by the new reply.
+        until(&calls, "ctx.drop").await;
+        let freed = json!({"ctx_id": "srv1", "cascade": false});
+        assert_eq!(called(&calls, "ctx.drop")[0].1, freed);
+    }
+
+    #[tokio::test]
+    async fn a_context_the_server_will_not_drop_does_not_keep_the_older_ones() {
+        let answer = answering();
+        let (provider, calls) = serve(move |connection, call| {
+            if call["method"] == "ctx.drop" && call["params"]["ctx_id"] == "srv2" {
+                let error = json!({"code": -32602, "message": "ctx has children"});
+                return vec![Do::Send(
+                    json!({"jsonrpc": "2.0", "id": call["id"], "error": error}),
+                )];
+            }
+            answer(connection, call)
+        })
+        .await;
+        let control = provider.control().unwrap();
+        let context = control.create_context(None).await.unwrap();
+        let _: Vec<_> = provider
+            .stream(ask(Some(&context), &[(USER, "one")]))
+            .collect()
+            .await;
+        let turns = [(USER, "one"), (ASSISTANT, "ok"), (USER, "two")];
+        let _: Vec<_> = provider.stream(ask(Some(&context), &turns)).collect().await;
+        // The refusal is reported, and the older context was still asked for.
+        assert!(control.drop_context(&context).await.is_err());
+        let freed: Vec<_> = called(&calls, "ctx.drop")
+            .into_iter()
+            .map(|c| c.1)
+            .collect();
+        let dropped = |context: &str| json!({"ctx_id": context, "cascade": false});
+        assert_eq!(freed, [dropped("srv2"), dropped("srv1")]);
     }
 
     #[tokio::test]
@@ -1541,8 +1652,9 @@ mod tests {
             ],
             Some("task.attach") => {
                 assert_eq!(connection, 1);
+                // The reply does not name the task; the events still arrive.
                 vec![
-                    result(call, json!({"task_id": "t1"})),
+                    result(call, json!({"state": "running"})),
                     text("t1", 2, "tial"),
                     completed("t1", 3, "srv1"),
                 ]
