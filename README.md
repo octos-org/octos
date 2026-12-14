@@ -1,5 +1,7 @@
 # Octos
 
+[中文](README-zh.md)
+
 > **Looking for legacy modules (`octos-bus`, `browser`, `research`, `office`, `voice`)?**  
 > They were extracted into standalone opt-in repos or simplified. See **[`docs/EXTENSIONS.md`](docs/EXTENSIONS.md)** for the full accounting and one-line `octos ext install`. The pre-split codebase remains intact on the `main` branch.
 

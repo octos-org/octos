@@ -9,56 +9,65 @@
 - No smoke tests: no fake-model or scripted smoke flows, no new smoke/smoketest files, scripts or CI jobs. Verify with a real model in real use.
 - No padding the slimming numbers by deleting comments or doc comments, or squeezing code onto one line. Such PRs are closed.
 
-Start with [README.md](README.md), [runtime architecture](docs/ARCHITECTURE.md),
-and, for app hosts, the
-[OctoSense integration walkthrough](docs/octosense-integration-walkthrough.md).
+Start with [README.md](README.md) ([中文](README-zh.md)) and
+[docs/EXTENSIONS.md](docs/EXTENSIONS.md).
 See [.octos/AGENTS.md](.octos/AGENTS.md) for release rules.
 
 ## Build and test
 
+CI pins Rust `1.97.1` with `--locked`:
+
 ```bash
-cargo build --workspace
-cargo test -p octos-agent test_name   # one crate, one test
-cargo clippy --workspace --all-targets -- -D warnings
-cargo fmt --all -- --check
+cargo +1.97.1 fmt --all -- --check
+cargo +1.97.1 clippy --workspace --all-targets --locked -- -D warnings
+cargo +1.97.1 test --workspace --locked
+cargo +1.97.1 test -p octos-harness test_name   # one crate, one test
 ```
 
-`octos serve` needs the `api` feature. The default `embed-llama` feature needs
-cmake and a C++ toolchain; `--no-default-features --features api` skips it.
-`model_catalog.json` at the root is compiled into `octos-llm` and is the single
-source for model names and defaults.
+All 7 workspace crates build without extra feature flags or native C++ toolchains
+(`rusqlite` bundles SQLite; TLS uses pure-Rust `rustls`). When running local
+loopback tests in `octos-server` or `octos-llm` behind a shell proxy, unset
+`http_proxy`/`https_proxy`/`all_proxy` so requests to `127.0.0.1` do not hit the
+proxy.
+
+## Architecture (7 crates, L0 / L1 / L2)
+
+| Layer | Crate | Responsibility |
+|---|---|---|
+| L0 | `crates/octos-llm` | Streaming LLM wire clients (OpenAI, OpenAI-compatible, Anthropic, Gemini, OASP), overload/transient retry backoff, `FallbackProvider`, prompt cache breakpoints, and `Effort` encoding. No agent loop or tool knowledge. |
+| L1 | `crates/octos-kernel` | Policy-free agent loop (`Agent::run`), `Tools` trait, `Hook` policy/telemetry interface, and `Budget`. Zero product policy and zero filesystem/shell/store coupling. |
+| L2 | `crates/octos-harness` | Product policy hooks (context compaction, per-iteration `MaxTokens` recovery, repeated-call guard, plan-only nudge), built-in coding tools (`exec_command`, `read_file`, `write_file`, `edit_file`, `apply_patch`, `search`, `subagent`), cross-platform sandbox (Linux `bwrap` / macOS Seatbelt), workspace/memory/skill loading, MCP client (`stdio` + Streamable HTTP), and `OCTOS_RECORD`. |
+| Wire | `crates/octos-ui-protocol` | Minimal Octos UI Protocol (OUP) JSON-RPC 2.0 wire types, event constants, and frame codec. |
+| Store | `crates/octos-store` | Unified SQLite + JSONL persistence for sessions, messages, usage, users, one-time login links, team workspace grants, goals/cron, LLM routes, and MCP connectors. |
+| Server | `crates/octos-server` | Thin Axum HTTP + `/api/ui-protocol/ws` server driving `octos-harness` via `HarnessTurnBackend`, with solo loopback mode, minimal multi-user / team workspace auth, and unified `GoalRunner` (goals + cron). |
+| CLI | `crates/octos-cli` | Thin `octos` binary (`chat`, `serve`, `init`, `ext`, `skill`, `mcp`, `goal`, `cron`, `user`). |
 
 ## Conventions
 
-- Edition 2024. `eyre` for errors (not `anyhow`). Pure-Rust TLS (rustls, no OpenSSL).
+- Edition 2024. `eyre` for errors (not `anyhow`). Pure-Rust TLS (`rustls`, no OpenSSL).
 - `deny(unsafe_code)` workspace-wide.
 - Unit tests live inline in `#[cfg(test)]` modules; integration tests in
   `crates/*/tests/`, `#[ignore]` when they need external services.
 
 ## Boundaries
 
-- Octos owns agent execution and OUP runtime contracts. A product host owns UI,
-  app records and adapters and its app authorization policy. Keep that boundary
-  explicit; tool declarations or model text do not themselves authorize access.
-- Pin related Octos crates together in consumers. Distinguish this checkout
-  from a consumer's selected revision in integration documentation.
-- For host-owned app peers read `peers/app_binding.rs`, `peers/host_tools.rs`,
-  `peers/turn_origin.rs`, `peers/shared_history.rs` and their dispatcher call
-  sites. Preserve workspace and memory binding, peer-token and connection ownership,
-  context lifetime, tool confinement, reply correlation and origin checks.
-- A request context is a session, not a new peer. Shared history is a bounded
-  projection between separate transcripts. Preserve tool-call pairing and do
-  not merge transcripts or leak sibling context history as an incidental fix.
-- Trace the actual frontend, transport, admitted turn, agent task and tool execution lifetimes.
-  OUP stdio's writer is a dedicated OS thread; the gateway `SessionActor` is a
-  separate runtime path. Honor the embedded API's 8 MiB worker-stack requirement.
-- Protocol changes must align the OUP specification, core types and codecs,
-  dispatcher, capability advertisement, permissions and affected clients.
-  Read [the protocol specification](api/OCTOS_UI_PROTOCOL_V1_SPEC_2026-04-24.md).
+- Keep the L0 -> L1 -> L2 dependency direction strict: `octos-llm` does not know
+  about loops or tools; `octos-kernel` stays policy-free; product policies and
+  tools belong in `octos-harness`; persistence and transport belong in
+  `octos-store` and `octos-server`.
+- Octos owns agent execution and OUP runtime contracts. Product hosts
+  (`octoscode-web`, `octoscode`) own UI, app records, and host authorization
+  policy. Tool declarations or model text do not themselves authorize access.
+- Peripheral capabilities (`web-tools`, `office`, `voice`, `channels`) live in
+  standalone opt-in extension repositories attached via MCP / OUP (see
+  [docs/EXTENSIONS.md](docs/EXTENSIONS.md)); do not re-embed them in the core
+  7-crate workspace.
+- Protocol changes must align `crates/octos-ui-protocol`, `crates/octos-server`,
+  capability/permission checks, and affected clients. Read
+  [the protocol specification](api/OCTOS_UI_PROTOCOL_V1_SPEC_2026-04-24.md).
 - Run focused existing tests for changed behavior, including negative
-  authorization and cancellation cases where relevant. Repository-wide checks are
-  listed in README. For documentation changes, verify source links and symbols
-  and run `git diff --check`. Record executed checks in the PR description.
-- Keep English and Chinese README entry points aligned. Preserve existing unrelated
-  work and do not change consumer pins, deploy services or publish as part of
-  a documentation correction unless requested.
+  authorization and cancellation cases where relevant. For documentation
+  changes, verify source links and symbols and run `git diff --check`.
+- Keep [README.md](README.md) and [README-zh.md](README-zh.md) aligned. Preserve
+  unrelated work and do not push to `main`, change consumer pins, or deploy
+  services unless requested.
