@@ -760,9 +760,10 @@ impl Link {
 #[derive(Clone, Default)]
 struct Held {
     server: Option<String>,
-    /// The first context of the line `server` descends from. Dropping it
-    /// with its descendants frees the whole line.
-    root: Option<String>,
+    /// The contexts of the line `server` ends, oldest first: one a reply.
+    /// They are dropped one by one, so that a context someone forked from
+    /// this line is left alone.
+    line: Vec<String>,
     system: String,
     sent: Vec<Message>,
 }
@@ -840,7 +841,7 @@ impl OaspProvider {
         {
             // Its line is kept by name, to be freed when a reply replaces it.
             *held = Held {
-                root: held.root.take(),
+                line: std::mem::take(&mut held.line),
                 ..Held::default()
             };
         }
@@ -941,11 +942,10 @@ impl OaspProvider {
                 {
                     // A reply to a whole request starts a new line; the one
                     // it replaces, as after a rewritten history, is freed.
-                    if reuse.is_none()
-                        && let Some(old) = held.root.replace(server.clone())
-                    {
-                        self.free(link.clone(), old);
+                    if reuse.is_none() {
+                        self.free(link.clone(), std::mem::take(&mut held.line));
                     }
+                    held.line.push(server.clone());
                     held.server = Some(server);
                     held.system.clone_from(&request.system);
                     held.sent.clone_from(&request.messages);
@@ -990,12 +990,24 @@ impl Drop for Running {
 }
 
 impl OaspProvider {
-    /// Drop a line of contexts on the server, without waiting for the answer.
-    fn free(&self, link: Arc<Link>, root: String) {
+    /// Drop a line of contexts on the server, without waiting for the
+    /// answer; a request does not wait for it and does not fail with it.
+    fn free(&self, link: Arc<Link>, line: Vec<String>) {
+        if line.is_empty() {
+            return;
+        }
         tokio::spawn(async move {
-            let params = json!({"ctx_id": root, "cascade": true});
-            let _ = link.call("ctx.drop", params, None).await;
+            let _ = Self::drop_line(&link, line).await;
         });
+    }
+
+    /// Drop the contexts of a line, the newest first.
+    async fn drop_line(link: &Link, line: Vec<String>) -> Result<(), Error> {
+        for context in line.into_iter().rev() {
+            let params = json!({"ctx_id": context, "cascade": false});
+            link.call("ctx.drop", params, None).await?;
+        }
+        Ok(())
     }
 
     /// The server context a caller's context stands for, once a reply has left one.
@@ -1031,7 +1043,7 @@ impl SessionControl for OaspProvider {
                 let forked = str_field(&forked, "ctx_id").to_string();
                 held = Held {
                     server: Some(forked.clone()),
-                    root: Some(forked),
+                    line: vec![forked],
                     system,
                     sent,
                 };
@@ -1044,9 +1056,8 @@ impl SessionControl for OaspProvider {
     fn drop_context<'a>(&'a self, id: &'a str) -> BoxFuture<'a, Result<(), Error>> {
         Box::pin(async move {
             let held = self.held.lock().unwrap().remove(id);
-            if let Some(root) = held.and_then(|held| held.root) {
-                let params = json!({"ctx_id": root, "cascade": true});
-                self.link().await?.call("ctx.drop", params, None).await?;
+            if let Some(held) = held.filter(|held| !held.line.is_empty()) {
+                Self::drop_line(&*self.link().await?, held.line).await?;
             }
             Ok(())
         })
@@ -1436,10 +1447,22 @@ mod tests {
         assert!(submits[2].1.get("ctx_id").is_none());
         assert_eq!(submits[2].1["delta"].as_array().unwrap().len(), 5);
         assert!(submits[3].1.get("ctx_id").is_none());
-        // The line that whole request replaced is freed.
-        until(&calls, "ctx.drop").await;
-        let freed = json!({"ctx_id": "srv1", "cascade": true});
-        assert_eq!(called(&calls, "ctx.drop")[0].1, freed);
+        // The line that whole request replaced is freed: its two
+        // contexts, the newer first, and nothing that descends from them.
+        let freed = async {
+            while called(&calls, "ctx.drop").len() < 2 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(5), freed)
+            .await
+            .unwrap();
+        let freed: Vec<_> = called(&calls, "ctx.drop")
+            .into_iter()
+            .map(|c| c.1)
+            .collect();
+        let dropped = |context: &str| json!({"ctx_id": context, "cascade": false});
+        assert_eq!(freed[..2], [dropped("srv2"), dropped("srv1")]);
     }
 
     async fn until(calls: &Calls, method: &str) {
@@ -1513,7 +1536,7 @@ mod tests {
         assert_eq!(called(&calls, "ctx.hint")[0].1, hint);
         assert_eq!(
             called(&calls, "ctx.drop")[0].1,
-            json!({"ctx_id": "srv1", "cascade": true})
+            json!({"ctx_id": "srv1", "cascade": false})
         );
 
         // The child continues from where the parent was.
@@ -1578,7 +1601,7 @@ mod tests {
         assert_eq!(submits[2].1["delta"].as_array().unwrap().len(), 3);
         // The line the server would not continue is freed by the new reply.
         until(&calls, "ctx.drop").await;
-        let freed = json!({"ctx_id": "srv1", "cascade": true});
+        let freed = json!({"ctx_id": "srv1", "cascade": false});
         assert_eq!(called(&calls, "ctx.drop")[0].1, freed);
     }
 
