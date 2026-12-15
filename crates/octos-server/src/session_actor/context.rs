@@ -207,6 +207,9 @@ pub(super) struct LoopPromptContextScratch {
     /// iterations to avoid re-capturing an already-merged `messages[0]`
     /// (see analogue in `AppUiLoopPromptScratch`).
     runtime_system: Option<Message>,
+    /// Escalated context-pressure tier after `PromptContextPhase::Retry`
+    /// recoveries in this turn (see analogue in `AppUiLoopPromptScratch`).
+    retry_pressure_level: u8,
 }
 
 pub(super) struct SessionActorPromptContextBridge {
@@ -250,6 +253,7 @@ impl SessionActorPromptContextBridge {
             supports_media: true,
             max_prompt_token_estimate: None,
             context_pressure_budget: None,
+            strip_reasoning_content: false,
             model_capability_id: format!("{}/{}", request.provider_name, request.model_id),
             redact_memory_events: false,
         }
@@ -279,6 +283,7 @@ impl PromptContextManager for SessionActorPromptContextBridge {
                 manager,
                 observed_messages: messages.len(),
                 runtime_system: None,
+                retry_pressure_level: 0,
             });
         }
         let scratch = scratch_guard
@@ -294,33 +299,54 @@ impl PromptContextManager for SessionActorPromptContextBridge {
             scratch.observed_messages = messages.len();
         }
 
+        let is_retry = request.phase == PromptContextPhase::Retry;
+        if is_retry {
+            scratch.retry_pressure_level = scratch.retry_pressure_level.saturating_add(1);
+        }
         let threshold = Self::threshold_tokens(&request);
         let mut compaction_performed = false;
-        if scratch
+        let over_threshold = scratch
             .manager
-            .should_auto_compact(threshold, policy.include_reasoning)
-            && let Some(record) = scratch.manager.auto_compact_extractive(
-                CompactContextPolicy {
-                    trigger: format!("agent_loop:{}", request.phase.as_str()),
-                    include_reasoning_in_budget: policy.include_reasoning,
-                    ..CompactContextPolicy::default()
-                },
-                &policy,
-                threshold.clamp(256, 4096) as u32,
-            )
-        {
-            compaction_performed = record.output_generation.is_some();
-            info!(
-                session = %self.session_key,
-                phase = request.phase.as_str(),
-                iteration = request.iteration,
-                compaction_id = %record.compaction_id.as_str(),
-                checkpoint_id = %record.checkpoint_id.as_str(),
-                token_estimate_before = record.token_estimate_before,
-                token_estimate_after = ?record.token_estimate_after,
-                "context manager compact_context installed for in-loop model prompt"
-            );
-            publish_context_manager_status(&self.session_key, &scratch.manager);
+            .should_auto_compact(threshold, policy.include_reasoning);
+        if over_threshold || is_retry {
+            let mut compact_policy = CompactContextPolicy {
+                trigger: format!("agent_loop:{}", request.phase.as_str()),
+                include_reasoning_in_budget: policy.include_reasoning,
+                ..CompactContextPolicy::default()
+            };
+            if is_retry {
+                let current_est = scratch
+                    .manager
+                    .token_estimate_for_reasoning(policy.include_reasoning);
+                let retry_keep = (current_est / 3).min(threshold / 3).max(1024);
+                compact_policy.keep_recent_tokens = Some(retry_keep);
+                compact_policy.keep_recent_items = compact_policy.keep_recent_items.min(2);
+            }
+            if (over_threshold
+                || !scratch
+                    .manager
+                    .compaction_input(&compact_policy, &policy)
+                    .messages
+                    .is_empty())
+                && let Some(record) = scratch.manager.auto_compact_extractive(
+                    compact_policy,
+                    &policy,
+                    threshold.clamp(256, 4096) as u32,
+                )
+            {
+                compaction_performed = record.output_generation.is_some();
+                info!(
+                    session = %self.session_key,
+                    phase = request.phase.as_str(),
+                    iteration = request.iteration,
+                    compaction_id = %record.compaction_id.as_str(),
+                    checkpoint_id = %record.checkpoint_id.as_str(),
+                    token_estimate_before = record.token_estimate_before,
+                    token_estimate_after = ?record.token_estimate_after,
+                    "context manager compact_context installed for in-loop model prompt"
+                );
+                publish_context_manager_status(&self.session_key, &scratch.manager);
+            }
         }
 
         // Capture runtime System once per turn at TurnStart, reuse on
@@ -334,7 +360,21 @@ impl PromptContextManager for SessionActorPromptContextBridge {
                 .cloned();
         }
         let runtime_system = scratch.runtime_system.clone();
-        let frame = scratch.manager.for_prompt(&policy);
+        let mut out_policy = policy.clone();
+        let pressure_numerator = match scratch.retry_pressure_level {
+            0 => 85,
+            1 => 65,
+            _ => 45,
+        };
+        let pressure_budget = (request.context_window as usize * pressure_numerator / 100).max(1);
+        out_policy.context_pressure_budget = Some(pressure_budget);
+        if scratch.retry_pressure_level > 0 {
+            out_policy.strip_reasoning_content = true;
+            if scratch.retry_pressure_level >= 2 {
+                out_policy.max_prompt_token_estimate = Some(pressure_budget);
+            }
+        }
+        let frame = scratch.manager.for_prompt(&out_policy);
         let prompt_replaced = messages.len() != frame.messages.len()
             || messages
                 .iter()
@@ -417,5 +457,68 @@ impl PromptContextManager for SessionActorPromptContextBridge {
             token_estimate: Some(frame.report.token_estimate),
             generation: Some(frame.context_state.generation),
         })
+    }
+}
+
+#[cfg(test)]
+mod session_actor_retry_pressure_tests {
+    use super::*;
+    use octos_core::ToolCall;
+
+    #[test]
+    fn session_actor_bridge_applies_context_pressure_and_sticky_retry() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let session_key = SessionKey::new("test", "test-session-actor-retry");
+        let cm = Arc::new(StdMutex::new(ContextManager::new(
+            session_key.0.clone(),
+            None,
+        )));
+        let bridge =
+            SessionActorPromptContextBridge::new(session_key, dir.path().to_path_buf(), cm, None);
+
+        let mut messages = vec![
+            Message::system("System prompt."),
+            Message::user("Solve optimization problem."),
+        ];
+        for i in 0..3 {
+            let call_id = format!("call_{i}");
+            let mut assistant = Message::assistant("");
+            assistant.reasoning_content = Some(format!("chain_{i} ").repeat(1_500));
+            assistant.tool_calls = Some(vec![ToolCall {
+                id: call_id.clone(),
+                name: "shell".to_string(),
+                arguments: serde_json::json!({"command": "echo ok"}),
+                metadata: None,
+            }]);
+            messages.push(assistant);
+            let mut tool = Message::user("ok");
+            tool.role = MessageRole::Tool;
+            tool.tool_call_id = Some(call_id);
+            messages.push(tool);
+        }
+
+        let make_req = |phase: PromptContextPhase, iteration: u32| PromptContextRequest {
+            phase,
+            iteration,
+            provider_name: "oasp".to_string(),
+            model_id: "DeepSeek-V4.1-Flash".to_string(),
+            context_window: 110_464,
+            cancel: None,
+        };
+
+        bridge
+            .prepare_prompt(make_req(PromptContextPhase::TurnStart, 1), &mut messages)
+            .expect("turn start");
+        assert!(messages.iter().any(|m| m.reasoning_content.is_some()));
+
+        bridge
+            .prepare_prompt(make_req(PromptContextPhase::Retry, 1), &mut messages)
+            .expect("retry");
+        assert!(messages.iter().all(|m| m.reasoning_content.is_none()));
+
+        bridge
+            .prepare_prompt(make_req(PromptContextPhase::Iteration, 2), &mut messages)
+            .expect("iteration after retry");
+        assert!(messages.iter().all(|m| m.reasoning_content.is_none()));
     }
 }

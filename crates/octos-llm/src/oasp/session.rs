@@ -439,6 +439,10 @@ impl OaspSessionHandle {
             .map(|(_, a)| a.ctx_id)
             .collect();
         *self.latest_ctx_id.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        self.drop_ctx_ids_cascade(ids).await
+    }
+
+    async fn drop_ctx_ids_cascade(&self, ids: HashSet<String>) -> Vec<String> {
         if ids.is_empty() {
             return Vec::new();
         }
@@ -459,10 +463,29 @@ impl OaspSessionHandle {
     }
 
     pub fn spawn_drop_all_anchors_cascade(&self) {
+        // Clear local continuation state synchronously so an immediately
+        // following retry request cannot race with the background task and
+        // reuse a stale pre-compaction / pre-overflow `ctx_id`.
+        *self.latest_ctx_id.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        let pre_drained: Option<HashSet<String>> = self
+            .continuations
+            .try_lock()
+            .ok()
+            .map(|mut guard| guard.drain().map(|(_, a)| a.ctx_id).collect());
         let handle = self.clone();
         if let Ok(rt) = tokio::runtime::Handle::try_current() {
             rt.spawn(async move {
-                let _ = handle.drop_all_anchors_cascade().await;
+                let ids = match pre_drained {
+                    Some(ids) => ids,
+                    None => handle
+                        .continuations
+                        .lock()
+                        .await
+                        .drain()
+                        .map(|(_, a)| a.ctx_id)
+                        .collect(),
+                };
+                let _ = handle.drop_ctx_ids_cascade(ids).await;
             });
         }
     }

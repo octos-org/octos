@@ -993,6 +993,7 @@ pub(super) fn appui_context_prompt_policy(
         supports_media: true,
         max_prompt_token_estimate: None,
         context_pressure_budget: None,
+        strip_reasoning_content: false,
         model_capability_id: format!(
             "{}/{}",
             llm_provider.provider_name(),
@@ -1644,6 +1645,12 @@ pub(super) struct AppUiLoopPromptScratch {
     /// this turn (`context.state.v1`). `None` until the first report, so a
     /// fresh turn always reports once.
     pub(super) last_reported_token_estimate: Option<usize>,
+    /// Escalated context-pressure tier after `PromptContextPhase::Retry`
+    /// recoveries in this turn. Sticky across subsequent `Iteration` projections
+    /// so `loop_runner`'s `Retry -> continue -> Iteration` bounce (and later
+    /// tool iterations of the same overflowing turn) cannot re-inflate the
+    /// prompt back above the provider window.
+    pub(super) retry_pressure_level: u8,
 }
 
 /// Minimum movement of the token estimate before another
@@ -1848,6 +1855,7 @@ impl AppUiPromptContextBridge {
             supports_media: true,
             max_prompt_token_estimate: None,
             context_pressure_budget: None,
+            strip_reasoning_content: false,
             model_capability_id: format!("{}/{}", request.provider_name, request.model_id),
             redact_memory_events: false,
         }
@@ -1925,6 +1933,7 @@ impl PromptContextManager for AppUiPromptContextBridge {
                 runtime_system: None,
                 source_watermark,
                 last_reported_token_estimate: None,
+                retry_pressure_level: 0,
             });
         }
         let scratch = scratch_guard
@@ -1978,19 +1987,41 @@ impl PromptContextManager for AppUiPromptContextBridge {
         // drops (codex round-2): on the stdio transport the delivery path can
         // block on a bounded SyncSender under backpressure, and a blocking
         // send while holding the scratch mutex would stall the bridge.
+        let is_retry = request.phase == PromptContextPhase::Retry;
+        if is_retry {
+            scratch.retry_pressure_level = scratch.retry_pressure_level.saturating_add(1);
+        }
         let mut lifecycle_events: Vec<UiNotification> = Vec::new();
-        let compaction_pass = if scratch
+        let over_threshold = scratch
             .manager
-            .should_auto_compact(threshold, policy.include_reasoning)
-        {
-            let budgets = appui_compaction_budgets(threshold);
+            .should_auto_compact(threshold, policy.include_reasoning);
+        let compaction_pass = if over_threshold || is_retry {
+            let effective_threshold = if is_retry {
+                let current_est = scratch
+                    .manager
+                    .token_estimate_for_reasoning(policy.include_reasoning);
+                threshold.min(current_est.saturating_mul(3) / 4).max(1)
+            } else {
+                threshold
+            };
+            let budgets = appui_compaction_budgets(effective_threshold);
             let trigger = format!("agent_loop:{}", request.phase.as_str());
             let mut compact_policy = appui_semantic_compact_policy(trigger.clone(), budgets);
             compact_policy.include_reasoning_in_budget = policy.include_reasoning;
-            scratch
-                .manager
-                .should_retry_compaction(&compact_policy)
-                .then_some((trigger, budgets.summary_budget, compact_policy))
+            if is_retry {
+                compact_policy.keep_recent_tokens = compact_policy
+                    .keep_recent_tokens
+                    .map(|keep| (keep / 2).max(1024));
+                compact_policy.keep_recent_items = compact_policy.keep_recent_items.min(2);
+            }
+            let can_compact = scratch.manager.should_retry_compaction(&compact_policy)
+                && (over_threshold
+                    || !scratch
+                        .manager
+                        .compaction_input(&compact_policy, &policy)
+                        .messages
+                        .is_empty());
+            can_compact.then_some((trigger, budgets.summary_budget, compact_policy))
         } else {
             None
         };
@@ -2083,12 +2114,29 @@ impl PromptContextManager for AppUiPromptContextBridge {
         let mut out_policy = self.outgoing_prompt_policy(&request);
         // Compaction cannot summarize the pinned tail of a long tool loop;
         // keep the outgoing request inside the provider window regardless.
-        out_policy.context_pressure_budget = Some(
-            (request.context_window as usize * APPUI_CONTEXT_PRESSURE_NUMERATOR
-                / APPUI_CONTEXT_PRESSURE_DENOMINATOR)
-                .saturating_sub(overhead)
-                .max(1),
-        );
+        // After a `ContextOverflow` retry in this turn, progressively tighten
+        // the outgoing budget and drop historical `reasoning_content` across
+        // both the `Retry` call and subsequent `Iteration` projections.
+        let pressure_numerator = match scratch.retry_pressure_level {
+            0 => APPUI_CONTEXT_PRESSURE_NUMERATOR,
+            1 => 65,
+            _ => 45,
+        };
+        let pressure_budget = (request.context_window as usize * pressure_numerator
+            / APPUI_CONTEXT_PRESSURE_DENOMINATOR)
+            .saturating_sub(overhead)
+            .max(1);
+        out_policy.context_pressure_budget = Some(pressure_budget);
+        if scratch.retry_pressure_level > 0 {
+            out_policy.strip_reasoning_content = true;
+            if scratch.retry_pressure_level >= 2 {
+                out_policy.max_prompt_token_estimate = Some(
+                    out_policy
+                        .max_prompt_token_estimate
+                        .map_or(pressure_budget, |cap| cap.min(pressure_budget)),
+                );
+            }
+        }
         let frame = scratch.manager.for_prompt(&out_policy);
         // `context.state.v1`: push the live estimate so the client's gauge
         // follows the turn instead of freezing at the session-open value
@@ -4256,4 +4304,93 @@ pub(super) fn approval_event_from_tool_request(
 /// `unspecified` when the registry has no entry.
 pub(super) fn server_risk_for(tool_name: &str) -> String {
     octos_ui_protocol::ui_protocol::tool_approval_risk(tool_name)
+}
+
+#[cfg(test)]
+mod appui_retry_context_pressure_tests {
+    use super::*;
+    use octos_core::ToolCall;
+
+    #[test]
+    fn appui_bridge_retry_strips_reasoning_and_persists_across_iteration_bounce() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let session_id = SessionKey::new("api", "test-appui-retry-reasoning");
+        let runtime = Arc::new(ServerRuntime::default());
+        let cm = Arc::new(StdMutex::new(ContextManager::new(
+            session_id.0.clone(),
+            None,
+        )));
+        let bridge =
+            AppUiPromptContextBridge::new(runtime, session_id, dir.path().to_path_buf(), cm, false);
+
+        let mut messages = vec![
+            Message::system("You are a coding assistant."),
+            Message::user("Solve optimization problem."),
+        ];
+        for i in 0..3 {
+            let call_id = format!("call_{i}");
+            let mut assistant = Message::assistant("");
+            assistant.reasoning_content = Some(format!("deep_thought_{i} ").repeat(1_500));
+            assistant.tool_calls = Some(vec![ToolCall {
+                id: call_id.clone(),
+                name: "shell".to_string(),
+                arguments: serde_json::json!({"command": "echo ok"}),
+                metadata: None,
+            }]);
+            messages.push(assistant);
+            let mut tool = Message::user("ok");
+            tool.role = MessageRole::Tool;
+            tool.tool_call_id = Some(call_id);
+            messages.push(tool);
+        }
+
+        let make_req = |phase: PromptContextPhase, iteration: u32| PromptContextRequest {
+            phase,
+            iteration,
+            provider_name: "oasp".to_string(),
+            model_id: "DeepSeek-V4.1-Flash".to_string(),
+            context_window: 110_464,
+            cancel: None,
+        };
+
+        // 1. Normal TurnStart below 85% budget retains DeepSeek reasoning.
+        let r_start = bridge
+            .prepare_prompt(make_req(PromptContextPhase::TurnStart, 1), &mut messages)
+            .expect("turn start");
+        assert!(
+            messages.iter().any(|m| m.reasoning_content.is_some()),
+            "TurnStart below budget should preserve reasoning for EffortAndThinkingToggle model"
+        );
+        let tokens_before = r_start.token_estimate.expect("token estimate");
+
+        // 2. Provider rejects with ContextOverflow -> Retry strips all reasoning.
+        let r_retry = bridge
+            .prepare_prompt(make_req(PromptContextPhase::Retry, 1), &mut messages)
+            .expect("retry");
+        assert!(
+            messages.iter().all(|m| m.reasoning_content.is_none()),
+            "Retry must strip all non-protected reasoning_content even below 85% heuristic budget"
+        );
+        assert!(r_retry.token_estimate.expect("retry tokens") < tokens_before);
+
+        // 3. Simulate loop_runner's `Retry -> continue -> Iteration` bounce:
+        //    Iteration MUST NOT restore the overflowing reasoning back into `messages`.
+        let _r_mid = bridge
+            .prepare_prompt(make_req(PromptContextPhase::Iteration, 2), &mut messages)
+            .expect("iteration after retry");
+        assert!(
+            messages.iter().all(|m| m.reasoning_content.is_none()),
+            "Iteration immediately following Retry must keep reasoning stripped"
+        );
+
+        // 4. Fresh TurnStart resets turn-local retry pressure cleanly.
+        messages.push(Message::user("Next user turn."));
+        let _r_next_turn = bridge
+            .prepare_prompt(make_req(PromptContextPhase::TurnStart, 1), &mut messages)
+            .expect("next turn start");
+        assert!(
+            messages.iter().any(|m| m.reasoning_content.is_some()),
+            "next TurnStart should reset turn-local retry_pressure_level"
+        );
+    }
 }
