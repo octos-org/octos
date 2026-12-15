@@ -1,7 +1,8 @@
-//! Minimal `octos` CLI: `chat`, `serve`, `init`, `ext`, `skill`, `mcp`, `goal`, `cron`, `user`.
+//! Minimal `octos` CLI: `chat`, `serve`, `init`, `ext`, `skill`, `mcp`, `goal`, `cron`, `user`, `migrate`.
 
 mod ext;
 mod goal_cli;
+mod migrate;
 
 use std::collections::BTreeMap;
 use std::io::{self, IsTerminal, Read, Write};
@@ -201,6 +202,9 @@ enum Commands {
         #[command(subcommand)]
         action: UserCommands,
     },
+
+    /// Migrate a v2 data directory (config, model routes, MCP servers, sessions) into this store.
+    Migrate(migrate::MigrateArgs),
 
     /// Persistent autonomous goals (create/list/status/pause/resume/run/delete).
     Goal {
@@ -574,6 +578,8 @@ async fn dispatch(command: Commands, data_dir: PathBuf) -> Result<()> {
             let store = Store::open(&data_dir)?;
             run_user(&store, action)
         }
+
+        Commands::Migrate(args) => migrate::run(&data_dir, args),
 
         Commands::Goal {
             server,
