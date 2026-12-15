@@ -72,11 +72,6 @@
         {
           inherit octos;
           default = octos;
-          octos-minimal = octos;
-          octos-full = octos.override {
-            enableAllFeatures = true;
-            enableAppSkills = true;
-          };
         }
       );
 
