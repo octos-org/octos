@@ -573,7 +573,10 @@ impl octos_kernel::Hook for Policy<'_> {
             state.recovered_context = true;
             let tokens_before = context::estimate(history);
             let half = (state.budget / 2).max(512);
-            if context::compact(history, &mut state.task, half, half) {
+            // Reasoning of the tasks before this one goes first, then the
+            // session is cut.
+            let dropped = context::drop_reasoning(&mut history[..state.task]);
+            if context::compact(history, &mut state.task, half, half) || dropped {
                 self.host
                     .event(compacted("trim", tokens_before, history, Usage::default()));
                 return Recover::Retry;
