@@ -32,8 +32,13 @@ use crate::{
 };
 
 pub const OASP_PROTOCOL_VERSION: &str = "oasp/1.0-draft";
-pub const OASP_CODE_PERMISSION_DENIED: i64 = -32012;
-pub const OASP_CODE_DEADLINE_MISSED: i64 = -32014;
+pub const OASP_CODE_PERMISSION_DENIED: i64 = -32003;
+pub const OASP_CODE_CONTEXT_NOT_FOUND: i64 = -32010;
+pub const OASP_CODE_TASK_NOT_FOUND: i64 = -32011;
+pub const OASP_CODE_GROUP_NOT_FOUND: i64 = -32012;
+pub const OASP_CODE_GROUP_CLOSED: i64 = -32014;
+pub const OASP_CODE_DEADLINE_MISSED: i64 = -32020;
+pub const OASP_CODE_UNSUPPORTED_MODALITY: i64 = -32030;
 pub const OASP_CODE_CONTEXT_LENGTH_EXCEEDED: i64 = -32015;
 pub const OASP_CODE_OVERLOADED_SHED: i64 = -32021;
 pub const OASP_CODE_CONTEXT_WINDOW_EXCEEDED: i64 = -32022;
@@ -193,7 +198,11 @@ pub fn map_rpc_error(code: i64, message: &str) -> Error {
         OASP_CODE_DEADLINE_MISSED => 408,
         OASP_CODE_PREEMPTED_UNRECOVERABLE => 503,
         OASP_CODE_PERMISSION_DENIED => 401,
-        OASP_CODE_CONSTRAINT_INVALID | -32602 => 400,
+        // Asking again as it was asked gets the same answer: a context or a
+        // task the server no longer has, a group that takes no more members.
+        OASP_CODE_CONTEXT_NOT_FOUND | OASP_CODE_TASK_NOT_FOUND => 404,
+        OASP_CODE_GROUP_NOT_FOUND | OASP_CODE_GROUP_CLOSED => 409,
+        OASP_CODE_CONSTRAINT_INVALID | OASP_CODE_UNSUPPORTED_MODALITY | -32602 => 400,
         _ if Error::is_context_overflow_message(message) || lower.contains("too large") => {
             return Error::Http {
                 status: 400,
@@ -226,6 +235,14 @@ pub fn classify_terminal_error(ev: &Value) -> Error {
         return Error::Http {
             status: 408,
             message: msg,
+        };
+    }
+    // The server stopped the task on purpose, as it does to the members of
+    // a group another member has won: the same request is not sent again.
+    if kind == "task.cancelled" {
+        return Error::Http {
+            status: 409,
+            message: format!("OASP task cancelled: {msg}"),
         };
     }
     if let Some(code) = ev.get("code").and_then(Value::as_i64) {
@@ -836,6 +853,8 @@ impl OaspProvider {
             return Err(error);
         }
         // Whatever the reason, the next try does not lean on that context.
+        // That is done here, before the error is returned, so that a caller
+        // who shortens the history and asks again cannot be given it.
         if let Some(id) = &request.context_id
             && let Some(held) = self.held.lock().unwrap().get_mut(id)
         {
@@ -845,7 +864,8 @@ impl OaspProvider {
                 ..Held::default()
             };
         }
-        if error.is_retryable() {
+        // Sent whole, a request too long for the model is as long as it was.
+        if error.is_retryable() || error.context_overflow() {
             return Err(error);
         }
         self.run(request, None, tx)
@@ -1225,6 +1245,27 @@ mod tests {
         );
         assert!(map_rpc_error(OASP_CODE_OVERLOADED_SHED, "busy").is_retryable());
         assert!(classify_terminal_error(&json!({"type": "task.deadline_missed"})).is_retryable());
+        // Codes as the protocol numbers them: -32020 is the missed deadline,
+        // and what cannot succeed when asked again is not asked again.
+        assert!(map_rpc_error(-32020, "ttft deadline unachievable").is_retryable());
+        for code in [-32003, -32010, -32011, -32012, -32014, -32030] {
+            let error = map_rpc_error(code, "no");
+            assert!(!error.is_retryable() && !error.context_overflow(), "{code}");
+        }
+        let cancelled = json!({"type": "task.cancelled", "reason": "group_resolved"});
+        assert!(!classify_terminal_error(&cancelled).is_retryable());
+        for (code, message) in [
+            (
+                -32602,
+                "Prompt has 110496 tokens, which exceeds max_model_len=110464",
+            ),
+            (
+                -32603,
+                "upstream failed: context_length_exceeded (110496 > 110464)",
+            ),
+        ] {
+            assert!(map_rpc_error(code, message).context_overflow(), "{code}");
+        }
     }
 
     #[tokio::test]
@@ -1571,12 +1612,15 @@ mod tests {
         assert_eq!(called(&calls, "task.cancel")[0].1, json!({"task_id": "t1"}));
     }
 
-    #[tokio::test]
-    async fn a_context_the_server_refuses_is_replaced_by_the_whole_request() {
+    /// A server that answers every request continuing a context with `refusal`.
+    async fn refusing(
+        code: i64,
+        message: &'static str,
+    ) -> (HttpProvider, Calls, Vec<Result<Event, Error>>) {
         let answer = answering();
         let (provider, calls) = serve(move |connection, call| {
             if call["method"] == "task.submit" && call["params"].get("ctx_id").is_some() {
-                let error = json!({"code": -32602, "message": "unknown ctx"});
+                let error = json!({"code": code, "message": message});
                 return vec![Do::Send(
                     json!({"jsonrpc": "2.0", "id": call["id"], "error": error}),
                 )];
@@ -1597,6 +1641,12 @@ mod tests {
             .await;
         let turns = [(USER, "one"), (ASSISTANT, "ok"), (USER, "two")];
         let second: Vec<_> = provider.stream(ask(context, &turns)).collect().await;
+        (provider, calls, second)
+    }
+
+    #[tokio::test]
+    async fn a_context_the_server_refuses_is_replaced_by_the_whole_request() {
+        let (_provider, calls, second) = refusing(-32010, "ctx_id not found").await;
         assert!(second.iter().all(Result::is_ok));
         assert!(second.iter().any(|e| matches!(e, Ok(Event::Done { .. }))));
         let submits = called(&calls, "task.submit");
@@ -1608,6 +1658,12 @@ mod tests {
         until(&calls, "ctx.drop").await;
         let freed = json!({"ctx_id": "srv1", "cascade": false});
         assert_eq!(called(&calls, "ctx.drop")[0].1, freed);
+
+        // Too long for the model, it is no shorter sent whole: the caller is
+        // told, and the request is sent once.
+        let (_provider, calls, second) = refusing(-32022, "context window exceeded").await;
+        assert!(matches!(&second[..], [Err(error)] if error.context_overflow()));
+        assert_eq!(called(&calls, "task.submit").len(), 2);
     }
 
     #[tokio::test]
