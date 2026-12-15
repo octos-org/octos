@@ -786,6 +786,94 @@ struct Held {
     sent: Vec<Message>,
 }
 
+/// What the process sets for every OASP task, whatever asks for it:
+///
+/// - `OASP_GROUP_ID`: the group the task is submitted to, as a field only.
+/// - `OASP_SEED` (an integer) and `OASP_TEMPERATURE` (a number not below 0):
+///   sampling, in place of what a request carries.
+/// - `OASP_SCHEDULE_CLASS` (`control`, `interactive`, `agent`, `batch` or
+///   `background`) and `OASP_PRIORITY` (0 to 255): scheduling.
+///
+/// A variable that is empty is as one not set. One that cannot be read as
+/// what it stands for is not applied, as on `main`, and said so on stderr.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct Overrides {
+    group: Option<String>,
+    seed: Option<i64>,
+    temperature: Option<f32>,
+    class: Option<String>,
+    priority: Option<u8>,
+}
+
+impl Overrides {
+    pub(crate) fn from_env() -> Self {
+        let (set, ignored) = Self::read(|name| std::env::var(name).ok());
+        // Said once: a server makes a provider for every session.
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| {
+            for name in ignored {
+                eprintln!("{name} is not applied: its value is not one it can take");
+            }
+        });
+        set
+    }
+
+    /// What is set, and the names of the variables whose values were not
+    /// ones they can take.
+    fn read(var: impl Fn(&str) -> Option<String>) -> (Self, Vec<&'static str>) {
+        const CLASSES: [&str; 5] = ["control", "interactive", "agent", "batch", "background"];
+        let mut ignored = Vec::new();
+        let set = |name: &str| {
+            var(name)
+                .map(|value| value.trim().to_string())
+                .filter(|value| !value.is_empty())
+        };
+        let mut known = |name: &'static str, read: &dyn Fn(&str) -> bool| {
+            let value = set(name)?;
+            if !read(&value) {
+                ignored.push(name);
+                return None;
+            }
+            Some(value)
+        };
+        let seed = known("OASP_SEED", &|v| v.parse::<i64>().is_ok());
+        let temperature = known("OASP_TEMPERATURE", &|v| {
+            v.parse::<f32>().is_ok_and(|t| t.is_finite() && t >= 0.0)
+        });
+        let class = known("OASP_SCHEDULE_CLASS", &|v| {
+            CLASSES.contains(&v.to_ascii_lowercase().as_str())
+        });
+        let priority = known("OASP_PRIORITY", &|v| v.parse::<u8>().is_ok());
+        let set = Self {
+            group: set("OASP_GROUP_ID"),
+            seed: seed.and_then(|v| v.parse().ok()),
+            temperature: temperature.and_then(|v| v.parse().ok()),
+            class: class.map(|v| v.to_ascii_lowercase()),
+            priority: priority.and_then(|v| v.parse().ok()),
+        };
+        (set, ignored)
+    }
+
+    /// Put on the parameters of a task what is set for every task.
+    fn apply(&self, params: &mut Value) {
+        if let Some(group) = &self.group {
+            params["group_id"] = json!(group);
+        }
+        if let Some(seed) = self.seed {
+            params["generation"]["seed"] = json!(seed);
+        }
+        if let Some(temperature) = self.temperature {
+            params["generation"]["temperature"] = json!(temperature);
+        }
+        if let Some(class) = &self.class {
+            params["schedule"]["class"] = json!(class);
+        }
+        if let Some(priority) = self.priority {
+            params["schedule"]["priority"] = json!(priority);
+        }
+    }
+}
+
 /// OASP over one long-lived connection: tasks, and the contexts a caller
 /// asks to keep between them. [`HttpProvider`](crate::HttpProvider) owns one
 /// for `Protocol::Oasp` and adds its retries around [`OaspProvider::attempt`].
@@ -795,11 +883,18 @@ pub struct OaspProvider {
     model: Arc<str>,
     link: AsyncMutex<Option<Arc<Link>>>,
     held: Mutex<HashMap<String, Held>>,
+    set: Overrides,
 }
 
 impl OaspProvider {
-    pub(crate) fn new(endpoint: Url, api_key: Option<Arc<str>>, model: Arc<str>) -> Self {
+    pub(crate) fn new(
+        endpoint: Url,
+        api_key: Option<Arc<str>>,
+        model: Arc<str>,
+        set: Overrides,
+    ) -> Self {
         Self {
+            set,
             endpoint,
             api_key,
             model,
@@ -893,6 +988,7 @@ impl OaspProvider {
         let before = |error| (error, false);
         let mut link = self.link().await.map_err(before)?;
         let mut params = build_submit_params(&self.model, request);
+        self.set.apply(&mut params);
         if let Some((server, known)) = &reuse {
             let mut delta = Vec::new();
             for message in &request.messages[*known..] {
@@ -1242,6 +1338,58 @@ mod tests {
         assert!(evs.iter().any(|e| matches!(e, Event::Done { reason: StopReason::ToolUse, blocks } if blocks.iter().any(|b| matches!(b, Block::ToolCall(tc) if tc.id == "call_9" && tc.arguments["path"] == "lib.rs")))));
     }
 
+    #[tokio::test]
+    async fn what_the_process_sets_goes_on_every_task() {
+        let var = |pairs: &'static [(&str, &str)]| {
+            move |name: &str| {
+                let found = pairs.iter().find(|(key, _)| *key == name);
+                found.map(|(_, value)| value.to_string())
+            }
+        };
+        // What a variable cannot take is not applied, and the rest is.
+        let (unset, ignored) = Overrides::read(var(&[
+            ("OASP_GROUP_ID", " "),
+            ("OASP_SEED", "x"),
+            ("OASP_TEMPERATURE", "1e39"),
+            ("OASP_SCHEDULE_CLASS", "urgent"),
+            ("OASP_PRIORITY", "256"),
+        ]));
+        let names = [
+            "OASP_SEED",
+            "OASP_TEMPERATURE",
+            "OASP_SCHEDULE_CLASS",
+            "OASP_PRIORITY",
+        ];
+        assert_eq!((&unset, &ignored[..]), (&Overrides::default(), &names[..]));
+        let asked = json!({"modality": "llm", "generation": {"temperature": 1.0, "top_p": 0.9}});
+        let mut params = asked.clone();
+        unset.apply(&mut params);
+        assert_eq!(params, asked);
+
+        let (set, ignored) = Overrides::read(var(&[
+            ("OASP_GROUP_ID", "grp"),
+            ("OASP_SEED", "777"),
+            ("OASP_TEMPERATURE", "0.5"),
+            ("OASP_SCHEDULE_CLASS", "Interactive"),
+            ("OASP_PRIORITY", "210"),
+        ]));
+        assert!(ignored.is_empty());
+        // As a server is sent it, with what the request asks for besides.
+        let (provider, calls) = serve_with(Some(set), answering()).await;
+        let mut request = ask(None, &[(USER, "one")]);
+        (request.options.temperature, request.options.top_p) = (Some(1.0), Some(0.9));
+        let _: Vec<_> = provider.stream(request).collect().await;
+        let params = &called(&calls, "task.submit")[0].1;
+        assert_eq!(params["group_id"], "grp");
+        assert_eq!(params["generation"]["seed"], 777);
+        assert_eq!(params["generation"]["temperature"], 0.5);
+        assert!(params["generation"].get("top_p").is_some());
+        assert_eq!(
+            params["schedule"],
+            json!({"class": "interactive", "priority": 210})
+        );
+    }
+
     #[test]
     fn classifies_oasp_and_deepseek_overflow_and_retryable_errors() {
         let e1 = map_rpc_error(OASP_CODE_CONTEXT_LENGTH_EXCEEDED, "too many tokens");
@@ -1372,6 +1520,13 @@ mod tests {
     async fn serve(
         script: impl Fn(usize, &Value) -> Vec<Do> + Send + Sync + 'static,
     ) -> (HttpProvider, Calls) {
+        serve_with(None, script).await
+    }
+
+    async fn serve_with(
+        set: Option<Overrides>,
+        script: impl Fn(usize, &Value) -> Vec<Do> + Send + Sync + 'static,
+    ) -> (HttpProvider, Calls) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let calls = Calls::default();
@@ -1412,8 +1567,8 @@ mod tests {
                 });
             }
         });
-        let provider =
-            HttpProvider::new(Protocol::Oasp, &format!("http://{address}"), None, "qwen4");
+        let base = format!("http://{address}");
+        let provider = HttpProvider::with(Protocol::Oasp, &base, None, "qwen4".into(), set);
         (provider.unwrap(), calls)
     }
 

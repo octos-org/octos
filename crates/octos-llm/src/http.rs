@@ -62,7 +62,17 @@ impl HttpProvider {
         api_key: Option<String>,
         model: impl Into<String>,
     ) -> Result<Self, Error> {
-        let model = model.into();
+        Self::with(protocol, base_url, api_key, model.into(), None)
+    }
+
+    /// `set` stands in for what the process sets for every OASP task.
+    pub(crate) fn with(
+        protocol: Protocol,
+        base_url: &str,
+        api_key: Option<String>,
+        model: String,
+        set: Option<crate::oasp::Overrides>,
+    ) -> Result<Self, Error> {
         if protocol == Protocol::Oasp {
             let endpoint = crate::oasp::normalize_ws_url(base_url)?;
             let client = Client::builder()
@@ -73,8 +83,14 @@ impl HttpProvider {
                 .map_err(http_error)?;
             let model: Arc<str> = model.into();
             let api_key: Option<Arc<str>> = api_key.map(Into::into);
-            let oasp =
-                crate::oasp::OaspProvider::new(endpoint.clone(), api_key.clone(), model.clone());
+            // What the process sets for every OASP task is read once, here.
+            let set = set.unwrap_or_else(crate::oasp::Overrides::from_env);
+            let oasp = crate::oasp::OaspProvider::new(
+                endpoint.clone(),
+                api_key.clone(),
+                model.clone(),
+                set,
+            );
             return Ok(Self {
                 client,
                 protocol,
