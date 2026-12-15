@@ -131,6 +131,22 @@ pub(crate) fn compact(
     true
 }
 
+/// Takes the reasoning out of these replies: those of the tasks before the
+/// one at hand. The model does not need it back to go on, so it goes before
+/// anything of the session is cut; that of the task at hand some providers
+/// want back as it was. A reply that is nothing but reasoning is left as it is.
+pub(crate) fn drop_reasoning(messages: &mut [Message]) -> bool {
+    let reasoning = |block: &Block| matches!(block, Block::Reasoning { .. });
+    let mut dropped = false;
+    for message in messages {
+        if message.blocks.iter().any(reasoning) && !message.blocks.iter().all(reasoning) {
+            message.blocks.retain(|block| !reasoning(block));
+            dropped = true;
+        }
+    }
+    dropped
+}
+
 pub(crate) fn is_results(message: &Message) -> bool {
     message.role == Role::User && matches!(message.blocks.first(), Some(Block::ToolResult { .. }))
 }
@@ -195,13 +211,19 @@ mod tests {
     fn compression_preserves_task_and_latest_call_result_pair() {
         let call = |id: &str| Message {
             role: Role::Assistant,
-            blocks: vec![Block::ToolCall(octos_llm::ToolCall {
-                id: id.into(),
-                name: "read_file".into(),
-                arguments: serde_json::json!({"path":"a"}),
-                signature: None,
-                invalid_arguments: false,
-            })],
+            blocks: vec![
+                Block::ToolCall(octos_llm::ToolCall {
+                    id: id.into(),
+                    name: "read_file".into(),
+                    arguments: serde_json::json!({"path":"a"}),
+                    signature: None,
+                    invalid_arguments: false,
+                }),
+                Block::Reasoning {
+                    text: "why".into(),
+                    signature: None,
+                },
+            ],
         };
         let result = |id: &str| Message {
             role: Role::User,
@@ -221,6 +243,9 @@ mod tests {
             call("2"),
             result("2"),
         ];
+        // The reasoning of what came before a task goes, that of the task stays.
+        assert!(drop_reasoning(&mut messages[..3]) && !drop_reasoning(&mut messages[..3]));
+        assert_eq!([messages[1].blocks.len(), messages[3].blocks.len()], [1, 2]);
         let mut task = 0;
         assert!(compact(&mut messages, &mut task, 1200, 600));
         assert!(
