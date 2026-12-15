@@ -237,16 +237,17 @@ pub fn classify_terminal_error(ev: &Value) -> Error {
             message: msg,
         };
     }
-    // The server stopped the task on purpose, as it does to the members of
-    // a group another member has won: the same request is not sent again.
+    if let Some(code) = ev.get("code").and_then(Value::as_i64) {
+        return map_rpc_error(code, &msg);
+    }
+    // The server stopped the task on purpose and gave no code for it, as it
+    // does to the members of a group another member has won: the same
+    // request is not sent again.
     if kind == "task.cancelled" {
         return Error::Http {
             status: 409,
             message: format!("OASP task cancelled: {msg}"),
         };
-    }
-    if let Some(code) = ev.get("code").and_then(Value::as_i64) {
-        return map_rpc_error(code, &msg);
     }
     if Error::is_context_overflow_message(&msg) || msg.to_ascii_lowercase().contains("too large") {
         return Error::Http {
@@ -1252,6 +1253,8 @@ mod tests {
             let error = map_rpc_error(code, "no");
             assert!(!error.is_retryable() && !error.context_overflow(), "{code}");
         }
+        let shed = json!({"type": "task.cancelled", "code": OASP_CODE_OVERLOADED_SHED});
+        assert!(classify_terminal_error(&shed).is_retryable());
         let cancelled = json!({"type": "task.cancelled", "reason": "group_resolved"});
         assert!(!classify_terminal_error(&cancelled).is_retryable());
         for (code, message) in [
