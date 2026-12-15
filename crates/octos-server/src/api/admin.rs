@@ -1400,7 +1400,7 @@ fn resolve_saved_key(
     // A caller tests with its own saved key (or a child profile's); only the
     // admin may name another profile, whose key would go to this request's
     // `base_url`.
-    let profile_id = caller_profile_id(identity, req.profile_id.as_deref())?;
+    let profile_id = caller_profile_id(state, identity, req.profile_id.as_deref())?;
 
     let profile = ps
         .get(&profile_id)
@@ -1689,7 +1689,7 @@ fn resolve_saved_search_key(
         "profile store not configured".into(),
     ))?;
 
-    let profile_id = caller_profile_id(identity, req.profile_id.as_deref())?;
+    let profile_id = caller_profile_id(state, identity, req.profile_id.as_deref())?;
 
     let profile = ps
         .get(&profile_id)
@@ -1718,32 +1718,30 @@ pub struct TestSearchRequest {
 }
 
 fn caller_profile_id(
+    state: &AppState,
     identity: &Option<axum::Extension<super::router::AuthIdentity>>,
     requested_profile_id: Option<&str>,
 ) -> Result<String, (StatusCode, String)> {
-    let requested_profile_id = requested_profile_id
+    let Some(axum::Extension(identity)) = identity else {
+        return Err((StatusCode::UNAUTHORIZED, "not authenticated".into()));
+    };
+    let own = match identity {
+        super::router::AuthIdentity::Admin => super::auth_handlers::ADMIN_PROFILE_ID,
+        super::router::AuthIdentity::User { id, .. } => id.as_str(),
+    };
+    let requested = requested_profile_id
         .map(str::trim)
-        .filter(|id| !id.is_empty());
-
-    match identity {
-        Some(axum::Extension(super::router::AuthIdentity::Admin)) => Ok(requested_profile_id
-            .unwrap_or(super::auth_handlers::ADMIN_PROFILE_ID)
-            .to_string()),
-        Some(axum::Extension(super::router::AuthIdentity::User { id, .. })) => {
-            let Some(requested) = requested_profile_id else {
-                return Ok(id.clone());
-            };
-            let child_prefix = format!("{id}--");
-            if requested == id || requested.starts_with(&child_prefix) {
-                Ok(requested.to_string())
-            } else {
-                Err((
-                    StatusCode::FORBIDDEN,
-                    "cannot use another profile's saved keys".into(),
-                ))
-            }
-        }
-        None => Err((StatusCode::UNAUTHORIZED, "not authenticated".into())),
+        .filter(|id| !id.is_empty())
+        .unwrap_or(own);
+    // The caller's own profile or a sub-account whose stored `parent_id` is
+    // the caller (the `/api/my/*` rule); the admin may name any.
+    if super::auth_handlers::is_authorized_for_profile(state, identity, requested) {
+        Ok(requested.to_string())
+    } else {
+        Err((
+            StatusCode::FORBIDDEN,
+            "cannot use another profile's saved keys".into(),
+        ))
     }
 }
 

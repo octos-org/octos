@@ -240,7 +240,10 @@ fn profile_llm_key_is_its_own(config: &Config, provider: &str) -> bool {
     let known_to_provider = entry.is_some_and(|entry| {
         entry.is_known_key_env(&key_env) || (entry.name == "gemini" && key_env == "GOOGLE_API_KEY")
     });
-    known_to_provider || !provider_credential_env_names().contains(&key_env.as_str())
+    // Volcengine Ark is no registered family: a custom route names its key,
+    // which a registered provider may not borrow.
+    let ark_route = entry.is_none() && key_env == "ARK_API_KEY";
+    known_to_provider || ark_route || !provider_credential_env_names().contains(&key_env.as_str())
 }
 
 /// A service-account file or a private key, whatever name it was saved
@@ -695,6 +698,22 @@ mod tests {
                 "tenant-b receives the host's {name}"
             );
         }
+
+        // A custom (Volcengine Ark) route keeps its own ARK_API_KEY; one
+        // without its own gets nothing from the host.
+        let ark = serde_json::json!({"family_id": "custom", "model_id": "doubao-seed",
+            "route": {"base_url": "https://ark.cn-beijing.volces.com/api/v3", "api_key_env": "ARK_API_KEY"}});
+        let own = tenant(
+            "tenant-ark",
+            serde_json::json!({"llm": {"primary": ark}, "env_vars": {"ARK_API_KEY": "ark-own"}}),
+        );
+        assert_eq!(skill_env(&own)["OCTOS_PROFILE_LLM_API_KEY"], "ark-own");
+        let none = skill_env(&tenant(
+            "tenant-ark-2",
+            serde_json::json!({"llm": {"primary": ark}}),
+        ));
+        assert!(!none.contains_key("OCTOS_PROFILE_LLM_API_KEY"));
+        assert!(!none.contains_key("ARK_API_KEY"));
 
         // A's plugins and B's plugins inherit no host credential either; the
         // host operator's own profile keeps them.
