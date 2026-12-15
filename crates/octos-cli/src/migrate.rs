@@ -16,7 +16,8 @@ use octos_ui_protocol::{McpTransport, ToolCallRecord, UserRole};
 use serde_json::Value;
 
 /// Base URLs of the v2 provider names that speak the OpenAI wire protocol.
-/// `openai`, `anthropic` and `gemini` need none: 3.0 knows their defaults.
+/// `openai`, `anthropic`, `gemini` and `oasp` need none: 3.0 knows their
+/// defaults.
 const PROVIDER_URLS: &[(&str, &str)] = &[
     ("deepseek", "https://api.deepseek.com/v1"),
     ("groq", "https://api.groq.com/openai/v1"),
@@ -77,6 +78,9 @@ pub struct MigrateArgs {
 struct Source {
     /// `config.json` or `profiles/<id>.json`, for messages.
     file: PathBuf,
+    /// `config` or the v2 profile id: names this source's route and
+    /// session ids, so two sources landing in one profile never collide.
+    key: String,
     profile_id: String,
     email: String,
     name: String,
@@ -106,6 +110,9 @@ struct Session {
     title: String,
     file: PathBuf,
     rows: Vec<Row>,
+    /// Rows already in the store from an earlier, interrupted run.
+    stored: usize,
+    media: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -141,6 +148,25 @@ impl Plan {
 }
 
 pub fn run(data_dir: &Path, args: MigrateArgs) -> Result<()> {
+    run_with(data_dir, args, ask)
+}
+
+fn ask(data_dir: &Path) -> Result<bool> {
+    if !io::stdin().is_terminal() {
+        bail!("pass --yes to migrate without a terminal");
+    }
+    print!("Migrate into {}? [y/N] ", data_dir.display());
+    io::stdout().flush()?;
+    let mut answer = String::new();
+    io::stdin().read_line(&mut answer)?;
+    Ok(matches!(answer.trim(), "y" | "Y" | "yes"))
+}
+
+fn run_with(
+    data_dir: &Path,
+    args: MigrateArgs,
+    confirm: impl FnOnce(&Path) -> Result<bool>,
+) -> Result<()> {
     let from = args.from.unwrap_or_else(|| data_dir.to_path_buf());
     if !from.is_dir() {
         bail!("v2 data directory not found: {}", from.display());
@@ -153,18 +179,15 @@ pub fn run(data_dir: &Path, args: MigrateArgs) -> Result<()> {
         );
     }
 
-    let plan = if args.dry_run {
-        // Plan against a copy so a dry run never creates or touches octos.db.
-        let scratch = tempfile::tempdir()?;
-        for name in ["octos.db", "octos.db-wal"] {
-            if data_dir.join(name).exists() {
-                std::fs::copy(data_dir.join(name), scratch.path().join(name))?;
-            }
+    // Plan against a copy, so nothing touches octos.db before the person
+    // confirms and the backup is taken.
+    let scratch = tempfile::tempdir()?;
+    for name in ["octos.db", "octos.db-wal"] {
+        if data_dir.join(name).exists() {
+            std::fs::copy(data_dir.join(name), scratch.path().join(name))?;
         }
-        plan(&Store::open(scratch.path())?, &from, data_dir, sources)?
-    } else {
-        plan(&Store::open(data_dir)?, &from, data_dir, sources)?
-    };
+    }
+    let plan = plan(&Store::open(scratch.path())?, &from, data_dir, sources)?;
 
     print_plan(&plan);
     if plan.is_empty() {
@@ -175,17 +198,8 @@ pub fn run(data_dir: &Path, args: MigrateArgs) -> Result<()> {
         println!("Dry run: nothing was written.");
         return Ok(());
     }
-    if !args.yes {
-        if !io::stdin().is_terminal() {
-            bail!("pass --yes to migrate without a terminal");
-        }
-        print!("Migrate into {}? [y/N] ", data_dir.display());
-        io::stdout().flush()?;
-        let mut answer = String::new();
-        io::stdin().read_line(&mut answer)?;
-        if !matches!(answer.trim(), "y" | "Y" | "yes") {
-            bail!("migration cancelled");
-        }
+    if !args.yes && !confirm(data_dir)? {
+        bail!("migration cancelled");
     }
 
     let backup = backup(&from, data_dir)?;
@@ -257,6 +271,7 @@ fn read_sources(from: &Path) -> Result<Vec<Source>> {
         }
         sources.push(Source {
             file: config,
+            key: "config".into(),
             profile_id: SOLO_USER_ID.into(),
             email: "local@octos.local".into(),
             name: "Local Owner".into(),
@@ -318,6 +333,7 @@ fn read_sources(from: &Path) -> Result<Vec<Source>> {
             .unwrap_or_else(|| profiles.join(&id).join("data"));
         sources.push(Source {
             file: file.clone(),
+            key: id.clone(),
             profile_id: if is_default {
                 SOLO_USER_ID.into()
             } else {
@@ -376,10 +392,12 @@ fn route(
     let wire = match api_type.as_deref().map(str::to_ascii_lowercase).as_deref() {
         Some("anthropic") => "anthropic",
         Some("gemini" | "google") => "gemini",
+        Some("oasp") => "oasp",
         Some(_) => "openai",
         None => match name.as_str() {
             "anthropic" | "claude" => "anthropic",
             "gemini" | "google" => "gemini",
+            "oasp" => "oasp",
             _ => "openai",
         },
     };
@@ -387,8 +405,8 @@ fn route(
         Some(url) => url,
         None if matches!(
             name.as_str(),
-            "openai" | "anthropic" | "claude" | "gemini" | "google"
-        ) =>
+            "openai" | "anthropic" | "claude" | "gemini" | "google" | "oasp"
+        ) || wire == "oasp" =>
         {
             String::new()
         }
@@ -480,7 +498,12 @@ fn session_files(root: &Path) -> Vec<PathBuf> {
 /// live file. The first line of each file is the session header; a file
 /// without one is 3.0's own transcript copy in the same `sessions/`
 /// directory, not a v2 session.
-fn read_session(file: &Path, profile_id: &str, root: &Path) -> Result<Option<Session>> {
+fn read_session(
+    file: &Path,
+    source_key: &str,
+    profile_id: &str,
+    root: &Path,
+) -> Result<Option<Session>> {
     let first = io::BufReader::new(
         std::fs::File::open(file).wrap_err_with(|| format!("cannot read {}", file.display()))?,
     )
@@ -504,6 +527,7 @@ fn read_session(file: &Path, profile_id: &str, root: &Path) -> Result<Option<Ses
     parts.push(file.to_path_buf());
 
     let mut title = None;
+    let mut media = 0;
     let mut rows: Vec<Row> = Vec::new();
     for part in &parts {
         let reader = io::BufReader::new(
@@ -530,6 +554,7 @@ fn read_session(file: &Path, profile_id: &str, root: &Path) -> Result<Option<Ses
                     n + 1
                 );
             }
+            media += array(&value, "media").len();
             push_row(&mut rows, &value);
         }
     }
@@ -551,22 +576,31 @@ fn read_session(file: &Path, profile_id: &str, root: &Path) -> Result<Option<Ses
     let title = title.unwrap_or_else(|| {
         rows.iter()
             .find(|r| r.role == "user")
-            .map(|r| r.content.chars().take(60).collect())
+            .map(|r| r.content.trim().chars().take(60).collect())
             .unwrap_or_else(|| key.clone())
     });
     Ok(Some(Session {
-        id: format!("v2-{profile_id}-{key}"),
+        id: format!("v2-{source_key}-{key}"),
         profile_id: profile_id.to_owned(),
         title,
         file: file.to_path_buf(),
         rows,
+        stored: 0,
+        media,
     }))
 }
 
 /// Folds a v2 row into 3.0's shape: a tool result row becomes the output of
 /// the matching call on the assistant message before it.
 fn push_row(rows: &mut Vec<Row>, value: &Value) {
-    let content = text(value, "content").unwrap_or_default();
+    // Content keeps its exact whitespace (code indentation, trailing newline).
+    let raw = |key: &str| {
+        value
+            .get(key)
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned)
+    };
+    let content = raw("content").unwrap_or_default();
     match value
         .get("role")
         .and_then(Value::as_str)
@@ -581,7 +615,7 @@ fn push_row(rows: &mut Vec<Row>, value: &Value) {
         "assistant" => rows.push(Row {
             role: "assistant",
             content,
-            reasoning: text(value, "reasoning_content"),
+            reasoning: raw("reasoning_content").filter(|r| !r.is_empty()),
             tool_calls: array(value, "tool_calls")
                 .iter()
                 .map(|call| ToolCallRecord {
@@ -623,18 +657,19 @@ fn plan(store: &Store, from: &Path, data_dir: &Path, sources: Vec<Source>) -> Re
             plan.users
                 .push((id.clone(), email, source.name.clone(), source.admin));
         }
+        // Routes and the default model are only created: a re-run keeps
+        // whatever was changed in 3.0 since.
+        let has_default = store
+            .list_llm_routes(id)?
+            .iter()
+            .any(|r| r.config.is_default);
         for (i, route) in source.routes.iter().enumerate() {
-            let stored = store.get_llm_route(&route.id)?;
-            let current = stored.as_ref().is_some_and(|s| {
-                s.config.base_url == route.base_url
-                    && s.config.provider == route.provider
-                    && s.config.models == [route.model.clone()]
-            });
-            if !current {
-                plan.routes
-                    .push((id.clone(), route.clone(), source.default && i == 0));
+            if store.get_llm_route(&route.id)?.is_some() {
+                continue;
             }
-            if route.api_key.is_none() && stored.as_ref().is_none_or(|s| s.api_key.is_none()) {
+            let default = source.default && i == 0 && !has_default;
+            plan.routes.push((id.clone(), route.clone(), default));
+            if route.api_key.is_none() {
                 plan.notes.push(format!(
                     "Route `{}` ({}) has no stored key: export OCTOS_API_KEY or the provider's standard key variable before `octos chat`.",
                     route.label, route.model
@@ -643,7 +678,7 @@ fn plan(store: &Store, from: &Path, data_dir: &Path, sources: Vec<Source>) -> Re
         }
         if let Some(primary) = source.routes.first().filter(|_| source.default) {
             let profile = store.get_profile(id)?;
-            if profile.as_ref().and_then(|p| p.default_model.as_deref()) != Some(&primary.model) {
+            if profile.and_then(|p| p.default_model).is_none() {
                 plan.defaults
                     .push((id.clone(), primary.model.clone(), source.effort.clone()));
             }
@@ -660,11 +695,23 @@ fn plan(store: &Store, from: &Path, data_dir: &Path, sources: Vec<Source>) -> Re
             if !seen_sessions.insert(file.clone()) {
                 continue;
             }
-            let Some(session) = read_session(&file, id, &source.sessions_root)? else {
+            let Some(mut session) = read_session(&file, &source.key, id, &source.sessions_root)?
+            else {
                 continue;
             };
-            let stored = store.get_session(&session.id)?;
-            if stored.is_none_or(|s| s.message_count != session.rows.len()) {
+            // A session continued in 3.0 has more rows than v2 and is done;
+            // one with fewer was interrupted and gets only its missing rows.
+            session.stored = store
+                .get_session(&session.id)?
+                .map_or(0, |s| s.message_count);
+            if session.stored < session.rows.len() {
+                if session.media > 0 {
+                    plan.notes.push(format!(
+                        "{} has {} media attachment(s); they are not imported.",
+                        session.file.display(),
+                        session.media
+                    ));
+                }
                 plan.sessions.push(session);
             }
         }
@@ -736,7 +783,7 @@ fn print_plan(plan: &Plan) {
             "  session       {}: {} ({} messages, {})",
             session.profile_id,
             session.title,
-            session.rows.len(),
+            session.rows.len() - session.stored,
             session.file.display()
         );
     }
@@ -809,8 +856,6 @@ fn apply(store: &Store, plan: Plan) -> Result<()> {
     }
     let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
     for session in plan.sessions {
-        // A half-written session from an interrupted run is redone whole.
-        store.delete_session(&session.id)?;
         let workspace = store
             .get_profile(&session.profile_id)?
             .and_then(|p| p.workspace_root)
@@ -823,7 +868,7 @@ fn apply(store: &Store, plan: Plan) -> Result<()> {
             None,
             Some(&session.title),
         )?;
-        for row in &session.rows {
+        for row in &session.rows[session.stored..] {
             store.append_message(
                 &session.id,
                 None,
@@ -883,6 +928,7 @@ mod tests {
             &dir.join("config.json"),
             &json!({
                 "provider": "deepseek", "model": "deepseek-chat",
+                "fallback_models": [{"provider": "oasp", "model": "o1"}],
                 "mcp_servers": [{"name": "files", "command": "mcp-files", "args": ["--root", "/tmp"]}],
                 "voice": {"enabled": true},
                 "gateway": {"channels": [{"type": "telegram"}]}
@@ -926,7 +972,7 @@ mod tests {
                 row(json!({"role": "assistant", "content": "", "timestamp": ts,
                            "tool_calls": [{"id": "c1", "name": "shell", "arguments": {"cmd": "ls"}}]})),
                 row(json!({"role": "tool", "content": "a.txt", "tool_call_id": "c1", "timestamp": ts})),
-                row(json!({"role": "assistant", "content": "done", "timestamp": ts})),
+                row(json!({"role": "assistant", "content": "  done\n", "timestamp": ts})),
             ]
             .join("\n"),
         );
@@ -935,11 +981,16 @@ mod tests {
     }
 
     #[test]
-    fn dry_run_writes_nothing() {
+    fn dry_run_and_declining_write_nothing() {
         let v2 = tempfile::tempdir().unwrap();
         let target = tempfile::tempdir().unwrap();
         v2_fixture(v2.path());
         run(target.path(), args(v2.path(), true)).unwrap();
+        let declined = MigrateArgs {
+            yes: false,
+            ..args(v2.path(), false)
+        };
+        assert!(run_with(target.path(), declined, |_| Ok(false)).is_err());
         assert_eq!(std::fs::read_dir(target.path()).unwrap().count(), 0);
     }
 
@@ -970,6 +1021,11 @@ mod tests {
             .unwrap();
         assert_eq!(cli.config.base_url, "https://api.deepseek.com/v1");
         assert!(!cli.config.is_default);
+        let oasp = routes
+            .iter()
+            .find(|r| r.config.id == "v2-config-1")
+            .unwrap();
+        assert_eq!(oasp.config.provider, "oasp");
         let profile = store.get_profile(SOLO_USER_ID).unwrap().unwrap();
         assert_eq!(profile.default_model.as_deref(), Some("k2"));
         assert_eq!(store.list_llm_routes("ops").unwrap().len(), 2);
@@ -981,7 +1037,7 @@ mod tests {
         assert_eq!(names, ["files", "search"]);
 
         let session = store
-            .get_session("v2-local-sessions_api_abc")
+            .get_session("v2-coding-sessions_api_abc")
             .unwrap()
             .unwrap();
         assert_eq!(session.title, "Fix the build");
@@ -989,7 +1045,7 @@ mod tests {
         assert_eq!(messages.len(), 3);
         assert_eq!(messages[0].content, "hello");
         assert_eq!(messages[1].tool_calls[0].output.as_deref(), Some("a.txt"));
-        assert_eq!(messages[2].content, "done");
+        assert_eq!(messages[2].content, "  done\n");
 
         assert_eq!(
             std::fs::read_to_string(target.path().join("MEMORY.md")).unwrap(),
@@ -1008,32 +1064,65 @@ mod tests {
             "remember me"
         );
 
-        // A second run plans nothing: no new rows, no second backup.
+        // An interrupted run resumes with only the missing rows.
+        let sid = session.session_id.clone();
+        store.rollback_session(&sid, 1).unwrap();
         drop(store);
         run(target.path(), args(v2.path(), false)).unwrap();
         let store = Store::open(target.path()).unwrap();
-        assert_eq!(store.list_mcp_connectors(SOLO_USER_ID).unwrap().len(), 2);
-        assert_eq!(
-            store
-                .list_messages_after(&session.session_id, 0)
+        let messages = store.list_messages_after(&sid, 0).unwrap();
+        assert_eq!(messages.len(), 3);
+        assert_eq!(messages[2].content, "  done\n");
+
+        // What was changed or added in 3.0 survives a re-run, which then
+        // plans nothing and makes no new backup.
+        store
+            .append_message(&sid, None, "user", "more", None, &[], &[], None)
+            .unwrap();
+        store
+            .upsert_llm_route(
+                Some("v2-coding-0"),
+                SOLO_USER_ID,
+                "openai",
+                "Kimi",
+                "https://example.com/v1",
+                None,
+                &["k9".to_owned()],
+                true,
+            )
+            .unwrap();
+        store
+            .set_profile_default_model(SOLO_USER_ID, "k9", None)
+            .unwrap();
+        drop(store);
+        let backups = || {
+            std::fs::read_dir(target.path())
                 .unwrap()
-                .len(),
-            3
-        );
-        let backups = std::fs::read_dir(target.path())
-            .unwrap()
-            .filter_map(|e| e.ok())
-            .filter(|e| e.file_name().to_string_lossy().starts_with("backup-v2-"))
-            .count();
-        assert_eq!(backups, 1);
+                .filter_map(|e| e.ok())
+                .filter(|e| e.file_name().to_string_lossy().starts_with("backup-v2-"))
+                .count()
+        };
+        let before = backups();
+        run(target.path(), args(v2.path(), false)).unwrap();
+        assert_eq!(backups(), before);
+        let store = Store::open(target.path()).unwrap();
+        assert_eq!(store.list_messages_after(&sid, 0).unwrap().len(), 4);
+        let route = store.get_llm_route("v2-coding-0").unwrap().unwrap();
+        assert_eq!(route.config.models, ["k9"]);
+        let profile = store.get_profile(SOLO_USER_ID).unwrap().unwrap();
+        assert_eq!(profile.default_model.as_deref(), Some("k9"));
+        assert_eq!(store.list_mcp_connectors(SOLO_USER_ID).unwrap().len(), 2);
     }
 
     #[test]
-    fn in_place_rerun_skips_3_0_transcript_copies() {
+    fn in_place_rerun_keeps_both_same_named_sessions() {
+        // The root and the default profile both have `sessions/api_abc.jsonl`
+        // and both land in the local profile; 3.0 also writes its own
+        // transcript copies into the root `sessions/`.
         let dir = tempfile::tempdir().unwrap();
         v2_fixture(dir.path());
         write(
-            &dir.path().join("sessions/cli_default.jsonl"),
+            &dir.path().join("sessions/api_abc.jsonl"),
             &[
                 json!({"session_key": "cli:default"}).to_string(),
                 json!({"role": "user", "content": "hi", "timestamp": "2026-12-01T00:00:00Z"})
@@ -1050,7 +1139,12 @@ mod tests {
             .into_iter()
             .map(|s| s.session_id)
             .collect();
-        assert_eq!(ids.len(), 2, "{ids:?}");
+        let mut ids = ids;
+        ids.sort();
+        assert_eq!(
+            ids,
+            ["v2-coding-sessions_api_abc", "v2-config-sessions_api_abc"]
+        );
     }
 
     #[test]
