@@ -865,8 +865,17 @@ impl OaspProvider {
                 ..Held::default()
             };
         }
-        // Sent whole, a request too long for the model is as long as it was.
-        if error.is_retryable() || error.context_overflow() {
+        // Sent whole, a request too long for the model is as long as it was;
+        // and one the server will not take from this caller, or stopped with
+        // its group, is not about the context it was sent on.
+        let settled = matches!(
+            error,
+            Error::Http {
+                status: 401 | 409,
+                ..
+            }
+        );
+        if error.is_retryable() || error.context_overflow() || settled {
             return Err(error);
         }
         self.run(request, None, tx)
@@ -1666,6 +1675,13 @@ mod tests {
         // told, and the request is sent once.
         let (_provider, calls, second) = refusing(-32022, "context window exceeded").await;
         assert!(matches!(&second[..], [Err(error)] if error.context_overflow()));
+        assert_eq!(called(&calls, "task.submit").len(), 2);
+        // So is one of a group that takes no more members.
+        let (_provider, calls, second) = refusing(-32014, "group closed").await;
+        assert!(matches!(
+            &second[..],
+            [Err(Error::Http { status: 409, .. })]
+        ));
         assert_eq!(called(&calls, "task.submit").len(), 2);
     }
 
