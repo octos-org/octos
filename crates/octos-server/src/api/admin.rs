@@ -1104,11 +1104,15 @@ pub async fn test_provider(
             Some(entry) => (entry.create)(params)
                 .map_err(|e| (StatusCode::BAD_REQUEST, format!("provider error: {e:#}")))?,
             None => {
-                // Unknown provider — assume OpenAI-compatible with custom base URL.
-                let url = req
-                    .base_url
-                    .as_deref()
-                    .unwrap_or("https://api.openai.com/v1");
+                // Unknown provider — OpenAI-compatible at the caller's base URL
+                // only: OpenAI's own endpoint would receive another family's key.
+                let url = req.base_url.as_deref().ok_or((
+                    StatusCode::BAD_REQUEST,
+                    format!(
+                        "{} is not a known provider; give its base_url",
+                        req.provider
+                    ),
+                ))?;
                 Arc::new(
                     octos_llm::openai::OpenAIProvider::new(&api_key, &req.model)
                         .with_base_url(url)
@@ -1393,19 +1397,10 @@ fn resolve_saved_key(
         "profile store not configured".into(),
     ))?;
 
-    let profile_id = if let Some(ref pid) = req.profile_id {
-        pid.clone()
-    } else {
-        match identity {
-            Some(axum::Extension(super::router::AuthIdentity::User { id, .. })) => id.clone(),
-            Some(axum::Extension(super::router::AuthIdentity::Admin)) => {
-                super::auth_handlers::ADMIN_PROFILE_ID.into()
-            }
-            None => {
-                return Err((StatusCode::UNAUTHORIZED, "not authenticated".into()));
-            }
-        }
-    };
+    // A caller tests with its own saved key (or a child profile's); only the
+    // admin may name another profile, whose key would go to this request's
+    // `base_url`.
+    let profile_id = caller_profile_id(identity, req.profile_id.as_deref())?;
 
     let profile = ps
         .get(&profile_id)
@@ -1694,7 +1689,7 @@ fn resolve_saved_search_key(
         "profile store not configured".into(),
     ))?;
 
-    let profile_id = resolve_test_search_profile_id(identity, req.profile_id.as_deref())?;
+    let profile_id = caller_profile_id(identity, req.profile_id.as_deref())?;
 
     let profile = ps
         .get(&profile_id)
@@ -1722,7 +1717,7 @@ pub struct TestSearchRequest {
     pub profile_id: Option<String>,
 }
 
-fn resolve_test_search_profile_id(
+fn caller_profile_id(
     identity: &Option<axum::Extension<super::router::AuthIdentity>>,
     requested_profile_id: Option<&str>,
 ) -> Result<String, (StatusCode, String)> {
@@ -1744,7 +1739,7 @@ fn resolve_test_search_profile_id(
             } else {
                 Err((
                     StatusCode::FORBIDDEN,
-                    "cannot test search keys for another profile".into(),
+                    "cannot use another profile's saved keys".into(),
                 ))
             }
         }
@@ -4603,3 +4598,7 @@ fn build_register_setup_email(
     );
     (subject, html)
 }
+
+#[cfg(test)]
+#[path = "admin_tests.rs"]
+mod admin_tests;

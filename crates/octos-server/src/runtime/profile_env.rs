@@ -100,15 +100,22 @@ const SEARCH_KEY_ENV_VARS: &[&str] = &[
     "EXA_API_KEY",
 ];
 
+/// Provider keys outside the registry's key names: Gemini's second name (the
+/// Gemini client reads it), Volcengine Ark's (a first-party skill setting),
+/// and the route key itself, which only Octos writes for a profile.
+const OTHER_CREDENTIAL_ENV_VARS: &[&str] =
+    &["GOOGLE_API_KEY", "ARK_API_KEY", PROFILE_LLM_API_KEY_ENV];
+
 /// Every environment name that carries a provider credential: each LLM
 /// provider's key names in the registry, the Google / Vertex credential
-/// material, and the search providers' keys.
+/// material, the search providers' keys and the other provider keys above.
 pub(crate) fn provider_credential_env_names() -> Vec<&'static str> {
     let mut names: Vec<&'static str> = octos_llm::registry::all_entries()
         .iter()
         .flat_map(|entry| entry.key_env_names())
         .chain(GOOGLE_VERTEX_CREDENTIAL_ENV_VARS.iter().copied())
         .chain(SEARCH_KEY_ENV_VARS.iter().copied())
+        .chain(OTHER_CREDENTIAL_ENV_VARS.iter().copied())
         .collect();
     names.sort_unstable();
     names.dedup();
@@ -230,8 +237,25 @@ fn profile_llm_key_is_its_own(config: &Config, provider: &str) -> bool {
     if GOOGLE_VERTEX_CREDENTIAL_ENV_VARS.contains(&key_env.as_str()) {
         return false;
     }
-    let known_to_provider = entry.is_some_and(|entry| entry.is_known_key_env(&key_env));
+    let known_to_provider = entry.is_some_and(|entry| {
+        entry.is_known_key_env(&key_env) || (entry.name == "gemini" && key_env == "GOOGLE_API_KEY")
+    });
     known_to_provider || !provider_credential_env_names().contains(&key_env.as_str())
+}
+
+/// A service-account file or a private key, whatever name it was saved
+/// under: not a bearer API key, so never the route key.
+fn is_private_key_material(value: &str) -> bool {
+    if value.contains("PRIVATE KEY-----") {
+        return true;
+    }
+    serde_json::from_str::<serde_json::Value>(value.trim())
+        .ok()
+        .and_then(|value| value.as_object().cloned())
+        .is_some_and(|object| {
+            object.contains_key("private_key")
+                || object.get("type").and_then(|kind| kind.as_str()) == Some("service_account")
+        })
 }
 
 /// Export the immutable, resolved runtime route, replacing raw profile metadata.
@@ -257,7 +281,8 @@ pub(crate) fn apply_resolved_profile_llm_env(
     let api_key = provider
         .as_deref()
         .filter(|name| profile_llm_key_is_its_own(config, name))
-        .and_then(|name| config.get_api_key(name).ok());
+        .and_then(|name| config.get_api_key(name).ok())
+        .filter(|key| !is_private_key_material(key));
     let values = [
         ("OCTOS_PROFILE_LLM_PROVIDER", provider),
         ("OCTOS_PROFILE_LLM_MODEL", config.model.clone()),
@@ -555,11 +580,35 @@ mod tests {
         };
         assert_eq!(key_env(borrowed("TAVILY_API_KEY")), None);
         assert_eq!(key_env(borrowed("OPENAI_API_KEY")), None);
+        assert_eq!(key_env(borrowed("GOOGLE_API_KEY")), None);
+        assert_eq!(key_env(borrowed("ARK_API_KEY")), None);
         // The route's own proxy key is its own credential.
         assert_eq!(
             key_env(borrowed("WORKSPACE_PROXY_KEY")).as_deref(),
             Some("sk-other")
         );
+        // A service account or private key saved under the route's own name
+        // is still not an API key.
+        let saved = |value: &str| Config {
+            provider: Some("dashscope".into()),
+            model: Some("qwen3.8-flash".into()),
+            api_key_env: Some("WORKSPACE_PROXY_KEY".into()),
+            env_vars: HashMap::from([("WORKSPACE_PROXY_KEY".into(), value.into())]),
+            ..Config::default()
+        };
+        let account = r#" {"type": "service_account", "project_id": "p", "private_key": "x"} "#;
+        assert_eq!(key_env(saved(account)), None);
+        assert_eq!(key_env(saved(r#"{"private_key": "x"}"#)), None);
+        assert_eq!(key_env(saved("-----BEGIN PRIVATE KEY-----\nMII")), None);
+        // Gemini's second key name is Gemini's own.
+        let gemini = Config {
+            provider: Some("gemini".into()),
+            model: Some("gemini-3.6-flash".into()),
+            api_key_env: Some("GOOGLE_API_KEY".into()),
+            env_vars: HashMap::from([("GOOGLE_API_KEY".into(), "AIza-own".into())]),
+            ..Config::default()
+        };
+        assert_eq!(key_env(gemini).as_deref(), Some("AIza-own"));
     }
 
     fn tenant(id: &str, config: serde_json::Value) -> crate::profiles::UserProfile {
@@ -633,6 +682,19 @@ mod tests {
             }
         }
         assert_eq!(env_b["SEARXNG_URL"], "host:SEARXNG_URL");
+        // Named, not read from the list under test: every first-party key.
+        for name in [
+            "OPENAI_API_KEY",
+            "GEMINI_API_KEY",
+            "GOOGLE_API_KEY",
+            "DASHSCOPE_API_KEY",
+            "ARK_API_KEY",
+        ] {
+            assert!(
+                !env_b.contains_key(name),
+                "tenant-b receives the host's {name}"
+            );
+        }
 
         // A's plugins and B's plugins inherit no host credential either; the
         // host operator's own profile keeps them.
@@ -644,6 +706,9 @@ mod tests {
                 "OPENAI_API_KEY",
                 "VERTEX_SA_JSON",
                 "TAVILY_API_KEY",
+                "GOOGLE_API_KEY",
+                "ARK_API_KEY",
+                "OCTOS_PROFILE_LLM_API_KEY",
             ] {
                 assert!(
                     removed.iter().any(|removed| removed == name),
