@@ -473,12 +473,8 @@ mod session_actor_retry_pressure_tests {
             session_key.0.clone(),
             None,
         )));
-        let bridge = SessionActorPromptContextBridge::new(
-            session_key,
-            dir.path().to_path_buf(),
-            cm,
-            None,
-        );
+        let bridge =
+            SessionActorPromptContextBridge::new(session_key, dir.path().to_path_buf(), cm, None);
 
         let mut messages = vec![
             Message::system("System prompt."),

@@ -4320,13 +4320,8 @@ mod appui_retry_context_pressure_tests {
             session_id.0.clone(),
             None,
         )));
-        let bridge = AppUiPromptContextBridge::new(
-            runtime,
-            session_id,
-            dir.path().to_path_buf(),
-            cm,
-            false,
-        );
+        let bridge =
+            AppUiPromptContextBridge::new(runtime, session_id, dir.path().to_path_buf(), cm, false);
 
         let mut messages = vec![
             Message::system("You are a coding assistant."),

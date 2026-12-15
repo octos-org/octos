@@ -5326,7 +5326,10 @@ mod reasoning_pressure_tests {
     use super::*;
     use octos_core::ToolCall;
 
-    fn build_single_turn_reasoning_manager(rounds: usize, reasoning_words: usize) -> ContextManager {
+    fn build_single_turn_reasoning_manager(
+        rounds: usize,
+        reasoning_words: usize,
+    ) -> ContextManager {
         let mut manager = ContextManager::new("sess-reasoning-pressure", None);
         manager.record_message(&Message::user("Solve this hard algorithmic task."));
         for i in 0..rounds {
