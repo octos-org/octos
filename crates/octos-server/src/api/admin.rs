@@ -1630,9 +1630,13 @@ fn default_search_api_env(provider: &str) -> Option<&'static str> {
     }
 }
 
+/// A profile's saved secret, else (for `_main` only) the host environment's:
+/// the variable name is chosen by the caller, so a tenant's test request must
+/// not reach a host secret under any name.
 fn resolve_profile_secret_with_keychain<F>(
     env_name: &str,
     stored_value: Option<&str>,
+    host_fallback: bool,
     mut keychain_lookup: F,
 ) -> Option<String>
 where
@@ -1645,13 +1649,21 @@ where
     };
 
     secret
-        .or_else(|| std::env::var(env_name).ok())
+        .or_else(|| {
+            host_fallback
+                .then(|| std::env::var(env_name).ok())
+                .flatten()
+        })
         .map(|value| value.trim().to_string())
         .filter(|value| !value.is_empty())
 }
 
-fn resolve_profile_secret(env_name: &str, stored_value: Option<&str>) -> Option<String> {
-    resolve_profile_secret_with_keychain(env_name, stored_value, |name| {
+fn resolve_profile_secret(
+    env_name: &str,
+    stored_value: Option<&str>,
+    host_fallback: bool,
+) -> Option<String> {
+    resolve_profile_secret_with_keychain(env_name, stored_value, host_fallback, |name| {
         crate::auth::keychain::get_secret(name).ok().flatten()
     })
 }
@@ -1690,7 +1702,8 @@ fn resolve_saved_search_key(
         .ok_or((StatusCode::NOT_FOUND, "profile not found".into()))?;
 
     let stored = profile.config.env_vars.get(env_name).map(String::as_str);
-    Ok(resolve_profile_secret(env_name, stored).unwrap_or_default())
+    let host_fallback = !crate::runtime::profile_env::profile_isolated_from_host(&profile.id);
+    Ok(resolve_profile_secret(env_name, stored, host_fallback).unwrap_or_default())
 }
 
 #[derive(Deserialize)]

@@ -2356,6 +2356,7 @@ async fn build_child_registry(mut spec: ChildRegistrySpec<'_>) -> ChildRegistryB
                 work_dir: Some(spec.working_dir),
                 synthesis_config: None,
                 require_signed: spec.plugin_require_signed,
+                remove_inherited_env: Vec::new(),
             },
         );
         http_discovery =

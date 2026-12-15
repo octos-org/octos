@@ -119,6 +119,11 @@ pub struct PluginLoadOptions<'a> {
     /// `manifest.sha256` are REJECTED at load time instead of loading with
     /// a warning.
     pub require_signed: bool,
+    /// Names removed from the environment a plugin inherits from the host
+    /// process, before `extra_env` is applied: a profile's own values still
+    /// reach the plugin through `extra_env`. A tenant profile lists the host's
+    /// provider credentials here so its skills never inherit them.
+    pub remove_inherited_env: Vec<String>,
 }
 
 impl PluginLoadResult {
@@ -466,6 +471,7 @@ impl PluginLoader {
                 work_dir,
                 synthesis_config: None,
                 require_signed: false,
+                remove_inherited_env: Vec::new(),
             },
         )
     }
@@ -500,6 +506,7 @@ impl PluginLoader {
         let work_dir = options.work_dir;
         let synthesis_config = options.synthesis_config;
         let require_signed = options.require_signed;
+        let remove_inherited_env = options.remove_inherited_env;
         // A dev skill (`octos skills dev`) runs from source that lives
         // elsewhere: refresh its manifest copy and launcher before reading
         // them. Unsigned source has no place under strict signing.
@@ -660,7 +667,11 @@ impl PluginLoader {
         }
 
         // Collect env vars to filter out
-        let blocked_env: Vec<String> = BLOCKED_ENV_VARS.iter().map(|s| s.to_string()).collect();
+        let blocked_env: Vec<String> = BLOCKED_ENV_VARS
+            .iter()
+            .map(|s| s.to_string())
+            .chain(remove_inherited_env)
+            .collect();
 
         // Cancellation-safety (codex review of 7c3e5eac): clamp a manifest
         // `timeout_secs` to the registry's per-tool backstop

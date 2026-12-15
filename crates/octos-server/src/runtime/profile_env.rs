@@ -79,6 +79,73 @@ fn profile_uses_google_family_provider(profile: &crate::profiles::UserProfile) -
     })
 }
 
+/// Any profile but `_main` is a tenant, isolated from the host's provider
+/// credentials exactly as `config_from_profile` isolates its chat provider
+/// (`bypass_auth_store`, `bypass_host_env`): its skills get only the keys the
+/// profile itself holds (its own `env_vars`, defaults it inherits included),
+/// never a value from the host process environment.
+pub(crate) fn profile_isolated_from_host(profile_id: &str) -> bool {
+    profile_id != octos_core::MAIN_PROFILE_ID
+}
+
+/// Search providers' key variables (`canonical_search_env`, less SearXNG,
+/// whose variable is a URL) and Exa's, which `web_search` reads directly.
+const SEARCH_KEY_ENV_VARS: &[&str] = &[
+    "TAVILY_API_KEY",
+    "PERPLEXITY_API_KEY",
+    "BRAVE_API_KEY",
+    "YDC_API_KEY",
+    "SERPER_API_KEY",
+    "KEENABLE_API_KEY",
+    "EXA_API_KEY",
+];
+
+/// Every environment name that carries a provider credential: each LLM
+/// provider's key names in the registry, the Google / Vertex credential
+/// material, and the search providers' keys.
+pub(crate) fn provider_credential_env_names() -> Vec<&'static str> {
+    let mut names: Vec<&'static str> = octos_llm::registry::all_entries()
+        .iter()
+        .flat_map(|entry| entry.key_env_names())
+        .chain(GOOGLE_VERTEX_CREDENTIAL_ENV_VARS.iter().copied())
+        .chain(SEARCH_KEY_ENV_VARS.iter().copied())
+        .collect();
+    names.sort_unstable();
+    names.dedup();
+    names
+}
+
+/// The host provider credentials a profile's plugins must not inherit from
+/// the host process: all of them for a tenant, none for `_main`. A tenant's
+/// own keys still reach its plugins through the plugin environment template.
+pub fn plugin_inherited_env_to_remove(profile_id: &str) -> Vec<String> {
+    if !profile_isolated_from_host(profile_id) {
+        return Vec::new();
+    }
+    provider_credential_env_names()
+        .into_iter()
+        .map(String::from)
+        .collect()
+}
+
+/// Operator settings that only the host's own service environment may set.
+/// A profile's `env_vars` never reach a gateway or skill under these names.
+/// `OLL_ALLOW_LOCAL_LESSON_ENDPOINTS` lets Learning Coach call a loopback or
+/// private-network lesson endpoint (a local Ollama or vLLM); a tenant that set
+/// it would switch off Coach's check of the profile's base URL.
+pub(crate) const HOST_RESERVED_SKILL_ENV_VARS: &[&str] = &["OLL_ALLOW_LOCAL_LESSON_ENDPOINTS"];
+
+pub(crate) fn is_host_reserved_skill_env(name: &str) -> bool {
+    HOST_RESERVED_SKILL_ENV_VARS
+        .iter()
+        .any(|reserved| name.eq_ignore_ascii_case(reserved))
+}
+
+/// The host process environment as `profile_plugin_env` may read it.
+fn host_env(name: &str) -> Option<String> {
+    std::env::var(name).ok()
+}
+
 pub(crate) fn canonical_search_env(provider_id: &str) -> Option<&'static str> {
     match provider_id {
         "tavily" => Some("TAVILY_API_KEY"),
@@ -97,6 +164,17 @@ pub(crate) fn canonical_search_env(provider_id: &str) -> Option<&'static str> {
 pub fn profile_search_provider_keys(
     profile: &crate::profiles::UserProfile,
 ) -> HashMap<String, String> {
+    search_provider_keys(profile, &host_env)
+}
+
+/// A search provider's `api_key_env` is chosen by the profile, so a tenant
+/// never falls back to the host environment here: the name could be any
+/// host secret (an LLM key included).
+fn search_provider_keys(
+    profile: &crate::profiles::UserProfile,
+    host_env: &dyn Fn(&str) -> Option<String>,
+) -> HashMap<String, String> {
+    let isolated = profile_isolated_from_host(&profile.id);
     let resolved_env_vars = crate::auth::keychain::resolve_env_vars(&profile.config.env_vars);
     profile
         .config
@@ -111,7 +189,7 @@ pub fn profile_search_provider_keys(
                     let secret = resolved_env_vars
                         .get(source_key)
                         .cloned()
-                        .or_else(|| std::env::var(source_key).ok())?;
+                        .or_else(|| (!isolated).then(|| host_env(source_key)).flatten())?;
                     Some((provider_id.clone(), secret))
                 })
                 .collect()
@@ -130,6 +208,31 @@ fn push_env_once(env: &mut Vec<(String, String)>, key: impl Into<String>, value:
 /// The profile's primary-model credential, as chat resolves it. A skill
 /// receives it only if its manifest lists the name.
 const PROFILE_LLM_API_KEY_ENV: &str = "OCTOS_PROFILE_LLM_API_KEY";
+
+/// Whether the generic `OCTOS_PROFILE_LLM_API_KEY` may carry the primary
+/// provider's credential: a bearer API key read from a name that belongs to
+/// that provider (its registry key names or the route's own `api_key_env`).
+/// Vertex's service-account JSON and Google application credentials are not
+/// API keys, and a name that is another provider's credential (another LLM
+/// provider's key, a search key) is not this route's: neither is exported.
+fn profile_llm_key_is_its_own(config: &Config, provider: &str) -> bool {
+    let entry = octos_llm::registry::lookup(provider);
+    if entry.is_some_and(|entry| entry.name == "vertex") {
+        return false;
+    }
+    let Some(key_env) = config
+        .api_key_env
+        .clone()
+        .or_else(|| Config::provider_default_env_var(provider))
+    else {
+        return false;
+    };
+    if GOOGLE_VERTEX_CREDENTIAL_ENV_VARS.contains(&key_env.as_str()) {
+        return false;
+    }
+    let known_to_provider = entry.is_some_and(|entry| entry.is_known_key_env(&key_env));
+    known_to_provider || !provider_credential_env_names().contains(&key_env.as_str())
+}
 
 /// Export the immutable, resolved runtime route, replacing raw profile metadata.
 ///
@@ -153,6 +256,7 @@ pub(crate) fn apply_resolved_profile_llm_env(
     });
     let api_key = provider
         .as_deref()
+        .filter(|name| profile_llm_key_is_its_own(config, name))
         .and_then(|name| config.get_api_key(name).ok());
     let values = [
         ("OCTOS_PROFILE_LLM_PROVIDER", provider),
@@ -174,7 +278,25 @@ pub(crate) fn apply_resolved_profile_llm_env(
 }
 
 pub fn profile_plugin_env(profile: &crate::profiles::UserProfile) -> Vec<(String, String)> {
-    let mut env: Vec<(String, String)> = profile_search_provider_keys(profile)
+    plugin_env(profile, &host_env)
+}
+
+fn plugin_env(
+    profile: &crate::profiles::UserProfile,
+    host_env: &dyn Fn(&str) -> Option<String>,
+) -> Vec<(String, String)> {
+    // A tenant reads operator settings (base URLs, SearXNG) from the host, but
+    // never a provider credential.
+    let isolated = profile_isolated_from_host(&profile.id);
+    let credentials = provider_credential_env_names();
+    let host_value = |key: &str| {
+        if isolated && credentials.contains(&key) {
+            None
+        } else {
+            host_env(key)
+        }
+    };
+    let mut env: Vec<(String, String)> = search_provider_keys(profile, host_env)
         .into_iter()
         .filter_map(|(provider_id, secret)| {
             Some((
@@ -189,7 +311,7 @@ pub fn profile_plugin_env(profile: &crate::profiles::UserProfile) -> Vec<(String
         if let Some(value) = resolved_env_vars
             .get(*key)
             .cloned()
-            .or_else(|| std::env::var(key).ok())
+            .or_else(|| host_value(key))
         {
             push_env_once(&mut env, *key, value);
         }
@@ -232,7 +354,7 @@ pub fn profile_plugin_env(profile: &crate::profiles::UserProfile) -> Vec<(String
             if let Some(value) = resolved_env_vars
                 .get(*key)
                 .cloned()
-                .or_else(|| std::env::var(key).ok())
+                .or_else(|| host_value(key))
             {
                 push_env_once(&mut env, *key, value);
             }
@@ -397,6 +519,153 @@ mod tests {
         assert_eq!(
             route_env(&config)["OCTOS_PROFILE_LLM_BASE_URL"],
             "https://generativelanguage.googleapis.com/v1beta"
+        );
+    }
+
+    fn key_env(config: Config) -> Option<String> {
+        route_env(&config).remove("OCTOS_PROFILE_LLM_API_KEY")
+    }
+
+    #[test]
+    fn the_route_key_is_never_a_service_account_or_another_providers_credential() {
+        let vertex = Config {
+            provider: Some("vertex".into()),
+            model: Some("gemini-2.5-flash".into()),
+            env_vars: HashMap::from([(
+                "VERTEX_SA_JSON".into(),
+                "{\"type\":\"service_account\"}".into(),
+            )]),
+            ..Config::default()
+        };
+        assert_eq!(key_env(vertex), None);
+        let google_adc = Config {
+            provider: Some("gemini".into()),
+            model: Some("gemini-3.6-flash".into()),
+            api_key_env: Some("GOOGLE_APPLICATION_CREDENTIALS".into()),
+            env_vars: HashMap::from([("GOOGLE_APPLICATION_CREDENTIALS".into(), "/sa.json".into())]),
+            ..Config::default()
+        };
+        assert_eq!(key_env(google_adc), None);
+        let borrowed = |name: &str| Config {
+            provider: Some("dashscope".into()),
+            model: Some("qwen3.8-flash".into()),
+            api_key_env: Some(name.into()),
+            env_vars: HashMap::from([(name.into(), "sk-other".into())]),
+            ..Config::default()
+        };
+        assert_eq!(key_env(borrowed("TAVILY_API_KEY")), None);
+        assert_eq!(key_env(borrowed("OPENAI_API_KEY")), None);
+        // The route's own proxy key is its own credential.
+        assert_eq!(
+            key_env(borrowed("WORKSPACE_PROXY_KEY")).as_deref(),
+            Some("sk-other")
+        );
+    }
+
+    fn tenant(id: &str, config: serde_json::Value) -> crate::profiles::UserProfile {
+        crate::profiles::UserProfile {
+            id: id.into(),
+            name: id.into(),
+            public_subdomain: None,
+            enabled: true,
+            data_dir: None,
+            parent_id: None,
+            config: serde_json::from_value(config).expect("profile config"),
+            created_at: chrono::Utc::now(),
+            updated_at: chrono::Utc::now(),
+        }
+    }
+
+    /// The host process environment as the tests see it: every name is set.
+    fn host(name: &str) -> Option<String> {
+        Some(format!("host:{name}"))
+    }
+
+    fn skill_env(profile: &crate::profiles::UserProfile) -> HashMap<String, String> {
+        let mut env = plugin_env(profile, &host);
+        let config = crate::profiles::config_from_profile(profile, None);
+        apply_resolved_profile_llm_env(&mut env, &config, "rev-1");
+        env.into_iter().collect()
+    }
+
+    #[test]
+    fn two_tenants_never_see_each_others_key_or_the_hosts_credentials() {
+        let dashscope = serde_json::json!({"family_id": "dashscope", "model_id": "qwen3.8-flash"});
+        let a = tenant(
+            "tenant-a",
+            serde_json::json!({
+                "llm": {"primary": dashscope},
+                "env_vars": {"DASHSCOPE_API_KEY": "sk-tenant-a"},
+            }),
+        );
+        // B holds no key, names a host secret as its search key, and tries to
+        // set the host-only lesson endpoint switch.
+        let b = tenant(
+            "tenant-b",
+            serde_json::json!({
+                "llm": {"primary": dashscope},
+                "env_vars": {"OLL_ALLOW_LOCAL_LESSON_ENDPOINTS": "1"},
+                "search": {"providers": {"tavily": {"api_key_env": "GEMINI_API_KEY"}}},
+            }),
+        );
+
+        let env_a = skill_env(&a);
+        assert_eq!(env_a["OCTOS_PROFILE_LLM_API_KEY"], "sk-tenant-a");
+        assert_eq!(env_a["DASHSCOPE_API_KEY"], "sk-tenant-a");
+
+        let env_b = skill_env(&b);
+        assert_eq!(env_b["OCTOS_PROFILE_LLM_PROVIDER"], "dashscope");
+        assert!(!env_b.contains_key("OCTOS_PROFILE_LLM_API_KEY"));
+        assert!(!env_b.contains_key("TAVILY_API_KEY"));
+        assert!(!env_b.contains_key("OLL_ALLOW_LOCAL_LESSON_ENDPOINTS"));
+        let credentials = provider_credential_env_names();
+        for (name, value) in &env_b {
+            assert!(
+                !value.contains("sk-tenant-a"),
+                "{name} carries tenant A's key"
+            );
+            if let Some(host_name) = value.strip_prefix("host:") {
+                // Operator settings (base URLs, SearXNG) still come from the host.
+                assert!(
+                    !credentials.contains(&host_name),
+                    "{name} carries the host's {host_name}"
+                );
+            }
+        }
+        assert_eq!(env_b["SEARXNG_URL"], "host:SEARXNG_URL");
+
+        // A's plugins and B's plugins inherit no host credential either; the
+        // host operator's own profile keeps them.
+        for id in ["tenant-a", "tenant-b"] {
+            let removed = plugin_inherited_env_to_remove(id);
+            for name in [
+                "DASHSCOPE_API_KEY",
+                "GEMINI_API_KEY",
+                "OPENAI_API_KEY",
+                "VERTEX_SA_JSON",
+                "TAVILY_API_KEY",
+            ] {
+                assert!(
+                    removed.iter().any(|removed| removed == name),
+                    "{id} inherits {name}"
+                );
+            }
+            assert!(
+                !removed
+                    .iter()
+                    .any(|removed| removed == "OLL_ALLOW_LOCAL_LESSON_ENDPOINTS")
+            );
+        }
+        assert!(plugin_inherited_env_to_remove(octos_core::MAIN_PROFILE_ID).is_empty());
+        let main = tenant(
+            octos_core::MAIN_PROFILE_ID,
+            serde_json::json!({"llm": {"primary": dashscope}}),
+        );
+        assert_eq!(
+            plugin_env(&main, &host)
+                .into_iter()
+                .collect::<HashMap<_, _>>()["DASHSCOPE_API_KEY"],
+            "host:DASHSCOPE_API_KEY"
         );
     }
 }

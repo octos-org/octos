@@ -878,6 +878,7 @@ impl GatewayRuntime {
                             // is `false` (backward compatible — unsigned plugins
                             // still load with a warning).
                             require_signed: config.plugins.require_signed,
+                            remove_inherited_env: Vec::new(),
                         },
                         skill_filter.as_ref(),
                     ) {
