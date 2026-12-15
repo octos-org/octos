@@ -448,6 +448,12 @@ pub(crate) struct PromptBuildPolicy {
     /// tool result if the recent tail alone exceeds the window. The ledger is
     /// never modified.
     pub(crate) context_pressure_budget: Option<usize>,
+    /// Strip `reasoning_content` from all non-protected assistant rows in the
+    /// outgoing projection (without mutating the durable ledger). Used on
+    /// `ContextOverflow` retries where the provider rejected the prompt even
+    /// when the heuristic token estimate was below `context_pressure_budget`.
+    #[serde(default)]
+    pub(crate) strip_reasoning_content: bool,
     pub(crate) model_capability_id: String,
     /// UPCR-2026-035: render every earlier `memory_update` context event as
     /// "no memory" instead of its content. Set for a turn on an app peer's
@@ -466,6 +472,7 @@ impl Default for PromptBuildPolicy {
             supports_media: false,
             max_prompt_token_estimate: None,
             context_pressure_budget: None,
+            strip_reasoning_content: false,
             model_capability_id: "text-only-v1".to_owned(),
             redact_memory_events: false,
         }
@@ -1713,6 +1720,10 @@ impl ContextManager {
                 && record.retry_suppressed_projection_hash.as_deref()
                     == Some(projection_hash.as_str())
         })
+    }
+
+    pub(crate) fn token_estimate_for_reasoning(&self, include_reasoning: bool) -> usize {
+        estimate_items_tokens_for_reasoning(&self.items, include_reasoning)
     }
 
     fn compaction_candidate(&self, policy: &CompactContextPolicy) -> RetryCandidate {
@@ -3911,6 +3922,9 @@ impl ContextManager {
             }
         }
 
+        if policy.strip_reasoning_content {
+            strip_entry_reasoning_content(&mut entries, None, &mut truncated_item_ids);
+        }
         if let Some(budget) = policy.context_pressure_budget {
             relieve_pinned_tail_context_pressure(&mut entries, budget, &mut truncated_item_ids);
         }
@@ -4422,6 +4436,14 @@ fn relieve_pinned_tail_context_pressure(
             push_unique_item_id(truncated_item_ids, item_id.clone());
         }
     }
+    // Even after aging rounds before `tail_start`, the newest
+    // `HARD_RAW_RECENT_ROUNDS` rounds can hold tens of thousands of tokens of
+    // replayed `reasoning_content` (e.g. DeepSeek/GLM deep-thinking loops).
+    // Strip oldest remaining `reasoning_content` first before cutting recent
+    // tool outputs so the outgoing projection fits within `budget`.
+    if entries.iter().map(entry_prompt_tokens).sum::<usize>() > budget {
+        strip_entry_reasoning_content(entries, Some(budget), truncated_item_ids);
+    }
     let mut total = entries.iter().map(entry_prompt_tokens).sum::<usize>();
     // Last resort: an oversized recent tool output can exceed the provider
     // window on its own. Shorten it in the outgoing projection only.
@@ -4452,6 +4474,46 @@ fn relieve_pinned_tail_context_pressure(
             }
         }
     }
+}
+
+/// Strip `reasoning_content` oldest-first from non-protected projection entries
+/// without modifying the durable ledger. When `target_budget` is `Some(limit)`,
+/// stops as soon as the projected prompt fits within `limit` (preserving the
+/// newest turns' reasoning when possible).
+fn strip_entry_reasoning_content(
+    entries: &mut [PromptMessageEntry],
+    target_budget: Option<usize>,
+    truncated_item_ids: &mut Vec<TranscriptItemId>,
+) -> usize {
+    let mut total = target_budget.map(|_| entries.iter().map(entry_prompt_tokens).sum::<usize>());
+    let mut stripped = 0usize;
+    for entry in entries.iter_mut() {
+        if let (Some(limit), Some(cur)) = (target_budget, total)
+            && cur <= limit
+        {
+            break;
+        }
+        if entry.protected {
+            continue;
+        }
+        let before = total.map(|_| entry_prompt_tokens(entry));
+        if entry
+            .message
+            .reasoning_content
+            .take_if(|reasoning| !reasoning.is_empty())
+            .is_some()
+        {
+            stripped += 1;
+            if let (Some(cur), Some(before_tokens)) = (total.as_mut(), before) {
+                let after_tokens = entry_prompt_tokens(entry);
+                *cur = cur.saturating_sub(before_tokens.saturating_sub(after_tokens));
+            }
+            for item_id in &entry.source_item_ids {
+                push_unique_item_id(truncated_item_ids, item_id.clone());
+            }
+        }
+    }
+    stripped
 }
 
 fn first_removable_prompt_group(entries: &[PromptMessageEntry]) -> Option<(usize, usize)> {
@@ -5257,4 +5319,111 @@ fn hash_json(value: &Value) -> String {
 fn sha256_prefixed(bytes: &[u8]) -> String {
     let digest = Sha256::digest(bytes);
     format!("sha256:{digest:x}")
+}
+
+#[cfg(test)]
+mod reasoning_pressure_tests {
+    use super::*;
+    use octos_core::ToolCall;
+
+    fn build_single_turn_reasoning_manager(rounds: usize, reasoning_words: usize) -> ContextManager {
+        let mut manager = ContextManager::new("sess-reasoning-pressure", None);
+        manager.record_message(&Message::user("Solve this hard algorithmic task."));
+        for i in 0..rounds {
+            let call_id = format!("call_{i}");
+            let mut assistant = Message::assistant("");
+            assistant.reasoning_content = Some(format!("thought_{i} ").repeat(reasoning_words));
+            assistant.tool_calls = Some(vec![ToolCall {
+                id: call_id.clone(),
+                name: "shell".to_string(),
+                arguments: serde_json::json!({"command": format!("step {i}")}),
+                metadata: None,
+            }]);
+            manager.record_message(&assistant);
+            let mut tool = message(MessageRole::Tool, format!("output_{i}: ok"));
+            tool.tool_call_id = Some(call_id);
+            manager.record_message(&tool);
+        }
+        manager
+    }
+
+    #[test]
+    fn pinned_tail_pressure_strips_recent_reasoning_without_mutating_ledger() {
+        // 3 recent rounds inside `HARD_RAW_RECENT_ROUNDS`, each with ~4k tokens
+        // of reasoning_content (~12k total) — compaction cannot touch them
+        // because they sit behind the newest user turn.
+        let manager = build_single_turn_reasoning_manager(3, 3_000);
+        let uncapped_policy = PromptBuildPolicy {
+            include_reasoning: true,
+            ..PromptBuildPolicy::default()
+        };
+        let uncapped = manager.for_prompt(&uncapped_policy);
+        assert_eq!(
+            uncapped
+                .messages
+                .iter()
+                .filter(|m| m.reasoning_content.is_some())
+                .count(),
+            3
+        );
+        assert!(uncapped.report.token_estimate > 6_000);
+
+        let pressured_policy = PromptBuildPolicy {
+            include_reasoning: true,
+            context_pressure_budget: Some(5_000),
+            ..PromptBuildPolicy::default()
+        };
+        let pressured = manager.for_prompt(&pressured_policy);
+        assert!(
+            pressured.report.token_estimate <= 5_000,
+            "projected prompt must fit context_pressure_budget, got {}",
+            pressured.report.token_estimate
+        );
+        let remaining_reasoning: Vec<usize> = pressured
+            .messages
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, m)| m.reasoning_content.as_ref().map(|_| idx))
+            .collect();
+        assert!(
+            remaining_reasoning.len() <= 1,
+            "oldest recent reasoning blocks should be stripped first"
+        );
+        // Tool outputs must still be intact (not needlessly cut before reasoning).
+        assert!(
+            pressured
+                .messages
+                .iter()
+                .filter(|m| m.role == MessageRole::Tool)
+                .all(|m| m.content.starts_with("output_")),
+            "tool outputs should remain intact when stripping reasoning suffices"
+        );
+        // Durable ledger stays untouched.
+        let again = manager.for_prompt(&uncapped_policy);
+        assert_eq!(
+            again
+                .messages
+                .iter()
+                .filter(|m| m.reasoning_content.is_some())
+                .count(),
+            3
+        );
+    }
+
+    #[test]
+    fn strip_reasoning_content_policy_drops_all_non_protected_reasoning() {
+        let manager = build_single_turn_reasoning_manager(3, 500);
+        let policy = PromptBuildPolicy {
+            include_reasoning: true,
+            context_pressure_budget: Some(100_000),
+            strip_reasoning_content: true,
+            ..PromptBuildPolicy::default()
+        };
+        let frame = manager.for_prompt(&policy);
+        assert!(
+            frame.messages.iter().all(|m| m.reasoning_content.is_none()),
+            "strip_reasoning_content policy must drop all non-protected reasoning"
+        );
+        assert!(!frame.report.truncated_item_ids.is_empty());
+    }
 }

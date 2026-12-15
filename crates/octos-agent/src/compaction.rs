@@ -1202,6 +1202,8 @@ impl PromptContextManager for LocalPromptContext<'_> {
         messages: &mut Vec<Message>,
     ) -> Result<PromptContextReport, String> {
         let messages_before = messages.len();
+        let estimate_before = estimate_messages_tokens(messages);
+        let is_retry = request.phase == PromptContextPhase::Retry;
         let threshold = self.threshold(request.context_window);
         let aged = !age_tool_rows(
             messages,
@@ -1212,37 +1214,37 @@ impl PromptContextManager for LocalPromptContext<'_> {
         .is_empty();
         let mut compacted = false;
         if messages.len() > 1 + MIN_RECENT_MESSAGES
-            && (request.phase == PromptContextPhase::Retry
-                || estimate_messages_tokens(messages) as usize > threshold)
+            && (is_retry || estimate_messages_tokens(messages) as usize > threshold)
         {
             compacted = self.compact(messages, KEEP_RECENT_TOKENS.min(threshold / 2));
         }
         // Still over the window: age everything but the newest rounds, then
-        // drop the oldest rows until the request fits.
+        // strip reasoning and drop oldest rows until the request fits.
         let hard_limit = (request.context_window as f64 * 0.8 / SAFETY_MARGIN) as u32;
         if estimate_messages_tokens(messages) > hard_limit {
             let raw_from = raw_rounds_start(messages, HARD_RAW_RECENT_ROUNDS);
             compacted |= !age_rows_before(messages, raw_from, false, |_| false).is_empty();
         }
-        if estimate_messages_tokens(messages) > hard_limit {
-            let stripped = strip_reasoning_content(messages, Some(hard_limit));
-            if stripped > 0 {
-                info!(
-                    reasoning_messages_stripped = stripped,
-                    hard_limit, "stripped historical reasoning_content under hard context pressure"
-                );
-                compacted = true;
-            }
-        } else if request.phase == PromptContextPhase::Retry && !aged && !compacted {
-            // The provider rejected the prompt for context overflow even though
-            // our byte-based estimate was below `hard_limit` (e.g. dense code
-            // tokenization or short history with heavy reasoning). Drop prior
-            // reasoning_content first before losing visible turns.
+        if is_retry {
+            // The provider rejected the previous prompt for context overflow.
+            // Drop all historical `reasoning_content` unconditionally before
+            // risking a repeated overflow or losing visible turns — even if
+            // `aged` or `compacted` freed a small prefix or our heuristic
+            // estimate was below `hard_limit` (e.g. dense code/math tokens).
             let stripped = strip_reasoning_content(messages, None);
             if stripped > 0 {
                 info!(
                     reasoning_messages_stripped = stripped,
                     "stripped historical reasoning_content on ContextOverflow retry"
+                );
+                compacted = true;
+            }
+        } else if estimate_messages_tokens(messages) > hard_limit {
+            let stripped = strip_reasoning_content(messages, Some(hard_limit));
+            if stripped > 0 {
+                info!(
+                    reasoning_messages_stripped = stripped,
+                    hard_limit, "stripped historical reasoning_content under hard context pressure"
                 );
                 compacted = true;
             }
@@ -1255,6 +1257,30 @@ impl PromptContextManager for LocalPromptContext<'_> {
                     hard_limit, "verbatim tail exceeds the window; dropped oldest rows"
                 );
                 compacted = true;
+            }
+        } else if is_retry
+            && estimate_before > 0
+            && estimate_messages_tokens(messages) >= estimate_before.saturating_mul(9) / 10
+        {
+            // Dense tokenization or uncounted tool schemas pushed real tokens
+            // past the provider window even though our estimate sat below
+            // `hard_limit` (and any reasoning is already stripped). Guarantee
+            // the retry shrinks the prompt before sending again.
+            let raw_from = raw_rounds_start(messages, HARD_RAW_RECENT_ROUNDS);
+            compacted |= !age_rows_before(messages, raw_from, false, |_| false).is_empty();
+            if estimate_messages_tokens(messages) >= estimate_before.saturating_mul(9) / 10 {
+                let retry_target = (estimate_before.saturating_mul(3) / 4)
+                    .min(hard_limit)
+                    .max(1);
+                let dropped = fallback_trim(messages, retry_target);
+                if dropped > 0 {
+                    warn!(
+                        messages_dropped = dropped,
+                        retry_target,
+                        "ContextOverflow retry below estimate hard_limit; trimmed oldest rows"
+                    );
+                    compacted = true;
+                }
             }
         }
         Ok(PromptContextReport {
@@ -1288,4 +1314,154 @@ fn strip_reasoning_content(messages: &mut [Message], target_budget: Option<u32>)
         }
     }
     stripped
+}
+
+#[cfg(test)]
+mod retry_context_pressure_tests {
+    use super::*;
+    use async_trait::async_trait;
+    use octos_core::ToolCall;
+    use octos_llm::{ChatResponse, StopReason, ToolSpec};
+
+    struct StubLlm;
+
+    #[async_trait]
+    impl LlmProvider for StubLlm {
+        async fn chat(
+            &self,
+            _messages: &[Message],
+            _tools: &[ToolSpec],
+            _config: &ChatConfig,
+        ) -> eyre::Result<ChatResponse> {
+            Ok(ChatResponse {
+                content: Some("## Goal\nContinue solving.".to_string()),
+                reasoning_content: None,
+                tool_calls: Vec::new(),
+                stop_reason: StopReason::EndTurn,
+                usage: TokenUsage::default(),
+                provider_index: None,
+            })
+        }
+
+        fn model_id(&self) -> &str {
+            "DeepSeek-V4.1-Flash"
+        }
+
+        fn provider_name(&self) -> &str {
+            "oasp"
+        }
+    }
+
+    fn assistant_with_reasoning_and_call(call_id: &str, reasoning_words: usize) -> Message {
+        let mut msg = Message::assistant("");
+        msg.reasoning_content = Some("reason ".repeat(reasoning_words));
+        msg.tool_calls = Some(vec![ToolCall {
+            id: call_id.to_string(),
+            name: "shell".to_string(),
+            arguments: serde_json::json!({"command": "echo ok"}),
+            metadata: None,
+        }]);
+        msg
+    }
+
+    #[test]
+    fn retry_strips_reasoning_even_when_below_hard_limit_and_aged_or_compacted() {
+        let provider: Arc<dyn LlmProvider> = Arc::new(StubLlm);
+        let summary_out = Mutex::new(CompactionOutput::default());
+        let local = LocalPromptContext {
+            provider: &provider,
+            runner: None,
+            summary_out: &summary_out,
+            cancel: None,
+        };
+
+        // Short conversation with 3 recent reasoning-heavy tool rounds whose
+        // heuristic estimate sits below hard_limit (~73k for 110k window),
+        // plus one earlier oversized tool output so `compact()` runs.
+        let mut messages = vec![
+            Message::system("You are a coding assistant."),
+            Message::user("Solve optimization problem."),
+        ];
+        for i in 0..4 {
+            let call_id = format!("call_{i}");
+            messages.push(assistant_with_reasoning_and_call(&call_id, 2_000));
+            let mut tool = Message::user("x".repeat(4_000));
+            tool.role = MessageRole::Tool;
+            tool.tool_call_id = Some(call_id);
+            messages.push(tool);
+        }
+
+        let est_before = estimate_messages_tokens(&messages);
+        let context_window = 110_464u32;
+        assert!(
+            (est_before as f64) < (context_window as f64 * 0.8 / SAFETY_MARGIN),
+            "test fixture must start below hard_limit to simulate dense-token overflow"
+        );
+
+        let report = local
+            .prepare_prompt(
+                PromptContextRequest {
+                    phase: PromptContextPhase::Retry,
+                    iteration: 5,
+                    provider_name: "oasp".to_string(),
+                    model_id: "DeepSeek-V4.1-Flash".to_string(),
+                    context_window,
+                    cancel: None,
+                },
+                &mut messages,
+            )
+            .expect("retry preparation");
+
+        assert!(report.compaction_performed);
+        assert!(
+            messages.iter().all(|m| m.reasoning_content.is_none()),
+            "all historical reasoning_content must be stripped on ContextOverflow retry"
+        );
+        assert!(estimate_messages_tokens(&messages) < est_before);
+    }
+
+    #[test]
+    fn retry_below_hard_limit_without_reasoning_still_shrinks_prompt() {
+        let provider: Arc<dyn LlmProvider> = Arc::new(StubLlm);
+        let summary_out = Mutex::new(CompactionOutput::default());
+        let local = LocalPromptContext {
+            provider: &provider,
+            runner: None,
+            summary_out: &summary_out,
+            cancel: None,
+        };
+
+        // Already-stripped 5-message prompt (<= 1 + MIN_RECENT_MESSAGES so
+        // `compact()` does not run) sitting below `hard_limit`, simulating a
+        // second ContextOverflow caused by dense tokenization or tool schemas.
+        let mut messages = vec![
+            Message::system("System prompt."),
+            Message::user("First request ".repeat(200)),
+            Message::assistant("First reply ".repeat(200)),
+            Message::user("Second request ".repeat(200)),
+            Message::assistant("Second reply ".repeat(200)),
+            Message::user("Current request."),
+        ];
+
+        let est_before = estimate_messages_tokens(&messages);
+        let report = local
+            .prepare_prompt(
+                PromptContextRequest {
+                    phase: PromptContextPhase::Retry,
+                    iteration: 6,
+                    provider_name: "oasp".to_string(),
+                    model_id: "DeepSeek-V4.1-Flash".to_string(),
+                    context_window: 110_464,
+                    cancel: None,
+                },
+                &mut messages,
+            )
+            .expect("retry preparation");
+
+        assert!(report.compaction_performed);
+        assert!(
+            estimate_messages_tokens(&messages) < est_before,
+            "second ContextOverflow retry must strictly shrink prompt even without reasoning"
+        );
+    }
 }

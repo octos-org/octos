@@ -340,8 +340,15 @@ impl OaspProvider {
                     | OaspErrorCode::UnsupportedModality
                     | OaspErrorCode::GroupClosed
                     | OaspErrorCode::Other(OASP_CODE_CONSTRAINT_INVALID) => {
-                        LlmErrorKind::InvalidRequest {
-                            detail: rpc.message.chars().take(200).collect(),
+                        if LlmError::is_context_overflow_message(&rpc.message) {
+                            LlmErrorKind::ContextOverflow {
+                                limit: None,
+                                used: None,
+                            }
+                        } else {
+                            LlmErrorKind::InvalidRequest {
+                                detail: rpc.message.chars().take(200).collect(),
+                            }
                         }
                     }
                     OaspErrorCode::DeadlineMissed => LlmErrorKind::Timeout,
@@ -392,6 +399,12 @@ impl OaspProvider {
                             }
                         } else {
                             LlmErrorKind::ServerError { status: 502 }
+                        }
+                    }
+                    _ if LlmError::is_context_overflow_message(&rpc.message) => {
+                        LlmErrorKind::ContextOverflow {
+                            limit: None,
+                            used: None,
                         }
                     }
                     _ => LlmErrorKind::Provider {
@@ -1691,6 +1704,43 @@ mod group_override_tests {
         assert_eq!(submits[1]["group_id"], "grp_race_1");
         assert_eq!(submits[1]["ctx_id"], "ctx_ov_1");
 
+        // Dropping context anchors must synchronously clear local continuations
+        // and latest_ctx_id so an immediate ContextOverflow retry cannot race
+        // and reuse a stale pre-overflow anchor.
+        assert!(provider.session_handle().latest_ctx_id().is_some());
+        provider.drop_context_anchors();
+        assert!(provider.session_handle().latest_ctx_id().is_none());
+        assert!(provider.continuations.try_lock().unwrap().is_empty());
+
         server.abort();
+    }
+
+    #[test]
+    fn map_oasp_error_classifies_context_overflow_messages_across_rpc_codes() {
+        let endpoint = OaspEndpoint::parse("http://127.0.0.1:8088", None).unwrap();
+        let provider = OaspProvider::new(endpoint, "DeepSeek-V4.1-Flash");
+        for (code, message) in [
+            (-32015, "context length exceeded"),
+            (-32022, "window exceeded"),
+            (
+                -32602,
+                "Prompt has 110496 tokens, which exceeds max_model_len=110464",
+            ),
+            (
+                -32603,
+                "upstream failed: context_length_exceeded (110496 > 110464)",
+            ),
+        ] {
+            let err = provider.map_oasp_error(OaspError::Rpc(oasp_sdk::RpcError {
+                code,
+                message: message.to_string(),
+                data: None,
+            }));
+            assert!(
+                matches!(err.kind, LlmErrorKind::ContextOverflow { .. }),
+                "expected ContextOverflow for code={code} message={message:?}, got {:?}",
+                err.kind
+            );
+        }
     }
 }

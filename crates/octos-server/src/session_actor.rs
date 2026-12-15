@@ -3907,6 +3907,7 @@ impl SessionActor {
             supports_media: true,
             max_prompt_token_estimate: None,
             context_pressure_budget: None,
+            strip_reasoning_content: false,
             model_capability_id: format!(
                 "{}/{}",
                 self.agent.provider_name(),
