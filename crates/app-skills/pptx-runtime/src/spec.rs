@@ -70,10 +70,24 @@ pub struct Page {
     /// Local raster artwork, in paint order above the background and below text.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub artwork_layers: Vec<ArtworkLayer>,
+    /// Editable colored primitives above the supplied artwork and below text.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub native_shapes: Vec<NativeShape>,
     #[serde(default)]
     pub source_status: Option<String>,
     #[serde(default)]
     pub notes: Option<String>,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NativeShape {
+    pub id: String,
+    pub preset: String,
+    #[serde(rename = "box")]
+    pub bounds: [f64; 4],
+    pub color: String,
+    #[serde(default)]
+    pub rotation: f64,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -219,6 +233,26 @@ impl Spec {
             ensure!(p.texts.len() <= 10000, "too many text objects");
             ensure!(p.artwork_layers.len() <= 10000, "too many artwork layers");
             let mut layer_ids = BTreeSet::new();
+            ensure!(p.native_shapes.len() <= 10000, "too many native shapes");
+            for shape in &p.native_shapes {
+                ensure!(
+                    !shape.id.trim().is_empty() && layer_ids.insert(&shape.id),
+                    "duplicate or empty native shape ID"
+                );
+                ensure!(
+                    matches!(shape.preset.as_str(), "rect" | "roundRect" | "ellipse"),
+                    "unsupported native shape preset"
+                );
+                geometry::rect(&json!(shape.bounds))?;
+                let color = shape.color.trim_start_matches('#');
+                ensure!(
+                    color.len() == 6
+                        && color.bytes().all(|b| b.is_ascii_hexdigit())
+                        && shape.rotation.is_finite()
+                        && shape.rotation.abs() < 360.,
+                    "invalid native shape color or angle"
+                );
+            }
             let canvas = geometry::frame([0., 0., self.canvas.width_px, self.canvas.height_px], 0.);
             for layer in &p.artwork_layers {
                 ensure!(

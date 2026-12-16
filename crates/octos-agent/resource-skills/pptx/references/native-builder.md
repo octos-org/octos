@@ -58,6 +58,11 @@ This is a synthetic example, not a style or layout to impose on a real deck:
 }
 ```
 
+A page can also declare `native_shapes`, an array of editable fill shapes painted
+after the artwork and before text. Each entry has a stable `id`, a `preset`
+(`rect`, `roundRect` or `ellipse`), a source-pixel `box`, six-digit RGB `color`
+and optional clockwise `rotation`. These backgrounds remain in the text-hidden render.
+
 `copy` records every intended text occurrence separately, even when strings repeat.
 Each textbox has an `id` and matches `copy[id]`, or an explicit `copy_id`. Whole
 occurrences must appear once. A split occurrence uses multiple textboxes sharing
