@@ -326,7 +326,8 @@ fn resolve_env_key(env_keys: &[&str]) -> Option<String> {
         })
 }
 
-fn convert_history(records: &[MessageRecord]) -> Vec<HarnessMessage> {
+/// The history a session resumes with, from the messages stored for it.
+pub fn convert_history(records: &[MessageRecord]) -> Vec<HarnessMessage> {
     let mut out = Vec::new();
     for m in records {
         match m.role.as_str() {

@@ -104,6 +104,8 @@ pub struct Session {
 struct Context {
     provider: Arc<dyn LlmProvider>,
     id: String,
+    /// The provider has been told already, by a caller that waited for it.
+    over: bool,
 }
 
 impl Context {
@@ -139,7 +141,9 @@ const IDLE: Duration = Duration::from_secs(600);
 
 impl Drop for Context {
     fn drop(&mut self) {
-        self.tell(Told::Over);
+        if !self.over {
+            self.tell(Told::Over);
+        }
     }
 }
 
@@ -154,6 +158,20 @@ impl Session {
             vision: Mutex::new(None),
             context: None,
         })
+    }
+
+    /// End the session, and wait until its provider has let go of the
+    /// context it kept for it. Dropping a session tells the provider too,
+    /// without waiting: a process about to exit may be gone before that.
+    pub async fn close(mut self) -> Result<(), octos_llm::Error> {
+        let Some(mut context) = self.context.take() else {
+            return Ok(());
+        };
+        context.over = true;
+        match context.provider.control() {
+            Some(control) => control.drop_context(&context.id).await,
+            None => Ok(()),
+        }
     }
 
     pub fn with_history(mut self, history: Vec<Message>) -> Self {
@@ -260,6 +278,7 @@ impl Agent {
                 session.context = Some(Context {
                     provider: self.provider.clone(),
                     id,
+                    over: false,
                 });
             }
         }
@@ -942,6 +961,35 @@ mod tests {
         drop(session);
         let asked = asked.lock().unwrap().clone();
         assert_eq!(asked, ["request None", "request None"]);
+    }
+
+    #[tokio::test]
+    async fn a_closed_session_has_let_go_of_its_context() {
+        let dir = tempfile::tempdir().unwrap();
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let replies = VecDeque::from([vec![Block::Text {
+            text: "done".into(),
+        }]]);
+        let provider = Arc::new(Keeping {
+            replies: Scripted(Mutex::new(replies)),
+            asked: asked.clone(),
+        });
+        let config = AgentConfig {
+            keep_between_turns: false,
+            ..AgentConfig::default()
+        };
+        let mut session = Session::new(dir.path()).unwrap();
+        Agent::new(provider, config)
+            .turn(&mut session, "one", &(), &CancellationToken::new())
+            .await
+            .unwrap();
+        session.close().await.unwrap();
+        // Not kept ready for a turn that will not come, and dropped by the
+        // time `close` is back: once, not again as the session goes.
+        let all = ["create None", "request Some(\"kept\")", "drop kept"];
+        assert_eq!(*asked.lock().unwrap(), all);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert_eq!(*asked.lock().unwrap(), all);
     }
 
     #[tokio::test]
