@@ -223,6 +223,12 @@ impl HttpProvider {
             });
         }
 
+        // How much was sent for the reply now arriving: the JSON of the
+        // request body. An attempt the server turned away is not counted.
+        let sent = serde_json::json!({"request_bytes": body.to_string().len()});
+        if tx.send(Ok(Event::Telemetry(sent))).await.is_err() {
+            return Ok(());
+        }
         let events = SseStream::from_bytes_stream(response.bytes_stream());
         futures::pin_mut!(events);
         let mut decoder = wire::Decoder::default();
@@ -588,6 +594,15 @@ mod tests {
             .filter(|e| matches!(e, Ok(Event::Reset)))
             .count();
         assert_eq!(resets, 5);
+        // Only the attempt that was answered says how much it sent.
+        let sent: Vec<_> = events
+            .iter()
+            .filter_map(|e| match e {
+                Ok(Event::Telemetry(telemetry)) => telemetry["request_bytes"].as_u64(),
+                _ => None,
+            })
+            .collect();
+        assert!(sent.len() == 1 && sent[0] > 0, "{sent:?}");
         assert!(events.iter().any(|e| matches!(
             e,
             Ok(Event::Done {
