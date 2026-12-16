@@ -608,6 +608,7 @@ impl Hook for HarnessHook {
                 usage,
                 tool_calls,
                 tool_names,
+                ..
             } => {
                 tracing::info!(
                     session_id = %self.session_id,

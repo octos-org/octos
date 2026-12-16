@@ -142,6 +142,15 @@ pub enum TurnEvent {
         tool_calls: usize,
         /// The names of the tools called, in order.
         tool_names: Vec<String>,
+        /// Milliseconds from asking the provider to the first piece of text
+        /// or reasoning of the reply arriving here, and to where the reply
+        /// ended: its last piece, or its tool calls, which come whole after
+        /// the pieces. None for a reply that came without text or reasoning
+        /// in pieces. Of a reply the provider started over, the pieces of the
+        /// attempt that counted, on the same clock; a retry made here is
+        /// another call, timed from its own request.
+        first_output_ms: Option<u64>,
+        last_output_ms: Option<u64>,
     },
     /// A reply ran into the output limit before it held anything usable:
     /// what was done about it (`retry` or `stop`), with the output limit and
@@ -271,6 +280,12 @@ impl Agent<'_> {
             };
             budget.calls.fetch_sub(1, Ordering::Relaxed);
             iteration += 1;
+            let asked = std::time::Instant::now();
+            let mut pieces: Option<(u64, u64)> = None;
+            let piece = |pieces: &mut Option<(u64, u64)>| {
+                let now = asked.elapsed().as_millis() as u64;
+                *pieces = Some((pieces.map_or(now, |(first, _)| first), now));
+            };
             let mut stream = self.provider.stream(request);
             // Usage of the attempt in flight; a restarted attempt is still paid for.
             let mut attempt = Usage::default();
@@ -283,20 +298,27 @@ impl Agent<'_> {
                 match next {
                     Some(Ok(Event::TextDelta(text))) => {
                         streamed = true;
+                        piece(&mut pieces);
                         self.emit(TurnEvent::Text { text });
                     }
                     Some(Ok(Event::ReasoningDelta(text))) => {
                         streamed = true;
+                        piece(&mut pieces);
                         self.emit(TurnEvent::Reasoning { text });
                     }
                     Some(Ok(Event::Usage(next))) => attempt = next,
                     Some(Ok(Event::Reset)) => {
                         budget.add(std::mem::take(&mut attempt));
                         self.reset(&mut streamed);
+                        pieces = None;
                     }
                     Some(Ok(Event::Done { reason, blocks })) => break Ok((reason, blocks)),
                     Some(Ok(Event::Telemetry(data))) => self.emit(TurnEvent::Telemetry { data }),
-                    Some(Ok(Event::ToolCall(_))) => {}
+                    Some(Ok(Event::ToolCall(_))) => {
+                        if pieces.is_some() {
+                            piece(&mut pieces);
+                        }
+                    }
                     Some(Err(error)) => break Err(error),
                     None => {
                         break Err(Error::Interrupted(
@@ -337,6 +359,8 @@ impl Agent<'_> {
                 usage: attempt,
                 tool_calls: calls.len(),
                 tool_names: calls.iter().map(|call| call.name.clone()).collect(),
+                first_output_ms: pieces.map(|(first, _)| first),
+                last_output_ms: pieces.map(|(_, last)| last),
             });
             if reason == StopReason::Refused {
                 let message = if text.trim().is_empty() {

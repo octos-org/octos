@@ -363,6 +363,7 @@ impl Hook for ConsoleHook {
                 usage,
                 tool_calls,
                 tool_names,
+                ..
             } => eprintln!(
                 "LLM response received iteration={iteration} stop_reason={reason:?} tool_calls={tool_calls} tool_names={} input_tokens={} output_tokens={} cache_read_tokens={}",
                 tool_names.join(","),

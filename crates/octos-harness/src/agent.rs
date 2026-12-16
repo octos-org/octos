@@ -815,6 +815,86 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn a_reply_says_when_its_first_and_last_pieces_arrived() {
+        /// One reply in two pieces and a tool call, with a wait before each, then one that comes whole.
+        struct Slow(Mutex<u8>);
+        impl LlmProvider for Slow {
+            fn stream(
+                &self,
+                _request: Request,
+            ) -> futures::stream::BoxStream<'static, Result<Event, octos_llm::Error>> {
+                let mut asked = self.0.lock().unwrap();
+                *asked += 1;
+                let done = |text: &str, reason| {
+                    Ok(Event::Done {
+                        reason,
+                        blocks: vec![Block::Text { text: text.into() }],
+                    })
+                };
+                if *asked > 1 {
+                    return Box::pin(futures::stream::iter(vec![done(
+                        "whole",
+                        StopReason::EndTurn,
+                    )]));
+                }
+                let wait = || tokio::time::sleep(std::time::Duration::from_millis(30));
+                Box::pin(futures::stream::unfold(0, move |step| async move {
+                    let event = match step {
+                        0 => {
+                            wait().await;
+                            Ok(Event::ReasoningDelta("hm".into()))
+                        }
+                        1 => {
+                            wait().await;
+                            Ok(Event::TextDelta("Let me check the files first.".into()))
+                        }
+                        2 => {
+                            wait().await;
+                            Ok(Event::ToolCall(ToolCall {
+                                id: "c".into(),
+                                name: "none".into(),
+                                arguments: serde_json::json!({}),
+                                signature: None,
+                                invalid_arguments: false,
+                            }))
+                        }
+                        3 => done("Let me check the files first.", StopReason::EndTurn),
+                        _ => return None,
+                    };
+                    Some((event, step + 1))
+                }))
+            }
+        }
+        struct Times(Mutex<Vec<(Option<u64>, Option<u64>)>>);
+        impl Hook for Times {
+            fn event(&self, event: TurnEvent) {
+                if let TurnEvent::ModelResponse {
+                    first_output_ms,
+                    last_output_ms,
+                    ..
+                } = event
+                {
+                    self.0
+                        .lock()
+                        .unwrap()
+                        .push((first_output_ms, last_output_ms));
+                }
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let times = Times(Mutex::new(Vec::new()));
+        let mut session = Session::new(dir.path()).unwrap();
+        Agent::new(Arc::new(Slow(Mutex::new(0))), AgentConfig::default())
+            .turn(&mut session, "explain", &times, &CancellationToken::new())
+            .await
+            .unwrap();
+        let times = times.0.lock().unwrap();
+        let (first, last) = (times[0].0.unwrap(), times[0].1.unwrap());
+        assert!(first >= 30 && last >= first + 60, "{times:?}");
+        assert_eq!(times[1], (None, None));
+    }
+
     /// A provider that keeps contexts, and notes what it is asked.
     struct Keeping {
         replies: Scripted,
