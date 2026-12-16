@@ -22,7 +22,7 @@ use octos_llm::{HttpProvider, Protocol};
 use octos_server::{
     HarnessTurnBackend, ServerConfig,
     auth::{LOGIN_LINK_TTL_SECS, SOLO_USER_ID},
-    harness_backend::{parse_effort, parse_protocol},
+    harness_backend::{convert_history, parse_effort, parse_protocol},
 };
 use octos_store::Store;
 use octos_ui_protocol::{McpTransport, TurnUsage, UserRole};
@@ -756,6 +756,8 @@ async fn run_chat(data_dir: PathBuf, args: ChatArgs) -> Result<()> {
     let mut agent_config = AgentConfig::default();
     agent_config.sandbox = !args.dangerously_bypass_approvals_and_sandbox;
     agent_config.require_approval = !args.dangerously_bypass_approvals_and_sandbox;
+    // A run of one prompt has no later turn to keep a provider's context for.
+    agent_config.keep_between_turns = interactive;
     agent_config.context_window = args
         .context_window
         .or(file_cfg.context_window)
@@ -874,6 +876,10 @@ async fn run_chat(data_dir: PathBuf, args: ChatArgs) -> Result<()> {
     } else {
         None
     };
+    // A session that was here before goes on from what was said in it.
+    if let (Some(s), Some(sid)) = (&store, tracked_session_id.as_deref()) {
+        session = session.with_history(convert_history(&s.list_messages_after(sid, 0)?));
+    }
 
     let cancel = CancellationToken::new();
     let signal = cancel.clone();
@@ -898,10 +904,17 @@ async fn run_chat(data_dir: PathBuf, args: ChatArgs) -> Result<()> {
             if matches!(trimmed, "/exit" | "/quit") {
                 break;
             }
-            let result = agent.turn(&mut session, trimmed, &console, &cancel).await?;
+            let result = match agent.turn(&mut session, trimmed, &console, &cancel).await {
+                Ok(result) => result,
+                Err(error) => {
+                    close(session).await;
+                    return Err(error.into());
+                }
+            };
             persist_turn_if_tracked(&store, tracked_session_id.as_deref(), trimmed, &result);
             show_result(args.json, &model, result);
         }
+        close(session).await;
     } else {
         let prompt = match args.prompt {
             Some(prompt) => prompt,
@@ -914,13 +927,30 @@ async fn run_chat(data_dir: PathBuf, args: ChatArgs) -> Result<()> {
         if prompt.trim().is_empty() {
             bail!("a prompt is required");
         }
-        let result = agent.turn(&mut session, &prompt, &console, &cancel).await?;
+        let result = agent.turn(&mut session, &prompt, &console, &cancel).await;
+        close(session).await;
+        let result = result?;
         persist_turn_if_tracked(&store, tracked_session_id.as_deref(), &prompt, &result);
         show_result(args.json, &model, result);
     }
 
     signal_task.abort();
     Ok(())
+}
+
+/// Ends the session before the process does: on its way out nothing would
+/// wait for the provider to let go of the session's context. A provider that
+/// does not, or takes longer than a few seconds over it, is said, and what
+/// the session came to stands: leaving is not held up by a provider that
+/// has stopped answering.
+async fn close(session: Session) {
+    match tokio::time::timeout(std::time::Duration::from_secs(5), session.close()).await {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => eprintln!("warning: the provider kept the session's context: {error}"),
+        Err(_) => {
+            eprintln!("warning: the provider did not let go of the session's context in time")
+        }
+    }
 }
 
 fn persist_turn_if_tracked(

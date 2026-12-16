@@ -295,6 +295,8 @@ async fn chat(args: Chat) -> Result<()> {
     let mut agent_config = AgentConfig::default();
     agent_config.sandbox = !args.dangerously_bypass_approvals_and_sandbox;
     agent_config.require_approval = !args.dangerously_bypass_approvals_and_sandbox;
+    // A run of one message has no later turn to keep a provider's context for.
+    agent_config.keep_between_turns = interactive;
     agent_config.context_window = args
         .context_window
         .or(config.context_window)
@@ -380,9 +382,16 @@ async fn chat(args: Chat) -> Result<()> {
             if prompt.trim().is_empty() {
                 continue;
             }
-            let result = agent.turn(&mut session, prompt, &console, &cancel).await?;
+            let result = match agent.turn(&mut session, prompt, &console, &cancel).await {
+                Ok(result) => result,
+                Err(error) => {
+                    close(session).await;
+                    return Err(error.into());
+                }
+            };
             show(args.json, &args.model, result);
         }
+        close(session).await;
     } else {
         let prompt = match args.message {
             Some(prompt) => prompt,
@@ -395,11 +404,27 @@ async fn chat(args: Chat) -> Result<()> {
         if prompt.trim().is_empty() {
             bail!("a message is required");
         }
-        let result = agent.turn(&mut session, prompt, &console, &cancel).await?;
-        show(args.json, &args.model, result);
+        let result = agent.turn(&mut session, prompt, &console, &cancel).await;
+        close(session).await;
+        show(args.json, &args.model, result?);
     }
     signal_task.abort();
     Ok(())
+}
+
+/// Ends the session before the process does: on its way out nothing would
+/// wait for the provider to let go of the session's context. A provider that
+/// does not, or takes longer than a few seconds over it, is said, and what
+/// the session came to stands: leaving is not held up by a provider that
+/// has stopped answering.
+async fn close(session: Session) {
+    match tokio::time::timeout(std::time::Duration::from_secs(5), session.close()).await {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => eprintln!("warning: the provider kept the session's context: {error}"),
+        Err(_) => {
+            eprintln!("warning: the provider did not let go of the session's context in time")
+        }
+    }
 }
 
 fn show(json_output: bool, model: &str, result: octos_harness::TurnResult) {
