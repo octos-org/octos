@@ -151,6 +151,12 @@ pub enum Event {
     /// Restart the model draft after a transport failure.
     Reset,
     /// What the provider measured about this attempt, as it reports it.
+    /// `request_bytes` is the size of the request the reply answers: the JSON
+    /// body over HTTP, the params of `task.submit` over OASP. Over HTTP there
+    /// is one for every attempt the server accepted, so a reply whose stream
+    /// broke and was asked for again has several: the last is the request
+    /// that was answered, their sum what was sent. Over OASP only the task
+    /// that completed reports.
     Telemetry(Value),
     /// Complete assistant blocks in provider order for use in the next request.
     Done {

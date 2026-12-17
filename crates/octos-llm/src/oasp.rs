@@ -997,6 +997,9 @@ impl OaspProvider {
             params["ctx_id"] = json!(server);
             params["delta"] = json!(delta);
         }
+        // How much is sent for this reply: the JSON of the params of
+        // task.submit, which on a continued context hold only what is new.
+        let sent = params.to_string().len();
         let (events, mut incoming) = mpsc::unbounded_channel();
         let submitted = link.call("task.submit", params, Some((None, events))).await;
         let task = str_field(&submitted.map_err(before)?, "task_id").to_string();
@@ -1050,6 +1053,7 @@ impl OaspProvider {
                     "continued_ctx_id": reuse.as_ref().map(|(server, _)| server),
                     "messages_sent": request.messages.len() - reuse.as_ref().map_or(0, |r| r.1),
                     "reattached": attached,
+                    "request_bytes": sent,
                     "timing": event.get("timing"),
                 });
                 if tx.send(Ok(Event::Telemetry(telemetry))).await.is_err() {
@@ -1656,6 +1660,7 @@ mod tests {
         assert_eq!(submits[1].1["ctx_id"], "srv1");
         let delta = submits[1].1["delta"].as_array().unwrap();
         assert_eq!(delta.len(), 1);
+        assert_eq!(telemetry["request_bytes"], submits[1].1.to_string().len());
         assert!(delta[0].to_string().contains("two") && !delta[0].to_string().contains("one"));
         assert!(submits[2].1.get("ctx_id").is_none());
         assert_eq!(submits[2].1["delta"].as_array().unwrap().len(), 5);
