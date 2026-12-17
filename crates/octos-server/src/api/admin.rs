@@ -1104,11 +1104,15 @@ pub async fn test_provider(
             Some(entry) => (entry.create)(params)
                 .map_err(|e| (StatusCode::BAD_REQUEST, format!("provider error: {e:#}")))?,
             None => {
-                // Unknown provider — assume OpenAI-compatible with custom base URL.
-                let url = req
-                    .base_url
-                    .as_deref()
-                    .unwrap_or("https://api.openai.com/v1");
+                // Unknown provider — OpenAI-compatible at the caller's base URL
+                // only: OpenAI's own endpoint would receive another family's key.
+                let url = req.base_url.as_deref().ok_or((
+                    StatusCode::BAD_REQUEST,
+                    format!(
+                        "{} is not a known provider; give its base_url",
+                        req.provider
+                    ),
+                ))?;
                 Arc::new(
                     octos_llm::openai::OpenAIProvider::new(&api_key, &req.model)
                         .with_base_url(url)
@@ -1393,19 +1397,10 @@ fn resolve_saved_key(
         "profile store not configured".into(),
     ))?;
 
-    let profile_id = if let Some(ref pid) = req.profile_id {
-        pid.clone()
-    } else {
-        match identity {
-            Some(axum::Extension(super::router::AuthIdentity::User { id, .. })) => id.clone(),
-            Some(axum::Extension(super::router::AuthIdentity::Admin)) => {
-                super::auth_handlers::ADMIN_PROFILE_ID.into()
-            }
-            None => {
-                return Err((StatusCode::UNAUTHORIZED, "not authenticated".into()));
-            }
-        }
-    };
+    // A caller tests with its own saved key (or a child profile's); only the
+    // admin may name another profile, whose key would go to this request's
+    // `base_url`.
+    let profile_id = caller_profile_id(state, identity, req.profile_id.as_deref())?;
 
     let profile = ps
         .get(&profile_id)
@@ -1630,9 +1625,13 @@ fn default_search_api_env(provider: &str) -> Option<&'static str> {
     }
 }
 
+/// A profile's saved secret, else (for `_main` only) the host environment's:
+/// the variable name is chosen by the caller, so a tenant's test request must
+/// not reach a host secret under any name.
 fn resolve_profile_secret_with_keychain<F>(
     env_name: &str,
     stored_value: Option<&str>,
+    host_fallback: bool,
     mut keychain_lookup: F,
 ) -> Option<String>
 where
@@ -1645,13 +1644,21 @@ where
     };
 
     secret
-        .or_else(|| std::env::var(env_name).ok())
+        .or_else(|| {
+            host_fallback
+                .then(|| std::env::var(env_name).ok())
+                .flatten()
+        })
         .map(|value| value.trim().to_string())
         .filter(|value| !value.is_empty())
 }
 
-fn resolve_profile_secret(env_name: &str, stored_value: Option<&str>) -> Option<String> {
-    resolve_profile_secret_with_keychain(env_name, stored_value, |name| {
+fn resolve_profile_secret(
+    env_name: &str,
+    stored_value: Option<&str>,
+    host_fallback: bool,
+) -> Option<String> {
+    resolve_profile_secret_with_keychain(env_name, stored_value, host_fallback, |name| {
         crate::auth::keychain::get_secret(name).ok().flatten()
     })
 }
@@ -1682,7 +1689,7 @@ fn resolve_saved_search_key(
         "profile store not configured".into(),
     ))?;
 
-    let profile_id = resolve_test_search_profile_id(identity, req.profile_id.as_deref())?;
+    let profile_id = caller_profile_id(state, identity, req.profile_id.as_deref())?;
 
     let profile = ps
         .get(&profile_id)
@@ -1690,7 +1697,8 @@ fn resolve_saved_search_key(
         .ok_or((StatusCode::NOT_FOUND, "profile not found".into()))?;
 
     let stored = profile.config.env_vars.get(env_name).map(String::as_str);
-    Ok(resolve_profile_secret(env_name, stored).unwrap_or_default())
+    let host_fallback = !crate::runtime::profile_env::profile_isolated_from_host(&profile.id);
+    Ok(resolve_profile_secret(env_name, stored, host_fallback).unwrap_or_default())
 }
 
 #[derive(Deserialize)]
@@ -1709,33 +1717,31 @@ pub struct TestSearchRequest {
     pub profile_id: Option<String>,
 }
 
-fn resolve_test_search_profile_id(
+fn caller_profile_id(
+    state: &AppState,
     identity: &Option<axum::Extension<super::router::AuthIdentity>>,
     requested_profile_id: Option<&str>,
 ) -> Result<String, (StatusCode, String)> {
-    let requested_profile_id = requested_profile_id
+    let Some(axum::Extension(identity)) = identity else {
+        return Err((StatusCode::UNAUTHORIZED, "not authenticated".into()));
+    };
+    let own = match identity {
+        super::router::AuthIdentity::Admin => super::auth_handlers::ADMIN_PROFILE_ID,
+        super::router::AuthIdentity::User { id, .. } => id.as_str(),
+    };
+    let requested = requested_profile_id
         .map(str::trim)
-        .filter(|id| !id.is_empty());
-
-    match identity {
-        Some(axum::Extension(super::router::AuthIdentity::Admin)) => Ok(requested_profile_id
-            .unwrap_or(super::auth_handlers::ADMIN_PROFILE_ID)
-            .to_string()),
-        Some(axum::Extension(super::router::AuthIdentity::User { id, .. })) => {
-            let Some(requested) = requested_profile_id else {
-                return Ok(id.clone());
-            };
-            let child_prefix = format!("{id}--");
-            if requested == id || requested.starts_with(&child_prefix) {
-                Ok(requested.to_string())
-            } else {
-                Err((
-                    StatusCode::FORBIDDEN,
-                    "cannot test search keys for another profile".into(),
-                ))
-            }
-        }
-        None => Err((StatusCode::UNAUTHORIZED, "not authenticated".into())),
+        .filter(|id| !id.is_empty())
+        .unwrap_or(own);
+    // The caller's own profile or a sub-account whose stored `parent_id` is
+    // the caller (the `/api/my/*` rule); the admin may name any.
+    if super::auth_handlers::is_authorized_for_profile(state, identity, requested) {
+        Ok(requested.to_string())
+    } else {
+        Err((
+            StatusCode::FORBIDDEN,
+            "cannot use another profile's saved keys".into(),
+        ))
     }
 }
 
@@ -4590,3 +4596,7 @@ fn build_register_setup_email(
     );
     (subject, html)
 }
+
+#[cfg(test)]
+#[path = "admin_tests.rs"]
+mod admin_tests;

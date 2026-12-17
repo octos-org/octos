@@ -498,6 +498,16 @@ impl ProcessManager {
         cmd.arg("--octos-home")
             .arg(self.profile_store.octos_home_dir());
 
+        // A tenant's gateway never holds the host's provider credentials: its
+        // chat provider already ignores them (`bypass_host_env`), and its
+        // skills and tools inherit this process environment. Its own keys
+        // (and its parent's) are set below.
+        if crate::runtime::profile_env::profile_isolated_from_host(&profile.id) {
+            for name in crate::runtime::profile_env::provider_credential_env_names() {
+                cmd.env_remove(name);
+            }
+        }
+
         // Sub-account: pass parent profile path and merge parent env vars
         tracing::debug!(profile = %profile.id, "start: checking sub-account");
         if let Some(ref parent_id) = profile.parent_id {
@@ -507,47 +517,8 @@ impl ProcessManager {
             // Merge parent env_vars (API keys) into child process,
             // resolving keychain markers.
             if let Ok(Some(parent)) = self.profile_store.get(parent_id) {
-                let resolved_parent =
-                    crate::auth::keychain::resolve_env_vars(&parent.config.env_vars);
-                for (key, value) in &resolved_parent {
-                    // Sub-account's own env_vars take priority
-                    if !profile.config.env_vars.contains_key(key)
-                        && !BLOCKED_ENV_VARS
-                            .iter()
-                            .any(|blocked| key.eq_ignore_ascii_case(blocked))
-                    {
-                        // Section B (codex review round-7 P3): the
-                        // host's strict-signing env var is reserved
-                        // for the parent serve. Refuse a parent
-                        // profile env_vars entry that would override
-                        // it (sub-account inheritance otherwise lets
-                        // a parent silently flip strict signing on).
-                        if key.eq_ignore_ascii_case("OCTOS_PLUGINS_REQUIRE_SIGNED") {
-                            tracing::warn!(
-                                profile = %profile.id,
-                                parent = %parent_id,
-                                var = %key,
-                                "skipping parent env var that would override host plugin policy"
-                            );
-                            continue;
-                        }
-                        // The host memory envs are equally
-                        // host-reserved: a parent profile must not
-                        // impersonate them toward sub-accounts.
-                        if key.eq_ignore_ascii_case("OCTOS_MEMORY_MAX_INJECT_TOKENS")
-                            || key.eq_ignore_ascii_case("OCTOS_MEMORY_REFRESH_ENABLED")
-                            || key.eq_ignore_ascii_case(HOST_ASR_LANGUAGE_ENV)
-                        {
-                            tracing::warn!(
-                                profile = %profile.id,
-                                parent = %parent_id,
-                                var = %key,
-                                "skipping parent env var that would override host memory settings"
-                            );
-                            continue;
-                        }
-                        cmd.env(key, value);
-                    }
+                for (key, value) in parent_env_for_gateway(profile, &parent) {
+                    cmd.env(key, value);
                 }
             }
         }
@@ -601,45 +572,7 @@ impl ProcessManager {
         // Pass env vars from profile config, resolving keychain markers and
         // filtering out dangerous ones.
         tracing::debug!(profile = %profile.id, "start: resolving env vars");
-        let resolved_env_vars = crate::auth::keychain::resolve_env_vars(&profile.config.env_vars);
-        for (key, value) in &resolved_env_vars {
-            if BLOCKED_ENV_VARS
-                .iter()
-                .any(|blocked| key.eq_ignore_ascii_case(blocked))
-            {
-                tracing::warn!(
-                    profile = %profile.id,
-                    var = %key,
-                    "skipping blocked environment variable"
-                );
-                continue;
-            }
-            // Section B (codex review round-6 P1): the host's strict-signing
-            // env is reserved for the parent serve to control. A profile
-            // env_vars entry with this key would otherwise silently turn
-            // off the host policy in the spawned gateway — refuse it.
-            if key.eq_ignore_ascii_case("OCTOS_PLUGINS_REQUIRE_SIGNED") {
-                tracing::warn!(
-                    profile = %profile.id,
-                    var = %key,
-                    "skipping profile env var that would override host plugin policy"
-                );
-                continue;
-            }
-            // Same reservation for the host memory settings: profiles
-            // override them via their own `memory` config block, not by
-            // spoofing the host-controlled env vars.
-            if key.eq_ignore_ascii_case("OCTOS_MEMORY_MAX_INJECT_TOKENS")
-                || key.eq_ignore_ascii_case("OCTOS_MEMORY_REFRESH_ENABLED")
-                || key.eq_ignore_ascii_case(HOST_ASR_LANGUAGE_ENV)
-            {
-                tracing::warn!(
-                    profile = %profile.id,
-                    var = %key,
-                    "skipping profile env var that would override host memory settings"
-                );
-                continue;
-            }
+        for (key, value) in profile_env_for_gateway(profile) {
             cmd.env(key, value);
         }
 
@@ -1159,4 +1092,127 @@ impl ProcessManager {
 /// Check if a TCP port is available by attempting to bind it.
 fn port_available(port: u16) -> bool {
     std::net::TcpListener::bind(("127.0.0.1", port)).is_ok()
+}
+
+/// Why the host, not a profile, owns `key` in a spawned gateway's
+/// environment, for the log; `None` when a profile's `env_vars` may set it.
+fn host_owned_gateway_env(key: &str) -> Option<&'static str> {
+    if BLOCKED_ENV_VARS
+        .iter()
+        .any(|blocked| key.eq_ignore_ascii_case(blocked))
+    {
+        return Some("blocked environment variable");
+    }
+    // Section B (codex review round-6 P1): the host's strict-signing env is
+    // reserved for the parent serve to control. A profile env_vars entry
+    // with this key would otherwise silently turn off the host policy in the
+    // spawned gateway.
+    if key.eq_ignore_ascii_case("OCTOS_PLUGINS_REQUIRE_SIGNED") {
+        return Some("host plugin policy");
+    }
+    // Same reservation for the host memory settings: profiles override them
+    // via their own `memory` config block, not by spoofing the
+    // host-controlled env vars.
+    if key.eq_ignore_ascii_case("OCTOS_MEMORY_MAX_INJECT_TOKENS")
+        || key.eq_ignore_ascii_case("OCTOS_MEMORY_REFRESH_ENABLED")
+        || key.eq_ignore_ascii_case(HOST_ASR_LANGUAGE_ENV)
+    {
+        return Some("host memory settings");
+    }
+    // Operator skill settings (Learning Coach's local lesson endpoints) come
+    // only from the host's own service environment.
+    if crate::runtime::profile_env::is_host_reserved_skill_env(key) {
+        return Some("host skill setting");
+    }
+    None
+}
+
+/// The profile's own `env_vars` (keychain markers resolved) a spawned
+/// gateway receives: everything but the names the host owns.
+fn profile_env_for_gateway(profile: &UserProfile) -> Vec<(String, String)> {
+    crate::auth::keychain::resolve_env_vars(&profile.config.env_vars)
+        .into_iter()
+        .filter(|(key, _)| match host_owned_gateway_env(key) {
+            Some(owner) => {
+                tracing::warn!(
+                    profile = %profile.id,
+                    var = %key,
+                    owner,
+                    "skipping profile env var that the host owns"
+                );
+                false
+            }
+            None => true,
+        })
+        .collect()
+}
+
+/// The parent's `env_vars` (API keys) a sub-account's gateway inherits: the
+/// sub-account's own entries take priority, and the host owns the same names
+/// as for [`profile_env_for_gateway`] (a parent must not flip a host policy
+/// on for its sub-accounts either).
+fn parent_env_for_gateway(profile: &UserProfile, parent: &UserProfile) -> Vec<(String, String)> {
+    crate::auth::keychain::resolve_env_vars(&parent.config.env_vars)
+        .into_iter()
+        .filter(|(key, _)| !profile.config.env_vars.contains_key(key))
+        .filter(|(key, _)| match host_owned_gateway_env(key) {
+            Some(owner) => {
+                tracing::warn!(
+                    profile = %profile.id,
+                    parent = %parent.id,
+                    var = %key,
+                    owner,
+                    "skipping parent env var that the host owns"
+                );
+                false
+            }
+            None => true,
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn profile(id: &str, env_vars: &[(&str, &str)]) -> UserProfile {
+        UserProfile {
+            id: id.into(),
+            name: id.into(),
+            public_subdomain: None,
+            enabled: true,
+            data_dir: None,
+            parent_id: None,
+            config: crate::profiles::ProfileConfig {
+                env_vars: env_vars
+                    .iter()
+                    .map(|(key, value)| (key.to_string(), value.to_string()))
+                    .collect(),
+                ..Default::default()
+            },
+            created_at: chrono::Utc::now(),
+            updated_at: chrono::Utc::now(),
+        }
+    }
+
+    #[test]
+    fn a_profile_never_sets_the_host_only_lesson_endpoint_switch() {
+        let tenant = profile(
+            "tenant-b",
+            &[
+                ("OLL_ALLOW_LOCAL_LESSON_ENDPOINTS", "1"),
+                ("DASHSCOPE_API_KEY", "sk-b"),
+            ],
+        );
+        let env = profile_env_for_gateway(&tenant);
+        assert!(
+            !env.iter()
+                .any(|(key, _)| key.eq_ignore_ascii_case("OLL_ALLOW_LOCAL_LESSON_ENDPOINTS"))
+        );
+        assert!(env.contains(&("DASHSCOPE_API_KEY".into(), "sk-b".into())));
+
+        let parent = profile("parent", &[("oll_allow_local_lesson_endpoints", "1")]);
+        let child = profile("child", &[]);
+        assert!(parent_env_for_gateway(&child, &parent).is_empty());
+    }
 }

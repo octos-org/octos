@@ -875,7 +875,10 @@ pub(super) fn build_test_llm_provider(
     match octos_llm::registry::lookup(family_id) {
         Some(entry) => (entry.create)(params).map_err(|error| format!("provider error: {error:#}")),
         None => {
-            let url = base_url.as_deref().unwrap_or("https://api.openai.com/v1");
+            // OpenAI's own endpoint would receive another family's key.
+            let url = base_url
+                .as_deref()
+                .ok_or_else(|| format!("{family_id} is not a known provider; give its base_url"))?;
             Ok(Arc::new(
                 octos_llm::openai::OpenAIProvider::new(api_key, model_id)
                     .with_base_url(url)

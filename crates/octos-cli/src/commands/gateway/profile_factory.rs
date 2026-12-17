@@ -26,6 +26,7 @@ use super::build_system_prompt;
 use crate::commands::chat::resolve_provider_policy;
 use crate::config::{Config, detect_provider};
 use crate::runtime::embedder::create_embedder_async;
+use crate::runtime::profile_env::plugin_inherited_env_to_remove;
 #[cfg(feature = "web")]
 pub(crate) use crate::runtime::profile_env::profile_search_provider_keys;
 pub(crate) use crate::runtime::profile_env::{build_research_synthesis_config, profile_plugin_env};
@@ -637,6 +638,7 @@ impl ProfileActorFactoryBuilder {
                             // (backward compatible — unsigned plugins still
                             // load with a warning).
                             require_signed: profile_config.plugins.require_signed,
+                            remove_inherited_env: plugin_inherited_env_to_remove(profile_id),
                         },
                         skill_filter.as_ref(),
                     ) {

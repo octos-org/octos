@@ -805,6 +805,9 @@ async fn build_profile_plugin_layer(
                 work_dir: Some(&reload.work_dir),
                 synthesis_config: reload.synthesis_config.clone(),
                 require_signed: reload.require_signed,
+                remove_inherited_env: super::profile_env::plugin_inherited_env_to_remove(
+                    profile_id,
+                ),
             },
             reload.skill_filter.as_ref(),
         );
