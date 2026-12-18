@@ -202,6 +202,12 @@ fn orcarouter_default_hints(model: &str) -> ModelHints {
     ModelHints::detect(model.rsplit('/').next().unwrap_or(model))
 }
 
+fn hopscotch_default_hints(model: &str) -> ModelHints {
+    // Ids are pinned `provider/model` (`z-ai/glm-5.3`); detect from the
+    // upstream id, since ModelHints::detect matches at the string start.
+    ModelHints::detect(model.rsplit('/').next().unwrap_or(model))
+}
+
 fn zai_coding_default_hints(model: &str) -> ModelHints {
     // GLM Coding Plan rejects non-text content parts with code 1210.
     // Preserve the tool result's metadata and attachment path instead of
@@ -358,6 +364,22 @@ static ALL: &[ProviderEntry] = &[
         detect_patterns: &["nodecode-"],
         missing_key: "NODECODE_API_KEY not set",
         default_hints: nodecode_default_hints,
+    },
+    // Hopscotch: OpenAI-compatible LLM router. Docs:
+    // <https://docs.hopscotchlabs.ai/integrations/overview>. Model ids are
+    // pinned `provider/model` (`z-ai/glm-5.3`, `anthropic/claude-sonnet-5-5`),
+    // so hints come from the upstream id. `/v1/models` is the standard
+    // OpenAI list endpoint, so discovery reuses OPENAI_MODELS.
+    // Only chat completions are wired here; Hopscotch has no embeddings endpoint.
+    openai_compat_entry! {
+        name: "hopscotch",
+        aliases: &[],
+        api_key_env: "HOPSCOTCH_API_KEY",
+        key_env_aliases: &[],
+        default_base_url: "https://api.hopscotchlabs.ai/v1",
+        detect_patterns: &[],
+        missing_key: "HOPSCOTCH_API_KEY not set",
+        default_hints: hopscotch_default_hints,
     },
     openai_compat_entry! {
         name: "deepseek",
