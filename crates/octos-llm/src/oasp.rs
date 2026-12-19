@@ -204,6 +204,12 @@ pub fn map_rpc_error(code: i64, message: &str) -> Error {
         // task the server no longer has, a group that takes no more members.
         OASP_CODE_CONTEXT_NOT_FOUND | OASP_CODE_TASK_NOT_FOUND => 404,
         OASP_CODE_GROUP_NOT_FOUND | OASP_CODE_GROUP_CLOSED => 409,
+        -32602 if Error::is_context_overflow_message(message) || lower.contains("too large") => {
+            return Error::Http {
+                status: 400,
+                message: prefix_overflow(message),
+            };
+        }
         OASP_CODE_CONSTRAINT_INVALID | OASP_CODE_UNSUPPORTED_MODALITY | -32602 => 400,
         _ if Error::is_context_overflow_message(message) || lower.contains("too large") => {
             return Error::Http {
@@ -844,9 +850,33 @@ struct Held {
     last_used: u64,
 }
 
+enum Reuse {
+    /// Continue a server context held by this provider (`ctx_id`, already-sent count).
+    Held(String, usize),
+    /// Chain Turn 1 off an externally pre-warmed root context (`OASP_SHARED_CTX_ID`).
+    Shared(String),
+}
+
+impl Reuse {
+    fn ctx_id(&self) -> &str {
+        match self {
+            Self::Held(id, _) | Self::Shared(id) => id,
+        }
+    }
+
+    fn known(&self) -> usize {
+        match self {
+            Self::Held(_, known) => *known,
+            Self::Shared(_) => 0,
+        }
+    }
+}
+
 /// What the process sets for every OASP task, whatever asks for it:
 ///
 /// - `OASP_GROUP_ID`: the group the task is submitted to, as a field only.
+/// - `OASP_SHARED_CTX_ID`: an externally pre-warmed root context for Turn 1
+///   (falls back to a whole request with `instructions` if the server refuses it).
 /// - `OASP_SEED` (an integer) and `OASP_TEMPERATURE` (a number not below 0):
 ///   sampling, in place of what a request carries.
 /// - `OASP_SCHEDULE_CLASS` (`control`, `interactive`, `agent`, `batch` or
@@ -857,8 +887,9 @@ struct Held {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct Overrides {
     group: Option<String>,
+    shared_ctx: Option<String>,
     seed: Option<i64>,
-    temperature: Option<f32>,
+    temperature: Option<f64>,
     class: Option<String>,
     priority: Option<u8>,
 }
@@ -896,7 +927,7 @@ impl Overrides {
         };
         let seed = known("OASP_SEED", &|v| v.parse::<i64>().is_ok());
         let temperature = known("OASP_TEMPERATURE", &|v| {
-            v.parse::<f32>().is_ok_and(|t| t.is_finite() && t >= 0.0)
+            v.parse::<f64>().is_ok_and(|t| t.is_finite() && t >= 0.0)
         });
         let class = known("OASP_SCHEDULE_CLASS", &|v| {
             CLASSES.contains(&v.to_ascii_lowercase().as_str())
@@ -904,6 +935,7 @@ impl Overrides {
         let priority = known("OASP_PRIORITY", &|v| v.parse::<u8>().is_ok());
         let set = Self {
             group: set("OASP_GROUP_ID"),
+            shared_ctx: set("OASP_SHARED_CTX_ID"),
             seed: seed.and_then(|v| v.parse().ok()),
             temperature: temperature.and_then(|v| v.parse().ok()),
             class: class.map(|v| v.to_ascii_lowercase()),
@@ -982,20 +1014,39 @@ impl OaspProvider {
         Ok(link)
     }
 
-    /// The server context this request continues and how many of its
-    /// messages that context already holds.
-    fn continues(&self, request: &Request) -> Option<(String, usize)> {
-        let mut map = self.held.lock().unwrap();
-        let held = map.get_mut(request.context_id.as_ref()?)?;
-        let server = held.server.clone()?;
-        let known = held.sent.len();
-        let same = held.system == request.system
-            && request.messages.len() > known
-            && request.messages[..known] == held.sent[..];
-        if same {
-            held.last_used = self.next_held_tick();
+    /// The server context this request continues: either one this provider
+    /// already holds (with the count of messages already on the server), or an
+    /// externally pre-warmed root context (`OASP_SHARED_CTX_ID`) on Turn 1.
+    fn reuse(&self, request: &Request) -> Option<Reuse> {
+        let mut held = self.held.lock().unwrap();
+        if let Some(id) = request.context_id.as_ref()
+            && let Some(entry) = held.get_mut(id)
+        {
+            if let Some(server) = entry.server.clone() {
+                let known = entry.sent.len();
+                if entry.system == request.system
+                    && request.messages.len() > known
+                    && request.messages[..known] == entry.sent[..]
+                {
+                    entry.last_used = self.next_held_tick();
+                    return Some(Reuse::Held(server, known));
+                }
+            }
+            if entry.line.is_empty()
+                && let Some(shared) = self.set.shared_ctx.clone()
+            {
+                entry.last_used = self.next_held_tick();
+                return Some(Reuse::Shared(shared));
+            }
+            return None;
         }
-        same.then_some((server, known))
+        if request.context_id.is_none()
+            && request.messages.len() == 1
+            && let Some(shared) = self.set.shared_ctx.clone()
+        {
+            return Some(Reuse::Shared(shared));
+        }
+        None
     }
 
     /// Run one task to its end, forwarding what it yields. A request that
@@ -1006,7 +1057,7 @@ impl OaspProvider {
         request: &Request,
         tx: &mpsc::Sender<Result<Event, Error>>,
     ) -> Result<(), Error> {
-        let Some(reuse) = self.continues(request) else {
+        let Some(reuse) = self.reuse(request) else {
             return self
                 .run(request, None, tx)
                 .await
@@ -1054,20 +1105,29 @@ impl OaspProvider {
     async fn run(
         &self,
         request: &Request,
-        reuse: Option<(String, usize)>,
+        reuse: Option<Reuse>,
         tx: &mpsc::Sender<Result<Event, Error>>,
     ) -> Result<(), (Error, bool)> {
         let before = |error| (error, false);
         let mut link = self.link().await.map_err(before)?;
         let mut params = build_submit_params(&self.model, request);
         self.set.apply(&mut params);
-        if let Some((server, known)) = &reuse {
-            let mut delta = Vec::new();
-            for message in &request.messages[*known..] {
-                encode_message(message, &mut delta);
+        match &reuse {
+            Some(Reuse::Held(server, known)) => {
+                let mut delta = Vec::new();
+                for message in &request.messages[*known..] {
+                    encode_message(message, &mut delta);
+                }
+                params["ctx_id"] = json!(server);
+                params["delta"] = json!(delta);
             }
-            params["ctx_id"] = json!(server);
-            params["delta"] = json!(delta);
+            Some(Reuse::Shared(shared)) => {
+                params["ctx_id"] = json!(shared);
+                if let Some(obj) = params.as_object_mut() {
+                    obj.remove("instructions");
+                }
+            }
+            None => {}
         }
         // How much is sent for this reply: the JSON of the params of
         // task.submit, which on a continued context hold only what is new.
@@ -1127,8 +1187,8 @@ impl OaspProvider {
                 let telemetry = json!({
                     "task_id": task,
                     "output_ctx_id": context,
-                    "continued_ctx_id": reuse.as_ref().map(|(server, _)| server),
-                    "messages_sent": request.messages.len() - reuse.as_ref().map_or(0, |r| r.1),
+                    "continued_ctx_id": reuse.as_ref().map(Reuse::ctx_id),
+                    "messages_sent": request.messages.len() - reuse.as_ref().map_or(0, Reuse::known),
                     "reattached": attached,
                     "request_bytes": sent,
                     "timing": event.get("timing"),
@@ -1484,8 +1544,9 @@ mod tests {
         // What a variable cannot take is not applied, and the rest is.
         let (unset, ignored) = Overrides::read(var(&[
             ("OASP_GROUP_ID", " "),
+            ("OASP_SHARED_CTX_ID", " "),
             ("OASP_SEED", "x"),
-            ("OASP_TEMPERATURE", "1e39"),
+            ("OASP_TEMPERATURE", "1e309"),
             ("OASP_SCHEDULE_CLASS", "urgent"),
             ("OASP_PRIORITY", "256"),
         ]));
@@ -1504,7 +1565,7 @@ mod tests {
         let (set, ignored) = Overrides::read(var(&[
             ("OASP_GROUP_ID", "grp"),
             ("OASP_SEED", "777"),
-            ("OASP_TEMPERATURE", "0.5"),
+            ("OASP_TEMPERATURE", "0.3"),
             ("OASP_SCHEDULE_CLASS", "Interactive"),
             ("OASP_PRIORITY", "210"),
         ]));
@@ -1517,12 +1578,77 @@ mod tests {
         let params = &called(&calls, "task.submit")[0].1;
         assert_eq!(params["group_id"], "grp");
         assert_eq!(params["generation"]["seed"], 777);
-        assert_eq!(params["generation"]["temperature"], 0.5);
+        assert_eq!(params["generation"]["temperature"], json!(0.3));
         assert!(params["generation"].get("top_p").is_some());
         assert_eq!(
             params["schedule"],
             json!({"class": "interactive", "priority": 210})
         );
+    }
+
+    #[tokio::test]
+    async fn shared_ctx_id_chains_turn_one_falls_back_on_missing_and_is_never_dropped() {
+        let shared = Overrides {
+            shared_ctx: Some("ctx-shared-root".into()),
+            ..Overrides::default()
+        };
+        // (a) Turn 1 uses shared_ctx without instructions, Turn 2 chains off Turn 1's output_ctx_id,
+        // and drop_context only drops Turn 1/2 contexts (never the external shared root).
+        let (provider, calls) = serve_with(Some(shared.clone()), answering()).await;
+        let control = provider.control().unwrap();
+        let ctx = control.create_context(None).await.unwrap();
+        let mut req1 = ask(Some(&ctx), &[(USER, "one")]);
+        req1.system = "system prompt".into();
+        let _: Vec<_> = provider.stream(req1).collect().await;
+        let mut req2 = ask(
+            Some(&ctx),
+            &[(USER, "one"), (ASSISTANT, "ok"), (USER, "two")],
+        );
+        req2.system = "system prompt".into();
+        let _: Vec<_> = provider.stream(req2).collect().await;
+        control.drop_context(&ctx).await.unwrap();
+
+        let submits = called(&calls, "task.submit");
+        assert_eq!(submits[0].1["ctx_id"], "ctx-shared-root");
+        assert!(submits[0].1.get("instructions").is_none());
+        assert_eq!(submits[1].1["ctx_id"], "srv1");
+        assert_eq!(submits[1].1["delta"].as_array().unwrap().len(), 1);
+        let drops = called(&calls, "ctx.drop");
+        let dropped: Vec<&str> = drops
+            .iter()
+            .filter_map(|(_, p)| p["ctx_id"].as_str())
+            .collect();
+        assert!(!dropped.contains(&"ctx-shared-root"));
+        assert!(dropped.contains(&"srv1"));
+        assert!(dropped.contains(&"srv2"));
+
+        // (b) If the server returns -32010 (context not found) for shared_ctx, retry whole with instructions.
+        let (provider2, calls2) = serve_with(Some(shared), |_, req| {
+            if req["method"] == "task.submit" && req["params"]["ctx_id"] == "ctx-shared-root" {
+                vec![Do::Send(json!({
+                    "jsonrpc": "2.0",
+                    "id": req["id"],
+                    "error": {"code": -32010, "message": "context not found"},
+                }))]
+            } else {
+                vec![
+                    result(req, json!({"task_id": "t-ok"})),
+                    text("t-ok", 1, "ok"),
+                    completed("t-ok", 2, "srv-fresh"),
+                ]
+            }
+        })
+        .await;
+        let mut req = ask(None, &[(USER, "one")]);
+        req.system = "system prompt".into();
+        let events: Vec<_> = provider2.stream(req).collect().await;
+        assert!(events.iter().any(|e| matches!(e, Ok(Event::Done { .. }))));
+        let submits2 = called(&calls2, "task.submit");
+        assert_eq!(submits2.len(), 2);
+        assert_eq!(submits2[0].1["ctx_id"], "ctx-shared-root");
+        assert!(submits2[0].1.get("instructions").is_none());
+        assert!(submits2[1].1.get("ctx_id").is_none());
+        assert_eq!(submits2[1].1["instructions"], "system prompt");
     }
 
     #[test]
@@ -1554,6 +1680,7 @@ mod tests {
                 -32602,
                 "Prompt has 110496 tokens, which exceeds max_model_len=110464",
             ),
+            (-32602, "request payload too large"),
             (
                 -32603,
                 "upstream failed: context_length_exceeded (110496 > 110464)",
