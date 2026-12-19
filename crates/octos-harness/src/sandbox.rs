@@ -34,7 +34,18 @@ pub const STRIPPED_ENV_KEYS: &[&str] = &[
     "GH_TOKEN",
 ];
 
-/// Code-injection environment variables stripped from spawned shells and MCP stdio servers.
+/// Runtime library/package path and option variables stripped under `sandbox = true`
+/// and MCP stdio, but preserved when `sandbox = false` (bypass mode for SWE-bench /
+/// FeatureBench / conda / Docker environments that rely on them).
+pub const RUNTIME_PATH_ENV_VARS: &[&str] = &[
+    "LD_LIBRARY_PATH",
+    "PYTHONPATH",
+    "RUBYLIB",
+    "NODE_OPTIONS",
+    "JAVA_TOOL_OPTIONS",
+];
+
+/// Code-injection environment variables stripped from confined shells and MCP stdio servers.
 pub const BLOCKED_ENV_VARS: &[&str] = &[
     // Linux shared library injection
     "LD_PRELOAD",
@@ -140,7 +151,7 @@ pub enum SandboxMode {
 /// Build a `tokio::process::Command` for `script` under `root`/`cwd`.
 pub fn build_command(script: &str, root: &Path, cwd: &Path, sandbox: bool) -> Result<Command> {
     if !sandbox {
-        return Ok(direct_shell(script, cwd));
+        return Ok(direct_shell(script, cwd, false));
     }
 
     let canon_root = root.canonicalize()?;
@@ -169,7 +180,7 @@ pub fn build_command(script: &str, root: &Path, cwd: &Path, sandbox: bool) -> Re
         warn_sandbox_fallback(
             "bubblewrap (`bwrap`) is unavailable or lacks unprivileged user namespaces",
         );
-        Ok(direct_shell(script, &canon_cwd))
+        Ok(direct_shell(script, &canon_cwd, true))
     }
 
     #[cfg(target_os = "macos")]
@@ -181,7 +192,7 @@ pub fn build_command(script: &str, root: &Path, cwd: &Path, sandbox: bool) -> Re
             let mut cmd = Command::new("/usr/bin/sandbox-exec");
             cmd.args(["-p", &profile, "--", "/bin/sh", "-c", script])
                 .current_dir(&canon_cwd);
-            strip_env(&mut cmd);
+            strip_env(&mut cmd, true);
             if let Some(ref tmp) = scratch {
                 cmd.env("TMPDIR", tmp).env("TEMP", tmp).env("TMP", tmp);
             }
@@ -191,7 +202,7 @@ pub fn build_command(script: &str, root: &Path, cwd: &Path, sandbox: bool) -> Re
             bail!("sandbox=true requires /usr/bin/sandbox-exec on macOS");
         }
         warn_sandbox_fallback("/usr/bin/sandbox-exec is unavailable on macOS");
-        Ok(direct_shell(script, &canon_cwd))
+        Ok(direct_shell(script, &canon_cwd, true))
     }
 
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
@@ -200,7 +211,7 @@ pub fn build_command(script: &str, root: &Path, cwd: &Path, sandbox: bool) -> Re
             bail!("command sandboxing is not supported on this platform");
         }
         warn_sandbox_fallback("command sandboxing is not supported on this platform");
-        Ok(direct_shell(script, &canon_cwd))
+        Ok(direct_shell(script, &canon_cwd, true))
     }
 }
 
@@ -410,9 +421,33 @@ pub(crate) fn is_secret_env(name: &str) -> bool {
             .any(|needle| upper.contains(needle))
 }
 
-/// Whether `name` should be stripped from spawned agent shells.
+/// Whether `name` is a runtime library/package path variable preserved when `sandbox = false`.
+pub(crate) fn is_runtime_path_env(name: &str) -> bool {
+    let upper = name.to_ascii_uppercase();
+    RUNTIME_PATH_ENV_VARS.contains(&upper.as_str())
+}
+
+/// Whether `name` should be stripped from a spawned agent shell.
+///
+/// When `confined` is `true` (`sandbox = true`), all `BLOCKED_ENV_VARS` and secrets are
+/// stripped. When `confined` is `false` (`sandbox = false`), secrets and explicit code-injection
+/// variables (`LD_PRELOAD`, `DYLD_INSERT_LIBRARIES`, `BASH_ENV`, `IFS`, `GIT_SSH_COMMAND`, etc.)
+/// are still stripped, while `RUNTIME_PATH_ENV_VARS` are preserved for benchmark/conda/Docker
+/// test environments.
+pub(crate) fn should_strip_env_for_mode(name: &str, confined: bool) -> bool {
+    if is_secret_env(name) {
+        return true;
+    }
+    if !is_code_injection_env(name) {
+        return false;
+    }
+    confined || !is_runtime_path_env(name)
+}
+
+/// Whether `name` should be stripped from confined agent shells.
+#[cfg(test)]
 pub(crate) fn should_strip_env(name: &str) -> bool {
-    is_code_injection_env(name) || is_secret_env(name)
+    should_strip_env_for_mode(name, true)
 }
 
 fn select_shell(bash_exists: bool) -> &'static str {
@@ -429,25 +464,31 @@ fn warn_sandbox_fallback(reason: &str) {
     );
 }
 
-fn direct_shell(script: &str, cwd: &Path) -> Command {
+fn direct_shell(script: &str, cwd: &Path, confined: bool) -> Command {
     let shell_bin = if cfg!(unix) { preferred_shell() } else { "sh" };
     let mut command = Command::new(shell_bin);
     command.arg("-c").arg(script).current_dir(cwd);
-    strip_env(&mut command);
+    strip_env(&mut command, confined);
     command
 }
 
-fn strip_env(command: &mut Command) {
-    strip_env_from(command, std::env::vars_os().map(|(key, _)| key));
+fn strip_env(command: &mut Command, confined: bool) {
+    strip_env_from(command, std::env::vars_os().map(|(key, _)| key), confined);
 }
 
-fn strip_env_from(command: &mut Command, env_keys: impl IntoIterator<Item = OsString>) {
+fn strip_env_from(
+    command: &mut Command,
+    env_keys: impl IntoIterator<Item = OsString>,
+    confined: bool,
+) {
     for key in STRIPPED_ENV_KEYS.iter().chain(BLOCKED_ENV_VARS.iter()) {
-        command.env_remove(key);
+        if should_strip_env_for_mode(key, confined) {
+            command.env_remove(key);
+        }
     }
     for key in env_keys {
         if let Some(name) = key.to_str()
-            && should_strip_env(name)
+            && should_strip_env_for_mode(name, confined)
         {
             command.env_remove(&key);
         }
@@ -746,10 +787,13 @@ mod tests {
             &mut cmd,
             [
                 OsString::from("LD_PRELOAD"),
+                OsString::from("LD_LIBRARY_PATH"),
+                OsString::from("PYTHONPATH"),
                 OsString::from("DEEPSEEK_API_KEY"),
                 OsString::from("GIT_CONFIG_KEY_0"),
                 OsString::from("PATH"),
             ],
+            true,
         );
         let removed: Vec<String> = cmd
             .as_std()
@@ -758,9 +802,77 @@ mod tests {
             .map(|(k, _)| k.to_string_lossy().into_owned())
             .collect();
         assert!(removed.contains(&"LD_PRELOAD".to_string()));
+        assert!(removed.contains(&"LD_LIBRARY_PATH".to_string()));
+        assert!(removed.contains(&"PYTHONPATH".to_string()));
         assert!(removed.contains(&"DEEPSEEK_API_KEY".to_string()));
         assert!(removed.contains(&"GIT_CONFIG_KEY_0".to_string()));
         assert!(!removed.contains(&"PATH".to_string()));
+    }
+
+    #[test]
+    fn bypass_mode_preserves_runtime_path_vars_while_stripping_injection_and_secrets() {
+        let dir = tempfile::tempdir().unwrap();
+        let cmd = build_command("echo ok", dir.path(), dir.path(), false).unwrap();
+        let removed: Vec<String> = cmd
+            .as_std()
+            .get_envs()
+            .filter(|(_, v)| v.is_none())
+            .map(|(k, _)| k.to_string_lossy().into_owned())
+            .collect();
+
+        // Runtime library/package paths remain available in sandbox=false bypass mode.
+        for preserved in [
+            "LD_LIBRARY_PATH",
+            "PYTHONPATH",
+            "RUBYLIB",
+            "NODE_OPTIONS",
+            "JAVA_TOOL_OPTIONS",
+        ] {
+            assert!(
+                !should_strip_env_for_mode(preserved, false),
+                "expected {preserved} to be preserved when sandbox=false"
+            );
+            assert!(
+                !removed.contains(&preserved.to_string()),
+                "bypass direct_shell must not remove {preserved}"
+            );
+            assert!(
+                should_strip_env_for_mode(preserved, true),
+                "expected {preserved} to still be stripped when sandbox=true"
+            );
+            assert!(
+                is_code_injection_env(preserved),
+                "expected {preserved} to still be blocked for MCP stdio"
+            );
+        }
+
+        // Explicit code-injection vars and secrets are still stripped even in sandbox=false.
+        for always_stripped in [
+            "LD_PRELOAD",
+            "DYLD_INSERT_LIBRARIES",
+            "BASH_ENV",
+            "ENV",
+            "IFS",
+            "ZDOTDIR",
+            "PYTHONSTARTUP",
+            "GIT_SSH_COMMAND",
+            "GIT_CONFIG_PARAMETERS",
+            "GIT_CONFIG_COUNT",
+            "OPENAI_API_KEY",
+            "DATABASE_URL",
+        ] {
+            assert!(
+                should_strip_env_for_mode(always_stripped, false),
+                "expected {always_stripped} to be stripped when sandbox=false"
+            );
+            assert!(
+                removed.contains(&always_stripped.to_string()),
+                "bypass direct_shell must still remove {always_stripped}"
+            );
+        }
+        assert!(should_strip_env_for_mode("DEEPSEEK_API_KEY", false));
+        assert!(should_strip_env_for_mode("GIT_CONFIG_KEY_0", false));
+        assert!(should_strip_env_for_mode("GIT_CONFIG_VALUE_0", false));
     }
 
     #[test]
