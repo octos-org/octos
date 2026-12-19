@@ -326,6 +326,33 @@ struct ConsoleHook {
     json: bool,
     ask: bool,
     record: octos_harness::Record,
+    reasoning: std::sync::Mutex<String>,
+    tool_calls: std::sync::Mutex<Vec<octos_ui_protocol::ToolCallRecord>>,
+}
+
+impl ConsoleHook {
+    fn new(json: bool, ask: bool, record: octos_harness::Record) -> Self {
+        Self {
+            json,
+            ask,
+            record,
+            reasoning: std::sync::Mutex::new(String::new()),
+            tool_calls: std::sync::Mutex::new(Vec::new()),
+        }
+    }
+
+    fn take_captured(&self) -> (Option<String>, Vec<octos_ui_protocol::ToolCallRecord>) {
+        let reasoning = {
+            let mut buf = self.reasoning.lock().unwrap_or_else(|e| e.into_inner());
+            let s = std::mem::take(&mut *buf);
+            (!s.is_empty()).then_some(s)
+        };
+        let tool_calls = {
+            let mut list = self.tool_calls.lock().unwrap_or_else(|e| e.into_inner());
+            std::mem::take(&mut *list)
+        };
+        (reasoning, tool_calls)
+    }
 }
 
 #[async_trait]
@@ -388,12 +415,58 @@ impl Hook for ConsoleHook {
                 "Context compacted how={how} tokens_before={tokens_before} tokens_after={tokens_after} messages={messages} input_tokens={} output_tokens={} cache_read_tokens={}",
                 usage.input_tokens, usage.output_tokens, usage.cache_read_tokens,
             ),
+            HarnessEvent::Reasoning { text } => {
+                self.reasoning
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push_str(&text);
+            }
             HarnessEvent::Text { text } if !self.json => {
                 print!("{text}");
                 let _ = io::stdout().flush();
             }
-            HarnessEvent::Reset if !self.json => eprintln!("Restarting interrupted model draft"),
-            HarnessEvent::ToolStarted { call } if !self.json => eprintln!("Running {}", call.name),
+            HarnessEvent::Reset => {
+                self.reasoning
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clear();
+                if !self.json {
+                    eprintln!("Restarting interrupted model draft");
+                }
+            }
+            HarnessEvent::ToolStarted { call } => {
+                if !self.json {
+                    eprintln!("Running {}", call.name);
+                }
+                self.tool_calls
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(octos_ui_protocol::ToolCallRecord {
+                        tool_call_id: call.id,
+                        name: call.name,
+                        arguments: call.arguments,
+                        output: None,
+                        is_error: false,
+                    });
+            }
+            HarnessEvent::ToolFinished {
+                id,
+                output,
+                is_error,
+                ..
+            } => {
+                if let Some(rec) = self
+                    .tool_calls
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .iter_mut()
+                    .rev()
+                    .find(|tc| tc.tool_call_id == id)
+                {
+                    rec.output = Some(output);
+                    rec.is_error = is_error;
+                }
+            }
             _ => {}
         }
     }
@@ -748,11 +821,7 @@ async fn run_chat(data_dir: PathBuf, args: ChatArgs) -> Result<()> {
 
     let interactive = args.prompt.is_none() && io::stdin().is_terminal();
     let ask = interactive && !args.dangerously_bypass_approvals_and_sandbox;
-    let console = ConsoleHook {
-        json: args.json,
-        ask,
-        record: octos_harness::Record::from_env()?,
-    };
+    let console = ConsoleHook::new(args.json, ask, octos_harness::Record::from_env()?);
 
     let mut agent_config = AgentConfig::default();
     agent_config.sandbox = !args.dangerously_bypass_approvals_and_sandbox;
@@ -841,10 +910,8 @@ async fn run_chat(data_dir: PathBuf, args: ChatArgs) -> Result<()> {
                 },
                 McpTransport::Http { url, headers } => McpConfig::Http {
                     url,
-                    bearer_token_env: headers
-                        .into_iter()
-                        .find(|(k, _)| k.eq_ignore_ascii_case("x-bearer-token-env"))
-                        .map(|(_, v)| v),
+                    bearer_token_env: None,
+                    headers,
                 },
             };
             if let Err(err) = mcp.connect(&conn.name, cfg).await {
@@ -905,6 +972,7 @@ async fn run_chat(data_dir: PathBuf, args: ChatArgs) -> Result<()> {
             if matches!(trimmed, "/exit" | "/quit") {
                 break;
             }
+            let _ = console.take_captured();
             let result = match agent.turn(&mut session, trimmed, &console, &cancel).await {
                 Ok(result) => result,
                 Err(error) => {
@@ -912,7 +980,15 @@ async fn run_chat(data_dir: PathBuf, args: ChatArgs) -> Result<()> {
                     return Err(error.into());
                 }
             };
-            persist_turn_if_tracked(&store, tracked_session_id.as_deref(), trimmed, &result);
+            let (reasoning, tool_calls) = console.take_captured();
+            persist_turn_if_tracked(
+                &store,
+                tracked_session_id.as_deref(),
+                trimmed,
+                &result,
+                reasoning.as_deref(),
+                &tool_calls,
+            );
             show_result(args.json, &model, result);
         }
         close(session).await;
@@ -928,10 +1004,19 @@ async fn run_chat(data_dir: PathBuf, args: ChatArgs) -> Result<()> {
         if prompt.trim().is_empty() {
             bail!("a prompt is required");
         }
+        let _ = console.take_captured();
         let result = agent.turn(&mut session, &prompt, &console, &cancel).await;
         close(session).await;
         let result = result?;
-        persist_turn_if_tracked(&store, tracked_session_id.as_deref(), &prompt, &result);
+        let (reasoning, tool_calls) = console.take_captured();
+        persist_turn_if_tracked(
+            &store,
+            tracked_session_id.as_deref(),
+            &prompt,
+            &result,
+            reasoning.as_deref(),
+            &tool_calls,
+        );
         show_result(args.json, &model, result);
     }
 
@@ -959,6 +1044,8 @@ fn persist_turn_if_tracked(
     session_id: Option<&str>,
     prompt: &str,
     result: &octos_harness::TurnResult,
+    reasoning: Option<&str>,
+    tool_calls: &[octos_ui_protocol::ToolCallRecord],
 ) {
     let (Some(store), Some(sid)) = (store, session_id) else {
         return;
@@ -976,8 +1063,8 @@ fn persist_turn_if_tracked(
         Some(&tid),
         "assistant",
         &result.text,
-        None,
-        &[],
+        reasoning,
+        tool_calls,
         &[],
         Some(&usage),
     );
@@ -1233,5 +1320,82 @@ mod tests {
         assert!(Cli::try_parse_from(["octos", "cron", "delete", "gol_1"]).is_ok());
         // Removed legacy commands must not parse
         assert!(Cli::try_parse_from(["octos", "gateway"]).is_err());
+    }
+
+    #[test]
+    fn console_hook_captures_and_persists_reasoning_and_tool_calls() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let ws = dir.path().to_string_lossy().to_string();
+        store
+            .ensure_user_with_id(SOLO_USER_ID, "local@octos.local", "Local", UserRole::Admin)
+            .unwrap();
+        store
+            .upsert_profile(SOLO_USER_ID, "Local", Some(&ws))
+            .unwrap();
+        let (sess, _) = store
+            .open_or_create_session(
+                Some("cli-sess"),
+                SOLO_USER_ID,
+                SOLO_USER_ID,
+                &ws,
+                None,
+                None,
+            )
+            .unwrap();
+
+        let hook = ConsoleHook::new(true, false, octos_harness::Record::from_env().unwrap());
+        hook.event(HarnessEvent::Reasoning {
+            text: "first draft".into(),
+        });
+        hook.event(HarnessEvent::Reset);
+        hook.event(HarnessEvent::Reasoning {
+            text: "final thought".into(),
+        });
+        hook.event(HarnessEvent::ToolStarted {
+            call: ToolCall {
+                id: "call_1".into(),
+                name: "read_file".into(),
+                arguments: json!({"path": "Cargo.toml"}),
+                signature: None,
+                invalid_arguments: false,
+            },
+        });
+        hook.event(HarnessEvent::ToolFinished {
+            id: "call_1".into(),
+            name: "read_file".into(),
+            output: "[workspace]".into(),
+            is_error: false,
+        });
+
+        let (reasoning, tool_calls) = hook.take_captured();
+        let result = octos_harness::TurnResult {
+            text: "done".into(),
+            usage: octos_harness::Usage::default(),
+        };
+        let opt_store = Some(store);
+        persist_turn_if_tracked(
+            &opt_store,
+            Some(&sess.session_id),
+            "inspect",
+            &result,
+            reasoning.as_deref(),
+            &tool_calls,
+        );
+
+        let msgs = opt_store
+            .as_ref()
+            .unwrap()
+            .list_messages_after(&sess.session_id, 0)
+            .unwrap();
+        assert_eq!(msgs.len(), 2);
+        assert_eq!(msgs[1].reasoning.as_deref(), Some("final thought"));
+        assert_eq!(msgs[1].tool_calls.len(), 1);
+        assert_eq!(msgs[1].tool_calls[0].tool_call_id, "call_1");
+        assert_eq!(msgs[1].tool_calls[0].output.as_deref(), Some("[workspace]"));
+
+        // Resuming via convert_history restores tool call + tool result + final text.
+        let resumed = convert_history(&msgs);
+        assert_eq!(resumed.len(), 4);
     }
 }

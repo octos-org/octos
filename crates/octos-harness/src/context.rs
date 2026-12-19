@@ -141,14 +141,12 @@ pub(crate) fn compact(
         }
     }
     let mut kept = Vec::new();
-    let new_task_index = if preserve_prev_assistant {
+    let new_task_index = if preserve_prev_assistant && !summary.is_empty() {
         let prev_assistant = messages[*task_index - 1].clone();
-        if !summary.is_empty() {
-            kept.push(Message::text(
-                Role::User,
-                format!("Earlier context, most recent first:\n{summary}"),
-            ));
-        }
+        kept.push(Message::text(
+            Role::User,
+            format!("Earlier context, most recent first:\n{summary}"),
+        ));
         kept.push(prev_assistant);
         let idx = kept.len();
         kept.push(task);
@@ -390,5 +388,31 @@ mod tests {
             &messages[0].blocks[0],
             Block::Text { text } if text == "visible reply"
         ));
+    }
+
+    #[test]
+    fn multi_turn_trim_never_starts_with_assistant_when_prior_summary_is_empty() {
+        let mut messages = vec![
+            Message {
+                role: Role::User,
+                blocks: vec![Block::Image {
+                    media_type: "image/png".into(),
+                    data: "a".repeat(200),
+                }],
+            },
+            Message {
+                role: Role::Assistant,
+                blocks: vec![Block::Reasoning {
+                    text: "silent".into(),
+                    signature: None,
+                }],
+            },
+            Message::text(Role::Assistant, "short reply"),
+            Message::text(Role::User, "follow up"),
+        ];
+        let mut task = 3;
+        assert!(compact(&mut messages, &mut task, 500, 400));
+        assert_eq!(messages[0].role, Role::User);
+        assert_eq!(task, 0);
     }
 }

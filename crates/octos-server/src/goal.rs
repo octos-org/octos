@@ -391,6 +391,8 @@ async fn run_registered_goal_turn(
         workspace_root: goal.workspace_root.clone(),
         input: prompt_input,
         media: Vec::new(),
+        actor_user_id: Some(sess.owner_user_id.clone()),
+        actor_is_admin: false,
         history,
         permission_profile: sess.permission_profile,
         model: sess

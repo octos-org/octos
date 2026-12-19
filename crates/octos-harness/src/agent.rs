@@ -255,9 +255,28 @@ impl Agent {
         hook: &dyn Hook,
         cancel: &CancellationToken,
     ) -> Result<TurnResult, TurnError> {
+        self.turn_blocks(
+            session,
+            vec![octos_llm::Block::Text {
+                text: prompt.into(),
+            }],
+            hook,
+            cancel,
+        )
+        .await
+    }
+
+    /// Run a turn with multimodal user content `blocks` (e.g. text + attached images).
+    pub async fn turn_blocks(
+        &self,
+        session: &mut Session,
+        blocks: Vec<octos_llm::Block>,
+        hook: &dyn Hook,
+        cancel: &CancellationToken,
+    ) -> Result<TurnResult, TurnError> {
         let budget = Budget::new(self.config.max_model_calls);
         let result = self
-            .run(session, prompt.into(), hook, cancel, false, &budget)
+            .run(session, blocks, hook, cancel, false, &budget)
             .await;
         if cancel.is_cancelled() {
             session.commands.stop_foreground_and_wait().await;
@@ -287,7 +306,7 @@ impl Agent {
     async fn run(
         &self,
         session: &mut Session,
-        prompt: String,
+        blocks: Vec<octos_llm::Block>,
         hook: &dyn Hook,
         cancel: &CancellationToken,
         child: bool,
@@ -383,7 +402,7 @@ impl Agent {
             hooks: vec![&policy],
             context: context.as_ref().map(|context| context.id.clone()),
         };
-        kernel.run(history, prompt, cancel, budget).await
+        kernel.run_blocks(history, blocks, cancel, budget).await
     }
 }
 
@@ -514,9 +533,14 @@ impl Tools for Subagent<'_> {
         let share = self.budget.calls.load(Ordering::Relaxed).min(24);
         let share = Share(self.budget, Budget::new(share), share);
         let host = ChildHook(self.host);
-        let run = self
-            .agent
-            .run(&mut session, task.into(), &host, cancel, true, &share.1);
+        let run = self.agent.run(
+            &mut session,
+            vec![octos_llm::Block::Text { text: task.into() }],
+            &host,
+            cancel,
+            true,
+            &share.1,
+        );
         let result = run.await;
         let _ = tokio::time::timeout(Duration::from_secs(5), session.close()).await;
         match result {

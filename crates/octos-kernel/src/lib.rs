@@ -254,7 +254,23 @@ impl Agent<'_> {
         cancel: &CancellationToken,
         budget: &Budget,
     ) -> Result<String, Failure> {
-        history.push(Message::text(Role::User, prompt));
+        self.run_blocks(history, vec![Block::Text { text: prompt }], cancel, budget)
+            .await
+    }
+
+    /// Append a user message with arbitrary content `blocks` (e.g. text + images)
+    /// to `history` and run until the model answers without calling a tool.
+    pub async fn run_blocks(
+        &self,
+        history: &mut Vec<Message>,
+        blocks: Vec<Block>,
+        cancel: &CancellationToken,
+        budget: &Budget,
+    ) -> Result<String, Failure> {
+        history.push(Message {
+            role: Role::User,
+            blocks,
+        });
         let mut table: Vec<(ToolSpec, &dyn Tools)> = Vec::new();
         for tools in &self.tools {
             table.extend(tools.specs().into_iter().map(|spec| (spec, *tools)));

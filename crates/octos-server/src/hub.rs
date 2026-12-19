@@ -115,16 +115,12 @@ impl SessionHub {
 
     pub async fn finish_turn(&self, session_id: &str, turn_id: &str) {
         let mut map = self.sessions.write().await;
-        if let Some(st) = map.get_mut(session_id)
-            && st
-                .active_turn
+        if map.get(session_id).is_some_and(|st| {
+            st.active_turn
                 .as_ref()
                 .is_some_and(|h| h.turn_id == turn_id)
-        {
-            st.active_turn = None;
-            st.started_at = None;
-            st.pending_approvals.clear();
-            st.pending_questions.clear();
+        }) {
+            map.remove(session_id);
         }
     }
 
@@ -241,4 +237,30 @@ impl SessionHub {
 
 pub fn new_shared_hub() -> Arc<SessionHub> {
     Arc::new(SessionHub::new())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn finish_turn_prunes_idle_session_state_from_hub() {
+        let hub = SessionHub::new();
+        hub.register_turn("ses_1", "u1", None, TurnHandle::new("trn_1"))
+            .await
+            .unwrap();
+        assert_eq!(hub.sessions.read().await.len(), 1);
+        assert!(hub.turn_state("ses_1").await.running);
+
+        // Wrong turn_id leaves active turn untouched.
+        hub.finish_turn("ses_1", "trn_other").await;
+        assert_eq!(hub.sessions.read().await.len(), 1);
+
+        // Matching turn_id removes the idle entry completely.
+        hub.finish_turn("ses_1", "trn_1").await;
+        assert!(hub.sessions.read().await.is_empty());
+        let snap = hub.turn_state("ses_1").await;
+        assert!(!snap.running);
+        assert!(snap.active_turn_id.is_none());
+    }
 }

@@ -1201,6 +1201,28 @@ async fn handle_turn_start(
     }
 
     let turn_id = format!("trn_{}", Uuid::now_v7().simple());
+    for att in &p.media {
+        match crate::files::resolve_upload_handle(
+            &state.store.uploads_dir(),
+            &identity.user.id,
+            identity.is_admin(),
+            &att.handle,
+        ) {
+            Ok(_) => {}
+            Err(axum::http::StatusCode::FORBIDDEN) => {
+                return Err(RpcError::permission_denied(format!(
+                    "attachment `{}` does not belong to this user",
+                    att.filename
+                )));
+            }
+            Err(_) => {
+                return Err(RpcError::invalid_params(format!(
+                    "attachment `{}` is invalid or missing",
+                    att.filename
+                )));
+            }
+        }
+    }
     let history = state
         .store
         .list_messages_after(&sess.session_id, 0)
@@ -1263,6 +1285,8 @@ async fn handle_turn_start(
         workspace_root: sess.workspace_root.clone(),
         input: p.input,
         media: p.media,
+        actor_user_id: Some(identity.user.id.clone()),
+        actor_is_admin: identity.is_admin(),
         history,
         permission_profile: perm,
         model,

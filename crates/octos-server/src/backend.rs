@@ -51,6 +51,8 @@ pub struct TurnRequest {
     pub workspace_root: String,
     pub input: String,
     pub media: Vec<MediaAttachment>,
+    pub actor_user_id: Option<String>,
+    pub actor_is_admin: bool,
     pub history: Vec<MessageRecord>,
     pub permission_profile: PermissionProfile,
     pub model: Option<String>,
