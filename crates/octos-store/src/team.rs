@@ -171,9 +171,6 @@ impl Store {
             Some(p) => PathBuf::from(p),
             None => self.team_workspaces_dir().join(&ws_id),
         };
-        ensure_private_dir(&root_path)
-            .map_err(|e| TeamError::Internal(format!("failed to create workspace dir: {e}")))?;
-        let root_str = root_path.to_string_lossy().to_string();
         let now = now_ms();
 
         let mut conn = self.lock_conn();
@@ -181,6 +178,9 @@ impl Store {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(map_sql)?;
         require_owner_tx(&tx, actor_user_id)?;
+        ensure_private_dir(&root_path)
+            .map_err(|e| TeamError::Internal(format!("failed to create workspace dir: {e}")))?;
+        let root_str = root_path.to_string_lossy().to_string();
         tx.execute(
             "INSERT INTO team_workspaces (workspace_id, label, root, created_by, created_at_ms)
              VALUES (?1, ?2, ?3, ?4, ?5)",

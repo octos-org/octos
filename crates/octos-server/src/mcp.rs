@@ -1,11 +1,12 @@
 //! External MCP connector manager (stdio + HTTP JSON-RPC probe) and minimal local SKILL.md scanner.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
+use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-use octos_store::Store;
+use octos_store::{Store, mask_secret};
 use octos_ui_protocol::{
     McpConnectorConfig, McpConnectorStatus, McpToolInfo, McpTransport, SkillSummary,
 };
@@ -13,6 +14,198 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 use tokio::sync::RwLock;
+
+/// Check whether outbound HTTP requests are permitted to reach loopback/private/link-local IPs.
+pub fn allow_private_urls(solo_mode: bool) -> bool {
+    if solo_mode {
+        return true;
+    }
+    std::env::var("OCTOS_ALLOW_PRIVATE_URLS")
+        .ok()
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+}
+
+/// Return `true` when `ip` is loopback, private, link-local, CGNAT, multicast, unspecified, or reserved.
+pub fn is_disallowed_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let [a, b, _, _] = v4.octets();
+            v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_unspecified()
+                || v4.is_broadcast()
+                || v4.is_multicast()
+                || v4.is_documentation()
+                || a == 0
+                || (a == 100 && (b & 0xc0) == 64) // 100.64.0.0/10 CGNAT
+                || (a == 198 && (b == 18 || b == 19)) // 198.18.0.0/15 benchmark
+                || a >= 240 // 240.0.0.0/4 reserved
+        }
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_disallowed_ip(IpAddr::V4(v4));
+            }
+            if !v6.is_loopback()
+                && !v6.is_unspecified()
+                && let Some(v4) = v6.to_ipv4()
+            {
+                return is_disallowed_ip(IpAddr::V4(v4));
+            }
+            let seg0 = v6.segments()[0];
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || (seg0 & 0xfe00) == 0xfc00 // fc00::/7 ULA
+                || (seg0 & 0xffc0) == 0xfe80 // fe80::/10 link-local
+                || (seg0 & 0xffc0) == 0xfec0 // fec0::/10 site-local
+        }
+    }
+}
+
+fn is_disallowed_hostname(host: &str) -> bool {
+    let lower = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    lower.is_empty()
+        || lower == "localhost"
+        || lower.ends_with(".localhost")
+        || lower.ends_with(".local")
+        || lower.ends_with(".internal")
+        || lower == "metadata"
+        || lower == "metadata.google.internal"
+}
+
+/// Synchronously validate an outbound HTTP(S) URL against non-HTTP schemes and private literal IPs/local hostnames.
+pub fn validate_http_url_static(raw_url: &str, allow_private: bool) -> Result<url::Url, String> {
+    let parsed = url::Url::parse(raw_url.trim()).map_err(|e| format!("invalid URL: {e}"))?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err("only http:// and https:// URLs are allowed".into());
+    }
+    let Some(host) = parsed.host() else {
+        return Err("URL must include a host".into());
+    };
+    if allow_private {
+        return Ok(parsed);
+    }
+    match host {
+        url::Host::Ipv4(ip) => {
+            if is_disallowed_ip(IpAddr::V4(ip)) {
+                return Err(
+                    "outbound requests to loopback, private, or link-local IP addresses are not allowed"
+                        .into(),
+                );
+            }
+        }
+        url::Host::Ipv6(ip) => {
+            if is_disallowed_ip(IpAddr::V6(ip)) {
+                return Err(
+                    "outbound requests to loopback, private, or link-local IP addresses are not allowed"
+                        .into(),
+                );
+            }
+        }
+        url::Host::Domain(domain) => {
+            if is_disallowed_hostname(domain) {
+                return Err(
+                    "outbound requests to localhost or internal hostnames are not allowed".into(),
+                );
+            }
+        }
+    }
+    Ok(parsed)
+}
+
+/// Validate an outbound HTTP(S) URL (including DNS resolution when `!allow_private`) and return a
+/// `reqwest::Client` with redirects disabled and resolved addresses pinned.
+pub async fn build_safe_http_client(
+    raw_url: &str,
+    allow_private: bool,
+    timeout: Duration,
+) -> Result<reqwest::Client, String> {
+    let parsed = validate_http_url_static(raw_url, allow_private)?;
+    let mut builder = reqwest::Client::builder()
+        .timeout(timeout)
+        .redirect(reqwest::redirect::Policy::none());
+
+    if !allow_private && let Some(url::Host::Domain(domain)) = parsed.host() {
+        let port = parsed.port_or_known_default().unwrap_or(80);
+        let addrs: Vec<SocketAddr> = tokio::net::lookup_host((domain, port))
+            .await
+            .map_err(|e| format!("failed to resolve host `{domain}`: {e}"))?
+            .collect();
+        if addrs.is_empty() {
+            return Err(format!("host `{domain}` resolved to no addresses"));
+        }
+        for addr in &addrs {
+            if is_disallowed_ip(addr.ip()) {
+                return Err(
+                    "outbound requests to loopback, private, or link-local IP addresses are not allowed"
+                        .into(),
+                );
+            }
+        }
+        builder = builder.resolve_to_addrs(domain, &addrs);
+    }
+
+    builder
+        .build()
+        .map_err(|e| format!("failed to build HTTP client: {e}"))
+}
+
+fn is_sensitive_header_name(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "authorization" | "proxy-authorization" | "cookie" | "set-cookie" | "x-api-key" | "api-key"
+    ) || lower.contains("token")
+        || lower.contains("secret")
+        || lower.contains("key")
+        || lower.contains("auth")
+        || lower.contains("password")
+        || lower.contains("credential")
+        || lower.contains("bearer")
+}
+
+/// Mask `env` values and sensitive HTTP `headers` before returning an MCP connector to clients.
+pub fn redact_connector_secrets(connector: &McpConnectorConfig) -> McpConnectorConfig {
+    let transport = match &connector.transport {
+        McpTransport::Stdio { command, args, env } => {
+            let masked_env: BTreeMap<String, String> = env
+                .iter()
+                .map(|(k, v)| (k.clone(), mask_secret(v)))
+                .collect();
+            McpTransport::Stdio {
+                command: command.clone(),
+                args: args.clone(),
+                env: masked_env,
+            }
+        }
+        McpTransport::Http { url, headers } => {
+            let masked_headers: BTreeMap<String, String> = headers
+                .iter()
+                .map(|(k, v)| {
+                    if is_sensitive_header_name(k) {
+                        (k.clone(), mask_secret(v))
+                    } else {
+                        (k.clone(), v.clone())
+                    }
+                })
+                .collect();
+            McpTransport::Http {
+                url: url.clone(),
+                headers: masked_headers,
+            }
+        }
+    };
+    McpConnectorConfig {
+        id: connector.id.clone(),
+        profile_id: connector.profile_id.clone(),
+        name: connector.name.clone(),
+        transport,
+        enabled: connector.enabled,
+        created_at: connector.created_at,
+        updated_at: connector.updated_at,
+    }
+}
 
 #[derive(Debug, Clone)]
 struct CachedMcpState {
@@ -23,7 +216,6 @@ struct CachedMcpState {
 
 /// Tracks live connection status and discovered tools for configured external MCP servers.
 pub struct McpManager {
-    http: reqwest::Client,
     cache: RwLock<HashMap<String, CachedMcpState>>,
 }
 
@@ -35,12 +227,7 @@ impl Default for McpManager {
 
 impl McpManager {
     pub fn new() -> Self {
-        let http = reqwest::Client::builder()
-            .timeout(Duration::from_secs(10))
-            .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
         Self {
-            http,
             cache: RwLock::new(HashMap::new()),
         }
     }
@@ -49,13 +236,14 @@ impl McpManager {
         &self,
         store: &Store,
         profile_id: &str,
+        allow_private_urls: bool,
     ) -> eyre::Result<Vec<McpConnectorStatus>> {
         let connectors = store.list_mcp_connectors(profile_id)?;
         let mut out = Vec::with_capacity(connectors.len());
         for c in connectors {
             if !c.enabled {
                 out.push(McpConnectorStatus {
-                    connector: c,
+                    connector: redact_connector_secrets(&c),
                     state: "disabled".into(),
                     tools: Vec::new(),
                     error: None,
@@ -65,24 +253,28 @@ impl McpManager {
             let cached = self.cache.read().await.get(&c.id).cloned();
             if let Some(hit) = cached {
                 out.push(McpConnectorStatus {
-                    connector: c,
+                    connector: redact_connector_secrets(&c),
                     state: hit.state,
                     tools: hit.tools,
                     error: hit.error,
                 });
             } else {
                 // Lazily probe newly added enabled connectors on first status query.
-                out.push(self.reconnect(c).await);
+                out.push(self.reconnect(c, allow_private_urls).await);
             }
         }
         Ok(out)
     }
 
-    pub async fn reconnect(&self, connector: McpConnectorConfig) -> McpConnectorStatus {
+    pub async fn reconnect(
+        &self,
+        connector: McpConnectorConfig,
+        allow_private_urls: bool,
+    ) -> McpConnectorStatus {
         if !connector.enabled {
             self.cache.write().await.remove(&connector.id);
             return McpConnectorStatus {
-                connector,
+                connector: redact_connector_secrets(&connector),
                 state: "disabled".into(),
                 tools: Vec::new(),
                 error: None,
@@ -90,7 +282,9 @@ impl McpManager {
         }
 
         let probed = match &connector.transport {
-            McpTransport::Http { url, headers } => self.probe_http(url, headers).await,
+            McpTransport::Http { url, headers } => {
+                self.probe_http(url, headers, allow_private_urls).await
+            }
             McpTransport::Stdio { command, args, env } => {
                 self.probe_stdio(command, args, env).await
             }
@@ -113,7 +307,7 @@ impl McpManager {
             .await
             .insert(connector.id.clone(), cached.clone());
         McpConnectorStatus {
-            connector,
+            connector: redact_connector_secrets(&connector),
             state: cached.state,
             tools: cached.tools,
             error: cached.error,
@@ -127,8 +321,12 @@ impl McpManager {
     async fn probe_http(
         &self,
         url: &str,
-        headers: &std::collections::BTreeMap<String, String>,
+        headers: &BTreeMap<String, String>,
+        allow_private_urls: bool,
     ) -> eyre::Result<Vec<McpToolInfo>> {
+        let http = build_safe_http_client(url, allow_private_urls, Duration::from_secs(10))
+            .await
+            .map_err(|msg| eyre::eyre!(msg))?;
         let init_body = json!({
             "jsonrpc": "2.0",
             "id": 1,
@@ -139,7 +337,7 @@ impl McpManager {
                 "clientInfo": { "name": "octos", "version": env!("CARGO_PKG_VERSION") }
             }
         });
-        let mut req = self.http.post(url).json(&init_body);
+        let mut req = http.post(url).json(&init_body);
         for (k, v) in headers {
             req = req.header(k, v);
         }
@@ -159,7 +357,7 @@ impl McpManager {
             "method": "tools/list",
             "params": {}
         });
-        let mut list_req = self.http.post(url).json(&list_body);
+        let mut list_req = http.post(url).json(&list_body);
         for (k, v) in headers {
             list_req = list_req.header(k, v);
         }

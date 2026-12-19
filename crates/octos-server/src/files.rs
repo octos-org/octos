@@ -1,12 +1,17 @@
 //! Safe workspace file browsing, text reading, git diff, 50 MiB blob upload, and HMAC-signed team previews.
 
+use std::fs::OpenOptions;
+use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
 use axum::Json;
 use axum::body::Body;
 use axum::extract::{Multipart, Path as AxumPath, Query, State};
-use axum::http::header::{CONTENT_DISPOSITION, CONTENT_TYPE};
+use axum::http::header::{
+    CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_SECURITY_POLICY, CONTENT_TYPE, REFERRER_POLICY,
+    X_CONTENT_TYPE_OPTIONS,
+};
 use axum::http::{HeaderValue, StatusCode};
 use axum::response::Response;
 use base64::Engine as _;
@@ -292,6 +297,20 @@ fn sanitize_filename(raw: &str) -> String {
     }
 }
 
+fn write_private_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let mut opts = OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts.open(path)?;
+    file.write_all(bytes)?;
+    octos_store::set_private_file_mode(path);
+    Ok(())
+}
+
 /// `POST /api/upload` — upload a session attachment (max 50 MiB), returning `up/<b64>/<name>`.
 pub async fn upload_file(
     State(state): State<Arc<AppState>>,
@@ -314,14 +333,14 @@ pub async fn upload_file(
         }
 
         let upload_id = Uuid::now_v7().simple().to_string();
-        let owner_dir = state
-            .store
-            .uploads_dir()
-            .join(&identity.user.id)
-            .join(&upload_id);
-        std::fs::create_dir_all(&owner_dir).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        let user_dir = state.store.uploads_dir().join(&identity.user.id);
+        octos_store::ensure_private_dir(&user_dir)
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        let owner_dir = user_dir.join(&upload_id);
+        octos_store::ensure_private_dir(&owner_dir)
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
         let dest = owner_dir.join(&filename);
-        std::fs::write(&dest, &bytes).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        write_private_file(&dest, &bytes).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
         let rel_key = format!("{}/{}/{}", identity.user.id, upload_id, filename);
         let b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(rel_key.as_bytes());
@@ -364,22 +383,42 @@ fn guess_mime(path: &Path) -> &'static str {
         Some("txt" | "md" | "rs" | "ts" | "tsx" | "js" | "py" | "toml" | "yaml" | "yml") => {
             "text/plain; charset=utf-8"
         }
-        Some("html") => "text/html; charset=utf-8",
+        Some("html" | "htm") => "text/html; charset=utf-8",
+        Some("xml") => "application/xml; charset=utf-8",
         _ => "application/octet-stream",
     }
+}
+
+fn requires_attachment_disposition(path: &Path) -> bool {
+    matches!(
+        path.extension()
+            .and_then(|e| e.to_str())
+            .map(|s| s.to_ascii_lowercase())
+            .as_deref(),
+        Some("html" | "htm" | "svg" | "xml")
+    )
 }
 
 fn binary_response(path: &Path, bytes: Vec<u8>) -> Result<Response, StatusCode> {
     let mime = guess_mime(path);
     let fname = path.file_name().and_then(|s| s.to_str()).unwrap_or("file");
-    let disp = format!("inline; filename=\"{}\"", sanitize_filename(fname));
+    let disp_kind = if requires_attachment_disposition(path) {
+        "attachment"
+    } else {
+        "inline"
+    };
+    let disp = format!("{disp_kind}; filename=\"{}\"", sanitize_filename(fname));
     Response::builder()
         .status(StatusCode::OK)
         .header(CONTENT_TYPE, HeaderValue::from_static(mime))
         .header(
             CONTENT_DISPOSITION,
-            HeaderValue::from_str(&disp).unwrap_or_else(|_| HeaderValue::from_static("inline")),
+            HeaderValue::from_str(&disp).unwrap_or_else(|_| HeaderValue::from_static(disp_kind)),
         )
+        .header(CONTENT_SECURITY_POLICY, HeaderValue::from_static("sandbox"))
+        .header(X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"))
+        .header(CACHE_CONTROL, HeaderValue::from_static("private, no-store"))
+        .header(REFERRER_POLICY, HeaderValue::from_static("no-referrer"))
         .body(Body::from(bytes))
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
 }

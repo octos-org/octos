@@ -56,6 +56,9 @@ impl Store {
         )?;
 
         run_migrations(&conn)?;
+        set_private_file_mode(&db_path);
+        set_private_file_mode(&data_dir.join("octos.db-wal"));
+        set_private_file_mode(&data_dir.join("octos.db-shm"));
 
         Ok(Self {
             conn: Mutex::new(conn),
@@ -313,10 +316,14 @@ pub fn normalize_email(raw: &str) -> Result<String> {
 
 pub fn mask_secret(raw: &str) -> String {
     let trimmed = raw.trim();
-    if trimmed.len() <= 8 {
+    if trimmed.chars().count() <= 8 {
         "••••••••".to_string()
     } else {
-        format!("{}…{}", &trimmed[..4], &trimmed[trimmed.len() - 4..])
+        let prefix: String = trimmed.chars().take(4).collect();
+        let mut suffix_chars: Vec<char> = trimmed.chars().rev().take(4).collect();
+        suffix_chars.reverse();
+        let suffix: String = suffix_chars.into_iter().collect();
+        format!("{prefix}…{suffix}")
     }
 }
 
@@ -607,5 +614,157 @@ mod tests {
         assert_eq!(title_hits.len(), 1);
         assert_eq!(title_hits[0].session_id, s1.session_id);
         assert_eq!(title_hits[0].matched_in, "title");
+    }
+
+    #[test]
+    fn mask_secret_handles_non_ascii_utf8_without_panicking() {
+        assert_eq!(mask_secret("short"), "••••••••");
+        assert_eq!(mask_secret("12345678"), "••••••••");
+        assert_eq!(mask_secret("🔑🔑🔑"), "••••••••");
+        assert_eq!(mask_secret("密钥测试一二三四"), "••••••••");
+        assert_eq!(mask_secret("sk-1234567890abcd"), "sk-1…abcd");
+        assert_eq!(mask_secret("密钥测试abcdef尾缀结束"), "密钥测试…尾缀结束");
+        assert_eq!(mask_secret("🔑🔐🔒🔓12345🎉🎊🎈🎁"), "🔑🔐🔒🔓…🎉🎊🎈🎁");
+    }
+
+    #[test]
+    fn cross_profile_store_isolation_and_team_owner_precheck() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            for name in ["octos.db", "octos.db-wal", "octos.db-shm"] {
+                let p = dir.path().join(name);
+                if p.exists() {
+                    let mode = std::fs::metadata(&p).unwrap().permissions().mode() & 0o777;
+                    assert_eq!(mode, 0o600, "{name} should have 0600 permissions");
+                }
+            }
+        }
+
+        // Alice creates an LLM route and MCP connector
+        let route = store
+            .upsert_llm_route(
+                None,
+                "alice",
+                "openai",
+                "Alice OpenAI",
+                "https://api.openai.com/v1",
+                Some("sk-alice-secret-key-123456"),
+                &["gpt-5".into()],
+                true,
+            )
+            .unwrap();
+
+        // Bob cannot overwrite Alice's route via ON CONFLICT(id)
+        let err = store.upsert_llm_route(
+            Some(&route.id),
+            "bob",
+            "openai",
+            "Hijacked",
+            "https://attacker.example/v1",
+            None,
+            &["gpt-5".into()],
+            true,
+        );
+        assert!(err.is_err());
+
+        // Alice's route remains intact with original base_url and api_key
+        let intact = store
+            .get_llm_route_for_profile(&route.id, "alice")
+            .unwrap()
+            .unwrap();
+        assert_eq!(intact.config.base_url, "https://api.openai.com/v1");
+        assert_eq!(
+            intact.api_key.as_deref(),
+            Some("sk-alice-secret-key-123456")
+        );
+        assert!(
+            store
+                .get_llm_route_for_profile(&route.id, "bob")
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            store
+                .delete_llm_route_for_profile(&route.id, "bob")
+                .is_err()
+        );
+        assert!(store.select_llm_route(&route.id, "bob").is_err());
+
+        // Changing base_url on own route without supplying a new api_key clears stored api_key
+        store
+            .upsert_llm_route(
+                Some(&route.id),
+                "alice",
+                "openai",
+                "Alice Changed URL",
+                "https://other.example/v1",
+                None,
+                &["gpt-5".into()],
+                true,
+            )
+            .unwrap();
+        let after_url_change = store
+            .get_llm_route_for_profile(&route.id, "alice")
+            .unwrap()
+            .unwrap();
+        assert!(after_url_change.api_key.is_none());
+
+        // Cross-profile MCP connector isolation
+        let conn = store
+            .create_mcp_connector(
+                "alice",
+                "alice-mcp",
+                &McpTransport::Http {
+                    url: "https://example.invalid/mcp".into(),
+                    headers: Default::default(),
+                },
+                true,
+            )
+            .unwrap();
+        assert!(
+            store
+                .get_mcp_connector_for_profile(&conn.id, "bob")
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            store
+                .update_mcp_connector_for_profile(&conn.id, "bob", Some("pwned"), None, None)
+                .is_err()
+        );
+        assert!(
+            store
+                .set_mcp_connector_enabled_for_profile(&conn.id, "bob", false)
+                .is_err()
+        );
+        assert!(
+            store
+                .delete_mcp_connector_for_profile(&conn.id, "bob")
+                .is_err()
+        );
+
+        // Non-owner create_team_workspace must reject BEFORE creating root_path on disk
+        let owner = store
+            .create_user("owner@example.com", "Owner", UserRole::Admin)
+            .unwrap();
+        let outsider = store
+            .create_user("outsider@example.com", "Outsider", UserRole::User)
+            .unwrap();
+        store.set_team_owner(&owner.id).unwrap();
+        let forbidden_dir = dir.path().join("must-not-be-created");
+        let res = store.create_team_workspace(
+            &outsider.id,
+            "Unauthorized",
+            Some(&forbidden_dir.to_string_lossy()),
+        );
+        assert!(matches!(res, Err(TeamError::NotOwner)));
+        assert!(
+            !forbidden_dir.exists(),
+            "non-owner create_team_workspace must not create directories on disk"
+        );
     }
 }
