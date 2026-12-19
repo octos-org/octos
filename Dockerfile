@@ -33,6 +33,7 @@ RUN mkdir -p crates/octos-llm/src && touch crates/octos-llm/src/lib.rs && \
 RUN cargo build --release --locked --bin octos 2>/dev/null || true
 
 # Copy workspace sources and build final release binary
+COPY model_catalog.json ./
 COPY crates crates
 RUN find crates -name '*.rs' -exec touch {} + && \
     cargo build --release --locked --bin octos

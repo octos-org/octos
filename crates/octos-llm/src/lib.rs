@@ -1,3 +1,4 @@
+mod catalog;
 mod fallback;
 mod http;
 pub mod oasp;
@@ -8,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{ops::AddAssign, time::Duration};
 
+pub use catalog::{ModelLimits, model_limits};
 pub use fallback::{FallbackEvent, FallbackProvider, NamedProvider};
 pub use http::HttpProvider;
 
