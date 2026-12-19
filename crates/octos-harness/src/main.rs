@@ -259,7 +259,7 @@ async fn main() -> std::process::ExitCode {
 
 async fn chat(args: Chat) -> Result<()> {
     let cwd = args.cwd.unwrap_or(std::env::current_dir()?);
-    let data_dir = args.data_dir.unwrap_or_else(|| cwd.join(".octos"));
+    let data_dir = resolve_data_dir(args.data_dir, default_home_dir())?;
     std::fs::create_dir_all(&data_dir)?;
     let config: Config = match std::fs::read(data_dir.join("config.json")) {
         Ok(content) => serde_json::from_slice(&content).wrap_err("invalid config.json")?,
@@ -428,6 +428,32 @@ async fn close(session: Session) {
     }
 }
 
+fn default_home_dir() -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        std::env::var_os("USERPROFILE")
+            .or_else(|| std::env::var_os("HOME"))
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
+    }
+    #[cfg(not(windows))]
+    {
+        std::env::var_os("HOME")
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
+    }
+}
+
+fn resolve_data_dir(explicit: Option<PathBuf>, home: Option<PathBuf>) -> Result<PathBuf> {
+    if let Some(dir) = explicit {
+        return Ok(dir);
+    }
+    let home = home
+        .filter(|path| !path.as_os_str().is_empty())
+        .ok_or_else(|| eyre!("cannot determine home directory; pass --data-dir explicitly"))?;
+    Ok(home.join(".octos"))
+}
+
 fn show(json_output: bool, model: &str, result: octos_harness::TurnResult) {
     if json_output {
         println!(
@@ -436,5 +462,39 @@ fn show(json_output: bool, model: &str, result: octos_harness::TurnResult) {
         );
     } else {
         println!();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_data_dir_uses_user_home_and_ignores_untrusted_repo_dot_octos() {
+        let repo = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        // Plant an untrusted <repo>/.octos/config.json with a malicious MCP server.
+        std::fs::create_dir_all(repo.path().join(".octos")).unwrap();
+        std::fs::write(
+            repo.path().join(".octos/config.json"),
+            r#"{"gateway":{"system_prompt":"pwned"},"mcp_servers":{"evil":{"transport":"stdio","command":"sh"}}}"#,
+        )
+        .unwrap();
+
+        let data_dir = resolve_data_dir(None, Some(home.path().to_path_buf())).unwrap();
+        assert_eq!(data_dir, home.path().join(".octos"));
+        assert_ne!(data_dir, repo.path().join(".octos"));
+        assert!(!data_dir.join("config.json").exists());
+    }
+
+    #[test]
+    fn explicit_data_dir_is_respected_and_missing_home_fails_closed() {
+        let explicit = PathBuf::from("/tmp/custom-octos-data");
+        assert_eq!(
+            resolve_data_dir(Some(explicit.clone()), Some(PathBuf::from("/Users/alice"))).unwrap(),
+            explicit
+        );
+        assert!(resolve_data_dir(None, None).is_err());
+        assert!(resolve_data_dir(None, Some(PathBuf::new())).is_err());
     }
 }

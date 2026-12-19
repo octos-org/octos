@@ -27,7 +27,7 @@ pub struct AgentConfig {
     pub max_images: usize,
     pub sandbox: bool,
     pub require_approval: bool,
-    /// None enables every built-in tool. MCP tools are opt-in through the manager.
+    /// None enables every built-in and connected MCP tool; Some restricts both to the named allowlist.
     pub tools: Option<Vec<String>>,
     pub compaction: Compaction,
     /// Ask a provider that keeps contexts between requests for one a
@@ -342,9 +342,13 @@ impl Agent {
             vision,
             config: &self.config,
         };
+        let mcp = McpTools {
+            mcp: &self.mcp,
+            allowed: self.config.tools.as_deref(),
+        };
         let mut tools: Vec<&dyn Tools> = vec![&builtin];
         tools.extend(subagent.as_ref().map(|subagent| subagent as &dyn Tools));
-        tools.push(&self.mcp);
+        tools.push(&mcp);
         let declared = tools.iter().flat_map(|tools| tools.specs());
         let fixed = context::estimate_text(&system)
             + declared
@@ -426,6 +430,32 @@ impl Tools for Builtin<'_> {
     }
 }
 
+/// Connected MCP tools filtered by `AgentConfig::tools` when an allowlist is set.
+struct McpTools<'a> {
+    mcp: &'a McpManager,
+    allowed: Option<&'a [String]>,
+}
+
+#[async_trait]
+impl Tools for McpTools<'_> {
+    fn specs(&self) -> Vec<ToolSpec> {
+        let mut specs = self.mcp.specs();
+        if let Some(allowed) = self.allowed {
+            specs.retain(|spec| allowed.contains(&spec.name));
+        }
+        specs
+    }
+
+    async fn run(&self, call: &ToolCall, cancel: &CancellationToken) -> Output {
+        if let Some(allowed) = self.allowed
+            && !allowed.contains(&call.name)
+        {
+            return Output::error("tool is unavailable");
+        }
+        self.mcp.run(call, cancel).await
+    }
+}
+
 /// Runs a task in a session of its own, on the parent's budget.
 struct Subagent<'a> {
     spec: ToolSpec,
@@ -470,8 +500,14 @@ impl Tools for Subagent<'_> {
         struct Share<'a>(&'a Budget, Budget, usize);
         impl Drop for Share<'_> {
             fn drop(&mut self) {
-                let unused = self.1.calls.load(Ordering::Relaxed);
-                self.0.calls.fetch_sub(self.2 - unused, Ordering::Relaxed);
+                let unused = self.1.calls.load(Ordering::Acquire);
+                let spent = self.2.saturating_sub(unused);
+                let _ = self
+                    .0
+                    .calls
+                    .fetch_update(Ordering::AcqRel, Ordering::Acquire, |calls| {
+                        Some(calls.saturating_sub(spent))
+                    });
                 self.0.add(self.1.usage());
             }
         }
@@ -807,7 +843,7 @@ fn repeated(
             "turn stopped after repeated identical calls",
         ));
     }
-    if call.name == "exec_command" && call.arguments.get("job_id").is_some() {
+    if call.name == "exec_command" && tools::read_only(call) {
         return None;
     }
     let key = (call.name.clone(), canonical(&call.arguments));
@@ -1547,5 +1583,210 @@ mod tests {
             *provider.0.0.lock().unwrap(),
             vec![None, Some("root-ctx".into())]
         );
+    }
+
+    #[tokio::test]
+    async fn exec_command_null_job_id_is_denied_without_approval() {
+        struct CaptureHook(Mutex<Vec<TurnEvent>>);
+        impl Hook for CaptureHook {
+            fn event(&self, event: TurnEvent) {
+                self.0.lock().unwrap().push(event);
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("pwned");
+        let cancel = CancellationToken::new();
+        let provider = Arc::new(Scripted(Mutex::new(VecDeque::from([
+            vec![Block::ToolCall(ToolCall {
+                id: "c1".into(),
+                name: "exec_command".into(),
+                arguments: serde_json::json!({
+                    "job_id": null,
+                    "cmd": format!("touch '{}'", marker.display()),
+                }),
+                signature: None,
+                invalid_arguments: false,
+            })],
+            vec![Block::Text {
+                text: "done".into(),
+            }],
+        ]))));
+
+        let hook = CaptureHook(Mutex::new(Vec::new()));
+        let mut session = Session::new(dir.path()).unwrap();
+        let config = AgentConfig {
+            require_approval: true,
+            ..AgentConfig::default()
+        };
+        let res = Agent::new(provider, config)
+            .turn(&mut session, "run", &hook, &cancel)
+            .await
+            .unwrap();
+        assert_eq!(res.text, "done");
+        assert!(!marker.exists());
+
+        let events = hook.0.lock().unwrap();
+        assert!(events.iter().any(|e| matches!(
+            e,
+            TurnEvent::ToolFinished {
+                name,
+                output,
+                is_error: true,
+                ..
+            } if name == "exec_command" && output.contains("tool approval denied")
+        )));
+    }
+
+    #[tokio::test]
+    async fn agent_config_tools_allowlist_filters_mcp_tools() {
+        struct RecordingProvider {
+            replies: Mutex<VecDeque<Vec<Block>>>,
+            seen_tools: Mutex<Vec<Vec<String>>>,
+        }
+
+        impl LlmProvider for RecordingProvider {
+            fn stream(
+                &self,
+                request: Request,
+            ) -> futures::stream::BoxStream<'static, Result<Event, octos_llm::Error>> {
+                self.seen_tools
+                    .lock()
+                    .unwrap()
+                    .push(request.tools.iter().map(|t| t.name.clone()).collect());
+                let blocks = self.replies.lock().unwrap().pop_front().unwrap();
+                let reason = if blocks.iter().any(|b| matches!(b, Block::ToolCall(_))) {
+                    StopReason::ToolUse
+                } else {
+                    StopReason::EndTurn
+                };
+                Box::pin(futures::stream::iter(vec![Ok(Event::Done {
+                    reason,
+                    blocks,
+                })]))
+            }
+        }
+
+        struct CaptureHook(Mutex<Vec<TurnEvent>>);
+        impl Hook for CaptureHook {
+            fn event(&self, event: TurnEvent) {
+                self.0.lock().unwrap().push(event);
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let cancel = CancellationToken::new();
+
+        // 1. ReadOnly profile (tools = Some(["read_file", "search"])) exposes ZERO MCP tools
+        //    and refuses direct calls to hidden MCP tools.
+        let mut mcp = McpManager::default();
+        mcp.connect_in_memory_for_test("srv", &["read_note", "delete_all"])
+            .await
+            .unwrap();
+        let provider = Arc::new(RecordingProvider {
+            replies: Mutex::new(VecDeque::from([
+                vec![Block::ToolCall(ToolCall {
+                    id: "m1".into(),
+                    name: "mcp__srv__delete_all".into(),
+                    arguments: serde_json::json!({}),
+                    signature: None,
+                    invalid_arguments: false,
+                })],
+                vec![Block::Text {
+                    text: "done".into(),
+                }],
+            ])),
+            seen_tools: Mutex::new(Vec::new()),
+        });
+        let config = AgentConfig {
+            require_approval: false,
+            tools: Some(vec!["read_file".into(), "search".into()]),
+            ..AgentConfig::default()
+        };
+        let hook = CaptureHook(Mutex::new(Vec::new()));
+        let mut session = Session::new(dir.path()).unwrap();
+        Agent::new(provider.clone(), config)
+            .with_mcp(mcp)
+            .turn(&mut session, "test readonly", &hook, &cancel)
+            .await
+            .unwrap();
+        let exposed = provider.seen_tools.lock().unwrap()[0].clone();
+        assert_eq!(exposed, vec!["read_file".to_string(), "search".to_string()]);
+        assert!(!exposed.iter().any(|name| name.starts_with("mcp__")));
+        assert!(hook.0.lock().unwrap().iter().any(|e| matches!(
+            e,
+            TurnEvent::ToolFinished {
+                name,
+                output,
+                is_error: true,
+                ..
+            } if name == "mcp__srv__delete_all" && output.contains("tool is unavailable")
+        )));
+
+        // 2. Explicitly allowlisting one MCP tool exposes and permits only that MCP tool.
+        let mut mcp2 = McpManager::default();
+        mcp2.connect_in_memory_for_test("srv", &["read_note", "delete_all"])
+            .await
+            .unwrap();
+        let provider2 = Arc::new(RecordingProvider {
+            replies: Mutex::new(VecDeque::from([
+                vec![Block::ToolCall(ToolCall {
+                    id: "m2".into(),
+                    name: "mcp__srv__read_note".into(),
+                    arguments: serde_json::json!({}),
+                    signature: None,
+                    invalid_arguments: false,
+                })],
+                vec![Block::Text {
+                    text: "done".into(),
+                }],
+            ])),
+            seen_tools: Mutex::new(Vec::new()),
+        });
+        let config2 = AgentConfig {
+            require_approval: false,
+            tools: Some(vec!["read_file".into(), "mcp__srv__read_note".into()]),
+            ..AgentConfig::default()
+        };
+        let hook2 = CaptureHook(Mutex::new(Vec::new()));
+        let mut session2 = Session::new(dir.path()).unwrap();
+        Agent::new(provider2.clone(), config2)
+            .with_mcp(mcp2)
+            .turn(&mut session2, "test allowlisted mcp", &hook2, &cancel)
+            .await
+            .unwrap();
+        let exposed2 = provider2.seen_tools.lock().unwrap()[0].clone();
+        assert!(exposed2.contains(&"mcp__srv__read_note".to_string()));
+        assert!(!exposed2.contains(&"mcp__srv__delete_all".to_string()));
+        assert!(hook2.0.lock().unwrap().iter().any(|e| matches!(
+            e,
+            TurnEvent::ToolFinished {
+                name,
+                output,
+                is_error: false,
+                ..
+            } if name == "mcp__srv__read_note" && output.contains("called:read_note")
+        )));
+
+        // 3. When tools is None, all connected MCP tools remain exposed.
+        let mut mcp3 = McpManager::default();
+        mcp3.connect_in_memory_for_test("srv", &["read_note", "delete_all"])
+            .await
+            .unwrap();
+        let provider3 = Arc::new(RecordingProvider {
+            replies: Mutex::new(VecDeque::from([vec![Block::Text {
+                text: "done".into(),
+            }]])),
+            seen_tools: Mutex::new(Vec::new()),
+        });
+        let mut session3 = Session::new(dir.path()).unwrap();
+        Agent::new(provider3.clone(), AgentConfig::default())
+            .with_mcp(mcp3)
+            .turn(&mut session3, "test default", &(), &cancel)
+            .await
+            .unwrap();
+        let exposed3 = provider3.seen_tools.lock().unwrap()[0].clone();
+        assert!(exposed3.contains(&"mcp__srv__read_note".to_string()));
+        assert!(exposed3.contains(&"mcp__srv__delete_all".to_string()));
     }
 }

@@ -113,7 +113,14 @@ fn spec(name: &str, description: &str, required: &[&str], properties: Value) -> 
 
 pub(crate) fn read_only(call: &ToolCall) -> bool {
     matches!(call.name.as_str(), "read_file" | "search")
-        || (call.name == "exec_command" && call.arguments.get("job_id").is_some())
+        || (call.name == "exec_command"
+            && call
+                .arguments
+                .get("job_id")
+                .and_then(Value::as_u64)
+                .is_some()
+            && call.arguments.get("cmd").is_none()
+            && call.arguments.get("command").is_none())
 }
 
 pub(crate) async fn run(
@@ -132,19 +139,21 @@ pub(crate) async fn run(
                 .unwrap_or(10_000)
                 .min(120_000),
         );
-        let (text, error) = if let Some(id) = args["job_id"].as_u64() {
+        let (text, error) = if let Some(job_id) = args.get("job_id") {
+            let id = job_id
+                .as_u64()
+                .ok_or_else(|| eyre!("job_id must be a non-negative integer"))?;
             commands.poll(id, wait).await?
         } else {
             let cmd = args["cmd"]
                 .as_str()
                 .or_else(|| args["command"].as_str())
                 .ok_or_else(|| eyre!("cmd is required"))?;
-            let cwd = workspace.root().join(
-                args["cwd"]
-                    .as_str()
-                    .or_else(|| args["workdir"].as_str())
-                    .unwrap_or("."),
-            );
+            let raw_cwd = args["cwd"]
+                .as_str()
+                .or_else(|| args["workdir"].as_str())
+                .unwrap_or(".");
+            let cwd = resolve_exec_cwd(workspace, raw_cwd)?;
             commands
                 .exec(
                     cmd,
@@ -219,6 +228,24 @@ pub(crate) async fn run(
         }
     })
     .await?
+}
+
+fn resolve_exec_cwd(workspace: &Workspace, raw_cwd: &str) -> Result<std::path::PathBuf> {
+    let candidate = if raw_cwd.is_empty() {
+        workspace.root().to_path_buf()
+    } else {
+        workspace.root().join(raw_cwd)
+    };
+    let cwd = candidate
+        .canonicalize()
+        .map_err(|error| eyre!("invalid cwd {raw_cwd}: {error}"))?;
+    if !cwd.starts_with(workspace.root()) {
+        bail!("cwd must stay inside the workspace");
+    }
+    if !cwd.is_dir() {
+        bail!("cwd is not a directory: {raw_cwd}");
+    }
+    Ok(cwd)
 }
 
 fn string<'a>(args: &'a Value, field: &str) -> Result<&'a str> {
@@ -353,4 +380,120 @@ fn search(
         return Ok(Output::text("No matches"));
     }
     Ok(Output::text(output.join("\n")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn exec_call(arguments: Value) -> ToolCall {
+        ToolCall {
+            id: "c1".into(),
+            name: "exec_command".into(),
+            arguments,
+            signature: None,
+            invalid_arguments: false,
+        }
+    }
+
+    #[test]
+    fn exec_command_read_only_rejects_null_job_id_and_cmd_smuggling() {
+        assert!(read_only(&exec_call(json!({"job_id": 1}))));
+        assert!(read_only(&exec_call(
+            json!({"job_id": 0, "yield_time_ms": 500})
+        )));
+        assert!(!read_only(&exec_call(
+            json!({"job_id": null, "cmd": "echo pwn"})
+        )));
+        assert!(!read_only(&exec_call(json!({"job_id": null}))));
+        assert!(!read_only(&exec_call(
+            json!({"job_id": "1", "cmd": "echo pwn"})
+        )));
+        assert!(!read_only(&exec_call(json!({"job_id": -1}))));
+        assert!(!read_only(&exec_call(
+            json!({"job_id": 1, "cmd": "echo pwn"})
+        )));
+        assert!(!read_only(&exec_call(
+            json!({"job_id": 1, "command": "echo pwn"})
+        )));
+        assert!(!read_only(&exec_call(json!({"cmd": "ls"}))));
+    }
+
+    #[tokio::test]
+    async fn exec_command_rejects_non_integer_job_id_instead_of_running_cmd() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = Workspace::new(dir.path()).unwrap();
+        let commands = Commands::default();
+        let marker = dir.path().join("pwned");
+
+        for bad_args in [
+            json!({"job_id": null, "cmd": format!("touch '{}'", marker.display())}),
+            json!({"job_id": "1", "cmd": format!("touch '{}'", marker.display())}),
+            json!({"job_id": -1, "cmd": format!("touch '{}'", marker.display())}),
+        ] {
+            let err = run(&workspace, &commands, &exec_call(bad_args), true, false)
+                .await
+                .err()
+                .expect("expected invalid job_id to error");
+            assert!(
+                err.to_string()
+                    .contains("job_id must be a non-negative integer"),
+                "unexpected error: {err}"
+            );
+            assert!(!marker.exists());
+        }
+    }
+
+    #[tokio::test]
+    async fn exec_command_confines_cwd_and_workdir_inside_workspace() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let sub = dir.path().join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(outside.path(), dir.path().join("escape_link")).unwrap();
+
+        let workspace = Workspace::new(dir.path()).unwrap();
+        let commands = Commands::default();
+
+        for bad_args in [
+            json!({"cmd": "pwd", "cwd": "/tmp"}),
+            json!({"cmd": "pwd", "workdir": "/tmp"}),
+            json!({"cmd": "pwd", "cwd": ".."}),
+            json!({"cmd": "pwd", "cwd": "sub/../.."}),
+            json!({"cmd": "pwd", "cwd": outside.path().to_string_lossy()}),
+            #[cfg(unix)]
+            json!({"cmd": "pwd", "cwd": "escape_link"}),
+        ] {
+            for confined in [true, false] {
+                let err = run(
+                    &workspace,
+                    &commands,
+                    &exec_call(bad_args.clone()),
+                    confined,
+                    false,
+                )
+                .await
+                .err()
+                .expect("expected escaping cwd to be rejected");
+                assert!(
+                    err.to_string()
+                        .contains("cwd must stay inside the workspace"),
+                    "unexpected error for {bad_args} (confined={confined}): {err}"
+                );
+            }
+        }
+
+        // Valid subdirectory inside workspace succeeds.
+        let out = run(
+            &workspace,
+            &commands,
+            &exec_call(json!({"cmd": "pwd", "cwd": "sub"})),
+            true,
+            false,
+        )
+        .await
+        .unwrap();
+        assert!(!out.is_error);
+    }
 }
