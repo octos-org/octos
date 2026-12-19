@@ -36,6 +36,8 @@ struct Chat {
     provider: Option<String>,
     #[arg(long)]
     base_url: Option<String>,
+    #[arg(long)]
+    api_key: Option<String>,
     #[arg(long, value_enum)]
     api_type: Option<ApiType>,
     #[arg(long)]
@@ -76,6 +78,22 @@ enum ApiType {
     Anthropic,
     #[value(alias = "google")]
     Gemini,
+    #[value(
+        name = "vertex",
+        alias = "vertex-ai",
+        alias = "vertex_ai",
+        alias = "vertexai",
+        alias = "vertex-gemini",
+        alias = "vertex_gemini"
+    )]
+    VertexGemini,
+    #[value(
+        name = "vertex-anthropic",
+        alias = "vertex_anthropic",
+        alias = "vertex-claude",
+        alias = "vertex_claude"
+    )]
+    VertexAnthropic,
     #[value(alias = "oasp-ws")]
     Oasp,
 }
@@ -102,6 +120,16 @@ impl ApiType {
                 Protocol::Gemini,
                 "https://generativelanguage.googleapis.com/v1beta",
                 &["GEMINI_API_KEY", "GOOGLE_API_KEY"],
+            ),
+            Self::VertexGemini => (
+                Protocol::VertexGemini,
+                "https://aiplatform.googleapis.com",
+                &["VERTEX_SA_JSON", "GOOGLE_APPLICATION_CREDENTIALS"],
+            ),
+            Self::VertexAnthropic => (
+                Protocol::VertexAnthropic,
+                "https://aiplatform.googleapis.com",
+                &["VERTEX_SA_JSON", "GOOGLE_APPLICATION_CREDENTIALS"],
             ),
             Self::Oasp => (
                 Protocol::Oasp,
@@ -303,18 +331,37 @@ async fn chat(args: Chat) -> Result<()> {
             Some("openai-responses" | "openai_responses" | "responses") => ApiType::OpenaiResponses,
             Some("anthropic" | "claude") => ApiType::Anthropic,
             Some("gemini" | "google") => ApiType::Gemini,
+            Some(
+                "vertex" | "vertex-ai" | "vertex_ai" | "vertexai" | "vertex-gemini"
+                | "vertex_gemini",
+            ) => ApiType::VertexGemini,
+            Some("vertex-anthropic" | "vertex_anthropic" | "vertex-claude" | "vertex_claude") => {
+                ApiType::VertexAnthropic
+            }
+            Some("oasp") => ApiType::Oasp,
             _ => ApiType::Openai,
         }
     });
     let (protocol, default_url, env_keys) = protocol.settings();
-    let key = std::env::var("OCTOS_API_KEY")
-        .ok()
-        .filter(|value| !value.is_empty())
+    let key = args
+        .api_key
+        .filter(|value| !value.trim().is_empty())
+        .or_else(|| {
+            std::env::var("OCTOS_API_KEY")
+                .ok()
+                .filter(|value| !value.is_empty())
+        })
         .or_else(|| {
             env_keys
                 .iter()
                 .find_map(|key| std::env::var(key).ok().filter(|value| !value.is_empty()))
         });
+    let key = match key {
+        Some(raw) if matches!(protocol, Protocol::VertexGemini | Protocol::VertexAnthropic) => {
+            Some(octos_llm::vertex::load_credential_json(&raw)?)
+        }
+        other => other,
+    };
     let provider = HttpProvider::new(
         protocol,
         args.base_url.as_deref().unwrap_or(default_url),
@@ -537,5 +584,41 @@ mod tests {
         );
         assert!(resolve_data_dir(None, None).is_err());
         assert!(resolve_data_dir(None, Some(PathBuf::new())).is_err());
+    }
+
+    #[test]
+    fn cli_parses_vertex_api_types_and_api_key() {
+        for (api_type, expected) in [
+            ("vertex", Protocol::VertexGemini),
+            ("vertex-ai", Protocol::VertexGemini),
+            ("vertexai", Protocol::VertexGemini),
+            ("vertex-gemini", Protocol::VertexGemini),
+            ("vertex-anthropic", Protocol::VertexAnthropic),
+            ("vertex-claude", Protocol::VertexAnthropic),
+        ] {
+            let cli = Cli::try_parse_from([
+                "octos",
+                "chat",
+                "--api-type",
+                api_type,
+                "--api-key",
+                "/tmp/sa.json",
+                "--model",
+                "gemini-2.5-pro",
+                "--message",
+                "hi",
+            ])
+            .unwrap();
+            let Command::Chat(chat) = cli.command;
+            let (proto, url, envs) = chat.api_type.unwrap().settings();
+            assert_eq!(proto, expected, "{api_type}");
+            assert_eq!(url, "https://aiplatform.googleapis.com", "{api_type}");
+            assert_eq!(
+                envs,
+                &["VERTEX_SA_JSON", "GOOGLE_APPLICATION_CREDENTIALS"],
+                "{api_type}"
+            );
+            assert_eq!(chat.api_key.as_deref(), Some("/tmp/sa.json"));
+        }
     }
 }

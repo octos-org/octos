@@ -16,8 +16,8 @@ use octos_ui_protocol::{McpTransport, ToolCallRecord, UserRole};
 use serde_json::Value;
 
 /// Base URLs of the v2 provider names that speak the OpenAI wire protocol.
-/// `openai`, `openai-responses`, `anthropic`, `gemini` and `oasp` need none: 3.0 knows their
-/// defaults.
+/// `openai`, `openai-responses`, `anthropic`, `gemini`, `vertex`,
+/// `vertex-anthropic` and `oasp` need none: 3.0 knows their defaults.
 const PROVIDER_URLS: &[(&str, &str)] = &[
     ("deepseek", "https://api.deepseek.com/v1"),
     ("groq", "https://api.groq.com/openai/v1"),
@@ -405,12 +405,23 @@ fn route(
         Some("openai-responses" | "openai_responses" | "responses") => "openai-responses",
         Some("anthropic") => "anthropic",
         Some("gemini" | "google") => "gemini",
+        Some(
+            "vertex" | "vertex-ai" | "vertex_ai" | "vertexai" | "vertex-gemini" | "vertex_gemini",
+        ) => "vertex",
+        Some("vertex-anthropic" | "vertex_anthropic" | "vertex-claude" | "vertex_claude") => {
+            "vertex-anthropic"
+        }
         Some("oasp") => "oasp",
         Some(_) => "openai",
         None => match name.as_str() {
             "openai-responses" | "openai_responses" | "responses" => "openai-responses",
             "anthropic" | "claude" => "anthropic",
             "gemini" | "google" => "gemini",
+            "vertex" | "vertex-ai" | "vertex_ai" | "vertexai" | "vertex-gemini"
+            | "vertex_gemini" => "vertex",
+            "vertex-anthropic" | "vertex_anthropic" | "vertex-claude" | "vertex_claude" => {
+                "vertex-anthropic"
+            }
             "oasp" => "oasp",
             _ => "openai",
         },
@@ -427,8 +438,18 @@ fn route(
                 | "claude"
                 | "gemini"
                 | "google"
+                | "vertex"
+                | "vertex-ai"
+                | "vertex_ai"
+                | "vertexai"
+                | "vertex-gemini"
+                | "vertex_gemini"
+                | "vertex-anthropic"
+                | "vertex_anthropic"
+                | "vertex-claude"
+                | "vertex_claude"
                 | "oasp"
-        ) || wire == "oasp" =>
+        ) || matches!(wire, "oasp" | "vertex" | "vertex-anthropic") =>
         {
             String::new()
         }
@@ -1652,5 +1673,52 @@ mod tests {
             );
             assert_eq!(route.config.base_url, "");
         }
+    }
+
+    #[test]
+    fn preserves_v2_vertex_and_vertex_anthropic_routes() {
+        let v2 = tempfile::tempdir().unwrap();
+        let target = tempfile::tempdir().unwrap();
+        write(
+            &v2.path().join("config.json"),
+            &json!({
+                "provider": "vertex",
+                "model": "gemini-2.5-pro",
+                "api_key_env": "VERTEX_SA_JSON",
+                "env_vars": {
+                    "VERTEX_SA_JSON": "{\"project_id\":\"p\",\"client_email\":\"a@b\",\"private_key\":\"k\"}"
+                },
+                "fallback_models": [
+                    {"provider": "vertex-ai", "model": "gemini-2.5-flash"},
+                    {
+                        "provider": "vertex-anthropic",
+                        "model": "claude-sonnet-4-5@20250929",
+                        "base_url": "https://us-east5-aiplatform.googleapis.com"
+                    }
+                ]
+            })
+            .to_string(),
+        );
+
+        run(target.path(), args(v2.path(), false)).unwrap();
+
+        let store = Store::open(target.path()).unwrap();
+        let r0 = store.get_llm_route("v2-config-0").unwrap().unwrap();
+        assert_eq!(r0.config.provider, "vertex");
+        assert_eq!(r0.config.base_url, "");
+        assert_eq!(r0.config.models, ["gemini-2.5-pro"]);
+        assert!(r0.api_key.as_deref().unwrap().contains("\"project_id\""));
+
+        let r1 = store.get_llm_route("v2-config-1").unwrap().unwrap();
+        assert_eq!(r1.config.provider, "vertex");
+        assert_eq!(r1.config.base_url, "");
+
+        let r2 = store.get_llm_route("v2-config-2").unwrap().unwrap();
+        assert_eq!(r2.config.provider, "vertex-anthropic");
+        assert_eq!(
+            r2.config.base_url,
+            "https://us-east5-aiplatform.googleapis.com"
+        );
+        assert_eq!(r2.config.models, ["claude-sonnet-4-5@20250929"]);
     }
 }

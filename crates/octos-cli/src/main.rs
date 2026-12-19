@@ -64,6 +64,22 @@ enum ApiType {
     Anthropic,
     #[value(alias = "google")]
     Gemini,
+    #[value(
+        name = "vertex",
+        alias = "vertex-ai",
+        alias = "vertex_ai",
+        alias = "vertexai",
+        alias = "vertex-gemini",
+        alias = "vertex_gemini"
+    )]
+    VertexGemini,
+    #[value(
+        name = "vertex-anthropic",
+        alias = "vertex_anthropic",
+        alias = "vertex-claude",
+        alias = "vertex_claude"
+    )]
+    VertexAnthropic,
     #[value(alias = "oasp-ws")]
     Oasp,
 }
@@ -91,6 +107,16 @@ impl ApiType {
                 "https://generativelanguage.googleapis.com/v1beta",
                 &["GEMINI_API_KEY", "GOOGLE_API_KEY"],
             ),
+            Self::VertexGemini => (
+                Protocol::VertexGemini,
+                "https://aiplatform.googleapis.com",
+                &["VERTEX_SA_JSON", "GOOGLE_APPLICATION_CREDENTIALS"],
+            ),
+            Self::VertexAnthropic => (
+                Protocol::VertexAnthropic,
+                "https://aiplatform.googleapis.com",
+                &["VERTEX_SA_JSON", "GOOGLE_APPLICATION_CREDENTIALS"],
+            ),
             Self::Oasp => (
                 Protocol::Oasp,
                 "ws://127.0.0.1:8000/v1/oasp/ws",
@@ -111,13 +137,16 @@ struct ChatArgs {
     /// Workspace root directory (default: current directory).
     #[arg(short, long, alias = "cwd")]
     workspace: Option<PathBuf>,
-    /// LLM provider name (openai | openai-responses | anthropic | gemini | openai_compatible).
+    /// LLM provider name (openai | openai-responses | anthropic | gemini | vertex | vertex-anthropic | openai_compatible).
     #[arg(long)]
     provider: Option<String>,
     /// Override provider base URL.
     #[arg(long)]
     base_url: Option<String>,
-    /// Wire API type (openai | openai-responses | anthropic | gemini | oasp).
+    /// Override API key or Vertex service-account JSON/path (prefer env vars in scripts).
+    #[arg(long)]
+    api_key: Option<String>,
+    /// Wire API type (openai | openai-responses | anthropic | gemini | vertex | vertex-anthropic | oasp).
     #[arg(long, value_enum)]
     api_type: Option<ApiType>,
     /// Override model name.
@@ -178,7 +207,7 @@ enum Commands {
         /// Profile display name.
         #[arg(long, default_value = "Local Owner")]
         name: String,
-        /// Optional LLM provider (openai | openai-responses | anthropic | gemini | openai_compatible).
+        /// Optional LLM provider (openai | openai-responses | anthropic | gemini | vertex | vertex-anthropic | openai_compatible).
         #[arg(long)]
         provider: Option<String>,
         /// Optional provider API base URL.
@@ -777,14 +806,19 @@ async fn run_chat(data_dir: PathBuf, args: ChatArgs) -> Result<()> {
         ApiType::Openai.settings()
     };
 
+    let override_provider = args.api_type.is_some() || args.provider.is_some();
     let base_url = args
         .base_url
         .clone()
         .or_else(|| {
-            stored_route
-                .as_ref()
-                .map(|r| r.config.base_url.clone())
-                .filter(|u| !u.trim().is_empty())
+            (!override_provider)
+                .then(|| {
+                    stored_route
+                        .as_ref()
+                        .map(|r| r.config.base_url.clone())
+                        .filter(|u| !u.trim().is_empty())
+                })
+                .flatten()
         })
         .unwrap_or_else(|| default_url.to_string());
 
@@ -810,21 +844,37 @@ async fn run_chat(data_dir: PathBuf, args: ChatArgs) -> Result<()> {
             eyre!("--model is required (or configure a default model via `octos init`)")
         })?;
 
-    let api_key = std::env::var("OCTOS_API_KEY")
-        .ok()
-        .filter(|v| !v.is_empty())
+    let api_key = args
+        .api_key
+        .clone()
+        .filter(|v| !v.trim().is_empty())
+        .or_else(|| {
+            std::env::var("OCTOS_API_KEY")
+                .ok()
+                .filter(|v| !v.is_empty())
+        })
         .or_else(|| {
             env_keys
                 .iter()
                 .find_map(|k| std::env::var(k).ok().filter(|v| !v.is_empty()))
         })
         .or_else(|| {
-            stored_route
-                .as_ref()
-                .and_then(|r| r.api_key.clone())
-                .filter(|v| !v.trim().is_empty())
+            (!override_provider)
+                .then(|| {
+                    stored_route
+                        .as_ref()
+                        .and_then(|r| r.api_key.clone())
+                        .filter(|v| !v.trim().is_empty())
+                })
+                .flatten()
         });
 
+    let api_key = match api_key {
+        Some(raw) if matches!(protocol, Protocol::VertexGemini | Protocol::VertexAnthropic) => {
+            Some(octos_llm::vertex::load_credential_json(&raw)?)
+        }
+        other => other,
+    };
     let primary_provider = HttpProvider::new(protocol, &base_url, api_key, model.clone())?;
     let raw_backups: Vec<(String, HttpProvider)> = fallback_routes
         .iter()
@@ -844,6 +894,16 @@ async fn run_chat(data_dir: PathBuf, args: ChatArgs) -> Result<()> {
                     fb_env_keys
                         .iter()
                         .find_map(|k| std::env::var(k).ok().filter(|v| !v.is_empty()))
+                        .and_then(|raw| {
+                            if matches!(
+                                fb_proto,
+                                Protocol::VertexGemini | Protocol::VertexAnthropic
+                            ) {
+                                octos_llm::vertex::load_credential_json(&raw).ok()
+                            } else {
+                                Some(raw)
+                            }
+                        })
                 });
             let p = HttpProvider::new(fb_proto, fb_url, fb_key, fb_model.clone()).ok()?;
             Some((format!("{}/{fb_model}", route.config.label), p))
@@ -1418,6 +1478,33 @@ mod tests {
         assert!(Cli::try_parse_from(["octos", "cron", "delete", "gol_1"]).is_ok());
         // Removed legacy commands must not parse
         assert!(Cli::try_parse_from(["octos", "gateway"]).is_err());
+
+        // Vertex AI CLI flags and aliases parse cleanly.
+        for api_type in [
+            "vertex",
+            "vertex-ai",
+            "vertexai",
+            "vertex-gemini",
+            "vertex-anthropic",
+            "vertex-claude",
+        ] {
+            assert!(
+                Cli::try_parse_from([
+                    "octos",
+                    "chat",
+                    "--api-type",
+                    api_type,
+                    "--api-key",
+                    "/tmp/sa.json",
+                    "--model",
+                    "gemini-2.5-pro",
+                    "--prompt",
+                    "hi",
+                ])
+                .is_ok(),
+                "failed to parse --api-type {api_type}"
+            );
+        }
     }
 
     #[test]
