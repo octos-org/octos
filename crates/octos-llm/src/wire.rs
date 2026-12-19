@@ -69,7 +69,7 @@ fn is_kimi_thinking_model(leaf: &str) -> bool {
 fn parse_claude_version(model: &str) -> Option<(&'static str, u32, u32)> {
     let leaf = model_leaf(model);
     let rest = leaf.strip_prefix("claude-")?;
-    let mut parts = rest.split('-');
+    let mut parts = rest.split(['-', '.']);
     let family = match parts.next()? {
         "fable" => return Some(("fable", 0, 0)),
         "mythos" => return Some(("mythos", 0, 0)),
@@ -1327,9 +1327,11 @@ mod tests {
             context_id: None,
         };
 
-        // Proxied Claude Opus 5.5 / 4.7 / Fable / Mythos use adaptive thinking and omit sampling.
+        // Proxied Claude Opus 5.5 / 4.7 / 4.6 (hyphen & dot notation) / Fable / Mythos use adaptive thinking and omit sampling.
         for model in [
             "anthropic/claude-opus-4-7",
+            "anthropic/claude-opus-4.7",
+            "anthropic/claude-opus-4.6",
             "claude-opus-5-5",
             "claude-sonnet-5",
             "claude-fable",
