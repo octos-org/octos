@@ -723,12 +723,20 @@ impl Link {
                         .ok()
                         .map(|result| str_field(result, "task_id"))
                         .filter(|task| !task.is_empty());
+                    let mut started_task = None;
                     match routes.starting.remove(&id) {
                         // A reply that does not name the task leaves the
-                        // name the caller gave.
-                        Some((known, events)) if reply.is_ok() => {
-                            if let Some(task) = named.map(str::to_string).or(known) {
-                                routes.tasks.insert(task, events);
+                        // name the caller gave (already registered in `routes.tasks`
+                        // ahead of the RPC so early replayed events are never dropped).
+                        Some((Some(known), _events)) => {
+                            if reply.is_err() {
+                                routes.tasks.remove(&known);
+                            }
+                        }
+                        Some((None, events)) if reply.is_ok() => {
+                            if let Some(task) = named {
+                                routes.tasks.insert(task.to_string(), events);
+                                started_task = Some(task.to_string());
                             }
                         }
                         Some(_) => {}
@@ -738,8 +746,14 @@ impl Link {
                             }
                         }
                     }
-                    if let Some(waiting) = routes.replies.remove(&id) {
-                        let _ = waiting.send(reply);
+                    if let Some(waiting) = routes.replies.remove(&id)
+                        && waiting.send(reply).is_err()
+                        && let Some(task) = started_task
+                    {
+                        // Caller dropped right as the task.submit reply arrived,
+                        // before `Running` could be constructed: cancel the orphan task.
+                        routes.tasks.remove(&task);
+                        orphan = Some(task);
                     }
                 }
             }
@@ -792,8 +806,12 @@ impl Link {
             fn drop(&mut self) {
                 let routes = &mut *self.link.routes.lock().unwrap();
                 routes.replies.remove(&self.id);
-                if routes.starting.remove(&self.id).is_some() && self.sent && !routes.closed {
-                    routes.abandoned.insert(self.id);
+                if let Some((known, _)) = routes.starting.remove(&self.id) {
+                    if let Some(task) = known {
+                        routes.tasks.remove(&task);
+                    } else if self.sent && !routes.closed {
+                        routes.abandoned.insert(self.id);
+                    }
                 }
             }
         }
@@ -806,8 +824,14 @@ impl Link {
                 return Err(gone());
             }
             routes.replies.insert(id, reply);
-            if let Some(events) = events {
-                routes.starting.insert(id, events);
+            if let Some((known, tx)) = events {
+                // For `task.attach`, register the known task_id immediately before sending
+                // so replayed `task/event` notifications arriving ahead of the RPC reply
+                // are delivered rather than dropped.
+                if let Some(ref task_id) = known {
+                    routes.tasks.insert(task_id.clone(), tx.clone());
+                }
+                routes.starting.insert(id, (known, tx));
             }
         }
         let mut waiting_entry = Waiting {
@@ -846,6 +870,7 @@ struct Held {
     /// this line is left alone.
     line: Vec<String>,
     system: String,
+    tools: Vec<crate::ToolSpec>,
     sent: Vec<Message>,
     last_used: u64,
 }
@@ -1025,6 +1050,7 @@ impl OaspProvider {
             if let Some(server) = entry.server.clone() {
                 let known = entry.sent.len();
                 if entry.system == request.system
+                    && entry.tools == request.tools
                     && request.messages.len() > known
                     && request.messages[..known] == entry.sent[..]
                 {
@@ -1070,9 +1096,21 @@ impl OaspProvider {
         if forwarded {
             return Err(self.redact_error(error));
         }
-        // Whatever the reason, the next try does not lean on that context.
-        // That is done here, before the error is returned, so that a caller
-        // who shortens the history and asks again cannot be given it.
+        // Transient overload/network errors and auth/group refusals do not mean the
+        // held server context is gone: preserve warm KV cache for the retry.
+        let settled = matches!(
+            error,
+            Error::Http {
+                status: 401 | 409,
+                ..
+            }
+        );
+        if error.is_retryable() || settled {
+            return Err(self.redact_error(error));
+        }
+        // For context overflow or server refusal of the continued context, clear the
+        // held continuation before returning or retrying whole so the next attempt
+        // does not lean on that context.
         if let Some(id) = &request.context_id
             && let Some(held) = self.held.lock().unwrap().get_mut(id)
         {
@@ -1083,17 +1121,7 @@ impl OaspProvider {
                 ..Held::default()
             };
         }
-        // Sent whole, a request too long for the model is as long as it was;
-        // and one the server will not take from this caller, or stopped with
-        // its group, is not about the context it was sent on.
-        let settled = matches!(
-            error,
-            Error::Http {
-                status: 401 | 409,
-                ..
-            }
-        );
-        if error.is_retryable() || error.context_overflow() || settled {
+        if error.context_overflow() {
             return Err(self.redact_error(error));
         }
         self.run(request, None, tx)
@@ -1166,7 +1194,23 @@ impl OaspProvider {
                     running.link = link.clone();
                     let known = Some((Some(task.clone()), events));
                     let reply = link.call("task.attach", position, known).await;
-                    reply.map_err(|error| (error, forwarded))?;
+                    reply.map_err(|error| {
+                        let mapped = match error {
+                            Error::Http {
+                                status: 404,
+                                message,
+                            } => {
+                                // Server lost the in-flight task across reconnect (-32011):
+                                // classify as retryable interruption so the caller can retry fresh.
+                                running.live = false;
+                                Error::Interrupted(format!(
+                                    "OASP task missing on attach: {message}"
+                                ))
+                            }
+                            other => other,
+                        };
+                        (mapped, forwarded)
+                    })?;
                     continue;
                 }
                 Ok(None) => {
@@ -1211,6 +1255,7 @@ impl OaspProvider {
                     held.line.push(server.clone());
                     held.server = Some(server);
                     held.system.clone_from(&request.system);
+                    held.tools.clone_from(&request.tools);
                     held.sent.clone_from(&request.messages);
                     held.sent.push(Message {
                         role: Role::Assistant,
@@ -1269,18 +1314,24 @@ impl OaspProvider {
         });
     }
 
-    /// Drop the contexts of a line. They are asked for together, so a
-    /// caller about to end does not leave the older ones waiting on the
-    /// reply for a newer one, and one the server will not drop does not
-    /// keep the others. The newest is sent first as far as that can be
-    /// arranged: nothing holds a server to taking them in that order. The
-    /// first refusal is what the caller is told.
+    /// Drop the contexts of a line strictly newest-to-oldest so each child is
+    /// removed before its parent (avoiding `"ctx has children"` rejections).
+    /// A refusal on one context does not stop dropping older ones; the first
+    /// refusal is returned to the caller.
     async fn drop_line(link: &Link, line: Vec<String>) -> Result<(), Error> {
-        let drops = line.into_iter().rev().map(|context| async move {
+        let mut first_error = None;
+        for context in line.into_iter().rev() {
             let params = json!({"ctx_id": context, "cascade": false});
-            link.call("ctx.drop", params, None).await.map(|_| ())
-        });
-        futures::future::join_all(drops).await.into_iter().collect()
+            if let Err(err) = link.call("ctx.drop", params, None).await
+                && first_error.is_none()
+            {
+                first_error = Some(err);
+            }
+        }
+        match first_error {
+            Some(err) => Err(err),
+            None => Ok(()),
+        }
     }
 
     /// The server context a caller's context stands for, once a reply has left one.
@@ -1314,6 +1365,7 @@ impl SessionControl for OaspProvider {
             if let Some(Held {
                 server: Some(server),
                 system,
+                tools,
                 sent,
                 ..
             }) = parent
@@ -1328,6 +1380,7 @@ impl SessionControl for OaspProvider {
                     server: Some(forked.clone()),
                     line: vec![forked],
                     system,
+                    tools,
                     sent,
                     last_used: 0,
                 };
@@ -2519,5 +2572,200 @@ mod tests {
         assert!(!connect_err.contains("conn-pw"), "{connect_err}");
         assert!(!connect_err.contains("conn-tok"), "{connect_err}");
         assert!(!connect_err.contains("bob"), "{connect_err}");
+    }
+
+    #[tokio::test]
+    async fn task_attach_captures_early_events_and_recovers_from_task_not_found() {
+        // 1. Server streams replayed task/event frames BEFORE replying to task.attach.
+        let (provider, _calls) = serve(|connection, call| match call["method"].as_str() {
+            Some("task.submit") => vec![
+                result(call, json!({"task_id": "t-early"})),
+                text("t-early", 1, "hel"),
+                Do::Close,
+            ],
+            Some("task.attach") => {
+                assert_eq!(connection, 1);
+                vec![
+                    text("t-early", 2, "lo"),
+                    completed("t-early", 3, "srv-early"),
+                    result(call, json!({"state": "completed"})),
+                ]
+            }
+            _ => vec![result(call, json!({"ok": true}))],
+        })
+        .await;
+        let events: Vec<_> = provider.stream(ask(None, &[(USER, "hi")])).collect().await;
+        let mut combined = String::new();
+        for ev in &events {
+            if let Ok(Event::TextDelta(t)) = ev {
+                combined.push_str(t);
+            }
+        }
+        assert_eq!(combined, "hello");
+        assert!(events.iter().any(|e| matches!(e, Ok(Event::Done { .. }))));
+
+        // 2. Server returns -32011 (TaskNotFound / 404) on task.attach -> retries fresh task.submit.
+        let submits = Arc::new(AtomicU64::new(0));
+        let submits_ref = submits.clone();
+        let (provider2, calls2) = serve(move |_, call| match call["method"].as_str() {
+            Some("task.submit") => {
+                let n = submits_ref.fetch_add(1, Ordering::Relaxed) + 1;
+                if n == 1 {
+                    vec![
+                        result(call, json!({"task_id": "t-lost"})),
+                        text("t-lost", 1, "stale"),
+                        Do::Close,
+                    ]
+                } else {
+                    vec![
+                        result(call, json!({"task_id": "t-fresh"})),
+                        text("t-fresh", 1, "recovered"),
+                        completed("t-fresh", 2, "srv-fresh"),
+                    ]
+                }
+            }
+            Some("task.attach") => vec![Do::Send(json!({
+                "jsonrpc": "2.0",
+                "id": call["id"],
+                "error": {"code": -32011, "message": "task not found"}
+            }))],
+            _ => vec![result(call, json!({"ok": true}))],
+        })
+        .await;
+        let events2: Vec<_> = provider2
+            .stream(ask(None, &[(USER, "retry")]))
+            .collect()
+            .await;
+        assert!(events2.iter().any(|e| matches!(e, Ok(Event::Reset))));
+        assert!(events2.iter().any(|e| matches!(
+            e,
+            Ok(Event::Done { blocks, .. }) if blocks.iter().any(|b| matches!(b, Block::Text { text } if text == "recovered"))
+        )));
+        assert_eq!(called(&calls2, "task.submit").len(), 2);
+    }
+
+    #[tokio::test]
+    async fn transient_overload_preserves_held_context_and_tools_change_invalidates_it() {
+        let overload_once = Arc::new(AtomicU64::new(0));
+        let overload_ref = overload_once.clone();
+        let answer = answering();
+        let (provider, calls) = serve(move |connection, call| {
+            if call["method"] == "task.submit"
+                && call["params"].get("ctx_id").is_some()
+                && overload_ref.fetch_add(1, Ordering::Relaxed) == 0
+            {
+                return vec![Do::Send(json!({
+                    "jsonrpc": "2.0",
+                    "id": call["id"],
+                    "error": {"code": -32021, "message": "server overloaded"}
+                }))];
+            }
+            answer(connection, call)
+        })
+        .await;
+
+        let control = provider.control().unwrap();
+        let ctx = control.create_context(None).await.unwrap();
+        let tool_a = crate::ToolSpec {
+            name: "read_file".into(),
+            description: "read".into(),
+            parameters: json!({"type": "object"}),
+        };
+        let tool_b = crate::ToolSpec {
+            name: "mcp__srv__search".into(),
+            description: "search".into(),
+            parameters: json!({"type": "object"}),
+        };
+
+        // Turn 1 with [tool_a] -> creates srv1.
+        let mut r1 = ask(Some(&ctx), &[(USER, "one")]);
+        r1.tools = vec![tool_a.clone()];
+        let _: Vec<_> = provider.stream(r1).collect().await;
+
+        // Turn 2 with same [tool_a] hits transient -32021 on first try -> retry MUST keep ctx_id="srv1".
+        let mut r2 = ask(
+            Some(&ctx),
+            &[(USER, "one"), (ASSISTANT, "ok"), (USER, "two")],
+        );
+        r2.tools = vec![tool_a.clone()];
+        let ev2: Vec<_> = provider.stream(r2).collect().await;
+        assert!(ev2.iter().any(|e| matches!(e, Ok(Event::Done { .. }))));
+
+        // Turn 3 adds tool_b -> tools changed, so MUST send whole request without ctx_id.
+        let mut r3 = ask(
+            Some(&ctx),
+            &[
+                (USER, "one"),
+                (ASSISTANT, "ok"),
+                (USER, "two"),
+                (ASSISTANT, "ok"),
+                (USER, "three"),
+            ],
+        );
+        r3.tools = vec![tool_a, tool_b];
+        let ev3: Vec<_> = provider.stream(r3).collect().await;
+        assert!(ev3.iter().any(|e| matches!(e, Ok(Event::Done { .. }))));
+
+        let submits = called(&calls, "task.submit");
+        assert_eq!(submits.len(), 4);
+        assert!(submits[0].1.get("ctx_id").is_none());
+        assert_eq!(submits[1].1["ctx_id"], "srv1"); // failed with -32021
+        assert_eq!(submits[2].1["ctx_id"], "srv1"); // retry preserved warm ctx_id
+        assert!(
+            submits[3].1.get("ctx_id").is_none(),
+            "changing request.tools must invalidate held context prefix"
+        );
+    }
+
+    #[tokio::test]
+    async fn drop_line_drops_children_before_parents_sequentially() {
+        let srv2_dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let srv2_flag = srv2_dropped.clone();
+        let answer = answering();
+        let (provider, calls) = serve(move |connection, call| {
+            if call["method"] == "ctx.drop" {
+                let id = call["params"]["ctx_id"].as_str().unwrap_or("");
+                if id == "srv2" {
+                    srv2_flag.store(true, Ordering::SeqCst);
+                    return vec![
+                        Do::Pause(Duration::from_millis(30)),
+                        result(call, json!({"ok": true})),
+                    ];
+                }
+                if id == "srv1" && !srv2_flag.load(Ordering::SeqCst) {
+                    return vec![Do::Send(json!({
+                        "jsonrpc": "2.0",
+                        "id": call["id"],
+                        "error": {"code": -32602, "message": "ctx has children"}
+                    }))];
+                }
+            }
+            answer(connection, call)
+        })
+        .await;
+
+        let control = provider.control().unwrap();
+        let ctx = control.create_context(None).await.unwrap();
+        let _: Vec<_> = provider
+            .stream(ask(Some(&ctx), &[(USER, "one")]))
+            .collect()
+            .await;
+        let _: Vec<_> = provider
+            .stream(ask(
+                Some(&ctx),
+                &[(USER, "one"), (ASSISTANT, "ok"), (USER, "two")],
+            ))
+            .collect()
+            .await;
+
+        control
+            .drop_context(&ctx)
+            .await
+            .expect("sequential child-first drop_line must not trigger ctx has children");
+        let drops: Vec<_> = called(&calls, "ctx.drop")
+            .into_iter()
+            .map(|(_, p)| p["ctx_id"].as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(drops, vec!["srv2", "srv1"]);
     }
 }
