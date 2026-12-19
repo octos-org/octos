@@ -4,9 +4,6 @@
 //! into `AppState::new`. A lightweight [`DefaultTurnBackend`] is bundled so the server and CLI
 //! run out-of-the-box (using any configured OpenAI-compatible route, or an offline echo fallback).
 
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-
 use async_trait::async_trait;
 use eyre::Result;
 use octos_store::LlmRouteSecret;
@@ -15,39 +12,34 @@ use octos_ui_protocol::{
     PendingUserQuestion, PermissionProfile, PlanStep, ToolCallRecord, ToolStatusItem, TurnUsage,
 };
 use serde_json::{Value, json};
-use tokio::sync::{Notify, mpsc};
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
 
 /// Cancellation handle returned when a turn starts.
 #[derive(Debug, Clone)]
 pub struct TurnHandle {
     pub turn_id: String,
-    cancelled: Arc<AtomicBool>,
-    notify: Arc<Notify>,
+    cancel: CancellationToken,
 }
 
 impl TurnHandle {
     pub fn new(turn_id: impl Into<String>) -> Self {
         Self {
             turn_id: turn_id.into(),
-            cancelled: Arc::new(AtomicBool::new(false)),
-            notify: Arc::new(Notify::new()),
+            cancel: CancellationToken::new(),
         }
     }
 
     pub fn cancel(&self) {
-        self.cancelled.store(true, Ordering::SeqCst);
-        self.notify.notify_waiters();
+        self.cancel.cancel();
     }
 
     pub fn is_cancelled(&self) -> bool {
-        self.cancelled.load(Ordering::SeqCst)
+        self.cancel.is_cancelled()
     }
 
     pub async fn cancelled(&self) {
-        if self.is_cancelled() {
-            return;
-        }
-        self.notify.notified().await;
+        self.cancel.cancelled().await;
     }
 }
 
@@ -431,5 +423,42 @@ impl TurnBackend for DefaultTurnBackend {
                 enabled: true,
             },
         ]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[tokio::test]
+    async fn turn_handle_cancel_before_cancelled_resolves_immediately() {
+        let handle = TurnHandle::new("trn_pre_cancel");
+        assert!(!handle.is_cancelled());
+        handle.cancel();
+        assert!(handle.is_cancelled());
+
+        tokio::time::timeout(Duration::from_millis(200), handle.cancelled())
+            .await
+            .expect("cancelled() must resolve immediately when cancel() was called first");
+    }
+
+    #[tokio::test]
+    async fn turn_handle_cancel_wakes_concurrent_waiters() {
+        let handle = TurnHandle::new("trn_concurrent");
+        let w1 = handle.clone();
+        let w2 = handle.clone();
+        let t1 = tokio::spawn(async move { w1.cancelled().await });
+        let t2 = tokio::spawn(async move { w2.cancelled().await });
+
+        tokio::task::yield_now().await;
+        handle.cancel();
+
+        tokio::time::timeout(Duration::from_millis(200), async {
+            t1.await.unwrap();
+            t2.await.unwrap();
+        })
+        .await
+        .expect("all waiters must observe cancellation without lost wakeups");
     }
 }
