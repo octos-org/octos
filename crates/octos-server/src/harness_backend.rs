@@ -242,16 +242,24 @@ impl HarnessTurnBackend {
         Ok(arc)
     }
 
-    /// The provider of this turn and, when it is one the session keeps,
-    /// where its failover warnings are to be sent.
-    fn resolve_provider(
-        &self,
-        req: &TurnRequest,
-    ) -> Result<(Arc<dyn LlmProvider>, Option<Warnings>)> {
+    /// The provider of this turn, where its failover warnings go (when the
+    /// session keeps it), and the resolved model name for limit lookup.
+    fn resolve_provider(&self, req: &TurnRequest) -> Result<ResolvedProvider> {
         if let Some(ref p) = self.provider_override {
-            return Ok((p.clone(), None));
+            let model = req
+                .model
+                .as_deref()
+                .map(str::trim)
+                .filter(|m| !m.is_empty())
+                .map(ToOwned::to_owned);
+            return Ok(ResolvedProvider {
+                provider: p.clone(),
+                warnings: None,
+                model,
+            });
         }
         let primary = resolve_route(req.llm_route.as_ref(), req.model.as_deref())?;
+        let resolved_model = primary.model.clone();
         let backups: Vec<Route> = req
             .fallback_routes
             .iter()
@@ -268,7 +276,11 @@ impl HarnessTurnBackend {
             .get(&req.session_id)
             .filter(|kept| kept.primary == primary && kept.backups == backups)
         {
-            return Ok((kept.provider.clone(), Some(kept.warnings.clone())));
+            return Ok(ResolvedProvider {
+                provider: kept.provider.clone(),
+                warnings: Some(kept.warnings.clone()),
+                model: Some(resolved_model),
+            });
         }
         let warnings = Warnings::default();
         let provider = build_provider(&primary, &backups, warnings.clone())?;
@@ -279,8 +291,18 @@ impl HarnessTurnBackend {
             warnings: warnings.clone(),
         };
         pool.insert(req.session_id.clone(), kept);
-        Ok((provider, Some(warnings)))
+        Ok(ResolvedProvider {
+            provider,
+            warnings: Some(warnings),
+            model: Some(resolved_model),
+        })
     }
+}
+
+struct ResolvedProvider {
+    provider: Arc<dyn LlmProvider>,
+    warnings: Option<Warnings>,
+    model: Option<String>,
 }
 
 fn build_provider(
@@ -472,6 +494,45 @@ fn resolve_env_key(env_keys: &[&str]) -> Option<String> {
                 .iter()
                 .find_map(|k| std::env::var(k).ok().filter(|v| !v.trim().is_empty()))
         })
+}
+
+/// Resolve per-turn `(context_window, max_output_tokens)` from `AgentConfig` defaults,
+/// compiled `model_catalog.json` limits, and optional `OCTOS_CONTEXT_WINDOW` /
+/// `OCTOS_MAX_OUTPUT_TOKENS` server overrides.
+fn resolve_turn_limits(
+    resolved_model: Option<&str>,
+    env_context_window: Option<&str>,
+    env_max_output_tokens: Option<&str>,
+) -> (usize, u32) {
+    let defaults = AgentConfig::default();
+    let (mut context_window, mut max_output_tokens) =
+        (defaults.context_window, defaults.model.max_output_tokens);
+    if let Some(limits) = resolved_model.and_then(octos_llm::model_limits) {
+        context_window = limits.context_window;
+        max_output_tokens = limits.default_max_output_tokens();
+    }
+    if let Some(raw) = env_context_window.map(str::trim).filter(|s| !s.is_empty()) {
+        match raw.parse::<usize>() {
+            Ok(v) if v > 0 => context_window = v,
+            _ => tracing::warn!(
+                value = raw,
+                "ignoring invalid OCTOS_CONTEXT_WINDOW; expected positive integer"
+            ),
+        }
+    }
+    if let Some(raw) = env_max_output_tokens
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        match raw.parse::<u32>() {
+            Ok(v) if v > 0 => max_output_tokens = v,
+            _ => tracing::warn!(
+                value = raw,
+                "ignoring invalid OCTOS_MAX_OUTPUT_TOKENS; expected positive integer"
+            ),
+        }
+    }
+    (context_window, max_output_tokens)
 }
 
 /// The history a session resumes with, from the messages stored for it.
@@ -892,7 +953,11 @@ impl TurnBackend for HarnessTurnBackend {
         tokio::spawn(async move {
             let _ = raw_tx.send(TurnEvent::Started);
 
-            let (provider, warnings) = match provider_res {
+            let ResolvedProvider {
+                provider,
+                warnings,
+                model: resolved_model,
+            } = match provider_res {
                 Ok(p) => p,
                 Err(err) => {
                     clear_active_cancel(&active_cancels, &req.session_id, &req.turn_id);
@@ -922,25 +987,13 @@ impl TurnBackend for HarnessTurnBackend {
             };
 
             let mut config = AgentConfig::default();
-            let resolved_model = req
-                .model
-                .as_deref()
-                .filter(|m| !m.trim().is_empty())
-                .map(ToOwned::to_owned)
-                .or_else(|| {
-                    req.llm_route
-                        .as_ref()
-                        .and_then(|r| r.config.models.first().cloned())
-                })
-                .or_else(|| {
-                    std::env::var("OCTOS_MODEL")
-                        .ok()
-                        .filter(|m| !m.trim().is_empty())
-                });
-            if let Some(limits) = resolved_model.as_deref().and_then(octos_llm::model_limits) {
-                config.context_window = limits.context_window;
-                config.model.max_output_tokens = limits.default_max_output_tokens();
-            }
+            let (context_window, max_output_tokens) = resolve_turn_limits(
+                resolved_model.as_deref(),
+                std::env::var("OCTOS_CONTEXT_WINDOW").ok().as_deref(),
+                std::env::var("OCTOS_MAX_OUTPUT_TOKENS").ok().as_deref(),
+            );
+            config.context_window = context_window;
+            config.model.max_output_tokens = max_output_tokens;
             config.model.effort = parse_effort(req.effort.as_deref());
             match req.permission_profile {
                 PermissionProfile::ReadOnly => {
@@ -1498,7 +1551,7 @@ mod tests {
             fallback_routes: Vec::new(),
             mcp_connectors: Vec::new(),
         };
-        let provider = |request: &TurnRequest| backend.resolve_provider(request).unwrap().0;
+        let provider = |request: &TurnRequest| backend.resolve_provider(request).unwrap().provider;
 
         let first = provider(&ask("a", "one"));
         // An `oasp` route is one whose provider has contexts to keep.
@@ -2436,5 +2489,44 @@ mod tests {
         assert!(!cached.contains_key(&alice_sess.session_id));
         assert!(cached.contains_key("ses_2"));
         assert!(cached.contains_key("ses_3"));
+    }
+
+    #[test]
+    fn turn_limits_respect_catalog_and_server_env_overrides() {
+        let defaults = AgentConfig::default();
+
+        // Cataloged models pick up their catalog limits (clamped at 16K output).
+        let (ctx, out) = resolve_turn_limits(Some("dashscope/qwen-long-latest"), None, None);
+        assert_eq!(ctx, 10_000_000);
+        assert_eq!(out, 8_192);
+        let (ctx, out) = resolve_turn_limits(Some("anthropic/claude-opus-4-6"), None, None);
+        assert_eq!(ctx, 1_000_000);
+        assert_eq!(out, 16_384);
+
+        // Uncataloged model falls back to AgentConfig defaults.
+        assert_eq!(
+            resolve_turn_limits(Some("custom-local-model"), None, None),
+            (defaults.context_window, defaults.model.max_output_tokens)
+        );
+
+        // Server env overrides cap paid models or match self-hosted deployment windows.
+        assert_eq!(
+            resolve_turn_limits(
+                Some("dashscope/qwen-long-latest"),
+                Some("131072"),
+                Some("8192")
+            ),
+            (131_072, 8_192)
+        );
+        assert_eq!(
+            resolve_turn_limits(Some("custom-local-model"), Some("32768"), Some("4096")),
+            (32_768, 4_096)
+        );
+
+        // Zero, blank, or unparseable overrides are ignored safely.
+        assert_eq!(
+            resolve_turn_limits(Some("claude-3-haiku-20240307"), Some("0"), Some("nope")),
+            (200_000, 4_096)
+        );
     }
 }
