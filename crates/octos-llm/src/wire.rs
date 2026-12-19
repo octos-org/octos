@@ -1,10 +1,119 @@
-use std::collections::BTreeMap;
+use std::{
+    collections::BTreeMap,
+    sync::atomic::{AtomicU64, Ordering},
+};
 
 use serde_json::{Value, json};
 
 use crate::{
     Block, Effort, Error, Event, Message, Protocol, Request, Role, StopReason, ToolCall, Usage,
 };
+
+/// Sentinel documented by Google for Gemini 3 tool-call history reconstructed
+/// without a server-issued thought signature (e.g. after session resume or
+/// cross-provider failover). Real signatures always take precedence.
+const SKIP_THOUGHT_SIGNATURE_VALIDATOR: &str = "skip_thought_signature_validator";
+
+static GEMINI_CALL_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn model_leaf(model: &str) -> String {
+    model
+        .strip_prefix("models/")
+        .unwrap_or(model)
+        .rsplit('/')
+        .next()
+        .unwrap_or(model)
+        .trim()
+        .to_ascii_lowercase()
+}
+
+fn is_openai_o_series(leaf: &str) -> bool {
+    leaf.starts_with("o1") || leaf.starts_with("o3") || leaf.starts_with("o4")
+}
+
+fn openai_uses_completion_tokens(model: &str, official: bool) -> bool {
+    if official {
+        return true;
+    }
+    let leaf = model_leaf(model);
+    is_openai_o_series(&leaf)
+        || leaf.starts_with("gpt-5")
+        || leaf.starts_with("gpt-6")
+        || leaf.starts_with("gpt-4.1")
+}
+
+fn openai_fixed_temperature(model: &str) -> bool {
+    let leaf = model_leaf(model);
+    is_openai_o_series(&leaf)
+        || leaf.starts_with("gpt-5")
+        || leaf.starts_with("gpt-6")
+        || leaf == "gpt-4.1-nano"
+        || leaf.contains("kimi-k2")
+        || leaf.contains("kimi-k3")
+        || leaf.contains("minimax-m4")
+        || leaf == "k3"
+        || leaf.starts_with("k3-")
+        || leaf.starts_with("k3.")
+        || leaf.starts_with("kimi-for-coding")
+}
+
+fn is_kimi_thinking_model(leaf: &str) -> bool {
+    leaf.contains("kimi-k2")
+        || leaf.contains("kimi-k3")
+        || leaf == "k3"
+        || leaf.starts_with("k3-")
+        || leaf.starts_with("k3.")
+        || leaf.starts_with("kimi-for-coding")
+}
+
+fn parse_claude_version(model: &str) -> Option<(&'static str, u32, u32)> {
+    let leaf = model_leaf(model);
+    let rest = leaf.strip_prefix("claude-")?;
+    let mut parts = rest.split('-');
+    let family = match parts.next()? {
+        "fable" => return Some(("fable", 0, 0)),
+        "mythos" => return Some(("mythos", 0, 0)),
+        "opus" => "opus",
+        "sonnet" => "sonnet",
+        "haiku" => "haiku",
+        _ => return None,
+    };
+    let version = |part: Option<&str>| {
+        part.filter(|p| p.len() <= 2)
+            .and_then(|p| p.parse::<u32>().ok())
+    };
+    let major = version(parts.next()).unwrap_or(0);
+    let minor = version(parts.next()).unwrap_or(0);
+    Some((family, major, minor))
+}
+
+fn anthropic_uses_adaptive_thinking(model: &str) -> bool {
+    let leaf = model_leaf(model);
+    if leaf.starts_with("minimax-m4") {
+        return true;
+    }
+    match parse_claude_version(model) {
+        Some(("fable" | "mythos", _, _)) => true,
+        Some(("opus" | "sonnet", major, minor)) => (major, minor) >= (4, 6),
+        _ => false,
+    }
+}
+
+fn anthropic_accepts_sampling(model: &str, official: bool, thinking_enabled: bool) -> bool {
+    let leaf = model_leaf(model);
+    if leaf.starts_with("claude-") {
+        if thinking_enabled {
+            return false;
+        }
+        return match parse_claude_version(model) {
+            Some(("fable" | "mythos", _, _)) => false,
+            Some(("opus", major, minor)) if (major, minor) >= (4, 7) => false,
+            Some(("sonnet" | "haiku", major, _)) if major >= 5 => false,
+            _ => true,
+        };
+    }
+    !official || !thinking_enabled
+}
 
 pub(crate) fn request(protocol: Protocol, model: &str, input: &Request, official: bool) -> Value {
     let options = &input.options;
@@ -15,29 +124,34 @@ pub(crate) fn request(protocol: Protocol, model: &str, input: &Request, official
     };
     match protocol {
         Protocol::OpenAi => {
+            let leaf = model_leaf(model);
+            let has_tools = !input.tools.is_empty();
             let mut messages = Vec::new();
             if !input.system.is_empty() {
                 messages.push(json!({"role":"system","content":input.system}));
             }
             for message in &input.messages {
-                openai_message(message, &mut messages);
+                openai_message(message, &leaf, official, has_tools, &mut messages);
             }
             let mut body = json!({"model":model,"stream":true,
                 "stream_options":{"include_usage":true},"messages":messages});
-            // Local Chat Completions adapters commonly accept max_tokens.
-            body[if official {
+            // Reasoning/new OpenAI families require max_completion_tokens even behind proxies;
+            // local Chat Completions adapters for other models accept max_tokens.
+            body[if openai_uses_completion_tokens(model, official) {
                 "max_completion_tokens"
             } else {
                 "max_tokens"
             }] = json!(max);
-            if let Some(temperature) = options.temperature {
-                body["temperature"] = json!(temperature);
-            }
-            if let Some(top_p) = options.top_p {
-                body["top_p"] = json!(top_p);
-            }
-            if !official && let Some(top_k) = options.top_k {
-                body["top_k"] = json!(top_k);
+            if !openai_fixed_temperature(model) {
+                if let Some(temperature) = options.temperature {
+                    body["temperature"] = json!(temperature);
+                }
+                if let Some(top_p) = options.top_p {
+                    body["top_p"] = json!(top_p);
+                }
+                if !official && let Some(top_k) = options.top_k {
+                    body["top_k"] = json!(top_k);
+                }
             }
             if let Some(effort) = options.effort {
                 body["reasoning_effort"] = json!(match effort {
@@ -46,12 +160,11 @@ pub(crate) fn request(protocol: Protocol, model: &str, input: &Request, official
                     Effort::Low => "low",
                     Effort::Medium => "medium",
                     Effort::High => "high",
-                    Effort::Max if official || model.to_ascii_lowercase().starts_with("qwen4") =>
-                        "xhigh",
+                    Effort::Max if official || leaf.starts_with("qwen4") => "xhigh",
                     Effort::Max => "max",
                 });
             }
-            if !input.tools.is_empty() {
+            if has_tools {
                 body["tools"] =
                     json!(input.tools.iter().map(|t| json!({
                     "type":"function","function":{"name":t.name,"description":t.description,
@@ -61,14 +174,22 @@ pub(crate) fn request(protocol: Protocol, model: &str, input: &Request, official
             body
         }
         Protocol::Anthropic => {
-            let mut messages: Vec<_> = input
-                .messages
-                .iter()
-                .filter_map(|m| {
-                    let content: Vec<_> = m.blocks.iter().filter_map(anthropic_block).collect();
-                    (!content.is_empty()).then(|| json!({"role":role(m.role),"content":content}))
-                })
-                .collect();
+            let mut messages: Vec<Value> = Vec::new();
+            for m in &input.messages {
+                let content: Vec<_> = m.blocks.iter().filter_map(anthropic_block).collect();
+                if content.is_empty() {
+                    continue;
+                }
+                let msg_role = role(m.role);
+                if let Some(last) = messages.last_mut()
+                    && last["role"].as_str() == Some(msg_role)
+                    && let Some(arr) = last["content"].as_array_mut()
+                {
+                    arr.extend(content);
+                } else {
+                    messages.push(json!({"role":msg_role,"content":content}));
+                }
+            }
             mark_last_anthropic_cache_breakpoint(&mut messages);
             let mut body =
                 json!({"model":model,"stream":true,"max_tokens":max,"messages":messages});
@@ -76,8 +197,11 @@ pub(crate) fn request(protocol: Protocol, model: &str, input: &Request, official
                 body["system"] = json!([{"type":"text","text":input.system,"cache_control":{"type":"ephemeral"}}]);
             }
             let thinking = options.effort.filter(|e| *e != Effort::Off);
-            let is_qwen4 = model.to_ascii_lowercase().starts_with("qwen4");
+            let is_qwen4 = model_leaf(model).starts_with("qwen4");
+            let adaptive = anthropic_uses_adaptive_thinking(model);
+            let mut thinking_enabled = false;
             if is_qwen4 && let Some(effort) = thinking {
+                thinking_enabled = true;
                 body["thinking"] = json!({"type":"adaptive"});
                 body["output_config"] = json!({"effort":match effort {
                     Effort::Low => "low",
@@ -85,21 +209,21 @@ pub(crate) fn request(protocol: Protocol, model: &str, input: &Request, official
                     Effort::Max => "xhigh",
                     Effort::Off => unreachable!(),
                 }});
-            } else if official
-                && (model.starts_with("claude-opus-4-6")
-                    || model.starts_with("claude-sonnet-4-6")
-                    || model.starts_with("claude-opus-4-7")
-                    || model.starts_with("claude-opus-4-8"))
-                && let Some(effort) = thinking
-            {
-                body["thinking"] = json!({"type":"adaptive"});
-                body["output_config"] = json!({"effort":match effort {
-                    Effort::Low => "low", Effort::Medium => "medium",
-                    Effort::High => "high", Effort::Max => "max", Effort::Off => unreachable!(),
-                }});
+            } else if adaptive {
+                // Adaptive models (Claude Opus/Sonnet 4.6+, 5+, Fable/Mythos, MiniMax M4):
+                // omit `thinking` when Off so Opus 5.5 (which rejects `disabled`) uses its default.
+                if let Some(effort) = thinking {
+                    thinking_enabled = true;
+                    body["thinking"] = json!({"type":"adaptive"});
+                    body["output_config"] = json!({"effort":match effort {
+                        Effort::Low => "low", Effort::Medium => "medium",
+                        Effort::High => "high", Effort::Max => "max", Effort::Off => unreachable!(),
+                    }});
+                }
             } else if let Some(effort) = thinking
                 && max >= 1536
             {
+                thinking_enabled = true;
                 let budget = match effort {
                     Effort::Low => 1024,
                     Effort::Medium => 2048,
@@ -112,8 +236,8 @@ pub(crate) fn request(protocol: Protocol, model: &str, input: &Request, official
             } else if options.effort.is_some() {
                 body["thinking"] = json!({"type":"disabled"});
             }
-            // Claude restricts sampling with thinking enabled; compatible endpoints define their own behavior.
-            if !official || thinking.is_none() {
+            // Claude 4.7+/5+ and thinking-enabled Claude reject sampling overrides even via proxies.
+            if anthropic_accepts_sampling(model, official, thinking_enabled) {
                 if let Some(temperature) = options.temperature {
                     body["temperature"] = json!(temperature);
                 }
@@ -133,7 +257,23 @@ pub(crate) fn request(protocol: Protocol, model: &str, input: &Request, official
             body
         }
         Protocol::Gemini => {
-            let contents: Vec<_> = input.messages.iter().filter_map(gemini_message).collect();
+            let leaf = model_leaf(model);
+            let is_gemini_3 = leaf.starts_with("gemini-3");
+            let current_turn_start = input.messages.iter().rposition(|m| {
+                m.role == Role::User
+                    && !m
+                        .blocks
+                        .iter()
+                        .all(|b| matches!(b, Block::ToolResult { .. }))
+            });
+            let mut contents: Vec<Value> = Vec::new();
+            for (idx, message) in input.messages.iter().enumerate() {
+                let synthesize_sig =
+                    is_gemini_3 && current_turn_start.is_some_and(|turn_start| idx > turn_start);
+                if let Some((msg_role, parts)) = gemini_message_parts(message, synthesize_sig) {
+                    push_or_merge_gemini(&mut contents, msg_role, parts);
+                }
+            }
             let mut generation = json!({"maxOutputTokens":max});
             if let Some(temperature) = options.temperature {
                 generation["temperature"] = json!(temperature);
@@ -145,8 +285,8 @@ pub(crate) fn request(protocol: Protocol, model: &str, input: &Request, official
                 generation["topK"] = json!(top_k);
             }
             if let Some(effort) = options.effort {
-                let flash = model.contains("flash");
-                generation["thinkingConfig"] = if model.starts_with("gemini-3") {
+                let flash = leaf.contains("flash");
+                generation["thinkingConfig"] = if is_gemini_3 {
                     json!({"includeThoughts":effort != Effort::Off, "thinkingLevel":match effort {
                         Effort::Off if flash => "minimal",
                         Effort::Off | Effort::Low => "low",
@@ -155,7 +295,7 @@ pub(crate) fn request(protocol: Protocol, model: &str, input: &Request, official
                     }})
                 } else {
                     json!({"includeThoughts":effort != Effort::Off, "thinkingBudget":match effort {
-                        Effort::Off if model.contains("pro") => 128,
+                        Effort::Off if leaf.contains("pro") => 128,
                         Effort::Off => 0,
                         Effort::Low => 1024, Effort::Medium => 2048,
                         Effort::High => 4096, Effort::Max => 8192,
@@ -184,7 +324,13 @@ fn role(role: Role) -> &'static str {
     }
 }
 
-fn openai_message(message: &Message, out: &mut Vec<Value>) {
+fn openai_message(
+    message: &Message,
+    model_leaf: &str,
+    official: bool,
+    has_tools: bool,
+    out: &mut Vec<Value>,
+) {
     let mut text = String::new();
     let mut images = Vec::new();
     let mut calls = Vec::new();
@@ -229,7 +375,21 @@ fn openai_message(message: &Message, out: &mut Vec<Value>) {
     let mut value = json!({"role":role(message.role),"content":content});
     if !calls.is_empty() {
         value["tool_calls"] = json!(calls);
-        if !reasoning.is_empty() {
+    }
+    if message.role == Role::Assistant && !official {
+        let is_deepseek = model_leaf.contains("deepseek");
+        let is_kimi = is_kimi_thinking_model(model_leaf);
+        if is_deepseek && has_tools {
+            // DeepSeek thinking mode requires `reasoning_content` on every assistant row
+            // of a tool-enabled request (empty string satisfies rows without thinking).
+            value["reasoning_content"] = json!(reasoning);
+        } else if is_kimi && (!calls.is_empty() || !reasoning.is_empty()) {
+            value["reasoning_content"] = json!(if reasoning.is_empty() {
+                "."
+            } else {
+                reasoning.as_str()
+            });
+        } else if !reasoning.is_empty() {
             value["reasoning_content"] = json!(reasoning);
         }
     }
@@ -292,9 +452,13 @@ fn anthropic_block(block: &Block) -> Option<Value> {
     })
 }
 
-fn gemini_message(message: &Message) -> Option<Value> {
+fn gemini_message_parts(
+    message: &Message,
+    synthesize_missing_thought_signature: bool,
+) -> Option<(&'static str, Vec<Value>)> {
     let mut parts = Vec::new();
     let mut images = Vec::new();
+    let mut saw_tool_call = false;
     for block in &message.blocks {
         match block {
             Block::Text { text } => parts.push(json!({"text":text})),
@@ -308,12 +472,16 @@ fn gemini_message(message: &Message) -> Option<Value> {
                 parts.push(json!({"text":text,"thought":true,"thoughtSignature":signature}));
             }
             Block::ToolCall(call) => {
+                let is_first_call = !saw_tool_call;
+                saw_tool_call = true;
                 let mut part = json!({"functionCall":{"name":call.name,"args":call.arguments}});
                 if !call.id.starts_with("gemini-") {
                     part["functionCall"]["id"] = json!(call.id);
                 }
                 if let Some(signature) = &call.signature {
                     part["thoughtSignature"] = json!(signature);
+                } else if synthesize_missing_thought_signature && is_first_call {
+                    part["thoughtSignature"] = json!(SKIP_THOUGHT_SIGNATURE_VALIDATOR);
                 }
                 parts.push(part);
             }
@@ -346,43 +514,118 @@ fn gemini_message(message: &Message) -> Option<Value> {
         }
     }
     parts.extend(images);
-    (!parts.is_empty()).then(|| {
-        json!({
-            "role":if message.role == Role::Assistant { "model" } else { "user" },
-            "parts":parts
-        })
-    })
+    (!parts.is_empty()).then_some((
+        if message.role == Role::Assistant {
+            "model"
+        } else {
+            "user"
+        },
+        parts,
+    ))
+}
+
+fn gemini_parts_compatible(existing: &[Value], incoming: &[Value]) -> bool {
+    let existing_has_resp = existing.iter().any(|p| p.get("functionResponse").is_some());
+    let incoming_has_resp = incoming.iter().any(|p| p.get("functionResponse").is_some());
+    let existing_has_text = existing
+        .iter()
+        .any(|p| p.get("text").is_some() || p.get("inlineData").is_some());
+    let incoming_has_text = incoming
+        .iter()
+        .any(|p| p.get("text").is_some() || p.get("inlineData").is_some());
+    !((existing_has_resp && incoming_has_text) || (existing_has_text && incoming_has_resp))
+}
+
+fn push_or_merge_gemini(contents: &mut Vec<Value>, msg_role: &str, parts: Vec<Value>) {
+    if let Some(last) = contents.last_mut()
+        && last["role"].as_str() == Some(msg_role)
+        && let Some(existing) = last["parts"].as_array_mut()
+        && gemini_parts_compatible(existing, &parts)
+    {
+        existing.extend(parts);
+        return;
+    }
+    contents.push(json!({"role": msg_role, "parts": parts}));
+}
+
+#[cfg(test)]
+fn gemini_message(message: &Message) -> Option<Value> {
+    gemini_message_parts(message, false)
+        .map(|(msg_role, parts)| json!({"role": msg_role, "parts": parts}))
 }
 
 #[derive(Default)]
 pub(crate) struct Decoder {
+    protocol: Option<Protocol>,
     blocks: BTreeMap<usize, Block>,
     arguments: BTreeMap<usize, String>,
     pub(crate) reason: Option<StopReason>,
     usage: Usage,
 }
 
+fn classify_stream_error(err: &Value) -> Error {
+    let message = err
+        .get("message")
+        .and_then(Value::as_str)
+        .unwrap_or("provider rejected stream")
+        .to_owned();
+    let kind = err["type"].as_str().unwrap_or_default();
+    let status_str = err["status"].as_str().unwrap_or_default();
+    let code_str = err["code"].as_str().unwrap_or_default();
+    let code_num = err["code"].as_u64();
+
+    if kind == "overloaded_error" {
+        return Error::Http {
+            status: 529,
+            message,
+        };
+    }
+    if matches!(kind, "rate_limit_error" | "rate_limit_exceeded")
+        || code_str == "rate_limit_exceeded"
+        || status_str == "RESOURCE_EXHAUSTED"
+        || code_num == Some(429)
+    {
+        return Error::Http {
+            status: 429,
+            message,
+        };
+    }
+    if status_str == "UNAVAILABLE" || code_num == Some(503) {
+        return Error::Http {
+            status: 503,
+            message,
+        };
+    }
+    if status_str == "DEADLINE_EXCEEDED" || code_num == Some(504) {
+        return Error::Http {
+            status: 504,
+            message,
+        };
+    }
+    if matches!(kind, "server_error" | "internal_error") || status_str == "INTERNAL" {
+        let status = code_num
+            .and_then(|c| u16::try_from(c).ok())
+            .filter(|c| (500..=599).contains(c))
+            .unwrap_or(500);
+        return Error::Http { status, message };
+    }
+    if kind == "api_error" {
+        return Error::Interrupted(message);
+    }
+    if let Some(status) = code_num
+        .and_then(|c| u16::try_from(c).ok())
+        .filter(|c| (400..=599).contains(c))
+    {
+        return Error::Http { status, message };
+    }
+    Error::Protocol(message)
+}
+
 impl Decoder {
     pub(crate) fn push(&mut self, protocol: Protocol, value: &Value) -> Result<Vec<Event>, Error> {
+        self.protocol = Some(protocol);
         if let Some(err) = value.get("error").filter(|e| !e.is_null()) {
-            let message = err
-                .get("message")
-                .and_then(Value::as_str)
-                .unwrap_or("provider rejected stream")
-                .to_owned();
-            let kind = err["type"].as_str().unwrap_or_default();
-            return Err(match kind {
-                "overloaded_error" => Error::Http {
-                    status: 529,
-                    message,
-                },
-                "rate_limit_error" => Error::Http {
-                    status: 429,
-                    message,
-                },
-                "api_error" => Error::Interrupted(message),
-                _ => Error::Protocol(message),
-            });
+            return Err(classify_stream_error(err));
         }
         let mut events = Vec::new();
         match protocol {
@@ -406,6 +649,11 @@ impl Decoder {
                         Ok(value) if value.is_object() => call.arguments = value,
                         _ => call.invalid_arguments = true,
                     }
+                } else if self.protocol == Some(Protocol::OpenAi) && reason == StopReason::MaxTokens
+                {
+                    // OpenAI always streams "{}" for valid zero-arg calls; empty raw args
+                    // on finish_reason="length" means the call was truncated before arguments.
+                    call.invalid_arguments = true;
                 }
                 call.invalid_arguments |= call.name.is_empty() || !call.arguments.is_object();
                 if call.id.is_empty() {
@@ -501,7 +749,12 @@ impl Decoder {
                     if !text(part, "id").is_empty() {
                         call.id = text(part, "id").into();
                     }
-                    call.name.push_str(text(&part["function"], "name"));
+                    let name_part = text(&part["function"], "name");
+                    if !name_part.is_empty()
+                        && (call.name.is_empty() || call.name != name_part || name_part.len() < 2)
+                    {
+                        call.name.push_str(name_part);
+                    }
                     self.arguments
                         .entry(index)
                         .or_default()
@@ -596,7 +849,11 @@ impl Decoder {
         if !usage.is_object() {
             return;
         }
-        if let Some(input) = usage["input_tokens"].as_u64() {
+        if let Some(input) = usage["input_tokens"].as_u64()
+            && (input > 0
+                || self.usage.input_tokens == 0
+                || usage.get("cache_creation_input_tokens").is_some())
+        {
             self.usage.input_tokens =
                 input.saturating_add(number(usage, "cache_creation_input_tokens"));
         }
@@ -630,34 +887,51 @@ impl Decoder {
                         Block::ToolCall(ToolCall {
                             id: call["id"]
                                 .as_str()
+                                .filter(|id| !id.is_empty())
                                 .map(str::to_owned)
-                                .unwrap_or_else(|| format!("gemini-{new_index}")),
+                                .unwrap_or_else(|| {
+                                    format!(
+                                        "gemini-{}",
+                                        GEMINI_CALL_SEQ.fetch_add(1, Ordering::Relaxed)
+                                    )
+                                }),
                             name: text(call, "name").into(),
                             arguments: call.get("args").cloned().unwrap_or_else(|| json!({})),
                             signature: part["thoughtSignature"].as_str().map(str::to_owned),
                             invalid_arguments: false,
                         }),
                     );
-                } else if let Some(delta) = part["text"].as_str() {
+                } else {
                     let thought = part["thought"].as_bool().unwrap_or_default();
-                    let signature = part["thoughtSignature"].as_str();
-                    let index = match self.blocks.last_key_value() {
-                        Some((&idx, Block::Text { .. })) if !thought => idx,
-                        Some((
-                            &idx,
-                            Block::Reasoning {
-                                signature: None, ..
-                            },
-                        )) if thought => idx,
-                        _ => new_index,
-                    };
-                    self.delta(index, delta, thought, events);
-                    if let Some(signature) = signature
-                        && let Some(Block::Reasoning {
-                            signature: stored, ..
-                        }) = self.blocks.get_mut(&index)
-                    {
-                        *stored = Some(signature.into());
+                    let signature = part["thoughtSignature"]
+                        .as_str()
+                        .filter(|sig| !sig.is_empty());
+                    if let Some(delta) = part["text"].as_str() {
+                        let index = match self.blocks.last_key_value() {
+                            Some((&idx, Block::Text { .. })) if !thought => idx,
+                            Some((
+                                &idx,
+                                Block::Reasoning {
+                                    signature: None, ..
+                                },
+                            )) if thought => idx,
+                            _ => new_index,
+                        };
+                        self.delta(index, delta, thought, events);
+                        if thought && signature.is_some() && !self.blocks.contains_key(&index) {
+                            self.blocks.insert(
+                                index,
+                                Block::Reasoning {
+                                    text: String::new(),
+                                    signature: None,
+                                },
+                            );
+                        }
+                        if let Some(sig) = signature {
+                            self.attach_gemini_signature(index, sig);
+                        }
+                    } else if let Some(sig) = signature {
+                        self.attach_gemini_signature(new_index, sig);
                     }
                 }
             }
@@ -667,6 +941,41 @@ impl Decoder {
         } else if v["promptFeedback"]["blockReason"].is_string() {
             self.reason = Some(StopReason::Refused);
         }
+    }
+
+    fn attach_gemini_signature(&mut self, preferred_index: usize, signature: &str) {
+        if let Some(Block::Reasoning {
+            signature: stored, ..
+        }) = self.blocks.get_mut(&preferred_index)
+        {
+            *stored = Some(signature.into());
+            return;
+        }
+        if let Some((
+            _,
+            Block::Reasoning {
+                signature: stored, ..
+            },
+        )) = self.blocks.iter_mut().rev().find(|(_, b)| {
+            matches!(
+                b,
+                Block::Reasoning {
+                    signature: None,
+                    ..
+                }
+            )
+        }) {
+            *stored = Some(signature.into());
+            return;
+        }
+        let next = self.blocks.len();
+        self.blocks.insert(
+            next,
+            Block::Reasoning {
+                text: String::new(),
+                signature: Some(signature.into()),
+            },
+        );
     }
 }
 
@@ -894,5 +1203,297 @@ mod tests {
                 .get("cache_control")
                 .is_none()
         );
+    }
+
+    #[test]
+    fn openai_request_respects_reasoning_model_quirks_and_reasoning_content() {
+        let req = Request {
+            system: "sys".into(),
+            messages: vec![
+                Message::text(Role::User, "hi"),
+                Message {
+                    role: Role::Assistant,
+                    blocks: vec![
+                        Block::Reasoning {
+                            text: "step 1".into(),
+                            signature: None,
+                        },
+                        Block::Text {
+                            text: "answer".into(),
+                        },
+                    ],
+                },
+                Message::text(Role::User, "next"),
+                Message {
+                    role: Role::Assistant,
+                    blocks: vec![Block::ToolCall(ToolCall {
+                        id: "c1".into(),
+                        name: "read_file".into(),
+                        arguments: json!({"path": "a.rs"}),
+                        signature: None,
+                        invalid_arguments: false,
+                    })],
+                },
+            ],
+            tools: vec![crate::ToolSpec {
+                name: "read_file".into(),
+                description: "read".into(),
+                parameters: json!({"type": "object"}),
+            }],
+            options: crate::Options {
+                max_output_tokens: 2048,
+                temperature: Some(0.5),
+                top_p: Some(0.9),
+                top_k: Some(40),
+                effort: Some(Effort::Medium),
+            },
+            context_id: None,
+        };
+
+        // Proxied gpt-5 / o3 still uses max_completion_tokens and omits temperature/top_p/top_k.
+        for model in ["o3-mini", "gpt-5.2", "gpt-6", "openai/o4-mini"] {
+            let body = request(Protocol::OpenAi, model, &req, false);
+            assert_eq!(body["max_completion_tokens"], 2048, "model={model}");
+            assert!(body.get("max_tokens").is_none(), "model={model}");
+            assert!(body.get("temperature").is_none(), "model={model}");
+            assert!(body.get("top_p").is_none(), "model={model}");
+            assert!(body.get("top_k").is_none(), "model={model}");
+        }
+
+        // DeepSeek with tools emits reasoning_content on EVERY assistant message ("" when absent).
+        let ds = request(Protocol::OpenAi, "deepseek-reasoner", &req, false);
+        assert_eq!(ds["messages"][2]["reasoning_content"], "step 1");
+        assert_eq!(ds["messages"][4]["reasoning_content"], "");
+
+        // Kimi K2/K3 omits sampling params and provides "." stub on reasoning-less tool call.
+        let kimi = request(Protocol::OpenAi, "kimi-k2.5", &req, false);
+        assert!(kimi.get("temperature").is_none());
+        assert!(kimi.get("top_p").is_none());
+        assert_eq!(kimi["messages"][2]["reasoning_content"], "step 1");
+        assert_eq!(kimi["messages"][4]["reasoning_content"], ".");
+
+        // Official OpenAI does not emit non-standard reasoning_content.
+        let official = request(Protocol::OpenAi, "gpt-5", &req, true);
+        assert!(official["messages"][2].get("reasoning_content").is_none());
+    }
+
+    #[test]
+    fn openai_decoder_marks_empty_length_truncated_tool_call_invalid_and_dedups_repeated_name() {
+        let mut decoder = Decoder::default();
+        for frame in [
+            json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","function":{"name":"write_file","arguments":""}}]}}]}),
+            json!({"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"name":"write_file","arguments":""}}]},"finish_reason":"length"}]}),
+        ] {
+            decoder.push(Protocol::OpenAi, &frame).unwrap();
+        }
+        let done = decoder.finish().unwrap();
+        assert!(matches!(
+            &done[0],
+            Event::ToolCall(tool) if tool.name == "write_file" && tool.invalid_arguments
+        ));
+        assert!(matches!(
+            &done[1],
+            Event::Done {
+                reason: StopReason::MaxTokens,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn anthropic_adaptive_sampling_and_same_role_merge() {
+        let req = Request {
+            system: "sys".into(),
+            messages: vec![
+                Message::text(Role::User, "first"),
+                // Unsigned reasoning-only assistant message gets dropped on Anthropic
+                Message {
+                    role: Role::Assistant,
+                    blocks: vec![Block::Reasoning {
+                        text: "unsigned".into(),
+                        signature: None,
+                    }],
+                },
+                Message::text(Role::User, "second"),
+            ],
+            tools: Vec::new(),
+            options: crate::Options {
+                max_output_tokens: 4096,
+                temperature: Some(0.4),
+                top_p: Some(0.9),
+                top_k: Some(10),
+                effort: Some(Effort::High),
+            },
+            context_id: None,
+        };
+
+        // Proxied Claude Opus 5.5 / 4.7 / Fable / Mythos use adaptive thinking and omit sampling.
+        for model in [
+            "anthropic/claude-opus-4-7",
+            "claude-opus-5-5",
+            "claude-sonnet-5",
+            "claude-fable",
+            "claude-mythos",
+        ] {
+            let body = request(Protocol::Anthropic, model, &req, false);
+            assert_eq!(body["thinking"], json!({"type": "adaptive"}), "{model}");
+            assert_eq!(body["output_config"], json!({"effort": "high"}), "{model}");
+            assert!(body.get("temperature").is_none(), "{model}");
+            assert!(body.get("top_p").is_none(), "{model}");
+            assert!(body.get("top_k").is_none(), "{model}");
+            // Adjacent user messages after dropping unsigned reasoning must be merged.
+            assert_eq!(body["messages"].as_array().unwrap().len(), 1);
+            assert_eq!(body["messages"][0]["content"].as_array().unwrap().len(), 2);
+        }
+
+        // Effort::Off on adaptive Claude Opus 5.5 omits `thinking` instead of sending `disabled`.
+        let mut off_req = req.clone();
+        off_req.options.effort = Some(Effort::Off);
+        let body = request(Protocol::Anthropic, "claude-opus-5-5", &off_req, true);
+        assert!(body.get("thinking").is_none());
+        assert!(body.get("temperature").is_none());
+    }
+
+    #[test]
+    fn gemini_3_sentinel_models_prefix_unique_ids_and_signature_capture() {
+        let req = Request {
+            system: "sys".into(),
+            messages: vec![
+                Message::text(Role::User, "u1"),
+                Message::text(Role::User, "u2"),
+                Message {
+                    role: Role::Assistant,
+                    blocks: vec![
+                        Block::ToolCall(ToolCall {
+                            id: "call_1".into(),
+                            name: "read_file".into(),
+                            arguments: json!({"path": "a"}),
+                            signature: None,
+                            invalid_arguments: false,
+                        }),
+                        Block::ToolCall(ToolCall {
+                            id: "call_2".into(),
+                            name: "read_file".into(),
+                            arguments: json!({"path": "b"}),
+                            signature: None,
+                            invalid_arguments: false,
+                        }),
+                    ],
+                },
+            ],
+            tools: Vec::new(),
+            options: crate::Options {
+                max_output_tokens: 4096,
+                effort: Some(Effort::Medium),
+                ..crate::Options::default()
+            },
+            context_id: None,
+        };
+
+        let body = request(
+            Protocol::Gemini,
+            "models/gemini-3-flash-preview",
+            &req,
+            true,
+        );
+        assert_eq!(
+            body["generationConfig"]["thinkingConfig"]["thinkingLevel"],
+            "medium"
+        );
+        // Adjacent user messages merged into one user content.
+        assert_eq!(body["contents"].as_array().unwrap().len(), 2);
+        assert_eq!(body["contents"][0]["parts"].as_array().unwrap().len(), 2);
+        // First functionCall gets sentinel; parallel sibling stays unsigned.
+        assert_eq!(
+            body["contents"][1]["parts"][0]["thoughtSignature"],
+            SKIP_THOUGHT_SIGNATURE_VALIDATOR
+        );
+        assert!(
+            body["contents"][1]["parts"][1]
+                .get("thoughtSignature")
+                .is_none()
+        );
+
+        // Thought signature on empty thought part or non-thought part is preserved, and IDs are unique.
+        let mut d1 = Decoder::default();
+        d1.push(
+            Protocol::Gemini,
+            &json!({"candidates":[{"content":{"parts":[
+                {"text":"thinking","thought":true},
+                {"text":"","thought":true,"thoughtSignature":"sig-empty"},
+                {"functionCall":{"name":"read_file","args":{}}}
+            ]},"finishReason":"STOP"}]}),
+        )
+        .unwrap();
+        let ev1 = d1.finish().unwrap();
+
+        let mut d2 = Decoder::default();
+        d2.push(
+            Protocol::Gemini,
+            &json!({"candidates":[{"content":{"parts":[
+                {"text":"answer","thoughtSignature":"sig-on-text"},
+                {"functionCall":{"name":"read_file","args":{}}}
+            ]},"finishReason":"STOP"}]}),
+        )
+        .unwrap();
+        let ev2 = d2.finish().unwrap();
+
+        let id1 = match &ev1[0] {
+            Event::ToolCall(c) => c.id.clone(),
+            _ => panic!("expected tool call"),
+        };
+        let id2 = match &ev2[0] {
+            Event::ToolCall(c) => c.id.clone(),
+            _ => panic!("expected tool call"),
+        };
+        assert_ne!(
+            id1, id2,
+            "Gemini fallback tool-call IDs must be unique across turns"
+        );
+        let Event::Done { blocks: b1, .. } = &ev1[1] else {
+            panic!()
+        };
+        assert!(b1.iter().any(|b| matches!(
+            b,
+            Block::Reasoning { signature: Some(s), .. } if s == "sig-empty"
+        )));
+        let Event::Done { blocks: b2, .. } = &ev2[1] else {
+            panic!()
+        };
+        assert!(b2.iter().any(|b| matches!(
+            b,
+            Block::Reasoning { signature: Some(s), .. } if s == "sig-on-text"
+        )));
+    }
+
+    #[test]
+    fn midstream_sse_errors_classify_gemini_and_openai_as_retryable_http() {
+        let mut dec = Decoder::default();
+        let err = dec
+            .push(
+                Protocol::Gemini,
+                &json!({"error":{"code":429,"message":"quota","status":"RESOURCE_EXHAUSTED"}}),
+            )
+            .unwrap_err();
+        assert!(matches!(err, Error::Http { status: 429, .. }));
+        assert!(err.is_retryable());
+
+        let err = dec
+            .push(
+                Protocol::Gemini,
+                &json!({"error":{"code":503,"message":"overloaded","status":"UNAVAILABLE"}}),
+            )
+            .unwrap_err();
+        assert!(matches!(err, Error::Http { status: 503, .. }));
+        assert!(err.is_retryable());
+
+        let err = dec
+            .push(
+                Protocol::OpenAi,
+                &json!({"error":{"type":"server_error","message":"internal"}}),
+            )
+            .unwrap_err();
+        assert!(matches!(err, Error::Http { status: 500, .. }));
+        assert!(err.is_retryable());
     }
 }
