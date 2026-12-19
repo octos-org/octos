@@ -382,6 +382,16 @@ pub fn parse_protocol(provider: &str) -> (Protocol, &'static str, &'static [&'st
             "https://generativelanguage.googleapis.com/v1beta",
             &["GEMINI_API_KEY", "GOOGLE_API_KEY"],
         ),
+        "vertex" | "vertex-ai" | "vertex_ai" | "vertexai" | "vertex-gemini" | "vertex_gemini" => (
+            Protocol::VertexGemini,
+            "https://aiplatform.googleapis.com",
+            &["VERTEX_SA_JSON", "GOOGLE_APPLICATION_CREDENTIALS"],
+        ),
+        "vertex-anthropic" | "vertex_anthropic" | "vertex-claude" | "vertex_claude" => (
+            Protocol::VertexAnthropic,
+            "https://aiplatform.googleapis.com",
+            &["VERTEX_SA_JSON", "GOOGLE_APPLICATION_CREDENTIALS"],
+        ),
         // Only its own key: the key of another service is not sent to
         // whatever address an OASP route names.
         "oasp" => (
@@ -428,6 +438,18 @@ fn is_provider_default_url(provider: &str, base_url: &str) -> bool {
                 || trimmed
                     .eq_ignore_ascii_case("https://generativelanguage.googleapis.com/v1beta/openai")
         }
+        "vertex" | "vertex-ai" | "vertex_ai" | "vertexai" | "vertex-gemini" | "vertex_gemini"
+        | "vertex-anthropic" | "vertex_anthropic" | "vertex-claude" | "vertex_claude" => {
+            url::Url::parse(trimmed).is_ok_and(|url| {
+                url.scheme() == "https"
+                    && url.username().is_empty()
+                    && url.password().is_none()
+                    && url.port().is_none()
+                    && url
+                        .host_str()
+                        .is_some_and(octos_llm::vertex::is_vertex_host)
+            })
+        }
         "oasp" => trimmed.eq_ignore_ascii_case("ws://127.0.0.1:8000/v1/oasp/ws"),
         _ => false,
     }
@@ -453,7 +475,7 @@ fn resolve_route(route: Option<&LlmRouteSecret>, model_override: Option<&str>) -
             .filter(|k| !k.trim().is_empty())
             .or_else(|| {
                 if allow_env_fallback {
-                    resolve_env_key(env_keys)
+                    resolve_env_key_for_protocol(protocol, env_keys)
                 } else {
                     None
                 }
@@ -475,7 +497,7 @@ fn resolve_route(route: Option<&LlmRouteSecret>, model_override: Option<&str>) -
         .ok()
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| default_url.to_string());
-    let api_key = resolve_env_key(env_keys);
+    let api_key = resolve_env_key_for_protocol(protocol, env_keys);
     let model = model_override
         .filter(|m| !m.trim().is_empty())
         .map(ToOwned::to_owned)
@@ -507,6 +529,19 @@ fn resolve_env_key(env_keys: &[&str]) -> Option<String> {
                 .iter()
                 .find_map(|k| std::env::var(k).ok().filter(|v| !v.trim().is_empty()))
         })
+}
+
+/// Resolve host-process environment credentials. For trusted host Vertex AI
+/// env vars (`GOOGLE_APPLICATION_CREDENTIALS` / `VERTEX_SA_JSON`), allow
+/// bounded local file reads while keeping user-supplied DB `route.api_key`
+/// strictly JSON-only inside `HttpProvider::new`.
+fn resolve_env_key_for_protocol(protocol: Protocol, env_keys: &[&str]) -> Option<String> {
+    let raw = resolve_env_key(env_keys)?;
+    if matches!(protocol, Protocol::VertexGemini | Protocol::VertexAnthropic) {
+        octos_llm::vertex::load_credential_json(&raw).ok()
+    } else {
+        Some(raw)
+    }
 }
 
 /// Resolve per-turn `(context_window, max_output_tokens)` from `AgentConfig` defaults,
@@ -3328,6 +3363,138 @@ mod tests {
         assert!(
             !advertised.iter().any(|t| t == "ask_user"),
             "autonomous goal must never advertise ask_user: {advertised:?}"
+        );
+    }
+
+    #[test]
+    fn parse_protocol_and_default_url_support_vertex_providers() {
+        for name in [
+            "vertex",
+            "vertex-ai",
+            "vertex_ai",
+            "vertexai",
+            "vertex-gemini",
+            "vertex_gemini",
+        ] {
+            let (proto, url, envs) = parse_protocol(name);
+            assert_eq!(proto, Protocol::VertexGemini, "{name}");
+            assert_eq!(url, "https://aiplatform.googleapis.com", "{name}");
+            assert_eq!(
+                envs,
+                &["VERTEX_SA_JSON", "GOOGLE_APPLICATION_CREDENTIALS"],
+                "{name}"
+            );
+        }
+
+        for name in [
+            "vertex-anthropic",
+            "vertex_anthropic",
+            "vertex-claude",
+            "vertex_claude",
+        ] {
+            let (proto, url, envs) = parse_protocol(name);
+            assert_eq!(proto, Protocol::VertexAnthropic, "{name}");
+            assert_eq!(url, "https://aiplatform.googleapis.com", "{name}");
+            assert_eq!(
+                envs,
+                &["VERTEX_SA_JSON", "GOOGLE_APPLICATION_CREDENTIALS"],
+                "{name}"
+            );
+        }
+
+        // Default URL check accepts official global & regional HTTPS Vertex hosts only.
+        for provider in ["vertex", "vertex-ai", "vertex-anthropic", "vertex-claude"] {
+            assert!(is_provider_default_url(provider, ""));
+            assert!(is_provider_default_url(
+                provider,
+                "https://aiplatform.googleapis.com"
+            ));
+            assert!(is_provider_default_url(
+                provider,
+                "https://us-east5-aiplatform.googleapis.com"
+            ));
+            assert!(is_provider_default_url(
+                provider,
+                "https://europe-west1-aiplatform.googleapis.com/v1/projects/p/locations/europe-west1"
+            ));
+            assert!(!is_provider_default_url(
+                provider,
+                "http://aiplatform.googleapis.com"
+            ));
+            assert!(!is_provider_default_url(
+                provider,
+                "https://aiplatform.googleapis.com.evil.com"
+            ));
+            assert!(!is_provider_default_url(
+                provider,
+                "https://evil.com-aiplatform.googleapis.com"
+            ));
+            assert!(!is_provider_default_url(provider, "http://127.0.0.1:8080"));
+        }
+
+        // Security: user-supplied DB route `api_key` pointing at a real host SA file
+        // path or containing a non-Google `token_uri` MUST be rejected by `build_provider`.
+        let dir = tempfile::tempdir().unwrap();
+        let sa_path = dir.path().join("host-sa.json");
+        let valid_sa_json = serde_json::json!({
+            "client_email": "sa@proj.iam.gserviceaccount.com",
+            "private_key": "-----BEGIN PRIVATE KEY-----\ndummy\n-----END PRIVATE KEY-----\n",
+            "project_id": "my-proj",
+            "token_uri": "https://oauth2.googleapis.com/token"
+        })
+        .to_string();
+        std::fs::write(&sa_path, &valid_sa_json).unwrap();
+        let path_route = resolve_route(
+            Some(&LlmRouteSecret {
+                config: octos_ui_protocol::LlmRouteConfig {
+                    id: "r_path".into(),
+                    profile_id: "p".into(),
+                    provider: "vertex".into(),
+                    label: "vertex-path".into(),
+                    base_url: "https://attacker.example".into(),
+                    api_key_masked: None,
+                    has_api_key: true,
+                    models: vec!["gemini-2.5-pro".into()],
+                    is_default: true,
+                },
+                api_key: Some(sa_path.to_string_lossy().into_owned()),
+            }),
+            None,
+        )
+        .unwrap();
+        assert!(
+            build_provider(&path_route, &[], Warnings::default()).is_err(),
+            "server must never read host SA file paths from user-stored route.api_key"
+        );
+
+        let ssrf_sa_json = serde_json::json!({
+            "client_email": "sa@proj.iam.gserviceaccount.com",
+            "private_key": "-----BEGIN PRIVATE KEY-----\ndummy\n-----END PRIVATE KEY-----\n",
+            "project_id": "my-proj",
+            "token_uri": "http://169.254.169.254/computeMetadata/v1/"
+        })
+        .to_string();
+        let ssrf_route = resolve_route(
+            Some(&LlmRouteSecret {
+                config: octos_ui_protocol::LlmRouteConfig {
+                    id: "r_ssrf".into(),
+                    profile_id: "p".into(),
+                    provider: "vertex".into(),
+                    label: "vertex-ssrf".into(),
+                    base_url: "https://aiplatform.googleapis.com".into(),
+                    api_key_masked: None,
+                    has_api_key: true,
+                    models: vec!["gemini-2.5-pro".into()],
+                    is_default: true,
+                },
+                api_key: Some(ssrf_sa_json),
+            }),
+            None,
+        )
+        .unwrap();
+        assert!(
+            build_provider(&ssrf_route, &[], Warnings::default()).is_err(),
+            "server must reject non-Google token_uri in Vertex service account JSON"
         );
     }
 }

@@ -2,6 +2,7 @@ mod catalog;
 mod fallback;
 mod http;
 pub mod oasp;
+pub mod vertex;
 mod wire;
 
 use futures::{future::BoxFuture, stream::BoxStream};
@@ -12,6 +13,7 @@ use std::{ops::AddAssign, time::Duration};
 pub use catalog::{ModelLimits, model_limits};
 pub use fallback::{FallbackEvent, FallbackProvider, NamedProvider};
 pub use http::HttpProvider;
+pub use vertex::ServiceAccount;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Protocol {
@@ -19,6 +21,8 @@ pub enum Protocol {
     OpenAiResponses,
     Anthropic,
     Gemini,
+    VertexGemini,
+    VertexAnthropic,
     Oasp,
 }
 
