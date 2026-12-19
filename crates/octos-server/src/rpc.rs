@@ -1,6 +1,6 @@
 //! Flat JSON-RPC 2.0 method dispatcher aligned with the `v3-slim` minimal API surface.
 
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -8,7 +8,7 @@ use octos_store::TeamError;
 use octos_ui_protocol::{
     ApprovalRespondParams, CapabilitiesListResult, CapabilitiesPayload, DiffPreviewGetParams,
     DiffWorkspaceGetParams, LlmProviderCatalogItem, LoginLinkResponse, McpConnectorCreateParams,
-    McpConnectorIdParams, McpConnectorSetEnabledParams, McpConnectorUpdateParams,
+    McpConnectorIdParams, McpConnectorSetEnabledParams, McpConnectorUpdateParams, McpTransport,
     PermissionProfile, PermissionProfileSetParams, ProfileLlmDeleteParams, ProfileLlmSelectParams,
     ProfileLlmTestParams, ProfileLlmTestResult, ProfileLlmUpsertParams, ProfileLocalCreateParams,
     RpcError, ServerInstanceResult, SessionAppendMessageParams, SessionFilesListParams,
@@ -22,7 +22,7 @@ use octos_ui_protocol::{
     TeamSeat, TeamTokenParams, TeamWorkspaceCreateParams, TeamWorkspaceFilesListParams,
     ToolStatusItem, TurnInterruptParams, TurnStartParams, TurnStartResult,
     UI_PROTOCOL_SCHEMA_VERSION, UI_PROTOCOL_V1, UsageSummaryParams, UserQuestionRespondParams,
-    WorkspaceCreateParams, WorkspaceListParams, events, features, methods,
+    UserRole, WorkspaceCreateParams, WorkspaceListParams, events, features, methods,
 };
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -40,7 +40,10 @@ use crate::goal::{
     handle_goal_create, handle_goal_delete, handle_goal_get, handle_goal_list, handle_goal_run_now,
     handle_goal_update,
 };
-use crate::mcp::{install_skill, list_local_skills, remove_skill};
+use crate::mcp::{
+    allow_private_urls, build_safe_http_client, install_skill, list_local_skills,
+    redact_connector_secrets, remove_skill, validate_http_url_static,
+};
 
 fn parse_params<T: DeserializeOwned>(params: Value) -> Result<T, RpcError> {
     serde_json::from_value(params).map_err(|e| RpcError::invalid_params(e.to_string()))
@@ -65,16 +68,16 @@ fn map_store_err(err: eyre::Report) -> RpcError {
     RpcError::internal(err.to_string())
 }
 
-/// Check whether `identity` may read `session` (owner, admin, or team workspace member).
+/// Check whether `identity` may read `session` (owner, admin, or active team workspace member).
 pub fn authorize_session_read(
     state: &AppState,
     identity: &AuthIdentity,
     session: &SessionSummary,
 ) -> Result<(), RpcError> {
-    if identity.is_admin() || session.owner_user_id == identity.user.id {
-        return Ok(());
-    }
     if let Some(tws_id) = session.team_workspace_id.as_deref() {
+        if identity.is_admin() {
+            return Ok(());
+        }
         let grant = state
             .store
             .effective_grant_for_user(identity.team_actor(), tws_id)
@@ -82,6 +85,10 @@ pub fn authorize_session_read(
         if grant.is_some() {
             return Ok(());
         }
+        return Err(RpcError::permission_denied("no access to team workspace"));
+    }
+    if identity.is_admin() || session.owner_user_id == identity.user.id {
+        return Ok(());
     }
     Err(RpcError::permission_denied("access to session denied"))
 }
@@ -221,6 +228,7 @@ pub async fn dispatch(
                 })
                 .unwrap_or(json!({})));
             }
+            let profile_id = resolve_scoped_profile_id(identity, p.profile_id.as_deref())?;
             let (workspace_root, team_ws_id) = if let Some(tws_id) =
                 p.team_workspace_id.as_deref().filter(|s| !s.is_empty())
             {
@@ -233,7 +241,7 @@ pub async fn dispatch(
                     grant.workspace_root.to_string_lossy().to_string(),
                     Some(tws_id.to_string()),
                 )
-            } else {
+            } else if state.config.solo_mode || identity.is_admin() {
                 let ws = p
                     .workspace_root
                     .filter(|s| !s.trim().is_empty())
@@ -241,18 +249,21 @@ pub async fn dispatch(
                         state.config.default_workspace.to_string_lossy().to_string()
                     });
                 (ws, None)
+            } else {
+                resolve_non_admin_workspace_root(
+                    state,
+                    identity,
+                    p.workspace_root.as_deref(),
+                    true,
+                )?
             };
 
-            let profile_id = p
-                .profile_id
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or_else(|| identity.user.id.clone());
             let (session, created) = state
                 .store
                 .open_or_create_session(
                     p.session_id.as_deref(),
                     &identity.user.id,
-                    &profile_id,
+                    profile_id,
                     &workspace_root,
                     team_ws_id.as_deref(),
                     p.title.as_deref(),
@@ -277,7 +288,7 @@ pub async fn dispatch(
             } else {
                 Some(identity.user.id.as_str())
             };
-            let sessions = state
+            let sessions: Vec<SessionSummary> = state
                 .store
                 .list_sessions(
                     owner_filter,
@@ -286,7 +297,10 @@ pub async fn dispatch(
                     p.limit.unwrap_or(50),
                     p.offset.unwrap_or(0),
                 )
-                .map_err(map_store_err)?;
+                .map_err(map_store_err)?
+                .into_iter()
+                .filter(|s| authorize_session_read(state, identity, s).is_ok())
+                .collect();
             Ok(serde_json::to_value(SessionListResult { sessions }).unwrap_or(json!({})))
         }
         methods::SESSION_HYDRATE => {
@@ -352,16 +366,55 @@ pub async fn dispatch(
         }
         methods::SESSION_FORK => {
             let p: SessionForkParams = parse_params(params)?;
-            let _ = load_session_for_read(state, identity, &p.session_id)?;
-            let forked = state
+            let src = load_session_for_read(state, identity, &p.session_id)?;
+            let fork_title = p
+                .title
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+                .unwrap_or_else(|| format!("{} (fork)", src.title));
+            let caller_profile_id = resolve_scoped_profile_id(identity, None)?;
+            let (forked, _) = state
                 .store
-                .fork_session(
-                    &p.session_id,
+                .open_or_create_session(
+                    None,
                     &identity.user.id,
-                    p.up_to_seq,
-                    p.title.as_deref(),
+                    caller_profile_id,
+                    &src.workspace_root,
+                    src.team_workspace_id.as_deref(),
+                    Some(&fork_title),
                 )
                 .map_err(map_store_err)?;
+            let msgs = state
+                .store
+                .list_messages_after(&p.session_id, 0)
+                .map_err(map_store_err)?;
+            for msg in msgs {
+                if let Some(max_seq) = p.up_to_seq
+                    && msg.seq > max_seq
+                {
+                    break;
+                }
+                state
+                    .store
+                    .append_message(
+                        &forked.session_id,
+                        msg.turn_id.as_deref(),
+                        &msg.role,
+                        &msg.content,
+                        msg.reasoning.as_deref(),
+                        &msg.tool_calls,
+                        &msg.media,
+                        msg.usage.as_ref(),
+                    )
+                    .map_err(map_store_err)?;
+            }
+            let forked = state
+                .store
+                .get_session(&forked.session_id)
+                .map_err(map_store_err)?
+                .ok_or_else(|| RpcError::internal("forked session missing"))?;
             Ok(json!({ "session": forked }))
         }
         methods::SESSION_ROLLBACK => {
@@ -371,6 +424,7 @@ pub async fn dispatch(
                 .store
                 .rollback_session(&p.session_id, p.to_seq)
                 .map_err(map_store_err)?;
+            state.backend.close_session(&p.session_id).await;
             Ok(json!({ "ok": true, "deleted_messages": deleted }))
         }
         methods::SESSION_APPEND_MESSAGE => {
@@ -389,6 +443,7 @@ pub async fn dispatch(
                     None,
                 )
                 .map_err(map_store_err)?;
+            state.backend.close_session(&p.session_id).await;
             Ok(json!({ "message": msg }))
         }
         methods::SESSION_SEARCH => {
@@ -397,7 +452,15 @@ pub async fn dispatch(
             let hits = state
                 .store
                 .search_sessions(profile_id, &p.query, p.limit.unwrap_or(20))
-                .map_err(map_store_err)?;
+                .map_err(map_store_err)?
+                .into_iter()
+                .filter(|hit| {
+                    matches!(
+                        state.store.get_session(&hit.session_id),
+                        Ok(Some(sess)) if authorize_session_read(state, identity, &sess).is_ok()
+                    )
+                })
+                .collect();
             let res = SessionSearchResult {
                 query: p.query,
                 hits,
@@ -427,6 +490,11 @@ pub async fn dispatch(
         methods::APPROVAL_RESPOND => {
             let p: ApprovalRespondParams = parse_params(params)?;
             let _ = load_session_for_write(state, identity, &p.session_id)?;
+            state
+                .backend
+                .respond_approval(&p.session_id, &p.request_id, p.decision)
+                .await
+                .map_err(|e| RpcError::permission_denied(e.to_string()))?;
             if p.decision == octos_ui_protocol::ApprovalDecision::AllowSession
                 && let Some(scope) = p.scope.as_deref().filter(|s| !s.trim().is_empty())
             {
@@ -436,17 +504,6 @@ pub async fn dispatch(
                 .hub
                 .resolve_pending_approval(&p.session_id, &p.request_id)
                 .await;
-            state
-                .backend
-                .respond_approval(&p.session_id, &p.request_id, p.decision)
-                .await
-                .map_err(map_store_err)?;
-            state.hub.emit_session_event(
-                &p.session_id,
-                None,
-                events::APPROVAL_DECIDED,
-                json!({ "request_id": p.request_id, "decision": p.decision }),
-            );
             Ok(json!({ "ok": true }))
         }
         methods::APPROVAL_SCOPES_LIST => {
@@ -482,6 +539,14 @@ pub async fn dispatch(
         methods::PERMISSION_PROFILE_SET => {
             let p: PermissionProfileSetParams = parse_params(params)?;
             let _ = load_session_for_write(state, identity, &p.session_id)?;
+            if p.profile == PermissionProfile::Full
+                && !state.config.solo_mode
+                && !identity.is_admin()
+            {
+                return Err(RpcError::permission_denied(
+                    "full permission profile requires solo mode or admin authority",
+                ));
+            }
             state
                 .store
                 .update_session_permission(&p.session_id, p.profile)
@@ -569,10 +634,10 @@ pub async fn dispatch(
             Ok(json!({ "providers": catalog }))
         }
         methods::PROFILE_LLM_LIST => {
-            let profile_id = params
-                .get("profile_id")
-                .and_then(Value::as_str)
-                .unwrap_or(&identity.user.id);
+            let profile_id = resolve_scoped_profile_id(
+                identity,
+                params.get("profile_id").and_then(Value::as_str),
+            )?;
             let routes: Vec<_> = state
                 .store
                 .list_llm_routes(profile_id)
@@ -589,7 +654,26 @@ pub async fn dispatch(
         }
         methods::PROFILE_LLM_UPSERT => {
             let p: ProfileLlmUpsertParams = parse_params(params)?;
-            let profile_id = p.profile_id.as_deref().unwrap_or(&identity.user.id);
+            let requested_profile = p.profile_id.as_deref();
+            let mut target_profile =
+                resolve_scoped_profile_id(identity, requested_profile)?.to_string();
+            if let Some(id) = p.id.as_deref().map(str::trim).filter(|s| !s.is_empty())
+                && let Some(existing) = state.store.get_llm_route(id).map_err(map_store_err)?
+                && existing.config.profile_id != target_profile
+            {
+                if identity.is_admin()
+                    && requested_profile
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .is_none()
+                {
+                    target_profile = existing.config.profile_id;
+                } else {
+                    return Err(RpcError::permission_denied(
+                        "cannot modify another profile's LLM route",
+                    ));
+                }
+            }
             let label = p
                 .label
                 .as_deref()
@@ -604,7 +688,7 @@ pub async fn dispatch(
                 .store
                 .upsert_llm_route(
                     p.id.as_deref(),
-                    profile_id,
+                    &target_profile,
                     &p.provider,
                     label,
                     base_url,
@@ -617,12 +701,34 @@ pub async fn dispatch(
         }
         methods::PROFILE_LLM_DELETE => {
             let p: ProfileLlmDeleteParams = parse_params(params)?;
-            let deleted = state.store.delete_llm_route(&p.id).map_err(map_store_err)?;
+            let requested_profile = p.profile_id.as_deref();
+            let scoped_profile = resolve_scoped_profile_id(identity, requested_profile)?;
+            let Some(existing) = state.store.get_llm_route(&p.id).map_err(map_store_err)? else {
+                return Ok(json!({ "ok": false }));
+            };
+            let target_profile = if existing.config.profile_id == scoped_profile {
+                scoped_profile
+            } else if identity.is_admin()
+                && requested_profile
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .is_none()
+            {
+                existing.config.profile_id.as_str()
+            } else {
+                return Err(RpcError::permission_denied(
+                    "cannot delete another profile's LLM route",
+                ));
+            };
+            let deleted = state
+                .store
+                .delete_llm_route_for_profile(&p.id, target_profile)
+                .map_err(map_store_err)?;
             Ok(json!({ "ok": deleted }))
         }
         methods::PROFILE_LLM_SELECT => {
             let p: ProfileLlmSelectParams = parse_params(params)?;
-            let profile_id = p.profile_id.as_deref().unwrap_or(&identity.user.id);
+            let profile_id = resolve_scoped_profile_id(identity, p.profile_id.as_deref())?;
             let profile = state
                 .store
                 .set_profile_default_model(profile_id, &p.model, p.effort.as_deref())
@@ -631,7 +737,7 @@ pub async fn dispatch(
         }
         methods::PROFILE_LLM_FETCH_MODELS | methods::PROFILE_LLM_TEST => {
             let p: ProfileLlmTestParams = parse_params(params)?;
-            let res = test_or_fetch_llm_models(state, identity, p).await;
+            let res = test_or_fetch_llm_models(state, identity, p).await?;
             Ok(serde_json::to_value(res).unwrap_or(json!({})))
         }
 
@@ -639,49 +745,94 @@ pub async fn dispatch(
         // 2.6 MCP external plugins, tools & local skills
         // -------------------------------------------------------------------
         methods::MCP_STATUS_LIST => {
-            let profile_id = params
-                .get("profile_id")
-                .and_then(Value::as_str)
-                .unwrap_or(&identity.user.id);
+            let profile_id = resolve_scoped_profile_id(
+                identity,
+                params.get("profile_id").and_then(Value::as_str),
+            )?;
             let connectors = state
                 .mcp
-                .status_list(&state.store, profile_id)
+                .status_list(
+                    &state.store,
+                    profile_id,
+                    allow_private_urls(state.config.solo_mode),
+                )
                 .await
                 .map_err(map_store_err)?;
             Ok(json!({ "connectors": connectors }))
         }
         methods::MCP_CONNECTOR_CREATE => {
             let p: McpConnectorCreateParams = parse_params(params)?;
-            let profile_id = p.profile_id.as_deref().unwrap_or(&identity.user.id);
+            let profile_id = resolve_scoped_profile_id(identity, p.profile_id.as_deref())?;
+            authorize_mcp_transport(state, identity, &p.transport)?;
             let connector = state
                 .store
                 .create_mcp_connector(profile_id, &p.name, &p.transport, p.enabled)
                 .map_err(map_store_err)?;
-            Ok(json!({ "connector": connector }))
+            Ok(json!({ "connector": redact_connector_secrets(&connector) }))
         }
         methods::MCP_CONNECTOR_UPDATE => {
             let p: McpConnectorUpdateParams = parse_params(params)?;
-            let connector = state
+            let existing = state
                 .store
-                .update_mcp_connector(&p.id, p.name.as_deref(), p.transport.as_ref(), p.enabled)
+                .get_mcp_connector(&p.id)
                 .map_err(map_store_err)?
                 .ok_or_else(|| RpcError::not_found("mcp connector not found"))?;
-            Ok(json!({ "connector": connector }))
+            let target_profile =
+                resolve_scoped_profile_id(identity, Some(existing.profile_id.as_str()))?;
+            if let Some(ref transport) = p.transport {
+                authorize_mcp_transport(state, identity, transport)?;
+            } else if p.enabled == Some(true) {
+                authorize_mcp_transport(state, identity, &existing.transport)?;
+            }
+            let connector = state
+                .store
+                .update_mcp_connector_for_profile(
+                    &p.id,
+                    target_profile,
+                    p.name.as_deref(),
+                    p.transport.as_ref(),
+                    p.enabled,
+                )
+                .map_err(map_store_err)?
+                .ok_or_else(|| RpcError::not_found("mcp connector not found"))?;
+            state.mcp.remove_cached(&p.id).await;
+            Ok(json!({ "connector": redact_connector_secrets(&connector) }))
         }
         methods::MCP_CONNECTOR_DELETE => {
             let p: McpConnectorIdParams = parse_params(params)?;
+            let Some(existing) = state
+                .store
+                .get_mcp_connector(&p.id)
+                .map_err(map_store_err)?
+            else {
+                return Ok(json!({ "ok": false }));
+            };
+            let target_profile =
+                resolve_scoped_profile_id(identity, Some(existing.profile_id.as_str()))?;
             let ok = state
                 .store
-                .delete_mcp_connector(&p.id)
+                .delete_mcp_connector_for_profile(&p.id, target_profile)
                 .map_err(map_store_err)?;
             state.mcp.remove_cached(&p.id).await;
             Ok(json!({ "ok": ok }))
         }
         methods::MCP_CONNECTOR_SET_ENABLED => {
             let p: McpConnectorSetEnabledParams = parse_params(params)?;
+            let Some(existing) = state
+                .store
+                .get_mcp_connector(&p.id)
+                .map_err(map_store_err)?
+            else {
+                return Ok(json!({ "ok": false, "enabled": p.enabled }));
+            };
+            let target_profile =
+                resolve_scoped_profile_id(identity, Some(existing.profile_id.as_str()))?;
+            if p.enabled {
+                authorize_mcp_transport(state, identity, &existing.transport)?;
+            }
             let ok = state
                 .store
-                .set_mcp_connector_enabled(&p.id, p.enabled)
+                .set_mcp_connector_enabled_for_profile(&p.id, target_profile, p.enabled)
                 .map_err(map_store_err)?;
             if !p.enabled {
                 state.mcp.remove_cached(&p.id).await;
@@ -695,16 +846,29 @@ pub async fn dispatch(
                 .get_mcp_connector(&p.id)
                 .map_err(map_store_err)?
                 .ok_or_else(|| RpcError::not_found("mcp connector not found"))?;
-            let status = state.mcp.reconnect(connector).await;
+            let _ = resolve_scoped_profile_id(identity, Some(connector.profile_id.as_str()))?;
+            authorize_mcp_transport(state, identity, &connector.transport)?;
+            let status = state
+                .mcp
+                .reconnect(connector, allow_private_urls(state.config.solo_mode))
+                .await;
             Ok(json!({ "status": status }))
         }
         methods::TOOL_STATUS_LIST => {
-            let profile_id = params
-                .get("profile_id")
-                .and_then(Value::as_str)
-                .unwrap_or(&identity.user.id);
+            let profile_id = resolve_scoped_profile_id(
+                identity,
+                params.get("profile_id").and_then(Value::as_str),
+            )?;
             let mut tools = state.backend.list_builtin_tools().await;
-            if let Ok(statuses) = state.mcp.status_list(&state.store, profile_id).await {
+            if let Ok(statuses) = state
+                .mcp
+                .status_list(
+                    &state.store,
+                    profile_id,
+                    allow_private_urls(state.config.solo_mode),
+                )
+                .await
+            {
                 for st in statuses {
                     for t in st.tools {
                         tools.push(ToolStatusItem {
@@ -719,12 +883,28 @@ pub async fn dispatch(
             Ok(json!({ "tools": tools }))
         }
         methods::SKILL_LIST => {
-            let ws = params
-                .get("workspace_root")
-                .and_then(Value::as_str)
-                .map(Path::new)
-                .unwrap_or(state.config.default_workspace.as_path());
-            let skills = list_local_skills(&[ws, state.store.data_dir()]);
+            let _ = resolve_scoped_profile_id(
+                identity,
+                params.get("profile_id").and_then(Value::as_str),
+            )?;
+            let ws_buf: PathBuf = if state.config.solo_mode || identity.is_admin() {
+                params
+                    .get("workspace_root")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| state.config.default_workspace.clone())
+            } else {
+                let (ws, _) = resolve_non_admin_workspace_root(
+                    state,
+                    identity,
+                    params.get("workspace_root").and_then(Value::as_str),
+                    false,
+                )?;
+                PathBuf::from(ws)
+            };
+            let skills = list_local_skills(&[ws_buf.as_path(), state.store.data_dir()]);
             Ok(json!({ "skills": skills }))
         }
         methods::SKILL_READ => {
@@ -732,10 +912,28 @@ pub async fn dispatch(
                 .get("path")
                 .and_then(Value::as_str)
                 .ok_or_else(|| RpcError::invalid_params("path is required"))?;
-            let allowed = list_local_skills(&[
-                state.config.default_workspace.as_path(),
-                state.store.data_dir(),
-            ]);
+            let roots: Vec<PathBuf> = if state.config.solo_mode || identity.is_admin() {
+                vec![
+                    state.config.default_workspace.clone(),
+                    state.store.data_dir().to_path_buf(),
+                ]
+            } else {
+                let mut r = vec![
+                    user_personal_workspace_dir(state, identity)?,
+                    state.store.data_dir().to_path_buf(),
+                ];
+                if let Ok(tws_list) = state
+                    .store
+                    .list_team_workspaces_for_user(identity.team_actor())
+                {
+                    for tws in tws_list {
+                        r.push(PathBuf::from(tws.root));
+                    }
+                }
+                r
+            };
+            let root_refs: Vec<&Path> = roots.iter().map(PathBuf::as_path).collect();
+            let allowed = list_local_skills(&root_refs);
             if !allowed.iter().any(|s| s.path == raw_path) {
                 return Err(RpcError::permission_denied(
                     "skill path is not in allowed roots",
@@ -795,9 +993,14 @@ pub async fn dispatch(
         }
         methods::TEAM_WORKSPACE_CREATE => {
             let p: TeamWorkspaceCreateParams = parse_params(params)?;
+            let validated_root = match p.root.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                Some(raw) if identity.is_admin() => Some(raw.to_string()),
+                Some(raw) => Some(validate_team_workspace_custom_root(state, raw)?),
+                None => None,
+            };
             let ws = state
                 .store
-                .create_team_workspace(&identity.user.id, &p.label, p.root.as_deref())
+                .create_team_workspace(&identity.user.id, &p.label, validated_root.as_deref())
                 .map_err(map_team_err)?;
             Ok(json!({ "workspace": ws }))
         }
@@ -948,6 +1151,16 @@ pub async fn dispatch(
             {
                 return Err(RpcError::not_found("target user is not a team member"));
             }
+            let target_user = state
+                .store
+                .get_user(&p.user_id)
+                .map_err(map_store_err)?
+                .ok_or_else(|| RpcError::not_found("target user not found"))?;
+            if !identity.is_admin() && target_user.role == UserRole::Admin {
+                return Err(RpcError::permission_denied(
+                    "team owner cannot mint login links for a server admin",
+                ));
+            }
             let (token, expires_at) = state
                 .store
                 .create_login_link(&p.user_id, LOGIN_LINK_TTL_SECS)
@@ -966,6 +1179,11 @@ async fn handle_turn_start(
 ) -> Result<Value, RpcError> {
     let sess = load_session_for_write(state, identity, &p.session_id)?;
     let perm = p.permission_profile.unwrap_or(sess.permission_profile);
+    if perm == PermissionProfile::Full && !state.config.solo_mode && !identity.is_admin() {
+        return Err(RpcError::permission_denied(
+            "full permission profile requires solo mode or admin authority",
+        ));
+    }
     if perm == PermissionProfile::ReadOnly && sess.team_workspace_id.is_some() {
         // ReadOnly permission is always allowed for editors/owners too.
     }
@@ -1026,10 +1244,17 @@ async fn handle_turn_start(
         Some(routes.remove(0))
     };
     let fallback_routes = routes;
-    let mcp_connectors = state
+    let allow_private = allow_private_urls(state.config.solo_mode);
+    let mcp_connectors: Vec<_> = state
         .store
         .list_mcp_connectors(&sess.profile_id)
-        .unwrap_or_default();
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|c| match &c.transport {
+            McpTransport::Stdio { .. } => state.config.solo_mode || identity.is_admin(),
+            McpTransport::Http { url, .. } => validate_http_url_static(url, allow_private).is_ok(),
+        })
+        .collect();
 
     let (ev_tx, mut ev_rx) = mpsc::channel::<TurnEvent>(128);
     let req = TurnRequest {
@@ -1351,6 +1576,171 @@ fn resolve_scoped_profile_id<'a>(
     }
 }
 
+fn authorize_mcp_transport(
+    state: &AppState,
+    identity: &AuthIdentity,
+    transport: &McpTransport,
+) -> Result<(), RpcError> {
+    match transport {
+        McpTransport::Stdio { .. } => {
+            if !state.config.solo_mode && !identity.is_admin() {
+                return Err(RpcError::permission_denied(
+                    "stdio MCP connectors require solo mode or admin authority",
+                ));
+            }
+        }
+        McpTransport::Http { url, .. } => {
+            validate_http_url_static(url, allow_private_urls(state.config.solo_mode))
+                .map_err(RpcError::permission_denied)?;
+        }
+    }
+    Ok(())
+}
+
+fn user_personal_workspace_dir(
+    state: &AppState,
+    identity: &AuthIdentity,
+) -> Result<PathBuf, RpcError> {
+    if let Some(profile) = state
+        .store
+        .get_profile(&identity.user.id)
+        .map_err(map_store_err)?
+        && let Some(ws) = profile
+            .workspace_root
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    {
+        return Ok(PathBuf::from(ws));
+    }
+    Ok(state
+        .store
+        .data_dir()
+        .join("workspaces")
+        .join(&identity.user.id))
+}
+
+fn resolve_non_admin_workspace_root(
+    state: &AppState,
+    identity: &AuthIdentity,
+    requested: Option<&str>,
+    create_personal_if_default: bool,
+) -> Result<(String, Option<String>), RpcError> {
+    let personal_dir = user_personal_workspace_dir(state, identity)?;
+    let Some(req_raw) = requested.map(str::trim).filter(|s| !s.is_empty()) else {
+        if create_personal_if_default {
+            octos_store::ensure_private_dir(&personal_dir).map_err(map_store_err)?;
+        }
+        return Ok((personal_dir.to_string_lossy().to_string(), None));
+    };
+
+    let canon_req = std::fs::canonicalize(req_raw).map_err(|_| {
+        RpcError::permission_denied("workspace_root is invalid or outside authorized workspaces")
+    })?;
+    if !canon_req.is_dir() {
+        return Err(RpcError::permission_denied(
+            "workspace_root must be an existing directory inside your authorized workspaces",
+        ));
+    }
+
+    if create_personal_if_default && !personal_dir.exists() {
+        let _ = octos_store::ensure_private_dir(&personal_dir);
+    }
+    if let Ok(canon_personal) = std::fs::canonicalize(&personal_dir)
+        && canon_req.starts_with(&canon_personal)
+    {
+        return Ok((canon_req.to_string_lossy().to_string(), None));
+    }
+
+    let team_workspaces = state
+        .store
+        .list_team_workspaces_for_user(identity.team_actor())
+        .map_err(map_team_err)?;
+    for tws in team_workspaces {
+        if let Ok(canon_tws) = std::fs::canonicalize(&tws.root)
+            && canon_req.starts_with(&canon_tws)
+        {
+            return Ok((
+                canon_req.to_string_lossy().to_string(),
+                Some(tws.workspace_id),
+            ));
+        }
+    }
+
+    Err(RpcError::permission_denied(
+        "workspace_root is outside your authorized workspaces",
+    ))
+}
+
+fn validate_team_workspace_custom_root(
+    state: &AppState,
+    raw_root: &str,
+) -> Result<String, RpcError> {
+    let candidate = Path::new(raw_root);
+    if !candidate.is_absolute()
+        || candidate
+            .components()
+            .any(|c| matches!(c, Component::ParentDir))
+    {
+        return Err(RpcError::permission_denied(
+            "team workspace root must stay inside the server team workspaces directory",
+        ));
+    }
+    let team_root = std::fs::canonicalize(state.store.team_workspaces_dir())
+        .map_err(|e| RpcError::internal(format!("failed to resolve team workspaces root: {e}")))?;
+
+    let mut suffix_parts = Vec::new();
+    let mut cursor = candidate;
+    while !cursor.exists() {
+        let Some(name) = cursor.file_name() else {
+            return Err(RpcError::permission_denied(
+                "team workspace root must stay inside the server team workspaces directory",
+            ));
+        };
+        suffix_parts.push(name.to_os_string());
+        let Some(parent) = cursor.parent() else {
+            return Err(RpcError::permission_denied(
+                "team workspace root must stay inside the server team workspaces directory",
+            ));
+        };
+        cursor = parent;
+    }
+
+    let mut resolved = std::fs::canonicalize(cursor).map_err(|_| {
+        RpcError::permission_denied(
+            "team workspace root must stay inside the server team workspaces directory",
+        )
+    })?;
+    for part in suffix_parts.into_iter().rev() {
+        resolved.push(part);
+    }
+    if resolved == team_root || !resolved.starts_with(&team_root) {
+        return Err(RpcError::permission_denied(
+            "team workspace root must stay inside the server team workspaces directory",
+        ));
+    }
+    Ok(resolved.to_string_lossy().to_string())
+}
+
+fn urls_match_for_credential_reuse(a: &str, b: &str) -> bool {
+    let Ok(ua) = url::Url::parse(a.trim()) else {
+        return false;
+    };
+    let Ok(ub) = url::Url::parse(b.trim()) else {
+        return false;
+    };
+    ua.scheme() == ub.scheme()
+        && ua.host() == ub.host()
+        && ua.port_or_known_default() == ub.port_or_known_default()
+        && ua.path().trim_end_matches('/') == ub.path().trim_end_matches('/')
+        && ua.username().is_empty()
+        && ub.username().is_empty()
+        && ua.password().is_none()
+        && ub.password().is_none()
+        && ua.query().is_none()
+        && ub.query().is_none()
+}
+
 fn llm_catalog() -> Vec<LlmProviderCatalogItem> {
     vec![
         LlmProviderCatalogItem {
@@ -1397,39 +1787,78 @@ async fn test_or_fetch_llm_models(
     state: &AppState,
     identity: &AuthIdentity,
     p: ProfileLlmTestParams,
-) -> ProfileLlmTestResult {
-    let saved =
-        p.id.as_deref()
-            .and_then(|id| state.store.get_llm_route(id).ok().flatten())
-            .or_else(|| {
-                let pid = p.profile_id.as_deref().unwrap_or(&identity.user.id);
-                state.store.list_llm_routes(pid).ok().and_then(|mut v| {
-                    if v.is_empty() {
-                        None
-                    } else {
-                        Some(v.remove(0))
-                    }
-                })
-            });
+) -> Result<ProfileLlmTestResult, RpcError> {
+    let requested_profile = p.profile_id.as_deref();
+    let scoped_profile = resolve_scoped_profile_id(identity, requested_profile)?;
+    let saved = if let Some(id) = p.id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let Some(route) = state.store.get_llm_route(id).map_err(map_store_err)? else {
+            return Err(RpcError::not_found(format!("llm route not found: {id}")));
+        };
+        let allowed = route.config.profile_id == scoped_profile
+            || (identity.is_admin()
+                && requested_profile
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .is_none());
+        if !allowed {
+            return Err(RpcError::permission_denied(
+                "cannot access another profile's LLM route",
+            ));
+        }
+        Some(route)
+    } else {
+        state
+            .store
+            .list_llm_routes(scoped_profile)
+            .map_err(map_store_err)?
+            .into_iter()
+            .next()
+    };
 
-    let base_url = p
+    let requested_base_url = p
         .base_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    // Never send a stored route's API key to a caller-overridden base_url that differs from
+    // the stored route's base_url.
+    let saved_key_allowed = match (requested_base_url, saved.as_ref()) {
+        (None, Some(_)) => true,
+        (Some(req_url), Some(route)) => {
+            urls_match_for_credential_reuse(req_url, &route.config.base_url)
+        }
+        (_, None) => false,
+    };
+
+    let base_url = requested_base_url
+        .map(ToOwned::to_owned)
         .or_else(|| saved.as_ref().map(|s| s.config.base_url.clone()))
         .unwrap_or_else(|| {
             default_base_url_for_provider(p.provider.as_deref().unwrap_or("openai")).to_string()
         });
-    let api_key = p.api_key.or_else(|| saved.and_then(|s| s.api_key));
+    let api_key = p.api_key.filter(|k| !k.trim().is_empty()).or_else(|| {
+        if saved_key_allowed {
+            saved.and_then(|s| s.api_key)
+        } else {
+            None
+        }
+    });
 
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(10))
-        .build()
-        .unwrap_or_else(|_| reqwest::Client::new());
     let url = format!("{}/models", base_url.trim_end_matches('/'));
+    let client = build_safe_http_client(
+        &url,
+        allow_private_urls(state.config.solo_mode),
+        Duration::from_secs(10),
+    )
+    .await
+    .map_err(RpcError::permission_denied)?;
+
     let mut req = client.get(&url);
     if let Some(key) = api_key.as_deref().filter(|k| !k.trim().is_empty()) {
         req = req.bearer_auth(key.trim());
     }
-    match req.send().await {
+    Ok(match req.send().await {
         Ok(resp) => {
             let code = resp.status().as_u16();
             let ok = resp.status().is_success();
@@ -1459,5 +1888,5 @@ async fn test_or_fetch_llm_models(
             message: Some(err.to_string()),
             models: Vec::new(),
         },
-    }
+    })
 }

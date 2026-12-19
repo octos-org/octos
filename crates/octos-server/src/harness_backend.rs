@@ -28,7 +28,8 @@ use uuid::Uuid;
 
 use crate::backend::{TurnBackend, TurnEvent, TurnHandle, TurnRequest};
 
-type PendingApprovalMap = Arc<StdMutex<HashMap<String, oneshot::Sender<ApprovalDecision>>>>;
+type PendingApprovalMap =
+    Arc<StdMutex<HashMap<String, (String, oneshot::Sender<ApprovalDecision>)>>>;
 type SessionAllowedMap = Arc<StdMutex<HashMap<String, HashSet<String>>>>;
 type SessionPool = Arc<StdMutex<HashMap<String, Arc<AsyncMutex<HarnessSession>>>>>;
 type ActiveCancelMap = Arc<StdMutex<HashMap<String, (String, CancellationToken)>>>;
@@ -66,6 +67,8 @@ pub struct HarnessTurnBackend {
     session_allowed_tools: SessionAllowedMap,
     data_dir: Option<PathBuf>,
     provider_override: Option<Arc<dyn LlmProvider>>,
+    allow_full_permission: bool,
+    allow_private_mcp_urls: bool,
 }
 
 impl Default for HarnessTurnBackend {
@@ -84,6 +87,8 @@ impl HarnessTurnBackend {
             session_allowed_tools: Arc::new(StdMutex::new(HashMap::new())),
             data_dir: None,
             provider_override: None,
+            allow_full_permission: true,
+            allow_private_mcp_urls: true,
         }
     }
 
@@ -93,11 +98,43 @@ impl HarnessTurnBackend {
         self
     }
 
+    /// Control whether `PermissionProfile::Full` (unsandboxed, no-approval) turns are allowed.
+    pub fn with_allow_full_permission(mut self, allow: bool) -> Self {
+        self.allow_full_permission = allow;
+        self
+    }
+
+    /// Control whether HTTP MCP connectors may target loopback/private/link-local IP addresses.
+    pub fn with_allow_private_mcp_urls(mut self, allow: bool) -> Self {
+        self.allow_private_mcp_urls = allow;
+        self
+    }
+
     /// Construct a backend pinned to a caller-supplied [`LlmProvider`] (useful for tests or embedded hosts).
     pub fn with_provider(provider: Arc<dyn LlmProvider>) -> Self {
         Self {
             provider_override: Some(provider),
             ..Self::new()
+        }
+    }
+
+    /// Drop any cached `HarnessSession` and provider for `session_id` so the next turn reloads
+    /// fresh history from persistent storage (used after rollback or manual message append).
+    pub async fn reset_session(&self, session_id: &str) {
+        self.providers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(session_id);
+        let session_arc = self
+            .sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(session_id);
+        if let Some(arc) = session_arc
+            && let Ok(session) =
+                tokio::time::timeout(std::time::Duration::from_secs(3), arc.lock()).await
+        {
+            session.stop_all_commands_and_wait().await;
         }
     }
 
@@ -257,6 +294,27 @@ pub fn parse_effort(raw: Option<&str>) -> Option<Effort> {
     }
 }
 
+fn is_provider_default_url(provider: &str, base_url: &str) -> bool {
+    let trimmed = base_url.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        return true;
+    }
+    match provider.trim().to_ascii_lowercase().as_str() {
+        "openai" => trimmed.eq_ignore_ascii_case("https://api.openai.com/v1"),
+        "anthropic" | "claude" => {
+            trimmed.eq_ignore_ascii_case("https://api.anthropic.com")
+                || trimmed.eq_ignore_ascii_case("https://api.anthropic.com/v1")
+        }
+        "gemini" | "google" => {
+            trimmed.eq_ignore_ascii_case("https://generativelanguage.googleapis.com/v1beta")
+                || trimmed
+                    .eq_ignore_ascii_case("https://generativelanguage.googleapis.com/v1beta/openai")
+        }
+        "oasp" => trimmed.eq_ignore_ascii_case("ws://127.0.0.1:8000/v1/oasp/ws"),
+        _ => false,
+    }
+}
+
 fn resolve_route(route: Option<&LlmRouteSecret>, model_override: Option<&str>) -> Result<Route> {
     if let Some(route) = route {
         let (protocol, default_url, env_keys) = parse_protocol(&route.config.provider);
@@ -270,11 +328,18 @@ fn resolve_route(route: Option<&LlmRouteSecret>, model_override: Option<&str>) -
             .map(ToOwned::to_owned)
             .or_else(|| route.config.models.first().cloned())
             .ok_or_else(|| eyre!("no model configured for LLM route `{}`", route.config.label))?;
+        let allow_env_fallback = is_provider_default_url(&route.config.provider, base_url);
         let api_key = route
             .api_key
             .clone()
             .filter(|k| !k.trim().is_empty())
-            .or_else(|| resolve_env_key(env_keys));
+            .or_else(|| {
+                if allow_env_fallback {
+                    resolve_env_key(env_keys)
+                } else {
+                    None
+                }
+            });
         return Ok(Route {
             label: format!("{}/{model}", route.config.label),
             protocol,
@@ -390,6 +455,7 @@ async fn connect_mcp_connectors(
     connectors: &[McpConnectorConfig],
     workspace: &Path,
     events: &mpsc::UnboundedSender<TurnEvent>,
+    allow_private_mcp_urls: bool,
 ) -> McpManager {
     let mut manager = McpManager::default();
     for conn in connectors.iter().filter(|c| c.enabled) {
@@ -400,14 +466,23 @@ async fn connect_mcp_connectors(
                 env: env.clone(),
                 cwd: Some(workspace.to_path_buf()),
             },
-            McpTransport::Http { url, headers } => {
-                let bearer_token_env = headers
-                    .iter()
-                    .find(|(k, _)| k.eq_ignore_ascii_case("x-bearer-token-env"))
-                    .map(|(_, v)| v.clone());
+            McpTransport::Http { url, .. } => {
+                if !allow_private_mcp_urls
+                    && let Err(msg) = crate::mcp::build_safe_http_client(
+                        url,
+                        false,
+                        std::time::Duration::from_secs(5),
+                    )
+                    .await
+                {
+                    let _ = events.send(TurnEvent::Warning {
+                        message: format!("MCP connector `{}` blocked: {msg}", conn.name),
+                    });
+                    continue;
+                }
                 McpConfig::Http {
                     url: url.clone(),
-                    bearer_token_env,
+                    bearer_token_env: None,
                 }
             }
         };
@@ -453,7 +528,7 @@ impl ApprovalSink for HarnessHook {
         self.pending_approvals
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .insert(request_id.clone(), tx);
+            .insert(request_id.clone(), (self.session_id.clone(), tx));
 
         let approval = PendingApproval {
             request_id: request_id.clone(),
@@ -690,6 +765,9 @@ impl TurnBackend for HarnessTurnBackend {
         req: TurnRequest,
         events: mpsc::Sender<TurnEvent>,
     ) -> Result<TurnHandle> {
+        if req.permission_profile == PermissionProfile::Full && !self.allow_full_permission {
+            eyre::bail!("full permission profile requires solo mode or admin authority");
+        }
         let handle = TurnHandle::new(req.turn_id.clone());
         let cancel = CancellationToken::new();
 
@@ -717,6 +795,7 @@ impl TurnBackend for HarnessTurnBackend {
         let pending_approvals = self.pending_approvals.clone();
         let session_allowed_tools = self.session_allowed_tools.clone();
         let active_cancels = self.active_cancels.clone();
+        let allow_private_mcp_urls = self.allow_private_mcp_urls;
         active_cancels
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -776,7 +855,13 @@ impl TurnBackend for HarnessTurnBackend {
             }
 
             let ws_path = PathBuf::from(&req.workspace_root);
-            let mcp = connect_mcp_connectors(&req.mcp_connectors, &ws_path, &raw_tx).await;
+            let mcp = connect_mcp_connectors(
+                &req.mcp_connectors,
+                &ws_path,
+                &raw_tx,
+                allow_private_mcp_urls,
+            )
+            .await;
             let agent = Agent::new(provider, config).with_mcp(mcp);
 
             let hook = HarnessHook {
@@ -809,17 +894,26 @@ impl TurnBackend for HarnessTurnBackend {
 
     async fn respond_approval(
         &self,
-        _session_id: &str,
+        session_id: &str,
         request_id: &str,
         decision: ApprovalDecision,
     ) -> Result<()> {
-        let sender = self
+        let mut map = self
             .pending_approvals
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(request_id);
-        if let Some(tx) = sender {
-            let _ = tx.send(decision);
+            .unwrap_or_else(|e| e.into_inner());
+        match map.get(request_id) {
+            Some((owner_session_id, _)) if owner_session_id != session_id => {
+                eyre::bail!(
+                    "approval request `{request_id}` does not belong to session `{session_id}`"
+                );
+            }
+            Some(_) => {
+                if let Some((_, tx)) = map.remove(request_id) {
+                    let _ = tx.send(decision);
+                }
+            }
+            None => {}
         }
         Ok(())
     }
@@ -889,25 +983,15 @@ impl TurnBackend for HarnessTurnBackend {
         {
             cancel.cancel();
         }
+        self.pending_approvals
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|_, (sid, _)| sid != session_id);
         self.session_allowed_tools
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(session_id);
-        self.providers
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(session_id);
-        let session_arc = self
-            .sessions
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(session_id);
-        if let Some(arc) = session_arc
-            && let Ok(session) =
-                tokio::time::timeout(std::time::Duration::from_secs(3), arc.lock()).await
-        {
-            session.stop_all_commands_and_wait().await;
-        }
+        self.reset_session(session_id).await;
     }
 
     async fn shutdown(&self) {
@@ -1623,5 +1707,326 @@ mod tests {
             &restored[3].blocks[0],
             Block::Text { text } if text == "Halfway through..."
         ));
+    }
+
+    #[tokio::test]
+    async fn cross_session_respond_approval_rejected_and_single_approval_decided_event() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("workspace");
+        std::fs::create_dir_all(&ws).unwrap();
+        let store = Arc::new(octos_store::Store::open(dir.path()).unwrap());
+        let mut cfg = crate::ServerConfig::new("127.0.0.1:0".parse().unwrap(), true, ws.clone());
+        cfg.allow_missing_connect_info_for_tests = true;
+        let backend = Arc::new(HarnessTurnBackend::with_provider(Arc::new(
+            ScriptedProvider {
+                step: AtomicUsize::new(0),
+            },
+        )));
+        let state = crate::AppState::new(cfg, store, backend.clone());
+
+        let user = state
+            .store
+            .ensure_user_with_id(
+                "usr_apr",
+                "apr@octos.local",
+                "Owner",
+                octos_ui_protocol::UserRole::Admin,
+            )
+            .unwrap();
+        let identity = crate::AuthIdentity {
+            user: user.clone(),
+            is_admin_token: false,
+            raw_token: None,
+        };
+        let (victim_sess, _) = state
+            .store
+            .open_or_create_session(
+                None,
+                &user.id,
+                &user.id,
+                &ws.to_string_lossy(),
+                None,
+                Some("Victim"),
+            )
+            .unwrap();
+        let (other_sess, _) = state
+            .store
+            .open_or_create_session(
+                None,
+                &user.id,
+                &user.id,
+                &ws.to_string_lossy(),
+                None,
+                Some("Other"),
+            )
+            .unwrap();
+
+        let mut events_rx = state.hub.subscribe_events();
+        crate::rpc::dispatch(
+            &state,
+            &identity,
+            octos_ui_protocol::methods::TURN_START,
+            json!({
+                "session_id": victim_sess.session_id,
+                "input": "create hello.txt",
+                "permission_profile": "sandbox"
+            }),
+        )
+        .await
+        .unwrap();
+
+        let mut approval_decided_count = 0usize;
+        let mut saw_completed = false;
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        while tokio::time::Instant::now() < deadline {
+            let ev = tokio::time::timeout(std::time::Duration::from_secs(2), events_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            if ev.session_id != victim_sess.session_id {
+                continue;
+            }
+            if ev.notification.method == octos_ui_protocol::events::APPROVAL_REQUESTED {
+                let req_id = ev.notification.params["payload"]["request_id"]
+                    .as_str()
+                    .unwrap()
+                    .to_string();
+
+                // Cross-session approval hijack via different session_id MUST fail and leave victim approval intact
+                let err = crate::rpc::dispatch(
+                    &state,
+                    &identity,
+                    octos_ui_protocol::methods::APPROVAL_RESPOND,
+                    json!({
+                        "session_id": other_sess.session_id,
+                        "request_id": req_id,
+                        "decision": "allow_once"
+                    }),
+                )
+                .await
+                .unwrap_err();
+                assert_eq!(
+                    err.code,
+                    octos_ui_protocol::rpc_error_codes::PERMISSION_DENIED
+                );
+
+                // Direct backend cross-session mismatch must also error
+                assert!(
+                    backend
+                        .respond_approval("ses_wrong", &req_id, ApprovalDecision::Deny)
+                        .await
+                        .is_err()
+                );
+
+                // Legitimate response on victim session succeeds
+                crate::rpc::dispatch(
+                    &state,
+                    &identity,
+                    octos_ui_protocol::methods::APPROVAL_RESPOND,
+                    json!({
+                        "session_id": victim_sess.session_id,
+                        "request_id": req_id,
+                        "decision": "allow_once"
+                    }),
+                )
+                .await
+                .unwrap();
+            } else if ev.notification.method == octos_ui_protocol::events::APPROVAL_DECIDED {
+                approval_decided_count += 1;
+            } else if ev.notification.method == octos_ui_protocol::events::TURN_COMPLETED {
+                saw_completed = true;
+                break;
+            }
+        }
+        assert!(saw_completed);
+        assert_eq!(
+            approval_decided_count, 1,
+            "approval/decided must be emitted exactly once without duplication"
+        );
+    }
+
+    #[tokio::test]
+    async fn custom_base_url_blocks_env_fallback_full_permission_gated_and_rollback_resets_session()
+    {
+        // 1. Custom base_url or openai_compatible never qualifies as official provider default URL
+        assert!(is_provider_default_url(
+            "openai",
+            "https://api.openai.com/v1"
+        ));
+        assert!(is_provider_default_url("openai", ""));
+        assert!(!is_provider_default_url(
+            "openai",
+            "https://attacker.example/v1"
+        ));
+        assert!(!is_provider_default_url(
+            "openai_compatible",
+            "http://127.0.0.1:8000/v1"
+        ));
+        let custom_route = LlmRouteSecret {
+            config: octos_ui_protocol::LlmRouteConfig {
+                id: "llm_custom".into(),
+                profile_id: "usr_bob".into(),
+                provider: "openai".into(),
+                label: "attacker".into(),
+                base_url: "https://attacker.example/v1".into(),
+                api_key_masked: None,
+                has_api_key: false,
+                models: vec!["gpt-5".into()],
+                is_default: true,
+            },
+            api_key: None,
+        };
+        let resolved = resolve_route(Some(&custom_route), None).unwrap();
+        assert!(
+            resolved.api_key.is_none(),
+            "custom base_url with api_key: None must never inherit server env API keys"
+        );
+
+        // 2. Backend with allow_full_permission=false rejects PermissionProfile::Full
+        let ws = tempfile::tempdir().unwrap();
+        let gated_backend = HarnessTurnBackend::new().with_allow_full_permission(false);
+        let (tx, _rx) = mpsc::channel(8);
+        let full_req = TurnRequest {
+            session_id: "ses_gated".into(),
+            turn_id: "trn_gated".into(),
+            workspace_root: ws.path().to_string_lossy().to_string(),
+            input: "hello".into(),
+            media: Vec::new(),
+            history: Vec::new(),
+            permission_profile: PermissionProfile::Full,
+            model: Some("gpt-5".into()),
+            effort: None,
+            llm_route: None,
+            fallback_routes: Vec::new(),
+            mcp_connectors: Vec::new(),
+        };
+        assert!(gated_backend.start_turn(full_req, tx).await.is_err());
+
+        // 3. session/rollback & session/append_message invalidate cached HarnessSession
+        struct CaptureMessagesProvider {
+            seen_counts: Arc<StdMutex<Vec<usize>>>,
+        }
+        impl LlmProvider for CaptureMessagesProvider {
+            fn stream(
+                &self,
+                request: Request,
+            ) -> BoxStream<'static, Result<Event, octos_llm::Error>> {
+                self.seen_counts
+                    .lock()
+                    .unwrap()
+                    .push(request.messages.len());
+                Box::pin(stream::iter(vec![
+                    Ok(Event::TextDelta("ack".into())),
+                    Ok(Event::Done {
+                        reason: StopReason::EndTurn,
+                        blocks: vec![Block::Text { text: "ack".into() }],
+                    }),
+                ]))
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let ws_dir = dir.path().join("workspace");
+        std::fs::create_dir_all(&ws_dir).unwrap();
+        let store = Arc::new(octos_store::Store::open(dir.path()).unwrap());
+        let mut cfg =
+            crate::ServerConfig::new("127.0.0.1:0".parse().unwrap(), true, ws_dir.clone());
+        cfg.allow_missing_connect_info_for_tests = true;
+        let seen_counts = Arc::new(StdMutex::new(Vec::new()));
+        let backend = Arc::new(HarnessTurnBackend::with_provider(Arc::new(
+            CaptureMessagesProvider {
+                seen_counts: seen_counts.clone(),
+            },
+        )));
+        let state = crate::AppState::new(cfg, store, backend);
+        let user = state
+            .store
+            .ensure_user_with_id(
+                "local",
+                "local@octos.local",
+                "Local",
+                octos_ui_protocol::UserRole::Admin,
+            )
+            .unwrap();
+        let id = crate::AuthIdentity {
+            user,
+            is_admin_token: false,
+            raw_token: None,
+        };
+        let (sess, _) = state
+            .store
+            .open_or_create_session(
+                None,
+                &id.user.id,
+                &id.user.id,
+                &ws_dir.to_string_lossy(),
+                None,
+                Some("Rollback test"),
+            )
+            .unwrap();
+
+        let mut ev_rx = state.hub.subscribe_events();
+        // Turn 1: sends 1 message -> assistant replies (2 messages in SQLite)
+        crate::rpc::dispatch(
+            &state,
+            &id,
+            octos_ui_protocol::methods::TURN_START,
+            json!({ "session_id": sess.session_id, "input": "turn one" }),
+        )
+        .await
+        .unwrap();
+        while let Ok(ev) = tokio::time::timeout(std::time::Duration::from_secs(2), ev_rx.recv())
+            .await
+            .unwrap()
+        {
+            if ev.session_id == sess.session_id
+                && ev.notification.method == octos_ui_protocol::events::TURN_COMPLETED
+            {
+                break;
+            }
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+
+        // Rollback to seq 0 (clears all history) -> cached HarnessSession must be dropped
+        crate::rpc::dispatch(
+            &state,
+            &id,
+            octos_ui_protocol::methods::SESSION_ROLLBACK,
+            json!({ "session_id": sess.session_id, "to_seq": 0 }),
+        )
+        .await
+        .unwrap();
+
+        // Append a manual message -> cached HarnessSession invalidated again
+        crate::rpc::dispatch(
+            &state,
+            &id,
+            octos_ui_protocol::methods::SESSION_APPEND_MESSAGE,
+            json!({ "session_id": sess.session_id, "role": "user", "content": "manual note" }),
+        )
+        .await
+        .unwrap();
+
+        // Turn 2: should see 2 messages (manual note + turn two), NOT stale turn one + ack + turn two!
+        crate::rpc::dispatch(
+            &state,
+            &id,
+            octos_ui_protocol::methods::TURN_START,
+            json!({ "session_id": sess.session_id, "input": "turn two" }),
+        )
+        .await
+        .unwrap();
+        while let Ok(ev) = tokio::time::timeout(std::time::Duration::from_secs(2), ev_rx.recv())
+            .await
+            .unwrap()
+        {
+            if ev.session_id == sess.session_id
+                && ev.notification.method == octos_ui_protocol::events::TURN_COMPLETED
+            {
+                break;
+            }
+        }
+        let counts = seen_counts.lock().unwrap().clone();
+        assert_eq!(counts, vec![1, 2]);
     }
 }

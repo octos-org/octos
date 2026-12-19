@@ -86,6 +86,9 @@ pub async fn patch_user(
         .update_user_role(&id, req.role)
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
         .ok_or(StatusCode::NOT_FOUND)?;
+    if req.role != UserRole::Admin {
+        state.hub.revoke_user(&id, None, "user role updated").await;
+    }
     Ok(Json(user))
 }
 
@@ -199,10 +202,10 @@ pub async fn admin_token_status(
         .store
         .has_admin_token()
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    let (configured, source) = if state.config.admin_token.is_some() {
-        (true, "cli_or_env".to_string())
-    } else if db_has {
+    let (configured, source) = if db_has {
         (true, "store".to_string())
+    } else if state.config.admin_token.is_some() {
+        (true, "cli_or_env".to_string())
     } else {
         (false, "none".to_string())
     };

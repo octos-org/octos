@@ -164,16 +164,34 @@ impl Store {
             .filter(|s| !s.trim().is_empty())
             .map(ToOwned::to_owned)
             .unwrap_or_else(|| format!("llm_{}", Uuid::now_v7().simple()));
+        let base_url = base_url.trim();
         let models_json = serde_json::to_string(models)?;
         let now = now_ms();
 
         let conn = self.lock_conn();
+        let existing: Option<(String, String)> = conn
+            .query_row(
+                "SELECT profile_id, base_url FROM llm_routes WHERE id = ?1",
+                params![route_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let base_url_changed = match existing {
+            Some((owner_profile_id, existing_base_url)) => {
+                if owner_profile_id != profile_id {
+                    eyre::bail!("llm route `{route_id}` belongs to a different profile");
+                }
+                existing_base_url.trim().trim_end_matches('/') != base_url.trim_end_matches('/')
+            }
+            None => false,
+        };
         if is_default {
             conn.execute(
                 "UPDATE llm_routes SET is_default = 0 WHERE profile_id = ?1",
                 params![profile_id],
             )?;
         }
+        let preserve_existing_key = i32::from(!base_url_changed);
         conn.execute(
             "INSERT INTO llm_routes (id, profile_id, provider, label, base_url, api_key, models_json, is_default, updated_at_ms)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
@@ -181,24 +199,30 @@ impl Store {
                provider = excluded.provider,
                label = excluded.label,
                base_url = excluded.base_url,
-               api_key = COALESCE(excluded.api_key, llm_routes.api_key),
+               api_key = CASE
+                   WHEN excluded.api_key IS NOT NULL THEN excluded.api_key
+                   WHEN ?10 = 1 THEN llm_routes.api_key
+                   ELSE NULL
+               END,
                models_json = excluded.models_json,
                is_default = excluded.is_default,
-               updated_at_ms = excluded.updated_at_ms",
+               updated_at_ms = excluded.updated_at_ms
+             WHERE llm_routes.profile_id = excluded.profile_id",
             params![
                 route_id,
                 profile_id,
                 provider.trim(),
                 label.trim(),
-                base_url.trim(),
+                base_url,
                 api_key,
                 models_json,
                 i32::from(is_default),
-                now
+                now,
+                preserve_existing_key
             ],
         )?;
         drop(conn);
-        self.get_llm_route(&route_id)?
+        self.get_llm_route_for_profile(&route_id, profile_id)?
             .map(|s| s.config)
             .ok_or_else(|| eyre!("llm route missing after upsert"))
     }
@@ -216,6 +240,49 @@ impl Store {
         Ok(route)
     }
 
+    pub fn get_llm_route_for_profile(
+        &self,
+        id: &str,
+        profile_id: &str,
+    ) -> Result<Option<LlmRouteSecret>> {
+        let conn = self.lock_conn();
+        let route = conn
+            .query_row(
+                "SELECT id, profile_id, provider, label, base_url, api_key, models_json, is_default
+                 FROM llm_routes WHERE id = ?1 AND profile_id = ?2",
+                params![id, profile_id],
+                row_to_route,
+            )
+            .optional()?;
+        Ok(route)
+    }
+
+    pub fn select_llm_route(&self, id: &str, profile_id: &str) -> Result<bool> {
+        let conn = self.lock_conn();
+        let owner: Option<String> = conn
+            .query_row(
+                "SELECT profile_id FROM llm_routes WHERE id = ?1",
+                params![id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(owner_profile_id) = owner else {
+            return Ok(false);
+        };
+        if owner_profile_id != profile_id {
+            eyre::bail!("llm route `{id}` belongs to a different profile");
+        }
+        conn.execute(
+            "UPDATE llm_routes SET is_default = 0 WHERE profile_id = ?1",
+            params![profile_id],
+        )?;
+        let changed = conn.execute(
+            "UPDATE llm_routes SET is_default = 1, updated_at_ms = ?3 WHERE id = ?1 AND profile_id = ?2",
+            params![id, profile_id, now_ms()],
+        )?;
+        Ok(changed > 0)
+    }
+
     pub fn list_llm_routes(&self, profile_id: &str) -> Result<Vec<LlmRouteSecret>> {
         let conn = self.lock_conn();
         let mut stmt = conn.prepare(
@@ -231,6 +298,27 @@ impl Store {
     pub fn delete_llm_route(&self, id: &str) -> Result<bool> {
         let conn = self.lock_conn();
         let changed = conn.execute("DELETE FROM llm_routes WHERE id = ?1", params![id])?;
+        Ok(changed > 0)
+    }
+
+    pub fn delete_llm_route_for_profile(&self, id: &str, profile_id: &str) -> Result<bool> {
+        let conn = self.lock_conn();
+        let owner: Option<String> = conn
+            .query_row(
+                "SELECT profile_id FROM llm_routes WHERE id = ?1",
+                params![id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(owner_profile_id) = owner
+            && owner_profile_id != profile_id
+        {
+            eyre::bail!("llm route `{id}` belongs to a different profile");
+        }
+        let changed = conn.execute(
+            "DELETE FROM llm_routes WHERE id = ?1 AND profile_id = ?2",
+            params![id, profile_id],
+        )?;
         Ok(changed > 0)
     }
 
@@ -266,6 +354,23 @@ impl Store {
                 "SELECT id, profile_id, name, transport_json, enabled, created_at_ms, updated_at_ms
                  FROM mcp_connectors WHERE id = ?1",
                 params![id],
+                row_to_mcp,
+            )
+            .optional()?;
+        Ok(c)
+    }
+
+    pub fn get_mcp_connector_for_profile(
+        &self,
+        id: &str,
+        profile_id: &str,
+    ) -> Result<Option<McpConnectorConfig>> {
+        let conn = self.lock_conn();
+        let c = conn
+            .query_row(
+                "SELECT id, profile_id, name, transport_json, enabled, created_at_ms, updated_at_ms
+                 FROM mcp_connectors WHERE id = ?1 AND profile_id = ?2",
+                params![id, profile_id],
                 row_to_mcp,
             )
             .optional()?;
@@ -328,6 +433,44 @@ impl Store {
         self.get_mcp_connector(id)
     }
 
+    pub fn update_mcp_connector_for_profile(
+        &self,
+        id: &str,
+        profile_id: &str,
+        name: Option<&str>,
+        transport: Option<&McpTransport>,
+        enabled: Option<bool>,
+    ) -> Result<Option<McpConnectorConfig>> {
+        let Some(existing) = self.get_mcp_connector(id)? else {
+            return Ok(None);
+        };
+        if existing.profile_id != profile_id {
+            eyre::bail!("mcp connector `{id}` belongs to a different profile");
+        }
+        let new_name = name
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&existing.name);
+        let new_transport = transport.unwrap_or(&existing.transport);
+        let new_enabled = enabled.unwrap_or(existing.enabled);
+        let transport_json = serde_json::to_string(new_transport)?;
+        let conn = self.lock_conn();
+        conn.execute(
+            "UPDATE mcp_connectors SET name = ?2, transport_json = ?3, enabled = ?4, updated_at_ms = ?5
+             WHERE id = ?1 AND profile_id = ?6",
+            params![
+                id,
+                new_name,
+                transport_json,
+                i32::from(new_enabled),
+                now_ms(),
+                profile_id
+            ],
+        )?;
+        drop(conn);
+        self.get_mcp_connector_for_profile(id, profile_id)
+    }
+
     pub fn set_mcp_connector_enabled(&self, id: &str, enabled: bool) -> Result<bool> {
         let conn = self.lock_conn();
         let changed = conn.execute(
@@ -337,9 +480,56 @@ impl Store {
         Ok(changed > 0)
     }
 
+    pub fn set_mcp_connector_enabled_for_profile(
+        &self,
+        id: &str,
+        profile_id: &str,
+        enabled: bool,
+    ) -> Result<bool> {
+        let conn = self.lock_conn();
+        let owner: Option<String> = conn
+            .query_row(
+                "SELECT profile_id FROM mcp_connectors WHERE id = ?1",
+                params![id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(owner_profile_id) = owner
+            && owner_profile_id != profile_id
+        {
+            eyre::bail!("mcp connector `{id}` belongs to a different profile");
+        }
+        let changed = conn.execute(
+            "UPDATE mcp_connectors SET enabled = ?2, updated_at_ms = ?3 WHERE id = ?1 AND profile_id = ?4",
+            params![id, i32::from(enabled), now_ms(), profile_id],
+        )?;
+        Ok(changed > 0)
+    }
+
     pub fn delete_mcp_connector(&self, id: &str) -> Result<bool> {
         let conn = self.lock_conn();
         let changed = conn.execute("DELETE FROM mcp_connectors WHERE id = ?1", params![id])?;
+        Ok(changed > 0)
+    }
+
+    pub fn delete_mcp_connector_for_profile(&self, id: &str, profile_id: &str) -> Result<bool> {
+        let conn = self.lock_conn();
+        let owner: Option<String> = conn
+            .query_row(
+                "SELECT profile_id FROM mcp_connectors WHERE id = ?1",
+                params![id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(owner_profile_id) = owner
+            && owner_profile_id != profile_id
+        {
+            eyre::bail!("mcp connector `{id}` belongs to a different profile");
+        }
+        let changed = conn.execute(
+            "DELETE FROM mcp_connectors WHERE id = ?1 AND profile_id = ?2",
+            params![id, profile_id],
+        )?;
         Ok(changed > 0)
     }
 }
