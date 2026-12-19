@@ -9,6 +9,7 @@ pub mod harness_backend;
 pub mod hub;
 pub mod mcp;
 pub mod rpc;
+pub mod stdio;
 pub mod ws;
 
 use std::net::SocketAddr;
@@ -32,6 +33,7 @@ use uuid::Uuid;
 pub use auth::AuthIdentity;
 pub use backend::{DefaultTurnBackend, TurnBackend, TurnEvent, TurnHandle, TurnRequest};
 pub use harness_backend::HarnessTurnBackend;
+pub use stdio::serve_stdio;
 
 use crate::files::MAX_UPLOAD_BYTES;
 use crate::goal::GoalRunner;

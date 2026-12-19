@@ -20,8 +20,10 @@ use octos_harness::{
 };
 use octos_llm::{HttpProvider, Protocol};
 use octos_server::{
-    HarnessTurnBackend, ServerConfig,
+    AppState, HarnessTurnBackend, ServerConfig,
     auth::{LOGIN_LINK_TTL_SECS, SOLO_USER_ID},
+    backend::TurnBackend,
+    goal::GoalRunner,
     harness_backend::{convert_history, parse_effort, parse_protocol},
 };
 use octos_store::Store;
@@ -130,29 +132,35 @@ struct ChatArgs {
     context_window: Option<usize>,
 }
 
+#[derive(Debug, clap::Args)]
+struct ServeArgs {
+    /// Bind host (default: 127.0.0.1).
+    #[arg(long, default_value = "127.0.0.1")]
+    host: String,
+    /// Bind port (default: 8080).
+    #[arg(short, long, default_value_t = 8080)]
+    port: u16,
+    /// Enable fail-closed local single-user solo mode (loopback, no reverse proxy; or $OCTOS_SOLO_LOGIN=1).
+    #[arg(long, default_value_t = false)]
+    solo: bool,
+    /// Run OUP JSON-RPC 2.0 over stdin/stdout (newline-delimited) instead of HTTP/WebSocket.
+    #[arg(long, default_value_t = false)]
+    stdio: bool,
+    /// Optional static admin token (or $OCTOS_ADMIN_TOKEN; otherwise persisted in store).
+    #[arg(long)]
+    admin_token: Option<String>,
+    /// Default workspace root directory.
+    #[arg(short, long)]
+    workspace: Option<PathBuf>,
+}
+
 #[derive(Debug, Subcommand)]
 enum Commands {
     /// Interactive terminal chat (or single-shot with --prompt / --message).
     Chat(ChatArgs),
 
-    /// Start the thin HTTP + WebSocket server for octoscode-web.
-    Serve {
-        /// Bind host (default: 127.0.0.1).
-        #[arg(long, default_value = "127.0.0.1")]
-        host: String,
-        /// Bind port (default: 8080).
-        #[arg(short, long, default_value_t = 8080)]
-        port: u16,
-        /// Enable fail-closed local single-user solo mode (loopback, no reverse proxy; or $OCTOS_SOLO_LOGIN=1).
-        #[arg(long, default_value_t = false)]
-        solo: bool,
-        /// Optional static admin token (or $OCTOS_ADMIN_TOKEN; otherwise persisted in store).
-        #[arg(long)]
-        admin_token: Option<String>,
-        /// Default workspace root directory.
-        #[arg(short, long)]
-        workspace: Option<PathBuf>,
-    },
+    /// Start the thin HTTP + WebSocket (or `--stdio`) server for OUP clients.
+    Serve(ServeArgs),
 
     /// Initialize ~/.octos store, local profile, and optional LLM route.
     Init {
@@ -504,7 +512,7 @@ async fn main() -> std::process::ExitCode {
     let cli = Cli::parse();
     let is_chat_json = matches!(&cli.command, Commands::Chat(c) if c.json);
 
-    // Keep stdout clean for `chat` (especially `--json`); route tracing logs to stderr.
+    // Keep stdout clean for `chat` (especially `--json`) and `serve --stdio`; route tracing logs to stderr.
     tracing_subscriber::fmt()
         .with_writer(io::stderr)
         .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| {
@@ -549,47 +557,7 @@ async fn dispatch(command: Commands, data_dir: PathBuf) -> Result<()> {
     match command {
         Commands::Chat(args) => run_chat(data_dir, args).await,
 
-        Commands::Serve {
-            host,
-            port,
-            solo,
-            admin_token,
-            workspace,
-        } => {
-            let store = Arc::new(Store::open(&data_dir)?);
-            let solo = solo
-                || matches!(
-                    std::env::var("OCTOS_SOLO_LOGIN").as_deref(),
-                    Ok("1" | "true" | "TRUE" | "yes")
-                );
-            let admin_token = admin_token.or_else(|| {
-                std::env::var("OCTOS_ADMIN_TOKEN")
-                    .ok()
-                    .filter(|s| !s.trim().is_empty())
-            });
-            let bind_addr: SocketAddr = format!("{host}:{port}").parse()?;
-            let default_ws = workspace
-                .or_else(|| std::env::current_dir().ok())
-                .unwrap_or_else(|| data_dir.clone());
-            let mut cfg = ServerConfig::new(bind_addr, solo, default_ws);
-            cfg.admin_token = admin_token;
-
-            if !solo && cfg.admin_token.is_none() && !store.has_admin_token()? {
-                let tok = store.rotate_admin_token()?;
-                eprintln!(
-                    "Initialized first-run admin token (store it safely; not shown again): {tok}"
-                );
-            }
-
-            let mode = if solo {
-                "solo (local loopback)"
-            } else {
-                "multi-user"
-            };
-            eprintln!("octos serve listening on http://{bind_addr} [{mode}]");
-            let backend = Arc::new(HarnessTurnBackend::new().with_data_dir(data_dir.clone()));
-            octos_server::serve(cfg, store, backend).await
-        }
+        Commands::Serve(args) => run_serve(data_dir, args).await,
 
         Commands::Init {
             name,
@@ -667,6 +635,79 @@ async fn dispatch(command: Commands, data_dir: PathBuf) -> Result<()> {
             action,
         } => run_cron(data_dir, server, token, action).await,
     }
+}
+
+async fn run_serve(data_dir: PathBuf, args: ServeArgs) -> Result<()> {
+    let store = Arc::new(Store::open(&data_dir)?);
+    let default_ws = args
+        .workspace
+        .or_else(|| std::env::current_dir().ok())
+        .unwrap_or_else(|| data_dir.clone());
+    let backend = Arc::new(HarnessTurnBackend::new().with_data_dir(data_dir));
+
+    if args.stdio {
+        let cfg = ServerConfig::new(SocketAddr::from(([127, 0, 0, 1], 0)), true, default_ws);
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        let state = AppState::with_shutdown(cfg, store, backend.clone(), shutdown_tx.clone());
+        GoalRunner::spawn(state.clone(), shutdown_rx);
+        tracing::info!("octos serve listening on stdio [solo]");
+
+        let sig_tx = shutdown_tx.clone();
+        let signal_task = tokio::spawn(async move {
+            let ctrl_c = async {
+                let _ = tokio::signal::ctrl_c().await;
+            };
+            #[cfg(unix)]
+            let terminate = async {
+                match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+                    Ok(mut sig) => {
+                        let _ = sig.recv().await;
+                    }
+                    Err(_) => std::future::pending::<()>().await,
+                }
+            };
+            #[cfg(not(unix))]
+            let terminate = std::future::pending::<()>();
+            tokio::select! {
+                _ = ctrl_c => { tracing::info!("received SIGINT; shutting down octos stdio server"); }
+                _ = terminate => { tracing::info!("received SIGTERM; shutting down octos stdio server"); }
+            }
+            let _ = sig_tx.send(true);
+        });
+
+        let res = octos_server::serve_stdio(state).await;
+        let _ = shutdown_tx.send(true);
+        signal_task.abort();
+        backend.shutdown().await;
+        return res;
+    }
+
+    let solo = args.solo
+        || matches!(
+            std::env::var("OCTOS_SOLO_LOGIN").as_deref(),
+            Ok("1" | "true" | "TRUE" | "yes")
+        );
+    let admin_token = args.admin_token.or_else(|| {
+        std::env::var("OCTOS_ADMIN_TOKEN")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+    });
+    let bind_addr: SocketAddr = format!("{}:{}", args.host, args.port).parse()?;
+    let mut cfg = ServerConfig::new(bind_addr, solo, default_ws);
+    cfg.admin_token = admin_token;
+
+    if !solo && cfg.admin_token.is_none() && !store.has_admin_token()? {
+        let tok = store.rotate_admin_token()?;
+        eprintln!("Initialized first-run admin token (store it safely; not shown again): {tok}");
+    }
+
+    let mode = if solo {
+        "solo (local loopback)"
+    } else {
+        "multi-user"
+    };
+    eprintln!("octos serve listening on http://{bind_addr} [{mode}]");
+    octos_server::serve(cfg, store, backend).await
 }
 
 async fn run_chat(data_dir: PathBuf, args: ChatArgs) -> Result<()> {
@@ -1263,6 +1304,16 @@ mod tests {
             .is_ok()
         );
         assert!(Cli::try_parse_from(["octos", "serve", "--solo", "--port", "9090"]).is_ok());
+        let parsed_stdio = Cli::try_parse_from(["octos", "serve", "--stdio"]).unwrap();
+        assert!(matches!(
+            parsed_stdio.command,
+            Commands::Serve(ServeArgs { stdio: true, .. })
+        ));
+        let parsed_http = Cli::try_parse_from(["octos", "serve"]).unwrap();
+        assert!(matches!(
+            parsed_http.command,
+            Commands::Serve(ServeArgs { stdio: false, .. })
+        ));
         assert!(Cli::try_parse_from(["octos", "init", "--provider", "openai"]).is_ok());
         assert!(
             Cli::try_parse_from(["octos", "mcp", "add", "office", "--command", "octos-office"])
