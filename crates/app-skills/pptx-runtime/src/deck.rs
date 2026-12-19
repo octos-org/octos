@@ -238,6 +238,25 @@ fn from_spec(ctx: &Context, spec: &Spec) -> Result<Presentation> {
                 ..Default::default()
             });
         }
+        for shape in &p.native_shapes {
+            let [x, y, w, h] = shape.bounds.map(|coordinate| coordinate * scale);
+            let mut xfrm = Xfrm::new(x, y, w, h);
+            xfrm.rot = shape.rotation;
+            let color =
+                model::Rgba::from_hex(&shape.color).context("invalid native shape color")?;
+            slide.shapes.push(Shape {
+                id: ShapeId(alloc(&mut doc)?),
+                name: format!("octos:shape:{}", shape.id),
+                xfrm: Some(xfrm),
+                geom: model::Geom::preset(&shape.preset),
+                fill: Some(Fill::solid(ColorRef::rgb(color))),
+                line: Some(model::Line {
+                    fill: Some(Fill::None),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            });
+        }
         for t in &p.texts {
             slide.shapes.push(text_shape(&mut doc, spec, t)?);
         }
