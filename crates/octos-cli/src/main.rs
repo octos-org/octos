@@ -510,8 +510,24 @@ fn resolve_user_id(store: &Store, id_or_email: &str) -> Result<String> {
     Err(eyre!("user not found: {id_or_email}"))
 }
 
-#[tokio::main]
-async fn main() -> std::process::ExitCode {
+fn main() -> std::process::ExitCode {
+    if let Some(code) = octos_harness::sandbox::maybe_run_sandbox_helper() {
+        std::process::exit(code);
+    }
+    let runtime = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(error) => {
+            eprintln!("failed to initialize async runtime: {error}");
+            return std::process::ExitCode::FAILURE;
+        }
+    };
+    runtime.block_on(async_main())
+}
+
+async fn async_main() -> std::process::ExitCode {
     let cli = Cli::parse();
     let is_chat_json = matches!(&cli.command, Commands::Chat(c) if c.json);
 
