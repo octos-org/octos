@@ -141,7 +141,7 @@ impl HttpProvider {
             _ => path.to_owned(),
         };
         endpoint.set_path(&target);
-        if protocol == Protocol::Gemini {
+        if protocol == Protocol::Gemini && !endpoint.query_pairs().any(|(k, _)| k == "alt") {
             endpoint.query_pairs_mut().append_pair("alt", "sse");
         }
         let client = Client::builder()
@@ -360,9 +360,12 @@ impl HttpProvider {
                         },
                     ..
                 }) = &result
-                && message.contains("reasoning effort")
-                && message.contains("xhigh")
-                && message.contains("medium")
+                && {
+                    let lower = message.to_ascii_lowercase();
+                    (lower.contains("reasoning effort") || lower.contains("reasoning_effort"))
+                        && lower.contains("xhigh")
+                        && lower.contains("medium")
+                }
             {
                 // Some compatible endpoints only offer off, low, high and xhigh.
                 body["reasoning_effort"] = Value::from("high");
@@ -529,6 +532,10 @@ fn max_retries_for(error: &Error, overload_retries: usize) -> usize {
 }
 
 fn parse_retry_after(headers: &HeaderMap) -> Option<Duration> {
+    parse_retry_after_at(headers, SystemTime::now())
+}
+
+fn parse_retry_after_at(headers: &HeaderMap, now: SystemTime) -> Option<Duration> {
     if let Some(raw) = headers.get("retry-after-ms").and_then(|v| v.to_str().ok())
         && let Ok(ms) = raw.trim().parse::<f64>()
         && ms.is_finite()
@@ -538,12 +545,74 @@ fn parse_retry_after(headers: &HeaderMap) -> Option<Duration> {
             (ms / 1000.0).min(MAX_RETRY_AFTER_SECS),
         ));
     }
-    let raw = headers.get(RETRY_AFTER)?.to_str().ok()?;
-    let secs = raw.trim().parse::<f64>().ok()?;
-    if !secs.is_finite() || secs < 0.0 {
+    let raw = headers.get(RETRY_AFTER)?.to_str().ok()?.trim();
+    if let Ok(secs) = raw.parse::<f64>() {
+        if !secs.is_finite() || secs < 0.0 {
+            return None;
+        }
+        return Some(Duration::from_secs_f64(secs.min(MAX_RETRY_AFTER_SECS)));
+    }
+    let target = parse_http_date_unix_secs(raw)?;
+    let now_secs = now.duration_since(UNIX_EPOCH).ok()?.as_secs();
+    let delta = target.saturating_sub(now_secs);
+    Some(Duration::from_secs(delta).min(MAX_RETRY_AFTER))
+}
+
+/// Parse an RFC 7231 IMF-fixdate (`Sun, 06 Nov 1994 08:49:37 GMT`) into Unix epoch seconds.
+fn parse_http_date_unix_secs(raw: &str) -> Option<u64> {
+    let parts: Vec<&str> = raw.split_whitespace().collect();
+    if parts.len() != 6 || !parts[0].ends_with(',') || !parts[5].eq_ignore_ascii_case("GMT") {
         return None;
     }
-    Some(Duration::from_secs_f64(secs.min(MAX_RETRY_AFTER_SECS)))
+    let day: u32 = parts[1].parse().ok()?;
+    let month: u32 = match parts[2] {
+        "Jan" => 1,
+        "Feb" => 2,
+        "Mar" => 3,
+        "Apr" => 4,
+        "May" => 5,
+        "Jun" => 6,
+        "Jul" => 7,
+        "Aug" => 8,
+        "Sep" => 9,
+        "Oct" => 10,
+        "Nov" => 11,
+        "Dec" => 12,
+        _ => return None,
+    };
+    let year: i64 = parts[3].parse().ok()?;
+    let leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
+    let max_day = match month {
+        2 => {
+            if leap {
+                29
+            } else {
+                28
+            }
+        }
+        4 | 6 | 9 | 11 => 30,
+        _ => 31,
+    };
+    if !(1970..=9999).contains(&year) || !(1..=max_day).contains(&day) {
+        return None;
+    }
+    let mut hms = parts[4].split(':');
+    let hour: u64 = hms.next()?.parse().ok()?;
+    let min: u64 = hms.next()?.parse().ok()?;
+    let sec: u64 = hms.next()?.parse().ok()?;
+    if hms.next().is_some() || hour > 23 || min > 59 || sec > 60 {
+        return None;
+    }
+    // Howard Hinnant's civil-from-days inverse (UTC days since 1970-01-01).
+    let y = year - i64::from(month <= 2);
+    let era = y.div_euclid(400);
+    let yoe = (y - era * 400) as u64;
+    let m = month as u64;
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + u64::from(day) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe as i64 - 719_468;
+    let days = u64::try_from(days).ok()?;
+    Some(days * 86_400 + hour * 3_600 + min * 60 + sec)
 }
 
 fn jitter_permille() -> u64 {
@@ -614,6 +683,51 @@ mod tests {
 
         h.insert(ms_header, HeaderValue::from_static("99999"));
         assert_eq!(parse_retry_after(&h), Some(Duration::from_secs(30)));
+
+        // RFC 7231 IMF-fixdate Retry-After parsing (delta + clamping + past dates + invalid dates)
+        let mut date_hdr = HeaderMap::new();
+        let base = UNIX_EPOCH + Duration::from_secs(1_760_000_000); // Thu, 09 Oct 2025 08:53:20 GMT
+        date_hdr.insert(
+            RETRY_AFTER,
+            HeaderValue::from_static("Thu, 09 Oct 2025 08:53:32 GMT"),
+        );
+        assert_eq!(
+            parse_retry_after_at(&date_hdr, base),
+            Some(Duration::from_secs(12))
+        );
+        date_hdr.insert(
+            RETRY_AFTER,
+            HeaderValue::from_static("Thu, 09 Oct 2025 08:55:00 GMT"),
+        );
+        assert_eq!(
+            parse_retry_after_at(&date_hdr, base),
+            Some(Duration::from_secs(30))
+        );
+        date_hdr.insert(
+            RETRY_AFTER,
+            HeaderValue::from_static("Wed, 21 Oct 2015 07:28:00 GMT"),
+        );
+        assert_eq!(parse_retry_after_at(&date_hdr, base), Some(Duration::ZERO));
+        date_hdr.insert(
+            RETRY_AFTER,
+            HeaderValue::from_static("Sun, 31 Feb 2025 08:00:00 GMT"),
+        );
+        assert_eq!(parse_retry_after_at(&date_hdr, base), None);
+
+        // Gemini endpoint must not duplicate ?alt=sse when already present.
+        let gemini = HttpProvider::new(
+            Protocol::Gemini,
+            "https://generativelanguage.googleapis.com/v1beta/models/gemini-3-pro:streamGenerateContent?alt=sse",
+            Some("k".into()),
+            "models/gemini-3-pro",
+        )
+        .unwrap();
+        let alt_count = gemini
+            .endpoint
+            .query_pairs()
+            .filter(|(k, _)| k == "alt")
+            .count();
+        assert_eq!(alt_count, 1);
 
         assert_eq!(
             max_retries_for(

@@ -238,7 +238,7 @@ impl Error {
     }
 
     /// True when the error is transient (408/429/499/5xx/529 or interrupted/network failure)
-    /// and eligible for retry or provider failover. 499 is what a relay answers when the
+    /// and eligible for same-provider retry. 499 is what a relay answers when the
     /// connection behind it was closed before a reply.
     pub fn is_retryable(&self) -> bool {
         matches!(
@@ -249,6 +249,35 @@ impl Error {
                     ..
                 }
         )
+    }
+
+    /// True when [`FallbackProvider`] should fail over to a backup route.
+    ///
+    /// Includes all transient/retryable errors plus route-specific auth, billing, quota,
+    /// and missing-model errors (`401`/`402`/`403`/`404` or quota exhaustion messages)
+    /// that a different provider route can still satisfy.
+    pub fn should_failover(&self) -> bool {
+        if self.is_retryable() {
+            return true;
+        }
+        match self {
+            Self::Http {
+                status: 401..=404, ..
+            } => true,
+            Self::Http { message, .. } => {
+                let lower = message.to_ascii_lowercase();
+                [
+                    "insufficient_quota",
+                    "quota exceeded",
+                    "credit balance is too low",
+                    "billing hard limit",
+                    "out of credits",
+                ]
+                .iter()
+                .any(|needle| lower.contains(needle))
+            }
+            _ => false,
+        }
     }
 }
 
