@@ -284,3 +284,59 @@ pub trait SessionControl: Send + Sync {
     fn hint_tool_wait<'a>(&'a self, id: &'a str, eta: Duration)
     -> BoxFuture<'a, Result<(), Error>>;
 }
+
+pub(crate) fn redact_secrets(endpoint: &url::Url, api_key: Option<&str>, message: &str) -> String {
+    let mut out = message.to_owned();
+    if let Some(key) = api_key {
+        if !key.is_empty() {
+            out = out.replace(key, "[redacted]");
+        }
+        let trimmed = key.trim();
+        if !trimmed.is_empty() && trimmed != key {
+            out = out.replace(trimmed, "[redacted]");
+        }
+    }
+    let user = endpoint.username();
+    if let Some(password) = endpoint.password().filter(|p| !p.is_empty()) {
+        if !user.is_empty() {
+            out = out.replace(&format!("{user}:{password}@"), "[redacted]@");
+        }
+        out = out.replace(password, "[redacted]");
+    }
+    if !user.is_empty() {
+        out = out.replace(&format!("{user}@"), "[redacted]@");
+    }
+    if let Some(query) = endpoint.query().filter(|q| !q.is_empty()) {
+        out = out.replace(&format!("?{query}"), "?[redacted]");
+        if query != "alt=sse" {
+            out = out.replace(query, "[redacted]");
+        }
+        for part in query.split('&') {
+            if let Some((raw_k, raw_v)) = part.split_once('=')
+                && !raw_v.is_empty()
+                && !(raw_k == "alt" && raw_v == "sse")
+            {
+                out = out.replace(part, &format!("{raw_k}=[redacted]"));
+            }
+        }
+        for (k, v) in endpoint.query_pairs() {
+            if !v.is_empty() && !(k == "alt" && v == "sse") {
+                out = out.replace(&format!("{k}={v}"), &format!("{k}=[redacted]"));
+            }
+        }
+    }
+    out
+}
+
+pub(crate) fn redact_error(endpoint: &url::Url, api_key: Option<&str>, error: Error) -> Error {
+    match error {
+        Error::Http { status, message } => Error::Http {
+            status,
+            message: redact_secrets(endpoint, api_key, &message),
+        },
+        Error::Interrupted(message) => {
+            Error::Interrupted(redact_secrets(endpoint, api_key, &message))
+        }
+        Error::Protocol(message) => Error::Protocol(redact_secrets(endpoint, api_key, &message)),
+    }
+}
