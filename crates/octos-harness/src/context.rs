@@ -147,11 +147,20 @@ pub(crate) fn drop_reasoning(messages: &mut [Message]) -> bool {
     dropped
 }
 
+/// Drops reasoning from all replies in `messages` except the newest assistant
+/// reply, used as a first step during single-turn overflow recovery.
+pub(crate) fn drop_older_reasoning(messages: &mut [Message]) -> bool {
+    let Some(last_assistant) = messages.iter().rposition(|m| m.role == Role::Assistant) else {
+        return false;
+    };
+    drop_reasoning(&mut messages[..last_assistant])
+}
+
 pub(crate) fn is_results(message: &Message) -> bool {
     message.role == Role::User && matches!(message.blocks.first(), Some(Block::ToolResult { .. }))
 }
 
-fn shorten_outputs(messages: &mut [Message]) -> bool {
+pub(crate) fn shorten_outputs(messages: &mut [Message]) -> bool {
     let mut changed = false;
     for block in messages.iter_mut().flat_map(|m| &mut m.blocks) {
         if let Block::ToolResult { content, .. } = block {

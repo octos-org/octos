@@ -174,6 +174,32 @@ impl Session {
         }
     }
 
+    /// Fork this session's history, instructions, and (when supported by the
+    /// provider) its server-side context via [`SessionControl::create_context`].
+    pub async fn fork(&self) -> eyre::Result<Self> {
+        let context = if let Some(parent) = &self.context
+            && let Some(control) = parent.provider.control()
+            && let Ok(id) = control.create_context(Some(&parent.id)).await
+        {
+            Some(Context {
+                provider: parent.provider.clone(),
+                id,
+                over: false,
+            })
+        } else {
+            None
+        };
+        Ok(Self {
+            workspace: Workspace::new(self.workspace.root())?,
+            commands: Commands::default(),
+            history: self.history.clone(),
+            usage: Usage::default(),
+            instructions: self.instructions.clone(),
+            vision: Mutex::new(*self.vision.lock().unwrap()),
+            context,
+        })
+    }
+
     pub fn with_history(mut self, history: Vec<Message>) -> Self {
         self.history = history;
         self
@@ -455,7 +481,9 @@ impl Tools for Subagent<'_> {
         let run = self
             .agent
             .run(&mut session, task.into(), &host, cancel, true, &share.1);
-        match run.await {
+        let result = run.await;
+        let _ = tokio::time::timeout(Duration::from_secs(5), session.close()).await;
+        match result {
             Ok(text) => tools::Output::text(text).into(),
             Err((_, message)) => Output::error(message),
         }
@@ -491,8 +519,11 @@ struct State {
     image_limit: usize,
     /// Tokens the session may take in the request being sent.
     budget: usize,
+    /// Sticky upper bound set after provider context-overflow recovery so
+    /// subsequent iterations in the same turn do not re-inflate past it.
+    overflow_budget: Option<usize>,
     recovered_images: bool,
-    recovered_context: bool,
+    context_retries: u8,
     recovered_tokens: bool,
     nudged_plan_only: bool,
     repeats: VecDeque<(String, Value)>,
@@ -517,7 +548,11 @@ impl octos_kernel::Hook for Policy<'_> {
             let state = &mut *self.state.lock().unwrap();
             let output_reserve = (state.model.max_output_tokens as usize).min(16_384);
             let reserved = self.fixed + output_reserve;
-            state.budget = self.config.context_window.saturating_sub(reserved).max(768);
+            let mut budget = self.config.context_window.saturating_sub(reserved).max(768);
+            if let Some(cap) = state.overflow_budget {
+                budget = budget.min(cap);
+            }
+            state.budget = budget;
             (state.budget, state.task)
         };
         let over = context::estimate(history) > budget;
@@ -588,14 +623,38 @@ impl octos_kernel::Hook for Policy<'_> {
             state.recovered_images = true;
             return Recover::Retry;
         }
-        if !state.recovered_context && error.context_overflow() {
-            state.recovered_context = true;
+        if state.context_retries < 2 && error.context_overflow() {
+            state.context_retries += 1;
             let tokens_before = context::estimate(history);
-            let half = (state.budget / 2).max(512);
-            // Reasoning of the tasks before this one goes first, then the
-            // session is cut.
-            let dropped = context::drop_reasoning(&mut history[..state.task]);
-            if context::compact(history, &mut state.task, half, half) || dropped {
+            let target = state.budget.min(tokens_before).div_ceil(2).max(512);
+            // Strip reasoning from earlier turns first, then older in-turn
+            // reasoning before cutting messages; on a second overflow strip any
+            // remaining reasoning and force-compact to `target`.
+            let mut dropped = context::drop_reasoning(&mut history[..state.task]);
+            if !dropped || context::estimate(history) > state.budget {
+                dropped |= context::drop_older_reasoning(&mut history[state.task..]);
+            }
+            if state.context_retries >= 2 {
+                dropped |= context::drop_reasoning(&mut history[state.task..]);
+            }
+            let need_trim =
+                state.context_retries >= 2 || !dropped || context::estimate(history) > state.budget;
+            let trimmed = if need_trim {
+                context::compact(history, &mut state.task, target, target)
+            } else {
+                false
+            };
+            let shrunk = dropped
+                || trimmed
+                || context::drop_reasoning(&mut history[state.task..])
+                || context::shorten_outputs(history);
+            if shrunk {
+                let cap = if trimmed {
+                    target
+                } else {
+                    context::estimate(history).max(target).min(state.budget)
+                };
+                state.overflow_budget = Some(cap);
                 self.host
                     .event(compacted("trim", tokens_before, history, Usage::default()));
                 return Recover::Retry;
@@ -1309,5 +1368,184 @@ mod tests {
             .unwrap_err();
         assert_eq!(err.code, "output_truncated");
         assert_eq!(consecutive.seen_options.lock().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn single_turn_overflow_strips_older_in_turn_reasoning_and_escalates() {
+        struct OverflowScript {
+            steps: Mutex<VecDeque<Result<Vec<Block>, octos_llm::Error>>>,
+            seen_messages: Mutex<Vec<Vec<Message>>>,
+        }
+
+        impl LlmProvider for OverflowScript {
+            fn stream(
+                &self,
+                request: Request,
+            ) -> futures::stream::BoxStream<'static, Result<Event, octos_llm::Error>> {
+                self.seen_messages.lock().unwrap().push(request.messages);
+                match self.steps.lock().unwrap().pop_front().unwrap() {
+                    Ok(blocks) => {
+                        let reason = if blocks.iter().any(|b| matches!(b, Block::ToolCall(_))) {
+                            StopReason::ToolUse
+                        } else {
+                            StopReason::EndTurn
+                        };
+                        Box::pin(futures::stream::iter(vec![Ok(Event::Done {
+                            reason,
+                            blocks,
+                        })]))
+                    }
+                    Err(error) => Box::pin(futures::stream::iter(vec![Err(error)])),
+                }
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.txt"), "alpha").unwrap();
+        std::fs::write(dir.path().join("b.txt"), "beta").unwrap();
+        let cancel = CancellationToken::new();
+        let overflow = || octos_llm::Error::Http {
+            status: 400,
+            message: "context_length_exceeded: dense tokens".into(),
+        };
+        let has_reasoning = |msg: &Message| {
+            msg.blocks
+                .iter()
+                .any(|b| matches!(b, Block::Reasoning { .. }))
+        };
+
+        // Single-turn task (state.task == 0) well below budget/2 by byte heuristic:
+        // - Call 1 & 2 produce reasoning + read_file calls
+        // - Call 3 hits ContextOverflow #1 -> strips older in-turn reasoning (call 1), keeps newest (call 2)
+        // - Call 4 hits ContextOverflow #2 -> strips remaining in-turn reasoning (call 2)
+        // - Call 5 succeeds.
+        let script = Arc::new(OverflowScript {
+            steps: Mutex::new(VecDeque::from([
+                Ok(vec![
+                    Block::Reasoning {
+                        text: "thought-1".repeat(200),
+                        signature: None,
+                    },
+                    Block::ToolCall(ToolCall {
+                        id: "c1".into(),
+                        name: "read_file".into(),
+                        arguments: serde_json::json!({"path": "a.txt"}),
+                        signature: None,
+                        invalid_arguments: false,
+                    }),
+                ]),
+                Ok(vec![
+                    Block::Reasoning {
+                        text: "thought-2".repeat(200),
+                        signature: None,
+                    },
+                    Block::ToolCall(ToolCall {
+                        id: "c2".into(),
+                        name: "read_file".into(),
+                        arguments: serde_json::json!({"path": "b.txt"}),
+                        signature: None,
+                        invalid_arguments: false,
+                    }),
+                ]),
+                Err(overflow()),
+                Err(overflow()),
+                Ok(vec![Block::Text {
+                    text: "recovered in single turn".into(),
+                }]),
+            ])),
+            seen_messages: Mutex::new(Vec::new()),
+        });
+        let config = AgentConfig {
+            context_window: 131_072,
+            require_approval: false,
+            sandbox: false,
+            ..AgentConfig::default()
+        };
+        let mut session = Session::new(dir.path()).unwrap();
+        let res = Agent::new(script.clone(), config)
+            .turn(&mut session, "read both files", &(), &cancel)
+            .await
+            .unwrap();
+        assert_eq!(res.text, "recovered in single turn");
+
+        let seen = script.seen_messages.lock().unwrap();
+        assert_eq!(seen.len(), 5);
+        // Retry #1 (seen[3]): earlier in-turn reasoning (msg 1) stripped, latest (msg 3) kept.
+        assert!(!has_reasoning(&seen[3][1]));
+        assert!(has_reasoning(&seen[3][3]));
+        // Retry #2 (seen[4]): remaining in-turn reasoning stripped as well.
+        assert!(seen[4].iter().all(|m| !has_reasoning(m)));
+    }
+
+    #[tokio::test]
+    async fn session_fork_calls_create_context_with_parent_and_copies_history() {
+        struct ForkControl(Mutex<Vec<Option<String>>>);
+        impl octos_llm::SessionControl for ForkControl {
+            fn create_context<'a>(
+                &'a self,
+                parent: Option<&'a str>,
+            ) -> futures::future::BoxFuture<'a, Result<String, octos_llm::Error>> {
+                self.0.lock().unwrap().push(parent.map(str::to_string));
+                let id = match parent {
+                    Some(p) => format!("fork-of-{p}"),
+                    None => "root-ctx".into(),
+                };
+                Box::pin(async move { Ok(id) })
+            }
+            fn drop_context<'a>(
+                &'a self,
+                _id: &'a str,
+            ) -> futures::future::BoxFuture<'a, Result<(), octos_llm::Error>> {
+                Box::pin(async { Ok(()) })
+            }
+            fn pin_context<'a>(
+                &'a self,
+                _id: &'a str,
+                _ttl: Duration,
+            ) -> futures::future::BoxFuture<'a, Result<(), octos_llm::Error>> {
+                Box::pin(async { Ok(()) })
+            }
+            fn hint_tool_wait<'a>(
+                &'a self,
+                _id: &'a str,
+                _eta: Duration,
+            ) -> futures::future::BoxFuture<'a, Result<(), octos_llm::Error>> {
+                Box::pin(async { Ok(()) })
+            }
+        }
+        struct ForkProvider(ForkControl);
+        impl LlmProvider for ForkProvider {
+            fn stream(
+                &self,
+                _request: Request,
+            ) -> futures::stream::BoxStream<'static, Result<Event, octos_llm::Error>> {
+                Box::pin(futures::stream::iter(vec![Ok(Event::Done {
+                    reason: StopReason::EndTurn,
+                    blocks: vec![Block::Text { text: "ok".into() }],
+                })]))
+            }
+            fn control(&self) -> Option<&dyn octos_llm::SessionControl> {
+                Some(&self.0)
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let cancel = CancellationToken::new();
+        let provider = Arc::new(ForkProvider(ForkControl(Mutex::new(Vec::new()))));
+        let agent = Agent::new(provider.clone(), AgentConfig::default());
+        let mut parent = Session::new(dir.path()).unwrap().with_instructions("rules");
+        agent.turn(&mut parent, "hi", &(), &cancel).await.unwrap();
+
+        let child = parent.fork().await.unwrap();
+        assert_eq!(child.history(), parent.history());
+        assert_eq!(child.instructions, "rules");
+        assert_eq!(
+            child.context.as_ref().map(|c| c.id.as_str()),
+            Some("fork-of-root-ctx")
+        );
+        assert_eq!(
+            *provider.0.0.lock().unwrap(),
+            vec![None, Some("root-ctx".into())]
+        );
     }
 }
