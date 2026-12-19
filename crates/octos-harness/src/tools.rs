@@ -7,7 +7,7 @@ use octos_llm::{Block, ToolCall, ToolSpec};
 use regex::Regex;
 use serde_json::{Value, json};
 
-use crate::{context, exec::Commands, patch, workspace::Workspace};
+use crate::{UserQuestion, context, exec::Commands, patch, workspace::Workspace};
 
 const OUTPUT_LIMIT: usize = 24_000;
 
@@ -108,6 +108,135 @@ fn spec(name: &str, description: &str, required: &[&str], properties: Value) -> 
         name: name.into(),
         description: description.into(),
         parameters: json!({"type":"object","properties":properties,"required":required}),
+    }
+}
+
+pub(crate) fn ask_user_spec() -> ToolSpec {
+    spec(
+        "ask_user",
+        "Ask the user one or more structured clarifying questions and wait for their answers.",
+        &[],
+        json!({
+            "question": {
+                "type": "string",
+                "description": "Single question shorthand when asking one question."
+            },
+            "questions": {
+                "type": "array",
+                "description": "List of structured questions to present to the user.",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "id": { "type": "string" },
+                        "question": { "type": "string" },
+                        "options": {
+                            "type": "array",
+                            "items": { "type": "string" }
+                        },
+                        "multi_select": { "type": "boolean" }
+                    },
+                    "required": ["id", "question"]
+                }
+            }
+        }),
+    )
+}
+
+pub(crate) fn parse_user_questions(args: &Value) -> Result<Vec<UserQuestion>> {
+    let obj = args
+        .as_object()
+        .ok_or_else(|| eyre!("ask_user arguments must be a JSON object"))?;
+    if let Some(raw_questions) = obj.get("questions").filter(|v| !v.is_null()) {
+        let items = raw_questions
+            .as_array()
+            .ok_or_else(|| eyre!("`questions` must be an array"))?;
+        if items.is_empty() {
+            bail!("`questions` must not be empty");
+        }
+        let mut parsed = Vec::with_capacity(items.len());
+        for (idx, item) in items.iter().enumerate() {
+            let item_obj = item
+                .as_object()
+                .ok_or_else(|| eyre!("each entry in `questions` must be an object"))?;
+            let question = item_obj
+                .get("question")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| eyre!("each question requires a non-empty `question` string"))?
+                .to_string();
+            let id = parse_optional_id(item_obj.get("id"), idx + 1)?;
+            let options = parse_question_options(item_obj.get("options"))?;
+            let multi_select = parse_optional_bool(item_obj.get("multi_select"), "multi_select")?;
+            parsed.push(UserQuestion {
+                id,
+                question,
+                options,
+                multi_select,
+            });
+        }
+        return Ok(parsed);
+    }
+    if let Some(raw_question) = obj.get("question").filter(|v| !v.is_null()) {
+        let question = raw_question
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| eyre!("`question` must be a non-empty string"))?
+            .to_string();
+        let id = parse_optional_id(obj.get("id"), 1)?;
+        let options = parse_question_options(obj.get("options"))?;
+        let multi_select = parse_optional_bool(obj.get("multi_select"), "multi_select")?;
+        return Ok(vec![UserQuestion {
+            id,
+            question,
+            options,
+            multi_select,
+        }]);
+    }
+    bail!("ask_user requires a non-empty `questions` array or `question` string")
+}
+
+fn parse_optional_id(value: Option<&Value>, index: usize) -> Result<String> {
+    match value {
+        None | Some(Value::Null) => Ok(format!("q{index}")),
+        Some(Value::String(s)) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                Ok(format!("q{index}"))
+            } else {
+                Ok(trimmed.to_string())
+            }
+        }
+        Some(_) => bail!("question `id` must be a string"),
+    }
+}
+
+fn parse_question_options(value: Option<&Value>) -> Result<Vec<String>> {
+    match value {
+        None | Some(Value::Null) => Ok(Vec::new()),
+        Some(Value::Array(arr)) => {
+            let mut out = Vec::with_capacity(arr.len());
+            for entry in arr {
+                let s = entry
+                    .as_str()
+                    .ok_or_else(|| eyre!("`options` entries must be strings"))?
+                    .trim();
+                if !s.is_empty() {
+                    out.push(s.to_string());
+                }
+            }
+            Ok(out)
+        }
+        Some(_) => bail!("`options` must be an array of strings"),
+    }
+}
+
+fn parse_optional_bool(value: Option<&Value>, field: &str) -> Result<bool> {
+    match value {
+        None | Some(Value::Null) => Ok(false),
+        Some(Value::Bool(b)) => Ok(*b),
+        Some(_) => bail!("`{field}` must be a boolean"),
     }
 }
 
@@ -495,5 +624,63 @@ mod tests {
         .await
         .unwrap();
         assert!(!out.is_error);
+    }
+
+    #[test]
+    fn parse_user_questions_supports_structured_list_shorthand_and_rejects_invalid() {
+        let structured = parse_user_questions(&json!({
+            "questions": [
+                {
+                    "id": "env",
+                    "question": "Which environment?",
+                    "options": ["staging", "production"],
+                    "multi_select": false
+                },
+                {
+                    "id": "checks",
+                    "question": "Which checks to run?",
+                    "options": ["unit", "lint"],
+                    "multi_select": true
+                }
+            ]
+        }))
+        .unwrap();
+        assert_eq!(structured.len(), 2);
+        assert_eq!(structured[0].id, "env");
+        assert_eq!(structured[0].options, vec!["staging", "production"]);
+        assert!(!structured[0].multi_select);
+        assert_eq!(structured[1].id, "checks");
+        assert!(structured[1].multi_select);
+
+        let shorthand = parse_user_questions(&json!({
+            "question": "Proceed with migration?",
+            "options": ["Yes", "No"]
+        }))
+        .unwrap();
+        assert_eq!(
+            shorthand,
+            vec![UserQuestion {
+                id: "q1".into(),
+                question: "Proceed with migration?".into(),
+                options: vec!["Yes".into(), "No".into()],
+                multi_select: false,
+            }]
+        );
+
+        for invalid in [
+            json!({}),
+            json!({"questions": []}),
+            json!({"questions": "not-an-array"}),
+            json!({"questions": [{"id": "q1", "question": "  "}]}),
+            json!({"questions": [{"id": 123, "question": "bad id"}]}),
+            json!({"questions": [{"id": "q1", "question": "ok", "options": [1]}]}),
+            json!({"questions": [{"id": "q1", "question": "ok", "multi_select": "yes"}]}),
+            json!({"question": "   "}),
+        ] {
+            assert!(
+                parse_user_questions(&invalid).is_err(),
+                "expected error for {invalid}"
+            );
+        }
     }
 }

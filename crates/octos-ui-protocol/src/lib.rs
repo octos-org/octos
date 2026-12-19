@@ -227,6 +227,8 @@ pub mod events {
     pub const APPROVAL_DECIDED: &str = "approval/decided";
     pub const APPROVAL_CANCELLED: &str = "approval/cancelled";
     pub const USER_QUESTION_REQUESTED: &str = "user_question/requested";
+    pub const USER_QUESTION_ANSWERED: &str = "user_question/answered";
+    pub const USER_QUESTION_CANCELLED: &str = "user_question/cancelled";
     pub const FILE_ATTACHED: &str = "file/attached";
     pub const PLAN_UPDATED: &str = "plan/updated";
     pub const PROGRESS_UPDATED: &str = "progress/updated";

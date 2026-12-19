@@ -395,6 +395,9 @@ async fn run_registered_goal_turn(
         actor_is_admin: false,
         history,
         permission_profile: sess.permission_profile,
+        approval_scopes: Vec::new(),
+        allow_saved_approval_scopes: false,
+        allow_user_questions: false,
         model: sess
             .model
             .clone()
@@ -512,6 +515,26 @@ async fn run_registered_goal_turn(
                         "request_id": request_id,
                         "decision": ApprovalDecision::Deny,
                         "reason": format!("autonomous goal denied approval for `{tool_name}`"),
+                    }),
+                );
+            }
+            TurnEvent::UserQuestionRequested(question) => {
+                let request_id = question.request_id.clone();
+                let _ = state
+                    .backend
+                    .respond_user_question(
+                        &sess.session_id,
+                        &request_id,
+                        json!({ "error": "autonomous goal cannot answer interactive user questions" }),
+                    )
+                    .await;
+                state.hub.emit_session_event(
+                    &sess.session_id,
+                    Some(turn_id),
+                    events::USER_QUESTION_CANCELLED,
+                    json!({
+                        "request_id": request_id,
+                        "reason": "autonomous goal cannot answer interactive user questions",
                     }),
                 );
             }

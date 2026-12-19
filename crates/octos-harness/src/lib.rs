@@ -10,7 +10,8 @@ mod tools;
 mod workspace;
 
 pub use agent::{
-    Agent, AgentConfig, ApprovalSink, Compaction, Hook, Session, TurnError, TurnEvent, TurnResult,
+    Agent, AgentConfig, ApprovalSink, Compaction, Hook, QuestionSink, Session, TurnError,
+    TurnEvent, TurnResult, UserQuestion,
 };
 pub use mcp::{McpConfig, McpManager};
 pub use octos_llm::{Block, Effort, Message, Options, Role, ToolCall, Usage};

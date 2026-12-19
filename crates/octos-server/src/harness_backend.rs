@@ -15,15 +15,16 @@ use chrono::Utc;
 use eyre::{Result, eyre};
 use octos_harness::{
     Agent, AgentConfig, ApprovalSink, Block as HarnessBlock, CancellationToken, Effort, Hook,
-    McpConfig, McpManager, Message as HarnessMessage, Role as HarnessRole,
+    McpConfig, McpManager, Message as HarnessMessage, QuestionSink, Role as HarnessRole,
     Session as HarnessSession, ToolCall as HarnessToolCall, TurnEvent as HarnessEvent,
-    instructions,
+    UserQuestion as HarnessUserQuestion, instructions,
 };
 use octos_llm::{FallbackProvider, HttpProvider, LlmProvider, NamedProvider, Protocol};
 use octos_store::LlmRouteSecret;
 use octos_ui_protocol::{
     ApprovalDecision, McpConnectorConfig, McpTransport, MediaAttachment, MessageRecord,
-    PendingApproval, PermissionProfile, ToolCallRecord, ToolStatusItem, TurnUsage,
+    PendingApproval, PendingUserQuestion, PermissionProfile, ToolCallRecord, ToolStatusItem,
+    TurnUsage, UserQuestionItem,
 };
 use serde_json::Value;
 use tokio::sync::{Mutex as AsyncMutex, mpsc, oneshot};
@@ -42,6 +43,7 @@ struct CachedSession {
 
 type PendingApprovalMap =
     Arc<StdMutex<HashMap<String, (String, oneshot::Sender<ApprovalDecision>)>>>;
+type PendingQuestionMap = Arc<StdMutex<HashMap<String, (String, oneshot::Sender<Value>)>>>;
 type SessionAllowedMap = Arc<StdMutex<HashMap<String, HashSet<String>>>>;
 type SessionPool = Arc<StdMutex<HashMap<String, CachedSession>>>;
 type ActiveCancelMap = Arc<StdMutex<HashMap<String, (String, CancellationToken)>>>;
@@ -78,6 +80,7 @@ pub struct HarnessTurnBackend {
     max_cached_sessions: usize,
     active_cancels: ActiveCancelMap,
     pending_approvals: PendingApprovalMap,
+    pending_questions: PendingQuestionMap,
     session_allowed_tools: SessionAllowedMap,
     data_dir: Option<PathBuf>,
     provider_override: Option<Arc<dyn LlmProvider>>,
@@ -100,6 +103,7 @@ impl HarnessTurnBackend {
             max_cached_sessions: MAX_CACHED_SESSIONS,
             active_cancels: Arc::new(StdMutex::new(HashMap::new())),
             pending_approvals: Arc::new(StdMutex::new(HashMap::new())),
+            pending_questions: Arc::new(StdMutex::new(HashMap::new())),
             session_allowed_tools: Arc::new(StdMutex::new(HashMap::new())),
             data_dir: None,
             provider_override: None,
@@ -654,7 +658,10 @@ struct HarnessHook {
     turn_id: String,
     events: mpsc::UnboundedSender<TurnEvent>,
     pending_approvals: PendingApprovalMap,
+    pending_questions: PendingQuestionMap,
     session_allowed_tools: SessionAllowedMap,
+    allow_saved_approval_scopes: bool,
+    allow_user_questions: bool,
     cancel: CancellationToken,
     reasoning: StdMutex<String>,
     tool_calls: StdMutex<Vec<ToolCallRecord>>,
@@ -663,12 +670,13 @@ struct HarnessHook {
 #[async_trait]
 impl ApprovalSink for HarnessHook {
     async fn approve(&self, call: &HarnessToolCall, workspace: &Path) -> bool {
-        let already_allowed = self
-            .session_allowed_tools
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(&self.session_id)
-            .is_some_and(|set| set.contains(&call.name));
+        let already_allowed = self.allow_saved_approval_scopes
+            && self
+                .session_allowed_tools
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&self.session_id)
+                .is_some_and(|set| set.contains(&call.name));
         let request_id = format!("apr_{}", Uuid::now_v7().simple());
         if already_allowed {
             let _ = self.events.send(TurnEvent::ApprovalAutoResolved {
@@ -713,7 +721,7 @@ impl ApprovalSink for HarnessHook {
             }
         };
 
-        if matches!(decision, ApprovalDecision::AllowSession) {
+        if self.allow_saved_approval_scopes && matches!(decision, ApprovalDecision::AllowSession) {
             self.session_allowed_tools
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -729,9 +737,85 @@ impl ApprovalSink for HarnessHook {
     }
 }
 
+#[async_trait]
+impl QuestionSink for HarnessHook {
+    async fn ask(&self, questions: Vec<HarnessUserQuestion>) -> Option<Value> {
+        let request_id = format!("qst_{}", Uuid::now_v7().simple());
+        let (tx, rx) = oneshot::channel();
+        self.pending_questions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(request_id.clone(), (self.session_id.clone(), tx));
+
+        struct PendingQuestionCleanup {
+            pending_questions: PendingQuestionMap,
+            events: mpsc::UnboundedSender<TurnEvent>,
+            request_id: String,
+            resolved: bool,
+        }
+
+        impl Drop for PendingQuestionCleanup {
+            fn drop(&mut self) {
+                self.pending_questions
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&self.request_id);
+                if !self.resolved {
+                    let _ = self.events.send(TurnEvent::UserQuestionCancelled {
+                        request_id: self.request_id.clone(),
+                    });
+                }
+            }
+        }
+
+        let mut cleanup = PendingQuestionCleanup {
+            pending_questions: self.pending_questions.clone(),
+            events: self.events.clone(),
+            request_id: request_id.clone(),
+            resolved: false,
+        };
+
+        let pending = PendingUserQuestion {
+            request_id: request_id.clone(),
+            session_id: self.session_id.clone(),
+            turn_id: self.turn_id.clone(),
+            questions: questions
+                .into_iter()
+                .map(|q| UserQuestionItem {
+                    id: q.id,
+                    question: q.question,
+                    options: q.options,
+                    multi_select: q.multi_select,
+                })
+                .collect(),
+            created_at: Utc::now(),
+        };
+        let _ = self.events.send(TurnEvent::UserQuestionRequested(pending));
+
+        let answers = tokio::select! {
+            _ = self.cancel.cancelled() => return None,
+            res = rx => match res {
+                Ok(answers) => answers,
+                Err(_) => return None,
+            }
+        };
+
+        cleanup.resolved = true;
+        let _ = self.events.send(TurnEvent::UserQuestionAnswered {
+            request_id,
+            answers: answers.clone(),
+        });
+        Some(answers)
+    }
+}
+
 impl Hook for HarnessHook {
     fn approvals(&self) -> Option<&dyn ApprovalSink> {
         Some(self)
+    }
+
+    fn questions(&self) -> Option<&dyn QuestionSink> {
+        self.allow_user_questions.then_some(self)
     }
 
     fn event(&self, event: HarnessEvent) {
@@ -947,7 +1031,20 @@ impl TurnBackend for HarnessTurnBackend {
         let session_res =
             self.get_or_open_session(&req.session_id, &req.workspace_root, &req.history);
         let pending_approvals = self.pending_approvals.clone();
+        let pending_questions = self.pending_questions.clone();
         let session_allowed_tools = self.session_allowed_tools.clone();
+        if req.allow_saved_approval_scopes && !req.approval_scopes.is_empty() {
+            let mut allowed = session_allowed_tools
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let entry = allowed.entry(req.session_id.clone()).or_default();
+            for scope in &req.approval_scopes {
+                let trimmed = scope.trim();
+                if !trimmed.is_empty() {
+                    entry.insert(trimmed.to_string());
+                }
+            }
+        }
         let active_cancels = self.active_cancels.clone();
         let allow_private_mcp_urls = self.allow_private_mcp_urls;
         let data_dir = self.data_dir.clone();
@@ -1035,7 +1132,10 @@ impl TurnBackend for HarnessTurnBackend {
                 turn_id: req.turn_id.clone(),
                 events: raw_tx.clone(),
                 pending_approvals,
+                pending_questions,
                 session_allowed_tools,
+                allow_saved_approval_scopes: req.allow_saved_approval_scopes,
+                allow_user_questions: req.allow_user_questions,
                 cancel: cancel.clone(),
                 reasoning: StdMutex::new(String::new()),
                 tool_calls: StdMutex::new(Vec::new()),
@@ -1098,10 +1198,27 @@ impl TurnBackend for HarnessTurnBackend {
 
     async fn respond_user_question(
         &self,
-        _session_id: &str,
-        _request_id: &str,
-        _answers: Value,
+        session_id: &str,
+        request_id: &str,
+        answers: Value,
     ) -> Result<()> {
+        let mut map = self
+            .pending_questions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        match map.get(request_id) {
+            Some((owner_session_id, _)) if owner_session_id != session_id => {
+                eyre::bail!(
+                    "user question `{request_id}` does not belong to session `{session_id}`"
+                );
+            }
+            Some(_) => {
+                if let Some((_, tx)) = map.remove(request_id) {
+                    let _ = tx.send(answers);
+                }
+            }
+            None => {}
+        }
         Ok(())
     }
 
@@ -1149,6 +1266,15 @@ impl TurnBackend for HarnessTurnBackend {
                 description: Some("Delegate a focused task to a child agent context".into()),
                 enabled: true,
             },
+            ToolStatusItem {
+                name: "ask_user".into(),
+                source: "builtin".into(),
+                description: Some(
+                    "Ask the user structured clarifying questions during an interactive turn"
+                        .into(),
+                ),
+                enabled: true,
+            },
         ]
     }
 
@@ -1162,6 +1288,10 @@ impl TurnBackend for HarnessTurnBackend {
             cancel.cancel();
         }
         self.pending_approvals
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|_, (sid, _)| sid != session_id);
+        self.pending_questions
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .retain(|_, (sid, _)| sid != session_id);
@@ -1184,6 +1314,14 @@ impl TurnBackend for HarnessTurnBackend {
             cancel.cancel();
         }
         self.pending_approvals
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        self.pending_questions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        self.session_allowed_tools
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clear();
@@ -1391,6 +1529,9 @@ mod tests {
             actor_is_admin: false,
             history: Vec::new(),
             permission_profile: PermissionProfile::Sandbox,
+            approval_scopes: Vec::new(),
+            allow_saved_approval_scopes: true,
+            allow_user_questions: true,
             model: Some("test-model".into()),
             effort: Some("medium".into()),
             llm_route: None,
@@ -1507,6 +1648,9 @@ mod tests {
             actor_is_admin: false,
             history: Vec::new(),
             permission_profile: PermissionProfile::Full,
+            approval_scopes: Vec::new(),
+            allow_saved_approval_scopes: true,
+            allow_user_questions: true,
             model: None,
             effort: None,
             llm_route: None,
@@ -1541,6 +1685,9 @@ mod tests {
             actor_is_admin: false,
             history: Vec::new(),
             permission_profile: PermissionProfile::Full,
+            approval_scopes: Vec::new(),
+            allow_saved_approval_scopes: true,
+            allow_user_questions: true,
             model: None,
             effort: None,
             llm_route: Some(LlmRouteSecret {
@@ -1756,6 +1903,9 @@ mod tests {
             actor_is_admin: false,
             history: Vec::new(),
             permission_profile: PermissionProfile::Full,
+            approval_scopes: Vec::new(),
+            allow_saved_approval_scopes: true,
+            allow_user_questions: true,
             model: None,
             effort: None,
             llm_route: None,
@@ -2208,6 +2358,9 @@ mod tests {
             actor_is_admin: false,
             history: Vec::new(),
             permission_profile: PermissionProfile::Full,
+            approval_scopes: Vec::new(),
+            allow_saved_approval_scopes: true,
+            allow_user_questions: true,
             model: Some("gpt-5".into()),
             effort: None,
             llm_route: None,
@@ -2555,6 +2708,626 @@ mod tests {
         assert_eq!(
             resolve_turn_limits(Some("claude-3-haiku-20240307"), Some("0"), Some("nope")),
             (200_000, 4_096)
+        );
+    }
+
+    #[tokio::test]
+    async fn allow_session_persists_tool_scope_and_auto_resolves_after_restart() {
+        struct RepeatingWriteProvider {
+            step: AtomicUsize,
+        }
+
+        impl LlmProvider for RepeatingWriteProvider {
+            fn stream(
+                &self,
+                _request: Request,
+            ) -> BoxStream<'static, Result<Event, octos_llm::Error>> {
+                let n = self.step.fetch_add(1, Ordering::SeqCst);
+                if n.is_multiple_of(2) {
+                    let call = ToolCall {
+                        id: format!("call_{n}"),
+                        name: "write_file".into(),
+                        arguments: json!({ "path": "hello.txt", "content": "hi from harness" }),
+                        signature: None,
+                        invalid_arguments: false,
+                    };
+                    Box::pin(stream::iter(vec![Ok(Event::Done {
+                        reason: StopReason::ToolUse,
+                        blocks: vec![Block::ToolCall(call)],
+                    })]))
+                } else {
+                    Box::pin(stream::iter(vec![
+                        Ok(Event::TextDelta("Wrote hello.txt".into())),
+                        Ok(Event::Done {
+                            reason: StopReason::EndTurn,
+                            blocks: vec![Block::Text {
+                                text: "Wrote hello.txt".into(),
+                            }],
+                        }),
+                    ]))
+                }
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("workspace");
+        std::fs::create_dir_all(&ws).unwrap();
+        let store = Arc::new(octos_store::Store::open(dir.path()).unwrap());
+        let mut cfg = crate::ServerConfig::new("127.0.0.1:0".parse().unwrap(), true, ws.clone());
+        cfg.allow_missing_connect_info_for_tests = true;
+
+        // First server instance: Turn 1 requests write_file -> user approves AllowSession with blank scope.
+        let backend1 = Arc::new(HarnessTurnBackend::with_provider(Arc::new(
+            RepeatingWriteProvider {
+                step: AtomicUsize::new(0),
+            },
+        )));
+        let state1 = crate::AppState::new(cfg.clone(), store.clone(), backend1);
+        let user = store
+            .ensure_user_with_id(
+                "usr_scope",
+                "scope@octos.local",
+                "Owner",
+                octos_ui_protocol::UserRole::Admin,
+            )
+            .unwrap();
+        let identity = crate::AuthIdentity {
+            user: user.clone(),
+            is_admin_token: false,
+            raw_token: None,
+        };
+        let (sess, _) = store
+            .open_or_create_session(
+                None,
+                &user.id,
+                &user.id,
+                &ws.to_string_lossy(),
+                None,
+                Some("Persistent Scopes"),
+            )
+            .unwrap();
+
+        let mut ev_rx1 = state1.hub.subscribe_events();
+        crate::rpc::dispatch(
+            &state1,
+            &identity,
+            octos_ui_protocol::methods::TURN_START,
+            json!({
+                "session_id": sess.session_id,
+                "input": "write file turn 1",
+                "permission_profile": "sandbox"
+            }),
+        )
+        .await
+        .unwrap();
+
+        let mut saw_requested_1 = false;
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        while tokio::time::Instant::now() < deadline {
+            let ev = tokio::time::timeout(std::time::Duration::from_secs(2), ev_rx1.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            if ev.session_id != sess.session_id {
+                continue;
+            }
+            if ev.notification.method == octos_ui_protocol::events::APPROVAL_REQUESTED {
+                saw_requested_1 = true;
+                let req_id = ev.notification.params["payload"]["request_id"]
+                    .as_str()
+                    .unwrap()
+                    .to_string();
+                // Omit/blank `scope`: server must resolve and persist the tool name (`write_file`).
+                crate::rpc::dispatch(
+                    &state1,
+                    &identity,
+                    octos_ui_protocol::methods::APPROVAL_RESPOND,
+                    json!({
+                        "session_id": sess.session_id,
+                        "request_id": req_id,
+                        "decision": "allow_session",
+                        "scope": "   "
+                    }),
+                )
+                .await
+                .unwrap();
+            } else if ev.notification.method == octos_ui_protocol::events::TURN_COMPLETED {
+                break;
+            }
+        }
+        assert!(saw_requested_1);
+
+        // Persisted scope is visible in approval/scopes/list and session/hydrate.
+        let scopes_res = crate::rpc::dispatch(
+            &state1,
+            &identity,
+            octos_ui_protocol::methods::APPROVAL_SCOPES_LIST,
+            json!({ "session_id": sess.session_id }),
+        )
+        .await
+        .unwrap();
+        let scopes: Vec<&str> = scopes_res["scopes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|s| s["scope"].as_str())
+            .collect();
+        assert_eq!(scopes, vec!["write_file"]);
+
+        // Autonomous goal bound to the same session on the SAME running `state1`
+        // (with `write_file` already cached in `state1.backend.session_allowed_tools`)
+        // must STILL strictly auto-deny `write_file` because `allow_saved_approval_scopes = false`.
+        let goal_created = crate::rpc::dispatch(
+            &state1,
+            &identity,
+            octos_ui_protocol::methods::GOAL_CREATE,
+            json!({
+                "title": "Check goal approval denial",
+                "prompt": "Try writing hello.txt",
+                "session_id": sess.session_id,
+                "max_turns": 1
+            }),
+        )
+        .await
+        .unwrap();
+        let goal_id = goal_created["goal"]["id"].as_str().unwrap().to_string();
+        std::fs::remove_file(ws.join("hello.txt")).unwrap();
+        let mut goal_ev_rx = state1.hub.subscribe_events();
+        let goal_res = crate::goal::run_goal_once(&state1, &goal_id, None)
+            .await
+            .unwrap();
+        assert_eq!(goal_res.turns_run, 1);
+        assert!(
+            !ws.join("hello.txt").exists(),
+            "autonomous goal on same running server must deny write_file even when session has in-memory & persisted interactive approval scopes"
+        );
+        let mut saw_goal_deny = false;
+        let mut saw_goal_auto = false;
+        while let Ok(ev) = goal_ev_rx.try_recv() {
+            if ev.session_id == sess.session_id {
+                if ev.notification.method == octos_ui_protocol::events::APPROVAL_DECIDED
+                    && ev.notification.params["payload"]["decision"] == "deny"
+                {
+                    saw_goal_deny = true;
+                }
+                if ev.notification.method == octos_ui_protocol::events::APPROVAL_AUTO_RESOLVED {
+                    saw_goal_auto = true;
+                }
+            }
+        }
+        assert!(
+            saw_goal_deny && !saw_goal_auto,
+            "autonomous goal must emit approval/decided(deny) and never auto-resolve"
+        );
+
+        // Subsequent interactive turn on the SAME `state1` still retains the saved scope.
+        let mut interactive_ev_rx = state1.hub.subscribe_events();
+        crate::rpc::dispatch(
+            &state1,
+            &identity,
+            octos_ui_protocol::methods::TURN_START,
+            json!({
+                "session_id": sess.session_id,
+                "input": "write file turn 2 on same server",
+                "permission_profile": "sandbox"
+            }),
+        )
+        .await
+        .unwrap();
+        let mut saw_same_server_auto = false;
+        let deadline_same = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        while tokio::time::Instant::now() < deadline_same {
+            let ev =
+                tokio::time::timeout(std::time::Duration::from_secs(2), interactive_ev_rx.recv())
+                    .await
+                    .unwrap()
+                    .unwrap();
+            if ev.session_id != sess.session_id {
+                continue;
+            }
+            if ev.notification.method == octos_ui_protocol::events::APPROVAL_AUTO_RESOLVED {
+                saw_same_server_auto = true;
+            } else if ev.notification.method == octos_ui_protocol::events::TURN_COMPLETED {
+                break;
+            }
+        }
+        assert!(
+            saw_same_server_auto && ws.join("hello.txt").exists(),
+            "interactive turn on same server must keep saved approval scope intact after autonomous goal"
+        );
+        std::fs::remove_file(ws.join("hello.txt")).unwrap();
+
+        // Simulate server restart: brand-new HarnessTurnBackend + AppState on the same SQLite store.
+        let backend2 = Arc::new(HarnessTurnBackend::with_provider(Arc::new(
+            ScriptedProvider {
+                step: AtomicUsize::new(0),
+            },
+        )));
+        let state2 = crate::AppState::new(cfg, store.clone(), backend2);
+        let mut ev_rx2 = state2.hub.subscribe_events();
+
+        crate::rpc::dispatch(
+            &state2,
+            &identity,
+            octos_ui_protocol::methods::TURN_START,
+            json!({
+                "session_id": sess.session_id,
+                "input": "write file turn 2 after restart",
+                "permission_profile": "sandbox"
+            }),
+        )
+        .await
+        .unwrap();
+
+        let mut saw_requested_2 = false;
+        let mut auto_resolved_scope = None;
+        let mut saw_completed_2 = false;
+        let deadline2 = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        while tokio::time::Instant::now() < deadline2 {
+            let ev = tokio::time::timeout(std::time::Duration::from_secs(2), ev_rx2.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            if ev.session_id != sess.session_id {
+                continue;
+            }
+            if ev.notification.method == octos_ui_protocol::events::APPROVAL_REQUESTED {
+                saw_requested_2 = true;
+            } else if ev.notification.method == octos_ui_protocol::events::APPROVAL_AUTO_RESOLVED {
+                auto_resolved_scope = ev.notification.params["payload"]["scope"]
+                    .as_str()
+                    .map(ToOwned::to_owned);
+            } else if ev.notification.method == octos_ui_protocol::events::TURN_COMPLETED {
+                saw_completed_2 = true;
+                break;
+            }
+        }
+        assert!(saw_completed_2);
+        assert!(
+            !saw_requested_2,
+            "persisted approval scope must auto-resolve without prompting again"
+        );
+        assert_eq!(auto_resolved_scope.as_deref(), Some("write_file"));
+    }
+
+    #[tokio::test]
+    async fn user_question_end_to_end_cross_session_check_cancel_and_goal_isolation() {
+        struct QuestionProvider {
+            step: AtomicUsize,
+            seen_tools: Arc<StdMutex<Vec<Vec<String>>>>,
+            seen_tool_outputs: Arc<StdMutex<Vec<String>>>,
+        }
+
+        impl LlmProvider for QuestionProvider {
+            fn stream(
+                &self,
+                request: Request,
+            ) -> BoxStream<'static, Result<Event, octos_llm::Error>> {
+                self.seen_tools
+                    .lock()
+                    .unwrap()
+                    .push(request.tools.iter().map(|t| t.name.clone()).collect());
+                for msg in &request.messages {
+                    for b in &msg.blocks {
+                        if let Block::ToolResult { name, content, .. } = b
+                            && name == "ask_user"
+                        {
+                            for c in content {
+                                if let Block::Text { text } = c {
+                                    self.seen_tool_outputs.lock().unwrap().push(text.clone());
+                                }
+                            }
+                        }
+                    }
+                }
+                let n = self.step.fetch_add(1, Ordering::SeqCst);
+                if n == 0 {
+                    let call = ToolCall {
+                        id: "ask_1".into(),
+                        name: "ask_user".into(),
+                        arguments: json!({
+                            "questions": [{
+                                "id": "target",
+                                "question": "Which deploy target?",
+                                "options": ["staging", "prod"],
+                                "multi_select": false
+                            }]
+                        }),
+                        signature: None,
+                        invalid_arguments: false,
+                    };
+                    Box::pin(stream::iter(vec![Ok(Event::Done {
+                        reason: StopReason::ToolUse,
+                        blocks: vec![Block::ToolCall(call)],
+                    })]))
+                } else {
+                    Box::pin(stream::iter(vec![
+                        Ok(Event::TextDelta("Deploying to staging".into())),
+                        Ok(Event::Done {
+                            reason: StopReason::EndTurn,
+                            blocks: vec![Block::Text {
+                                text: "Deploying to staging".into(),
+                            }],
+                        }),
+                    ]))
+                }
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("workspace");
+        std::fs::create_dir_all(&ws).unwrap();
+        let store = Arc::new(octos_store::Store::open(dir.path()).unwrap());
+        let mut cfg = crate::ServerConfig::new("127.0.0.1:0".parse().unwrap(), true, ws.clone());
+        cfg.allow_missing_connect_info_for_tests = true;
+
+        let seen_tools = Arc::new(StdMutex::new(Vec::new()));
+        let seen_outputs = Arc::new(StdMutex::new(Vec::new()));
+        let backend = Arc::new(HarnessTurnBackend::with_provider(Arc::new(
+            QuestionProvider {
+                step: AtomicUsize::new(0),
+                seen_tools: seen_tools.clone(),
+                seen_tool_outputs: seen_outputs.clone(),
+            },
+        )));
+        let state = crate::AppState::new(cfg.clone(), store.clone(), backend.clone());
+        let user = store
+            .ensure_user_with_id(
+                "usr_q",
+                "q@octos.local",
+                "Owner",
+                octos_ui_protocol::UserRole::Admin,
+            )
+            .unwrap();
+        let identity = crate::AuthIdentity {
+            user: user.clone(),
+            is_admin_token: false,
+            raw_token: None,
+        };
+        let (victim_sess, _) = store
+            .open_or_create_session(
+                None,
+                &user.id,
+                &user.id,
+                &ws.to_string_lossy(),
+                None,
+                Some("Victim Q"),
+            )
+            .unwrap();
+        let (other_sess, _) = store
+            .open_or_create_session(
+                None,
+                &user.id,
+                &user.id,
+                &ws.to_string_lossy(),
+                None,
+                Some("Other Q"),
+            )
+            .unwrap();
+
+        let mut events_rx = state.hub.subscribe_events();
+        crate::rpc::dispatch(
+            &state,
+            &identity,
+            octos_ui_protocol::methods::TURN_START,
+            json!({
+                "session_id": victim_sess.session_id,
+                "input": "deploy app",
+                "permission_profile": "sandbox"
+            }),
+        )
+        .await
+        .unwrap();
+
+        let mut saw_approval_req = false;
+        let mut saw_question_req = false;
+        let mut saw_question_answered = false;
+        let mut saw_completed = false;
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        while tokio::time::Instant::now() < deadline {
+            let ev = tokio::time::timeout(std::time::Duration::from_secs(2), events_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            if ev.session_id != victim_sess.session_id {
+                continue;
+            }
+            if ev.notification.method == octos_ui_protocol::events::APPROVAL_REQUESTED {
+                saw_approval_req = true;
+            } else if ev.notification.method == octos_ui_protocol::events::USER_QUESTION_REQUESTED {
+                saw_question_req = true;
+                let payload = &ev.notification.params["payload"];
+                let req_id = payload["request_id"].as_str().unwrap().to_string();
+                assert_eq!(payload["questions"][0]["id"], "target");
+                assert_eq!(payload["questions"][0]["question"], "Which deploy target?");
+
+                // Pending question is visible in session/hydrate.
+                let hydrated = crate::rpc::dispatch(
+                    &state,
+                    &identity,
+                    octos_ui_protocol::methods::SESSION_HYDRATE,
+                    json!({ "session_id": victim_sess.session_id }),
+                )
+                .await
+                .unwrap();
+                assert_eq!(
+                    hydrated["turn_state"]["pending_questions"]
+                        .as_array()
+                        .unwrap()
+                        .len(),
+                    1
+                );
+
+                // Cross-session respond MUST fail with PERMISSION_DENIED and preserve pending question.
+                let err = crate::rpc::dispatch(
+                    &state,
+                    &identity,
+                    octos_ui_protocol::methods::USER_QUESTION_RESPOND,
+                    json!({
+                        "session_id": other_sess.session_id,
+                        "request_id": req_id,
+                        "answers": { "target": "prod" }
+                    }),
+                )
+                .await
+                .unwrap_err();
+                assert_eq!(
+                    err.code,
+                    octos_ui_protocol::rpc_error_codes::PERMISSION_DENIED
+                );
+                assert_eq!(
+                    state
+                        .hub
+                        .turn_state(&victim_sess.session_id)
+                        .await
+                        .pending_questions
+                        .len(),
+                    1
+                );
+
+                // Legitimate respond on victim session resumes the tool and turn.
+                crate::rpc::dispatch(
+                    &state,
+                    &identity,
+                    octos_ui_protocol::methods::USER_QUESTION_RESPOND,
+                    json!({
+                        "session_id": victim_sess.session_id,
+                        "request_id": req_id,
+                        "answers": { "target": "staging" }
+                    }),
+                )
+                .await
+                .unwrap();
+            } else if ev.notification.method == octos_ui_protocol::events::USER_QUESTION_ANSWERED {
+                saw_question_answered = true;
+                assert_eq!(
+                    ev.notification.params["payload"]["answers"]["target"],
+                    "staging"
+                );
+            } else if ev.notification.method == octos_ui_protocol::events::TURN_COMPLETED {
+                saw_completed = true;
+                break;
+            }
+        }
+        assert!(
+            !saw_approval_req,
+            "ask_user must not trigger an approval prompt"
+        );
+        assert!(saw_question_req);
+        assert!(saw_question_answered);
+        assert!(saw_completed);
+        assert!(
+            state
+                .hub
+                .turn_state(&victim_sess.session_id)
+                .await
+                .pending_questions
+                .is_empty()
+        );
+        assert!(
+            seen_outputs
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|o| o.contains("staging"))
+        );
+
+        // Cancellation test: interrupting while waiting on ask_user emits user_question/cancelled
+        // and cleans up pending_questions on the backend.
+        let cancel_backend = Arc::new(HarnessTurnBackend::with_provider(Arc::new(
+            QuestionProvider {
+                step: AtomicUsize::new(0),
+                seen_tools: Arc::new(StdMutex::new(Vec::new())),
+                seen_tool_outputs: Arc::new(StdMutex::new(Vec::new())),
+            },
+        )));
+        let cancel_state = crate::AppState::new(cfg.clone(), store.clone(), cancel_backend.clone());
+        let mut cancel_rx = cancel_state.hub.subscribe_events();
+        crate::rpc::dispatch(
+            &cancel_state,
+            &identity,
+            octos_ui_protocol::methods::TURN_START,
+            json!({
+                "session_id": other_sess.session_id,
+                "input": "ask then cancel",
+                "permission_profile": "sandbox"
+            }),
+        )
+        .await
+        .unwrap();
+
+        let mut saw_cancelled = false;
+        let mut saw_turn_error = false;
+        let deadline_c = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        while tokio::time::Instant::now() < deadline_c {
+            let ev = tokio::time::timeout(std::time::Duration::from_secs(2), cancel_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            if ev.session_id != other_sess.session_id {
+                continue;
+            }
+            if ev.notification.method == octos_ui_protocol::events::USER_QUESTION_REQUESTED {
+                crate::rpc::dispatch(
+                    &cancel_state,
+                    &identity,
+                    octos_ui_protocol::methods::TURN_INTERRUPT,
+                    json!({ "session_id": other_sess.session_id }),
+                )
+                .await
+                .unwrap();
+            } else if ev.notification.method == octos_ui_protocol::events::USER_QUESTION_CANCELLED {
+                saw_cancelled = true;
+            } else if ev.notification.method == octos_ui_protocol::events::TURN_ERROR {
+                saw_turn_error = true;
+                break;
+            }
+        }
+        assert!(saw_cancelled);
+        assert!(saw_turn_error);
+        assert!(cancel_backend.pending_questions.lock().unwrap().is_empty());
+
+        // Autonomous GoalRunner sets allow_user_questions = false, so ask_user is NEVER advertised.
+        let goal_tools = Arc::new(StdMutex::new(Vec::new()));
+        struct GoalCaptureProvider(Arc<StdMutex<Vec<Vec<String>>>>);
+        impl LlmProvider for GoalCaptureProvider {
+            fn stream(
+                &self,
+                request: Request,
+            ) -> BoxStream<'static, Result<Event, octos_llm::Error>> {
+                self.0
+                    .lock()
+                    .unwrap()
+                    .push(request.tools.iter().map(|t| t.name.clone()).collect());
+                Box::pin(stream::iter(vec![Ok(Event::Done {
+                    reason: StopReason::EndTurn,
+                    blocks: vec![Block::Text {
+                        text: "Done\nGOAL_COMPLETE".into(),
+                    }],
+                })]))
+            }
+        }
+        let goal_backend = Arc::new(HarnessTurnBackend::with_provider(Arc::new(
+            GoalCaptureProvider(goal_tools.clone()),
+        )));
+        let goal_state = crate::AppState::new(cfg, store.clone(), goal_backend);
+        let created = crate::rpc::dispatch(
+            &goal_state,
+            &identity,
+            octos_ui_protocol::methods::GOAL_CREATE,
+            json!({ "title": "Nightly audit", "prompt": "Check files", "max_turns": 2 }),
+        )
+        .await
+        .unwrap();
+        let goal_id = created["goal"]["id"].as_str().unwrap().to_string();
+        let ran = crate::goal::run_goal_once(&goal_state, &goal_id, None)
+            .await
+            .unwrap();
+        assert_eq!(ran.status, octos_ui_protocol::GoalStatus::Completed);
+        let advertised = goal_tools.lock().unwrap()[0].clone();
+        assert!(
+            !advertised.iter().any(|t| t == "ask_user"),
+            "autonomous goal must never advertise ask_user: {advertised:?}"
         );
     }
 }

@@ -74,14 +74,30 @@ impl Default for AgentConfig {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UserQuestion {
+    pub id: String,
+    pub question: String,
+    pub options: Vec<String>,
+    pub multi_select: bool,
+}
+
 #[async_trait]
 pub trait ApprovalSink: Send + Sync {
     async fn approve(&self, call: &ToolCall, workspace: &Path) -> bool;
 }
 
+#[async_trait]
+pub trait QuestionSink: Send + Sync {
+    async fn ask(&self, questions: Vec<UserQuestion>) -> Option<Value>;
+}
+
 pub trait Hook: Send + Sync {
     fn event(&self, _event: TurnEvent) {}
     fn approvals(&self) -> Option<&dyn ApprovalSink> {
+        None
+    }
+    fn questions(&self) -> Option<&dyn QuestionSink> {
         None
     }
 }
@@ -354,6 +370,19 @@ impl Agent {
                 host: hook,
                 budget,
             });
+        let ask_user = hook
+            .questions()
+            .filter(|_| !child)
+            .filter(|_| {
+                self.config
+                    .tools
+                    .as_deref()
+                    .is_none_or(|allowed| allowed.iter().any(|name| name == "ask_user"))
+            })
+            .map(|sink| AskUser {
+                spec: tools::ask_user_spec(),
+                sink,
+            });
         let builtin = Builtin {
             specs,
             workspace,
@@ -367,6 +396,7 @@ impl Agent {
         };
         let mut tools: Vec<&dyn Tools> = vec![&builtin];
         tools.extend(subagent.as_ref().map(|subagent| subagent as &dyn Tools));
+        tools.extend(ask_user.as_ref().map(|ask_user| ask_user as &dyn Tools));
         tools.push(&mcp);
         let declared = tools.iter().flat_map(|tools| tools.specs());
         let fixed = context::estimate_text(&system)
@@ -424,7 +454,7 @@ impl Tools for Builtin<'_> {
     /// With no tool list configured, a name nothing declares is still asked
     /// about and then reported as unknown, as it was before the split.
     fn accepts(&self, name: &str) -> bool {
-        self.config.tools.is_none() && name != "subagent"
+        self.config.tools.is_none() && !matches!(name, "subagent" | "ask_user")
     }
 
     fn read_only(&self, call: &ToolCall) -> bool {
@@ -472,6 +502,41 @@ impl Tools for McpTools<'_> {
             return Output::error("tool is unavailable");
         }
         self.mcp.run(call, cancel).await
+    }
+}
+
+/// Interactive `ask_user` tool backed by [`QuestionSink`].
+///
+/// Kept non-`read_only` so multiple `ask_user` calls in one batch execute serially,
+/// while exempted from file/command approval prompts in [`Policy::permit`].
+struct AskUser<'a> {
+    spec: ToolSpec,
+    sink: &'a dyn QuestionSink,
+}
+
+#[async_trait]
+impl Tools for AskUser<'_> {
+    fn specs(&self) -> Vec<ToolSpec> {
+        vec![self.spec.clone()]
+    }
+
+    async fn run(&self, call: &ToolCall, cancel: &CancellationToken) -> Output {
+        let questions = match tools::parse_user_questions(&call.arguments) {
+            Ok(questions) => questions,
+            Err(err) => return Output::error(err.to_string()),
+        };
+        let answer = tokio::select! {
+            _ = cancel.cancelled() => None,
+            ans = self.sink.ask(questions) => ans,
+        };
+        match answer {
+            Some(answers) => {
+                let text =
+                    serde_json::to_string_pretty(&answers).unwrap_or_else(|_| answers.to_string());
+                tools::Output::text(text).into()
+            }
+            None => Output::error("user question cancelled or unavailable"),
+        }
     }
 }
 
@@ -672,6 +737,14 @@ impl octos_kernel::Hook for Policy<'_> {
 
     fn on_error(&self, error: &Error, history: &mut Vec<Message>) -> Recover {
         let state = &mut *self.state.lock().unwrap();
+        // Bare HTTP 413 with images in history drops older images first, then all images,
+        // without latching `self.vision = Some(0)` so vision remains enabled on future turns.
+        if error.is_payload_too_large() && history.iter().any(context::image) {
+            let dropped = context::drop_older_images(history);
+            if dropped > 0 || context::drop_all_images(history) > 0 {
+                return Recover::Retry;
+            }
+        }
         if !state.recovered_images && error.rejects_images() && history.iter().any(context::image) {
             let message = error.to_string().to_ascii_lowercase();
             state.image_limit = message
@@ -787,7 +860,10 @@ impl octos_kernel::Hook for Policy<'_> {
     }
 
     async fn permit(&self, call: &ToolCall, read_only: bool) -> bool {
-        if !self.config.require_approval || read_only || call.name == "subagent" {
+        if !self.config.require_approval
+            || read_only
+            || matches!(call.name.as_str(), "subagent" | "ask_user")
+        {
             return true;
         }
         match self.host.approvals() {
@@ -1849,5 +1925,381 @@ mod tests {
         let exposed3 = provider3.seen_tools.lock().unwrap()[0].clone();
         assert!(exposed3.contains(&"mcp__srv__read_note".to_string()));
         assert!(exposed3.contains(&"mcp__srv__delete_all".to_string()));
+    }
+
+    #[tokio::test]
+    async fn ask_user_exposure_gating_serial_execution_and_error_handling() {
+        use std::sync::atomic::AtomicUsize;
+
+        struct RecordingProvider {
+            replies: Mutex<VecDeque<Vec<Block>>>,
+            seen_tools: Mutex<Vec<Vec<String>>>,
+        }
+
+        impl LlmProvider for RecordingProvider {
+            fn stream(
+                &self,
+                request: Request,
+            ) -> futures::stream::BoxStream<'static, Result<Event, octos_llm::Error>> {
+                self.seen_tools
+                    .lock()
+                    .unwrap()
+                    .push(request.tools.iter().map(|t| t.name.clone()).collect());
+                let blocks = self.replies.lock().unwrap().pop_front().unwrap();
+                let reason = if blocks.iter().any(|b| matches!(b, Block::ToolCall(_))) {
+                    StopReason::ToolUse
+                } else {
+                    StopReason::EndTurn
+                };
+                Box::pin(futures::stream::iter(vec![Ok(Event::Done {
+                    reason,
+                    blocks,
+                })]))
+            }
+        }
+
+        struct TestQuestionHook {
+            answers: Mutex<VecDeque<Option<Value>>>,
+            seen_questions: Mutex<Vec<Vec<UserQuestion>>>,
+            in_flight: AtomicUsize,
+            max_concurrent: AtomicUsize,
+            events: Mutex<Vec<TurnEvent>>,
+        }
+
+        #[async_trait]
+        impl QuestionSink for TestQuestionHook {
+            async fn ask(&self, questions: Vec<UserQuestion>) -> Option<Value> {
+                let now = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                self.max_concurrent.fetch_max(now, Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(15)).await;
+                self.seen_questions.lock().unwrap().push(questions);
+                let out = self.answers.lock().unwrap().pop_front().flatten();
+                self.in_flight.fetch_sub(1, Ordering::SeqCst);
+                out
+            }
+        }
+
+        impl Hook for TestQuestionHook {
+            fn event(&self, event: TurnEvent) {
+                self.events.lock().unwrap().push(event);
+            }
+            fn questions(&self) -> Option<&dyn QuestionSink> {
+                Some(self)
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let cancel = CancellationToken::new();
+
+        // 1. Without QuestionSink (e.g. headless/CLI/autonomous goal), ask_user is never advertised
+        //    and direct calls fail as unavailable.
+        let p_headless = Arc::new(RecordingProvider {
+            replies: Mutex::new(VecDeque::from([
+                vec![Block::ToolCall(ToolCall {
+                    id: "u0".into(),
+                    name: "ask_user".into(),
+                    arguments: serde_json::json!({"question": "Any preference?"}),
+                    signature: None,
+                    invalid_arguments: false,
+                })],
+                vec![Block::Text {
+                    text: "fallback".into(),
+                }],
+            ])),
+            seen_tools: Mutex::new(Vec::new()),
+        });
+        struct CaptureEvents(Mutex<Vec<TurnEvent>>);
+        impl Hook for CaptureEvents {
+            fn event(&self, event: TurnEvent) {
+                self.0.lock().unwrap().push(event);
+            }
+        }
+        let capture = CaptureEvents(Mutex::new(Vec::new()));
+        let mut s0 = Session::new(dir.path()).unwrap();
+        Agent::new(p_headless.clone(), AgentConfig::default())
+            .turn(&mut s0, "headless", &capture, &cancel)
+            .await
+            .unwrap();
+        assert!(
+            !p_headless.seen_tools.lock().unwrap()[0]
+                .iter()
+                .any(|t| t == "ask_user")
+        );
+        assert!(capture.0.lock().unwrap().iter().any(|e| matches!(
+            e,
+            TurnEvent::ToolFinished {
+                name,
+                output,
+                is_error: true,
+                ..
+            } if name == "ask_user" && output.contains("tool is unavailable")
+        )));
+
+        // 2. With QuestionSink but ReadOnly allowlist, ask_user is NOT advertised.
+        let hook_ro = TestQuestionHook {
+            answers: Mutex::new(VecDeque::new()),
+            seen_questions: Mutex::new(Vec::new()),
+            in_flight: AtomicUsize::new(0),
+            max_concurrent: AtomicUsize::new(0),
+            events: Mutex::new(Vec::new()),
+        };
+        let p_ro = Arc::new(RecordingProvider {
+            replies: Mutex::new(VecDeque::from([vec![Block::Text {
+                text: "ro done".into(),
+            }]])),
+            seen_tools: Mutex::new(Vec::new()),
+        });
+        let ro_cfg = AgentConfig {
+            tools: Some(vec!["read_file".into(), "search".into()]),
+            ..AgentConfig::default()
+        };
+        let mut s_ro = Session::new(dir.path()).unwrap();
+        Agent::new(p_ro.clone(), ro_cfg)
+            .turn(&mut s_ro, "readonly", &hook_ro, &cancel)
+            .await
+            .unwrap();
+        assert_eq!(
+            p_ro.seen_tools.lock().unwrap()[0],
+            vec!["read_file".to_string(), "search".to_string()]
+        );
+
+        // 3. With QuestionSink and default config (require_approval=true, approvals()=None):
+        //    - ask_user is advertised and runs without requiring approval
+        //    - two ask_user calls in one batch run serially (max_concurrent == 1)
+        //    - invalid args and cancelled/None sink both return ToolFinished { is_error: true }
+        let hook_ok = TestQuestionHook {
+            answers: Mutex::new(VecDeque::from([
+                Some(serde_json::json!({"db": "postgres"})),
+                None,
+            ])),
+            seen_questions: Mutex::new(Vec::new()),
+            in_flight: AtomicUsize::new(0),
+            max_concurrent: AtomicUsize::new(0),
+            events: Mutex::new(Vec::new()),
+        };
+        let p_ok = Arc::new(RecordingProvider {
+            replies: Mutex::new(VecDeque::from([
+                vec![
+                    Block::ToolCall(ToolCall {
+                        id: "q1".into(),
+                        name: "ask_user".into(),
+                        arguments: serde_json::json!({
+                            "questions": [{
+                                "id": "db",
+                                "question": "Which database?",
+                                "options": ["postgres", "sqlite"]
+                            }]
+                        }),
+                        signature: None,
+                        invalid_arguments: false,
+                    }),
+                    Block::ToolCall(ToolCall {
+                        id: "q2".into(),
+                        name: "ask_user".into(),
+                        arguments: serde_json::json!({"question": "Confirm?"}),
+                        signature: None,
+                        invalid_arguments: false,
+                    }),
+                    Block::ToolCall(ToolCall {
+                        id: "q3".into(),
+                        name: "ask_user".into(),
+                        arguments: serde_json::json!({"questions": []}),
+                        signature: None,
+                        invalid_arguments: false,
+                    }),
+                ],
+                vec![Block::Text {
+                    text: "configured postgres".into(),
+                }],
+            ])),
+            seen_tools: Mutex::new(Vec::new()),
+        });
+        let mut s_ok = Session::new(dir.path()).unwrap();
+        let res = Agent::new(p_ok.clone(), AgentConfig::default())
+            .turn(&mut s_ok, "configure", &hook_ok, &cancel)
+            .await
+            .unwrap();
+        assert_eq!(res.text, "configured postgres");
+        assert!(
+            p_ok.seen_tools.lock().unwrap()[0]
+                .iter()
+                .any(|t| t == "ask_user")
+        );
+        assert_eq!(
+            hook_ok.max_concurrent.load(Ordering::SeqCst),
+            1,
+            "two ask_user calls in a batch must execute serially"
+        );
+        let events = hook_ok.events.lock().unwrap();
+        assert!(events.iter().any(|e| matches!(
+            e,
+            TurnEvent::ToolFinished { id, output, is_error: false, .. }
+                if id == "q1" && output.contains("postgres")
+        )));
+        assert!(events.iter().any(|e| matches!(
+            e,
+            TurnEvent::ToolFinished { id, output, is_error: true, .. }
+                if id == "q2" && output.contains("user question cancelled or unavailable")
+        )));
+        assert!(events.iter().any(|e| matches!(
+            e,
+            TurnEvent::ToolFinished { id, is_error: true, .. } if id == "q3"
+        )));
+    }
+
+    #[tokio::test]
+    async fn bare_http_413_drops_images_without_latching_vision_then_compacts() {
+        struct Script413 {
+            steps: Mutex<VecDeque<Result<Vec<Block>, octos_llm::Error>>>,
+            seen_messages: Mutex<Vec<Vec<Message>>>,
+        }
+
+        impl LlmProvider for Script413 {
+            fn stream(
+                &self,
+                request: Request,
+            ) -> futures::stream::BoxStream<'static, Result<Event, octos_llm::Error>> {
+                self.seen_messages.lock().unwrap().push(request.messages);
+                match self.steps.lock().unwrap().pop_front().unwrap() {
+                    Ok(blocks) => Box::pin(futures::stream::iter(vec![Ok(Event::Done {
+                        reason: StopReason::EndTurn,
+                        blocks,
+                    })])),
+                    Err(err) => Box::pin(futures::stream::iter(vec![Err(err)])),
+                }
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let cancel = CancellationToken::new();
+        let bare_413 = || octos_llm::Error::Http {
+            status: 413,
+            message: "<html><body>413 Content Too Large</body></html>".into(),
+        };
+
+        // Turn 1 history has an older image; Turn 2 adds a newer image.
+        // - Attempt 1 hits bare 413 -> drops older image, keeps newer image.
+        // - Attempt 2 STILL hits bare 413 -> drops newer image too.
+        // - Attempt 3 succeeds.
+        // - Turn 3 attaches a brand-new image -> STILL sent (vision was NOT latched to Some(0)!).
+        let script = Arc::new(Script413 {
+            steps: Mutex::new(VecDeque::from([
+                Err(bare_413()),
+                Err(bare_413()),
+                Ok(vec![Block::Text {
+                    text: "recovered from 413".into(),
+                }]),
+                Ok(vec![Block::Text {
+                    text: "still sees images on turn 3".into(),
+                }]),
+            ])),
+            seen_messages: Mutex::new(Vec::new()),
+        });
+        let prior_history = vec![
+            Message {
+                role: octos_llm::Role::User,
+                blocks: vec![
+                    Block::Text {
+                        text: "turn 1".into(),
+                    },
+                    Block::Image {
+                        media_type: "image/png".into(),
+                        data: "AAAA".into(),
+                    },
+                ],
+            },
+            Message::text(octos_llm::Role::Assistant, "saw turn 1"),
+        ];
+        let mut session = Session::new(dir.path())
+            .unwrap()
+            .with_history(prior_history);
+        let agent = Agent::new(script.clone(), AgentConfig::default());
+
+        let r2 = agent
+            .turn_blocks(
+                &mut session,
+                vec![
+                    Block::Text {
+                        text: "turn 2".into(),
+                    },
+                    Block::Image {
+                        media_type: "image/png".into(),
+                        data: "BBBB".into(),
+                    },
+                ],
+                &(),
+                &cancel,
+            )
+            .await
+            .unwrap();
+        assert_eq!(r2.text, "recovered from 413");
+        assert_eq!(
+            *session.vision.lock().unwrap(),
+            None,
+            "HTTP 413 must not permanently latch session vision to Some(0)"
+        );
+
+        let r3 = agent
+            .turn_blocks(
+                &mut session,
+                vec![
+                    Block::Text {
+                        text: "turn 3".into(),
+                    },
+                    Block::Image {
+                        media_type: "image/png".into(),
+                        data: "CCCC".into(),
+                    },
+                ],
+                &(),
+                &cancel,
+            )
+            .await
+            .unwrap();
+        assert_eq!(r3.text, "still sees images on turn 3");
+
+        {
+            let seen = script.seen_messages.lock().unwrap();
+            assert_eq!(seen.len(), 4);
+            // Attempt 1 (seen[0]): both turn 1 and turn 2 images present.
+            assert!(context::image(&seen[0][0]));
+            assert!(context::image(&seen[0][2]));
+            // Attempt 2 (seen[1]): older turn 1 image dropped, current turn 2 image kept.
+            assert!(!context::image(&seen[1][0]));
+            assert!(context::image(&seen[1][2]));
+            // Attempt 3 (seen[2]): all images dropped.
+            assert!(seen[2].iter().all(|m| !context::image(m)));
+            // Turn 3 (seen[3]): new image is delivered because vision stayed enabled!
+            assert!(context::image(seen[3].last().unwrap()));
+        }
+
+        // Text-only bare HTTP 413 with no images falls through to context_overflow compaction.
+        let text_413 = Arc::new(Script413 {
+            steps: Mutex::new(VecDeque::from([
+                Err(bare_413()),
+                Ok(vec![Block::Text {
+                    text: "compacted text after 413".into(),
+                }]),
+            ])),
+            seen_messages: Mutex::new(Vec::new()),
+        });
+        let big_history = vec![
+            Message::text(octos_llm::Role::User, "old ".repeat(1500)),
+            Message::text(octos_llm::Role::Assistant, "reply ".repeat(1500)),
+            Message::text(octos_llm::Role::User, "older ".repeat(1500)),
+            Message::text(octos_llm::Role::Assistant, "reply2 ".repeat(1500)),
+        ];
+        let mut s_text = Session::new(dir.path()).unwrap().with_history(big_history);
+        let res_text = Agent::new(text_413.clone(), AgentConfig::default())
+            .turn(&mut s_text, "latest question", &(), &cancel)
+            .await
+            .unwrap();
+        assert_eq!(res_text.text, "compacted text after 413");
+        let seen_text = text_413.seen_messages.lock().unwrap();
+        assert_eq!(seen_text.len(), 2);
+        assert!(
+            context::estimate(&seen_text[1]) < context::estimate(&seen_text[0]),
+            "text-only bare 413 should compact history on retry"
+        );
     }
 }
