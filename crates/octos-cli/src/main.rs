@@ -53,6 +53,12 @@ enum ApiType {
         alias = "chat-completions"
     )]
     Openai,
+    #[value(
+        name = "openai-responses",
+        alias = "openai_responses",
+        alias = "responses"
+    )]
+    OpenaiResponses,
     Anthropic,
     #[value(alias = "google")]
     Gemini,
@@ -65,6 +71,11 @@ impl ApiType {
         match self {
             Self::Openai => (
                 Protocol::OpenAi,
+                "https://api.openai.com/v1",
+                &["OPENAI_API_KEY"],
+            ),
+            Self::OpenaiResponses => (
+                Protocol::OpenAiResponses,
                 "https://api.openai.com/v1",
                 &["OPENAI_API_KEY"],
             ),
@@ -98,13 +109,13 @@ struct ChatArgs {
     /// Workspace root directory (default: current directory).
     #[arg(short, long, alias = "cwd")]
     workspace: Option<PathBuf>,
-    /// LLM provider name (openai | anthropic | gemini | openai_compatible).
+    /// LLM provider name (openai | openai-responses | anthropic | gemini | openai_compatible).
     #[arg(long)]
     provider: Option<String>,
     /// Override provider base URL.
     #[arg(long)]
     base_url: Option<String>,
-    /// Wire API type (openai | anthropic | gemini | oasp).
+    /// Wire API type (openai | openai-responses | anthropic | gemini | oasp).
     #[arg(long, value_enum)]
     api_type: Option<ApiType>,
     /// Override model name.
@@ -159,7 +170,7 @@ enum Commands {
         /// Profile display name.
         #[arg(long, default_value = "Local Owner")]
         name: String,
-        /// Optional LLM provider (openai | anthropic | gemini | openai_compatible).
+        /// Optional LLM provider (openai | openai-responses | anthropic | gemini | openai_compatible).
         #[arg(long)]
         provider: Option<String>,
         /// Optional provider API base URL.
@@ -1264,6 +1275,23 @@ mod tests {
         );
         assert!(Cli::try_parse_from(["octos", "serve", "--solo", "--port", "9090"]).is_ok());
         assert!(Cli::try_parse_from(["octos", "init", "--provider", "openai"]).is_ok());
+        assert!(Cli::try_parse_from(["octos", "init", "--provider", "openai-responses"]).is_ok());
+        for api_type in ["openai-responses", "openai_responses", "responses"] {
+            assert!(
+                Cli::try_parse_from([
+                    "octos",
+                    "chat",
+                    "--api-type",
+                    api_type,
+                    "--model",
+                    "gpt-5",
+                    "--prompt",
+                    "hi",
+                ])
+                .is_ok(),
+                "api_type={api_type}"
+            );
+        }
         assert!(
             Cli::try_parse_from(["octos", "mcp", "add", "office", "--command", "octos-office"])
                 .is_ok()
