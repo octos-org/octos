@@ -6,10 +6,9 @@ license.workspace = true
 
 [dependencies]
 futures = "0.3"
-reqwest = { version = "0.13.2", default-features = false, features = ["json", "stream", "rustls"] }
+reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-sse-stream = "0.2.4"
 thiserror = "2"
 tokio.workspace = true
 tokio-stream = "0.1"

@@ -13,7 +13,6 @@ use reqwest::{
     redirect,
 };
 use serde_json::Value;
-use sse_stream::SseStream;
 use tokio::{sync::mpsc, time::sleep};
 use tokio_stream::wrappers::ReceiverStream;
 
@@ -24,6 +23,9 @@ const MAX_RETRY_AFTER: Duration = Duration::from_secs(30);
 const OVERLOAD_MAX_RETRIES: usize = 7;
 const TRANSIENT_MAX_RETRIES: usize = 3;
 const OVERLOAD_MAX_BACKOFF_FACTOR: u32 = 20;
+const STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
+const MAX_SSE_LINE_BYTES: usize = 1024 * 1024;
+const MAX_SSE_EVENT_BYTES: usize = 4 * 1024 * 1024;
 
 static JITTER_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -51,6 +53,7 @@ pub struct HttpProvider {
     official: bool,
     overload_retries: usize,
     retry_base_delay: Duration,
+    stream_idle_timeout: Duration,
     /// The long-lived connection of `Protocol::Oasp`.
     oasp: Option<Arc<crate::oasp::OaspProvider>>,
 }
@@ -100,6 +103,7 @@ impl HttpProvider {
                 official: false,
                 overload_retries: OVERLOAD_MAX_RETRIES,
                 retry_base_delay: Duration::from_secs(1),
+                stream_idle_timeout: STREAM_IDLE_TIMEOUT,
                 oasp: Some(Arc::new(oasp)),
             });
         }
@@ -155,6 +159,7 @@ impl HttpProvider {
             official,
             overload_retries: OVERLOAD_MAX_RETRIES,
             retry_base_delay: Duration::from_secs(1),
+            stream_idle_timeout: STREAM_IDLE_TIMEOUT,
             oasp: None,
         })
     }
@@ -168,6 +173,12 @@ impl HttpProvider {
     #[cfg(test)]
     fn with_retry_base_delay(mut self, delay: Duration) -> Self {
         self.retry_base_delay = delay;
+        self
+    }
+
+    #[cfg(test)]
+    fn with_stream_idle_timeout(mut self, timeout: Duration) -> Self {
+        self.stream_idle_timeout = timeout;
         self
     }
 
@@ -202,13 +213,20 @@ impl HttpProvider {
             }
             Protocol::Oasp => unreachable!("OASP uses WebSocket transport in run()"),
         };
-        let mut response = request.send().await.map_err(http_error)?;
+        let mut response = request
+            .send()
+            .await
+            .map_err(|e| self.redact_error(http_error(e)))?;
         let status = response.status();
         if !status.is_success() {
             let retry_after = parse_retry_after(response.headers());
             let mut body = Vec::new();
             while body.len() < 8192 {
-                let Some(chunk) = response.chunk().await.map_err(http_error)? else {
+                let Some(chunk) = response
+                    .chunk()
+                    .await
+                    .map_err(|e| self.redact_error(http_error(e)))?
+                else {
                     break;
                 };
                 body.extend_from_slice(&chunk[..chunk.len().min(8192 - body.len())]);
@@ -229,31 +247,66 @@ impl HttpProvider {
         if tx.send(Ok(Event::Telemetry(sent))).await.is_err() {
             return Ok(());
         }
-        let events = SseStream::from_bytes_stream(response.bytes_stream());
-        futures::pin_mut!(events);
+        let mut bytes_stream = response.bytes_stream();
+        let mut sse = SseParser::default();
         let mut decoder = wire::Decoder::default();
-        while let Some(frame) = events.next().await {
-            let frame = frame.map_err(|e| Error::Interrupted(e.to_string()))?;
-            let Some(data) = frame.data else { continue };
-            if data.trim() == "[DONE]" {
-                break;
-            }
-            let value: Value = serde_json::from_str(&data)
-                .map_err(|e| Error::Interrupted(format!("incomplete SSE data: {e}")))?;
-            let done = value["type"] == "message_stop";
-            for event in decoder
-                .push(self.protocol, &value)
-                .map_err(|error| self.redact_error(error))?
-            {
-                if tx.send(Ok(event)).await.is_err() {
-                    return Ok(());
+        let mut frames = Vec::new();
+        let mut deadline = tokio::time::Instant::now() + self.stream_idle_timeout;
+        let mut done = false;
+        while !done {
+            let next = tokio::time::timeout_at(deadline, bytes_stream.next()).await;
+            let chunk = match next {
+                Err(_) => {
+                    return Err(Error::Interrupted("provider SSE stream timed out".into()).into());
+                }
+                Ok(Some(Ok(chunk))) => Some(chunk),
+                Ok(Some(Err(err))) => {
+                    return Err(self
+                        .redact_error(Error::Interrupted(err.without_url().to_string()))
+                        .into());
+                }
+                Ok(None) => None,
+            };
+            let eof = match chunk {
+                Some(chunk) => {
+                    sse.push(&chunk, &mut frames)?;
+                    false
+                }
+                None => {
+                    sse.finish(&mut frames)?;
+                    true
+                }
+            };
+            for data in frames.drain(..) {
+                if data.trim() == "[DONE]" {
+                    done = true;
+                    break;
+                }
+                let value: Value = serde_json::from_str(&data).map_err(|e| {
+                    self.redact_error(Error::Interrupted(format!("incomplete SSE data: {e}")))
+                })?;
+                if value.get("type").and_then(Value::as_str) != Some("ping") {
+                    deadline = tokio::time::Instant::now() + self.stream_idle_timeout;
+                }
+                let message_stop = value["type"] == "message_stop";
+                for event in decoder
+                    .push(self.protocol, &value)
+                    .map_err(|error| self.redact_error(error))?
+                {
+                    if tx.send(Ok(event)).await.is_err() {
+                        return Ok(());
+                    }
+                }
+                if message_stop {
+                    done = true;
+                    break;
                 }
             }
-            if done {
+            if eof {
                 break;
             }
         }
-        for event in decoder.finish()? {
+        for event in decoder.finish().map_err(|error| self.redact_error(error))? {
             if tx.send(Ok(event)).await.is_err() {
                 return Ok(());
             }
@@ -262,21 +315,11 @@ impl HttpProvider {
     }
 
     fn redact(&self, message: &str) -> String {
-        match &self.api_key {
-            Some(key) if !key.is_empty() => message.replace(key.as_ref(), "[redacted]"),
-            _ => message.to_owned(),
-        }
+        crate::redact_secrets(&self.endpoint, self.api_key.as_deref(), message)
     }
 
     fn redact_error(&self, error: Error) -> Error {
-        match error {
-            Error::Http { status, message } => Error::Http {
-                status,
-                message: self.redact(&message),
-            },
-            Error::Interrupted(message) => Error::Interrupted(self.redact(&message)),
-            Error::Protocol(message) => Error::Protocol(self.redact(&message)),
-        }
+        crate::redact_error(&self.endpoint, self.api_key.as_deref(), error)
     }
 
     async fn run(&self, request: Request, tx: &mpsc::Sender<Result<Event, Error>>) {
@@ -362,6 +405,100 @@ impl LlmProvider for HttpProvider {
     fn control(&self) -> Option<&dyn crate::SessionControl> {
         let oasp = self.oasp.as_deref()?;
         Some(oasp)
+    }
+}
+
+/// Bounded WHATWG-compliant SSE frame parser over raw HTTP response chunks.
+#[derive(Default)]
+struct SseParser {
+    started: bool,
+    line_buf: Vec<u8>,
+    data_buf: String,
+    has_data: bool,
+}
+
+impl SseParser {
+    fn push(&mut self, chunk: &[u8], out: &mut Vec<String>) -> Result<(), Error> {
+        let mut rest = chunk;
+        while !rest.is_empty() {
+            if let Some(nl) = rest.iter().position(|&b| b == b'\n') {
+                let segment = &rest[..nl];
+                let added = segment.strip_suffix(b"\r").unwrap_or(segment).len();
+                if self.line_buf.len().saturating_add(added) > MAX_SSE_LINE_BYTES {
+                    return Err(Error::Protocol(format!(
+                        "SSE line exceeded {MAX_SSE_LINE_BYTES} byte limit"
+                    )));
+                }
+                self.line_buf.extend_from_slice(segment);
+                rest = &rest[nl + 1..];
+                self.process_line(out)?;
+                self.line_buf.clear();
+            } else {
+                if self.line_buf.len().saturating_add(rest.len()) > MAX_SSE_LINE_BYTES {
+                    return Err(Error::Protocol(format!(
+                        "SSE line exceeded {MAX_SSE_LINE_BYTES} byte limit"
+                    )));
+                }
+                self.line_buf.extend_from_slice(rest);
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    fn finish(&mut self, out: &mut Vec<String>) -> Result<(), Error> {
+        if !self.line_buf.is_empty() {
+            self.process_line(out)?;
+            self.line_buf.clear();
+        }
+        self.flush_event(out);
+        Ok(())
+    }
+
+    fn process_line(&mut self, out: &mut Vec<String>) -> Result<(), Error> {
+        let raw = self.line_buf.strip_suffix(b"\r").unwrap_or(&self.line_buf);
+        let mut line = std::str::from_utf8(raw)
+            .map_err(|_| Error::Interrupted("invalid UTF-8 in SSE stream".into()))?;
+        if !self.started {
+            self.started = true;
+            line = line.strip_prefix('\u{feff}').unwrap_or(line);
+        }
+        if line.is_empty() {
+            self.flush_event(out);
+            return Ok(());
+        }
+        if line.starts_with(':') {
+            return Ok(());
+        }
+        let (field, value) = match line.split_once(':') {
+            Some((f, v)) => (f, v.strip_prefix(' ').unwrap_or(v)),
+            None => (line, ""),
+        };
+        if field == "data" {
+            let extra = usize::from(self.has_data) + value.len();
+            if self.data_buf.len().saturating_add(extra) > MAX_SSE_EVENT_BYTES {
+                return Err(Error::Protocol(format!(
+                    "SSE event exceeded {MAX_SSE_EVENT_BYTES} byte limit"
+                )));
+            }
+            if self.has_data {
+                self.data_buf.push('\n');
+            }
+            self.data_buf.push_str(value);
+            self.has_data = true;
+        }
+        Ok(())
+    }
+
+    fn flush_event(&mut self, out: &mut Vec<String>) {
+        if !self.has_data {
+            return;
+        }
+        self.has_data = false;
+        let data = std::mem::take(&mut self.data_buf);
+        if !data.trim().is_empty() {
+            out.push(data);
+        }
     }
 }
 
@@ -680,5 +817,155 @@ mod tests {
             e,
             Ok(Event::TextDelta(text)) if text == "from-backup"
         )));
+    }
+
+    #[tokio::test]
+    async fn sse_ignores_empty_data_keepalive_and_comments_and_flushes_eof() {
+        let sse_body = concat!(
+            "\u{feff}: keepalive comment\r\n\r\n",
+            "data:\r\n\r\n",
+            "data:    \n\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"hello\"}}]}\r\n\r\n",
+            "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}"
+        );
+        let ok_resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            sse_body.len(),
+            sse_body
+        );
+        let (base_url, hits, server) = spawn_mock_http_server(vec![ok_resp]).await;
+        let provider = HttpProvider::new(Protocol::OpenAi, &base_url, None, "test-model").unwrap();
+        let events: Vec<_> = provider.stream(sample_request()).collect().await;
+        server.await.unwrap();
+
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        assert!(events.iter().all(Result::is_ok), "{events:?}");
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, Ok(Event::TextDelta(t)) if t == "hello"))
+        );
+        assert!(events.iter().any(|e| matches!(
+            e,
+            Ok(Event::Done {
+                reason: StopReason::EndTurn,
+                ..
+            })
+        )));
+    }
+
+    #[tokio::test]
+    async fn sse_rejects_oversized_line_without_oom() {
+        let oversized = format!("data: {}", "a".repeat(MAX_SSE_LINE_BYTES + 128));
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            oversized.len(),
+            oversized
+        );
+        let (base_url, hits, server) = spawn_mock_http_server(vec![resp]).await;
+        let provider = HttpProvider::new(Protocol::OpenAi, &base_url, None, "test-model").unwrap();
+        let events: Vec<_> = provider.stream(sample_request()).collect().await;
+        server.await.unwrap();
+
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        assert!(
+            matches!(
+                events.last(),
+                Some(Err(Error::Protocol(msg))) if msg.contains("byte limit")
+            ),
+            "{events:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn sse_semantic_idle_timeout_ignores_keepalives_and_anthropic_pings() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                return;
+            };
+            let mut buf = vec![0u8; 4096];
+            let _ = socket.read(&mut buf).await;
+            let header = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n";
+            if socket.write_all(header.as_bytes()).await.is_err() {
+                return;
+            }
+            for frame in [
+                ": keepalive\n\n",
+                "data:\n\n",
+                "event: ping\ndata: {\"type\":\"ping\"}\n\n",
+            ]
+            .into_iter()
+            .cycle()
+            .take(40)
+            {
+                let chunk = format!("{:x}\r\n{}\r\n", frame.len(), frame);
+                if socket.write_all(chunk.as_bytes()).await.is_err() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        });
+
+        let provider =
+            HttpProvider::new(Protocol::Anthropic, &format!("http://{addr}"), None, "test")
+                .unwrap()
+                .with_stream_idle_timeout(Duration::from_millis(90));
+        let body = wire::request(provider.protocol, &provider.model, &sample_request(), false);
+        let (tx, _rx) = mpsc::channel(16);
+        let err = tokio::time::timeout(Duration::from_secs(2), provider.attempt(&body, &tx))
+            .await
+            .expect("semantic idle timeout must fire promptly")
+            .expect_err("keepalive-only stream must time out");
+        assert!(
+            matches!(err.error, Error::Interrupted(ref msg) if msg.contains("timed out")),
+            "{:?}",
+            err.error
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn mid_stream_error_redacts_url_query_and_api_key() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                return;
+            };
+            let mut buf = vec![0u8; 4096];
+            let _ = socket.read(&mut buf).await;
+            // Claim Content-Length: 500, send only partial body, then close socket.
+            let resp = concat!(
+                "HTTP/1.1 200 OK\r\n",
+                "Content-Type: text/event-stream\r\n",
+                "Content-Length: 500\r\n",
+                "Connection: close\r\n\r\n",
+                "data: {\"choices\":[{\"delta\":{\"content\":\"part\"}}]}\n\n"
+            );
+            let _ = socket.write_all(resp.as_bytes()).await;
+            let _ = socket.shutdown().await;
+        });
+
+        let url = format!("http://{addr}/v1?api_key=url-query-secret-xyz");
+        let provider = HttpProvider::new(
+            Protocol::OpenAi,
+            &url,
+            Some("sk-header-secret-xyz".into()),
+            "test-model",
+        )
+        .unwrap();
+        let body = wire::request(provider.protocol, &provider.model, &sample_request(), false);
+        let (tx, _rx) = mpsc::channel(16);
+        let err = provider
+            .attempt(&body, &tx)
+            .await
+            .expect_err("truncated body must error mid-stream");
+        server.await.unwrap();
+
+        let msg = err.error.to_string();
+        assert!(!msg.contains("url-query-secret-xyz"), "leaked query: {msg}");
+        assert!(!msg.contains("sk-header-secret-xyz"), "leaked key: {msg}");
     }
 }
