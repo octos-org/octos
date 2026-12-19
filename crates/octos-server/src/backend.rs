@@ -55,6 +55,8 @@ pub struct TurnRequest {
     pub actor_is_admin: bool,
     pub history: Vec<MessageRecord>,
     pub permission_profile: PermissionProfile,
+    pub approval_scopes: Vec<String>,
+    pub allow_user_questions: bool,
     pub model: Option<String>,
     pub effort: Option<String>,
     pub llm_route: Option<LlmRouteSecret>,
@@ -100,6 +102,13 @@ pub enum TurnEvent {
         request_id: String,
     },
     UserQuestionRequested(PendingUserQuestion),
+    UserQuestionAnswered {
+        request_id: String,
+        answers: Value,
+    },
+    UserQuestionCancelled {
+        request_id: String,
+    },
     FileAttached {
         handle: String,
         filename: String,

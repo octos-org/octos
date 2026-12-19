@@ -1,5 +1,8 @@
 use octos_llm::{Block, Message, Role};
 
+/// Cumulative decoded image-byte cap retained in model context (12 MiB raw ≈ 16 MiB base64).
+pub const MAX_RETAINED_IMAGE_BYTES: usize = 12 * 1024 * 1024;
+
 pub(crate) fn image(message: &Message) -> bool {
     message.blocks.iter().any(|b| match b {
         Block::Image { .. } => true,
@@ -10,26 +13,104 @@ pub(crate) fn image(message: &Message) -> bool {
     })
 }
 
+fn decoded_base64_bytes(data: &str) -> usize {
+    let trimmed = data.trim_end_matches('=');
+    (trimmed.len() / 4) * 3 + ((trimmed.len() % 4) * 3) / 4
+}
+
 pub(crate) fn limit_images(messages: &mut [Message], max: usize) {
-    let mut left = max;
+    limit_images_with_cap(messages, max, MAX_RETAINED_IMAGE_BYTES);
+}
+
+fn limit_images_with_cap(messages: &mut [Message], max: usize, max_bytes: usize) {
+    let mut kept_count = 0usize;
+    let mut kept_bytes = 0usize;
     for message in messages.iter_mut().rev() {
-        limit_blocks(&mut message.blocks, &mut left);
+        limit_blocks(
+            &mut message.blocks,
+            &mut kept_count,
+            &mut kept_bytes,
+            max,
+            max_bytes,
+        );
     }
 }
 
-fn limit_blocks(blocks: &mut [Block], left: &mut usize) {
+fn limit_blocks(
+    blocks: &mut [Block],
+    kept_count: &mut usize,
+    kept_bytes: &mut usize,
+    max_count: usize,
+    max_bytes: usize,
+) {
     for block in blocks.iter_mut().rev() {
         match block {
-            Block::Image { .. } if *left == 0 => {
-                *block = Block::Text {
-                    text: "Image omitted from the model context. Inspect the file with shell tools, Python/PIL or OCR.".into(),
-                };
+            Block::Image { data, .. } => {
+                let img_bytes = decoded_base64_bytes(data);
+                if *kept_count < max_count && kept_bytes.saturating_add(img_bytes) <= max_bytes {
+                    *kept_count += 1;
+                    *kept_bytes += img_bytes;
+                } else {
+                    let text = if max_count == 0 {
+                        "Image omitted from the model context. Inspect the file with shell tools, Python/PIL or OCR."
+                    } else if img_bytes > max_bytes {
+                        "Image omitted from the model context because it exceeds the 12 MiB inline size limit. Inspect the file with shell tools, Python/PIL or OCR."
+                    } else {
+                        "[older image omitted] Inspect the file with shell tools, Python/PIL or OCR."
+                    };
+                    *block = Block::Text { text: text.into() };
+                }
             }
-            Block::Image { .. } => *left -= 1,
-            Block::ToolResult { content, .. } => limit_blocks(content, left),
+            Block::ToolResult { content, .. } => {
+                limit_blocks(content, kept_count, kept_bytes, max_count, max_bytes);
+            }
             _ => {}
         }
     }
+}
+
+fn replace_images_in_blocks(blocks: &mut [Block], replacement: &str) -> usize {
+    let mut removed = 0;
+    for block in blocks {
+        match block {
+            Block::Image { .. } => {
+                *block = Block::Text {
+                    text: replacement.into(),
+                };
+                removed += 1;
+            }
+            Block::ToolResult { content, .. } => {
+                removed += replace_images_in_blocks(content, replacement);
+            }
+            _ => {}
+        }
+    }
+    removed
+}
+
+/// Replaces all `Block::Image` blocks except those in the last message containing an image,
+/// returning the number of image blocks removed while preserving tool-call pairing.
+pub fn drop_older_images(messages: &mut [Message]) -> usize {
+    let Some(last_with_image) = messages.iter().rposition(image) else {
+        return 0;
+    };
+    let mut removed = 0;
+    for message in &mut messages[..last_with_image] {
+        removed += replace_images_in_blocks(&mut message.blocks, "[older image omitted]");
+    }
+    removed
+}
+
+/// Replaces every `Block::Image` block with a placeholder text note, returning the count removed.
+pub fn drop_all_images(messages: &mut [Message]) -> usize {
+    let mut removed = 0;
+    for message in messages {
+        removed += replace_images_in_blocks(
+            &mut message.blocks,
+            "[image omitted after payload-too-large]",
+        );
+    }
+    removed
 }
 
 pub(crate) fn estimate(messages: &[Message]) -> usize {
@@ -414,5 +495,138 @@ mod tests {
         assert!(compact(&mut messages, &mut task, 500, 400));
         assert_eq!(messages[0].role, Role::User);
         assert_eq!(task, 0);
+    }
+
+    fn base64_of_raw_bytes(raw_bytes: usize) -> String {
+        // Every 3 raw bytes encode to 4 base64 chars; round up to exact decoded size.
+        let full_groups = raw_bytes / 3;
+        let rem = raw_bytes % 3;
+        let mut s = "A".repeat(full_groups * 4);
+        match rem {
+            1 => s.push_str("AA=="),
+            2 => s.push_str("AAA="),
+            _ => {}
+        }
+        assert_eq!(decoded_base64_bytes(&s), raw_bytes);
+        s
+    }
+
+    #[test]
+    fn limit_images_enforces_12_mib_cumulative_cap_and_preserves_tool_pairing() {
+        let five_mib = base64_of_raw_bytes(5 * 1024 * 1024);
+        let mut messages: Vec<Message> = (0..3)
+            .map(|i| Message {
+                role: Role::User,
+                blocks: vec![Block::ToolResult {
+                    id: format!("call_{i}"),
+                    name: "read_file".into(),
+                    is_error: false,
+                    content: vec![Block::Image {
+                        media_type: "image/png".into(),
+                        data: five_mib.clone(),
+                    }],
+                }],
+            })
+            .collect();
+
+        // 3 * 5 MiB = 15 MiB > 12 MiB cap, even though count (3) <= max (4).
+        limit_images(&mut messages, 4);
+        assert!(!image(&messages[0]));
+        assert!(is_results(&messages[0]));
+        assert!(image(&messages[1]));
+        assert!(image(&messages[2]));
+        match &messages[0].blocks[0] {
+            Block::ToolResult { content, .. } => match &content[0] {
+                Block::Text { text } => assert!(text.contains("[older image omitted]")),
+                other => panic!("expected text placeholder, got {other:?}"),
+            },
+            other => panic!("expected ToolResult, got {other:?}"),
+        }
+
+        // Single image of exactly 12 MiB fits.
+        let mut exact_12 = vec![Message {
+            role: Role::User,
+            blocks: vec![Block::Image {
+                media_type: "image/png".into(),
+                data: base64_of_raw_bytes(MAX_RETAINED_IMAGE_BYTES),
+            }],
+        }];
+        limit_images(&mut exact_12, 4);
+        assert!(image(&exact_12[0]));
+
+        // Single image > 12 MiB is replaced with a descriptive text note.
+        let mut over_12 = vec![Message {
+            role: Role::User,
+            blocks: vec![Block::Image {
+                media_type: "image/png".into(),
+                data: base64_of_raw_bytes(MAX_RETAINED_IMAGE_BYTES + 1),
+            }],
+        }];
+        limit_images(&mut over_12, 4);
+        assert!(!image(&over_12[0]));
+        assert!(matches!(
+            &over_12[0].blocks[0],
+            Block::Text { text } if text.contains("12 MiB")
+        ));
+    }
+
+    #[test]
+    fn drop_older_images_and_drop_all_images_preserve_tool_results() {
+        let mut messages = vec![
+            Message {
+                role: Role::User,
+                blocks: vec![
+                    Block::Text {
+                        text: "first".into(),
+                    },
+                    Block::Image {
+                        media_type: "image/png".into(),
+                        data: "AAAA".into(),
+                    },
+                ],
+            },
+            Message {
+                role: Role::User,
+                blocks: vec![Block::ToolResult {
+                    id: "c1".into(),
+                    name: "read_file".into(),
+                    is_error: false,
+                    content: vec![Block::Image {
+                        media_type: "image/png".into(),
+                        data: "BBBB".into(),
+                    }],
+                }],
+            },
+            Message {
+                role: Role::User,
+                blocks: vec![
+                    Block::Text {
+                        text: "latest".into(),
+                    },
+                    Block::Image {
+                        media_type: "image/png".into(),
+                        data: "CCCC".into(),
+                    },
+                ],
+            },
+        ];
+
+        assert_eq!(drop_older_images(&mut messages), 2);
+        assert!(!image(&messages[0]));
+        assert!(!image(&messages[1]) && is_results(&messages[1]));
+        assert!(image(&messages[2]));
+
+        // Calling drop_older_images again when only one message has images drops 0.
+        assert_eq!(drop_older_images(&mut messages), 0);
+        assert!(image(&messages[2]));
+
+        // drop_all_images removes the remaining image with the 413 placeholder.
+        assert_eq!(drop_all_images(&mut messages), 1);
+        assert!(!image(&messages[2]));
+        assert!(matches!(
+            &messages[2].blocks[1],
+            Block::Text { text } if text == "[image omitted after payload-too-large]"
+        ));
+        assert_eq!(drop_all_images(&mut messages), 0);
     }
 }

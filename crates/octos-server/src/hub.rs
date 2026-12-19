@@ -151,6 +151,19 @@ impl SessionHub {
         }
     }
 
+    pub async fn pending_approval_tool(
+        &self,
+        session_id: &str,
+        request_id: &str,
+    ) -> Option<String> {
+        let map = self.sessions.read().await;
+        map.get(session_id)?
+            .pending_approvals
+            .iter()
+            .find(|a| a.request_id == request_id)
+            .map(|a| a.tool_name.clone())
+    }
+
     pub async fn resolve_pending_approval(&self, session_id: &str, request_id: &str) -> bool {
         let mut map = self.sessions.write().await;
         if let Some(st) = map.get_mut(session_id) {

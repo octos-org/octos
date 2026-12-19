@@ -228,10 +228,18 @@ impl Error {
         .any(|term| lower.contains(term))
     }
 
+    /// True when the provider or an upstream proxy returned HTTP 413 Payload Too Large.
+    pub fn is_payload_too_large(&self) -> bool {
+        matches!(self, Self::Http { status: 413, .. })
+    }
+
     pub fn context_overflow(&self) -> bool {
+        if self.is_payload_too_large() {
+            return true;
+        }
         let message = match self {
             Self::Http {
-                status: 400 | 413 | 422,
+                status: 400 | 422,
                 message,
             }
             | Self::Protocol(message) => message,
@@ -370,5 +378,41 @@ pub(crate) fn redact_error(endpoint: &url::Url, api_key: Option<&str>, error: Er
             Error::Interrupted(redact_secrets(endpoint, api_key, &message))
         }
         Error::Protocol(message) => Error::Protocol(redact_secrets(endpoint, api_key, &message)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bare_http_413_is_payload_too_large_and_context_overflow() {
+        for body in [
+            "",
+            "Content Too Large",
+            "<html><head><title>413</title></head><body><h1>413</h1></body></html>",
+            "Request body exceeds proxy limit",
+        ] {
+            let err = Error::Http {
+                status: 413,
+                message: body.into(),
+            };
+            assert!(err.is_payload_too_large(), "body={body:?}");
+            assert!(err.context_overflow(), "body={body:?}");
+        }
+
+        let bad_request = Error::Http {
+            status: 400,
+            message: "invalid parameter".into(),
+        };
+        assert!(!bad_request.is_payload_too_large());
+        assert!(!bad_request.context_overflow());
+
+        let server_err = Error::Http {
+            status: 500,
+            message: "context_length_exceeded".into(),
+        };
+        assert!(!server_err.is_payload_too_large());
+        assert!(!server_err.context_overflow());
     }
 }

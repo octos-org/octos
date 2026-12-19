@@ -490,15 +490,29 @@ pub async fn dispatch(
         methods::APPROVAL_RESPOND => {
             let p: ApprovalRespondParams = parse_params(params)?;
             let _ = load_session_for_write(state, identity, &p.session_id)?;
+            let pending_tool_name = state
+                .hub
+                .pending_approval_tool(&p.session_id, &p.request_id)
+                .await;
             state
                 .backend
                 .respond_approval(&p.session_id, &p.request_id, p.decision)
                 .await
                 .map_err(|e| RpcError::permission_denied(e.to_string()))?;
-            if p.decision == octos_ui_protocol::ApprovalDecision::AllowSession
-                && let Some(scope) = p.scope.as_deref().filter(|s| !s.trim().is_empty())
-            {
-                let _ = state.store.add_approval_scope(&p.session_id, scope);
+            if p.decision == octos_ui_protocol::ApprovalDecision::AllowSession {
+                let scope = p
+                    .scope
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned)
+                    .or(pending_tool_name);
+                if let Some(scope) = scope.as_deref().filter(|s| !s.trim().is_empty()) {
+                    state
+                        .store
+                        .add_approval_scope(&p.session_id, scope)
+                        .map_err(map_store_err)?;
+                }
             }
             state
                 .hub
@@ -519,14 +533,14 @@ pub async fn dispatch(
             let p: UserQuestionRespondParams = parse_params(params)?;
             let _ = load_session_for_write(state, identity, &p.session_id)?;
             state
-                .hub
-                .resolve_pending_question(&p.session_id, &p.request_id)
-                .await;
-            state
                 .backend
                 .respond_user_question(&p.session_id, &p.request_id, p.answers)
                 .await
-                .map_err(map_store_err)?;
+                .map_err(|e| RpcError::permission_denied(e.to_string()))?;
+            state
+                .hub
+                .resolve_pending_question(&p.session_id, &p.request_id)
+                .await;
             Ok(json!({ "ok": true }))
         }
         methods::PERMISSION_PROFILE_LIST => Ok(json!({
@@ -1278,6 +1292,14 @@ async fn handle_turn_start(
         })
         .collect();
 
+    let approval_scopes: Vec<String> = state
+        .store
+        .list_approval_scopes(&sess.session_id)
+        .map_err(map_store_err)?
+        .into_iter()
+        .map(|s| s.scope)
+        .collect();
+
     let (ev_tx, mut ev_rx) = mpsc::channel::<TurnEvent>(128);
     let req = TurnRequest {
         session_id: sess.session_id.clone(),
@@ -1289,6 +1311,8 @@ async fn handle_turn_start(
         actor_is_admin: identity.is_admin(),
         history,
         permission_profile: perm,
+        approval_scopes,
+        allow_user_questions: true,
         model,
         effort,
         llm_route,
@@ -1437,6 +1461,27 @@ async fn handle_turn_start(
                         Some(&tid),
                         events::USER_QUESTION_REQUESTED,
                         payload,
+                    );
+                }
+                TurnEvent::UserQuestionAnswered {
+                    request_id,
+                    answers,
+                } => {
+                    st.hub.resolve_pending_question(&sid, &request_id).await;
+                    st.hub.emit_session_event(
+                        &sid,
+                        Some(&tid),
+                        events::USER_QUESTION_ANSWERED,
+                        json!({ "request_id": request_id, "answers": answers }),
+                    );
+                }
+                TurnEvent::UserQuestionCancelled { request_id } => {
+                    st.hub.resolve_pending_question(&sid, &request_id).await;
+                    st.hub.emit_session_event(
+                        &sid,
+                        Some(&tid),
+                        events::USER_QUESTION_CANCELLED,
+                        json!({ "request_id": request_id }),
                     );
                 }
                 TurnEvent::FileAttached {
