@@ -46,6 +46,7 @@ const PROVIDER_URLS: &[(&str, &str)] = &[
     ("ollama", "http://localhost:11434/v1"),
     ("orcarouter", "https://api.orcarouter.ai/v1"),
     ("nodecode", "https://api.nodecode.ai/v1"),
+    ("hopscotch", "https://api.hopscotchlabs.ai/v1"),
     ("r9s", "https://api.r9s.ai/v1"),
 ];
 
@@ -100,6 +101,7 @@ struct Route {
     label: String,
     base_url: String,
     api_key: Option<String>,
+    keychain_ref: Option<String>,
     model: String,
 }
 
@@ -121,6 +123,8 @@ struct Row {
     content: String,
     reasoning: Option<String>,
     tool_calls: Vec<ToolCallRecord>,
+    roots_user_turn: bool,
+    media: usize,
 }
 
 /// Everything still to do. Built against the current store, so a finished
@@ -182,9 +186,13 @@ fn run_with(
     // Plan against a copy, so nothing touches octos.db before the person
     // confirms and the backup is taken.
     let scratch = tempfile::tempdir()?;
+    set_private_dir_mode(scratch.path())?;
     for name in ["octos.db", "octos.db-wal"] {
-        if data_dir.join(name).exists() {
-            std::fs::copy(data_dir.join(name), scratch.path().join(name))?;
+        let src = data_dir.join(name);
+        if src.exists() {
+            let dst = scratch.path().join(name);
+            std::fs::copy(&src, &dst)?;
+            set_private_file_mode(&dst)?;
         }
     }
     let plan = plan(&Store::open(scratch.path())?, &from, data_dir, sources)?;
@@ -419,12 +427,27 @@ fn route(
             }
         },
     };
+    let mut keychain_ref = None;
+    let api_key = api_key_env
+        .as_deref()
+        .and_then(|k| env.get(k))
+        .map(|v| v.trim())
+        .filter(|v| !v.is_empty())
+        .and_then(|v| {
+            if v.starts_with("keychain:") {
+                keychain_ref = Some(v.to_owned());
+                None
+            } else {
+                Some(v.to_owned())
+            }
+        });
     Some(Ok(Route {
         id: format!("v2-{owner}-{index}"),
         provider: wire.into(),
         label: label.unwrap_or_else(|| provider.trim().to_owned()),
         base_url,
-        api_key: api_key_env.and_then(|k| env.get(&k).cloned()),
+        api_key,
+        keychain_ref,
         model: model.trim().to_owned(),
     }))
 }
@@ -472,6 +495,17 @@ fn mcp_servers(config: &Value) -> Vec<(String, McpTransport, bool)> {
         .collect()
 }
 
+fn is_visible_jsonl_file(path: &Path) -> bool {
+    let is_hidden = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.starts_with('.'));
+    let is_regular_file = std::fs::symlink_metadata(path)
+        .map(|m| m.is_file())
+        .unwrap_or(false);
+    !is_hidden && is_regular_file && path.extension().is_some_and(|ext| ext == "jsonl")
+}
+
 /// v2 session files under a data directory: flat `sessions/*.jsonl` and
 /// per-user `users/<base>/sessions/*.jsonl`.
 fn session_files(root: &Path) -> Vec<PathBuf> {
@@ -488,7 +522,7 @@ fn session_files(root: &Path) -> Vec<PathBuf> {
         .filter_map(|dir| std::fs::read_dir(dir).ok())
         .flatten()
         .filter_map(|e| e.ok().map(|e| e.path()))
-        .filter(|p| p.is_file() && p.extension().is_some_and(|ext| ext == "jsonl"))
+        .filter(|p| is_visible_jsonl_file(p))
         .collect();
     files.sort();
     files
@@ -520,14 +554,16 @@ fn read_session(
     let mut parts = Vec::new();
     let segments = file.with_extension("segments");
     if let Ok(entries) = std::fs::read_dir(&segments) {
-        let mut sealed: Vec<PathBuf> = entries.filter_map(|e| e.ok().map(|e| e.path())).collect();
+        let mut sealed: Vec<PathBuf> = entries
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| is_visible_jsonl_file(p))
+            .collect();
         sealed.sort();
         parts.extend(sealed);
     }
     parts.push(file.to_path_buf());
 
     let mut title = None;
-    let mut media = 0;
     let mut rows: Vec<Row> = Vec::new();
     for part in &parts {
         let reader = io::BufReader::new(
@@ -548,19 +584,34 @@ fn read_session(
                         .or_else(|| text(&value, "summary"));
                     continue;
                 }
+                if value.get("kind").and_then(Value::as_str) == Some("rollback") {
+                    let num_turns =
+                        value
+                            .get("num_turns")
+                            .and_then(Value::as_u64)
+                            .ok_or_else(|| {
+                                eyre!(
+                                    "{} line {} rollback record is missing numeric `num_turns`",
+                                    part.display(),
+                                    n + 1
+                                )
+                            })?;
+                    rollback_rows(&mut rows, usize::try_from(num_turns).unwrap_or(usize::MAX));
+                    continue;
+                }
                 bail!(
                     "{} line {} is neither a header nor a message",
                     part.display(),
                     n + 1
                 );
             }
-            media += array(&value, "media").len();
             push_row(&mut rows, &value);
         }
     }
     if rows.is_empty() {
         return Ok(None);
     }
+    let media: usize = rows.iter().map(|r| r.media).sum();
     let relative = file.strip_prefix(root).unwrap_or(file).with_extension("");
     let key: String = relative
         .to_string_lossy()
@@ -575,7 +626,8 @@ fn read_session(
         .collect();
     let title = title.unwrap_or_else(|| {
         rows.iter()
-            .find(|r| r.role == "user")
+            .find(|r| r.roots_user_turn)
+            .or_else(|| rows.iter().find(|r| r.role == "user"))
             .map(|r| r.content.trim().chars().take(60).collect())
             .unwrap_or_else(|| key.clone())
     });
@@ -590,6 +642,28 @@ fn read_session(
     }))
 }
 
+/// Truncate the last `num_turns` user-initiated turns from `rows`, replaying
+/// a v2 append-only `{"kind":"rollback","num_turns":N}` control marker.
+fn rollback_rows(rows: &mut Vec<Row>, num_turns: usize) {
+    if num_turns == 0 {
+        return;
+    }
+    let mut remaining = num_turns;
+    let mut cut = None;
+    for (idx, row) in rows.iter().enumerate().rev() {
+        if row.roots_user_turn {
+            cut = Some(idx);
+            remaining -= 1;
+            if remaining == 0 {
+                break;
+            }
+        }
+    }
+    if let Some(idx) = cut {
+        rows.truncate(idx);
+    }
+}
+
 /// Folds a v2 row into 3.0's shape: a tool result row becomes the output of
 /// the matching call on the assistant message before it.
 fn push_row(rows: &mut Vec<Row>, value: &Value) {
@@ -601,17 +675,23 @@ fn push_row(rows: &mut Vec<Row>, value: &Value) {
             .map(ToOwned::to_owned)
     };
     let content = raw("content").unwrap_or_default();
+    let media = array(value, "media").len();
     match value
         .get("role")
         .and_then(Value::as_str)
         .unwrap_or_default()
     {
-        "user" => rows.push(Row {
-            role: "user",
-            content,
-            reasoning: None,
-            tool_calls: Vec::new(),
-        }),
+        "user" => {
+            let is_peer = value.get("source").and_then(Value::as_str) == Some("workspace_peer");
+            rows.push(Row {
+                role: "user",
+                content,
+                reasoning: None,
+                tool_calls: Vec::new(),
+                roots_user_turn: !is_peer,
+                media,
+            });
+        }
         "assistant" => rows.push(Row {
             role: "assistant",
             content,
@@ -623,19 +703,31 @@ fn push_row(rows: &mut Vec<Row>, value: &Value) {
                     name: text(call, "name").unwrap_or_default(),
                     arguments: call.get("arguments").cloned().unwrap_or(Value::Null),
                     output: None,
-                    is_error: false,
+                    is_error: call
+                        .get("is_error")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false),
                 })
                 .collect(),
+            roots_user_turn: false,
+            media,
         }),
         "tool" => {
             let id = text(value, "tool_call_id").unwrap_or_default();
-            if let Some(call) = rows
-                .iter_mut()
-                .rev()
-                .find(|r| r.role == "assistant")
-                .and_then(|r| r.tool_calls.iter_mut().find(|c| c.tool_call_id == id))
-            {
-                call.output = Some(content);
+            let is_error = value
+                .get("is_error")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            if let Some(assistant) = rows.iter_mut().rev().find(|r| r.role == "assistant") {
+                assistant.media += media;
+                if let Some(call) = assistant
+                    .tool_calls
+                    .iter_mut()
+                    .find(|c| c.tool_call_id == id)
+                {
+                    call.output = Some(content);
+                    call.is_error = is_error;
+                }
             }
         }
         _ => {}
@@ -669,7 +761,12 @@ fn plan(store: &Store, from: &Path, data_dir: &Path, sources: Vec<Source>) -> Re
             }
             let default = source.default && i == 0 && !has_default;
             plan.routes.push((id.clone(), route.clone(), default));
-            if route.api_key.is_none() {
+            if let Some(ref kc) = route.keychain_ref {
+                plan.notes.push(format!(
+                    "Route `{}` ({}) references a v2 keychain secret (`{kc}`), which was skipped; re-enter the API key in 3.0 settings or export OCTOS_API_KEY before `octos chat`.",
+                    route.label, route.model
+                ));
+            } else if route.api_key.is_none() {
                 plan.notes.push(format!(
                     "Route `{}` ({}) has no stored key: export OCTOS_API_KEY or the provider's standard key variable before `octos chat`.",
                     route.label, route.model
@@ -743,17 +840,37 @@ fn plan(store: &Store, from: &Path, data_dir: &Path, sources: Vec<Source>) -> Re
 
     // v2 kept memory in memory/MEMORY.md; 3.0 reads <data_dir>/MEMORY.md.
     let memory = from.join("memory").join("MEMORY.md");
-    if memory.is_file() && !data_dir.join("MEMORY.md").exists() {
-        plan.copies.push((memory, data_dir.join("MEMORY.md")));
+    if let Ok(meta) = std::fs::symlink_metadata(&memory) {
+        if meta.file_type().is_symlink() {
+            plan.notes.push(format!(
+                "Skipping symlink {}: symlinks are not copied.",
+                memory.display()
+            ));
+        } else if meta.is_file() && !data_dir.join("MEMORY.md").exists() {
+            plan.copies.push((memory, data_dir.join("MEMORY.md")));
+        }
     }
     if from != data_dir
         && let Ok(skills) = std::fs::read_dir(from.join("skills"))
     {
-        for skill in skills.filter_map(|e| e.ok().map(|e| e.path())) {
+        let mut entries: Vec<PathBuf> = skills.filter_map(|e| e.ok().map(|e| e.path())).collect();
+        entries.sort();
+        for skill in entries {
+            let Ok(meta) = std::fs::symlink_metadata(&skill) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() {
+                plan.notes.push(format!(
+                    "Skipping symlink {}: symlinks are not copied.",
+                    skill.display()
+                ));
+                continue;
+            }
             let target = data_dir
                 .join("skills")
                 .join(skill.file_name().unwrap_or_default());
-            if skill.is_dir() && !target.exists() {
+            if meta.is_dir() && !target.exists() {
+                collect_symlink_notes(&skill, &mut plan.notes)?;
                 plan.copies.push((skill, target));
             }
         }
@@ -795,12 +912,63 @@ fn print_plan(plan: &Plan) {
     }
 }
 
+fn set_private_dir_mode(path: &Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
+            .wrap_err_with(|| format!("cannot set permissions on {}", path.display()))?;
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
+}
+
+fn set_private_file_mode(path: &Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+            .wrap_err_with(|| format!("cannot set permissions on {}", path.display()))?;
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
+}
+
+fn create_unique_backup_dir(data_dir: &Path) -> Result<PathBuf> {
+    octos_store::ensure_private_dir(data_dir)?;
+    let stamp = octos_store::ms_to_utc(octos_store::now_ms()).format("%Y%m%dT%H%M%SZ");
+    for suffix in 0usize.. {
+        let name = if suffix == 0 {
+            format!("backup-v2-{stamp}")
+        } else {
+            format!("backup-v2-{stamp}-{suffix}")
+        };
+        let candidate = data_dir.join(name);
+        match std::fs::create_dir(&candidate) {
+            Ok(()) => {
+                set_private_dir_mode(&candidate)?;
+                let profiles_dir = candidate.join("profiles");
+                std::fs::create_dir(&profiles_dir)?;
+                set_private_dir_mode(&profiles_dir)?;
+                return Ok(candidate);
+            }
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(err) => {
+                return Err(err).wrap_err_with(|| {
+                    format!("cannot create backup directory {}", candidate.display())
+                });
+            }
+        }
+    }
+    unreachable!()
+}
+
 /// Copies the v2 configuration files and the current octos.db aside. Session
 /// files are only read, so they stay where they are.
 fn backup(from: &Path, data_dir: &Path) -> Result<PathBuf> {
-    let stamp = octos_store::ms_to_utc(octos_store::now_ms()).format("%Y%m%dT%H%M%SZ");
-    let dir = data_dir.join(format!("backup-v2-{stamp}"));
-    std::fs::create_dir_all(dir.join("profiles"))?;
+    let dir = create_unique_backup_dir(data_dir)?;
     let mut files = vec![
         (from.join("config.json"), dir.join("config.json")),
         (data_dir.join("octos.db"), dir.join("octos.db")),
@@ -821,6 +989,7 @@ fn backup(from: &Path, data_dir: &Path) -> Result<PathBuf> {
         if src.is_file() {
             std::fs::copy(&src, &dst)
                 .wrap_err_with(|| format!("cannot back up {}", src.display()))?;
+            set_private_file_mode(&dst)?;
         }
     }
     Ok(dir)
@@ -881,24 +1050,68 @@ fn apply(store: &Store, plan: Plan) -> Result<()> {
             )?;
         }
     }
+    let mut copy_notes = Vec::new();
     for (src, dst) in &plan.copies {
-        copy_tree(src, dst)?;
+        copy_tree(src, dst, &mut copy_notes)?;
+    }
+    for note in copy_notes {
+        if !plan.notes.contains(&note) {
+            println!("note: {note}");
+        }
     }
     Ok(())
 }
 
-fn copy_tree(src: &Path, dst: &Path) -> Result<()> {
-    if src.is_file() {
+fn collect_symlink_notes(src: &Path, notes: &mut Vec<String>) -> Result<()> {
+    let meta = std::fs::symlink_metadata(src)
+        .wrap_err_with(|| format!("cannot inspect {}", src.display()))?;
+    if meta.file_type().is_symlink() {
+        notes.push(format!(
+            "Skipping symlink {}: symlinks are not copied.",
+            src.display()
+        ));
+        return Ok(());
+    }
+    if meta.is_dir() {
+        let mut entries: Vec<PathBuf> = std::fs::read_dir(src)?
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .collect();
+        entries.sort();
+        for path in entries {
+            collect_symlink_notes(&path, notes)?;
+        }
+    }
+    Ok(())
+}
+
+fn copy_tree(src: &Path, dst: &Path, notes: &mut Vec<String>) -> Result<()> {
+    let meta = std::fs::symlink_metadata(src)
+        .wrap_err_with(|| format!("cannot inspect {}", src.display()))?;
+    if meta.file_type().is_symlink() {
+        notes.push(format!(
+            "Skipping symlink {}: symlinks are not copied.",
+            src.display()
+        ));
+        return Ok(());
+    }
+    if meta.is_file() {
         if let Some(parent) = dst.parent() {
             std::fs::create_dir_all(parent)?;
         }
         std::fs::copy(src, dst)?;
         return Ok(());
     }
+    if !meta.is_dir() {
+        return Ok(());
+    }
     std::fs::create_dir_all(dst)?;
     for entry in std::fs::read_dir(src)? {
         let path = entry?.path();
-        copy_tree(&path, &dst.join(path.file_name().unwrap_or_default()))?;
+        copy_tree(
+            &path,
+            &dst.join(path.file_name().unwrap_or_default()),
+            notes,
+        )?;
     }
     Ok(())
 }
@@ -1165,5 +1378,240 @@ mod tests {
         let error = run(target.path(), args(v2.path(), false)).unwrap_err();
         assert!(error.to_string().contains("no base_url"), "{error}");
         assert!(!target.path().join("octos.db").exists());
+    }
+
+    #[test]
+    fn migrates_v2_rollback_lines_and_preserves_tool_is_error() {
+        let v2 = tempfile::tempdir().unwrap();
+        let target = tempfile::tempdir().unwrap();
+        write(
+            &v2.path().join("config.json"),
+            &json!({"provider": "hopscotch", "model": "z-ai/glm-5.3"}).to_string(),
+        );
+        let ts = "2026-12-01T00:00:00Z";
+        write(
+            &v2.path().join("sessions/rb.jsonl"),
+            &[
+                json!({"schema_version": 2, "session_key": "cli:rb", "title": "Rollback test"})
+                    .to_string(),
+                json!({"role": "user", "content": "turn 1", "timestamp": ts}).to_string(),
+                json!({"role": "assistant", "content": "reply 1", "timestamp": ts}).to_string(),
+                json!({"role": "user", "content": "mistake turn", "timestamp": ts}).to_string(),
+                json!({"role": "assistant", "content": "bad reply", "timestamp": ts}).to_string(),
+                json!({"kind": "rollback", "num_turns": 1, "at": ts}).to_string(),
+                json!({"role": "user", "content": "turn 2", "timestamp": ts}).to_string(),
+                json!({
+                    "role": "assistant",
+                    "content": "",
+                    "timestamp": ts,
+                    "tool_calls": [{"id": "c_err", "name": "shell", "arguments": {"cmd": "false"}}]
+                })
+                .to_string(),
+                json!({
+                    "role": "tool",
+                    "content": "exit status 1",
+                    "tool_call_id": "c_err",
+                    "is_error": true,
+                    "timestamp": ts
+                })
+                .to_string(),
+                json!({"role": "assistant", "content": "recovered", "timestamp": ts}).to_string(),
+            ]
+            .join("\n"),
+        );
+
+        run(target.path(), args(v2.path(), false)).unwrap();
+
+        let store = Store::open(target.path()).unwrap();
+        let route = store.get_llm_route("v2-config-0").unwrap().unwrap();
+        assert_eq!(route.config.base_url, "https://api.hopscotchlabs.ai/v1");
+
+        let msgs = store
+            .list_messages_after("v2-config-sessions_rb", 0)
+            .unwrap();
+        let contents: Vec<&str> = msgs.iter().map(|m| m.content.as_str()).collect();
+        assert_eq!(contents, ["turn 1", "reply 1", "turn 2", "", "recovered"]);
+        assert_eq!(
+            msgs[3].tool_calls[0].output.as_deref(),
+            Some("exit status 1")
+        );
+        assert!(msgs[3].tool_calls[0].is_error);
+    }
+
+    #[test]
+    fn ignores_non_jsonl_hidden_and_dir_entries_in_segments() {
+        let v2 = tempfile::tempdir().unwrap();
+        let target = tempfile::tempdir().unwrap();
+        write(
+            &v2.path().join("config.json"),
+            &json!({"provider": "openai", "model": "gpt-4o"}).to_string(),
+        );
+        let header = json!({"schema_version": 2, "session_key": "cli:seg"}).to_string();
+        let ts = "2026-12-01T00:00:00Z";
+        write(
+            &v2.path().join("sessions/seg.segments/.DS_Store"),
+            "not valid json at all",
+        );
+        write(
+            &v2.path().join("sessions/seg.segments/.hidden.jsonl"),
+            "{broken",
+        );
+        std::fs::create_dir_all(v2.path().join("sessions/seg.segments/nested.jsonl")).unwrap();
+        write(
+            &v2.path().join("sessions/seg.segments/000001.jsonl"),
+            &[
+                header.clone(),
+                json!({"role": "user", "content": "from segment", "timestamp": ts}).to_string(),
+            ]
+            .join("\n"),
+        );
+        write(
+            &v2.path().join("sessions/seg.jsonl"),
+            &[
+                header,
+                json!({"role": "assistant", "content": "from live", "timestamp": ts}).to_string(),
+            ]
+            .join("\n"),
+        );
+
+        run(target.path(), args(v2.path(), false)).unwrap();
+
+        let store = Store::open(target.path()).unwrap();
+        let msgs = store
+            .list_messages_after("v2-config-sessions_seg", 0)
+            .unwrap();
+        assert_eq!(msgs.len(), 2);
+        assert_eq!(msgs[0].content, "from segment");
+        assert_eq!(msgs[1].content, "from live");
+    }
+
+    #[test]
+    fn skips_keychain_sentinel_and_records_warning_note() {
+        let v2 = tempfile::tempdir().unwrap();
+        let target = tempfile::tempdir().unwrap();
+        write(
+            &v2.path().join("profiles/coding.json"),
+            &json!({
+                "id": "coding",
+                "name": "Coding",
+                "config": {
+                    "llm": {
+                        "primary": {
+                            "family_id": "openai",
+                            "model_id": "gpt-4o",
+                            "route": {"label": "OpenAI", "api_key_env": "OPENAI_API_KEY"}
+                        }
+                    },
+                    "env_vars": {"OPENAI_API_KEY": "keychain:openai"}
+                }
+            })
+            .to_string(),
+        );
+        write(&v2.path().join("default-profile"), "coding\n");
+
+        let sources = read_sources(v2.path()).unwrap();
+        let scratch = tempfile::tempdir().unwrap();
+        let planned = plan(
+            &Store::open(scratch.path()).unwrap(),
+            v2.path(),
+            target.path(),
+            sources,
+        )
+        .unwrap();
+        assert_eq!(planned.routes.len(), 1);
+        assert_eq!(planned.routes[0].1.api_key, None);
+        assert!(
+            planned
+                .notes
+                .iter()
+                .any(|n| n.contains("keychain") && n.contains("keychain:openai")),
+            "expected keychain skip warning in notes, got: {:?}",
+            planned.notes
+        );
+
+        run(target.path(), args(v2.path(), false)).unwrap();
+        let store = Store::open(target.path()).unwrap();
+        let route = store.get_llm_route("v2-coding-0").unwrap().unwrap();
+        assert_eq!(route.api_key, None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn skips_symlinks_in_skills_dir_without_following() {
+        use std::os::unix::fs::symlink;
+
+        let v2 = tempfile::tempdir().unwrap();
+        let target = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        write(&outside.path().join("secret.txt"), "host-secret");
+        write(
+            &v2.path().join("config.json"),
+            &json!({"provider": "openai", "model": "gpt-4o"}).to_string(),
+        );
+        write(&v2.path().join("skills/review/SKILL.md"), "safe skill");
+        symlink(outside.path(), v2.path().join("skills/linked_dir")).unwrap();
+        symlink(
+            outside.path().join("secret.txt"),
+            v2.path().join("skills/review/escape.txt"),
+        )
+        .unwrap();
+        symlink("..", v2.path().join("skills/review/cycle")).unwrap();
+
+        let sources = read_sources(v2.path()).unwrap();
+        let scratch = tempfile::tempdir().unwrap();
+        let planned = plan(
+            &Store::open(scratch.path()).unwrap(),
+            v2.path(),
+            target.path(),
+            sources,
+        )
+        .unwrap();
+        assert!(
+            planned.notes.iter().any(|n| n.contains("linked_dir")),
+            "expected note for top-level symlink, got {:?}",
+            planned.notes
+        );
+        assert!(
+            planned.notes.iter().any(|n| n.contains("escape.txt")),
+            "expected note for nested symlink, got {:?}",
+            planned.notes
+        );
+        assert!(
+            planned.notes.iter().any(|n| n.contains("cycle")),
+            "expected note for cyclic symlink, got {:?}",
+            planned.notes
+        );
+
+        run(target.path(), args(v2.path(), false)).unwrap();
+        assert!(target.path().join("skills/review/SKILL.md").is_file());
+        assert!(!target.path().join("skills/linked_dir").exists());
+        assert!(!target.path().join("skills/review/escape.txt").exists());
+        assert!(!target.path().join("skills/review/cycle").exists());
+    }
+
+    #[test]
+    fn backup_avoids_collisions_and_restricts_permissions() {
+        let v2 = tempfile::tempdir().unwrap();
+        let target = tempfile::tempdir().unwrap();
+        v2_fixture(v2.path());
+        let _store = Store::open(target.path()).unwrap();
+
+        let b1 = backup(v2.path(), target.path()).unwrap();
+        let b2 = backup(v2.path(), target.path()).unwrap();
+        assert_ne!(b1, b2);
+        assert!(b1.join("config.json").is_file());
+        assert!(b2.join("config.json").is_file());
+        assert!(b2.join("profiles/coding.json").is_file());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode(&b1), 0o700);
+            assert_eq!(mode(&b1.join("profiles")), 0o700);
+            assert_eq!(mode(&b1.join("config.json")), 0o600);
+            assert_eq!(mode(&b1.join("profiles/coding.json")), 0o600);
+            assert_eq!(mode(&b1.join("octos.db")), 0o600);
+        }
     }
 }
