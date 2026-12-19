@@ -214,6 +214,16 @@ impl Budget {
         }
     }
 
+    /// Atomically consume one model call from the remaining budget.
+    /// Returns `false` when exhausted without underflowing.
+    pub fn take_call(&self) -> bool {
+        self.calls
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |calls| {
+                calls.checked_sub(1)
+            })
+            .is_ok()
+    }
+
     pub fn add(&self, usage: Usage) {
         *self.usage.lock().unwrap() += usage;
     }
@@ -264,12 +274,18 @@ impl Agent<'_> {
         let mut options = self.options.clone();
         let mut tools_run = 0;
         let mut iteration = 0;
-        while budget.calls.load(Ordering::Relaxed) > 0 {
+        while budget.calls.load(Ordering::Acquire) > 0 {
             if cancel.is_cancelled() {
                 return Err(cancelled());
             }
             for hook in &self.hooks {
                 hook.before_request(history, &mut options).await;
+            }
+            if cancel.is_cancelled() {
+                return Err(cancelled());
+            }
+            if !budget.take_call() {
+                break;
             }
             let request = Request {
                 system: self.system.clone(),
@@ -278,7 +294,6 @@ impl Agent<'_> {
                 options: options.clone(),
                 context_id: self.context.clone(),
             };
-            budget.calls.fetch_sub(1, Ordering::Relaxed);
             iteration += 1;
             let asked = std::time::Instant::now();
             let mut pieces: Option<(u64, u64)> = None;
@@ -561,4 +576,81 @@ fn preview(blocks: &[Block], max: usize) -> String {
         return joined;
     }
     format!("{}…", &joined[..joined.floor_char_boundary(max)])
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn budget_take_call_is_atomic_and_never_underflows() {
+        let empty = Budget::new(0);
+        assert!(!empty.take_call());
+        assert_eq!(empty.calls.load(Ordering::SeqCst), 0);
+
+        let budget = Arc::new(Budget::new(5));
+        let mut handles = Vec::new();
+        for _ in 0..64 {
+            let b = budget.clone();
+            handles.push(tokio::spawn(async move { b.take_call() }));
+        }
+        let mut granted = 0;
+        for handle in handles {
+            if handle.await.unwrap() {
+                granted += 1;
+            }
+        }
+        assert_eq!(granted, 5);
+        assert_eq!(budget.calls.load(Ordering::SeqCst), 0);
+        assert!(!budget.take_call());
+        assert_eq!(budget.calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn agent_run_does_not_underflow_when_before_request_exhausts_budget() {
+        struct CountingProvider(AtomicUsize);
+        impl LlmProvider for CountingProvider {
+            fn stream(
+                &self,
+                _request: Request,
+            ) -> futures::stream::BoxStream<'static, Result<Event, Error>> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Box::pin(futures::stream::iter(vec![Ok(Event::Done {
+                    reason: StopReason::EndTurn,
+                    blocks: vec![Block::Text { text: "ok".into() }],
+                })]))
+            }
+        }
+
+        struct DrainHook<'a>(&'a Budget);
+        #[async_trait]
+        impl Hook for DrainHook<'_> {
+            async fn before_request(&self, _history: &mut Vec<Message>, _options: &mut Options) {
+                assert!(self.0.take_call());
+            }
+        }
+
+        let provider = CountingProvider(AtomicUsize::new(0));
+        let budget = Budget::new(1);
+        let hook = DrainHook(&budget);
+        let agent = Agent {
+            provider: &provider,
+            system: String::new(),
+            options: Options::default(),
+            tools: Vec::new(),
+            hooks: vec![&hook],
+            context: None,
+        };
+        let mut history = Vec::new();
+        let cancel = CancellationToken::new();
+        let err = agent
+            .run(&mut history, "hello".into(), &cancel, &budget)
+            .await
+            .unwrap_err();
+        assert_eq!(err.0, "budget_exhausted");
+        assert_eq!(budget.calls.load(Ordering::SeqCst), 0);
+        assert_eq!(provider.0.load(Ordering::SeqCst), 0);
+    }
 }
