@@ -922,6 +922,25 @@ impl TurnBackend for HarnessTurnBackend {
             };
 
             let mut config = AgentConfig::default();
+            let resolved_model = req
+                .model
+                .as_deref()
+                .filter(|m| !m.trim().is_empty())
+                .map(ToOwned::to_owned)
+                .or_else(|| {
+                    req.llm_route
+                        .as_ref()
+                        .and_then(|r| r.config.models.first().cloned())
+                })
+                .or_else(|| {
+                    std::env::var("OCTOS_MODEL")
+                        .ok()
+                        .filter(|m| !m.trim().is_empty())
+                });
+            if let Some(limits) = resolved_model.as_deref().and_then(octos_llm::model_limits) {
+                config.context_window = limits.context_window;
+                config.model.max_output_tokens = limits.default_max_output_tokens();
+            }
             config.model.effort = parse_effort(req.effort.as_deref());
             match req.permission_profile {
                 PermissionProfile::ReadOnly => {

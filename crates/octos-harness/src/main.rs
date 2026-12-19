@@ -293,6 +293,7 @@ async fn chat(args: Chat) -> Result<()> {
         ask,
         record: octos_harness::Record::from_env()?,
     };
+    let catalog_limits = octos_llm::model_limits(&args.model);
     let mut agent_config = AgentConfig::default();
     agent_config.sandbox = !args.dangerously_bypass_approvals_and_sandbox;
     agent_config.require_approval = !args.dangerously_bypass_approvals_and_sandbox;
@@ -301,6 +302,7 @@ async fn chat(args: Chat) -> Result<()> {
     agent_config.context_window = args
         .context_window
         .or(config.context_window)
+        .or_else(|| catalog_limits.map(|l| l.context_window))
         .unwrap_or(agent_config.context_window);
     if let Some(images) = config.max_images {
         agent_config.max_images = images;
@@ -315,7 +317,11 @@ async fn chat(args: Chat) -> Result<()> {
     agent_config.model.temperature = args.temperature.or(config.gateway.llm_temperature);
     agent_config.model.top_p = config.gateway.llm_top_p;
     agent_config.model.top_k = config.gateway.llm_top_k;
-    if let Some(max) = args.max_output_tokens.or(config.gateway.max_output_tokens) {
+    if let Some(max) = args
+        .max_output_tokens
+        .or(config.gateway.max_output_tokens)
+        .or_else(|| catalog_limits.map(octos_llm::ModelLimits::default_max_output_tokens))
+    {
         if max == 0 {
             bail!("max_output_tokens must be positive");
         }

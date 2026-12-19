@@ -823,6 +823,7 @@ async fn run_chat(data_dir: PathBuf, args: ChatArgs) -> Result<()> {
     let ask = interactive && !args.dangerously_bypass_approvals_and_sandbox;
     let console = ConsoleHook::new(args.json, ask, octos_harness::Record::from_env()?);
 
+    let catalog_limits = octos_llm::model_limits(&model);
     let mut agent_config = AgentConfig::default();
     agent_config.sandbox = !args.dangerously_bypass_approvals_and_sandbox;
     agent_config.require_approval = !args.dangerously_bypass_approvals_and_sandbox;
@@ -831,6 +832,7 @@ async fn run_chat(data_dir: PathBuf, args: ChatArgs) -> Result<()> {
     agent_config.context_window = args
         .context_window
         .or(file_cfg.context_window)
+        .or_else(|| catalog_limits.map(|l| l.context_window))
         .unwrap_or(agent_config.context_window);
     if let Some(images) = file_cfg.max_images {
         agent_config.max_images = images;
@@ -853,6 +855,7 @@ async fn run_chat(data_dir: PathBuf, args: ChatArgs) -> Result<()> {
     if let Some(max) = args
         .max_output_tokens
         .or(file_cfg.gateway.max_output_tokens)
+        .or_else(|| catalog_limits.map(octos_llm::ModelLimits::default_max_output_tokens))
     {
         if max == 0 {
             bail!("max_output_tokens must be positive");
