@@ -1,11 +1,32 @@
 use std::{
     collections::HashSet,
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
 };
 
 use eyre::{Result, bail, eyre};
 
 use crate::workspace::{Location, Workspace};
+
+fn normalize_patch_key(workspace: &Workspace, path: &Path) -> PathBuf {
+    let full = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        workspace.root().join(path)
+    };
+    let mut normalized = PathBuf::new();
+    for component in full.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !normalized.pop() {
+                    normalized.push(component.as_os_str());
+                }
+            }
+            other => normalized.push(other.as_os_str()),
+        }
+    }
+    normalized
+}
 
 pub(crate) fn apply(
     workspace: &Workspace,
@@ -43,7 +64,7 @@ pub(crate) fn apply(
             .and_then(|line| line.split_once(": "))
             .ok_or_else(|| eyre!("invalid patch operation: {header}"))?;
         let path = Path::new(path);
-        if !touched.insert(path.to_owned()) {
+        if !touched.insert(normalize_patch_key(workspace, path)) {
             bail!("duplicate patch path {}", path.display());
         }
         let source = workspace.locate(path, confined)?;
@@ -57,7 +78,7 @@ pub(crate) fn apply(
             }
             lines.next();
             let path = Path::new(next);
-            if !touched.insert(path.to_owned()) {
+            if !touched.insert(normalize_patch_key(workspace, path)) {
                 bail!("duplicate patch path {}", path.display());
             }
             let destination = workspace.locate(path, confined)?;
@@ -94,7 +115,7 @@ pub(crate) fn apply(
                 if !body.is_empty() {
                     bail!("unexpected content in delete operation");
                 }
-                source.read()?;
+                source.ensure_regular_file()?;
                 Change::Delete(source, name)
             }
             "Update File" => {
@@ -126,8 +147,11 @@ pub(crate) fn apply(
             }
             Change::Delete(location, name) => (name, location.remove()),
             Change::Move(source, destination, name, target, text) => {
-                let result = destination
-                    .write(text.as_bytes(), true, true)
+                let result = source
+                    .permissions()
+                    .and_then(|perms| {
+                        destination.write_with_permissions(text.as_bytes(), true, true, Some(perms))
+                    })
                     .and_then(|()| {
                         source.remove().map_err(|error| {
                             eyre!("wrote {target} but could not remove {name}: {error}")
@@ -295,5 +319,46 @@ mod tests {
             std::fs::read_to_string(directory.path().join("existing.txt")).unwrap(),
             "replacement\n"
         );
+    }
+
+    #[test]
+    fn duplicate_path_normalization_large_delete_and_move_executable_mode() {
+        let directory = tempfile::tempdir().unwrap();
+        let workspace = Workspace::new(directory.path()).unwrap();
+
+        // 1. Normalized duplicate path detection catches `foo.txt` vs `./foo.txt`.
+        std::fs::write(directory.path().join("foo.txt"), "hello\n").unwrap();
+        let dup_patch = "*** Begin Patch\n*** Update File: foo.txt\n@@\n-hello\n+one\n*** Update File: ./foo.txt\n@@\n-one\n+two\n*** End Patch";
+        let err = apply(&workspace, None, dup_patch, true).unwrap_err();
+        assert!(err.to_string().contains("duplicate patch path"));
+
+        // 2. Delete File succeeds on >8 MiB files without reading them into memory.
+        let large_path = directory.path().join("big.bin");
+        let large_file = std::fs::File::create(&large_path).unwrap();
+        large_file.set_len(9 * 1024 * 1024).unwrap();
+        drop(large_file);
+        let del_patch = "*** Begin Patch\n*** Delete File: big.bin\n*** End Patch";
+        apply(&workspace, None, del_patch, true).unwrap();
+        assert!(!large_path.exists());
+
+        // 3. Move to preserves executable mode bits on Unix.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+
+            let src = directory.path().join("run.sh");
+            std::fs::write(&src, "#!/bin/sh\necho old\n").unwrap();
+            std::fs::set_permissions(&src, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let move_patch = "*** Begin Patch\n*** Update File: run.sh\n*** Move to: bin/run.sh\n@@\n-echo old\n+echo new\n*** End Patch";
+            apply(&workspace, None, move_patch, true).unwrap();
+            assert!(!src.exists());
+            let dst = directory.path().join("bin/run.sh");
+            assert_eq!(
+                std::fs::read_to_string(&dst).unwrap(),
+                "#!/bin/sh\necho new\n"
+            );
+            let mode = std::fs::metadata(&dst).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o755);
+        }
     }
 }

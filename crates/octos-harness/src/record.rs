@@ -62,6 +62,10 @@ impl Record {
                         "reasoning": std::mem::take(&mut open.reasoning),
                     });
                     open.line(said);
+                } else if matches!(event, TurnEvent::Terminal { .. }) {
+                    // Drop any unfinished partial draft so it cannot leak into the next turn.
+                    open.text.clear();
+                    open.reasoning.clear();
                 }
                 open.line(serde_json::to_value(event).expect("an event is plain data"));
             }
@@ -77,5 +81,82 @@ impl Open {
             eprintln!("OCTOS_RECORD: the record ends here, a write failed: {error}");
             self.file = None;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use octos_kernel::{TurnError, TurnResult};
+    use octos_llm::{StopReason, Usage};
+
+    #[test]
+    fn terminal_event_clears_unfinished_partial_text_and_reasoning() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("record.jsonl");
+        let record = Record {
+            file: Some(Mutex::new(Open {
+                file: Some(
+                    File::options()
+                        .create(true)
+                        .append(true)
+                        .open(&path)
+                        .unwrap(),
+                ),
+                opened: Instant::now(),
+                text: String::new(),
+                reasoning: String::new(),
+            })),
+        };
+
+        // Turn 1 streams partial text/reasoning then cancels before ModelResponse.
+        record.event(&TurnEvent::Reasoning {
+            text: "aborted thought".into(),
+        });
+        record.event(&TurnEvent::Text {
+            text: "aborted text".into(),
+        });
+        record.event(&TurnEvent::Terminal {
+            result: Err(TurnError {
+                code: "cancelled",
+                message: "cancelled".into(),
+                usage: Usage::default(),
+            }),
+        });
+
+        // Turn 2 completes normally; its assistant line must not contain Turn 1's partial buffers.
+        record.event(&TurnEvent::Reasoning {
+            text: "turn2 thought".into(),
+        });
+        record.event(&TurnEvent::Text {
+            text: "turn2 reply".into(),
+        });
+        record.event(&TurnEvent::ModelResponse {
+            iteration: 1,
+            reason: StopReason::EndTurn,
+            usage: Usage::default(),
+            tool_calls: 0,
+            tool_names: Vec::new(),
+            first_output_ms: None,
+            last_output_ms: None,
+        });
+        record.event(&TurnEvent::Terminal {
+            result: Ok(TurnResult {
+                text: "turn2 reply".into(),
+                usage: Usage::default(),
+            }),
+        });
+
+        let contents = std::fs::read_to_string(&path).unwrap();
+        let lines: Vec<serde_json::Value> = contents
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        let assistant = lines
+            .iter()
+            .find(|v| v["type"] == "assistant")
+            .expect("assistant line");
+        assert_eq!(assistant["text"], "turn2 reply");
+        assert_eq!(assistant["reasoning"], "turn2 thought");
     }
 }

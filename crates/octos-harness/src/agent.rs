@@ -569,6 +569,7 @@ impl octos_kernel::Hook for Policy<'_> {
                 &history[..cut],
                 window,
                 budget,
+                self.config.model.effort,
                 self.budget,
                 self.cancel,
             );
@@ -696,12 +697,15 @@ impl octos_kernel::Hook for Policy<'_> {
             .saturating_mul(2)
             .min(cap)
             .max(model.max_output_tokens);
-        if model.effort == Some(Effort::Off) && larger == model.max_output_tokens {
+        let can_disable_effort = model.effort.is_some_and(|e| e != Effort::Off);
+        if !can_disable_effort && larger == model.max_output_tokens {
             said("stop", model);
             let message = "model output ran out of tokens before completing";
             return Recover::Fail(("output_truncated", message.into()));
         }
-        model.effort = Some(Effort::Off);
+        if can_disable_effort {
+            model.effort = Some(Effort::Off);
+        }
         model.max_output_tokens = larger;
         said("retry", model);
         state.recovered_tokens = true;
@@ -1362,12 +1366,45 @@ mod tests {
             seen_options: Mutex::new(Vec::new()),
         });
         let mut session2 = Session::new(dir.path()).unwrap();
-        let err = Agent::new(consecutive.clone(), config)
+        let err = Agent::new(consecutive.clone(), config.clone())
             .turn(&mut session2, "still too long", &(), &cancel)
             .await
             .unwrap_err();
         assert_eq!(err.code, "output_truncated");
         assert_eq!(consecutive.seen_options.lock().unwrap().len(), 2);
+
+        // (c) Non-reasoning model (effort: None) raises max_output_tokens without injecting Effort::Off.
+        let non_reasoning = Arc::new(ReplyScript {
+            replies: Mutex::new(VecDeque::from([
+                (StopReason::MaxTokens, vec![]),
+                (
+                    StopReason::EndTurn,
+                    vec![Block::Text {
+                        text: "recovered without effort".into(),
+                    }],
+                ),
+            ])),
+            seen_options: Mutex::new(Vec::new()),
+        });
+        let no_effort_config = AgentConfig {
+            model: Options {
+                effort: None,
+                max_output_tokens: 4096,
+                ..Options::default()
+            },
+            ..config
+        };
+        let mut session3 = Session::new(dir.path()).unwrap();
+        let res3 = Agent::new(non_reasoning.clone(), no_effort_config)
+            .turn(&mut session3, "plain model", &(), &cancel)
+            .await
+            .unwrap();
+        assert_eq!(res3.text, "recovered without effort");
+        let seen3 = non_reasoning.seen_options.lock().unwrap();
+        assert_eq!(seen3.len(), 2);
+        assert_eq!(seen3[0].effort, None);
+        assert_eq!(seen3[1].effort, None);
+        assert_eq!(seen3[1].max_output_tokens, 8192);
     }
 
     #[tokio::test]
