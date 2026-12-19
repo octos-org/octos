@@ -1349,6 +1349,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "oasp-sdk"
+version = "0.2.2"
+source = "git+https://github.com/OminiX-ai/oasp-sdk-rs.git?tag=v0.2.2#9d77eb1f48d93debae32d4d0ce03d550cdabf864"
+dependencies = [
+ "futures",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-tungstenite 0.26.2",
+ "tracing",
+ "url",
+]
+
+[[package]]
 name = "octos-cli"
 version = "3.0.0"
 dependencies = [
@@ -1419,9 +1433,11 @@ name = "octos-llm"
 version = "3.0.0"
 dependencies = [
  "futures",
+ "oasp-sdk",
  "reqwest",
  "serde",
  "serde_json",
+ "tempfile",
  "thiserror 2.0.18",
  "tokio",
  "tokio-stream",

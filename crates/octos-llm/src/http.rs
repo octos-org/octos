@@ -77,7 +77,8 @@ impl HttpProvider {
         set: Option<crate::oasp::Overrides>,
     ) -> Result<Self, Error> {
         if protocol == Protocol::Oasp {
-            let endpoint = crate::oasp::normalize_ws_url(base_url)?;
+            let (oasp_endpoint, redaction_url) =
+                crate::oasp::parse_endpoint(base_url, api_key.clone())?;
             let client = Client::builder()
                 .connect_timeout(Duration::from_secs(20))
                 .read_timeout(Duration::from_secs(300))
@@ -89,7 +90,8 @@ impl HttpProvider {
             // What the process sets for every OASP task is read once, here.
             let set = set.unwrap_or_else(crate::oasp::Overrides::from_env);
             let oasp = crate::oasp::OaspProvider::new(
-                endpoint.clone(),
+                oasp_endpoint,
+                redaction_url.clone(),
                 api_key.clone(),
                 model.clone(),
                 set,
@@ -97,7 +99,7 @@ impl HttpProvider {
             return Ok(Self {
                 client,
                 protocol,
-                endpoint,
+                endpoint: redaction_url,
                 model,
                 api_key,
                 official: false,
@@ -335,6 +337,12 @@ impl HttpProvider {
         Ok(())
     }
 
+    /// Return the underlying [`crate::oasp::OaspProvider`] when this provider
+    /// speaks `Protocol::Oasp` (for L1 group orchestration or epoch inspection).
+    pub fn oasp(&self) -> Option<&Arc<crate::oasp::OaspProvider>> {
+        self.oasp.as_ref()
+    }
+
     fn redact(&self, message: &str) -> String {
         crate::redact_secrets(&self.endpoint, self.api_key.as_deref(), message)
     }
@@ -348,10 +356,9 @@ impl HttpProvider {
             let mut n = 0usize;
             loop {
                 let result = oasp.attempt(&request, tx).await;
-                let result = result.map_err(|e| self.redact_error(e));
-                let error = match result {
+                let (error, retry_after) = match result {
                     Ok(()) => return,
-                    Err(error) => error,
+                    Err((error, retry_after)) => (self.redact_error(error), retry_after),
                 };
                 if !error.is_retryable() || n >= max_retries_for(&error, self.overload_retries) {
                     let _ = tx.send(Err(error)).await;
@@ -360,7 +367,7 @@ impl HttpProvider {
                 if tx.send(Ok(Event::Reset)).await.is_err() {
                     return;
                 }
-                let delay = retry_delay(&error, n, None, self.retry_base_delay);
+                let delay = retry_delay(&error, n, retry_after, self.retry_base_delay);
                 tokio::select! {
                     _ = tx.closed() => return,
                     _ = sleep(delay) => {}
