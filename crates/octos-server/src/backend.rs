@@ -56,6 +56,7 @@ pub struct TurnRequest {
     pub history: Vec<MessageRecord>,
     pub permission_profile: PermissionProfile,
     pub approval_scopes: Vec<String>,
+    pub allow_saved_approval_scopes: bool,
     pub allow_user_questions: bool,
     pub model: Option<String>,
     pub effort: Option<String>,

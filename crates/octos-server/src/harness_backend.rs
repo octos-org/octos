@@ -660,6 +660,7 @@ struct HarnessHook {
     pending_approvals: PendingApprovalMap,
     pending_questions: PendingQuestionMap,
     session_allowed_tools: SessionAllowedMap,
+    allow_saved_approval_scopes: bool,
     allow_user_questions: bool,
     cancel: CancellationToken,
     reasoning: StdMutex<String>,
@@ -669,12 +670,13 @@ struct HarnessHook {
 #[async_trait]
 impl ApprovalSink for HarnessHook {
     async fn approve(&self, call: &HarnessToolCall, workspace: &Path) -> bool {
-        let already_allowed = self
-            .session_allowed_tools
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(&self.session_id)
-            .is_some_and(|set| set.contains(&call.name));
+        let already_allowed = self.allow_saved_approval_scopes
+            && self
+                .session_allowed_tools
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&self.session_id)
+                .is_some_and(|set| set.contains(&call.name));
         let request_id = format!("apr_{}", Uuid::now_v7().simple());
         if already_allowed {
             let _ = self.events.send(TurnEvent::ApprovalAutoResolved {
@@ -719,7 +721,7 @@ impl ApprovalSink for HarnessHook {
             }
         };
 
-        if matches!(decision, ApprovalDecision::AllowSession) {
+        if self.allow_saved_approval_scopes && matches!(decision, ApprovalDecision::AllowSession) {
             self.session_allowed_tools
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -1031,7 +1033,7 @@ impl TurnBackend for HarnessTurnBackend {
         let pending_approvals = self.pending_approvals.clone();
         let pending_questions = self.pending_questions.clone();
         let session_allowed_tools = self.session_allowed_tools.clone();
-        if !req.approval_scopes.is_empty() {
+        if req.allow_saved_approval_scopes && !req.approval_scopes.is_empty() {
             let mut allowed = session_allowed_tools
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
@@ -1132,6 +1134,7 @@ impl TurnBackend for HarnessTurnBackend {
                 pending_approvals,
                 pending_questions,
                 session_allowed_tools,
+                allow_saved_approval_scopes: req.allow_saved_approval_scopes,
                 allow_user_questions: req.allow_user_questions,
                 cancel: cancel.clone(),
                 reasoning: StdMutex::new(String::new()),
@@ -1527,6 +1530,7 @@ mod tests {
             history: Vec::new(),
             permission_profile: PermissionProfile::Sandbox,
             approval_scopes: Vec::new(),
+            allow_saved_approval_scopes: true,
             allow_user_questions: true,
             model: Some("test-model".into()),
             effort: Some("medium".into()),
@@ -1645,6 +1649,7 @@ mod tests {
             history: Vec::new(),
             permission_profile: PermissionProfile::Full,
             approval_scopes: Vec::new(),
+            allow_saved_approval_scopes: true,
             allow_user_questions: true,
             model: None,
             effort: None,
@@ -1681,6 +1686,7 @@ mod tests {
             history: Vec::new(),
             permission_profile: PermissionProfile::Full,
             approval_scopes: Vec::new(),
+            allow_saved_approval_scopes: true,
             allow_user_questions: true,
             model: None,
             effort: None,
@@ -1898,6 +1904,7 @@ mod tests {
             history: Vec::new(),
             permission_profile: PermissionProfile::Full,
             approval_scopes: Vec::new(),
+            allow_saved_approval_scopes: true,
             allow_user_questions: true,
             model: None,
             effort: None,
@@ -2352,6 +2359,7 @@ mod tests {
             history: Vec::new(),
             permission_profile: PermissionProfile::Full,
             approval_scopes: Vec::new(),
+            allow_saved_approval_scopes: true,
             allow_user_questions: true,
             model: Some("gpt-5".into()),
             effort: None,
@@ -2705,6 +2713,42 @@ mod tests {
 
     #[tokio::test]
     async fn allow_session_persists_tool_scope_and_auto_resolves_after_restart() {
+        struct RepeatingWriteProvider {
+            step: AtomicUsize,
+        }
+
+        impl LlmProvider for RepeatingWriteProvider {
+            fn stream(
+                &self,
+                _request: Request,
+            ) -> BoxStream<'static, Result<Event, octos_llm::Error>> {
+                let n = self.step.fetch_add(1, Ordering::SeqCst);
+                if n.is_multiple_of(2) {
+                    let call = ToolCall {
+                        id: format!("call_{n}"),
+                        name: "write_file".into(),
+                        arguments: json!({ "path": "hello.txt", "content": "hi from harness" }),
+                        signature: None,
+                        invalid_arguments: false,
+                    };
+                    Box::pin(stream::iter(vec![Ok(Event::Done {
+                        reason: StopReason::ToolUse,
+                        blocks: vec![Block::ToolCall(call)],
+                    })]))
+                } else {
+                    Box::pin(stream::iter(vec![
+                        Ok(Event::TextDelta("Wrote hello.txt".into())),
+                        Ok(Event::Done {
+                            reason: StopReason::EndTurn,
+                            blocks: vec![Block::Text {
+                                text: "Wrote hello.txt".into(),
+                            }],
+                        }),
+                    ]))
+                }
+            }
+        }
+
         let dir = tempfile::tempdir().unwrap();
         let ws = dir.path().join("workspace");
         std::fs::create_dir_all(&ws).unwrap();
@@ -2714,7 +2758,7 @@ mod tests {
 
         // First server instance: Turn 1 requests write_file -> user approves AllowSession with blank scope.
         let backend1 = Arc::new(HarnessTurnBackend::with_provider(Arc::new(
-            ScriptedProvider {
+            RepeatingWriteProvider {
                 step: AtomicUsize::new(0),
             },
         )));
@@ -2810,19 +2854,11 @@ mod tests {
             .collect();
         assert_eq!(scopes, vec!["write_file"]);
 
-        // Autonomous goal bound to the same session must still auto-deny approvals
-        // (goal.rs passes empty approval_scopes instead of loading interactive scopes).
-        let goal_state = crate::AppState::new(
-            cfg.clone(),
-            store.clone(),
-            Arc::new(HarnessTurnBackend::with_provider(Arc::new(
-                ScriptedProvider {
-                    step: AtomicUsize::new(0),
-                },
-            ))),
-        );
+        // Autonomous goal bound to the same session on the SAME running `state1`
+        // (with `write_file` already cached in `state1.backend.session_allowed_tools`)
+        // must STILL strictly auto-deny `write_file` because `allow_saved_approval_scopes = false`.
         let goal_created = crate::rpc::dispatch(
-            &goal_state,
+            &state1,
             &identity,
             octos_ui_protocol::methods::GOAL_CREATE,
             json!({
@@ -2836,28 +2872,70 @@ mod tests {
         .unwrap();
         let goal_id = goal_created["goal"]["id"].as_str().unwrap().to_string();
         std::fs::remove_file(ws.join("hello.txt")).unwrap();
-        let mut goal_ev_rx = goal_state.hub.subscribe_events();
-        let goal_res = crate::goal::run_goal_once(&goal_state, &goal_id, None)
+        let mut goal_ev_rx = state1.hub.subscribe_events();
+        let goal_res = crate::goal::run_goal_once(&state1, &goal_id, None)
             .await
             .unwrap();
         assert_eq!(goal_res.turns_run, 1);
         assert!(
             !ws.join("hello.txt").exists(),
-            "autonomous goal must deny write_file even when session has persisted interactive approval scopes"
+            "autonomous goal on same running server must deny write_file even when session has in-memory & persisted interactive approval scopes"
         );
         let mut saw_goal_deny = false;
+        let mut saw_goal_auto = false;
         while let Ok(ev) = goal_ev_rx.try_recv() {
-            if ev.session_id == sess.session_id
-                && ev.notification.method == octos_ui_protocol::events::APPROVAL_DECIDED
-                && ev.notification.params["payload"]["decision"] == "deny"
-            {
-                saw_goal_deny = true;
+            if ev.session_id == sess.session_id {
+                if ev.notification.method == octos_ui_protocol::events::APPROVAL_DECIDED
+                    && ev.notification.params["payload"]["decision"] == "deny"
+                {
+                    saw_goal_deny = true;
+                }
+                if ev.notification.method == octos_ui_protocol::events::APPROVAL_AUTO_RESOLVED {
+                    saw_goal_auto = true;
+                }
             }
         }
         assert!(
-            saw_goal_deny,
-            "autonomous goal must emit approval/decided with deny"
+            saw_goal_deny && !saw_goal_auto,
+            "autonomous goal must emit approval/decided(deny) and never auto-resolve"
         );
+
+        // Subsequent interactive turn on the SAME `state1` still retains the saved scope.
+        let mut interactive_ev_rx = state1.hub.subscribe_events();
+        crate::rpc::dispatch(
+            &state1,
+            &identity,
+            octos_ui_protocol::methods::TURN_START,
+            json!({
+                "session_id": sess.session_id,
+                "input": "write file turn 2 on same server",
+                "permission_profile": "sandbox"
+            }),
+        )
+        .await
+        .unwrap();
+        let mut saw_same_server_auto = false;
+        let deadline_same = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        while tokio::time::Instant::now() < deadline_same {
+            let ev =
+                tokio::time::timeout(std::time::Duration::from_secs(2), interactive_ev_rx.recv())
+                    .await
+                    .unwrap()
+                    .unwrap();
+            if ev.session_id != sess.session_id {
+                continue;
+            }
+            if ev.notification.method == octos_ui_protocol::events::APPROVAL_AUTO_RESOLVED {
+                saw_same_server_auto = true;
+            } else if ev.notification.method == octos_ui_protocol::events::TURN_COMPLETED {
+                break;
+            }
+        }
+        assert!(
+            saw_same_server_auto && ws.join("hello.txt").exists(),
+            "interactive turn on same server must keep saved approval scope intact after autonomous goal"
+        );
+        std::fs::remove_file(ws.join("hello.txt")).unwrap();
 
         // Simulate server restart: brand-new HarnessTurnBackend + AppState on the same SQLite store.
         let backend2 = Arc::new(HarnessTurnBackend::with_provider(Arc::new(

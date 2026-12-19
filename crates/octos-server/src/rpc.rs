@@ -1312,6 +1312,7 @@ async fn handle_turn_start(
         history,
         permission_profile: perm,
         approval_scopes,
+        allow_saved_approval_scopes: true,
         allow_user_questions: true,
         model,
         effort,

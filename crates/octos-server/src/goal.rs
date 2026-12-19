@@ -396,6 +396,7 @@ async fn run_registered_goal_turn(
         history,
         permission_profile: sess.permission_profile,
         approval_scopes: Vec::new(),
+        allow_saved_approval_scopes: false,
         allow_user_questions: false,
         model: sess
             .model
