@@ -60,6 +60,7 @@ pub(crate) async fn write(
     older: &[Message],
     window: usize,
     budget: usize,
+    caller_effort: Option<Effort>,
     spent: &Budget,
     cancel: &CancellationToken,
 ) -> (Option<String>, Usage) {
@@ -82,7 +83,9 @@ pub(crate) async fn write(
             tools: Vec::new(),
             options: Options {
                 max_output_tokens: length,
-                effort: Some(Effort::Off),
+                // Only disable reasoning when the caller configured an effort level;
+                // non-reasoning endpoints (caller_effort == None) reject reasoning_effort.
+                effort: caller_effort.map(|_| Effort::Off),
                 ..Options::default()
             },
             context_id: None,
@@ -181,4 +184,59 @@ fn transcript(messages: &[Message], room: usize) -> String {
     }
     parts.reverse();
     parts.join("\n\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, Mutex};
+
+    use super::*;
+
+    struct CaptureProvider(Mutex<Vec<Options>>);
+
+    impl LlmProvider for CaptureProvider {
+        fn stream(
+            &self,
+            request: Request,
+        ) -> futures::stream::BoxStream<'static, Result<Event, octos_llm::Error>> {
+            self.0.lock().unwrap().push(request.options);
+            Box::pin(futures::stream::iter(vec![Ok(Event::Done {
+                reason: StopReason::EndTurn,
+                blocks: vec![Block::Text {
+                    text: "concise summary".into(),
+                }],
+            })]))
+        }
+    }
+
+    #[tokio::test]
+    async fn summary_write_preserves_none_effort_for_non_reasoning_models() {
+        let provider = Arc::new(CaptureProvider(Mutex::new(Vec::new())));
+        let older = vec![
+            Message::text(Role::User, "hello"),
+            Message::text(Role::Assistant, "world"),
+        ];
+        let budget = Budget::new(10);
+        let cancel = CancellationToken::new();
+
+        let (text1, _) = write(&*provider, &older, 65_536, 40_000, None, &budget, &cancel).await;
+        assert_eq!(text1.as_deref(), Some("concise summary"));
+
+        let (text2, _) = write(
+            &*provider,
+            &older,
+            65_536,
+            40_000,
+            Some(Effort::High),
+            &budget,
+            &cancel,
+        )
+        .await;
+        assert_eq!(text2.as_deref(), Some("concise summary"));
+
+        let seen = provider.0.lock().unwrap();
+        assert_eq!(seen.len(), 2);
+        assert_eq!(seen[0].effort, None);
+        assert_eq!(seen[1].effort, Some(Effort::Off));
+    }
 }

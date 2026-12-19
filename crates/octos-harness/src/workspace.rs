@@ -121,6 +121,19 @@ impl Location {
         }
     }
 
+    pub(crate) fn ensure_regular_file(&self) -> Result<()> {
+        let meta = cap::stat(&self.dir, &self.relative, cap::FollowSymlinks::No)?;
+        if !meta.is_file() {
+            bail!("path is not a regular file");
+        }
+        Ok(())
+    }
+
+    pub(crate) fn permissions(&self) -> Result<cap::Permissions> {
+        let meta = cap::stat(&self.dir, &self.relative, cap::FollowSymlinks::No)?;
+        Ok(meta.permissions())
+    }
+
     pub(crate) fn is_dir(&self) -> Result<bool> {
         Ok(cap::stat(&self.dir, &self.relative, cap::FollowSymlinks::Yes)?.is_dir())
     }
@@ -150,6 +163,16 @@ impl Location {
         create_parents: bool,
         create_only: bool,
     ) -> Result<()> {
+        self.write_with_permissions(bytes, create_parents, create_only, None)
+    }
+
+    pub(crate) fn write_with_permissions(
+        &self,
+        bytes: &[u8],
+        create_parents: bool,
+        create_only: bool,
+        explicit_permissions: Option<cap::Permissions>,
+    ) -> Result<()> {
         let parent = self
             .relative
             .parent()
@@ -173,13 +196,14 @@ impl Location {
         }
         let parent = cap::open_dir(&self.dir, parent)?;
         let name = Path::new(name);
-        let permissions = match cap::stat(&parent, name, cap::FollowSymlinks::No) {
+        let existing_permissions = match cap::stat(&parent, name, cap::FollowSymlinks::No) {
             Ok(metadata) if metadata.is_file() && !create_only => Some(metadata.permissions()),
             Ok(_) if create_only => return Err(eyre!("file already exists")),
             Ok(_) => return Err(eyre!("write target must be a regular file")),
             Err(error) if error.kind() == io::ErrorKind::NotFound => None,
             Err(error) => return Err(error.into()),
         };
+        let permissions = explicit_permissions.or(existing_permissions);
         let temp = format!(
             ".octos-write-{}-{}",
             std::process::id(),
@@ -244,25 +268,50 @@ fn build_instructions(
         Path::new("AGENTS.md"),
         "Workspace AGENTS.md",
         &mut text,
-    )?;
+    );
     let mut has_memory = load_memory(
         &workspace,
         Path::new(".octos/MEMORY.md"),
         "Project MEMORY.md",
         &mut text,
     );
-    add_skills(&workspace, Path::new(".octos/skills"), &mut text)?;
-    add_skills(&workspace, Path::new(".agents/skills"), &mut text)?;
+    add_skills(&workspace, Path::new(".octos/skills"), &mut text);
+    add_skills(&workspace, Path::new(".agents/skills"), &mut text);
     if let Some(data_dir) = data_dir {
-        let data = Workspace::new(data_dir)?;
-        load_instruction(
-            &data,
-            Path::new("AGENTS.md"),
-            "Operator AGENTS.md",
-            &mut text,
-        )?;
-        has_memory |= load_memory(&data, Path::new("MEMORY.md"), "User MEMORY.md", &mut text);
-        add_skills(&data, Path::new("skills"), &mut text)?;
+        match Workspace::new(data_dir) {
+            Ok(data) => {
+                let ws_octos = workspace
+                    .root()
+                    .join(".octos")
+                    .canonicalize()
+                    .unwrap_or_else(|_| workspace.root().join(".octos"));
+                let same_as_ws_octos = data.root() == ws_octos;
+                if data.root() != workspace.root() {
+                    load_instruction(
+                        &data,
+                        Path::new("AGENTS.md"),
+                        "Operator AGENTS.md",
+                        &mut text,
+                    );
+                }
+                if !same_as_ws_octos {
+                    has_memory |=
+                        load_memory(&data, Path::new("MEMORY.md"), "User MEMORY.md", &mut text);
+                    add_skills(&data, Path::new("skills"), &mut text);
+                }
+            }
+            Err(error) => {
+                let not_found = error
+                    .downcast_ref::<io::Error>()
+                    .is_some_and(|e| e.kind() == io::ErrorKind::NotFound);
+                if !not_found {
+                    eprintln!(
+                        "warning: skipping unreadable data_dir {}: {error}",
+                        data_dir.display()
+                    );
+                }
+            }
+        }
     }
     if hint_when_absent || has_memory {
         text.push_str(
@@ -292,51 +341,89 @@ fn load_memory(workspace: &Workspace, path: &Path, label: &str, text: &mut Strin
     false
 }
 
-fn load_instruction(
-    workspace: &Workspace,
-    path: &Path,
-    label: &str,
-    text: &mut String,
-) -> Result<()> {
-    let file = workspace.locate(path, true)?;
-    if file.exists()? {
-        let body = file.text()?;
-        text.push_str(&format!(
-            "\n{label}\n{}\n",
-            crate::context::shorten(&body, 16_000)
-        ));
+fn load_instruction(workspace: &Workspace, path: &Path, label: &str, text: &mut String) {
+    let Ok(file) = workspace.locate(path, true) else {
+        return;
+    };
+    if !matches!(file.exists(), Ok(true)) {
+        return;
     }
-    Ok(())
+    match file.text() {
+        Ok(body) => {
+            text.push_str(&format!(
+                "\n{label}\n{}\n",
+                crate::context::shorten(&body, 16_000)
+            ));
+        }
+        Err(error) => {
+            eprintln!(
+                "warning: skipping unreadable instruction {}: {error}",
+                workspace.root().join(path).display()
+            );
+        }
+    }
 }
 
-fn add_skills(workspace: &Workspace, dir: &Path, text: &mut String) -> Result<()> {
-    let location = workspace.locate(dir, true)?;
-    if !location.exists()? {
-        return Ok(());
+fn add_skills(workspace: &Workspace, dir: &Path, text: &mut String) {
+    let Ok(location) = workspace.locate(dir, true) else {
+        return;
+    };
+    if !matches!(location.exists(), Ok(true)) {
+        return;
     }
-    let mut entries = cap::read_dir(&workspace.dir, dir)?
-        .take(32)
-        .collect::<io::Result<Vec<_>>>()?;
+    let read = match cap::read_dir(&workspace.dir, dir) {
+        Ok(read) => read,
+        Err(error) => {
+            eprintln!(
+                "warning: skipping unreadable skills directory {}: {error}",
+                workspace.root().join(dir).display()
+            );
+            return;
+        }
+    };
+    let mut entries = Vec::new();
+    for entry in read.take(32) {
+        match entry {
+            Ok(entry) => entries.push(entry),
+            Err(error) => {
+                eprintln!(
+                    "warning: skipping unreadable entry in {}: {error}",
+                    workspace.root().join(dir).display()
+                );
+            }
+        }
+    }
     entries.sort_by_key(|entry| entry.file_name());
     for entry in entries {
-        if !entry.file_type()?.is_dir() {
+        if !matches!(entry.file_type(), Ok(ft) if ft.is_dir()) {
             continue;
         }
         let path = dir.join(entry.file_name()).join("SKILL.md");
-        let skill = workspace.locate(&path, true)?;
-        if skill.exists()? {
-            let content = skill.text()?;
-            if text.len() >= 24_000 {
-                break;
+        let Ok(skill) = workspace.locate(&path, true) else {
+            continue;
+        };
+        if !matches!(skill.exists(), Ok(true)) {
+            continue;
+        }
+        match skill.text() {
+            Ok(content) => {
+                if text.len() >= 24_000 {
+                    break;
+                }
+                text.push_str(&format!(
+                    "\nSkill {}\n{}\n",
+                    workspace.root().join(path).display(),
+                    crate::context::shorten(&content, (24_000 - text.len()).min(3000))
+                ));
             }
-            text.push_str(&format!(
-                "\nSkill {}\n{}\n",
-                workspace.root().join(path).display(),
-                crate::context::shorten(&content, (24_000 - text.len()).min(3000))
-            ));
+            Err(error) => {
+                eprintln!(
+                    "warning: skipping unreadable skill {}: {error}",
+                    workspace.root().join(&path).display()
+                );
+            }
         }
     }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -379,5 +466,45 @@ mod tests {
             assert!(loaded.contains("User MEMORY.md"));
             assert!(loaded.len() < MAX_MEMORY_BYTES + 2048);
         }
+    }
+
+    #[test]
+    fn instructions_skips_missing_data_dir_dangling_symlinks_non_utf8_and_dedups_ws_octos() {
+        let ws = tempfile::tempdir().unwrap();
+        let octos_dir = ws.path().join(".octos");
+        let bad_skill = octos_dir.join("skills/bad-utf8");
+        let good_skill = octos_dir.join("skills/good");
+        let dangling_skill = octos_dir.join("skills/dangling");
+        std::fs::create_dir_all(&bad_skill).unwrap();
+        std::fs::create_dir_all(&good_skill).unwrap();
+        std::fs::create_dir_all(&dangling_skill).unwrap();
+
+        std::fs::write(octos_dir.join("MEMORY.md"), "unique-project-memory").unwrap();
+        std::fs::write(bad_skill.join("SKILL.md"), [0xff, 0xfe, 0x00]).unwrap();
+        std::fs::write(good_skill.join("SKILL.md"), "good-skill-body").unwrap();
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(
+                ws.path().join("does-not-exist"),
+                dangling_skill.join("SKILL.md"),
+            )
+            .unwrap();
+            std::os::unix::fs::symlink(
+                ws.path().join("missing-agents"),
+                ws.path().join("AGENTS.md"),
+            )
+            .unwrap();
+        }
+
+        // Missing data_dir does not error.
+        let missing_data = ws.path().join("nonexistent-data-dir");
+        let loaded = instructions(ws.path(), Some(&missing_data)).unwrap();
+        assert!(loaded.contains("good-skill-body"));
+        assert!(loaded.contains("unique-project-memory"));
+
+        // Passing data_dir == <workspace>/.octos does not double-load MEMORY.md or skills.
+        let deduped = instructions(ws.path(), Some(&octos_dir)).unwrap();
+        assert_eq!(deduped.matches("unique-project-memory").count(), 1);
+        assert_eq!(deduped.matches("good-skill-body").count(), 1);
     }
 }

@@ -84,12 +84,36 @@ pub(crate) fn compact(
     if tail > *task_index + 1 && is_results(&messages[tail]) {
         tail -= 1;
     }
+    // Avoid starting the retained tail on a plain user message when an assistant
+    // message immediately precedes it inside the current task.
+    if tail > *task_index + 1
+        && tail < messages.len()
+        && messages[tail].role == Role::User
+        && !is_results(&messages[tail])
+        && messages[tail - 1].role == Role::Assistant
+        && !has_tool_calls(&messages[tail - 1])
+    {
+        tail -= 1;
+    }
     if tail == *task_index + 1 && *task_index == 0 && messages.len() <= 3 {
         return shorten_outputs(messages);
     }
+    // In multi-turn sessions where the entire current task fits in `keep`, preserve
+    // the immediately preceding assistant reply verbatim (provided it is not an
+    // unpaired tool-call message and summarizing earlier turns still drops history).
+    let preserve_prev_assistant = tail == *task_index + 1
+        && *task_index >= 2
+        && messages[*task_index - 1].role == Role::Assistant
+        && !has_tool_calls(&messages[*task_index - 1])
+        && used + reserved + 12 + cost(&messages[*task_index - 1].blocks) <= keep;
+    let summarize_end = if preserve_prev_assistant {
+        *task_index - 1
+    } else {
+        tail
+    };
     let mut summary = String::new();
     let summary_limit = (keep / 3).clamp(128, 3600);
-    for previous in messages[..tail].iter().rev() {
+    for previous in messages[..summarize_end].iter().rev() {
         if std::ptr::eq(previous, &messages[*task_index]) {
             continue;
         }
@@ -116,19 +140,52 @@ pub(crate) fn compact(
             summary.push('\n');
         }
     }
-    let mut kept = vec![task];
-    if !summary.is_empty() {
-        kept[0].blocks.push(Block::Text {
-            text: format!("Earlier context, most recent first:\n{summary}"),
-        });
+    let mut kept = Vec::new();
+    let new_task_index = if preserve_prev_assistant {
+        let prev_assistant = messages[*task_index - 1].clone();
+        if !summary.is_empty() {
+            kept.push(Message::text(
+                Role::User,
+                format!("Earlier context, most recent first:\n{summary}"),
+            ));
+        }
+        kept.push(prev_assistant);
+        let idx = kept.len();
+        kept.push(task);
+        idx
+    } else {
+        if !summary.is_empty() {
+            task.blocks.push(Block::Text {
+                text: format!("Earlier context, most recent first:\n{summary}"),
+            });
+        }
+        kept.push(task);
+        0
+    };
+    for msg in messages.drain(tail..) {
+        if let Some(last) = kept.last_mut()
+            && last.role == Role::User
+            && msg.role == Role::User
+            && !is_results(&msg)
+        {
+            last.blocks.extend(msg.blocks);
+        } else {
+            kept.push(msg);
+        }
     }
-    kept.extend(messages.drain(tail..));
     *messages = kept;
-    *task_index = 0;
+    *task_index = new_task_index;
     if estimate(messages) > budget {
         shorten_outputs(messages);
     }
     true
+}
+
+fn has_tool_calls(message: &Message) -> bool {
+    message
+        .blocks
+        .iter()
+        .any(|b| matches!(b, Block::ToolCall(_)))
 }
 
 /// Takes the reasoning out of these replies: those of the tasks before the
@@ -136,7 +193,12 @@ pub(crate) fn compact(
 /// anything of the session is cut; that of the task at hand some providers
 /// want back as it was. A reply that is nothing but reasoning is left as it is.
 pub(crate) fn drop_reasoning(messages: &mut [Message]) -> bool {
-    let reasoning = |block: &Block| matches!(block, Block::Reasoning { .. });
+    let reasoning = |block: &Block| {
+        matches!(
+            block,
+            Block::Reasoning { .. } | Block::RedactedReasoning { .. }
+        )
+    };
     let mut dropped = false;
     for message in messages {
         if message.blocks.iter().any(reasoning) && !message.blocks.iter().all(reasoning) {
@@ -264,5 +326,69 @@ mod tests {
             matches!(&messages[messages.len()-2].blocks[0], Block::ToolCall(call) if call.id == "2")
         );
         assert!(is_results(&messages[messages.len() - 1]));
+    }
+
+    #[test]
+    fn multi_turn_trim_preserves_preceding_assistant_and_prevents_adjacent_user_messages() {
+        let mut messages = vec![
+            Message::text(Role::User, "turn 1 ".repeat(300)),
+            Message::text(Role::Assistant, "reply 1 ".repeat(300)),
+            Message::text(Role::User, "turn 2 ".repeat(300)),
+            Message::text(Role::Assistant, "reply 2 important answer"),
+            Message::text(Role::User, "turn 3 follow-up"),
+        ];
+        let mut task = 4;
+        assert!(compact(&mut messages, &mut task, 900, 500));
+        // Preceding assistant reply is preserved verbatim right before the current task.
+        assert_eq!(messages.len(), 3);
+        assert_eq!(messages[0].role, Role::User);
+        assert_eq!(messages[1].role, Role::Assistant);
+        assert!(matches!(
+            &messages[1].blocks[0],
+            Block::Text { text } if text == "reply 2 important answer"
+        ));
+        assert_eq!(task, 2);
+        assert_eq!(messages[task].role, Role::User);
+        assert!(matches!(
+            &messages[task].blocks[0],
+            Block::Text { text } if text == "turn 3 follow-up"
+        ));
+
+        // Trimming a history containing back-to-back User messages never leaves adjacent Users.
+        let mut dup_users = vec![
+            Message::text(Role::User, "original task"),
+            Message::text(Role::Assistant, "middle ".repeat(600)),
+            Message::text(Role::User, "second user"),
+            Message::text(Role::User, "third user"),
+        ];
+        let mut task2 = 0;
+        assert!(compact(&mut dup_users, &mut task2, 400, 200));
+        for pair in dup_users.windows(2) {
+            assert!(
+                !(pair[0].role == Role::User && pair[1].role == Role::User),
+                "unexpected adjacent Role::User messages after compact: {dup_users:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn drop_reasoning_also_strips_redacted_reasoning_blocks() {
+        let mut messages = vec![Message {
+            role: Role::Assistant,
+            blocks: vec![
+                Block::RedactedReasoning {
+                    data: "opaque-blob".into(),
+                },
+                Block::Text {
+                    text: "visible reply".into(),
+                },
+            ],
+        }];
+        assert!(drop_reasoning(&mut messages));
+        assert_eq!(messages[0].blocks.len(), 1);
+        assert!(matches!(
+            &messages[0].blocks[0],
+            Block::Text { text } if text == "visible reply"
+        ));
     }
 }
