@@ -382,6 +382,16 @@ pub fn parse_protocol(provider: &str) -> (Protocol, &'static str, &'static [&'st
             "https://generativelanguage.googleapis.com/v1beta",
             &["GEMINI_API_KEY", "GOOGLE_API_KEY"],
         ),
+        "vertex" | "vertex-ai" | "vertex_ai" | "vertexai" | "vertex-gemini" | "vertex_gemini" => (
+            Protocol::VertexGemini,
+            "https://aiplatform.googleapis.com",
+            &["VERTEX_SA_JSON", "GOOGLE_APPLICATION_CREDENTIALS"],
+        ),
+        "vertex-anthropic" | "vertex_anthropic" | "vertex-claude" | "vertex_claude" => (
+            Protocol::VertexAnthropic,
+            "https://aiplatform.googleapis.com",
+            &["VERTEX_SA_JSON", "GOOGLE_APPLICATION_CREDENTIALS"],
+        ),
         // Only its own key: the key of another service is not sent to
         // whatever address an OASP route names.
         "oasp" => (
@@ -427,6 +437,18 @@ fn is_provider_default_url(provider: &str, base_url: &str) -> bool {
             trimmed.eq_ignore_ascii_case("https://generativelanguage.googleapis.com/v1beta")
                 || trimmed
                     .eq_ignore_ascii_case("https://generativelanguage.googleapis.com/v1beta/openai")
+        }
+        "vertex" | "vertex-ai" | "vertex_ai" | "vertexai" | "vertex-gemini" | "vertex_gemini"
+        | "vertex-anthropic" | "vertex_anthropic" | "vertex-claude" | "vertex_claude" => {
+            url::Url::parse(trimmed).is_ok_and(|url| {
+                url.scheme() == "https"
+                    && url.username().is_empty()
+                    && url.password().is_none()
+                    && url.port().is_none()
+                    && url
+                        .host_str()
+                        .is_some_and(octos_llm::vertex::is_vertex_host)
+            })
         }
         "oasp" => trimmed.eq_ignore_ascii_case("ws://127.0.0.1:8000/v1/oasp/ws"),
         _ => false,
@@ -3329,5 +3351,72 @@ mod tests {
             !advertised.iter().any(|t| t == "ask_user"),
             "autonomous goal must never advertise ask_user: {advertised:?}"
         );
+    }
+
+    #[test]
+    fn parse_protocol_and_default_url_support_vertex_providers() {
+        for name in [
+            "vertex",
+            "vertex-ai",
+            "vertex_ai",
+            "vertexai",
+            "vertex-gemini",
+            "vertex_gemini",
+        ] {
+            let (proto, url, envs) = parse_protocol(name);
+            assert_eq!(proto, Protocol::VertexGemini, "{name}");
+            assert_eq!(url, "https://aiplatform.googleapis.com", "{name}");
+            assert_eq!(
+                envs,
+                &["VERTEX_SA_JSON", "GOOGLE_APPLICATION_CREDENTIALS"],
+                "{name}"
+            );
+        }
+
+        for name in [
+            "vertex-anthropic",
+            "vertex_anthropic",
+            "vertex-claude",
+            "vertex_claude",
+        ] {
+            let (proto, url, envs) = parse_protocol(name);
+            assert_eq!(proto, Protocol::VertexAnthropic, "{name}");
+            assert_eq!(url, "https://aiplatform.googleapis.com", "{name}");
+            assert_eq!(
+                envs,
+                &["VERTEX_SA_JSON", "GOOGLE_APPLICATION_CREDENTIALS"],
+                "{name}"
+            );
+        }
+
+        // Default URL check accepts official global & regional HTTPS Vertex hosts only.
+        for provider in ["vertex", "vertex-ai", "vertex-anthropic", "vertex-claude"] {
+            assert!(is_provider_default_url(provider, ""));
+            assert!(is_provider_default_url(
+                provider,
+                "https://aiplatform.googleapis.com"
+            ));
+            assert!(is_provider_default_url(
+                provider,
+                "https://us-east5-aiplatform.googleapis.com"
+            ));
+            assert!(is_provider_default_url(
+                provider,
+                "https://europe-west1-aiplatform.googleapis.com/v1/projects/p/locations/europe-west1"
+            ));
+            assert!(!is_provider_default_url(
+                provider,
+                "http://aiplatform.googleapis.com"
+            ));
+            assert!(!is_provider_default_url(
+                provider,
+                "https://aiplatform.googleapis.com.evil.com"
+            ));
+            assert!(!is_provider_default_url(
+                provider,
+                "https://evil.com-aiplatform.googleapis.com"
+            ));
+            assert!(!is_provider_default_url(provider, "http://127.0.0.1:8080"));
+        }
     }
 }

@@ -1842,6 +1842,23 @@ fn llm_catalog() -> Vec<LlmProviderCatalogItem> {
             supports_effort: true,
         },
         LlmProviderCatalogItem {
+            provider: "vertex".into(),
+            display_name: "Google Vertex AI (Gemini)".into(),
+            default_base_url: "https://aiplatform.googleapis.com".into(),
+            default_models: vec!["gemini-2.5-pro".into(), "gemini-2.5-flash".into()],
+            supports_effort: true,
+        },
+        LlmProviderCatalogItem {
+            provider: "vertex-anthropic".into(),
+            display_name: "Google Vertex AI (Claude)".into(),
+            default_base_url: "https://aiplatform.googleapis.com".into(),
+            default_models: vec![
+                "claude-sonnet-4-5@20250929".into(),
+                "claude-opus-4-6".into(),
+            ],
+            supports_effort: true,
+        },
+        LlmProviderCatalogItem {
             provider: "openai_compatible".into(),
             display_name: "OpenAI Compatible".into(),
             default_base_url: "http://127.0.0.1:8000/v1".into(),
@@ -1858,6 +1875,10 @@ fn default_base_url_for_provider(provider: &str) -> &'static str {
         }
         "anthropic" => "https://api.anthropic.com/v1",
         "gemini" => "https://generativelanguage.googleapis.com/v1beta/openai",
+        "vertex" | "vertex-ai" | "vertex_ai" | "vertexai" | "vertex-gemini" | "vertex_gemini"
+        | "vertex-anthropic" | "vertex_anthropic" | "vertex-claude" | "vertex_claude" => {
+            "https://aiplatform.googleapis.com"
+        }
         _ => "http://127.0.0.1:8000/v1",
     }
 }
@@ -1968,4 +1989,45 @@ async fn test_or_fetch_llm_models(
             models: Vec::new(),
         },
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn llm_catalog_and_default_base_url_include_vertex_providers() {
+        let catalog = llm_catalog();
+        let vertex = catalog
+            .iter()
+            .find(|item| item.provider == "vertex")
+            .expect("missing vertex catalog entry");
+        assert_eq!(vertex.default_base_url, "https://aiplatform.googleapis.com");
+
+        let vertex_claude = catalog
+            .iter()
+            .find(|item| item.provider == "vertex-anthropic")
+            .expect("missing vertex-anthropic catalog entry");
+        assert_eq!(
+            vertex_claude.default_base_url,
+            "https://aiplatform.googleapis.com"
+        );
+
+        assert_eq!(
+            default_base_url_for_provider("vertex"),
+            "https://aiplatform.googleapis.com"
+        );
+        assert_eq!(
+            default_base_url_for_provider("vertex-ai"),
+            "https://aiplatform.googleapis.com"
+        );
+        assert_eq!(
+            default_base_url_for_provider("vertex-anthropic"),
+            "https://aiplatform.googleapis.com"
+        );
+        assert_eq!(
+            default_base_url_for_provider("vertex-claude"),
+            "https://aiplatform.googleapis.com"
+        );
+    }
 }
