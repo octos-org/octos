@@ -1,5 +1,5 @@
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap},
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
     path::PathBuf,
     sync::Arc,
@@ -7,6 +7,7 @@ use std::{
 };
 
 use eyre::{Result, bail, eyre};
+use http::{HeaderName, HeaderValue};
 use octos_llm::{Block, ToolCall, ToolSpec};
 use rmcp::{
     RoleClient, ServiceExt,
@@ -36,7 +37,10 @@ pub enum McpConfig {
     #[serde(alias = "streamable_http")]
     Http {
         url: String,
+        #[serde(default)]
         bearer_token_env: Option<String>,
+        #[serde(default)]
+        headers: BTreeMap<String, String>,
     },
 }
 
@@ -91,14 +95,20 @@ impl McpManager {
                 McpConfig::Http {
                     url,
                     bearer_token_env,
+                    headers,
                 } => {
                     validate_http_url(&url).await?;
                     let mut config = StreamableHttpClientTransportConfig::with_uri(url);
+                    let has_bearer_env = bearer_token_env.is_some();
                     if let Some(key) = bearer_token_env {
                         config = config.auth_header(
                             std::env::var(&key)
                                 .map_err(|_| eyre!("missing MCP credential {key}"))?,
                         );
+                    }
+                    let custom_headers = build_http_custom_headers(&headers, has_bearer_env)?;
+                    if !custom_headers.is_empty() {
+                        config = config.custom_headers(custom_headers);
                     }
                     ().serve(StreamableHttpClientTransport::from_config(config))
                         .await?
@@ -223,6 +233,39 @@ fn filter_stdio_env(env: BTreeMap<String, String>) -> BTreeMap<String, String> {
     env.into_iter()
         .filter(|(key, _)| !sandbox::is_code_injection_env(key))
         .collect()
+}
+
+fn build_http_custom_headers(
+    headers: &BTreeMap<String, String>,
+    has_bearer_env: bool,
+) -> Result<HashMap<HeaderName, HeaderValue>> {
+    let mut out = HashMap::new();
+    for (raw_name, raw_value) in headers {
+        let trimmed = raw_name.trim();
+        if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("x-bearer-token-env") {
+            continue;
+        }
+        if has_bearer_env && trimmed.eq_ignore_ascii_case("authorization") {
+            continue;
+        }
+        if matches!(
+            trimmed.to_ascii_lowercase().as_str(),
+            "accept"
+                | "host"
+                | "content-length"
+                | "transfer-encoding"
+                | "mcp-session-id"
+                | "last-event-id"
+        ) {
+            bail!("reserved MCP HTTP header `{trimmed}` is not allowed");
+        }
+        let name = HeaderName::from_bytes(trimmed.as_bytes())
+            .map_err(|e| eyre!("invalid MCP HTTP header name `{trimmed}`: {e}"))?;
+        let value = HeaderValue::from_str(raw_value.trim())
+            .map_err(|e| eyre!("invalid MCP HTTP header value for `{trimmed}`: {e}"))?;
+        out.insert(name, value);
+    }
+    Ok(out)
 }
 
 fn allow_local_mcp() -> bool {
@@ -639,6 +682,7 @@ mod tests {
                 McpConfig::Http {
                     url: "http://169.254.169.254/latest/meta-data/".into(),
                     bearer_token_env: None,
+                    headers: BTreeMap::new(),
                 },
             )
             .await
@@ -660,5 +704,37 @@ mod tests {
         assert!(
             validate_resolved_ips("public.test", &[IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1))]).is_ok()
         );
+    }
+
+    #[test]
+    fn http_custom_headers_forward_auth_skip_env_pseudo_header_and_reject_reserved() {
+        let mut headers = BTreeMap::new();
+        headers.insert("Authorization".into(), "Bearer tok-123".into());
+        headers.insert("X-API-Key".into(), "key-456".into());
+        headers.insert("x-bearer-token-env".into(), "OCTOS_ADMIN_TOKEN".into());
+
+        let built = build_http_custom_headers(&headers, false).unwrap();
+        assert_eq!(built.len(), 2);
+        assert_eq!(
+            built
+                .get(&HeaderName::from_static("authorization"))
+                .unwrap(),
+            "Bearer tok-123"
+        );
+        assert_eq!(
+            built.get(&HeaderName::from_static("x-api-key")).unwrap(),
+            "key-456"
+        );
+        assert!(!built.contains_key(&HeaderName::from_static("x-bearer-token-env")));
+
+        // When bearer_token_env is set, explicit authorization header is deferred to auth_header.
+        let built_with_env = build_http_custom_headers(&headers, true).unwrap();
+        assert_eq!(built_with_env.len(), 1);
+        assert!(!built_with_env.contains_key(&HeaderName::from_static("authorization")));
+
+        // Reserved protocol/hop-by-hop headers are rejected.
+        let mut bad = BTreeMap::new();
+        bad.insert("Mcp-Session-Id".into(), "evil".into());
+        assert!(build_http_custom_headers(&bad, false).is_err());
     }
 }

@@ -423,6 +423,30 @@ fn binary_response(path: &Path, bytes: Vec<u8>) -> Result<Response, StatusCode> 
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
 }
 
+/// Decode and authorize an uploaded file handle (`up/<b64>/<name>`) under `uploads_dir`.
+///
+/// Enforces per-user prefix ownership unless `is_admin` is true and blocks path traversal.
+pub fn resolve_upload_handle(
+    uploads_dir: &Path,
+    user_id: &str,
+    is_admin: bool,
+    handle: &str,
+) -> Result<PathBuf, StatusCode> {
+    let parts: Vec<&str> = handle.split('/').collect();
+    if parts.len() != 3 || parts[0] != "up" {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let decoded = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(parts[1])
+        .map_err(|_| StatusCode::BAD_REQUEST)?;
+    let rel = String::from_utf8(decoded).map_err(|_| StatusCode::BAD_REQUEST)?;
+    let owner_prefix = format!("{user_id}/");
+    if !is_admin && !rel.starts_with(&owner_prefix) {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    resolve_under_root(uploads_dir, Some(&rel)).map_err(|_| StatusCode::NOT_FOUND)
+}
+
 /// `GET /api/files` — authenticated read of an uploaded handle (`?handle=up/...`) or workspace file (`?session_id=...&path=...`).
 pub async fn get_file(
     State(state): State<Arc<AppState>>,
@@ -430,21 +454,12 @@ pub async fn get_file(
     Query(q): Query<FileReadQuery>,
 ) -> Result<Response, StatusCode> {
     if let Some(handle) = q.handle.as_deref().filter(|s| !s.is_empty()) {
-        let parts: Vec<&str> = handle.split('/').collect();
-        if parts.len() != 3 || parts[0] != "up" {
-            return Err(StatusCode::BAD_REQUEST);
-        }
-        let decoded = base64::engine::general_purpose::URL_SAFE_NO_PAD
-            .decode(parts[1])
-            .map_err(|_| StatusCode::BAD_REQUEST)?;
-        let rel = String::from_utf8(decoded).map_err(|_| StatusCode::BAD_REQUEST)?;
-        // Enforce profile/user ownership of uploaded handle unless admin.
-        let owner_prefix = format!("{}/", identity.user.id);
-        if !identity.is_admin() && !rel.starts_with(&owner_prefix) {
-            return Err(StatusCode::FORBIDDEN);
-        }
-        let target = resolve_under_root(&state.store.uploads_dir(), Some(&rel))
-            .map_err(|_| StatusCode::NOT_FOUND)?;
+        let target = resolve_upload_handle(
+            &state.store.uploads_dir(),
+            &identity.user.id,
+            identity.is_admin(),
+            handle,
+        )?;
         let bytes = std::fs::read(&target).map_err(|_| StatusCode::NOT_FOUND)?;
         return binary_response(&target, bytes);
     }

@@ -6,21 +6,24 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 
 use async_trait::async_trait;
+use base64::Engine as _;
 use chrono::Utc;
 use eyre::{Result, eyre};
 use octos_harness::{
-    Agent, AgentConfig, ApprovalSink, CancellationToken, Effort, Hook, McpConfig, McpManager,
-    Message as HarnessMessage, Role as HarnessRole, Session as HarnessSession,
-    ToolCall as HarnessToolCall, TurnEvent as HarnessEvent, instructions,
+    Agent, AgentConfig, ApprovalSink, Block as HarnessBlock, CancellationToken, Effort, Hook,
+    McpConfig, McpManager, Message as HarnessMessage, Role as HarnessRole,
+    Session as HarnessSession, ToolCall as HarnessToolCall, TurnEvent as HarnessEvent,
+    instructions,
 };
 use octos_llm::{FallbackProvider, HttpProvider, LlmProvider, NamedProvider, Protocol};
 use octos_store::LlmRouteSecret;
 use octos_ui_protocol::{
-    ApprovalDecision, McpConnectorConfig, McpTransport, MessageRecord, PendingApproval,
-    PermissionProfile, ToolCallRecord, ToolStatusItem, TurnUsage,
+    ApprovalDecision, McpConnectorConfig, McpTransport, MediaAttachment, MessageRecord,
+    PendingApproval, PermissionProfile, ToolCallRecord, ToolStatusItem, TurnUsage,
 };
 use serde_json::Value;
 use tokio::sync::{Mutex as AsyncMutex, mpsc, oneshot};
@@ -28,10 +31,19 @@ use uuid::Uuid;
 
 use crate::backend::{TurnBackend, TurnEvent, TurnHandle, TurnRequest};
 
+const MAX_CACHED_SESSIONS: usize = 128;
+const MAX_INLINE_IMAGE_BYTES: u64 = 8 * 1024 * 1024;
+const MAX_INLINE_IMAGES_PER_TURN: usize = 4;
+
+struct CachedSession {
+    session: Arc<AsyncMutex<HarnessSession>>,
+    last_used: u64,
+}
+
 type PendingApprovalMap =
     Arc<StdMutex<HashMap<String, (String, oneshot::Sender<ApprovalDecision>)>>>;
 type SessionAllowedMap = Arc<StdMutex<HashMap<String, HashSet<String>>>>;
-type SessionPool = Arc<StdMutex<HashMap<String, Arc<AsyncMutex<HarnessSession>>>>>;
+type SessionPool = Arc<StdMutex<HashMap<String, CachedSession>>>;
 type ActiveCancelMap = Arc<StdMutex<HashMap<String, (String, CancellationToken)>>>;
 type ProviderPool = Arc<StdMutex<HashMap<String, Kept>>>;
 /// Where a provider's failover warnings go: the events of the turn it is serving.
@@ -62,6 +74,8 @@ struct Kept {
 pub struct HarnessTurnBackend {
     sessions: SessionPool,
     providers: ProviderPool,
+    session_tick: AtomicU64,
+    max_cached_sessions: usize,
     active_cancels: ActiveCancelMap,
     pending_approvals: PendingApprovalMap,
     session_allowed_tools: SessionAllowedMap,
@@ -82,6 +96,8 @@ impl HarnessTurnBackend {
         Self {
             sessions: Arc::new(StdMutex::new(HashMap::new())),
             providers: Arc::new(StdMutex::new(HashMap::new())),
+            session_tick: AtomicU64::new(1),
+            max_cached_sessions: MAX_CACHED_SESSIONS,
             active_cancels: Arc::new(StdMutex::new(HashMap::new())),
             pending_approvals: Arc::new(StdMutex::new(HashMap::new())),
             session_allowed_tools: Arc::new(StdMutex::new(HashMap::new())),
@@ -90,6 +106,16 @@ impl HarnessTurnBackend {
             allow_full_permission: true,
             allow_private_mcp_urls: true,
         }
+    }
+
+    #[cfg(test)]
+    fn with_max_cached_sessions(mut self, max: usize) -> Self {
+        self.max_cached_sessions = max.max(1);
+        self
+    }
+
+    fn next_session_tick(&self) -> u64 {
+        self.session_tick.fetch_add(1, Ordering::Relaxed)
     }
 
     /// Configure the global data directory so `<data_dir>/MEMORY.md` and skills are loaded.
@@ -125,11 +151,16 @@ impl HarnessTurnBackend {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(session_id);
+        self.session_allowed_tools
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(session_id);
         let session_arc = self
             .sessions
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .remove(session_id);
+            .remove(session_id)
+            .map(|entry| entry.session);
         if let Some(arc) = session_arc
             && let Ok(session) =
                 tokio::time::timeout(std::time::Duration::from_secs(3), arc.lock()).await
@@ -144,18 +175,70 @@ impl HarnessTurnBackend {
         workspace_root: &str,
         history: &[MessageRecord],
     ) -> Result<Arc<AsyncMutex<HarnessSession>>> {
-        let mut pool = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(existing) = pool.get(session_id) {
-            return Ok(existing.clone());
+        let mut evicted = Vec::new();
+        let arc = {
+            let mut pool = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(existing) = pool.get_mut(session_id) {
+                existing.last_used = self.next_session_tick();
+                return Ok(existing.session.clone());
+            }
+            let ws = PathBuf::from(workspace_root);
+            let inst = instructions(&ws, self.data_dir.as_deref()).unwrap_or_default();
+            let converted = convert_history(history);
+            let session = HarnessSession::new(&ws)?
+                .with_history(converted)
+                .with_instructions(inst);
+            let arc = Arc::new(AsyncMutex::new(session));
+            let active = self
+                .active_cancels
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            while pool.len() >= self.max_cached_sessions {
+                let Some(oldest_id) = pool
+                    .iter()
+                    .filter(|(sid, _)| !active.contains_key(sid.as_str()))
+                    .min_by_key(|(_, entry)| entry.last_used)
+                    .map(|(sid, _)| sid.clone())
+                else {
+                    break;
+                };
+                if let Some(removed) = pool.remove(&oldest_id) {
+                    evicted.push((oldest_id, removed.session));
+                }
+            }
+            drop(active);
+            pool.insert(
+                session_id.to_string(),
+                CachedSession {
+                    session: arc.clone(),
+                    last_used: self.next_session_tick(),
+                },
+            );
+            arc
+        };
+        if !evicted.is_empty() {
+            let mut providers = self.providers.lock().unwrap_or_else(|e| e.into_inner());
+            let mut allowed = self
+                .session_allowed_tools
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            for (evicted_id, evicted_session) in evicted {
+                providers.remove(&evicted_id);
+                allowed.remove(&evicted_id);
+                if let Ok(rt) = tokio::runtime::Handle::try_current() {
+                    rt.spawn(async move {
+                        if let Ok(s) = tokio::time::timeout(
+                            std::time::Duration::from_secs(3),
+                            evicted_session.lock(),
+                        )
+                        .await
+                        {
+                            s.stop_all_commands_and_wait().await;
+                        }
+                    });
+                }
+            }
         }
-        let ws = PathBuf::from(workspace_root);
-        let inst = instructions(&ws, self.data_dir.as_deref()).unwrap_or_default();
-        let converted = convert_history(history);
-        let session = HarnessSession::new(&ws)?
-            .with_history(converted)
-            .with_instructions(inst);
-        let arc = Arc::new(AsyncMutex::new(session));
-        pool.insert(session_id.to_string(), arc.clone());
         Ok(arc)
     }
 
@@ -466,7 +549,7 @@ async fn connect_mcp_connectors(
                 env: env.clone(),
                 cwd: Some(workspace.to_path_buf()),
             },
-            McpTransport::Http { url, .. } => {
+            McpTransport::Http { url, headers } => {
                 if !allow_private_mcp_urls
                     && let Err(msg) = crate::mcp::build_safe_http_client(
                         url,
@@ -483,6 +566,7 @@ async fn connect_mcp_connectors(
                 McpConfig::Http {
                     url: url.clone(),
                     bearer_token_env: None,
+                    headers: headers.clone(),
                 }
             }
         };
@@ -796,6 +880,7 @@ impl TurnBackend for HarnessTurnBackend {
         let session_allowed_tools = self.session_allowed_tools.clone();
         let active_cancels = self.active_cancels.clone();
         let allow_private_mcp_urls = self.allow_private_mcp_urls;
+        let data_dir = self.data_dir.clone();
         active_cancels
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -875,13 +960,25 @@ impl TurnBackend for HarnessTurnBackend {
                 tool_calls: StdMutex::new(Vec::new()),
             };
 
+            let prompt_blocks = build_prompt_blocks(
+                &req.input,
+                &req.media,
+                data_dir.as_deref(),
+                req.actor_user_id.as_deref(),
+                req.actor_is_admin,
+                &raw_tx,
+            )
+            .await;
+
             let mut session = session_arc.lock().await;
             // The session's provider now serves this turn: its failover
             // warnings go to this turn's events for as long as they are open.
             if let Some(warnings) = warnings {
                 *warnings.lock().unwrap_or_else(|e| e.into_inner()) = Some(raw_tx.downgrade());
             }
-            let _ = agent.turn(&mut session, req.input, &hook, &cancel).await;
+            let _ = agent
+                .turn_blocks(&mut session, prompt_blocks, &hook, &cancel)
+                .await;
             drop(session);
             clear_active_cancel(&active_cancels, &req.session_id, &req.turn_id);
             drop(hook);
@@ -1015,7 +1112,7 @@ impl TurnBackend for HarnessTurnBackend {
             .clear();
         let sessions: Vec<Arc<AsyncMutex<HarnessSession>>> = {
             let mut pool = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
-            pool.drain().map(|(_, s)| s).collect()
+            pool.drain().map(|(_, entry)| entry.session).collect()
         };
         for arc in sessions {
             if let Ok(session) =
@@ -1032,6 +1129,113 @@ fn clear_active_cancel(active_cancels: &ActiveCancelMap, session_id: &str, turn_
     if map.get(session_id).is_some_and(|(tid, _)| tid == turn_id) {
         map.remove(session_id);
     }
+}
+
+fn infer_inline_image_mime(att: &MediaAttachment, path: &Path) -> Option<&'static str> {
+    let declared = att
+        .mime_type
+        .as_deref()
+        .map(|m| m.split(';').next().unwrap_or(m).trim().to_ascii_lowercase());
+    match declared.as_deref() {
+        Some("image/png") => return Some("image/png"),
+        Some("image/jpeg" | "image/jpg") => return Some("image/jpeg"),
+        Some("image/gif") => return Some("image/gif"),
+        Some("image/webp") => return Some("image/webp"),
+        _ => {}
+    }
+    match path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("png") => Some("image/png"),
+        Some("jpg" | "jpeg") => Some("image/jpeg"),
+        Some("gif") => Some("image/gif"),
+        Some("webp") => Some("image/webp"),
+        _ => None,
+    }
+}
+
+async fn build_prompt_blocks(
+    input: &str,
+    media: &[MediaAttachment],
+    data_dir: Option<&Path>,
+    actor_user_id: Option<&str>,
+    actor_is_admin: bool,
+    events: &mpsc::UnboundedSender<TurnEvent>,
+) -> Vec<HarnessBlock> {
+    let mut blocks = Vec::new();
+    if !input.is_empty() || media.is_empty() {
+        blocks.push(HarnessBlock::Text {
+            text: input.to_string(),
+        });
+    }
+    if media.is_empty() {
+        return blocks;
+    }
+
+    let uploads_dir = data_dir.map(|d| d.join("uploads"));
+    let mut inline_images = 0usize;
+    let mut notes = Vec::new();
+    for att in media {
+        let Some(ref dir) = uploads_dir else {
+            notes.push(format!("[Attached file: {}]", att.filename));
+            continue;
+        };
+        let Some(uid) = actor_user_id else {
+            notes.push(format!("[Attached file: {}]", att.filename));
+            continue;
+        };
+        let path = match crate::files::resolve_upload_handle(dir, uid, actor_is_admin, &att.handle)
+        {
+            Ok(path) => path,
+            Err(status) => {
+                let _ = events.send(TurnEvent::Warning {
+                    message: format!(
+                        "Attachment `{}` could not be loaded ({status})",
+                        att.filename
+                    ),
+                });
+                continue;
+            }
+        };
+        let size = tokio::fs::metadata(&path)
+            .await
+            .map(|m| m.len())
+            .unwrap_or_else(|_| att.size_bytes.unwrap_or(0));
+        if let Some(mime) = infer_inline_image_mime(att, &path)
+            && inline_images < MAX_INLINE_IMAGES_PER_TURN
+            && size <= MAX_INLINE_IMAGE_BYTES
+            && let Ok(bytes) = tokio::fs::read(&path).await
+        {
+            inline_images += 1;
+            blocks.push(HarnessBlock::Image {
+                media_type: mime.to_string(),
+                data: base64::engine::general_purpose::STANDARD.encode(bytes),
+            });
+            continue;
+        }
+        let mime = att
+            .mime_type
+            .as_deref()
+            .unwrap_or("application/octet-stream");
+        notes.push(format!(
+            "[Attached file: {} ({mime}, {size} bytes)]",
+            att.filename
+        ));
+    }
+    if !notes.is_empty() {
+        blocks.push(HarnessBlock::Text {
+            text: notes.join("\n"),
+        });
+    }
+    if blocks.is_empty() {
+        blocks.push(HarnessBlock::Text {
+            text: String::new(),
+        });
+    }
+    blocks
 }
 
 #[cfg(test)]
@@ -1102,6 +1306,8 @@ mod tests {
             workspace_root: dir.path().to_string_lossy().to_string(),
             input: "create hello.txt".into(),
             media: Vec::new(),
+            actor_user_id: None,
+            actor_is_admin: false,
             history: Vec::new(),
             permission_profile: PermissionProfile::Sandbox,
             model: Some("test-model".into()),
@@ -1216,6 +1422,8 @@ mod tests {
             workspace_root: ws.path().to_string_lossy().to_string(),
             input: "hello".into(),
             media: Vec::new(),
+            actor_user_id: None,
+            actor_is_admin: false,
             history: Vec::new(),
             permission_profile: PermissionProfile::Full,
             model: None,
@@ -1248,6 +1456,8 @@ mod tests {
             workspace_root: ".".into(),
             input: "hello".into(),
             media: Vec::new(),
+            actor_user_id: None,
+            actor_is_admin: false,
             history: Vec::new(),
             permission_profile: PermissionProfile::Full,
             model: None,
@@ -1461,6 +1671,8 @@ mod tests {
             workspace_root: ws_str.clone(),
             input: input.into(),
             media: Vec::new(),
+            actor_user_id: None,
+            actor_is_admin: false,
             history: Vec::new(),
             permission_profile: PermissionProfile::Full,
             model: None,
@@ -1892,6 +2104,8 @@ mod tests {
             workspace_root: ws.path().to_string_lossy().to_string(),
             input: "hello".into(),
             media: Vec::new(),
+            actor_user_id: None,
+            actor_is_admin: false,
             history: Vec::new(),
             permission_profile: PermissionProfile::Full,
             model: Some("gpt-5".into()),
@@ -2028,5 +2242,180 @@ mod tests {
         }
         let counts = seen_counts.lock().unwrap().clone();
         assert_eq!(counts, vec![1, 2]);
+    }
+
+    #[tokio::test]
+    async fn media_attachments_inline_images_enforce_ownership_and_session_pool_evicts_lru() {
+        struct CaptureRequestsProvider {
+            seen: Arc<StdMutex<Vec<Vec<Block>>>>,
+        }
+        impl LlmProvider for CaptureRequestsProvider {
+            fn stream(
+                &self,
+                request: Request,
+            ) -> BoxStream<'static, Result<Event, octos_llm::Error>> {
+                if let Some(last) = request.messages.last() {
+                    self.seen.lock().unwrap().push(last.blocks.clone());
+                }
+                Box::pin(stream::iter(vec![
+                    Ok(Event::TextDelta("seen".into())),
+                    Ok(Event::Done {
+                        reason: StopReason::EndTurn,
+                        blocks: vec![Block::Text {
+                            text: "seen".into(),
+                        }],
+                    }),
+                ]))
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let ws_dir = dir.path().join("ws");
+        std::fs::create_dir_all(&ws_dir).unwrap();
+        let store = Arc::new(octos_store::Store::open(dir.path()).unwrap());
+
+        // Create uploaded PNG owned by Alice and a PDF owned by Alice.
+        let alice = store
+            .create_user(
+                "alice@example.com",
+                "Alice",
+                octos_ui_protocol::UserRole::User,
+            )
+            .unwrap();
+        let bob = store
+            .create_user("bob@example.com", "Bob", octos_ui_protocol::UserRole::User)
+            .unwrap();
+        let up_dir = store.uploads_dir().join(&alice.id).join("up1");
+        std::fs::create_dir_all(&up_dir).unwrap();
+        let png_bytes = b"\x89PNG\r\n\x1a\nfake-png";
+        std::fs::write(up_dir.join("shot.png"), png_bytes).unwrap();
+        std::fs::write(up_dir.join("doc.pdf"), b"%PDF-1.7").unwrap();
+        let png_rel = format!("{}/up1/shot.png", alice.id);
+        let pdf_rel = format!("{}/up1/doc.pdf", alice.id);
+        let png_handle = format!(
+            "up/{}/shot.png",
+            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(png_rel.as_bytes())
+        );
+        let pdf_handle = format!(
+            "up/{}/doc.pdf",
+            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(pdf_rel.as_bytes())
+        );
+
+        let seen = Arc::new(StdMutex::new(Vec::new()));
+        let backend = Arc::new(
+            HarnessTurnBackend::with_provider(Arc::new(CaptureRequestsProvider {
+                seen: seen.clone(),
+            }))
+            .with_data_dir(dir.path().to_path_buf())
+            .with_max_cached_sessions(2),
+        );
+        let mut cfg =
+            crate::ServerConfig::new("127.0.0.1:0".parse().unwrap(), false, ws_dir.clone());
+        cfg.allow_missing_connect_info_for_tests = true;
+        let state = crate::AppState::new(cfg, store.clone(), backend.clone());
+
+        let alice_id = crate::AuthIdentity {
+            user: alice.clone(),
+            is_admin_token: false,
+            raw_token: None,
+        };
+        let bob_id = crate::AuthIdentity {
+            user: bob.clone(),
+            is_admin_token: false,
+            raw_token: None,
+        };
+        let (alice_sess, _) = store
+            .open_or_create_session(
+                None,
+                &alice.id,
+                &alice.id,
+                &ws_dir.to_string_lossy(),
+                None,
+                Some("Alice Media"),
+            )
+            .unwrap();
+        let (bob_sess, _) = store
+            .open_or_create_session(
+                None,
+                &bob.id,
+                &bob.id,
+                &ws_dir.to_string_lossy(),
+                None,
+                Some("Bob Media"),
+            )
+            .unwrap();
+
+        // 1. Cross-tenant upload handle in turn/start media is rejected with PERMISSION_DENIED.
+        let cross_err = crate::rpc::dispatch(
+            &state,
+            &bob_id,
+            octos_ui_protocol::methods::TURN_START,
+            json!({
+                "session_id": bob_sess.session_id,
+                "input": "steal",
+                "media": [{ "handle": png_handle, "filename": "shot.png", "mime_type": "image/png" }]
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            cross_err.code,
+            octos_ui_protocol::rpc_error_codes::PERMISSION_DENIED
+        );
+
+        // 2. Owner's image + PDF attachments reach the model as Block::Image + attachment note.
+        let mut ev_rx = state.hub.subscribe_events();
+        crate::rpc::dispatch(
+            &state,
+            &alice_id,
+            octos_ui_protocol::methods::TURN_START,
+            json!({
+                "session_id": alice_sess.session_id,
+                "input": "describe these",
+                "media": [
+                    { "handle": png_handle, "filename": "shot.png", "mime_type": "image/png" },
+                    { "handle": pdf_handle, "filename": "doc.pdf", "mime_type": "application/pdf" }
+                ]
+            }),
+        )
+        .await
+        .unwrap();
+        while let Ok(ev) = tokio::time::timeout(std::time::Duration::from_secs(2), ev_rx.recv())
+            .await
+            .unwrap()
+        {
+            if ev.session_id == alice_sess.session_id
+                && ev.notification.method == octos_ui_protocol::events::TURN_COMPLETED
+            {
+                break;
+            }
+        }
+        let blocks = seen.lock().unwrap()[0].clone();
+        assert!(blocks.iter().any(|b| matches!(
+            b,
+            Block::Image { media_type, data }
+                if media_type == "image/png"
+                    && data == &base64::engine::general_purpose::STANDARD.encode(png_bytes)
+        )));
+        assert!(blocks.iter().any(|b| matches!(
+            b,
+            Block::Text { text } if text.contains("Attached file: doc.pdf")
+        )));
+
+        // 3. Session pool enforces max_cached_sessions=2 LRU eviction.
+        backend
+            .get_or_open_session("ses_1", &ws_dir.to_string_lossy(), &[])
+            .unwrap();
+        backend
+            .get_or_open_session("ses_2", &ws_dir.to_string_lossy(), &[])
+            .unwrap();
+        backend
+            .get_or_open_session("ses_3", &ws_dir.to_string_lossy(), &[])
+            .unwrap();
+        let cached = backend.sessions.lock().unwrap();
+        assert_eq!(cached.len(), 2);
+        assert!(!cached.contains_key(&alice_sess.session_id));
+        assert!(cached.contains_key("ses_2"));
+        assert!(cached.contains_key("ses_3"));
     }
 }

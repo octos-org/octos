@@ -1352,6 +1352,7 @@ dependencies = [
  "eyre",
  "futures",
  "globset",
+ "http",
  "ignore",
  "libc",
  "octos-kernel",
