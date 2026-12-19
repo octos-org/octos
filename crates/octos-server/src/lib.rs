@@ -1106,8 +1106,68 @@ mod tests {
             .body(Body::empty())
             .unwrap();
         assert_eq!(
-            multi_app.oneshot(local_cookie).await.unwrap().status(),
+            multi_app
+                .clone()
+                .oneshot(local_cookie)
+                .await
+                .unwrap()
+                .status(),
             StatusCode::OK
+        );
+
+        // Same-origin LAN & reverse-proxy cookie requests succeed without OCTOS_CORS_ORIGINS
+        let lan_cookie = Request::builder()
+            .uri("/api/auth/me")
+            .header("cookie", format!("octos_session={tok}"))
+            .header("host", "192.168.1.12:18049")
+            .header("origin", "http://192.168.1.12:18049")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(
+            multi_app
+                .clone()
+                .oneshot(lan_cookie)
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+
+        let proxied_cookie = Request::builder()
+            .uri("/api/auth/me")
+            .header("cookie", format!("octos_session={tok}"))
+            .header("host", "octos:18049")
+            .header("x-forwarded-host", "octos.example.com")
+            .header("x-forwarded-proto", "https")
+            .header("origin", "https://octos.example.com")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(
+            multi_app
+                .clone()
+                .oneshot(proxied_cookie)
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+
+        let proxied_scheme_mismatch = Request::builder()
+            .uri("/api/auth/me")
+            .header("cookie", format!("octos_session={tok}"))
+            .header("host", "octos:18049")
+            .header("x-forwarded-host", "octos.example.com")
+            .header("x-forwarded-proto", "https")
+            .header("origin", "http://octos.example.com")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(
+            multi_app
+                .oneshot(proxied_scheme_mismatch)
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::FORBIDDEN
         );
     }
 
