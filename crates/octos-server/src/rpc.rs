@@ -1775,6 +1775,13 @@ fn llm_catalog() -> Vec<LlmProviderCatalogItem> {
             supports_effort: true,
         },
         LlmProviderCatalogItem {
+            provider: "openai-responses".into(),
+            display_name: "OpenAI Responses".into(),
+            default_base_url: "https://api.openai.com/v1".into(),
+            default_models: vec!["gpt-5".into(), "gpt-4.1".into(), "o4-mini".into()],
+            supports_effort: true,
+        },
+        LlmProviderCatalogItem {
             provider: "anthropic".into(),
             display_name: "Anthropic".into(),
             default_base_url: "https://api.anthropic.com/v1".into(),
@@ -1800,7 +1807,9 @@ fn llm_catalog() -> Vec<LlmProviderCatalogItem> {
 
 fn default_base_url_for_provider(provider: &str) -> &'static str {
     match provider.trim().to_ascii_lowercase().as_str() {
-        "openai" => "https://api.openai.com/v1",
+        "openai" | "openai-responses" | "openai_responses" | "responses" => {
+            "https://api.openai.com/v1"
+        }
         "anthropic" => "https://api.anthropic.com/v1",
         "gemini" => "https://generativelanguage.googleapis.com/v1beta/openai",
         _ => "http://127.0.0.1:8000/v1",

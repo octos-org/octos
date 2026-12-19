@@ -363,6 +363,11 @@ fn build_provider(
 
 pub fn parse_protocol(provider: &str) -> (Protocol, &'static str, &'static [&'static str]) {
     match provider.trim().to_ascii_lowercase().as_str() {
+        "openai-responses" | "openai_responses" | "responses" => (
+            Protocol::OpenAiResponses,
+            "https://api.openai.com/v1",
+            &["OPENAI_API_KEY"],
+        ),
         "anthropic" | "claude" => (
             Protocol::Anthropic,
             "https://api.anthropic.com",
@@ -406,6 +411,10 @@ fn is_provider_default_url(provider: &str, base_url: &str) -> bool {
     }
     match provider.trim().to_ascii_lowercase().as_str() {
         "openai" => trimmed.eq_ignore_ascii_case("https://api.openai.com/v1"),
+        "openai-responses" | "openai_responses" | "responses" => {
+            trimmed.eq_ignore_ascii_case("https://api.openai.com/v1")
+                || trimmed.eq_ignore_ascii_case("https://api.openai.com/v1/responses")
+        }
         "anthropic" | "claude" => {
             trimmed.eq_ignore_ascii_case("https://api.anthropic.com")
                 || trimmed.eq_ignore_ascii_case("https://api.anthropic.com/v1")
@@ -2138,6 +2147,25 @@ mod tests {
             "https://api.openai.com/v1"
         ));
         assert!(is_provider_default_url("openai", ""));
+        for alias in ["openai-responses", "openai_responses", "responses"] {
+            assert_eq!(
+                parse_protocol(alias),
+                (
+                    Protocol::OpenAiResponses,
+                    "https://api.openai.com/v1",
+                    &["OPENAI_API_KEY"][..]
+                )
+            );
+            assert!(is_provider_default_url(alias, "https://api.openai.com/v1"));
+            assert!(is_provider_default_url(
+                alias,
+                "https://api.openai.com/v1/responses"
+            ));
+            assert!(!is_provider_default_url(
+                alias,
+                "https://attacker.example/v1"
+            ));
+        }
         assert!(!is_provider_default_url(
             "openai",
             "https://attacker.example/v1"

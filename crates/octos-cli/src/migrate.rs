@@ -16,7 +16,7 @@ use octos_ui_protocol::{McpTransport, ToolCallRecord, UserRole};
 use serde_json::Value;
 
 /// Base URLs of the v2 provider names that speak the OpenAI wire protocol.
-/// `openai`, `anthropic`, `gemini` and `oasp` need none: 3.0 knows their
+/// `openai`, `openai-responses`, `anthropic`, `gemini` and `oasp` need none: 3.0 knows their
 /// defaults.
 const PROVIDER_URLS: &[(&str, &str)] = &[
     ("deepseek", "https://api.deepseek.com/v1"),
@@ -397,12 +397,18 @@ fn route(
         return None;
     }
     let name = provider.trim().to_ascii_lowercase();
-    let wire = match api_type.as_deref().map(str::to_ascii_lowercase).as_deref() {
+    let wire = match api_type
+        .as_deref()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("openai-responses" | "openai_responses" | "responses") => "openai-responses",
         Some("anthropic") => "anthropic",
         Some("gemini" | "google") => "gemini",
         Some("oasp") => "oasp",
         Some(_) => "openai",
         None => match name.as_str() {
+            "openai-responses" | "openai_responses" | "responses" => "openai-responses",
             "anthropic" | "claude" => "anthropic",
             "gemini" | "google" => "gemini",
             "oasp" => "oasp",
@@ -413,7 +419,15 @@ fn route(
         Some(url) => url,
         None if matches!(
             name.as_str(),
-            "openai" | "anthropic" | "claude" | "gemini" | "google" | "oasp"
+            "openai"
+                | "openai-responses"
+                | "openai_responses"
+                | "responses"
+                | "anthropic"
+                | "claude"
+                | "gemini"
+                | "google"
+                | "oasp"
         ) || wire == "oasp" =>
         {
             String::new()
@@ -1612,6 +1626,31 @@ mod tests {
             assert_eq!(mode(&b1.join("config.json")), 0o600);
             assert_eq!(mode(&b1.join("profiles/coding.json")), 0o600);
             assert_eq!(mode(&b1.join("octos.db")), 0o600);
+        }
+    }
+
+    #[test]
+    fn preserves_openai_responses_api_type_during_migration() {
+        for api_type in ["responses", "openai-responses", "openai_responses"] {
+            let v2 = tempfile::tempdir().unwrap();
+            let target = tempfile::tempdir().unwrap();
+            write(
+                &v2.path().join("config.json"),
+                &json!({
+                    "provider": "openai",
+                    "api_type": api_type,
+                    "model": "gpt-5"
+                })
+                .to_string(),
+            );
+            run(target.path(), args(v2.path(), false)).unwrap();
+            let store = Store::open(target.path()).unwrap();
+            let route = store.get_llm_route("v2-config-0").unwrap().unwrap();
+            assert_eq!(
+                route.config.provider, "openai-responses",
+                "api_type={api_type}"
+            );
+            assert_eq!(route.config.base_url, "");
         }
     }
 }

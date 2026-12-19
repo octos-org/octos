@@ -16,6 +16,7 @@ pub use http::HttpProvider;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Protocol {
     OpenAi,
+    OpenAiResponses,
     Anthropic,
     Gemini,
     Oasp,

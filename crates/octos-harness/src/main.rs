@@ -67,6 +67,12 @@ enum ApiType {
         alias = "chat-completions"
     )]
     Openai,
+    #[value(
+        name = "openai-responses",
+        alias = "openai_responses",
+        alias = "responses"
+    )]
+    OpenaiResponses,
     Anthropic,
     #[value(alias = "google")]
     Gemini,
@@ -79,6 +85,11 @@ impl ApiType {
         match self {
             Self::Openai => (
                 Protocol::OpenAi,
+                "https://api.openai.com/v1",
+                &["OPENAI_API_KEY"],
+            ),
+            Self::OpenaiResponses => (
+                Protocol::OpenAiResponses,
                 "https://api.openai.com/v1",
                 &["OPENAI_API_KEY"],
             ),
@@ -266,10 +277,18 @@ async fn chat(args: Chat) -> Result<()> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => Config::default(),
         Err(error) => return Err(error.into()),
     };
-    let protocol = args.api_type.unwrap_or(match args.provider.as_deref() {
-        Some("anthropic" | "claude") => ApiType::Anthropic,
-        Some("gemini" | "google") => ApiType::Gemini,
-        _ => ApiType::Openai,
+    let protocol = args.api_type.unwrap_or_else(|| {
+        match args
+            .provider
+            .as_deref()
+            .map(|p| p.trim().to_ascii_lowercase())
+            .as_deref()
+        {
+            Some("openai-responses" | "openai_responses" | "responses") => ApiType::OpenaiResponses,
+            Some("anthropic" | "claude") => ApiType::Anthropic,
+            Some("gemini" | "google") => ApiType::Gemini,
+            _ => ApiType::Openai,
+        }
     });
     let (protocol, default_url, env_keys) = protocol.settings();
     let key = std::env::var("OCTOS_API_KEY")

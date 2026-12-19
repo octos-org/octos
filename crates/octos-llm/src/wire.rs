@@ -1,5 +1,5 @@
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap},
     sync::atomic::{AtomicU64, Ordering},
 };
 
@@ -173,6 +173,7 @@ pub(crate) fn request(protocol: Protocol, model: &str, input: &Request, official
             }
             body
         }
+        Protocol::OpenAiResponses => openai_responses_request(model, input, max, official),
         Protocol::Anthropic => {
             let mut messages: Vec<Value> = Vec::new();
             for m in &input.messages {
@@ -400,6 +401,183 @@ fn image_url(media_type: &str, data: &str) -> Value {
     json!({"type":"image_url","image_url":{"url":format!("data:{media_type};base64,{data}")}})
 }
 
+fn responses_function_call_id(call_id: &str) -> String {
+    let sanitized: String = call_id
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if sanitized.is_empty() {
+        return "fc_0".into();
+    }
+    if sanitized.starts_with("fc_") {
+        if sanitized.len() <= 64 {
+            return sanitized;
+        }
+        return format!("fc_{}", &sanitized[sanitized.len() - 61..]);
+    }
+    if sanitized.len() <= 61 {
+        format!("fc_{sanitized}")
+    } else {
+        format!("fc_{}", &sanitized[sanitized.len() - 61..])
+    }
+}
+
+fn push_or_merge_responses_user(items: &mut Vec<Value>, parts: Vec<Value>) {
+    if parts.is_empty() {
+        return;
+    }
+    if let Some(last) = items.last_mut()
+        && last["role"].as_str() == Some("user")
+        && let Some(content) = last["content"].as_array_mut()
+    {
+        content.extend(parts);
+        return;
+    }
+    items.push(json!({"role": "user", "content": parts}));
+}
+
+fn openai_responses_request(model: &str, input: &Request, max: u32, official: bool) -> Value {
+    let options = &input.options;
+    let mut items = Vec::new();
+    for message in &input.messages {
+        match message.role {
+            Role::User => {
+                let mut tool_images = Vec::new();
+                let mut user_parts = Vec::new();
+                for block in &message.blocks {
+                    match block {
+                        Block::ToolResult { id, content, .. } => {
+                            let text = content
+                                .iter()
+                                .filter_map(|b| match b {
+                                    Block::Text { text } => Some(text.as_str()),
+                                    _ => None,
+                                })
+                                .collect::<Vec<_>>()
+                                .join("\n");
+                            items.push(json!({
+                                "type": "function_call_output",
+                                "call_id": id,
+                                "output": text,
+                            }));
+                            for b in content {
+                                if let Block::Image { media_type, data } = b {
+                                    tool_images.push(json!({
+                                        "type": "input_image",
+                                        "image_url": format!("data:{media_type};base64,{data}"),
+                                    }));
+                                }
+                            }
+                        }
+                        Block::Text { text } if !text.is_empty() => {
+                            user_parts.push(json!({"type": "input_text", "text": text}));
+                        }
+                        Block::Image { media_type, data } => {
+                            user_parts.push(json!({
+                                "type": "input_image",
+                                "image_url": format!("data:{media_type};base64,{data}"),
+                            }));
+                        }
+                        _ => {}
+                    }
+                }
+                if !tool_images.is_empty() {
+                    tool_images.push(json!({
+                        "type": "input_text",
+                        "text": "(images returned by tool)",
+                    }));
+                    push_or_merge_responses_user(&mut items, tool_images);
+                }
+                push_or_merge_responses_user(&mut items, user_parts);
+            }
+            Role::Assistant => {
+                let mut text_parts = Vec::new();
+                for block in &message.blocks {
+                    match block {
+                        Block::Text { text } if !text.is_empty() => {
+                            text_parts.push(json!({"type": "output_text", "text": text}));
+                        }
+                        Block::ToolCall(call) => {
+                            if !text_parts.is_empty() {
+                                items.push(json!({
+                                    "role": "assistant",
+                                    "content": std::mem::take(&mut text_parts),
+                                }));
+                            }
+                            items.push(json!({
+                                "type": "function_call",
+                                "id": responses_function_call_id(&call.id),
+                                "call_id": call.id,
+                                "name": call.name,
+                                "arguments": call.arguments.to_string(),
+                            }));
+                        }
+                        Block::Reasoning { .. } | Block::RedactedReasoning { .. } => {}
+                        _ => {}
+                    }
+                }
+                if !text_parts.is_empty() {
+                    items.push(json!({
+                        "role": "assistant",
+                        "content": text_parts,
+                    }));
+                }
+            }
+        }
+    }
+
+    let mut body = json!({
+        "model": model,
+        "stream": true,
+        "input": items,
+        "max_output_tokens": max,
+    });
+    if !input.system.is_empty() {
+        body["instructions"] = json!(input.system);
+    }
+    if !official && !openai_fixed_temperature(model) {
+        if let Some(temperature) = options.temperature {
+            body["temperature"] = json!(temperature);
+        }
+        if let Some(top_p) = options.top_p {
+            body["top_p"] = json!(top_p);
+        }
+    }
+    if let Some(effort) = options.effort {
+        let effort_str = match effort {
+            Effort::Off => "none",
+            Effort::Low => "low",
+            Effort::Medium => "medium",
+            Effort::High => "high",
+            Effort::Max if official => "high",
+            Effort::Max => "xhigh",
+        };
+        body["reasoning"] = json!({"effort": effort_str});
+    }
+    if !input.tools.is_empty() {
+        body["tools"] = json!(
+            input
+                .tools
+                .iter()
+                .map(|t| json!({
+                    "type": "function",
+                    "name": t.name,
+                    "description": t.description,
+                    "parameters": t.parameters,
+                    "strict": false,
+                }))
+                .collect::<Vec<_>>()
+        );
+    }
+    body
+}
+
 fn mark_last_anthropic_cache_breakpoint(messages: &mut [Value]) {
     let Some(content) = messages
         .last_mut()
@@ -559,29 +737,40 @@ pub(crate) struct Decoder {
     protocol: Option<Protocol>,
     blocks: BTreeMap<usize, Block>,
     arguments: BTreeMap<usize, String>,
+    item_ids: HashMap<String, usize>,
+    next_slot: usize,
+    saw_refusal: bool,
+    saw_untracked_text_delta: bool,
     pub(crate) reason: Option<StopReason>,
     usage: Usage,
 }
 
 fn classify_stream_error(err: &Value) -> Error {
-    let message = err
+    if let Some(message) = err.as_str() {
+        return Error::Protocol(message.to_owned());
+    }
+    let raw_message = err
         .get("message")
         .and_then(Value::as_str)
-        .unwrap_or("provider rejected stream")
-        .to_owned();
+        .unwrap_or("provider rejected stream");
     let kind = err["type"].as_str().unwrap_or_default();
     let status_str = err["status"].as_str().unwrap_or_default();
     let code_str = err["code"].as_str().unwrap_or_default();
     let code_num = err["code"].as_u64();
+    let message = if !code_str.is_empty() && !raw_message.contains(code_str) {
+        format!("{code_str}: {raw_message}")
+    } else {
+        raw_message.to_owned()
+    };
 
-    if kind == "overloaded_error" {
+    if kind == "overloaded_error" || matches!(code_str, "overloaded_error" | "overloaded") {
         return Error::Http {
             status: 529,
             message,
         };
     }
     if matches!(kind, "rate_limit_error" | "rate_limit_exceeded")
-        || code_str == "rate_limit_exceeded"
+        || matches!(code_str, "rate_limit_exceeded" | "rate_limit_error")
         || status_str == "RESOURCE_EXHAUSTED"
         || code_num == Some(429)
     {
@@ -590,19 +779,28 @@ fn classify_stream_error(err: &Value) -> Error {
             message,
         };
     }
-    if status_str == "UNAVAILABLE" || code_num == Some(503) {
+    if code_str == "insufficient_quota" || kind == "insufficient_quota" {
+        return Error::Http {
+            status: 402,
+            message,
+        };
+    }
+    if status_str == "UNAVAILABLE" || code_str == "service_unavailable" || code_num == Some(503) {
         return Error::Http {
             status: 503,
             message,
         };
     }
-    if status_str == "DEADLINE_EXCEEDED" || code_num == Some(504) {
+    if status_str == "DEADLINE_EXCEEDED" || code_str == "timeout" || code_num == Some(504) {
         return Error::Http {
             status: 504,
             message,
         };
     }
-    if matches!(kind, "server_error" | "internal_error") || status_str == "INTERNAL" {
+    if matches!(kind, "server_error" | "internal_error")
+        || matches!(code_str, "server_error" | "internal_error")
+        || status_str == "INTERNAL"
+    {
         let status = code_num
             .and_then(|c| u16::try_from(c).ok())
             .filter(|c| (500..=599).contains(c))
@@ -622,7 +820,17 @@ fn classify_stream_error(err: &Value) -> Error {
 }
 
 impl Decoder {
+    #[cfg(test)]
     pub(crate) fn push(&mut self, protocol: Protocol, value: &Value) -> Result<Vec<Event>, Error> {
+        self.push_with_event(protocol, None, value)
+    }
+
+    pub(crate) fn push_with_event(
+        &mut self,
+        protocol: Protocol,
+        sse_event: Option<&str>,
+        value: &Value,
+    ) -> Result<Vec<Event>, Error> {
         self.protocol = Some(protocol);
         if let Some(err) = value.get("error").filter(|e| !e.is_null()) {
             return Err(classify_stream_error(err));
@@ -630,6 +838,7 @@ impl Decoder {
         let mut events = Vec::new();
         match protocol {
             Protocol::OpenAi => self.openai(value, &mut events),
+            Protocol::OpenAiResponses => self.openai_responses(value, sse_event, &mut events)?,
             Protocol::Anthropic => self.anthropic(value, &mut events),
             Protocol::Gemini => self.gemini(value, &mut events),
             Protocol::Oasp => return Err(Error::Protocol("use oasp::OaspDecoder for OASP".into())),
@@ -649,10 +858,13 @@ impl Decoder {
                         Ok(value) if value.is_object() => call.arguments = value,
                         _ => call.invalid_arguments = true,
                     }
-                } else if self.protocol == Some(Protocol::OpenAi) && reason == StopReason::MaxTokens
+                } else if matches!(
+                    self.protocol,
+                    Some(Protocol::OpenAi | Protocol::OpenAiResponses)
+                ) && reason == StopReason::MaxTokens
                 {
                     // OpenAI always streams "{}" for valid zero-arg calls; empty raw args
-                    // on finish_reason="length" means the call was truncated before arguments.
+                    // on length/incomplete means the call was truncated before arguments.
                     call.invalid_arguments = true;
                 }
                 call.invalid_arguments |= call.name.is_empty() || !call.arguments.is_object();
@@ -765,6 +977,291 @@ impl Decoder {
         if let Some(stop) = choice["finish_reason"].as_str() {
             self.reason = Some(stop_reason(stop));
         }
+    }
+
+    fn alloc_slot(&mut self) -> usize {
+        let slot = self.next_slot;
+        self.next_slot += 1;
+        slot
+    }
+
+    fn last_tool_call_slot(&self) -> Option<usize> {
+        self.blocks
+            .iter()
+            .rev()
+            .find_map(|(&idx, b)| matches!(b, Block::ToolCall(_)).then_some(idx))
+    }
+
+    fn responses_text_slot(&mut self, item_id: &str, thought: bool) -> usize {
+        if !item_id.is_empty() {
+            if let Some(&slot) = self.item_ids.get(item_id) {
+                let matches_kind = match self.blocks.get(&slot) {
+                    Some(Block::Reasoning { .. }) => thought,
+                    Some(Block::Text { .. }) => !thought,
+                    None => true,
+                    Some(_) => false,
+                };
+                if matches_kind {
+                    return slot;
+                }
+            }
+            let slot = self.alloc_slot();
+            self.item_ids.insert(item_id.to_owned(), slot);
+            return slot;
+        }
+        if let Some((&idx, block)) = self.blocks.last_key_value() {
+            let matches_kind = matches!(
+                (block, thought),
+                (Block::Reasoning { .. }, true) | (Block::Text { .. }, false)
+            );
+            if matches_kind {
+                return idx;
+            }
+        }
+        self.alloc_slot()
+    }
+
+    fn responses_tool_slot(&mut self, item_id: &str, call_id: &str) -> usize {
+        let existing = (!item_id.is_empty())
+            .then(|| self.item_ids.get(item_id).copied())
+            .flatten()
+            .or_else(|| {
+                (!call_id.is_empty())
+                    .then(|| self.item_ids.get(call_id).copied())
+                    .flatten()
+            });
+        let slot = existing.unwrap_or_else(|| {
+            let slot = self.alloc_slot();
+            self.blocks.insert(
+                slot,
+                Block::ToolCall(ToolCall {
+                    id: String::new(),
+                    name: String::new(),
+                    arguments: json!({}),
+                    signature: None,
+                    invalid_arguments: false,
+                }),
+            );
+            slot
+        });
+        if !item_id.is_empty() {
+            self.item_ids.insert(item_id.to_owned(), slot);
+        }
+        if !call_id.is_empty() {
+            self.item_ids.insert(call_id.to_owned(), slot);
+        }
+        slot
+    }
+
+    fn responses_upsert_function_call(&mut self, item: &Value) {
+        let item_id = text(item, "id");
+        let call_id = text(item, "call_id");
+        let slot = self.responses_tool_slot(item_id, call_id);
+        if let Some(Block::ToolCall(call)) = self.blocks.get_mut(&slot) {
+            let effective_id = if !call_id.is_empty() {
+                call_id
+            } else {
+                item_id
+            };
+            if !effective_id.is_empty() && (call.id.is_empty() || !call_id.is_empty()) {
+                call.id = effective_id.to_owned();
+            }
+            let name = text(item, "name");
+            if !name.is_empty() && call.name.is_empty() {
+                call.name = name.to_owned();
+            }
+            if text(item, "status") == "incomplete" {
+                call.invalid_arguments = true;
+            }
+        }
+        let args = text(item, "arguments");
+        if !args.is_empty() && self.arguments.get(&slot).is_none_or(String::is_empty) {
+            self.arguments.insert(slot, args.to_owned());
+        }
+    }
+
+    fn responses_item_done(&mut self, item: &Value, from_completed: bool, events: &mut Vec<Event>) {
+        match text(item, "type") {
+            "function_call" => {
+                if from_completed
+                    && text(item, "id").is_empty()
+                    && text(item, "call_id").is_empty()
+                    && self.last_tool_call_slot().is_some()
+                {
+                    return;
+                }
+                self.responses_upsert_function_call(item);
+            }
+            "message" => {
+                let item_id = text(item, "id");
+                let already_streamed = self.saw_untracked_text_delta
+                    || (!item_id.is_empty() && self.item_ids.contains_key(item_id));
+                if let Some(parts) = item["content"].as_array() {
+                    for part in parts {
+                        match text(part, "type") {
+                            "refusal" => self.saw_refusal = true,
+                            "output_text" if !already_streamed => {
+                                let t = text(part, "text");
+                                if !t.is_empty() {
+                                    if item_id.is_empty() {
+                                        self.saw_untracked_text_delta = true;
+                                    }
+                                    let slot = self.responses_text_slot(item_id, false);
+                                    self.delta(slot, t, false, events);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn openai_responses(
+        &mut self,
+        v: &Value,
+        sse_event: Option<&str>,
+        events: &mut Vec<Event>,
+    ) -> Result<(), Error> {
+        let event_type = v
+            .get("type")
+            .and_then(Value::as_str)
+            .filter(|t| !t.is_empty())
+            .or(sse_event)
+            .unwrap_or_default();
+        match event_type {
+            "response.output_text.delta" => {
+                let delta_text = text(v, "delta");
+                if !delta_text.is_empty() {
+                    let item_id = text(v, "item_id");
+                    if item_id.is_empty() {
+                        self.saw_untracked_text_delta = true;
+                    }
+                    let slot = self.responses_text_slot(item_id, false);
+                    self.delta(slot, delta_text, false, events);
+                }
+            }
+            "response.reasoning.delta"
+            | "response.reasoning_text.delta"
+            | "response.reasoning_summary_text.delta" => {
+                let delta_text = v["delta"]
+                    .as_str()
+                    .or_else(|| v["delta"]["text"].as_str())
+                    .unwrap_or_default();
+                if !delta_text.is_empty() {
+                    let item_id = text(v, "item_id");
+                    let slot = self.responses_text_slot(item_id, true);
+                    self.delta(slot, delta_text, true, events);
+                }
+            }
+            "response.refusal.delta" | "response.refusal.done" => {
+                self.saw_refusal = true;
+            }
+            "response.output_item.added" => {
+                let item = &v["item"];
+                if text(item, "type") == "function_call" {
+                    self.responses_upsert_function_call(item);
+                }
+            }
+            "response.function_call_arguments.delta" => {
+                let item_id = text(v, "item_id");
+                let slot = (!item_id.is_empty())
+                    .then(|| self.item_ids.get(item_id).copied())
+                    .flatten()
+                    .or_else(|| self.last_tool_call_slot())
+                    .unwrap_or_else(|| self.responses_tool_slot(item_id, ""));
+                let delta_text = text(v, "delta");
+                if !delta_text.is_empty() {
+                    self.arguments.entry(slot).or_default().push_str(delta_text);
+                }
+            }
+            "response.function_call_arguments.done" => {
+                let item_id = text(v, "item_id");
+                let name = text(v, "name");
+                let args = text(v, "arguments");
+                let slot = (!item_id.is_empty())
+                    .then(|| self.item_ids.get(item_id).copied())
+                    .flatten()
+                    .or_else(|| self.last_tool_call_slot())
+                    .or_else(|| {
+                        (!name.is_empty() || !args.is_empty())
+                            .then(|| self.responses_tool_slot(item_id, ""))
+                    });
+                if let Some(slot) = slot {
+                    if let Some(Block::ToolCall(call)) = self.blocks.get_mut(&slot)
+                        && !name.is_empty()
+                        && call.name.is_empty()
+                    {
+                        call.name = name.to_owned();
+                    }
+                    if !args.is_empty() && self.arguments.get(&slot).is_none_or(String::is_empty) {
+                        self.arguments.insert(slot, args.to_owned());
+                    }
+                }
+            }
+            "response.output_item.done" => {
+                self.responses_item_done(&v["item"], false, events);
+            }
+            "response.completed" | "response.incomplete" => {
+                let response = &v["response"];
+                let status = text(response, "status");
+                if status == "failed"
+                    && let Some(err) = response.get("error").filter(|e| !e.is_null())
+                {
+                    return Err(classify_stream_error(err));
+                }
+                if let Some(output) = response["output"].as_array() {
+                    for item in output {
+                        self.responses_item_done(item, true, events);
+                    }
+                }
+                if let Some(usage) = response.get("usage").filter(|u| u.is_object()) {
+                    let cached = usage["input_tokens_details"]["cached_tokens"]
+                        .as_u64()
+                        .unwrap_or_default();
+                    self.usage = Usage {
+                        input_tokens: number(usage, "input_tokens").saturating_sub(cached),
+                        output_tokens: number(usage, "output_tokens"),
+                        cache_read_tokens: cached,
+                    };
+                    events.push(Event::Usage(self.usage));
+                }
+                let incomplete = event_type == "response.incomplete" || status == "incomplete";
+                let has_tool_calls = self
+                    .blocks
+                    .values()
+                    .any(|b| matches!(b, Block::ToolCall(_)));
+                self.reason = Some(if incomplete {
+                    if response["incomplete_details"]["reason"].as_str() == Some("content_filter") {
+                        StopReason::Refused
+                    } else {
+                        StopReason::MaxTokens
+                    }
+                } else if self.saw_refusal {
+                    StopReason::Refused
+                } else if has_tool_calls {
+                    StopReason::ToolUse
+                } else {
+                    StopReason::EndTurn
+                });
+            }
+            "response.failed" => {
+                let response = &v["response"];
+                let err = response
+                    .get("error")
+                    .filter(|e| !e.is_null())
+                    .unwrap_or(response);
+                return Err(classify_stream_error(err));
+            }
+            "error" => {
+                let err = v.get("error").filter(|e| !e.is_null()).unwrap_or(v);
+                return Err(classify_stream_error(err));
+            }
+            _ => {}
+        }
+        Ok(())
     }
 
     fn anthropic(&mut self, v: &Value, events: &mut Vec<Event>) {
@@ -1497,5 +1994,617 @@ mod tests {
             .unwrap_err();
         assert!(matches!(err, Error::Http { status: 500, .. }));
         assert!(err.is_retryable());
+    }
+
+    #[test]
+    fn openai_responses_request_encodes_instructions_tools_effort_sampling_fc_ids_and_tool_images()
+    {
+        let mut req = Request {
+            system: "You are helpful.".into(),
+            messages: vec![
+                Message {
+                    role: Role::User,
+                    blocks: vec![
+                        Block::Text {
+                            text: "Inspect this".into(),
+                        },
+                        Block::Image {
+                            media_type: "image/png".into(),
+                            data: "AAAA".into(),
+                        },
+                    ],
+                },
+                Message {
+                    role: Role::Assistant,
+                    blocks: vec![
+                        Block::Reasoning {
+                            text: "internal thought".into(),
+                            signature: None,
+                        },
+                        Block::RedactedReasoning {
+                            data: "opaque".into(),
+                        },
+                        Block::Text {
+                            text: "Calling tools".into(),
+                        },
+                        Block::ToolCall(ToolCall {
+                            id: "call_1".into(),
+                            name: "screenshot".into(),
+                            arguments: json!({"page": 1}),
+                            signature: None,
+                            invalid_arguments: false,
+                        }),
+                        Block::ToolCall(ToolCall {
+                            id: "fc_already".into(),
+                            name: "list_files".into(),
+                            arguments: json!({}),
+                            signature: None,
+                            invalid_arguments: false,
+                        }),
+                    ],
+                },
+                Message {
+                    role: Role::User,
+                    blocks: vec![
+                        Block::ToolResult {
+                            id: "call_1".into(),
+                            name: "screenshot".into(),
+                            content: vec![
+                                Block::Text {
+                                    text: "captured".into(),
+                                },
+                                Block::Image {
+                                    media_type: "image/jpeg".into(),
+                                    data: "BBBB".into(),
+                                },
+                            ],
+                            is_error: false,
+                        },
+                        Block::ToolResult {
+                            id: "fc_already".into(),
+                            name: "list_files".into(),
+                            content: vec![Block::Text {
+                                text: "a.rs\nb.rs".into(),
+                            }],
+                            is_error: false,
+                        },
+                    ],
+                },
+                // Unsigned reasoning-only assistant turn is skipped, merging adjacent user messages.
+                Message {
+                    role: Role::Assistant,
+                    blocks: vec![Block::Reasoning {
+                        text: "only thought".into(),
+                        signature: None,
+                    }],
+                },
+                Message::text(Role::User, "What do you see?"),
+            ],
+            tools: vec![crate::ToolSpec {
+                name: "screenshot".into(),
+                description: "Take a screenshot".into(),
+                parameters: json!({
+                    "type": "object",
+                    "properties": {"page": {"type": "integer"}}
+                }),
+            }],
+            options: crate::Options {
+                max_output_tokens: 4096,
+                temperature: Some(0.3),
+                top_p: Some(0.85),
+                top_k: Some(40),
+                effort: Some(Effort::Max),
+            },
+            context_id: None,
+        };
+
+        // Official OpenAI endpoint: omits sampling, caps Max effort -> "high", sets strict: false.
+        let official = request(Protocol::OpenAiResponses, "gpt-5", &req, true);
+        assert_eq!(official["model"], "gpt-5");
+        assert_eq!(official["stream"], true);
+        assert_eq!(official["max_output_tokens"], 4096);
+        assert_eq!(official["instructions"], "You are helpful.");
+        assert_eq!(official["reasoning"], json!({"effort": "high"}));
+        assert!(official.get("temperature").is_none());
+        assert!(official.get("top_p").is_none());
+        assert!(official.get("top_k").is_none());
+        assert_eq!(
+            official["tools"],
+            json!([{
+                "type": "function",
+                "name": "screenshot",
+                "description": "Take a screenshot",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"page": {"type": "integer"}}
+                },
+                "strict": false
+            }])
+        );
+
+        let items = official["input"].as_array().unwrap();
+        assert_eq!(items.len(), 7, "{items:#?}");
+        assert_eq!(
+            items[0],
+            json!({
+                "role": "user",
+                "content": [
+                    {"type": "input_text", "text": "Inspect this"},
+                    {"type": "input_image", "image_url": "data:image/png;base64,AAAA"}
+                ]
+            })
+        );
+        assert_eq!(
+            items[1],
+            json!({
+                "role": "assistant",
+                "content": [{"type": "output_text", "text": "Calling tools"}]
+            })
+        );
+        assert_eq!(
+            items[2],
+            json!({
+                "type": "function_call",
+                "id": "fc_call_1",
+                "call_id": "call_1",
+                "name": "screenshot",
+                "arguments": "{\"page\":1}"
+            })
+        );
+        assert_eq!(
+            items[3],
+            json!({
+                "type": "function_call",
+                "id": "fc_already",
+                "call_id": "fc_already",
+                "name": "list_files",
+                "arguments": "{}"
+            })
+        );
+        assert_eq!(
+            items[4],
+            json!({
+                "type": "function_call_output",
+                "call_id": "call_1",
+                "output": "captured"
+            })
+        );
+        assert_eq!(
+            items[5],
+            json!({
+                "type": "function_call_output",
+                "call_id": "fc_already",
+                "output": "a.rs\nb.rs"
+            })
+        );
+        // Tool result images flushed into follow-up user item, merged with trailing user prompt.
+        assert_eq!(
+            items[6],
+            json!({
+                "role": "user",
+                "content": [
+                    {"type": "input_image", "image_url": "data:image/jpeg;base64,BBBB"},
+                    {"type": "input_text", "text": "(images returned by tool)"},
+                    {"type": "input_text", "text": "What do you see?"}
+                ]
+            })
+        );
+
+        // Official OpenAI omits sampling even for non-fixed models like gpt-4.1.
+        let official_41 = request(Protocol::OpenAiResponses, "gpt-4.1", &req, true);
+        assert!(official_41.get("temperature").is_none());
+        assert!(official_41.get("top_p").is_none());
+
+        // Non-official fixed-temp models omit sampling, while flexible models forward temperature/top_p.
+        for fixed in ["o3-mini", "o4-mini", "gpt-5.2", "gpt-6", "kimi-k2.5"] {
+            let body = request(Protocol::OpenAiResponses, fixed, &req, false);
+            assert!(body.get("temperature").is_none(), "model={fixed}");
+            assert!(body.get("top_p").is_none(), "model={fixed}");
+        }
+        let flex = request(Protocol::OpenAiResponses, "qwen4-35b-a3b", &req, false);
+        assert_eq!(flex["temperature"], 0.3);
+        assert_eq!(flex["top_p"], 0.85);
+        assert_eq!(flex["reasoning"], json!({"effort": "xhigh"}));
+
+        // Effort mapping across all levels and empty system prompt omission.
+        req.system.clear();
+        for (effort, wire) in [
+            (Effort::Off, "none"),
+            (Effort::Low, "low"),
+            (Effort::Medium, "medium"),
+            (Effort::High, "high"),
+            (Effort::Max, "high"),
+        ] {
+            req.options.effort = Some(effort);
+            let body = request(Protocol::OpenAiResponses, "gpt-5", &req, true);
+            assert!(body.get("instructions").is_none());
+            assert_eq!(body["reasoning"], json!({"effort": wire}));
+        }
+    }
+
+    #[test]
+    fn openai_responses_decoder_streams_text_reasoning_multi_tool_and_cached_usage() {
+        let mut decoder = Decoder::default();
+        let mut streamed_text = String::new();
+        let mut streamed_reasoning = String::new();
+        let mut usages = Vec::new();
+
+        let frames = [
+            (
+                None,
+                json!({"type": "response.created", "response": {"id": "resp_1", "status": "in_progress"}}),
+            ),
+            (
+                None,
+                json!({"type": "response.in_progress", "response": {"id": "resp_1", "status": "in_progress"}}),
+            ),
+            (
+                None,
+                json!({"type": "response.reasoning_summary_part.added", "item_id": "rs_1"}),
+            ),
+            (
+                None,
+                json!({"type": "response.reasoning_summary_text.delta", "item_id": "rs_1", "delta": "Plan: "}),
+            ),
+            (
+                None,
+                json!({"type": "response.reasoning_text.delta", "item_id": "rs_1", "delta": "inspect files."}),
+            ),
+            (
+                None,
+                json!({"type": "response.reasoning_summary_part.done", "item_id": "rs_1"}),
+            ),
+            (
+                None,
+                json!({"type": "response.content_part.added", "item_id": "msg_1"}),
+            ),
+            (
+                None,
+                json!({"type": "response.output_text.delta", "item_id": "msg_1", "delta": "Checking "}),
+            ),
+            // SSE event fallback when JSON payload omits "type".
+            (
+                Some("response.output_text.delta"),
+                json!({"item_id": "msg_1", "delta": "both files."}),
+            ),
+            (
+                None,
+                json!({"type": "response.output_text.done", "item_id": "msg_1", "text": "Checking both files."}),
+            ),
+            (
+                None,
+                json!({"type": "response.output_item.done", "item": {
+                    "id": "msg_1",
+                    "type": "message",
+                    "content": [{"type": "output_text", "text": "Checking both files."}]
+                }}),
+            ),
+            (
+                None,
+                json!({"type": "response.output_item.added", "item": {
+                    "id": "fc_1",
+                    "call_id": "call_1",
+                    "type": "function_call",
+                    "name": "read_file",
+                    "arguments": ""
+                }}),
+            ),
+            (
+                None,
+                json!({"type": "response.output_item.added", "item": {
+                    "id": "fc_2",
+                    "call_id": "call_2",
+                    "type": "function_call",
+                    "name": "read_file",
+                    "arguments": ""
+                }}),
+            ),
+            // Interleaved deltas for two parallel tool calls.
+            (
+                None,
+                json!({"type": "response.function_call_arguments.delta", "item_id": "fc_1", "delta": "{\"path\":"}),
+            ),
+            (
+                None,
+                json!({"type": "response.function_call_arguments.delta", "item_id": "fc_2", "delta": "{\"path\":\"b.rs\"}"}),
+            ),
+            (
+                None,
+                json!({"type": "response.function_call_arguments.delta", "item_id": "fc_1", "delta": "\"a.rs\"}"}),
+            ),
+            (
+                None,
+                json!({"type": "response.function_call_arguments.done", "item_id": "fc_1", "name": "read_file", "arguments": "{\"path\":\"a.rs\"}"}),
+            ),
+            // Third tool call completed via output_item.done without prior deltas.
+            (
+                None,
+                json!({"type": "response.output_item.done", "item": {
+                    "id": "fc_3",
+                    "call_id": "call_3",
+                    "type": "function_call",
+                    "name": "pwd",
+                    "arguments": "{}"
+                }}),
+            ),
+            (
+                None,
+                json!({"type": "response.completed", "response": {
+                    "id": "resp_1",
+                    "status": "completed",
+                    "output": [
+                        {
+                            "id": "msg_1",
+                            "type": "message",
+                            "content": [{"type": "output_text", "text": "Checking both files."}]
+                        },
+                        {
+                            "id": "fc_1",
+                            "call_id": "call_1",
+                            "type": "function_call",
+                            "name": "read_file",
+                            "arguments": "{\"path\":\"a.rs\"}"
+                        }
+                    ],
+                    "usage": {
+                        "input_tokens": 150,
+                        "input_tokens_details": {"cached_tokens": 90},
+                        "output_tokens": 40
+                    }
+                }}),
+            ),
+        ];
+
+        for (sse_event, frame) in frames {
+            for ev in decoder
+                .push_with_event(Protocol::OpenAiResponses, sse_event, &frame)
+                .unwrap()
+            {
+                match ev {
+                    Event::TextDelta(t) => streamed_text.push_str(&t),
+                    Event::ReasoningDelta(r) => streamed_reasoning.push_str(&r),
+                    Event::Usage(u) => usages.push(u),
+                    _ => {}
+                }
+            }
+        }
+
+        assert_eq!(streamed_reasoning, "Plan: inspect files.");
+        assert_eq!(streamed_text, "Checking both files.");
+        assert_eq!(
+            usages,
+            vec![Usage {
+                input_tokens: 60,
+                output_tokens: 40,
+                cache_read_tokens: 90,
+            }]
+        );
+
+        let done = decoder.finish().unwrap();
+        assert_eq!(done.len(), 4);
+        assert!(matches!(
+            &done[0],
+            Event::ToolCall(c) if c.id == "call_1" && c.name == "read_file" && c.arguments["path"] == "a.rs" && !c.invalid_arguments
+        ));
+        assert!(matches!(
+            &done[1],
+            Event::ToolCall(c) if c.id == "call_2" && c.name == "read_file" && c.arguments["path"] == "b.rs" && !c.invalid_arguments
+        ));
+        assert!(matches!(
+            &done[2],
+            Event::ToolCall(c) if c.id == "call_3" && c.name == "pwd" && c.arguments == json!({}) && !c.invalid_arguments
+        ));
+        let Event::Done {
+            reason: StopReason::ToolUse,
+            blocks,
+        } = &done[3]
+        else {
+            panic!("expected ToolUse Done event, got {:?}", done[3]);
+        };
+        assert_eq!(blocks.len(), 5);
+        assert!(
+            matches!(&blocks[0], Block::Reasoning { text, .. } if text == "Plan: inspect files.")
+        );
+        assert!(matches!(&blocks[1], Block::Text { text } if text == "Checking both files."));
+
+        // Non-delta message output_text in output_item.done is captured once without duplicating on completed.
+        let mut nodelta = Decoder::default();
+        let evs = nodelta
+            .push(
+                Protocol::OpenAiResponses,
+                &json!({"type": "response.output_item.done", "item": {
+                    "id": "msg_9",
+                    "type": "message",
+                    "content": [{"type": "output_text", "text": "Direct text"}]
+                }}),
+            )
+            .unwrap();
+        assert_eq!(evs.len(), 1);
+        assert!(matches!(&evs[0], Event::TextDelta(t) if t == "Direct text"));
+        let evs2 = nodelta
+            .push(
+                Protocol::OpenAiResponses,
+                &json!({"type": "response.completed", "response": {
+                    "status": "completed",
+                    "output": [{
+                        "id": "msg_9",
+                        "type": "message",
+                        "content": [{"type": "output_text", "text": "Direct text"}]
+                    }]
+                }}),
+            )
+            .unwrap();
+        assert!(evs2.is_empty());
+        let done2 = nodelta.finish().unwrap();
+        assert!(matches!(
+            &done2[0],
+            Event::Done { reason: StopReason::EndTurn, blocks }
+                if matches!(blocks.as_slice(), [Block::Text { text }] if text == "Direct text")
+        ));
+
+        // Refusal part in message item maps to StopReason::Refused.
+        let mut refused = Decoder::default();
+        refused
+            .push(
+                Protocol::OpenAiResponses,
+                &json!({"type": "response.output_item.done", "item": {
+                    "id": "msg_r",
+                    "type": "message",
+                    "content": [{"type": "refusal", "refusal": "Cannot comply"}]
+                }}),
+            )
+            .unwrap();
+        refused
+            .push(
+                Protocol::OpenAiResponses,
+                &json!({"type": "response.completed", "response": {"status": "completed"}}),
+            )
+            .unwrap();
+        assert!(matches!(
+            refused.finish().unwrap().last(),
+            Some(Event::Done {
+                reason: StopReason::Refused,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn openai_responses_decoder_marks_incomplete_and_truncated_tool_calls_invalid() {
+        // 1. Truncated JSON args + empty args under response.incomplete -> MaxTokens & invalid_arguments.
+        let mut decoder = Decoder::default();
+        for frame in [
+            json!({"type": "response.output_item.added", "item": {
+                "id": "fc_partial",
+                "call_id": "call_partial",
+                "type": "function_call",
+                "name": "write_file",
+                "arguments": ""
+            }}),
+            json!({"type": "response.function_call_arguments.delta", "item_id": "fc_partial", "delta": "{\"path\":\"a.rs\",\"content\":\"cut"}),
+            json!({"type": "response.output_item.added", "item": {
+                "id": "fc_empty",
+                "call_id": "call_empty",
+                "type": "function_call",
+                "name": "write_file",
+                "arguments": ""
+            }}),
+            json!({"type": "response.incomplete", "response": {
+                "status": "incomplete",
+                "incomplete_details": {"reason": "max_output_tokens"},
+                "usage": {"input_tokens": 50, "output_tokens": 4096}
+            }}),
+        ] {
+            decoder.push(Protocol::OpenAiResponses, &frame).unwrap();
+        }
+        let done = decoder.finish().unwrap();
+        assert!(matches!(
+            &done[0],
+            Event::ToolCall(c) if c.id == "call_partial" && c.invalid_arguments
+        ));
+        assert!(matches!(
+            &done[1],
+            Event::ToolCall(c) if c.id == "call_empty" && c.invalid_arguments
+        ));
+        assert!(matches!(
+            &done[2],
+            Event::Done {
+                reason: StopReason::MaxTokens,
+                ..
+            }
+        ));
+
+        // 2. response.incomplete with content_filter -> StopReason::Refused.
+        let mut filtered = Decoder::default();
+        filtered
+            .push(
+                Protocol::OpenAiResponses,
+                &json!({"type": "response.incomplete", "response": {
+                    "status": "incomplete",
+                    "incomplete_details": {"reason": "content_filter"}
+                }}),
+            )
+            .unwrap();
+        assert!(matches!(
+            filtered.finish().unwrap().last(),
+            Some(Event::Done {
+                reason: StopReason::Refused,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn openai_responses_decoder_classifies_failed_and_error_events() {
+        let mut dec = Decoder::default();
+        let overflow = dec
+            .push(
+                Protocol::OpenAiResponses,
+                &json!({"type": "response.failed", "response": {
+                    "status": "failed",
+                    "error": {
+                        "code": "context_length_exceeded",
+                        "message": "Input exceeded model limit"
+                    }
+                }}),
+            )
+            .unwrap_err();
+        assert!(overflow.context_overflow(), "{overflow:?}");
+        assert!(!overflow.is_retryable());
+
+        let rate_limit = dec
+            .push(
+                Protocol::OpenAiResponses,
+                &json!({"type": "response.failed", "response": {
+                    "status": "failed",
+                    "error": {
+                        "code": "rate_limit_exceeded",
+                        "message": "Rate limit reached"
+                    }
+                }}),
+            )
+            .unwrap_err();
+        assert!(matches!(rate_limit, Error::Http { status: 429, .. }));
+        assert!(rate_limit.is_retryable());
+
+        let server_err = dec
+            .push(
+                Protocol::OpenAiResponses,
+                &json!({"type": "response.failed", "response": {
+                    "status": "failed",
+                    "error": {
+                        "code": "server_error",
+                        "message": "Temporary backend failure"
+                    }
+                }}),
+            )
+            .unwrap_err();
+        assert!(matches!(server_err, Error::Http { status: 500, .. }));
+        assert!(server_err.is_retryable());
+
+        let flat_overflow = dec
+            .push(
+                Protocol::OpenAiResponses,
+                &json!({
+                    "type": "error",
+                    "code": "context_length_exceeded",
+                    "message": "Prompt too large"
+                }),
+            )
+            .unwrap_err();
+        assert!(flat_overflow.context_overflow(), "{flat_overflow:?}");
+
+        let flat_rate_limit = dec
+            .push(
+                Protocol::OpenAiResponses,
+                &json!({
+                    "type": "error",
+                    "code": "rate_limit_exceeded",
+                    "message": "Slow down"
+                }),
+            )
+            .unwrap_err();
+        assert!(matches!(flat_rate_limit, Error::Http { status: 429, .. }));
+        assert!(flat_rate_limit.is_retryable());
     }
 }

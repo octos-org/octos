@@ -126,6 +126,13 @@ impl HttpProvider {
                     format!("{path}/chat/completions")
                 }
             }
+            Protocol::OpenAiResponses if !path.ends_with("/responses") => {
+                if path.is_empty() {
+                    "/v1/responses".into()
+                } else {
+                    format!("{path}/responses")
+                }
+            }
             Protocol::Anthropic if !path.ends_with("/messages") => {
                 if path.ends_with("/v1") {
                     format!("{path}/messages")
@@ -189,7 +196,7 @@ impl HttpProvider {
     ) -> Result<(), AttemptError> {
         let mut request = self.client.post(self.endpoint.clone()).json(body);
         request = match self.protocol {
-            Protocol::OpenAi => {
+            Protocol::OpenAi | Protocol::OpenAiResponses => {
                 if let Some(key) = &self.api_key {
                     request.bearer_auth(key.as_ref())
                 } else {
@@ -277,27 +284,41 @@ impl HttpProvider {
                     true
                 }
             };
-            for data in frames.drain(..) {
-                if data.trim() == "[DONE]" {
+            for frame in frames.drain(..) {
+                if frame.data.trim() == "[DONE]" {
                     done = true;
                     break;
                 }
-                let value: Value = serde_json::from_str(&data).map_err(|e| {
+                let value: Value = serde_json::from_str(&frame.data).map_err(|e| {
                     self.redact_error(Error::Interrupted(format!("incomplete SSE data: {e}")))
                 })?;
-                if value.get("type").and_then(Value::as_str) != Some("ping") {
+                let event_type = value
+                    .get("type")
+                    .and_then(Value::as_str)
+                    .filter(|t| !t.is_empty())
+                    .or(frame.event.as_deref());
+                if event_type != Some("ping") {
                     deadline = tokio::time::Instant::now() + self.stream_idle_timeout;
                 }
-                let message_stop = value["type"] == "message_stop";
+                let stream_stop = match self.protocol {
+                    Protocol::Anthropic => event_type == Some("message_stop"),
+                    Protocol::OpenAiResponses => {
+                        matches!(
+                            event_type,
+                            Some("response.completed" | "response.incomplete")
+                        )
+                    }
+                    _ => false,
+                };
                 for event in decoder
-                    .push(self.protocol, &value)
+                    .push_with_event(self.protocol, frame.event.as_deref(), &value)
                     .map_err(|error| self.redact_error(error))?
                 {
                     if tx.send(Ok(event)).await.is_err() {
                         return Ok(());
                     }
                 }
-                if message_stop {
+                if stream_stop {
                     done = true;
                     break;
                 }
@@ -351,7 +372,9 @@ impl HttpProvider {
         let mut n = 0usize;
         loop {
             let mut result = self.attempt(&body, tx).await;
-            if body["reasoning_effort"] == "medium"
+            let has_medium_effort =
+                body["reasoning_effort"] == "medium" || body["reasoning"]["effort"] == "medium";
+            if has_medium_effort
                 && let Err(AttemptError {
                     error:
                         Error::Http {
@@ -362,13 +385,19 @@ impl HttpProvider {
                 }) = &result
                 && {
                     let lower = message.to_ascii_lowercase();
-                    (lower.contains("reasoning effort") || lower.contains("reasoning_effort"))
+                    (lower.contains("reasoning effort")
+                        || lower.contains("reasoning_effort")
+                        || lower.contains("reasoning.effort"))
                         && lower.contains("xhigh")
                         && lower.contains("medium")
                 }
             {
                 // Some compatible endpoints only offer off, low, high and xhigh.
-                body["reasoning_effort"] = Value::from("high");
+                if body["reasoning_effort"] == "medium" {
+                    body["reasoning_effort"] = Value::from("high");
+                } else {
+                    body["reasoning"]["effort"] = Value::from("high");
+                }
                 result = self.attempt(&body, tx).await;
             }
             let AttemptError { error, retry_after } = match result {
@@ -411,17 +440,23 @@ impl LlmProvider for HttpProvider {
     }
 }
 
+struct SseFrame {
+    event: Option<String>,
+    data: String,
+}
+
 /// Bounded WHATWG-compliant SSE frame parser over raw HTTP response chunks.
 #[derive(Default)]
 struct SseParser {
     started: bool,
     line_buf: Vec<u8>,
+    event_name: Option<String>,
     data_buf: String,
     has_data: bool,
 }
 
 impl SseParser {
-    fn push(&mut self, chunk: &[u8], out: &mut Vec<String>) -> Result<(), Error> {
+    fn push(&mut self, chunk: &[u8], out: &mut Vec<SseFrame>) -> Result<(), Error> {
         let mut rest = chunk;
         while !rest.is_empty() {
             if let Some(nl) = rest.iter().position(|&b| b == b'\n') {
@@ -449,7 +484,7 @@ impl SseParser {
         Ok(())
     }
 
-    fn finish(&mut self, out: &mut Vec<String>) -> Result<(), Error> {
+    fn finish(&mut self, out: &mut Vec<SseFrame>) -> Result<(), Error> {
         if !self.line_buf.is_empty() {
             self.process_line(out)?;
             self.line_buf.clear();
@@ -458,7 +493,7 @@ impl SseParser {
         Ok(())
     }
 
-    fn process_line(&mut self, out: &mut Vec<String>) -> Result<(), Error> {
+    fn process_line(&mut self, out: &mut Vec<SseFrame>) -> Result<(), Error> {
         let raw = self.line_buf.strip_suffix(b"\r").unwrap_or(&self.line_buf);
         let mut line = std::str::from_utf8(raw)
             .map_err(|_| Error::Interrupted("invalid UTF-8 in SSE stream".into()))?;
@@ -477,7 +512,9 @@ impl SseParser {
             Some((f, v)) => (f, v.strip_prefix(' ').unwrap_or(v)),
             None => (line, ""),
         };
-        if field == "data" {
+        if field == "event" {
+            self.event_name = (!value.is_empty()).then(|| value.to_owned());
+        } else if field == "data" {
             let extra = usize::from(self.has_data) + value.len();
             if self.data_buf.len().saturating_add(extra) > MAX_SSE_EVENT_BYTES {
                 return Err(Error::Protocol(format!(
@@ -493,14 +530,15 @@ impl SseParser {
         Ok(())
     }
 
-    fn flush_event(&mut self, out: &mut Vec<String>) {
+    fn flush_event(&mut self, out: &mut Vec<SseFrame>) {
+        let event = self.event_name.take();
         if !self.has_data {
             return;
         }
         self.has_data = false;
         let data = std::mem::take(&mut self.data_buf);
         if !data.trim().is_empty() {
-            out.push(data);
+            out.push(SseFrame { event, data });
         }
     }
 }
@@ -1081,5 +1119,176 @@ mod tests {
         let msg = err.error.to_string();
         assert!(!msg.contains("url-query-secret-xyz"), "leaked query: {msg}");
         assert!(!msg.contains("sk-header-secret-xyz"), "leaked key: {msg}");
+    }
+
+    #[test]
+    fn openai_responses_endpoint_normalization_and_official_flag() {
+        for (input, expected, official) in [
+            (
+                "https://api.openai.com",
+                "https://api.openai.com/v1/responses",
+                true,
+            ),
+            (
+                "https://api.openai.com/",
+                "https://api.openai.com/v1/responses",
+                true,
+            ),
+            (
+                "https://api.openai.com/v1",
+                "https://api.openai.com/v1/responses",
+                true,
+            ),
+            (
+                "https://api.openai.com/v1/",
+                "https://api.openai.com/v1/responses",
+                true,
+            ),
+            (
+                "https://api.openai.com/v1/responses",
+                "https://api.openai.com/v1/responses",
+                true,
+            ),
+            (
+                "https://proxy.example.com/custom/v1",
+                "https://proxy.example.com/custom/v1/responses",
+                false,
+            ),
+            (
+                "https://proxy.example.com/custom/responses",
+                "https://proxy.example.com/custom/responses",
+                false,
+            ),
+        ] {
+            let p = HttpProvider::new(
+                Protocol::OpenAiResponses,
+                input,
+                Some("sk-k".into()),
+                "gpt-5",
+            )
+            .unwrap();
+            assert_eq!(p.endpoint.as_str(), expected, "input={input}");
+            assert_eq!(p.official, official, "input={input}");
+        }
+    }
+
+    #[tokio::test]
+    async fn openai_responses_end_to_end_sse_and_reasoning_effort_retry() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let captured = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let captured_cl = captured.clone();
+
+        let err_body = r#"{"error":{"message":"invalid reasoning.effort medium; supported: off, low, high, xhigh"}}"#;
+        let bad_effort = format!(
+            "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            err_body.len(),
+            err_body
+        );
+        let sse_body = concat!(
+            "event: response.created\n",
+            "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_1\",\"status\":\"in_progress\"}}\n\n",
+            "event: response.reasoning_summary_text.delta\n",
+            "data: {\"type\":\"response.reasoning_summary_text.delta\",\"item_id\":\"rs_1\",\"delta\":\"Thinking...\"}\n\n",
+            "event: response.output_text.delta\n",
+            "data: {\"item_id\":\"msg_1\",\"delta\":\"Checking file.\"}\n\n",
+            "event: response.output_item.added\n",
+            "data: {\"type\":\"response.output_item.added\",\"item\":{\"id\":\"fc_1\",\"call_id\":\"call_42\",\"type\":\"function_call\",\"name\":\"read_file\",\"arguments\":\"\"}}\n\n",
+            "event: response.function_call_arguments.delta\n",
+            "data: {\"type\":\"response.function_call_arguments.delta\",\"item_id\":\"fc_1\",\"delta\":\"{\\\"path\\\":\\\"README.md\\\"}\"}\n\n",
+            "event: response.completed\n",
+            "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\",\"status\":\"completed\",\"usage\":{\"input_tokens\":100,\"input_tokens_details\":{\"cached_tokens\":40},\"output_tokens\":25}}}\n\n",
+        );
+        let ok_resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            sse_body.len(),
+            sse_body
+        );
+
+        let server = tokio::spawn(async move {
+            for resp in [bad_effort, ok_resp] {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = vec![0u8; 8192];
+                let n = socket.read(&mut buf).await.unwrap_or(0);
+                captured_cl
+                    .lock()
+                    .unwrap()
+                    .push(String::from_utf8_lossy(&buf[..n]).into_owned());
+                let _ = socket.write_all(resp.as_bytes()).await;
+                let _ = socket.shutdown().await;
+            }
+        });
+
+        let mut req = sample_request();
+        req.options.effort = Some(crate::Effort::Medium);
+        req.tools = vec![crate::ToolSpec {
+            name: "read_file".into(),
+            description: "read a file".into(),
+            parameters: serde_json::json!({"type": "object"}),
+        }];
+
+        let provider = HttpProvider::new(
+            Protocol::OpenAiResponses,
+            &format!("http://{addr}"),
+            Some("sk-resp-token".into()),
+            "gpt-5",
+        )
+        .unwrap()
+        .with_retry_base_delay(Duration::from_millis(1));
+        let events: Vec<_> = provider.stream(req).collect().await;
+        server.await.unwrap();
+
+        let requests = captured.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert!(
+            requests[0].starts_with("POST /v1/responses HTTP/1.1\r\n"),
+            "{}",
+            requests[0]
+        );
+        assert!(
+            requests[0]
+                .to_ascii_lowercase()
+                .contains("authorization: bearer sk-resp-token"),
+            "{}",
+            requests[0]
+        );
+        assert!(requests[0].contains("\"strict\":false"), "{}", requests[0]);
+        assert!(
+            requests[0].contains("\"effort\":\"medium\""),
+            "{}",
+            requests[0]
+        );
+        assert!(
+            requests[1].contains("\"effort\":\"high\""),
+            "{}",
+            requests[1]
+        );
+
+        assert!(events.iter().all(Result::is_ok), "{events:?}");
+        assert!(events.iter().any(|e| matches!(
+            e,
+            Ok(Event::ReasoningDelta(r)) if r == "Thinking..."
+        )));
+        assert!(events.iter().any(|e| matches!(
+            e,
+            Ok(Event::TextDelta(t)) if t == "Checking file."
+        )));
+        assert!(events.iter().any(|e| matches!(
+            e,
+            Ok(Event::Usage(u)) if u.input_tokens == 60 && u.cache_read_tokens == 40 && u.output_tokens == 25
+        )));
+        assert!(events.iter().any(|e| matches!(
+            e,
+            Ok(Event::ToolCall(c)) if c.id == "call_42" && c.name == "read_file" && c.arguments["path"] == "README.md" && !c.invalid_arguments
+        )));
+        assert!(events.iter().any(|e| matches!(
+            e,
+            Ok(Event::Done {
+                reason: StopReason::ToolUse,
+                ..
+            })
+        )));
     }
 }
