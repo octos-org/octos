@@ -706,8 +706,27 @@ fn convert_usage(u: &TaskUsage) -> Usage {
 }
 
 fn next_idempotency_key() -> String {
+    use std::collections::hash_map::RandomState;
+    use std::hash::{BuildHasher, Hasher};
+    use std::sync::OnceLock;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    static PREFIX: OnceLock<String> = OnceLock::new();
     static NEXT: AtomicU64 = AtomicU64::new(1);
-    format!("octos-{}", NEXT.fetch_add(1, Ordering::Relaxed))
+
+    let prefix = PREFIX.get_or_init(|| {
+        let pid = std::process::id();
+        let boot_ns = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let mut hasher = RandomState::new().build_hasher();
+        hasher.write_u32(pid);
+        hasher.write_u128(boot_ns);
+        let nonce = hasher.finish();
+        format!("octos-{pid}-{boot_ns:x}-{nonce:016x}")
+    });
+    format!("{prefix}-{}", NEXT.fetch_add(1, Ordering::Relaxed))
 }
 
 /// A server-side context as the caller holds it: the context the last reply
@@ -3040,5 +3059,28 @@ mod tests {
             .unwrap_err();
         assert!(matches!(err, Error::Http { status: 429, .. }), "{err:?}");
         assert_eq!(retry_after, Some(Duration::from_millis(2500)));
+    }
+
+    #[test]
+    fn idempotency_keys_include_process_unique_prefix_and_increment() {
+        let k1 = next_idempotency_key();
+        let k2 = next_idempotency_key();
+        assert_ne!(k1, k2);
+        let pid_prefix = format!("octos-{}-", std::process::id());
+        assert!(
+            k1.starts_with(&pid_prefix),
+            "expected PID-scoped prefix {pid_prefix}, got {k1}"
+        );
+        let parts1: Vec<&str> = k1.split('-').collect();
+        let parts2: Vec<&str> = k2.split('-').collect();
+        // Format: octos-<pid>-<boot_hex>-<rand16>-<seq> (never bare octos-1).
+        assert_eq!(parts1.len(), 5, "{k1}");
+        assert_eq!(parts1[..4], parts2[..4]);
+        let seq1: u64 = parts1[4].parse().unwrap();
+        let seq2: u64 = parts2[4].parse().unwrap();
+        assert!(
+            seq2 > seq1,
+            "expected strictly increasing seq: {k1} -> {k2}"
+        );
     }
 }
