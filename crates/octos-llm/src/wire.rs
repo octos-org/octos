@@ -68,7 +68,7 @@ fn is_kimi_thinking_model(leaf: &str) -> bool {
 
 fn parse_claude_version(model: &str) -> Option<(&'static str, u32, u32)> {
     let leaf = model_leaf(model);
-    let rest = leaf.strip_prefix("claude-")?;
+    let rest = leaf.strip_prefix("claude-")?.split('@').next()?;
     let mut parts = rest.split(['-', '.']);
     let family = match parts.next()? {
         "fable" => return Some(("fable", 0, 0)),
@@ -174,7 +174,7 @@ pub(crate) fn request(protocol: Protocol, model: &str, input: &Request, official
             body
         }
         Protocol::OpenAiResponses => openai_responses_request(model, input, max, official),
-        Protocol::Anthropic => {
+        Protocol::Anthropic | Protocol::VertexAnthropic => {
             let mut messages: Vec<Value> = Vec::new();
             for m in &input.messages {
                 let content: Vec<_> = m.blocks.iter().filter_map(anthropic_block).collect();
@@ -255,9 +255,15 @@ pub(crate) fn request(protocol: Protocol, model: &str, input: &Request, official
                     "name":t.name,"description":t.description,"input_schema":t.parameters
                 })).collect::<Vec<_>>());
             }
+            if protocol == Protocol::VertexAnthropic
+                && let Some(obj) = body.as_object_mut()
+            {
+                obj.remove("model");
+                obj.insert("anthropic_version".into(), json!("vertex-2023-10-16"));
+            }
             body
         }
-        Protocol::Gemini => {
+        Protocol::Gemini | Protocol::VertexGemini => {
             let leaf = model_leaf(model);
             let is_gemini_3 = leaf.starts_with("gemini-3");
             let current_turn_start = input.messages.iter().rposition(|m| {
@@ -308,14 +314,163 @@ pub(crate) fn request(protocol: Protocol, model: &str, input: &Request, official
                 body["systemInstruction"] = json!({"parts":[{"text":input.system}]});
             }
             if !input.tools.is_empty() {
-                body["tools"] = json!([{"functionDeclarations":input.tools.iter().map(|t| json!({
-                    "name":t.name,"description":t.description,"parametersJsonSchema":t.parameters
-                })).collect::<Vec<_>>()}]);
+                let decls: Vec<Value> = if protocol == Protocol::VertexGemini {
+                    input
+                        .tools
+                        .iter()
+                        .map(|t| {
+                            json!({
+                                "name": t.name,
+                                "description": t.description,
+                                "parameters": sanitize_vertex_gemini_schema(&t.parameters),
+                            })
+                        })
+                        .collect()
+                } else {
+                    input
+                        .tools
+                        .iter()
+                        .map(|t| {
+                            json!({
+                                "name": t.name,
+                                "description": t.description,
+                                "parametersJsonSchema": t.parameters,
+                            })
+                        })
+                        .collect()
+                };
+                body["tools"] = json!([{ "functionDeclarations": decls }]);
             }
             body
         }
         Protocol::Oasp => crate::oasp::build_submit_params(model, input),
     }
+}
+
+const MAX_SCHEMA_DEPTH: usize = 64;
+
+/// Project a JSON Schema onto the OpenAPI 3.0 subset accepted by Vertex AI v1
+/// `FunctionDeclaration.parameters`.
+fn sanitize_vertex_gemini_schema(schema: &Value) -> Value {
+    let mut out = schema.clone();
+    sanitize_vertex_gemini_schema_in_place(&mut out, 0);
+    out
+}
+
+fn sanitize_vertex_gemini_schema_in_place(value: &mut Value, depth: usize) {
+    if depth > MAX_SCHEMA_DEPTH {
+        return;
+    }
+    let Some(obj) = value.as_object_mut() else {
+        return;
+    };
+
+    if let Some(types) = obj.get("type").and_then(Value::as_array) {
+        let mut saw_null = false;
+        let mut non_null: Vec<String> = Vec::new();
+        for item in types {
+            if let Some(t) = item.as_str() {
+                if t.eq_ignore_ascii_case("null") {
+                    saw_null = true;
+                } else {
+                    non_null.push(t.to_owned());
+                }
+            }
+        }
+        if saw_null {
+            obj.insert("nullable".into(), json!(true));
+        }
+        match non_null.len() {
+            0 => {
+                obj.remove("type");
+            }
+            1 => {
+                obj.insert("type".into(), json!(non_null[0]));
+            }
+            _ => {
+                obj.remove("type");
+                if !obj.contains_key("anyOf") {
+                    let branches: Vec<Value> =
+                        non_null.into_iter().map(|t| json!({ "type": t })).collect();
+                    obj.insert("anyOf".into(), Value::Array(branches));
+                }
+            }
+        }
+    }
+
+    let mut any_of_null = false;
+    let mut unwrap_sole_branch = None;
+    let mut remove_any_of = false;
+    if let Some(branches) = obj.get_mut("anyOf").and_then(Value::as_array_mut) {
+        branches.retain(|branch| {
+            let is_null = branch.as_object().is_some_and(|b| {
+                b.get("type").and_then(Value::as_str) == Some("null")
+                    && b.keys().all(|k| k == "type")
+            });
+            if is_null {
+                any_of_null = true;
+            }
+            !is_null
+        });
+        for branch in branches.iter_mut() {
+            sanitize_vertex_gemini_schema_in_place(branch, depth + 1);
+        }
+        if any_of_null && branches.len() == 1 {
+            if let Some(Value::Object(sole)) = branches.pop() {
+                unwrap_sole_branch = Some(sole);
+                remove_any_of = true;
+            }
+        } else if branches.is_empty() {
+            remove_any_of = true;
+        }
+    }
+    if any_of_null {
+        obj.insert("nullable".into(), json!(true));
+    }
+    if remove_any_of {
+        obj.remove("anyOf");
+    }
+    if let Some(sole) = unwrap_sole_branch {
+        for (k, v) in sole {
+            obj.entry(k).or_insert(v);
+        }
+    }
+
+    // Property names belong to the tool, not to JSON Schema; preserve them verbatim
+    // and sanitize each property's schema value.
+    if let Some(properties) = obj.get_mut("properties").and_then(Value::as_object_mut) {
+        for prop_schema in properties.values_mut() {
+            sanitize_vertex_gemini_schema_in_place(prop_schema, depth + 1);
+        }
+    }
+    if let Some(items) = obj.get_mut("items") {
+        sanitize_vertex_gemini_schema_in_place(items, depth + 1);
+    }
+
+    if obj
+        .get("enum")
+        .and_then(Value::as_array)
+        .is_some_and(|values| values.iter().any(|v| !v.is_string()))
+    {
+        obj.remove("enum");
+    }
+
+    obj.retain(|key, _| {
+        matches!(
+            key.as_str(),
+            "type"
+                | "nullable"
+                | "required"
+                | "format"
+                | "description"
+                | "properties"
+                | "items"
+                | "enum"
+                | "anyOf"
+                | "minimum"
+                | "maximum"
+        )
+    });
 }
 
 fn role(role: Role) -> &'static str {
@@ -839,8 +994,8 @@ impl Decoder {
         match protocol {
             Protocol::OpenAi => self.openai(value, &mut events),
             Protocol::OpenAiResponses => self.openai_responses(value, sse_event, &mut events)?,
-            Protocol::Anthropic => self.anthropic(value, &mut events),
-            Protocol::Gemini => self.gemini(value, &mut events),
+            Protocol::Anthropic | Protocol::VertexAnthropic => self.anthropic(value, &mut events),
+            Protocol::Gemini | Protocol::VertexGemini => self.gemini(value, &mut events),
             Protocol::Oasp => return Err(Error::Protocol("use oasp::OaspDecoder for OASP".into())),
         }
         Ok(events)
@@ -2606,5 +2761,173 @@ mod tests {
             .unwrap_err();
         assert!(matches!(flat_rate_limit, Error::Http { status: 429, .. }));
         assert!(flat_rate_limit.is_retryable());
+    }
+
+    #[test]
+    fn vertex_gemini_sanitizes_tool_schemas_into_openapi_parameters() {
+        let req = Request {
+            system: "sys".into(),
+            messages: vec![Message::text(Role::User, "hi")],
+            tools: vec![crate::ToolSpec {
+                name: "search".into(),
+                description: "search files".into(),
+                parameters: json!({
+                    "$schema": "https://json-schema.org/draft/2020-12/schema",
+                    "$id": "urn:search",
+                    "type": "object",
+                    "additionalProperties": false,
+                    "x-octos-internal": true,
+                    "properties": {
+                        "query": {
+                            "type": ["string", "null"],
+                            "description": "search query",
+                            "exclusiveMinimum": 1
+                        },
+                        "mode": {
+                            "anyOf": [
+                                {"type": "string", "enum": ["fast", "deep"]},
+                                {"type": "null"}
+                            ],
+                            "description": "search mode"
+                        },
+                        "tags": {
+                            "type": "array",
+                            "items": {
+                                "type": "string",
+                                "additionalProperties": false
+                            }
+                        },
+                        "bad_enum": {
+                            "type": "integer",
+                            "enum": [1, 2, 3],
+                            "minimum": 1
+                        },
+                        "additionalProperties": {
+                            "type": "boolean",
+                            "description": "a literal tool parameter named additionalProperties"
+                        }
+                    },
+                    "required": ["query"]
+                }),
+            }],
+            options: crate::Options {
+                max_output_tokens: 1024,
+                ..crate::Options::default()
+            },
+            context_id: None,
+        };
+
+        let body = request(Protocol::VertexGemini, "gemini-2.5-pro", &req, true);
+        let decl = &body["tools"][0]["functionDeclarations"][0];
+        assert!(decl.get("parametersJsonSchema").is_none());
+        let params = &decl["parameters"];
+        assert!(params.get("$schema").is_none());
+        assert!(params.get("$id").is_none());
+        assert!(params.get("additionalProperties").is_none());
+        assert!(params.get("x-octos-internal").is_none());
+        assert_eq!(params["type"], "object");
+        assert_eq!(params["required"], json!(["query"]));
+
+        // Array type ["string", "null"] -> type: "string", nullable: true; unsupported keywords stripped.
+        assert_eq!(params["properties"]["query"]["type"], "string");
+        assert_eq!(params["properties"]["query"]["nullable"], true);
+        assert!(
+            params["properties"]["query"]
+                .get("exclusiveMinimum")
+                .is_none()
+        );
+
+        // anyOf with null branch simplifies to scalar + nullable: true.
+        assert_eq!(params["properties"]["mode"]["type"], "string");
+        assert_eq!(params["properties"]["mode"]["nullable"], true);
+        assert_eq!(
+            params["properties"]["mode"]["enum"],
+            json!(["fast", "deep"])
+        );
+        assert!(params["properties"]["mode"].get("anyOf").is_none());
+
+        // Nested array items sanitized.
+        assert_eq!(params["properties"]["tags"]["items"]["type"], "string");
+        assert!(
+            params["properties"]["tags"]["items"]
+                .get("additionalProperties")
+                .is_none()
+        );
+
+        // Non-string enum stripped, numeric minimum preserved.
+        assert!(params["properties"]["bad_enum"].get("enum").is_none());
+        assert_eq!(params["properties"]["bad_enum"]["minimum"], 1);
+
+        // Property literally named `additionalProperties` is preserved verbatim.
+        assert_eq!(
+            params["properties"]["additionalProperties"]["type"],
+            "boolean"
+        );
+
+        // VertexGemini reuses Gemini SSE decoder.
+        let mut decoder = Decoder::default();
+        let events = decoder
+            .push(
+                Protocol::VertexGemini,
+                &json!({"candidates":[{"content":{"parts":[{"text":"hello vertex"}]},"finishReason":"STOP"}]}),
+            )
+            .unwrap();
+        assert!(matches!(&events[0], Event::TextDelta(t) if t == "hello vertex"));
+        let done = decoder.finish().unwrap();
+        assert!(matches!(
+            &done[0],
+            Event::Done {
+                reason: StopReason::EndTurn,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn vertex_anthropic_inserts_version_omits_model_and_parses_at_suffix() {
+        let req = Request {
+            system: "sys".into(),
+            messages: vec![Message::text(Role::User, "hello")],
+            tools: Vec::new(),
+            options: crate::Options {
+                max_output_tokens: 4096,
+                temperature: Some(0.5),
+                effort: Some(Effort::High),
+                ..crate::Options::default()
+            },
+            context_id: None,
+        };
+
+        let body = request(
+            Protocol::VertexAnthropic,
+            "claude-opus-4-6@20260205",
+            &req,
+            true,
+        );
+        assert!(body.get("model").is_none());
+        assert_eq!(body["anthropic_version"], "vertex-2023-10-16");
+        assert_eq!(body["stream"], true);
+        assert_eq!(body["thinking"], json!({"type": "adaptive"}));
+        assert_eq!(body["output_config"], json!({"effort": "high"}));
+        assert!(body.get("temperature").is_none());
+
+        // VertexAnthropic reuses Anthropic SSE decoder.
+        let mut decoder = Decoder::default();
+        for frame in [
+            json!({"type":"message_start","message":{"usage":{"input_tokens":10}}}),
+            json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}),
+            json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"hi claude"}}),
+            json!({"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":5}}),
+        ] {
+            decoder.push(Protocol::VertexAnthropic, &frame).unwrap();
+        }
+        let done = decoder.finish().unwrap();
+        assert!(matches!(
+            &done[0],
+            Event::Done {
+                reason: StopReason::EndTurn,
+                blocks
+            } if matches!(&blocks[0], Block::Text { text } if text == "hi claude")
+        ));
     }
 }

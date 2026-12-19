@@ -61,6 +61,7 @@ url = "2"
 
 # Storage & crypto
 rusqlite = { version = "0.40.1", features = ["bundled", "fallible_uint"] }
+jsonwebtoken = { version = "10.3", default-features = false, features = ["rust_crypto", "use_pem"] }
 sha2 = "0.10"
 subtle = "2"
 rand = "0.8"
