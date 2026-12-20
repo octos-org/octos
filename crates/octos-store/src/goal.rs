@@ -199,7 +199,7 @@ impl Store {
     pub fn get_goal(&self, goal_id: &str) -> Result<Option<GoalRecord>> {
         let sql = format!("SELECT {COLS} FROM goals WHERE id = ?1");
         Ok(self
-            .lock_conn()
+            .read_conn()
             .query_row(&sql, params![goal_id], row_to_goal)
             .optional()?)
     }
@@ -225,7 +225,7 @@ impl Store {
             format!(" WHERE {}", clauses.join(" AND "))
         };
         let sql = format!("SELECT {COLS} FROM goals{cond} ORDER BY updated_at_ms DESC");
-        let conn = self.lock_conn();
+        let conn = self.read_conn();
         let mut stmt = conn.prepare(&sql)?;
         let rows = stmt.query_map(rusqlite::params_from_iter(vals.iter()), row_to_goal)?;
         rows.collect::<rusqlite::Result<Vec<_>>>()
@@ -240,7 +240,7 @@ impl Store {
                AND (interval_secs IS NOT NULL OR cron_expr IS NOT NULL)
              ORDER BY COALESCE(last_run_at_ms, 0) ASC, created_at_ms ASC"
         );
-        let conn = self.lock_conn();
+        let conn = self.read_conn();
         let mut stmt = conn.prepare(&sql)?;
         let rows = stmt.query_map([], |row| {
             Ok((row_to_goal(row)?, row.get::<_, Option<i64>>(15)?))

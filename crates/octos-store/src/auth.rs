@@ -107,7 +107,7 @@ impl Store {
     }
 
     pub fn get_user(&self, id: &str) -> Result<Option<UserRecord>> {
-        let conn = self.lock_conn();
+        let conn = self.read_conn();
         let user = conn
             .query_row(
                 "SELECT id, email, name, role, created_at_ms, last_login_at_ms
@@ -123,7 +123,7 @@ impl Store {
         let Ok(email) = normalize_email(email) else {
             return Ok(None);
         };
-        let conn = self.lock_conn();
+        let conn = self.read_conn();
         let user = conn
             .query_row(
                 "SELECT id, email, name, role, created_at_ms, last_login_at_ms
@@ -136,7 +136,7 @@ impl Store {
     }
 
     pub fn list_users(&self) -> Result<Vec<UserRecord>> {
-        let conn = self.lock_conn();
+        let conn = self.read_conn();
         let mut stmt = conn.prepare(
             "SELECT id, email, name, role, created_at_ms, last_login_at_ms
              FROM users ORDER BY created_at_ms ASC",
@@ -213,9 +213,9 @@ impl Store {
         }
         let hash = sha256_hex(token.trim());
         let now = now_ms();
-        let conn = self.lock_conn();
-        let row = conn
-            .query_row(
+        let row = {
+            let conn = self.read_conn();
+            conn.query_row(
                 "SELECT user_id, role, is_admin_token, created_at_ms, expires_at_ms
                  FROM auth_sessions WHERE token_hash = ?1",
                 params![hash],
@@ -233,14 +233,15 @@ impl Store {
                     ))
                 },
             )
-            .optional()?;
+            .optional()?
+        };
         let Some((user_id, role_str, is_admin_token, created_ms, expires_ms)) = row else {
             return Ok(None);
         };
         if expires_ms <= now {
-            let _ = conn.execute(
-                "DELETE FROM auth_sessions WHERE token_hash = ?1",
-                params![hash],
+            let _ = self.lock_conn().execute(
+                "DELETE FROM auth_sessions WHERE token_hash = ?1 AND expires_at_ms <= ?2",
+                params![hash, now],
             );
             return Ok(None);
         }
@@ -321,7 +322,7 @@ impl Store {
     // -----------------------------------------------------------------------
 
     pub fn has_admin_token(&self) -> Result<bool> {
-        let conn = self.lock_conn();
+        let conn = self.read_conn();
         let val: Option<String> = conn
             .query_row(
                 "SELECT value FROM kv_meta WHERE key = ?1",
@@ -353,7 +354,7 @@ impl Store {
         if candidate.trim().is_empty() {
             return Ok(false);
         }
-        let conn = self.lock_conn();
+        let conn = self.read_conn();
         let stored: Option<String> = conn
             .query_row(
                 "SELECT value FROM kv_meta WHERE key = ?1",

@@ -8,29 +8,37 @@
 
 pub mod auth;
 pub mod config;
+pub mod crypto;
 pub mod goal;
 pub mod session;
 pub mod team;
 
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use base64::Engine as _;
 use chrono::{DateTime, Utc};
 use eyre::{Result, WrapErr};
 use rand::RngCore;
-use rusqlite::Connection;
+use rusqlite::{Connection, OpenFlags};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 
 pub use auth::{AuthSessionRecord, StoreError};
 pub use config::LlmRouteSecret;
+pub use crypto::MasterKey;
 pub use goal::{DEFAULT_GOAL_MAX_TURNS, GoalPatch, cron_is_due, validate_cron_expr};
 pub use team::{EffectiveGrant, TeamActor, TeamError};
+
+const READ_POOL_SIZE: usize = 4;
 
 /// Single unified persistence handle backed by SQLite (WAL) + JSONL session transcripts.
 pub struct Store {
     conn: Mutex<Connection>,
+    read_pool: Vec<Mutex<Connection>>,
+    read_idx: AtomicUsize,
+    master_key: crypto::MasterKey,
     data_dir: PathBuf,
 }
 
@@ -42,6 +50,8 @@ impl Store {
         ensure_private_dir(&data_dir.join("sessions"))?;
         ensure_private_dir(&data_dir.join("uploads"))?;
         ensure_private_dir(&data_dir.join("team-workspaces"))?;
+
+        let master_key = crypto::MasterKey::load_or_create(&data_dir)?;
 
         let db_path = data_dir.join("octos.db");
         let conn = Connection::open(&db_path)
@@ -60,8 +70,27 @@ impl Store {
         set_private_file_mode(&data_dir.join("octos.db-wal"));
         set_private_file_mode(&data_dir.join("octos.db-shm"));
 
+        let read_flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        let mut read_pool = Vec::with_capacity(READ_POOL_SIZE);
+        for _ in 0..READ_POOL_SIZE {
+            let rconn = Connection::open_with_flags(&db_path, read_flags).with_context(|| {
+                format!(
+                    "failed to open read-only sqlite connection at {}",
+                    db_path.display()
+                )
+            })?;
+            rconn.execute_batch(
+                "PRAGMA busy_timeout = 5000;
+                 PRAGMA query_only = ON;",
+            )?;
+            read_pool.push(Mutex::new(rconn));
+        }
+
         Ok(Self {
             conn: Mutex::new(conn),
+            read_pool,
+            read_idx: AtomicUsize::new(0),
+            master_key,
             data_dir,
         })
     }
@@ -84,6 +113,13 @@ impl Store {
 
     pub(crate) fn lock_conn(&self) -> std::sync::MutexGuard<'_, Connection> {
         self.conn
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    pub(crate) fn read_conn(&self) -> std::sync::MutexGuard<'_, Connection> {
+        let idx = self.read_idx.fetch_add(1, Ordering::Relaxed) % self.read_pool.len();
+        self.read_pool[idx]
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
@@ -765,6 +801,261 @@ mod tests {
         assert!(
             !forbidden_dir.exists(),
             "non-owner create_team_workspace must not create directories on disk"
+        );
+    }
+
+    #[test]
+    fn secrets_encrypted_at_rest_with_legacy_upgrade_and_tamper_detection() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let key_path = dir.path().join("master.key");
+            assert!(key_path.is_file(), "master.key should be created");
+            let mode = std::fs::metadata(&key_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "master.key should have 0600 permissions");
+        }
+
+        let secret_key = "sk-live-secret-api-key-99887766";
+        let route = store
+            .upsert_llm_route(
+                None,
+                "default",
+                "openai",
+                "Primary OpenAI",
+                "https://api.openai.com/v1",
+                Some(secret_key),
+                &["gpt-5".into()],
+                true,
+            )
+            .unwrap();
+        assert!(route.has_api_key);
+        assert_eq!(route.api_key_masked.as_deref(), Some("sk-l…7766"));
+
+        let bearer_token = "Bearer super-secret-mcp-token-445566";
+        let mut headers = std::collections::BTreeMap::new();
+        headers.insert("Authorization".to_string(), bearer_token.to_string());
+        let mcp = store
+            .create_mcp_connector(
+                "default",
+                "private-mcp",
+                &McpTransport::Http {
+                    url: "https://mcp.internal.example/rpc".into(),
+                    headers,
+                },
+                true,
+            )
+            .unwrap();
+
+        // Inspect raw SQLite rows directly on disk to confirm ciphertext storage.
+        let raw_db = Connection::open(dir.path().join("octos.db")).unwrap();
+        let stored_api_key: String = raw_db
+            .query_row(
+                "SELECT api_key FROM llm_routes WHERE id = ?1",
+                rusqlite::params![route.id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(
+            stored_api_key.starts_with(crypto::CIPHERTEXT_PREFIX),
+            "llm_routes.api_key must be encrypted on disk"
+        );
+        assert!(!stored_api_key.contains(secret_key));
+        assert!(!stored_api_key.contains("99887766"));
+
+        let stored_transport: String = raw_db
+            .query_row(
+                "SELECT transport_json FROM mcp_connectors WHERE id = ?1",
+                rusqlite::params![mcp.id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(
+            stored_transport.starts_with(crypto::CIPHERTEXT_PREFIX),
+            "mcp_connectors.transport_json must be encrypted on disk"
+        );
+        assert!(!stored_transport.contains(bearer_token));
+        assert!(!stored_transport.contains("445566"));
+
+        // Store APIs return decrypted secrets and proper masked display.
+        let loaded_route = store.get_llm_route(&route.id).unwrap().unwrap();
+        assert_eq!(loaded_route.api_key.as_deref(), Some(secret_key));
+        assert!(loaded_route.config.has_api_key);
+        assert_eq!(
+            loaded_route.config.api_key_masked.as_deref(),
+            Some("sk-l…7766")
+        );
+
+        let loaded_mcp = store.get_mcp_connector(&mcp.id).unwrap().unwrap();
+        match &loaded_mcp.transport {
+            McpTransport::Http { url, headers } => {
+                assert_eq!(url, "https://mcp.internal.example/rpc");
+                assert_eq!(
+                    headers.get("Authorization").map(String::as_str),
+                    Some(bearer_token)
+                );
+            }
+            other => panic!("unexpected transport: {other:?}"),
+        }
+
+        // Updating MCP connector keeps transport_json encrypted on disk.
+        let mut updated_headers = std::collections::BTreeMap::new();
+        updated_headers.insert("Authorization".into(), "Bearer rotated-token-7788".into());
+        store
+            .update_mcp_connector_for_profile(
+                &mcp.id,
+                "default",
+                None,
+                Some(&McpTransport::Http {
+                    url: "https://mcp.internal.example/v2".into(),
+                    headers: updated_headers,
+                }),
+                None,
+            )
+            .unwrap();
+        let stored_updated: String = raw_db
+            .query_row(
+                "SELECT transport_json FROM mcp_connectors WHERE id = ?1",
+                rusqlite::params![mcp.id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(stored_updated.starts_with(crypto::CIPHERTEXT_PREFIX));
+        assert!(!stored_updated.contains("rotated-token-7788"));
+
+        // Legacy unencrypted rows still read cleanly and upgrade on next write.
+        let now = now_ms();
+        raw_db
+            .execute(
+                "INSERT INTO llm_routes (id, profile_id, provider, label, base_url, api_key, models_json, is_default, updated_at_ms)
+                 VALUES ('llm_legacy', 'default', 'openai', 'Legacy', 'https://legacy.example/v1', 'sk-legacy-plain-1234', '[\"gpt-5\"]', 0, ?1)",
+                rusqlite::params![now],
+            )
+            .unwrap();
+        raw_db
+            .execute(
+                "INSERT INTO mcp_connectors (id, profile_id, name, transport_json, enabled, created_at_ms, updated_at_ms)
+                 VALUES ('mcp_legacy', 'default', 'legacy-mcp', '{\"type\":\"http\",\"url\":\"https://legacy.mcp\",\"headers\":{\"X-Key\":\"legacy-tok\"}}', 1, ?1, ?1)",
+                rusqlite::params![now],
+            )
+            .unwrap();
+
+        let legacy_route = store.get_llm_route("llm_legacy").unwrap().unwrap();
+        assert_eq!(
+            legacy_route.api_key.as_deref(),
+            Some("sk-legacy-plain-1234")
+        );
+        let legacy_mcp = store.get_mcp_connector("mcp_legacy").unwrap().unwrap();
+        match legacy_mcp.transport {
+            McpTransport::Http { url, headers } => {
+                assert_eq!(url, "https://legacy.mcp");
+                assert_eq!(headers.get("X-Key").map(String::as_str), Some("legacy-tok"));
+            }
+            other => panic!("unexpected legacy transport: {other:?}"),
+        }
+
+        // Upgrading legacy MCP row encrypts it on write.
+        store
+            .update_mcp_connector("mcp_legacy", Some("legacy-mcp-v2"), None, None)
+            .unwrap();
+        let upgraded_mcp: String = raw_db
+            .query_row(
+                "SELECT transport_json FROM mcp_connectors WHERE id = 'mcp_legacy'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(upgraded_mcp.starts_with(crypto::CIPHERTEXT_PREFIX));
+        assert!(!upgraded_mcp.contains("legacy-tok"));
+
+        // Re-opening store with the persisted master.key decrypts cleanly.
+        drop(store);
+        let reopened = Store::open(dir.path()).unwrap();
+        assert_eq!(
+            reopened
+                .get_llm_route(&route.id)
+                .unwrap()
+                .unwrap()
+                .api_key
+                .as_deref(),
+            Some(secret_key)
+        );
+
+        // Tampering with encrypted rows propagates an error cleanly.
+        raw_db
+            .execute(
+                "UPDATE llm_routes SET api_key = 'enc:v1:AAAAAAAAAAAAAAAAAAAAAA==' WHERE id = ?1",
+                rusqlite::params![route.id],
+            )
+            .unwrap();
+        assert!(reopened.get_llm_route(&route.id).is_err());
+        assert!(reopened.list_llm_routes("default").is_err());
+
+        raw_db
+            .execute(
+                "UPDATE mcp_connectors SET transport_json = 'enc:v1:AAAAAAAAAAAAAAAAAAAAAA==' WHERE id = ?1",
+                rusqlite::params![mcp.id],
+            )
+            .unwrap();
+        assert!(reopened.get_mcp_connector(&mcp.id).is_err());
+        assert!(reopened.list_mcp_connectors("default").is_err());
+    }
+
+    #[test]
+    fn wal_reads_do_not_block_while_write_lock_is_held() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = std::sync::Arc::new(Store::open(dir.path()).unwrap());
+
+        store
+            .upsert_profile("p1", "Profile One", Some("/tmp"))
+            .unwrap();
+        let (sess, _) = store
+            .open_or_create_session(None, "u1", "p1", "/tmp", None, Some("WAL Concurrency"))
+            .unwrap();
+
+        // Hold the write connection mutex with an active uncommitted IMMEDIATE transaction.
+        let mut write_guard = store.lock_conn();
+        let write_tx = write_guard
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .unwrap();
+        write_tx
+            .execute(
+                "UPDATE profiles SET name = 'Profile Updated' WHERE id = 'p1'",
+                [],
+            )
+            .unwrap();
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let reader_store = std::sync::Arc::clone(&store);
+        let sid = sess.session_id.clone();
+
+        let reader = std::thread::spawn(move || {
+            for _ in 0..8 {
+                let sessions = reader_store
+                    .list_sessions(Some("u1"), None, None, 10, 0)
+                    .unwrap();
+                assert_eq!(sessions.len(), 1);
+                assert_eq!(sessions[0].session_id, sid);
+
+                let profile = reader_store.get_profile("p1").unwrap().unwrap();
+                assert_eq!(profile.name, "Profile One");
+            }
+            tx.send(()).unwrap();
+        });
+
+        rx.recv_timeout(std::time::Duration::from_secs(5))
+            .expect("WAL reads blocked while write connection lock was held");
+
+        write_tx.commit().unwrap();
+        drop(write_guard);
+        reader.join().unwrap();
+
+        // After commit, subsequent read sees the committed write immediately.
+        assert_eq!(
+            store.get_profile("p1").unwrap().unwrap().name,
+            "Profile Updated"
         );
     }
 }

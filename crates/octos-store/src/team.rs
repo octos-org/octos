@@ -107,7 +107,7 @@ fn invitation_status(
 
 impl Store {
     pub fn get_team_owner(&self) -> Result<Option<String>, TeamError> {
-        let conn = self.lock_conn();
+        let conn = self.read_conn();
         conn.query_row(
             "SELECT owner_user_id FROM team_state WHERE singleton = 1",
             [],
@@ -203,7 +203,7 @@ impl Store {
         &self,
         workspace_id: &str,
     ) -> Result<Option<(String, String, PathBuf, i64)>, TeamError> {
-        let conn = self.lock_conn();
+        let conn = self.read_conn();
         conn.query_row(
             "SELECT workspace_id, label, root, created_at_ms FROM team_workspaces WHERE workspace_id = ?1",
             params![workspace_id],
@@ -221,7 +221,7 @@ impl Store {
         actor: TeamActor<'_>,
         workspace_id: &str,
     ) -> Result<Option<EffectiveGrant>, TeamError> {
-        let conn = self.lock_conn();
+        let conn = self.read_conn();
         let owner: Option<String> = conn
             .query_row(
                 "SELECT owner_user_id FROM team_state WHERE singleton = 1",
@@ -287,7 +287,7 @@ impl Store {
         &self,
         actor: TeamActor<'_>,
     ) -> Result<Vec<TeamWorkspaceSummary>, TeamError> {
-        let conn = self.lock_conn();
+        let conn = self.read_conn();
         let owner: Option<String> = conn
             .query_row(
                 "SELECT owner_user_id FROM team_state WHERE singleton = 1",
@@ -351,7 +351,7 @@ impl Store {
 
     pub fn get_team_roster(&self, actor_user_id: &str) -> Result<TeamRosterResult, TeamError> {
         let now = now_ms();
-        let conn = self.lock_conn();
+        let conn = self.read_conn();
         let owner: Option<String> = conn
             .query_row(
                 "SELECT owner_user_id FROM team_state WHERE singleton = 1",
@@ -543,7 +543,7 @@ impl Store {
     ) -> Result<TeamInvitationPreviewResult, TeamError> {
         let hash = sha256_hex(token.trim());
         let now = now_ms();
-        let conn = self.lock_conn();
+        let conn = self.read_conn();
         let row = conn
             .query_row(
                 "SELECT i.invitation_id, i.email, i.workspace_id, w.label, i.seat, i.expires_at_ms, i.accepted_at_ms, i.revoked_at_ms
@@ -926,7 +926,7 @@ impl Store {
     }
 
     pub fn is_team_member(&self, user_id: &str) -> Result<bool, TeamError> {
-        let conn = self.lock_conn();
+        let conn = self.read_conn();
         let exists: Option<i64> = conn
             .query_row(
                 "SELECT 1 FROM team_members WHERE user_id = ?1",

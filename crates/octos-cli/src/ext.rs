@@ -1,6 +1,7 @@
 //! Official on-demand extension manager (`octos ext`) and local skill manager (`octos skill`).
 
 use std::collections::BTreeMap;
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 use clap::Subcommand;
@@ -16,6 +17,7 @@ pub struct OfficialExtension {
     pub package: &'static str,
     pub binary: &'static str,
     pub repo: &'static str,
+    pub rev: &'static str,
     pub description: &'static str,
     pub mcp_args: &'static [&'static str],
     pub register_mcp: bool,
@@ -28,6 +30,7 @@ pub const OFFICIAL_EXTENSIONS: &[OfficialExtension] = &[
         package: "octos-web-tools",
         binary: "octos-web-tools",
         repo: "https://github.com/octos-org/octos-web-tools",
+        rev: "7703be791d07f208a5629b8414370836aceb571f",
         description: "Browser automation, web fetch & web search (MCP)",
         mcp_args: &[],
         register_mcp: true,
@@ -38,6 +41,7 @@ pub const OFFICIAL_EXTENSIONS: &[OfficialExtension] = &[
         package: "octos-office",
         binary: "octos-office",
         repo: "https://github.com/octos-org/octos-office",
+        rev: "93f292d59cfdebd2d0610486c2181b146f007c5f",
         description: "DOCX / XLSX / PPTX creation, extraction & OOXML tools (CLI + MCP)",
         mcp_args: &["mcp"],
         register_mcp: true,
@@ -48,6 +52,7 @@ pub const OFFICIAL_EXTENSIONS: &[OfficialExtension] = &[
         package: "octos-voice",
         binary: "octos-voice",
         repo: "https://github.com/octos-org/octos-voice",
+        rev: "f01ead1dee9398371ca6b7132a94cc9152337891",
         description: "OpenAI-compatible & local TTS / STT voice server (MCP)",
         mcp_args: &[],
         register_mcp: true,
@@ -58,6 +63,7 @@ pub const OFFICIAL_EXTENSIONS: &[OfficialExtension] = &[
         package: "octos-channels",
         binary: "octos-channels",
         repo: "https://github.com/octos-org/octos-channels",
+        rev: "e096d03db658901b63769a30b1031f973a0d3688",
         description: "Standalone IM bridge (Telegram, Discord, Feishu, WeCom, Matrix) over OUP",
         mcp_args: &[],
         register_mcp: false,
@@ -74,6 +80,9 @@ pub enum ExtCommands {
         /// Extension names (web-tools, office, voice, channels).
         #[arg(required = true)]
         names: Vec<String>,
+        /// Override the pinned git revision (commit SHA, tag, or branch) for a single extension.
+        #[arg(long)]
+        rev: Option<String>,
     },
     /// Remove one or more extensions (removes binary, unregisters MCP, removes SKILL.md).
     Remove {
@@ -130,6 +139,45 @@ fn valid_ext_names() -> String {
         .join(", ")
 }
 
+fn validate_git_rev(rev: &str) -> Result<()> {
+    if rev.is_empty() {
+        bail!("git revision must not be empty");
+    }
+    if rev.len() > 128 {
+        bail!("git revision exceeds maximum length of 128 characters");
+    }
+    if rev.starts_with('-') {
+        bail!("git revision must not start with `-`");
+    }
+    if !rev
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'/' | b'-'))
+    {
+        bail!(
+            "git revision `{rev}` contains invalid characters (allowed: ASCII alphanumeric, `.`, `_`, `/`, `-`)"
+        );
+    }
+    Ok(())
+}
+
+fn build_cargo_install_args(data_dir: &Path, ext: &OfficialExtension, rev: &str) -> Vec<OsString> {
+    vec![
+        OsString::from("install"),
+        OsString::from("--root"),
+        data_dir.as_os_str().to_os_string(),
+        OsString::from("--git"),
+        OsString::from(ext.repo),
+        OsString::from("--rev"),
+        OsString::from(rev),
+        OsString::from("--locked"),
+        OsString::from("--force"),
+    ]
+}
+
+fn short_rev(rev: &str) -> &str {
+    rev.get(..8).unwrap_or(rev)
+}
+
 pub async fn run_ext(
     data_dir: &Path,
     store: &Store,
@@ -139,8 +187,8 @@ pub async fn run_ext(
     match action {
         ExtCommands::List => {
             println!(
-                "{:<11} {:<10} {:<11} {:<7} {:<44} PURPOSE",
-                "NAME", "BINARY", "MCP", "SKILL", "REPOSITORY"
+                "{:<11} {:<10} {:<11} {:<7} {:<9} {:<44} PURPOSE",
+                "NAME", "BINARY", "MCP", "SKILL", "REV", "REPOSITORY"
             );
             for ext in OFFICIAL_EXTENSIONS {
                 let bin_ok = extension_bin_path(data_dir, ext).is_file();
@@ -163,11 +211,12 @@ pub async fn run_ext(
                     "no"
                 };
                 println!(
-                    "{:<11} {:<10} {:<11} {:<7} {:<44} {}",
+                    "{:<11} {:<10} {:<11} {:<7} {:<9} {:<44} {}",
                     ext.name,
                     if bin_ok { "installed" } else { "no" },
                     mcp_state,
                     skill_state,
+                    short_rev(ext.rev),
                     ext.repo,
                     ext.description
                 );
@@ -175,7 +224,14 @@ pub async fn run_ext(
             Ok(())
         }
 
-        ExtCommands::Install { names } => {
+        ExtCommands::Install { names, rev } => {
+            if rev.is_some() && names.len() > 1 {
+                bail!("`--rev` can only be specified when installing a single extension");
+            }
+            if let Some(ref custom_rev) = rev {
+                validate_git_rev(custom_rev)?;
+            }
+
             let mut targets = Vec::with_capacity(names.len());
             for raw in &names {
                 let Some(ext) = find_extension(raw) else {
@@ -194,7 +250,8 @@ pub async fn run_ext(
 
             std::fs::create_dir_all(data_dir.join("bin"))?;
             for ext in targets {
-                install_one_extension(data_dir, store, profile, ext).await?;
+                let target_rev = rev.as_deref().unwrap_or(ext.rev);
+                install_one_extension(data_dir, store, profile, ext, target_rev).await?;
             }
             Ok(())
         }
@@ -229,12 +286,18 @@ async fn install_one_extension(
     store: &Store,
     profile: &str,
     ext: &OfficialExtension,
+    rev: &str,
 ) -> Result<()> {
-    println!("Installing `{}` from {} ...", ext.name, ext.repo);
+    validate_git_rev(rev)?;
+    let args = build_cargo_install_args(data_dir, ext, rev);
+    println!(
+        "Installing `{}` from {} @ {} ...",
+        ext.name,
+        ext.repo,
+        short_rev(rev)
+    );
     let status = Command::new("cargo")
-        .args(["install", "--root"])
-        .arg(data_dir)
-        .args(["--git", ext.repo, "--force"])
+        .args(&args)
         .status()
         .await
         .wrap_err("failed to invoke `cargo` (ensure Rust/cargo is in PATH)")?;
@@ -404,5 +467,107 @@ pub async fn run_skill(data_dir: &Path, action: SkillCommands) -> Result<()> {
             }
             Ok(())
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn official_extensions_have_valid_pinned_revs() {
+        assert_eq!(OFFICIAL_EXTENSIONS.len(), 4);
+        for ext in OFFICIAL_EXTENSIONS {
+            assert_eq!(
+                ext.rev.len(),
+                40,
+                "extension `{}` rev must be a full 40-char commit SHA",
+                ext.name
+            );
+            assert!(
+                ext.rev.bytes().all(|b| b.is_ascii_hexdigit()),
+                "extension `{}` rev must be hex",
+                ext.name
+            );
+            validate_git_rev(ext.rev).unwrap();
+        }
+    }
+
+    #[test]
+    fn build_cargo_install_args_pins_rev_and_locks_dependencies() {
+        let ext = find_extension("web-tools").unwrap();
+        let data_dir = Path::new("/tmp/octos-data");
+        let args = build_cargo_install_args(data_dir, ext, ext.rev);
+        let expected: Vec<OsString> = vec![
+            "install".into(),
+            "--root".into(),
+            "/tmp/octos-data".into(),
+            "--git".into(),
+            ext.repo.into(),
+            "--rev".into(),
+            ext.rev.into(),
+            "--locked".into(),
+            "--force".into(),
+        ];
+        assert_eq!(args, expected);
+    }
+
+    #[test]
+    fn validate_git_rev_accepts_safe_refs_and_rejects_malformed() {
+        for valid in [
+            "7703be791d07f208a5629b8414370836aceb571f",
+            "93f292d",
+            "v1.2.3",
+            "release/2026.12_rc-1",
+            "main",
+            &"a".repeat(128),
+        ] {
+            assert!(
+                validate_git_rev(valid).is_ok(),
+                "expected `{valid}` to be valid"
+            );
+        }
+
+        let too_long = "a".repeat(129);
+        for invalid in [
+            "",
+            "-",
+            "--force",
+            "-abc",
+            "main branch",
+            " main",
+            "main ",
+            "main;rm -rf /",
+            "$(whoami)",
+            "v1.0`id`",
+            "v1.0|cat",
+            "v1.0&echo",
+            "v1.0\nmain",
+            "v1.0'quote",
+            &too_long,
+        ] {
+            assert!(
+                validate_git_rev(invalid).is_err(),
+                "expected `{invalid}` to be rejected"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn install_rejects_rev_override_with_multiple_extensions() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let err = run_ext(
+            dir.path(),
+            &store,
+            "local",
+            ExtCommands::Install {
+                names: vec!["web-tools".into(), "office".into()],
+                rev: Some("7703be791d07f208a5629b8414370836aceb571f".into()),
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("--rev"), "unexpected error: {err}");
     }
 }

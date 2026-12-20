@@ -145,7 +145,7 @@ impl Store {
     }
 
     pub fn get_session(&self, session_id: &str) -> Result<Option<SessionSummary>> {
-        let conn = self.lock_conn();
+        let conn = self.read_conn();
         let sess = conn
             .query_row(
                 "SELECT s.id, s.owner_user_id, s.profile_id, s.workspace_root, s.team_workspace_id,
@@ -167,7 +167,7 @@ impl Store {
         limit: usize,
         offset: usize,
     ) -> Result<Vec<SessionSummary>> {
-        let conn = self.lock_conn();
+        let conn = self.read_conn();
         let mut sql = String::from(
             "SELECT s.id, s.owner_user_id, s.profile_id, s.workspace_root, s.team_workspace_id,
                     s.title, s.permission_profile, s.model, s.effort, s.created_at_ms, s.updated_at_ms,
@@ -315,7 +315,7 @@ impl Store {
         session_id: &str,
         after_seq: i64,
     ) -> Result<Vec<MessageRecord>> {
-        let conn = self.lock_conn();
+        let conn = self.read_conn();
         let mut stmt = conn.prepare(
             "SELECT id, session_id, seq, turn_id, role, content, reasoning, tool_calls_json, media_json, usage_json, created_at_ms
              FROM messages WHERE session_id = ?1 AND seq > ?2 ORDER BY seq ASC",
@@ -334,7 +334,7 @@ impl Store {
     ) -> Result<(Vec<MessageRecord>, bool, Option<i64>)> {
         let limit = limit.clamp(1, 200);
         let fetch = (limit + 1) as i64;
-        let conn = self.lock_conn();
+        let conn = self.read_conn();
         let mut rows = if let Some(before) = before_seq {
             let mut stmt = conn.prepare(
                 "SELECT id, session_id, seq, turn_id, role, content, reasoning, tool_calls_json, media_json, usage_json, created_at_ms
@@ -440,7 +440,7 @@ impl Store {
     }
 
     pub fn list_approval_scopes(&self, session_id: &str) -> Result<Vec<ApprovalScope>> {
-        let conn = self.lock_conn();
+        let conn = self.read_conn();
         let mut stmt = conn.prepare(
             "SELECT scope, granted_at_ms FROM approval_scopes WHERE session_id = ?1 ORDER BY granted_at_ms ASC",
         )?;
@@ -477,7 +477,7 @@ impl Store {
         since_unix_secs: Option<i64>,
     ) -> Result<UsageSummaryResult> {
         let since_ms = since_unix_secs.map(|s| s.saturating_mul(1000)).unwrap_or(0);
-        let conn = self.lock_conn();
+        let conn = self.read_conn();
         let mut stmt = conn.prepare(
             "SELECT m.usage_json, m.created_at_ms
              FROM messages m
@@ -541,7 +541,7 @@ impl Store {
         }
         let limit = limit.clamp(1, 100);
         let pattern = format!("%{}%", escape_like(trimmed));
-        let conn = self.lock_conn();
+        let conn = self.read_conn();
 
         let mut hits = Vec::new();
         let mut seen = HashSet::new();
