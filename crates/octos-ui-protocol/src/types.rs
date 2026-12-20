@@ -112,11 +112,31 @@ pub struct AdminTokenRotateResponse {
 // Capabilities & Server
 // ---------------------------------------------------------------------------
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UiProtocolVersion {
+    pub protocol: String,
+    pub schema_version: u32,
+    pub jsonrpc: String,
+}
+
+impl UiProtocolVersion {
+    pub fn current() -> Self {
+        Self {
+            protocol: crate::UI_PROTOCOL_V2.to_string(),
+            schema_version: crate::UI_PROTOCOL_V2_SCHEMA_VERSION,
+            jsonrpc: crate::JSON_RPC_VERSION.to_string(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CapabilitiesPayload {
     pub protocol: String,
     pub schema_version: u32,
+    pub version: UiProtocolVersion,
+    pub capabilities_schema_version: u32,
     pub supported_methods: Vec<String>,
+    pub supported_notifications: Vec<String>,
     pub supported_features: Vec<String>,
 }
 

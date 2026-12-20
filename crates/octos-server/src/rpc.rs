@@ -21,8 +21,9 @@ use octos_ui_protocol::{
     TeamMemberSeatSetParams, TeamOwnerSetParams, TeamPreviewSignParams, TeamPreviewSignResult,
     TeamSeat, TeamTokenParams, TeamWorkspaceCreateParams, TeamWorkspaceFilesListParams,
     ToolStatusItem, TurnInterruptParams, TurnStartParams, TurnStartResult,
-    UI_PROTOCOL_SCHEMA_VERSION, UI_PROTOCOL_V1, UsageSummaryParams, UserQuestionRespondParams,
-    UserRole, WorkspaceCreateParams, WorkspaceListParams, events, features, methods,
+    UI_PROTOCOL_CAPABILITIES_SCHEMA_VERSION, UI_PROTOCOL_V2, UI_PROTOCOL_V2_SCHEMA_VERSION,
+    UiProtocolVersion, UsageSummaryParams, UserQuestionRespondParams, UserRole,
+    WorkspaceCreateParams, WorkspaceListParams, events, features, methods,
 };
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -170,6 +171,10 @@ pub async fn dispatch(
                 .iter()
                 .map(|s| (*s).to_string())
                 .collect();
+            let mut supported_notifications: Vec<String> = events::ALL_BASE_EVENTS
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect();
             let mut supported_features: Vec<String> = features::BASE_FEATURES
                 .iter()
                 .map(|s| (*s).to_string())
@@ -178,14 +183,19 @@ pub async fn dispatch(
                 supported_methods.push(methods::SERVER_SHUTDOWN.to_string());
             } else {
                 supported_methods.extend(methods::TEAM_METHODS.iter().map(|s| (*s).to_string()));
+                supported_notifications
+                    .extend(events::TEAM_EVENTS.iter().map(|s| (*s).to_string()));
                 supported_features.push(features::TEAM_WORKSPACES_V1.to_string());
                 supported_features.push(features::TEAM_CONDITIONAL_WRITES_V1.to_string());
             }
             let res = CapabilitiesListResult {
                 capabilities: CapabilitiesPayload {
-                    protocol: UI_PROTOCOL_V1.to_string(),
-                    schema_version: UI_PROTOCOL_SCHEMA_VERSION,
+                    protocol: UI_PROTOCOL_V2.to_string(),
+                    schema_version: UI_PROTOCOL_V2_SCHEMA_VERSION,
+                    version: UiProtocolVersion::current(),
+                    capabilities_schema_version: UI_PROTOCOL_CAPABILITIES_SCHEMA_VERSION,
                     supported_methods,
+                    supported_notifications,
                     supported_features,
                 },
             };
@@ -195,7 +205,7 @@ pub async fn dispatch(
             let res = ServerInstanceResult {
                 instance_id: state.instance_id.clone(),
                 version: env!("CARGO_PKG_VERSION").to_string(),
-                protocol: UI_PROTOCOL_V1.to_string(),
+                protocol: UI_PROTOCOL_V2.to_string(),
                 solo_mode: state.config.solo_mode,
                 multi_user: !state.config.solo_mode,
             };
@@ -2029,5 +2039,62 @@ mod tests {
             default_base_url_for_provider("vertex-claude"),
             "https://aiplatform.googleapis.com"
         );
+    }
+
+    #[tokio::test]
+    async fn capabilities_and_server_instance_advertise_oup_v2() {
+        for solo_mode in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let ws = dir.path().join("workspace");
+            std::fs::create_dir_all(&ws).unwrap();
+            let store = Arc::new(octos_store::Store::open(dir.path()).unwrap());
+            let cfg = crate::ServerConfig::new("127.0.0.1:0".parse().unwrap(), solo_mode, ws);
+            let state = AppState::new(cfg, store, Arc::new(crate::DefaultTurnBackend::new()));
+            let user = ensure_solo_user(&state, None, None).unwrap().user;
+            let identity = AuthIdentity {
+                user,
+                is_admin_token: false,
+                raw_token: None,
+            };
+
+            let caps_val = dispatch(
+                &state,
+                &identity,
+                methods::CONFIG_CAPABILITIES_LIST,
+                json!({}),
+            )
+            .await
+            .unwrap();
+            let caps = &caps_val["capabilities"];
+            assert_eq!(caps["protocol"], "octos-ui/v2");
+            assert_eq!(caps["schema_version"], 2);
+            assert_eq!(caps["version"]["protocol"], "octos-ui/v2");
+            assert_eq!(caps["version"]["schema_version"], 2);
+            assert_eq!(
+                caps["version"]["jsonrpc"],
+                octos_ui_protocol::JSON_RPC_VERSION
+            );
+            assert_eq!(
+                caps["capabilities_schema_version"],
+                UI_PROTOCOL_CAPABILITIES_SCHEMA_VERSION
+            );
+            let notifications = caps["supported_notifications"].as_array().unwrap();
+            assert!(
+                notifications
+                    .iter()
+                    .any(|n| n.as_str() == Some(events::TURN_COMPLETED))
+            );
+            let has_team_event = notifications
+                .iter()
+                .any(|n| n.as_str() == Some(events::TEAM_GRANT_REVOKED));
+            assert_eq!(has_team_event, !solo_mode);
+
+            let inst_val = dispatch(&state, &identity, methods::SERVER_INSTANCE_GET, json!({}))
+                .await
+                .unwrap();
+            assert_eq!(inst_val["protocol"], "octos-ui/v2");
+            assert_eq!(inst_val["solo_mode"], solo_mode);
+            assert_eq!(inst_val["multi_user"], !solo_mode);
+        }
     }
 }

@@ -521,7 +521,42 @@ mod tests {
         assert_eq!(val["id"], "1");
         assert_eq!(
             val["result"]["capabilities"]["protocol"],
-            octos_ui_protocol::UI_PROTOCOL_V1
+            octos_ui_protocol::UI_PROTOCOL_V2
+        );
+        assert_eq!(
+            val["result"]["capabilities"]["schema_version"],
+            octos_ui_protocol::UI_PROTOCOL_V2_SCHEMA_VERSION
+        );
+        assert_eq!(
+            val["result"]["capabilities"]["version"]["protocol"],
+            octos_ui_protocol::UI_PROTOCOL_V2
+        );
+        assert_eq!(
+            val["result"]["capabilities"]["version"]["schema_version"],
+            octos_ui_protocol::UI_PROTOCOL_V2_SCHEMA_VERSION
+        );
+        assert_eq!(
+            val["result"]["capabilities"]["version"]["jsonrpc"],
+            octos_ui_protocol::JSON_RPC_VERSION
+        );
+        assert_eq!(
+            val["result"]["capabilities"]["capabilities_schema_version"],
+            octos_ui_protocol::UI_PROTOCOL_CAPABILITIES_SCHEMA_VERSION
+        );
+
+        let inst_req = RpcRequest::new("1b", methods::SERVER_INSTANCE_GET, json!({}));
+        ws_stream
+            .send(tokio_tungstenite::tungstenite::Message::Text(
+                serde_json::to_string(&inst_req).unwrap().into(),
+            ))
+            .await
+            .unwrap();
+        let msg = ws_stream.next().await.unwrap().unwrap();
+        let inst_val: Value = serde_json::from_str(msg.to_text().unwrap()).unwrap();
+        assert_eq!(inst_val["id"], "1b");
+        assert_eq!(
+            inst_val["result"]["protocol"],
+            octos_ui_protocol::UI_PROTOCOL_V2
         );
 
         // 2. Open session & run streaming turn

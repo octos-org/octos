@@ -293,4 +293,20 @@ mod tests {
         let err = parse_text_frame("{\"jsonrpc\":\"2.0\"\n}").unwrap_err();
         assert_eq!(err.code, rpc_error_codes::PARSE_ERROR);
     }
+
+    #[test]
+    fn current_protocol_version_advertises_oup_v2() {
+        let current = crate::UiProtocolVersion::current();
+        assert_eq!(current.protocol, "octos-ui/v2");
+        assert_eq!(current.protocol, crate::UI_PROTOCOL_V2);
+        assert_eq!(current.schema_version, 2);
+        assert_eq!(current.schema_version, crate::UI_PROTOCOL_V2_SCHEMA_VERSION);
+        assert_eq!(current.schema_version, crate::UI_PROTOCOL_SCHEMA_VERSION);
+        assert_eq!(current.jsonrpc, crate::JSON_RPC_VERSION);
+        #[allow(deprecated)]
+        {
+            assert_eq!(crate::UI_PROTOCOL_V1, "octos-ui/v1alpha1");
+            assert_ne!(crate::UI_PROTOCOL_V2, crate::UI_PROTOCOL_V1);
+        }
+    }
 }
