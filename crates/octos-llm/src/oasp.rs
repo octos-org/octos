@@ -21,7 +21,6 @@ use oasp_sdk::{
 use octos_core::{Message, MessageRole, ToolCall};
 use serde_json::{Value, json};
 use std::collections::HashMap;
-use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
@@ -31,13 +30,15 @@ mod group;
 mod multimodal;
 mod prefix;
 mod session;
+mod wire;
 pub use group::OaspGroupHandle;
 pub use multimodal::{OaspAsrResult, OaspEmbedder, OaspTtsResult};
-use prefix::PrefixKey;
+use prefix::{PrefixKey, RawCallIdMap, RawCallIds, extend_anchor_raw_call_ids};
 use session::{OaspCancelGuard, OaspConnector, next_idempotency_key};
 pub use session::{
     OaspSessionHandle, OaspTaskScope, current_oasp_task_scope, with_oasp_task_scope,
 };
+use wire::{build_oasp_input_items, build_wire_tools, extract_instructions};
 
 use crate::config::{CacheRetention, ChatConfig, ReasoningEffort, ResponseFormat, ToolChoice};
 use crate::error::{LlmError, LlmErrorKind};
@@ -62,12 +63,15 @@ pub(super) struct ContinuationAnchor {
     pub(super) ctx_id: String,
     engine_epoch_id: String,
     touched: Instant,
+    raw_call_ids: RawCallIds,
 }
 
 #[derive(Clone)]
 struct PendingContinuation {
     client: OaspClient,
     store: Arc<Mutex<HashMap<PrefixKey, ContinuationAnchor>>>,
+    raw_call_ids: Arc<std::sync::Mutex<RawCallIdMap>>,
+    inherited_raw_call_ids: RawCallIds,
     latest_ctx_id: Arc<std::sync::Mutex<Option<String>>>,
     engine_epoch_id: String,
     prefix_key_before_assistant: PrefixKey,
@@ -85,6 +89,15 @@ impl PendingContinuation {
         self.client = client;
     }
 
+    fn record_raw_call_ids(&self, tool_calls: &[ToolCall]) {
+        if !tool_calls.is_empty() {
+            self.raw_call_ids
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .record(tool_calls);
+        }
+    }
+
     async fn record(
         &self,
         output_ctx_id: &str,
@@ -95,6 +108,7 @@ impl PendingContinuation {
         let key = self
             .prefix_key_before_assistant
             .chain_assistant(text, reasoning, tool_calls);
+        let raw_call_ids = extend_anchor_raw_call_ids(&self.inherited_raw_call_ids, tool_calls);
         {
             let mut map = self.store.lock().await;
             if map.len() >= MAX_CONTINUATION_ENTRIES
@@ -111,6 +125,7 @@ impl PendingContinuation {
                     ctx_id: output_ctx_id.to_string(),
                     engine_epoch_id: self.engine_epoch_id.clone(),
                     touched: Instant::now(),
+                    raw_call_ids,
                 },
             );
         }
@@ -138,6 +153,7 @@ pub struct OaspProvider {
     default_seed: Option<i64>,
     temperature_override: Option<f32>,
     continuations: Arc<Mutex<HashMap<PrefixKey, ContinuationAnchor>>>,
+    raw_call_ids: Arc<std::sync::Mutex<RawCallIdMap>>,
     latest_ctx_id: Arc<std::sync::Mutex<Option<String>>>,
 }
 
@@ -169,6 +185,7 @@ impl OaspProvider {
             default_seed: None,
             temperature_override: None,
             continuations: Arc::new(Mutex::new(HashMap::new())),
+            raw_call_ids: Arc::new(std::sync::Mutex::new(RawCallIdMap::default())),
             latest_ctx_id: Arc::new(std::sync::Mutex::new(None)),
         }
     }
@@ -456,7 +473,7 @@ impl OaspProvider {
         }
 
         let epoch = client.engine_epoch_id().to_string();
-        let mut matched_ctx: Option<(String, usize, PrefixKey)> = None;
+        let mut matched_ctx: Option<(String, usize, PrefixKey, RawCallIds)> = None;
         if allow_continuation
             && config.cache_retention != CacheRetention::None
             && non_system.len() > 1
@@ -469,7 +486,12 @@ impl OaspProvider {
                     && anchor.engine_epoch_id == epoch
                 {
                     anchor.touched = Instant::now();
-                    matched_ctx = Some((anchor.ctx_id.clone(), split, key.clone()));
+                    matched_ctx = Some((
+                        anchor.ctx_id.clone(),
+                        split,
+                        key.clone(),
+                        Arc::clone(&anchor.raw_call_ids),
+                    ));
                     break;
                 }
             }
@@ -477,17 +499,31 @@ impl OaspProvider {
 
         let scope = current_oasp_task_scope();
         let scope_root = config.media_scope_root.as_deref();
+        let inherited_raw_call_ids = matched_ctx
+            .as_ref()
+            .map(|(_, _, _, raw)| Arc::clone(raw))
+            .unwrap_or_else(|| {
+                self.raw_call_ids
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .snapshot()
+            });
         let (ctx_id, delta_items, matched_key, effective_instructions) =
-            if let Some((cid, split, key)) = matched_ctx {
+            if let Some((cid, split, key, _)) = matched_ctx {
                 let start_orig_idx = non_system[split].0;
-                let items = build_oasp_input_items(messages, start_orig_idx, scope_root);
+                let items = build_oasp_input_items(
+                    messages,
+                    start_orig_idx,
+                    scope_root,
+                    &inherited_raw_call_ids,
+                );
                 tracing::debug!(
                     ctx_id = %cid,
                     delta_messages = non_system.len() - split,
                     total_messages = non_system.len(),
                     "OASP incremental continuation active"
                 );
-                (Some(cid), items, Some(key), instructions)
+                (Some(cid), items, Some(key), None)
             } else if allow_continuation
                 && let Some(scoped_ctx) = scope.as_ref().and_then(|s| s.ctx_id.as_ref())
             {
@@ -495,10 +531,16 @@ impl OaspProvider {
                 let start_orig_idx = non_system
                     .get(skip)
                     .map_or(messages.len(), |(orig_idx, _)| *orig_idx);
-                let items = build_oasp_input_items(messages, start_orig_idx, scope_root);
+                let items = build_oasp_input_items(
+                    messages,
+                    start_orig_idx,
+                    scope_root,
+                    &inherited_raw_call_ids,
+                );
                 (Some(scoped_ctx.clone()), items, None, instructions)
             } else if allow_continuation && let Some(ref shared_cid) = self.shared_ctx_id {
-                let items = build_oasp_input_items(messages, 0, scope_root);
+                let items =
+                    build_oasp_input_items(messages, 0, scope_root, &inherited_raw_call_ids);
                 tracing::debug!(
                     shared_ctx_id = %shared_cid,
                     delta_messages = items.len(),
@@ -506,7 +548,8 @@ impl OaspProvider {
                 );
                 (Some(shared_cid.clone()), items, None, None)
             } else {
-                let items = build_oasp_input_items(messages, 0, scope_root);
+                let items =
+                    build_oasp_input_items(messages, 0, scope_root, &inherited_raw_call_ids);
                 (None, items, None, instructions)
             };
 
@@ -579,6 +622,8 @@ impl OaspProvider {
         let pending = PendingContinuation {
             client: client.clone(),
             store: Arc::clone(&self.continuations),
+            raw_call_ids: Arc::clone(&self.raw_call_ids),
+            inherited_raw_call_ids,
             latest_ctx_id: Arc::clone(&self.latest_ctx_id),
             engine_epoch_id: epoch,
             prefix_key_before_assistant: prefix_keys.pop().unwrap(),
@@ -792,6 +837,7 @@ impl LlmProvider for OaspProvider {
             );
         }
 
+        pending.record_raw_call_ids(&tool_calls);
         if let Some(out_ctx) = done.output_ctx_id.as_deref() {
             let reasoning = (!final_reasoning.is_empty()).then_some(final_reasoning.as_str());
             pending
@@ -1217,6 +1263,7 @@ fn async_stream_from_task(
                     } else {
                         materialize_tool_calls(emitted_tools.into_iter())
                     };
+                    pending.record_raw_call_ids(&final_calls);
                     if let Some(out_ctx) = ev.output_ctx_id.as_deref() {
                         let reasoning =
                             (!final_reasoning.is_empty()).then_some(final_reasoning.as_str());
@@ -1407,156 +1454,6 @@ fn parse_output_tool_calls(output: Option<&[Value]>) -> Vec<ToolCall> {
             })
         })
         .collect()
-}
-
-fn extract_instructions(messages: &[Message]) -> Option<String> {
-    let parts: Vec<&str> = messages
-        .iter()
-        .filter(|m| m.role == MessageRole::System && !m.content.is_empty())
-        .map(|m| m.content.as_str())
-        .collect();
-    if parts.is_empty() {
-        None
-    } else {
-        Some(parts.join("\n\n"))
-    }
-}
-
-fn build_wire_tools(tools: &[ToolSpec]) -> Vec<Value> {
-    tools
-        .iter()
-        .map(|t| {
-            json!({
-                "type": "function",
-                "name": t.name,
-                "description": t.description,
-                "parameters": t.input_schema,
-                "strict": false,
-            })
-        })
-        .collect()
-}
-
-fn build_oasp_input_items(
-    all_messages: &[Message],
-    start_index: usize,
-    scope_root: Option<&Path>,
-) -> Vec<Value> {
-    let mut input = Vec::new();
-    let mut pending_media: Vec<Value> = Vec::new();
-    let mut pending_notes: Vec<String> = Vec::new();
-
-    for (index, msg) in all_messages.iter().enumerate().skip(start_index) {
-        if msg.role == MessageRole::System {
-            continue;
-        }
-        if msg.role == MessageRole::Assistant
-            && msg.content.is_empty()
-            && msg.tool_calls.as_ref().is_none_or(|tc| tc.is_empty())
-        {
-            continue;
-        }
-        if msg.role != MessageRole::Tool && !pending_media.is_empty() {
-            input.push(media_turn_item(&mut pending_media, &mut pending_notes));
-        }
-        match msg.role {
-            MessageRole::Tool => {
-                // Preserve exact tool_call_id verbatim so it matches upstream call_id.
-                let call_id = msg.tool_call_id.as_deref().unwrap_or("unknown").to_string();
-                let shown = crate::tool_media::for_tool_row(all_messages, index, false, true);
-                let mut output = crate::tool_media::with_note(&msg.content, shown.note.as_deref());
-                let mut rendered = Vec::new();
-                for path in &shown.images {
-                    match crate::vision::encode_image(path, scope_root) {
-                        Ok((mime, data)) => {
-                            pending_media.push(json!({
-                                "type": "input_image",
-                                "image_url": format!("data:{mime};base64,{data}"),
-                            }));
-                            rendered.push(path.clone());
-                        }
-                        Err(_) => {
-                            output = crate::tool_media::with_note(
-                                &output,
-                                Some(&crate::tool_media::unreadable_note(path)),
-                            );
-                        }
-                    }
-                }
-                if !rendered.is_empty() {
-                    pending_notes.push(crate::tool_media::shown_note(&call_id, &rendered));
-                }
-                input.push(json!({
-                    "type": "function_call_output",
-                    "call_id": call_id,
-                    "output": output,
-                }));
-            }
-            MessageRole::User => {
-                let mut parts = Vec::new();
-                if !msg.content.is_empty() {
-                    parts.push(json!({"type": "input_text", "text": msg.content}));
-                }
-                for path in &msg.media {
-                    if crate::vision::is_image(path)
-                        && let Ok((mime, data)) = crate::vision::encode_image(path, scope_root)
-                    {
-                        parts.push(json!({
-                            "type": "input_image",
-                            "image_url": format!("data:{mime};base64,{data}"),
-                        }));
-                    }
-                }
-                if parts.len() == 1 && parts[0]["type"] == "input_text" {
-                    input.push(json!({"role": "user", "content": msg.content}));
-                } else if !parts.is_empty() {
-                    input.push(json!({"role": "user", "content": parts}));
-                }
-            }
-            MessageRole::Assistant => {
-                if let Some(reasoning) = msg.reasoning_content.as_deref().filter(|s| !s.is_empty())
-                {
-                    input.push(json!({
-                        "type": "reasoning",
-                        "content": [{"type": "reasoning_text", "text": reasoning}],
-                    }));
-                }
-                if !msg.content.is_empty() {
-                    input.push(json!({
-                        "type": "message",
-                        "role": "assistant",
-                        "content": [{"type": "output_text", "text": msg.content}],
-                    }));
-                }
-                if let Some(tcs) = msg.tool_calls.as_ref() {
-                    for tc in tcs {
-                        let args = serde_json::to_string(&tc.arguments)
-                            .unwrap_or_else(|_| "{}".to_string());
-                        input.push(json!({
-                            "type": "function_call",
-                            "call_id": tc.id,
-                            "name": tc.name,
-                            "arguments": args,
-                        }));
-                    }
-                }
-            }
-            MessageRole::System => {}
-        }
-    }
-    if !pending_media.is_empty() {
-        input.push(media_turn_item(&mut pending_media, &mut pending_notes));
-    }
-    input
-}
-
-fn media_turn_item(media: &mut Vec<Value>, notes: &mut Vec<String>) -> Value {
-    let mut parts = std::mem::take(media);
-    parts.push(json!({
-        "type": "input_text",
-        "text": std::mem::take(notes).join("\n"),
-    }));
-    json!({"role": "user", "content": parts})
 }
 
 #[cfg(test)]

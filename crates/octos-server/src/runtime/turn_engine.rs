@@ -450,6 +450,7 @@ impl TurnEngine {
                 && !response.content.trim().is_empty()
             {
                 let mut assistant_msg = Message::assistant(response.content.clone());
+                assistant_msg.reasoning_content = response.reasoning_content.clone();
                 assistant_msg.thread_id = Some(thread_id);
                 guard
                     .add_message_with_seq(&session_key, assistant_msg)

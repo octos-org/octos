@@ -1,9 +1,81 @@
 //! Structural prefix keys for OASP multi-turn `ctx_id` continuation.
 
 use octos_core::{Message, ToolCall};
-use std::collections::hash_map::DefaultHasher;
+use std::collections::{HashMap, VecDeque, hash_map::DefaultHasher};
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
+
+const MAX_RAW_CALL_ID_ENTRIES: usize = 2048;
+
+pub(super) type RawCallIds = Arc<HashMap<String, String>>;
+
+/// Bounded map from `octos-agent` / `ContextManager` rewritten tool-call IDs
+/// (e.g. `call_Ol27h2Zu1`) back to the raw upstream ID emitted by the OASP
+/// server (e.g. Mistral's 9-char `Ol27h2Zu1`).
+#[derive(Default)]
+pub(super) struct RawCallIdMap {
+    map: HashMap<String, String>,
+    order: VecDeque<String>,
+}
+
+impl RawCallIdMap {
+    pub(super) fn record(&mut self, tool_calls: &[ToolCall]) {
+        for tc in tool_calls {
+            if tc.id.is_empty() {
+                continue;
+            }
+            for rewritten in [sanitize_call_id(&tc.id), canonical_call_id(&tc.id)] {
+                if rewritten != tc.id {
+                    if !self.map.contains_key(&rewritten) {
+                        if self.order.len() >= MAX_RAW_CALL_ID_ENTRIES
+                            && let Some(oldest) = self.order.pop_front()
+                        {
+                            self.map.remove(&oldest);
+                        }
+                        self.order.push_back(rewritten.clone());
+                    }
+                    self.map.insert(rewritten, tc.id.clone());
+                }
+            }
+        }
+    }
+
+    pub(super) fn snapshot(&self) -> RawCallIds {
+        Arc::new(self.map.clone())
+    }
+}
+
+pub(super) fn extend_anchor_raw_call_ids(base: &RawCallIds, tool_calls: &[ToolCall]) -> RawCallIds {
+    let mut additions: Vec<(String, String)> = Vec::new();
+    for tc in tool_calls {
+        if tc.id.is_empty() {
+            continue;
+        }
+        for rewritten in [sanitize_call_id(&tc.id), canonical_call_id(&tc.id)] {
+            if rewritten != tc.id && base.get(&rewritten).map(String::as_str) != Some(&tc.id) {
+                additions.push((rewritten, tc.id.clone()));
+            }
+        }
+    }
+    if additions.is_empty() {
+        return Arc::clone(base);
+    }
+    let mut next = (**base).clone();
+    for (rewritten, raw) in additions {
+        if next.len() >= MAX_RAW_CALL_ID_ENTRIES && !next.contains_key(&rewritten) {
+            break;
+        }
+        next.insert(rewritten, raw);
+    }
+    Arc::new(next)
+}
+
+pub(super) fn restore_raw_call_id<'a>(
+    id: &'a str,
+    raw_call_ids: &'a HashMap<String, String>,
+) -> &'a str {
+    raw_call_ids.get(id).map(String::as_str).unwrap_or(id)
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct MessageKey {
@@ -74,13 +146,13 @@ impl PrefixKey {
             role: msg.role.as_str().to_string(),
             content: normalized_content,
             reasoning,
-            tool_call_id: msg.tool_call_id.as_deref().map(normalize_call_id),
+            tool_call_id: msg.tool_call_id.as_deref().map(canonical_call_id),
             tool_calls: msg
                 .tool_calls
                 .as_ref()
                 .map(|tcs| {
                     tcs.iter()
-                        .map(|tc| (normalize_call_id(&tc.id), tc.name.clone()))
+                        .map(|tc| (canonical_call_id(&tc.id), tc.name.clone()))
                         .collect()
                 })
                 .unwrap_or_default(),
@@ -113,11 +185,33 @@ impl PrefixKey {
     }
 }
 
-fn normalize_call_id(id: &str) -> String {
+/// Character-level sanitization matching `octos-agent`'s `sanitize_tool_call_id`.
+pub(super) fn sanitize_call_id(id: &str) -> String {
     id.chars()
         .map(|c| match c {
             'a'..='z' | 'A'..='Z' | '0'..='9' | '_' | '-' => c,
             _ => '_',
         })
         .collect()
+}
+
+/// Canonical tool-call ID matching `octos-agent`'s `normalize_tool_call_id`
+/// (`message_repair.rs`) and `ContextManager` record-time normalization so
+/// prefix keys stay identical whether a caller passes raw upstream IDs
+/// (e.g. Mistral 9-char `Ol27h2Zu1`, Anthropic `toolu_...`) or `call_`-rewritten
+/// IDs (`call_Ol27h2Zu1`).
+pub(super) fn canonical_call_id(id: &str) -> String {
+    if id.is_empty() {
+        return String::new();
+    }
+    let sanitized = sanitize_call_id(id);
+    if sanitized.starts_with("call_") || sanitized.starts_with("fc_") {
+        sanitized
+    } else {
+        let stripped = sanitized
+            .strip_prefix("toolu_")
+            .or_else(|| sanitized.strip_prefix("chatcmpl-"))
+            .unwrap_or(&sanitized);
+        format!("call_{stripped}")
+    }
 }
