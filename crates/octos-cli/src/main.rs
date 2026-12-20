@@ -28,7 +28,7 @@ use octos_server::{
 };
 use octos_store::Store;
 use octos_ui_protocol::{McpTransport, TurnUsage, UserRole};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tracing_subscriber::EnvFilter;
 use uuid::Uuid;
@@ -170,6 +170,9 @@ struct ChatArgs {
     /// Context window override (tokens).
     #[arg(long)]
     context_window: Option<usize>,
+    /// Pre-warmed OASP root context ID for Turn 1 (overrides OASP_SHARED_CTX_ID).
+    #[arg(long)]
+    ctx_id: Option<String>,
 }
 
 #[derive(Debug, clap::Args)]
@@ -875,7 +878,15 @@ async fn run_chat(data_dir: PathBuf, args: ChatArgs) -> Result<()> {
         }
         other => other,
     };
-    let primary_provider = HttpProvider::new(protocol, &base_url, api_key, model.clone())?;
+    let mut primary_provider = HttpProvider::new(protocol, &base_url, api_key, model.clone())?;
+    if let Some(ctx_id) = args
+        .ctx_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        primary_provider = primary_provider.with_oasp_shared_ctx(ctx_id);
+    }
     let raw_backups: Vec<(String, HttpProvider)> = fallback_routes
         .iter()
         .filter_map(|route| {
@@ -1078,6 +1089,12 @@ async fn run_chat(data_dir: PathBuf, args: ChatArgs) -> Result<()> {
     // A session that was here before goes on from what was said in it.
     if let (Some(s), Some(sid)) = (&store, tracked_session_id.as_deref()) {
         session = session.with_history(convert_history(&s.list_messages_after(sid, 0)?));
+        if protocol == Protocol::Oasp
+            && let Some(snapshot) =
+                load_oasp_context(&data_dir, sid, &model, &base_url, session.history().len())
+        {
+            session = session.with_seeded_context(snapshot);
+        }
     }
 
     let cancel = CancellationToken::new();
@@ -1089,6 +1106,7 @@ async fn run_chat(data_dir: PathBuf, args: ChatArgs) -> Result<()> {
     });
 
     if interactive {
+        let mut persisted_oasp_ctx = false;
         loop {
             eprint!("octos> ");
             io::stderr().flush()?;
@@ -1107,7 +1125,7 @@ async fn run_chat(data_dir: PathBuf, args: ChatArgs) -> Result<()> {
             let result = match agent.turn(&mut session, trimmed, &console, &cancel).await {
                 Ok(result) => result,
                 Err(error) => {
-                    close(session).await;
+                    finish_session(session, persisted_oasp_ctx).await;
                     return Err(error.into());
                 }
             };
@@ -1120,9 +1138,17 @@ async fn run_chat(data_dir: PathBuf, args: ChatArgs) -> Result<()> {
                 reasoning.as_deref(),
                 &tool_calls,
             );
+            persisted_oasp_ctx = persist_oasp_ctx_if_tracked(
+                protocol,
+                &data_dir,
+                tracked_session_id.as_deref(),
+                &session,
+                &model,
+                &base_url,
+            );
             show_result(args.json, &model, result);
         }
-        close(session).await;
+        finish_session(session, persisted_oasp_ctx).await;
     } else {
         let prompt = match args.prompt {
             Some(prompt) => prompt,
@@ -1136,9 +1162,13 @@ async fn run_chat(data_dir: PathBuf, args: ChatArgs) -> Result<()> {
             bail!("a prompt is required");
         }
         let _ = console.take_captured();
-        let result = agent.turn(&mut session, &prompt, &console, &cancel).await;
-        close(session).await;
-        let result = result?;
+        let result = match agent.turn(&mut session, &prompt, &console, &cancel).await {
+            Ok(result) => result,
+            Err(error) => {
+                close(session).await;
+                return Err(error.into());
+            }
+        };
         let (reasoning, tool_calls) = console.take_captured();
         persist_turn_if_tracked(
             &store,
@@ -1148,11 +1178,167 @@ async fn run_chat(data_dir: PathBuf, args: ChatArgs) -> Result<()> {
             reasoning.as_deref(),
             &tool_calls,
         );
+        let persisted_oasp_ctx = persist_oasp_ctx_if_tracked(
+            protocol,
+            &data_dir,
+            tracked_session_id.as_deref(),
+            &session,
+            &model,
+            &base_url,
+        );
+        finish_session(session, persisted_oasp_ctx).await;
         show_result(args.json, &model, result);
     }
 
     signal_task.abort();
     Ok(())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct PersistedOaspContext {
+    server_ctx_id: String,
+    engine_epoch_id: String,
+    known_messages: usize,
+    model: String,
+    base_url: String,
+}
+
+fn oasp_ctx_path(data_dir: &std::path::Path, session_id: &str) -> Option<PathBuf> {
+    if session_id.is_empty()
+        || session_id == "."
+        || session_id == ".."
+        || session_id.contains("..")
+        || !session_id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+    {
+        return None;
+    }
+    Some(
+        data_dir
+            .join("sessions")
+            .join(format!("{session_id}.oasp-ctx.json")),
+    )
+}
+
+fn load_oasp_context(
+    data_dir: &std::path::Path,
+    session_id: &str,
+    model: &str,
+    base_url: &str,
+    history_len: usize,
+) -> Option<octos_llm::ContextSnapshot> {
+    let path = oasp_ctx_path(data_dir, session_id)?;
+    let raw = std::fs::read(path).ok()?;
+    let saved: PersistedOaspContext = serde_json::from_slice(&raw).ok()?;
+    if saved.server_ctx_id.is_empty()
+        || saved.model != model
+        || saved.base_url != base_url
+        || saved.known_messages != history_len
+    {
+        return None;
+    }
+    Some(octos_llm::ContextSnapshot {
+        server_ctx_id: saved.server_ctx_id,
+        engine_epoch_id: saved.engine_epoch_id,
+        known_messages: saved.known_messages,
+    })
+}
+
+fn save_oasp_context(
+    data_dir: &std::path::Path,
+    session_id: &str,
+    snapshot: &octos_llm::ContextSnapshot,
+    model: &str,
+    base_url: &str,
+) -> Result<bool> {
+    let Some(path) = oasp_ctx_path(data_dir, session_id) else {
+        return Ok(false);
+    };
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let payload = PersistedOaspContext {
+        server_ctx_id: snapshot.server_ctx_id.clone(),
+        engine_epoch_id: snapshot.engine_epoch_id.clone(),
+        known_messages: snapshot.known_messages,
+        model: model.to_string(),
+        base_url: base_url.to_string(),
+    };
+    let bytes = serde_json::to_vec_pretty(&payload)?;
+    let tmp_name = format!(
+        ".{}.{}.tmp",
+        path.file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("oasp-ctx"),
+        Uuid::now_v7().simple()
+    );
+    let tmp_path = path.with_file_name(tmp_name);
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts.open(&tmp_path)?;
+    if let Err(err) = file.write_all(&bytes).and_then(|()| file.sync_all()) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err.into());
+    }
+    drop(file);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o600))?;
+    }
+    if let Err(err) = std::fs::rename(&tmp_path, &path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err.into());
+    }
+    Ok(true)
+}
+
+fn persist_oasp_ctx_if_tracked(
+    protocol: Protocol,
+    data_dir: &std::path::Path,
+    session_id: Option<&str>,
+    session: &Session,
+    model: &str,
+    base_url: &str,
+) -> bool {
+    if protocol != Protocol::Oasp {
+        return false;
+    }
+    let (Some(sid), Some(snapshot)) = (session_id, session.context_snapshot()) else {
+        return false;
+    };
+    match save_oasp_context(data_dir, sid, &snapshot, model, base_url) {
+        Ok(saved) => saved,
+        Err(err) => {
+            eprintln!("warning: could not persist OASP session context: {err}");
+            false
+        }
+    }
+}
+
+/// Pin and detach the session context when persisted for cross-process `--session`
+/// resume; otherwise drop it cleanly before exiting.
+async fn finish_session(mut session: Session, keep_server_ctx: bool) {
+    if keep_server_ctx {
+        match tokio::time::timeout(std::time::Duration::from_secs(5), session.pin_context()).await {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => {
+                eprintln!("warning: the provider did not pin the session's context: {error}")
+            }
+            Err(_) => {
+                eprintln!("warning: the provider did not pin the session's context in time")
+            }
+        }
+        session.detach_context();
+    } else {
+        close(session).await;
+    }
 }
 
 /// Ends the session before the process does: on its way out nothing would
@@ -1582,5 +1768,124 @@ mod tests {
         // Resuming via convert_history restores tool call + tool result + final text.
         let resumed = convert_history(&msgs);
         assert_eq!(resumed.len(), 4);
+    }
+
+    #[test]
+    fn oasp_context_file_roundtrip_mismatch_rejection_and_permissions() {
+        let dir = tempfile::tempdir().unwrap();
+        let snap = octos_llm::ContextSnapshot {
+            server_ctx_id: "srv_ctx_42".into(),
+            engine_epoch_id: "ep_abc".into(),
+            known_messages: 4,
+        };
+        let saved = save_oasp_context(
+            dir.path(),
+            "ses_cli_01",
+            &snap,
+            "qwen4",
+            "ws://127.0.0.1:8000/v1/oasp/ws",
+        )
+        .unwrap();
+        assert!(saved);
+
+        let path = dir.path().join("sessions").join("ses_cli_01.oasp-ctx.json");
+        assert!(path.exists());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "expected 0600 permissions, got {mode:o}");
+        }
+
+        // Exact match loads cleanly.
+        assert_eq!(
+            load_oasp_context(
+                dir.path(),
+                "ses_cli_01",
+                "qwen4",
+                "ws://127.0.0.1:8000/v1/oasp/ws",
+                4,
+            ),
+            Some(snap.clone())
+        );
+
+        // Model, base_url, or message-count mismatch is rejected.
+        assert_eq!(
+            load_oasp_context(
+                dir.path(),
+                "ses_cli_01",
+                "other-model",
+                "ws://127.0.0.1:8000/v1/oasp/ws",
+                4,
+            ),
+            None
+        );
+        assert_eq!(
+            load_oasp_context(
+                dir.path(),
+                "ses_cli_01",
+                "qwen4",
+                "ws://127.0.0.1:9000/v1/oasp/ws",
+                4,
+            ),
+            None
+        );
+        assert_eq!(
+            load_oasp_context(
+                dir.path(),
+                "ses_cli_01",
+                "qwen4",
+                "ws://127.0.0.1:8000/v1/oasp/ws",
+                2,
+            ),
+            None
+        );
+
+        // Path traversal session IDs are rejected without writing outside sessions/.
+        assert!(
+            !save_oasp_context(
+                dir.path(),
+                "../escape",
+                &snap,
+                "qwen4",
+                "ws://127.0.0.1:8000/v1/oasp/ws",
+            )
+            .unwrap()
+        );
+        assert_eq!(
+            load_oasp_context(
+                dir.path(),
+                "../escape",
+                "qwen4",
+                "ws://127.0.0.1:8000/v1/oasp/ws",
+                4,
+            ),
+            None
+        );
+
+        // `--ctx-id` parses cleanly on `octos chat`.
+        let parsed = Cli::try_parse_from([
+            "octos",
+            "chat",
+            "--api-type",
+            "oasp",
+            "--model",
+            "qwen4",
+            "--ctx-id",
+            "ctx_prewarmed_1",
+            "--session",
+            "ses_cli_01",
+            "--prompt",
+            "hi",
+        ])
+        .unwrap();
+        assert!(matches!(
+            parsed.command,
+            Commands::Chat(ChatArgs {
+                ctx_id: Some(ref id),
+                session: Some(ref sid),
+                ..
+            }) if id == "ctx_prewarmed_1" && sid == "ses_cli_01"
+        ));
     }
 }

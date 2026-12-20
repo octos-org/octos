@@ -247,6 +247,15 @@ impl HttpProvider {
         self
     }
 
+    /// Set a pre-warmed OASP root context ID for Turn 1 (takes precedence over
+    /// `OASP_SHARED_CTX_ID`). No-op for non-OASP providers or empty IDs.
+    pub fn with_oasp_shared_ctx(mut self, ctx_id: impl Into<String>) -> Self {
+        if let Some(oasp) = &self.oasp {
+            self.oasp = Some(Arc::new(oasp.with_shared_ctx(ctx_id.into())));
+        }
+        self
+    }
+
     #[cfg(test)]
     fn with_retry_base_delay(mut self, delay: Duration) -> Self {
         self.retry_base_delay = delay;

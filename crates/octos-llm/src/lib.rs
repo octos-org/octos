@@ -306,6 +306,15 @@ pub trait LlmProvider: Send + Sync {
     }
 }
 
+/// Serializable handle to a provider's server-side context, for resuming across
+/// process boundaries on the same engine epoch.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContextSnapshot {
+    pub server_ctx_id: String,
+    pub engine_epoch_id: String,
+    pub known_messages: usize,
+}
+
 /// Contexts a provider keeps between requests, for a caller that knows when
 /// a session begins and ends. A context is named in [`Request::context_id`].
 /// Nothing a caller does may depend on these succeeding: a request with a
@@ -317,6 +326,18 @@ pub trait SessionControl: Send + Sync {
         parent: Option<&'a str>,
     ) -> BoxFuture<'a, Result<String, Error>>;
 
+    /// Create a new context seeded from a server-side system-only root context
+    /// (`instructions` + `tools`, zero conversation messages), reusing a cached
+    /// root when the same `(system, tools)` was already warmed on this provider.
+    /// Returns `Ok(None)` when the provider does not support system-root warmup.
+    fn create_context_with_system_root<'a>(
+        &'a self,
+        _system: &'a str,
+        _tools: &'a [ToolSpec],
+    ) -> BoxFuture<'a, Result<Option<String>, Error>> {
+        Box::pin(async { Ok(None) })
+    }
+
     /// The context is no longer needed.
     fn drop_context<'a>(&'a self, id: &'a str) -> BoxFuture<'a, Result<(), Error>>;
 
@@ -327,6 +348,23 @@ pub trait SessionControl: Send + Sync {
     /// have run, in about `eta`.
     fn hint_tool_wait<'a>(&'a self, id: &'a str, eta: Duration)
     -> BoxFuture<'a, Result<(), Error>>;
+
+    /// Snapshot the server-side continuation state of `id`, if available.
+    fn snapshot_context(&self, _id: &str) -> Option<ContextSnapshot> {
+        None
+    }
+
+    /// Seed `id` with a persisted server-side context snapshot and the matching
+    /// `(system, tools, sent)` prefix already resident on the server.
+    fn seed_context(
+        &self,
+        _id: &str,
+        _snapshot: ContextSnapshot,
+        _system: String,
+        _tools: Vec<ToolSpec>,
+        _sent: Vec<Message>,
+    ) {
+    }
 }
 
 pub(crate) fn redact_secrets(endpoint: &url::Url, api_key: Option<&str>, message: &str) -> String {
