@@ -460,7 +460,9 @@ pub async fn get_file(
             identity.is_admin(),
             handle,
         )?;
-        let bytes = std::fs::read(&target).map_err(|_| StatusCode::NOT_FOUND)?;
+        let bytes = tokio::fs::read(&target)
+            .await
+            .map_err(|_| StatusCode::NOT_FOUND)?;
         return binary_response(&target, bytes);
     }
 
@@ -481,7 +483,9 @@ pub async fn get_file(
         .map_err(|_| StatusCode::FORBIDDEN)?;
     let target = resolve_under_root(Path::new(&sess.workspace_root), Some(rel_path))
         .map_err(|_| StatusCode::NOT_FOUND)?;
-    let bytes = std::fs::read(&target).map_err(|_| StatusCode::NOT_FOUND)?;
+    let bytes = tokio::fs::read(&target)
+        .await
+        .map_err(|_| StatusCode::NOT_FOUND)?;
     binary_response(&target, bytes)
 }
 
@@ -539,6 +543,8 @@ pub async fn get_team_preview_file(
         return Err(StatusCode::NOT_FOUND);
     };
     let target = resolve_under_root(&root, Some(clean_rel)).map_err(|_| StatusCode::NOT_FOUND)?;
-    let bytes = std::fs::read(&target).map_err(|_| StatusCode::NOT_FOUND)?;
+    let bytes = tokio::fs::read(&target)
+        .await
+        .map_err(|_| StatusCode::NOT_FOUND)?;
     binary_response(&target, bytes)
 }

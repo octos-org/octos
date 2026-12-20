@@ -26,46 +26,49 @@ fn row_to_profile(row: &rusqlite::Row<'_>) -> rusqlite::Result<ProfileSummary> {
     })
 }
 
-fn row_to_route(row: &rusqlite::Row<'_>) -> rusqlite::Result<LlmRouteSecret> {
-    let api_key: Option<String> = row.get(5)?;
-    let models_json: String = row.get(6)?;
-    let is_default: i32 = row.get(7)?;
-    let has_api_key = api_key.as_deref().is_some_and(|k| !k.trim().is_empty());
-    let api_key_masked = api_key
-        .as_deref()
-        .filter(|k| !k.trim().is_empty())
-        .map(mask_secret);
-    Ok(LlmRouteSecret {
-        config: LlmRouteConfig {
-            id: row.get(0)?,
-            profile_id: row.get(1)?,
-            provider: row.get(2)?,
-            label: row.get(3)?,
-            base_url: row.get(4)?,
-            api_key_masked,
-            has_api_key,
-            models: serde_json::from_str(&models_json).unwrap_or_default(),
-            is_default: is_default != 0,
-        },
-        api_key,
+struct RawLlmRouteRow {
+    id: String,
+    profile_id: String,
+    provider: String,
+    label: String,
+    base_url: String,
+    api_key: Option<String>,
+    models_json: String,
+    is_default: i32,
+}
+
+fn row_to_raw_route(row: &rusqlite::Row<'_>) -> rusqlite::Result<RawLlmRouteRow> {
+    Ok(RawLlmRouteRow {
+        id: row.get(0)?,
+        profile_id: row.get(1)?,
+        provider: row.get(2)?,
+        label: row.get(3)?,
+        base_url: row.get(4)?,
+        api_key: row.get(5)?,
+        models_json: row.get(6)?,
+        is_default: row.get(7)?,
     })
 }
 
-fn row_to_mcp(row: &rusqlite::Row<'_>) -> rusqlite::Result<McpConnectorConfig> {
-    let transport_json: String = row.get(3)?;
-    let enabled: i32 = row.get(4)?;
-    let transport = serde_json::from_str(&transport_json).unwrap_or_else(|_| McpTransport::Http {
-        url: String::new(),
-        headers: Default::default(),
-    });
-    Ok(McpConnectorConfig {
+struct RawMcpRow {
+    id: String,
+    profile_id: String,
+    name: String,
+    transport_json: String,
+    enabled: i32,
+    created_at_ms: i64,
+    updated_at_ms: i64,
+}
+
+fn row_to_raw_mcp(row: &rusqlite::Row<'_>) -> rusqlite::Result<RawMcpRow> {
+    Ok(RawMcpRow {
         id: row.get(0)?,
         profile_id: row.get(1)?,
         name: row.get(2)?,
-        transport,
-        enabled: enabled != 0,
-        created_at: ms_to_utc(row.get(5)?),
-        updated_at: ms_to_utc(row.get(6)?),
+        transport_json: row.get(3)?,
+        enabled: row.get(4)?,
+        created_at_ms: row.get(5)?,
+        updated_at_ms: row.get(6)?,
     })
 }
 
@@ -100,7 +103,7 @@ impl Store {
     }
 
     pub fn get_profile(&self, id: &str) -> Result<Option<ProfileSummary>> {
-        let conn = self.lock_conn();
+        let conn = self.read_conn();
         let p = conn
             .query_row(
                 "SELECT id, name, default_model, default_effort, workspace_root, created_at_ms, updated_at_ms
@@ -113,7 +116,7 @@ impl Store {
     }
 
     pub fn list_profiles(&self) -> Result<Vec<ProfileSummary>> {
-        let conn = self.lock_conn();
+        let conn = self.read_conn();
         let mut stmt = conn.prepare(
             "SELECT id, name, default_model, default_effort, workspace_root, created_at_ms, updated_at_ms
              FROM profiles ORDER BY created_at_ms ASC",
@@ -148,6 +151,51 @@ impl Store {
     // LLM routes
     // -----------------------------------------------------------------------
 
+    fn decode_route(&self, raw: RawLlmRouteRow) -> Result<LlmRouteSecret> {
+        let api_key = raw
+            .api_key
+            .as_deref()
+            .map(|stored| self.master_key.decrypt_if_encrypted(stored))
+            .transpose()?;
+        let has_api_key = api_key.as_deref().is_some_and(|k| !k.trim().is_empty());
+        let api_key_masked = api_key
+            .as_deref()
+            .filter(|k| !k.trim().is_empty())
+            .map(mask_secret);
+        Ok(LlmRouteSecret {
+            config: LlmRouteConfig {
+                id: raw.id,
+                profile_id: raw.profile_id,
+                provider: raw.provider,
+                label: raw.label,
+                base_url: raw.base_url,
+                api_key_masked,
+                has_api_key,
+                models: serde_json::from_str(&raw.models_json).unwrap_or_default(),
+                is_default: raw.is_default != 0,
+            },
+            api_key,
+        })
+    }
+
+    fn decode_mcp(&self, raw: RawMcpRow) -> Result<McpConnectorConfig> {
+        let transport_json = self.master_key.decrypt_if_encrypted(&raw.transport_json)?;
+        let transport =
+            serde_json::from_str(&transport_json).unwrap_or_else(|_| McpTransport::Http {
+                url: String::new(),
+                headers: Default::default(),
+            });
+        Ok(McpConnectorConfig {
+            id: raw.id,
+            profile_id: raw.profile_id,
+            name: raw.name,
+            transport,
+            enabled: raw.enabled != 0,
+            created_at: ms_to_utc(raw.created_at_ms),
+            updated_at: ms_to_utc(raw.updated_at_ms),
+        })
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn upsert_llm_route(
         &self,
@@ -166,6 +214,9 @@ impl Store {
             .unwrap_or_else(|| format!("llm_{}", Uuid::now_v7().simple()));
         let base_url = base_url.trim();
         let models_json = serde_json::to_string(models)?;
+        let encrypted_api_key = api_key
+            .map(|key| self.master_key.encrypt(key))
+            .transpose()?;
         let now = now_ms();
 
         let conn = self.lock_conn();
@@ -214,7 +265,7 @@ impl Store {
                 provider.trim(),
                 label.trim(),
                 base_url,
-                api_key,
+                encrypted_api_key.as_deref(),
                 models_json,
                 i32::from(is_default),
                 now,
@@ -228,16 +279,17 @@ impl Store {
     }
 
     pub fn get_llm_route(&self, id: &str) -> Result<Option<LlmRouteSecret>> {
-        let conn = self.lock_conn();
-        let route = conn
-            .query_row(
+        let raw = {
+            let conn = self.read_conn();
+            conn.query_row(
                 "SELECT id, profile_id, provider, label, base_url, api_key, models_json, is_default
                  FROM llm_routes WHERE id = ?1",
                 params![id],
-                row_to_route,
+                row_to_raw_route,
             )
-            .optional()?;
-        Ok(route)
+            .optional()?
+        };
+        raw.map(|r| self.decode_route(r)).transpose()
     }
 
     pub fn get_llm_route_for_profile(
@@ -245,16 +297,17 @@ impl Store {
         id: &str,
         profile_id: &str,
     ) -> Result<Option<LlmRouteSecret>> {
-        let conn = self.lock_conn();
-        let route = conn
-            .query_row(
+        let raw = {
+            let conn = self.read_conn();
+            conn.query_row(
                 "SELECT id, profile_id, provider, label, base_url, api_key, models_json, is_default
                  FROM llm_routes WHERE id = ?1 AND profile_id = ?2",
                 params![id, profile_id],
-                row_to_route,
+                row_to_raw_route,
             )
-            .optional()?;
-        Ok(route)
+            .optional()?
+        };
+        raw.map(|r| self.decode_route(r)).transpose()
     }
 
     pub fn select_llm_route(&self, id: &str, profile_id: &str) -> Result<bool> {
@@ -284,15 +337,16 @@ impl Store {
     }
 
     pub fn list_llm_routes(&self, profile_id: &str) -> Result<Vec<LlmRouteSecret>> {
-        let conn = self.lock_conn();
-        let mut stmt = conn.prepare(
-            "SELECT id, profile_id, provider, label, base_url, api_key, models_json, is_default
-             FROM llm_routes WHERE profile_id = ?1 ORDER BY is_default DESC, updated_at_ms DESC",
-        )?;
-        let rows = stmt
-            .query_map(params![profile_id], row_to_route)?
-            .collect::<std::result::Result<Vec<_>, _>>()?;
-        Ok(rows)
+        let raw_rows = {
+            let conn = self.read_conn();
+            let mut stmt = conn.prepare(
+                "SELECT id, profile_id, provider, label, base_url, api_key, models_json, is_default
+                 FROM llm_routes WHERE profile_id = ?1 ORDER BY is_default DESC, updated_at_ms DESC",
+            )?;
+            stmt.query_map(params![profile_id], row_to_raw_route)?
+                .collect::<std::result::Result<Vec<_>, _>>()?
+        };
+        raw_rows.into_iter().map(|r| self.decode_route(r)).collect()
     }
 
     pub fn delete_llm_route(&self, id: &str) -> Result<bool> {
@@ -335,12 +389,13 @@ impl Store {
     ) -> Result<McpConnectorConfig> {
         let id = format!("mcp_{}", Uuid::now_v7().simple());
         let transport_json = serde_json::to_string(transport)?;
+        let stored_transport = self.master_key.encrypt(&transport_json)?;
         let now = now_ms();
         let conn = self.lock_conn();
         conn.execute(
             "INSERT INTO mcp_connectors (id, profile_id, name, transport_json, enabled, created_at_ms, updated_at_ms)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6)",
-            params![id, profile_id, name.trim(), transport_json, i32::from(enabled), now],
+            params![id, profile_id, name.trim(), stored_transport, i32::from(enabled), now],
         )?;
         drop(conn);
         self.get_mcp_connector(&id)?
@@ -348,16 +403,17 @@ impl Store {
     }
 
     pub fn get_mcp_connector(&self, id: &str) -> Result<Option<McpConnectorConfig>> {
-        let conn = self.lock_conn();
-        let c = conn
-            .query_row(
+        let raw = {
+            let conn = self.read_conn();
+            conn.query_row(
                 "SELECT id, profile_id, name, transport_json, enabled, created_at_ms, updated_at_ms
                  FROM mcp_connectors WHERE id = ?1",
                 params![id],
-                row_to_mcp,
+                row_to_raw_mcp,
             )
-            .optional()?;
-        Ok(c)
+            .optional()?
+        };
+        raw.map(|r| self.decode_mcp(r)).transpose()
     }
 
     pub fn get_mcp_connector_for_profile(
@@ -365,16 +421,17 @@ impl Store {
         id: &str,
         profile_id: &str,
     ) -> Result<Option<McpConnectorConfig>> {
-        let conn = self.lock_conn();
-        let c = conn
-            .query_row(
+        let raw = {
+            let conn = self.read_conn();
+            conn.query_row(
                 "SELECT id, profile_id, name, transport_json, enabled, created_at_ms, updated_at_ms
                  FROM mcp_connectors WHERE id = ?1 AND profile_id = ?2",
                 params![id, profile_id],
-                row_to_mcp,
+                row_to_raw_mcp,
             )
-            .optional()?;
-        Ok(c)
+            .optional()?
+        };
+        raw.map(|r| self.decode_mcp(r)).transpose()
     }
 
     pub fn find_mcp_connector_by_id_or_name(
@@ -382,28 +439,30 @@ impl Store {
         profile_id: &str,
         id_or_name: &str,
     ) -> Result<Option<McpConnectorConfig>> {
-        let conn = self.lock_conn();
-        let c = conn
-            .query_row(
+        let raw = {
+            let conn = self.read_conn();
+            conn.query_row(
                 "SELECT id, profile_id, name, transport_json, enabled, created_at_ms, updated_at_ms
                  FROM mcp_connectors WHERE profile_id = ?1 AND (id = ?2 OR name = ?2) LIMIT 1",
                 params![profile_id, id_or_name],
-                row_to_mcp,
+                row_to_raw_mcp,
             )
-            .optional()?;
-        Ok(c)
+            .optional()?
+        };
+        raw.map(|r| self.decode_mcp(r)).transpose()
     }
 
     pub fn list_mcp_connectors(&self, profile_id: &str) -> Result<Vec<McpConnectorConfig>> {
-        let conn = self.lock_conn();
-        let mut stmt = conn.prepare(
-            "SELECT id, profile_id, name, transport_json, enabled, created_at_ms, updated_at_ms
-             FROM mcp_connectors WHERE profile_id = ?1 ORDER BY created_at_ms ASC",
-        )?;
-        let rows = stmt
-            .query_map(params![profile_id], row_to_mcp)?
-            .collect::<std::result::Result<Vec<_>, _>>()?;
-        Ok(rows)
+        let raw_rows = {
+            let conn = self.read_conn();
+            let mut stmt = conn.prepare(
+                "SELECT id, profile_id, name, transport_json, enabled, created_at_ms, updated_at_ms
+                 FROM mcp_connectors WHERE profile_id = ?1 ORDER BY created_at_ms ASC",
+            )?;
+            stmt.query_map(params![profile_id], row_to_raw_mcp)?
+                .collect::<std::result::Result<Vec<_>, _>>()?
+        };
+        raw_rows.into_iter().map(|r| self.decode_mcp(r)).collect()
     }
 
     pub fn update_mcp_connector(
@@ -423,11 +482,12 @@ impl Store {
         let new_transport = transport.unwrap_or(&existing.transport);
         let new_enabled = enabled.unwrap_or(existing.enabled);
         let transport_json = serde_json::to_string(new_transport)?;
+        let stored_transport = self.master_key.encrypt(&transport_json)?;
         let conn = self.lock_conn();
         conn.execute(
             "UPDATE mcp_connectors SET name = ?2, transport_json = ?3, enabled = ?4, updated_at_ms = ?5
              WHERE id = ?1",
-            params![id, new_name, transport_json, i32::from(new_enabled), now_ms()],
+            params![id, new_name, stored_transport, i32::from(new_enabled), now_ms()],
         )?;
         drop(conn);
         self.get_mcp_connector(id)
@@ -454,6 +514,7 @@ impl Store {
         let new_transport = transport.unwrap_or(&existing.transport);
         let new_enabled = enabled.unwrap_or(existing.enabled);
         let transport_json = serde_json::to_string(new_transport)?;
+        let stored_transport = self.master_key.encrypt(&transport_json)?;
         let conn = self.lock_conn();
         conn.execute(
             "UPDATE mcp_connectors SET name = ?2, transport_json = ?3, enabled = ?4, updated_at_ms = ?5
@@ -461,7 +522,7 @@ impl Store {
             params![
                 id,
                 new_name,
-                transport_json,
+                stored_transport,
                 i32::from(new_enabled),
                 now_ms(),
                 profile_id

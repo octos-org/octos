@@ -187,7 +187,7 @@ fn run_with(
     // confirms and the backup is taken.
     let scratch = tempfile::tempdir()?;
     set_private_dir_mode(scratch.path())?;
-    for name in ["octos.db", "octos.db-wal"] {
+    for name in ["octos.db", "octos.db-wal", "master.key"] {
         let src = data_dir.join(name);
         if src.exists() {
             let dst = scratch.path().join(name);
@@ -1008,6 +1008,7 @@ fn backup(from: &Path, data_dir: &Path) -> Result<PathBuf> {
         (from.join("config.json"), dir.join("config.json")),
         (data_dir.join("octos.db"), dir.join("octos.db")),
         (data_dir.join("octos.db-wal"), dir.join("octos.db-wal")),
+        (data_dir.join("master.key"), dir.join("master.key")),
     ];
     if let Ok(entries) = std::fs::read_dir(from.join("profiles")) {
         for path in entries.filter_map(|e| e.ok().map(|e| e.path())) {
@@ -1647,6 +1648,7 @@ mod tests {
             assert_eq!(mode(&b1.join("config.json")), 0o600);
             assert_eq!(mode(&b1.join("profiles/coding.json")), 0o600);
             assert_eq!(mode(&b1.join("octos.db")), 0o600);
+            assert_eq!(mode(&b1.join("master.key")), 0o600);
         }
     }
 
