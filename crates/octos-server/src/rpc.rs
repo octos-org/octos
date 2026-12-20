@@ -1,5 +1,6 @@
 //! Flat JSON-RPC 2.0 method dispatcher aligned with the `v3-slim` minimal API surface.
 
+use std::net::{IpAddr, SocketAddr};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -9,21 +10,22 @@ use octos_ui_protocol::{
     ApprovalRespondParams, CapabilitiesListResult, CapabilitiesPayload, DiffPreviewGetParams,
     DiffWorkspaceGetParams, LlmProviderCatalogItem, LoginLinkResponse, McpConnectorCreateParams,
     McpConnectorIdParams, McpConnectorSetEnabledParams, McpConnectorUpdateParams, McpTransport,
-    PermissionProfile, PermissionProfileSetParams, ProfileLlmDeleteParams, ProfileLlmSelectParams,
-    ProfileLlmTestParams, ProfileLlmTestResult, ProfileLlmUpsertParams, ProfileLocalCreateParams,
-    RpcError, ServerInstanceResult, SessionAppendMessageParams, SessionFilesListParams,
-    SessionFilesReadParams, SessionForkParams, SessionHydrateParams, SessionHydrateResult,
-    SessionIdParams, SessionListParams, SessionListResult, SessionMessagesPageParams,
-    SessionMessagesPageResult, SessionOpenParams, SessionOpenResult, SessionRollbackParams,
-    SessionSearchParams, SessionSearchResult, SessionSummary, SessionTitleSetParams,
-    SkillInstallParams, SkillRemoveParams, TeamInvitationCreateParams, TeamInvitationCreateResult,
-    TeamInvitationIdParams, TeamMemberLoginLinkParams, TeamMemberRemoveParams,
-    TeamMemberSeatSetParams, TeamOwnerSetParams, TeamPreviewSignParams, TeamPreviewSignResult,
-    TeamSeat, TeamTokenParams, TeamWorkspaceCreateParams, TeamWorkspaceFilesListParams,
-    ToolStatusItem, TurnInterruptParams, TurnStartParams, TurnStartResult,
-    UI_PROTOCOL_CAPABILITIES_SCHEMA_VERSION, UI_PROTOCOL_V2, UI_PROTOCOL_V2_SCHEMA_VERSION,
-    UiProtocolVersion, UsageSummaryParams, UserQuestionRespondParams, UserRole,
-    WorkspaceCreateParams, WorkspaceListParams, events, features, methods,
+    PermissionProfile, PermissionProfileListParams, PermissionProfileSetParams,
+    ProfileLlmDeleteParams, ProfileLlmSelectParams, ProfileLlmTestParams, ProfileLlmTestResult,
+    ProfileLlmUpsertParams, ProfileLocalCreateParams, RpcError, ServerInstanceResult,
+    SessionAppendMessageParams, SessionFilesListParams, SessionFilesReadParams, SessionForkParams,
+    SessionHydrateParams, SessionHydrateResult, SessionIdParams, SessionListParams,
+    SessionListResult, SessionMessagesPageParams, SessionMessagesPageResult, SessionOpenParams,
+    SessionOpenResult, SessionRollbackParams, SessionSearchParams, SessionSearchResult,
+    SessionSummary, SessionTitleSetParams, SkillInstallParams, SkillRemoveParams,
+    TeamInvitationCreateParams, TeamInvitationCreateResult, TeamInvitationIdParams,
+    TeamMemberLoginLinkParams, TeamMemberRemoveParams, TeamMemberSeatSetParams, TeamOwnerSetParams,
+    TeamPreviewSignParams, TeamPreviewSignResult, TeamSeat, TeamTokenParams,
+    TeamWorkspaceCreateParams, TeamWorkspaceFilesListParams, ToolStatusItem, TurnInterruptParams,
+    TurnStartParams, TurnStartResult, UI_PROTOCOL_CAPABILITIES_SCHEMA_VERSION, UI_PROTOCOL_V2,
+    UI_PROTOCOL_V2_SCHEMA_VERSION, UiProtocolVersion, UsageSummaryParams,
+    UserQuestionRespondParams, UserRole, WorkspaceCreateParams, WorkspaceListParams, events,
+    features, methods,
 };
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -42,8 +44,8 @@ use crate::goal::{
     handle_goal_update,
 };
 use crate::mcp::{
-    allow_private_urls, build_safe_http_client, install_skill, list_local_skills,
-    redact_connector_secrets, remove_skill, validate_http_url_static,
+    allow_private_urls, build_safe_http_client, install_skill, is_disallowed_ip, list_local_skills,
+    redact_connector_secrets, remove_skill, validate_http_url_static, validate_url_host_static,
 };
 
 fn parse_params<T: DeserializeOwned>(params: Value) -> Result<T, RpcError> {
@@ -155,6 +157,23 @@ fn load_session_for_write(
     Ok(sess)
 }
 
+fn attach_session_seat(
+    state: &AppState,
+    identity: &AuthIdentity,
+    mut session: SessionSummary,
+) -> Result<SessionSummary, RpcError> {
+    session.seat = if let Some(tws_id) = session.team_workspace_id.as_deref() {
+        state
+            .store
+            .effective_grant_for_user(identity.team_actor(), tws_id)
+            .map_err(map_team_err)?
+            .map(|g| g.seat)
+    } else {
+        None
+    };
+    Ok(session)
+}
+
 /// Dispatch one JSON-RPC 2.0 request.
 pub async fn dispatch(
     state: &Arc<AppState>,
@@ -232,8 +251,9 @@ pub async fn dispatch(
                 && let Some(existing) = state.store.get_session(sid).map_err(map_store_err)?
             {
                 authorize_session_read(state, identity, &existing)?;
+                let session = attach_session_seat(state, identity, existing)?;
                 return Ok(serde_json::to_value(SessionOpenResult {
-                    session: existing,
+                    session,
                     created: false,
                 })
                 .unwrap_or(json!({})));
@@ -279,26 +299,25 @@ pub async fn dispatch(
                     p.title.as_deref(),
                 )
                 .map_err(map_store_err)?;
+            let session = attach_session_seat(state, identity, session)?;
             Ok(serde_json::to_value(SessionOpenResult { session, created }).unwrap_or(json!({})))
         }
         methods::SESSION_LIST => {
             let p: SessionListParams = parse_params(params)?;
-            let owner_filter = if p.team_workspace_id.is_some() {
+            let (owner_filter, tws_seat) = if let Some(tws) = p.team_workspace_id.as_deref() {
                 // Verify caller has access to that team workspace first
-                let tws = p.team_workspace_id.as_deref().unwrap();
-                let has_grant = state
+                let grant = state
                     .store
                     .effective_grant_for_user(identity.team_actor(), tws)
-                    .map_err(map_team_err)?
-                    .is_some();
-                if !has_grant && !identity.is_admin() {
+                    .map_err(map_team_err)?;
+                if grant.is_none() && !identity.is_admin() {
                     return Err(RpcError::permission_denied("no access to team workspace"));
                 }
-                None
+                (None, grant.map(|g| g.seat))
             } else {
-                Some(identity.user.id.as_str())
+                (Some(identity.user.id.as_str()), None)
             };
-            let sessions: Vec<SessionSummary> = state
+            let mut sessions: Vec<SessionSummary> = state
                 .store
                 .list_sessions(
                     owner_filter,
@@ -311,11 +330,22 @@ pub async fn dispatch(
                 .into_iter()
                 .filter(|s| authorize_session_read(state, identity, s).is_ok())
                 .collect();
+            for s in &mut sessions {
+                if p.team_workspace_id.is_some() {
+                    s.seat = tws_seat;
+                } else if s.team_workspace_id.is_some() {
+                    *s = attach_session_seat(state, identity, s.clone())?;
+                }
+            }
             Ok(serde_json::to_value(SessionListResult { sessions }).unwrap_or(json!({})))
         }
         methods::SESSION_HYDRATE => {
             let p: SessionHydrateParams = parse_params(params)?;
-            let session = load_session_for_read(state, identity, &p.session_id)?;
+            let session = attach_session_seat(
+                state,
+                identity,
+                load_session_for_read(state, identity, &p.session_id)?,
+            )?;
             let messages = state
                 .store
                 .list_messages_after(&p.session_id, p.after_seq.unwrap_or(0))
@@ -425,6 +455,7 @@ pub async fn dispatch(
                 .get_session(&forked.session_id)
                 .map_err(map_store_err)?
                 .ok_or_else(|| RpcError::internal("forked session missing"))?;
+            let forked = attach_session_seat(state, identity, forked)?;
             Ok(json!({ "session": forked }))
         }
         methods::SESSION_ROLLBACK => {
@@ -553,13 +584,35 @@ pub async fn dispatch(
                 .await;
             Ok(json!({ "ok": true }))
         }
-        methods::PERMISSION_PROFILE_LIST => Ok(json!({
-            "profiles": [
-                { "id": "read_only", "label": "Read Only", "description": "Inspect files without mutating workspace or running write commands" },
-                { "id": "sandbox", "label": "Sandbox", "description": "Workspace-scoped execution with approval for risky commands" },
-                { "id": "full", "label": "Full", "description": "Full local execution without confirmation prompts" }
-            ]
-        })),
+        methods::PERMISSION_PROFILE_LIST => {
+            let p: PermissionProfileListParams = if params.is_null() {
+                PermissionProfileListParams::default()
+            } else {
+                parse_params(params)?
+            };
+            let current_profile = if let Some(sid) = p
+                .session_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let session = load_session_for_read(state, identity, sid)?;
+                Some(session.permission_profile)
+            } else {
+                None
+            };
+            let mut body = json!({
+                "profiles": [
+                    { "id": "read_only", "label": "Read Only", "description": "Inspect files without mutating workspace or running write commands" },
+                    { "id": "sandbox", "label": "Sandbox", "description": "Workspace-scoped execution with approval for risky commands" },
+                    { "id": "full", "label": "Full", "description": "Full local execution without confirmation prompts" }
+                ]
+            });
+            if let Some(current) = current_profile {
+                body["current_profile"] = json!(current);
+            }
+            Ok(body)
+        }
         methods::PERMISSION_PROFILE_SET => {
             let p: PermissionProfileSetParams = parse_params(params)?;
             let _ = load_session_for_write(state, identity, &p.session_id)?;
@@ -753,10 +806,50 @@ pub async fn dispatch(
         methods::PROFILE_LLM_SELECT => {
             let p: ProfileLlmSelectParams = parse_params(params)?;
             let profile_id = resolve_scoped_profile_id(identity, p.profile_id.as_deref())?;
+            let model_trimmed = p.model.trim();
+            let target_route_id = if let Some(route_id) = p
+                .route_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let Some(route) = state.store.get_llm_route(route_id).map_err(map_store_err)?
+                else {
+                    return Err(RpcError::not_found(format!(
+                        "llm route not found: {route_id}"
+                    )));
+                };
+                if route.config.profile_id != profile_id {
+                    return Err(RpcError::permission_denied(
+                        "cannot select another profile's LLM route",
+                    ));
+                }
+                Some(route.config.id)
+            } else {
+                state
+                    .store
+                    .list_llm_routes(profile_id)
+                    .map_err(map_store_err)?
+                    .into_iter()
+                    .find(|route| {
+                        route
+                            .config
+                            .models
+                            .iter()
+                            .any(|m| m.trim() == model_trimmed)
+                    })
+                    .map(|route| route.config.id)
+            };
             let profile = state
                 .store
-                .set_profile_default_model(profile_id, &p.model, p.effort.as_deref())
+                .set_profile_default_model(profile_id, model_trimmed, p.effort.as_deref())
                 .map_err(map_store_err)?;
+            if let Some(route_id) = target_route_id.as_deref() {
+                state
+                    .store
+                    .select_llm_route(route_id, profile_id)
+                    .map_err(map_store_err)?;
+            }
             Ok(json!({ "profile": profile }))
         }
         methods::PROFILE_LLM_FETCH_MODELS | methods::PROFILE_LLM_TEST => {
@@ -1847,7 +1940,7 @@ fn llm_catalog() -> Vec<LlmProviderCatalogItem> {
         LlmProviderCatalogItem {
             provider: "gemini".into(),
             display_name: "Google Gemini".into(),
-            default_base_url: "https://generativelanguage.googleapis.com/v1beta/openai".into(),
+            default_base_url: "https://generativelanguage.googleapis.com/v1beta".into(),
             default_models: vec!["gemini-2.5-pro".into(), "gemini-2.5-flash".into()],
             supports_effort: true,
         },
@@ -1883,14 +1976,366 @@ fn default_base_url_for_provider(provider: &str) -> &'static str {
         "openai" | "openai-responses" | "openai_responses" | "responses" => {
             "https://api.openai.com/v1"
         }
-        "anthropic" => "https://api.anthropic.com/v1",
-        "gemini" => "https://generativelanguage.googleapis.com/v1beta/openai",
+        "anthropic" | "claude" => "https://api.anthropic.com/v1",
+        "gemini" | "google" => "https://generativelanguage.googleapis.com/v1beta",
         "vertex" | "vertex-ai" | "vertex_ai" | "vertexai" | "vertex-gemini" | "vertex_gemini"
         | "vertex-anthropic" | "vertex_anthropic" | "vertex-claude" | "vertex_claude" => {
             "https://aiplatform.googleapis.com"
         }
+        "oasp" => "ws://127.0.0.1:8000/v1/oasp/ws",
         _ => "http://127.0.0.1:8000/v1",
     }
+}
+
+enum LlmProbeKind {
+    OpenAi,
+    Anthropic,
+    Gemini,
+    Vertex {
+        protocol: octos_llm::Protocol,
+        catalog_provider: &'static str,
+    },
+    Oasp,
+}
+
+fn classify_llm_probe(provider: &str) -> LlmProbeKind {
+    match provider.trim().to_ascii_lowercase().as_str() {
+        "anthropic" | "claude" => LlmProbeKind::Anthropic,
+        "gemini" | "google" => LlmProbeKind::Gemini,
+        "vertex" | "vertex-ai" | "vertex_ai" | "vertexai" | "vertex-gemini" | "vertex_gemini" => {
+            LlmProbeKind::Vertex {
+                protocol: octos_llm::Protocol::VertexGemini,
+                catalog_provider: "vertex",
+            }
+        }
+        "vertex-anthropic" | "vertex_anthropic" | "vertex-claude" | "vertex_claude" => {
+            LlmProbeKind::Vertex {
+                protocol: octos_llm::Protocol::VertexAnthropic,
+                catalog_provider: "vertex-anthropic",
+            }
+        }
+        "oasp" => LlmProbeKind::Oasp,
+        _ => LlmProbeKind::OpenAi,
+    }
+}
+
+fn strip_legacy_gemini_openai_suffix(trimmed: &str) -> &str {
+    const LEGACY_V1BETA: &str = "/v1beta/openai";
+    const LEGACY_V1: &str = "/v1/openai";
+    if trimmed.len() >= LEGACY_V1BETA.len()
+        && trimmed[trimmed.len() - LEGACY_V1BETA.len()..].eq_ignore_ascii_case(LEGACY_V1BETA)
+    {
+        return &trimmed[..trimmed.len() - "/openai".len()];
+    }
+    if trimmed.len() >= LEGACY_V1.len()
+        && trimmed[trimmed.len() - LEGACY_V1.len()..].eq_ignore_ascii_case(LEGACY_V1)
+    {
+        return &trimmed[..trimmed.len() - "/openai".len()];
+    }
+    trimmed
+}
+
+fn is_official_vertex_url(base_url: &str) -> bool {
+    url::Url::parse(base_url.trim()).is_ok_and(|url| {
+        url.scheme() == "https"
+            && url.username().is_empty()
+            && url.password().is_none()
+            && url.port().is_none()
+            && url
+                .host_str()
+                .is_some_and(octos_llm::vertex::is_vertex_host)
+    })
+}
+
+fn parse_openai_models(body: &Value) -> Vec<String> {
+    body["data"]
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|m| m.get("id").and_then(Value::as_str).map(ToOwned::to_owned))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn parse_gemini_models(body: &Value) -> Vec<String> {
+    body["models"]
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|m| {
+                    m.get("name")
+                        .and_then(Value::as_str)
+                        .map(|name| name.strip_prefix("models/").unwrap_or(name).to_string())
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+async fn send_models_probe(
+    req: reqwest::RequestBuilder,
+    parse_models: fn(&Value) -> Vec<String>,
+) -> ProfileLlmTestResult {
+    match req.send().await {
+        Ok(resp) => {
+            let code = resp.status().as_u16();
+            let ok = resp.status().is_success();
+            let body: Value = resp.json().await.unwrap_or(json!({}));
+            ProfileLlmTestResult {
+                ok,
+                status_code: Some(code),
+                message: if ok {
+                    None
+                } else {
+                    Some(format!("endpoint returned HTTP {code}"))
+                },
+                models: parse_models(&body),
+            }
+        }
+        Err(err) => ProfileLlmTestResult {
+            ok: false,
+            status_code: None,
+            message: Some(err.to_string()),
+            models: Vec::new(),
+        },
+    }
+}
+
+async fn connect_first_addr(addrs: &[SocketAddr]) -> std::io::Result<tokio::net::TcpStream> {
+    let mut last_err = None;
+    for addr in addrs {
+        match tokio::net::TcpStream::connect(*addr).await {
+            Ok(stream) => return Ok(stream),
+            Err(err) => last_err = Some(err),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::AddrNotAvailable,
+            "no addresses available",
+        )
+    }))
+}
+
+fn test_vertex_llm_route(
+    protocol: octos_llm::Protocol,
+    catalog_provider: &str,
+    base_url: &str,
+    api_key: Option<&str>,
+    allow_private: bool,
+) -> Result<ProfileLlmTestResult, RpcError> {
+    validate_http_url_static(base_url, allow_private).map_err(RpcError::permission_denied)?;
+    let default_models = llm_catalog()
+        .into_iter()
+        .find(|item| item.provider == catalog_provider)
+        .map(|item| item.default_models)
+        .unwrap_or_default();
+    let sample_model = default_models
+        .first()
+        .map(String::as_str)
+        .unwrap_or("gemini-2.5-pro");
+
+    let sa = if let Some(raw) = api_key.map(str::trim).filter(|s| !s.is_empty()) {
+        match octos_llm::vertex::ServiceAccount::from_json(raw) {
+            Ok(sa) => sa,
+            Err(err) => {
+                return Ok(ProfileLlmTestResult {
+                    ok: false,
+                    status_code: None,
+                    message: Some(err.to_string()),
+                    models: Vec::new(),
+                });
+            }
+        }
+    } else if is_official_vertex_url(base_url) {
+        let host_cred = std::env::var("VERTEX_SA_JSON")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .or_else(|| {
+                std::env::var("GOOGLE_APPLICATION_CREDENTIALS")
+                    .ok()
+                    .filter(|v| !v.trim().is_empty())
+            });
+        let Some(raw_env) = host_cred else {
+            return Ok(ProfileLlmTestResult {
+                ok: false,
+                status_code: None,
+                message: Some(
+                    "Vertex AI requires service account JSON (VERTEX_SA_JSON or GOOGLE_APPLICATION_CREDENTIALS)"
+                        .into(),
+                ),
+                models: Vec::new(),
+            });
+        };
+        match octos_llm::vertex::ServiceAccount::from_json_or_path(&raw_env) {
+            Ok(sa) => sa,
+            Err(err) => {
+                return Ok(ProfileLlmTestResult {
+                    ok: false,
+                    status_code: None,
+                    message: Some(err.to_string()),
+                    models: Vec::new(),
+                });
+            }
+        }
+    } else {
+        return Ok(ProfileLlmTestResult {
+            ok: false,
+            status_code: None,
+            message: Some(
+                "Vertex AI requires service account JSON (VERTEX_SA_JSON or GOOGLE_APPLICATION_CREDENTIALS)"
+                    .into(),
+            ),
+            models: Vec::new(),
+        });
+    };
+
+    if let Err(err) =
+        octos_llm::vertex::vertex_endpoint(protocol, base_url, &sa.project_id, sample_model)
+    {
+        return Ok(ProfileLlmTestResult {
+            ok: false,
+            status_code: None,
+            message: Some(err.to_string()),
+            models: Vec::new(),
+        });
+    }
+
+    Ok(ProfileLlmTestResult {
+        ok: true,
+        status_code: None,
+        message: None,
+        models: default_models,
+    })
+}
+
+async fn test_oasp_llm_route(
+    base_url: &str,
+    api_key: Option<&str>,
+    allow_private: bool,
+) -> Result<ProfileLlmTestResult, RpcError> {
+    let ws_url = octos_llm::oasp::normalize_ws_url(base_url)
+        .map_err(|err| RpcError::permission_denied(err.to_string()))?;
+    validate_url_host_static(&ws_url, allow_private).map_err(RpcError::permission_denied)?;
+
+    let original_scheme = url::Url::parse(base_url.trim())
+        .ok()
+        .map(|u| u.scheme().to_ascii_lowercase());
+    if matches!(original_scheme.as_deref(), Some("http" | "https")) {
+        let trimmed = base_url.trim().trim_end_matches('/');
+        let models_url = if let Some(prefix) = trimmed.strip_suffix("/v1/oasp/ws") {
+            format!("{prefix}/v1/models")
+        } else if trimmed.ends_with("/v1") {
+            format!("{trimmed}/models")
+        } else if trimmed.ends_with("/models") {
+            trimmed.to_string()
+        } else {
+            format!("{trimmed}/v1/models")
+        };
+        let client = build_safe_http_client(&models_url, allow_private, Duration::from_secs(10))
+            .await
+            .map_err(RpcError::permission_denied)?;
+        let mut req = client.get(&models_url);
+        if let Some(key) = api_key.map(str::trim).filter(|k| !k.is_empty()) {
+            req = req.bearer_auth(key);
+        }
+        return Ok(match req.send().await {
+            Ok(resp) => {
+                let code = resp.status().as_u16();
+                if resp.status().is_success() {
+                    let body: Value = resp.json().await.unwrap_or(json!({}));
+                    ProfileLlmTestResult {
+                        ok: true,
+                        status_code: Some(code),
+                        message: None,
+                        models: parse_openai_models(&body),
+                    }
+                } else if matches!(code, 404 | 405 | 426) {
+                    ProfileLlmTestResult {
+                        ok: true,
+                        status_code: Some(code),
+                        message: Some(format!("OASP endpoint reachable at {ws_url}")),
+                        models: Vec::new(),
+                    }
+                } else {
+                    ProfileLlmTestResult {
+                        ok: false,
+                        status_code: Some(code),
+                        message: Some(format!("endpoint returned HTTP {code}")),
+                        models: Vec::new(),
+                    }
+                }
+            }
+            Err(err) => ProfileLlmTestResult {
+                ok: false,
+                status_code: None,
+                message: Some(err.to_string()),
+                models: Vec::new(),
+            },
+        });
+    }
+
+    let port = ws_url
+        .port_or_known_default()
+        .unwrap_or(if ws_url.scheme() == "wss" { 443 } else { 80 });
+    let addrs: Vec<SocketAddr> = match ws_url.host() {
+        Some(url::Host::Ipv4(ip)) => vec![SocketAddr::new(IpAddr::V4(ip), port)],
+        Some(url::Host::Ipv6(ip)) => vec![SocketAddr::new(IpAddr::V6(ip), port)],
+        Some(url::Host::Domain(domain)) => match tokio::net::lookup_host((domain, port)).await {
+            Ok(iter) => {
+                let resolved: Vec<SocketAddr> = iter.collect();
+                if resolved.is_empty() {
+                    return Ok(ProfileLlmTestResult {
+                        ok: false,
+                        status_code: None,
+                        message: Some(format!("host `{domain}` resolved to no addresses")),
+                        models: Vec::new(),
+                    });
+                }
+                if !allow_private && resolved.iter().any(|addr| is_disallowed_ip(addr.ip())) {
+                    return Err(RpcError::permission_denied(
+                        "outbound requests to loopback, private, or link-local IP addresses are not allowed",
+                    ));
+                }
+                resolved
+            }
+            Err(err) => {
+                return Ok(ProfileLlmTestResult {
+                    ok: false,
+                    status_code: None,
+                    message: Some(format!("failed to resolve host `{domain}`: {err}")),
+                    models: Vec::new(),
+                });
+            }
+        },
+        None => return Err(RpcError::permission_denied("URL must include a host")),
+    };
+
+    Ok(
+        match tokio::time::timeout(Duration::from_secs(5), connect_first_addr(&addrs)).await {
+            Ok(Ok(_stream)) => ProfileLlmTestResult {
+                ok: true,
+                status_code: None,
+                message: None,
+                models: Vec::new(),
+            },
+            Ok(Err(err)) => ProfileLlmTestResult {
+                ok: false,
+                status_code: None,
+                message: Some(format!(
+                    "failed to connect to OASP endpoint {ws_url}: {err}"
+                )),
+                models: Vec::new(),
+            },
+            Err(_) => ProfileLlmTestResult {
+                ok: false,
+                status_code: None,
+                message: Some(format!("timed out connecting to OASP endpoint {ws_url}")),
+                models: Vec::new(),
+            },
+        },
+    )
 }
 
 async fn test_or_fetch_llm_models(
@@ -1900,6 +2345,17 @@ async fn test_or_fetch_llm_models(
 ) -> Result<ProfileLlmTestResult, RpcError> {
     let requested_profile = p.profile_id.as_deref();
     let scoped_profile = resolve_scoped_profile_id(identity, requested_profile)?;
+    let requested_provider = p
+        .provider
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let requested_base_url = p
+        .base_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
     let saved = if let Some(id) = p.id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         let Some(route) = state.store.get_llm_route(id).map_err(map_store_err)? else {
             return Err(RpcError::not_found(format!("llm route not found: {id}")));
@@ -1917,36 +2373,58 @@ async fn test_or_fetch_llm_models(
         }
         Some(route)
     } else {
-        state
+        let routes = state
             .store
             .list_llm_routes(scoped_profile)
-            .map_err(map_store_err)?
-            .into_iter()
-            .next()
+            .map_err(map_store_err)?;
+        match (requested_provider, requested_base_url) {
+            (Some(req_prov), Some(req_url)) => routes.into_iter().find(|r| {
+                r.config.provider.trim().eq_ignore_ascii_case(req_prov)
+                    && urls_match_for_credential_reuse(req_url, &r.config.base_url)
+            }),
+            (Some(req_prov), None) => routes
+                .into_iter()
+                .find(|r| r.config.provider.trim().eq_ignore_ascii_case(req_prov)),
+            (None, Some(req_url)) => routes
+                .into_iter()
+                .find(|r| urls_match_for_credential_reuse(req_url, &r.config.base_url)),
+            (None, None) => routes.into_iter().next(),
+        }
     };
 
-    let requested_base_url = p
-        .base_url
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-
-    // Never send a stored route's API key to a caller-overridden base_url that differs from
-    // the stored route's base_url.
-    let saved_key_allowed = match (requested_base_url, saved.as_ref()) {
-        (None, Some(_)) => true,
-        (Some(req_url), Some(route)) => {
-            urls_match_for_credential_reuse(req_url, &route.config.base_url)
+    let saved_matches_provider = match (requested_provider, saved.as_ref()) {
+        (Some(req_prov), Some(route)) => {
+            route.config.provider.trim().eq_ignore_ascii_case(req_prov)
         }
+        (None, Some(_)) => true,
         (_, None) => false,
     };
 
+    let provider = requested_provider
+        .map(ToOwned::to_owned)
+        .or_else(|| saved.as_ref().map(|s| s.config.provider.clone()))
+        .unwrap_or_else(|| "openai".to_string());
+
+    // Never send a stored route's API key to a caller-overridden base_url or different provider.
+    let saved_key_allowed = saved_matches_provider
+        && match (requested_base_url, saved.as_ref()) {
+            (None, Some(_)) => true,
+            (Some(req_url), Some(route)) => {
+                urls_match_for_credential_reuse(req_url, &route.config.base_url)
+            }
+            (_, None) => false,
+        };
+
     let base_url = requested_base_url
         .map(ToOwned::to_owned)
-        .or_else(|| saved.as_ref().map(|s| s.config.base_url.clone()))
-        .unwrap_or_else(|| {
-            default_base_url_for_provider(p.provider.as_deref().unwrap_or("openai")).to_string()
-        });
+        .or_else(|| {
+            if saved_matches_provider {
+                saved.as_ref().map(|s| s.config.base_url.clone())
+            } else {
+                None
+            }
+        })
+        .unwrap_or_else(|| default_base_url_for_provider(&provider).to_string());
     let api_key = p.api_key.filter(|k| !k.trim().is_empty()).or_else(|| {
         if saved_key_allowed {
             saved.and_then(|s| s.api_key)
@@ -1955,50 +2433,75 @@ async fn test_or_fetch_llm_models(
         }
     });
 
-    let url = format!("{}/models", base_url.trim_end_matches('/'));
-    let client = build_safe_http_client(
-        &url,
-        allow_private_urls(state.config.solo_mode),
-        Duration::from_secs(10),
-    )
-    .await
-    .map_err(RpcError::permission_denied)?;
-
-    let mut req = client.get(&url);
-    if let Some(key) = api_key.as_deref().filter(|k| !k.trim().is_empty()) {
-        req = req.bearer_auth(key.trim());
-    }
-    Ok(match req.send().await {
-        Ok(resp) => {
-            let code = resp.status().as_u16();
-            let ok = resp.status().is_success();
-            let body: Value = resp.json().await.unwrap_or(json!({}));
-            let models: Vec<String> = body["data"]
-                .as_array()
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(|m| m.get("id").and_then(Value::as_str).map(ToOwned::to_owned))
-                        .collect()
-                })
-                .unwrap_or_default();
-            ProfileLlmTestResult {
-                ok,
-                status_code: Some(code),
-                message: if ok {
-                    None
-                } else {
-                    Some(format!("endpoint returned HTTP {code}"))
-                },
-                models,
-            }
+    let allow_private = allow_private_urls(state.config.solo_mode);
+    match classify_llm_probe(&provider) {
+        LlmProbeKind::Vertex {
+            protocol,
+            catalog_provider,
+        } => test_vertex_llm_route(
+            protocol,
+            catalog_provider,
+            &base_url,
+            api_key.as_deref(),
+            allow_private,
+        ),
+        LlmProbeKind::Oasp => {
+            test_oasp_llm_route(&base_url, api_key.as_deref(), allow_private).await
         }
-        Err(err) => ProfileLlmTestResult {
-            ok: false,
-            status_code: None,
-            message: Some(err.to_string()),
-            models: Vec::new(),
-        },
-    })
+        LlmProbeKind::Anthropic => {
+            let trimmed = base_url.trim().trim_end_matches('/');
+            let trimmed = trimmed.strip_suffix("/messages").unwrap_or(trimmed);
+            let url = if trimmed.ends_with("/models") {
+                trimmed.to_string()
+            } else if trimmed.ends_with("/v1") {
+                format!("{trimmed}/models")
+            } else {
+                format!("{trimmed}/v1/models")
+            };
+            let client = build_safe_http_client(&url, allow_private, Duration::from_secs(10))
+                .await
+                .map_err(RpcError::permission_denied)?;
+            let mut req = client.get(&url).header("anthropic-version", "2023-06-01");
+            if let Some(key) = api_key.as_deref().map(str::trim).filter(|k| !k.is_empty()) {
+                req = req.header("x-api-key", key);
+            }
+            Ok(send_models_probe(req, parse_openai_models).await)
+        }
+        LlmProbeKind::Gemini => {
+            let trimmed = base_url.trim().trim_end_matches('/');
+            let normalized = strip_legacy_gemini_openai_suffix(trimmed);
+            let url = if normalized.ends_with("/models") {
+                normalized.to_string()
+            } else if url::Url::parse(normalized).is_ok_and(|u| {
+                u.host_str()
+                    .is_some_and(|h| h.eq_ignore_ascii_case("generativelanguage.googleapis.com"))
+                    && matches!(u.path(), "" | "/")
+            }) {
+                format!("{normalized}/v1beta/models")
+            } else {
+                format!("{normalized}/models")
+            };
+            let client = build_safe_http_client(&url, allow_private, Duration::from_secs(10))
+                .await
+                .map_err(RpcError::permission_denied)?;
+            let mut req = client.get(&url);
+            if let Some(key) = api_key.as_deref().map(str::trim).filter(|k| !k.is_empty()) {
+                req = req.header("x-goog-api-key", key);
+            }
+            Ok(send_models_probe(req, parse_gemini_models).await)
+        }
+        LlmProbeKind::OpenAi => {
+            let url = format!("{}/models", base_url.trim().trim_end_matches('/'));
+            let client = build_safe_http_client(&url, allow_private, Duration::from_secs(10))
+                .await
+                .map_err(RpcError::permission_denied)?;
+            let mut req = client.get(&url);
+            if let Some(key) = api_key.as_deref().map(str::trim).filter(|k| !k.is_empty()) {
+                req = req.bearer_auth(key);
+            }
+            Ok(send_models_probe(req, parse_openai_models).await)
+        }
+    }
 }
 
 #[cfg(test)]
@@ -2039,6 +2542,756 @@ mod tests {
             default_base_url_for_provider("vertex-claude"),
             "https://aiplatform.googleapis.com"
         );
+
+        let gemini = catalog
+            .iter()
+            .find(|item| item.provider == "gemini")
+            .expect("missing gemini catalog entry");
+        assert_eq!(
+            gemini.default_base_url,
+            "https://generativelanguage.googleapis.com/v1beta"
+        );
+        assert_eq!(
+            default_base_url_for_provider("gemini"),
+            "https://generativelanguage.googleapis.com/v1beta"
+        );
+        assert_eq!(
+            default_base_url_for_provider("google"),
+            "https://generativelanguage.googleapis.com/v1beta"
+        );
+
+        let responses = catalog
+            .iter()
+            .find(|item| item.provider == "openai-responses")
+            .expect("missing openai-responses catalog entry");
+        assert_eq!(responses.default_base_url, "https://api.openai.com/v1");
+        assert_eq!(
+            default_base_url_for_provider("openai-responses"),
+            "https://api.openai.com/v1"
+        );
+        assert_eq!(
+            default_base_url_for_provider("oasp"),
+            "ws://127.0.0.1:8000/v1/oasp/ws"
+        );
+    }
+
+    fn make_test_state(solo_mode: bool) -> (tempfile::TempDir, Arc<AppState>, AuthIdentity) {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("workspace");
+        std::fs::create_dir_all(&ws).unwrap();
+        let store = Arc::new(octos_store::Store::open(dir.path()).unwrap());
+        let cfg = crate::ServerConfig::new("127.0.0.1:0".parse().unwrap(), solo_mode, ws);
+        let state = AppState::new(cfg, store, Arc::new(crate::DefaultTurnBackend::new()));
+        let user = ensure_solo_user(&state, None, None).unwrap().user;
+        let identity = AuthIdentity {
+            user,
+            is_admin_token: false,
+            raw_token: None,
+        };
+        (dir, state, identity)
+    }
+
+    #[tokio::test]
+    async fn profile_llm_select_switches_active_default_route_and_enforces_route_ownership() {
+        let (_dir, state, _solo) = make_test_state(false);
+        let alice = state
+            .store
+            .create_user("alice@example.com", "Alice", UserRole::User)
+            .unwrap();
+        let bob = state
+            .store
+            .create_user("bob@example.com", "Bob", UserRole::User)
+            .unwrap();
+        let alice_id = AuthIdentity {
+            user: alice.clone(),
+            is_admin_token: false,
+            raw_token: None,
+        };
+        let bob_id = AuthIdentity {
+            user: bob.clone(),
+            is_admin_token: false,
+            raw_token: None,
+        };
+
+        let openai_route = dispatch(
+            &state,
+            &alice_id,
+            methods::PROFILE_LLM_UPSERT,
+            json!({
+                "provider": "openai",
+                "base_url": "https://api.openai.com/v1",
+                "api_key": "sk-openai",
+                "models": ["gpt-5", "gpt-4.1"],
+                "is_default": true
+            }),
+        )
+        .await
+        .unwrap();
+        let openai_id = openai_route["route"]["id"].as_str().unwrap().to_string();
+
+        let anthropic_route = dispatch(
+            &state,
+            &alice_id,
+            methods::PROFILE_LLM_UPSERT,
+            json!({
+                "provider": "anthropic",
+                "base_url": "https://api.anthropic.com/v1",
+                "api_key": "sk-ant",
+                "models": ["claude-sonnet-4-5"],
+                "is_default": false
+            }),
+        )
+        .await
+        .unwrap();
+        let anthropic_id = anthropic_route["route"]["id"].as_str().unwrap().to_string();
+
+        let gemini_route = dispatch(
+            &state,
+            &alice_id,
+            methods::PROFILE_LLM_UPSERT,
+            json!({
+                "provider": "gemini",
+                "api_key": "AIza-gemini",
+                "models": ["gemini-2.5-pro"],
+                "is_default": false
+            }),
+        )
+        .await
+        .unwrap();
+        let gemini_id = gemini_route["route"]["id"].as_str().unwrap().to_string();
+        assert_eq!(
+            gemini_route["route"]["base_url"],
+            "https://generativelanguage.googleapis.com/v1beta"
+        );
+
+        // Selecting a model belonging to Anthropic automatically activates Anthropic as the default route
+        let sel = dispatch(
+            &state,
+            &alice_id,
+            methods::PROFILE_LLM_SELECT,
+            json!({ "model": "claude-sonnet-4-5" }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(sel["profile"]["default_model"], "claude-sonnet-4-5");
+        let routes = state.store.list_llm_routes(&alice.id).unwrap();
+        assert_eq!(routes[0].config.id, anthropic_id);
+        assert!(routes[0].config.is_default);
+        assert!(routes.iter().skip(1).all(|r| !r.config.is_default));
+
+        // Explicit route_id activates that route even for a custom model name
+        let sel_explicit = dispatch(
+            &state,
+            &alice_id,
+            methods::PROFILE_LLM_SELECT,
+            json!({ "model": "gemini-custom-preview", "route_id": gemini_id }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            sel_explicit["profile"]["default_model"],
+            "gemini-custom-preview"
+        );
+        let routes = state.store.list_llm_routes(&alice.id).unwrap();
+        assert_eq!(routes[0].config.id, gemini_id);
+        assert!(routes[0].config.is_default);
+
+        // Selecting another profile's route_id is denied without mutating caller's profile
+        let cross_err = dispatch(
+            &state,
+            &bob_id,
+            methods::PROFILE_LLM_SELECT,
+            json!({ "model": "gpt-5", "route_id": openai_id }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            cross_err.code,
+            octos_ui_protocol::rpc_error_codes::PERMISSION_DENIED
+        );
+        assert_eq!(
+            state
+                .store
+                .get_profile(&bob.id)
+                .unwrap()
+                .and_then(|p| p.default_model),
+            None
+        );
+
+        // Nonexistent route_id returns NOT_FOUND without mutating profile
+        let missing_err = dispatch(
+            &state,
+            &alice_id,
+            methods::PROFILE_LLM_SELECT,
+            json!({ "model": "gpt-5", "route_id": "llm_does_not_exist" }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            missing_err.code,
+            octos_ui_protocol::rpc_error_codes::NOT_FOUND
+        );
+        assert_eq!(
+            state
+                .store
+                .get_profile(&alice.id)
+                .unwrap()
+                .and_then(|p| p.default_model)
+                .as_deref(),
+            Some("gemini-custom-preview")
+        );
+    }
+
+    #[tokio::test]
+    async fn profile_llm_test_does_not_steal_routes_and_handles_anthropic_gemini_vertex_oasp() {
+        use axum::{Router, http::HeaderMap, routing::get};
+        use std::sync::{
+            Mutex,
+            atomic::{AtomicUsize, Ordering},
+        };
+        use tokio::net::TcpListener;
+
+        let (_dir, state, solo_id) = make_test_state(true);
+
+        // 1. Saved OpenAI route whose mock server tracks unexpected hits
+        let openai_hits = Arc::new(AtomicUsize::new(0));
+        let openai_hits_cl = openai_hits.clone();
+        let openai_app = Router::new().route(
+            "/v1/models",
+            get(move || {
+                let hits = openai_hits_cl.clone();
+                async move {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    axum::Json(json!({ "data": [{ "id": "gpt-5" }] }))
+                }
+            }),
+        );
+        let openai_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let openai_addr = openai_listener.local_addr().unwrap();
+        let openai_task = tokio::spawn(async move {
+            let _ = axum::serve(openai_listener, openai_app).await;
+        });
+
+        dispatch(
+            &state,
+            &solo_id,
+            methods::PROFILE_LLM_UPSERT,
+            json!({
+                "provider": "openai",
+                "base_url": format!("http://{openai_addr}/v1"),
+                "api_key": "sk-openai-do-not-steal",
+                "models": ["gpt-5"],
+                "is_default": true
+            }),
+        )
+        .await
+        .unwrap();
+
+        // 2. Mock Anthropic server: verifies x-api-key + anthropic-version, no Bearer, no double /v1
+        let ant_seen = Arc::new(Mutex::new(Vec::<(
+            Option<String>,
+            Option<String>,
+            Option<String>,
+        )>::new()));
+        let ant_seen_cl = ant_seen.clone();
+        let ant_app = Router::new().route(
+            "/v1/models",
+            get(move |headers: HeaderMap| {
+                let seen = ant_seen_cl.clone();
+                async move {
+                    let x_api_key = headers
+                        .get("x-api-key")
+                        .and_then(|v| v.to_str().ok())
+                        .map(ToOwned::to_owned);
+                    let version = headers
+                        .get("anthropic-version")
+                        .and_then(|v| v.to_str().ok())
+                        .map(ToOwned::to_owned);
+                    let auth = headers
+                        .get(axum::http::header::AUTHORIZATION)
+                        .and_then(|v| v.to_str().ok())
+                        .map(ToOwned::to_owned);
+                    seen.lock().unwrap().push((x_api_key, version, auth));
+                    axum::Json(json!({
+                        "data": [
+                            { "id": "claude-sonnet-4-5" },
+                            { "id": "claude-opus-4-1" }
+                        ]
+                    }))
+                }
+            }),
+        );
+        let ant_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ant_addr = ant_listener.local_addr().unwrap();
+        let ant_task = tokio::spawn(async move {
+            let _ = axum::serve(ant_listener, ant_app).await;
+        });
+
+        // Test Anthropic with /v1 suffix and explicit api_key
+        let ant_res = dispatch(
+            &state,
+            &solo_id,
+            methods::PROFILE_LLM_TEST,
+            json!({
+                "provider": "anthropic",
+                "base_url": format!("http://{ant_addr}/v1"),
+                "api_key": "sk-ant-key-123"
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(ant_res["ok"], true);
+        assert_eq!(
+            ant_res["models"],
+            json!(["claude-sonnet-4-5", "claude-opus-4-1"])
+        );
+
+        // Test Anthropic without /v1 suffix and WITHOUT api_key: must NOT steal OpenAI's saved key
+        let ant_res2 = dispatch(
+            &state,
+            &solo_id,
+            methods::PROFILE_LLM_FETCH_MODELS,
+            json!({
+                "provider": "anthropic",
+                "base_url": format!("http://{ant_addr}")
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(ant_res2["ok"], true);
+        assert_eq!(openai_hits.load(Ordering::SeqCst), 0);
+        {
+            let recorded = ant_seen.lock().unwrap();
+            assert_eq!(recorded.len(), 2);
+            assert_eq!(
+                recorded[0],
+                (
+                    Some("sk-ant-key-123".into()),
+                    Some("2023-06-01".into()),
+                    None
+                )
+            );
+            assert_eq!(recorded[1], (None, Some("2023-06-01".into()), None));
+        }
+        ant_task.abort();
+
+        // 3. Mock Gemini server: verifies legacy /v1beta/openai normalization, x-goog-api-key, models/ stripping
+        let gem_seen = Arc::new(Mutex::new(Option::<(Option<String>, Option<String>)>::None));
+        let gem_seen_cl = gem_seen.clone();
+        let gem_app = Router::new().route(
+            "/v1beta/models",
+            get(move |headers: HeaderMap| {
+                let seen = gem_seen_cl.clone();
+                async move {
+                    let goog_key = headers
+                        .get("x-goog-api-key")
+                        .and_then(|v| v.to_str().ok())
+                        .map(ToOwned::to_owned);
+                    let auth = headers
+                        .get(axum::http::header::AUTHORIZATION)
+                        .and_then(|v| v.to_str().ok())
+                        .map(ToOwned::to_owned);
+                    *seen.lock().unwrap() = Some((goog_key, auth));
+                    axum::Json(json!({
+                        "models": [
+                            { "name": "models/gemini-2.5-pro" },
+                            { "name": "models/gemini-2.5-flash" }
+                        ]
+                    }))
+                }
+            }),
+        );
+        let gem_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let gem_addr = gem_listener.local_addr().unwrap();
+        let gem_task = tokio::spawn(async move {
+            let _ = axum::serve(gem_listener, gem_app).await;
+        });
+
+        let gem_res = dispatch(
+            &state,
+            &solo_id,
+            methods::PROFILE_LLM_FETCH_MODELS,
+            json!({
+                "provider": "gemini",
+                "base_url": format!("http://{gem_addr}/v1beta/openai"),
+                "api_key": "AIza-test-secret"
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(gem_res["ok"], true);
+        assert_eq!(
+            gem_res["models"],
+            json!(["gemini-2.5-pro", "gemini-2.5-flash"])
+        );
+        assert_eq!(
+            *gem_seen.lock().unwrap(),
+            Some((Some("AIza-test-secret".into()), None))
+        );
+        gem_task.abort();
+
+        // 4. Vertex & Vertex-Anthropic validation
+        let valid_sa = json!({
+            "type": "service_account",
+            "project_id": "octos-test-proj",
+            "client_email": "bot@octos-test-proj.iam.gserviceaccount.com",
+            "private_key": "-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC\n-----END PRIVATE KEY-----\n",
+            "token_uri": "https://oauth2.googleapis.com/token"
+        })
+        .to_string();
+
+        let v_gemini = dispatch(
+            &state,
+            &solo_id,
+            methods::PROFILE_LLM_TEST,
+            json!({
+                "provider": "vertex",
+                "api_key": valid_sa
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(v_gemini["ok"], true);
+        assert_eq!(
+            v_gemini["models"],
+            json!(["gemini-2.5-pro", "gemini-2.5-flash"])
+        );
+
+        let v_claude = dispatch(
+            &state,
+            &solo_id,
+            methods::PROFILE_LLM_TEST,
+            json!({
+                "provider": "vertex-anthropic",
+                "base_url": "https://us-east5-aiplatform.googleapis.com",
+                "api_key": valid_sa
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(v_claude["ok"], true);
+        assert_eq!(
+            v_claude["models"],
+            json!(["claude-sonnet-4-5@20250929", "claude-opus-4-6"])
+        );
+
+        // Invalid Vertex JSON & non-JSON path rejected cleanly (never steals OpenAI key or reads disk)
+        for bad_cred in ["{not-json", "{\"type\":\"service_account\"}", "/etc/passwd"] {
+            let bad_res = dispatch(
+                &state,
+                &solo_id,
+                methods::PROFILE_LLM_TEST,
+                json!({
+                    "provider": "vertex-ai",
+                    "api_key": bad_cred
+                }),
+            )
+            .await
+            .unwrap();
+            assert_eq!(bad_res["ok"], false, "expected failure for {bad_cred}");
+            assert!(bad_res["message"].as_str().is_some());
+        }
+        assert_eq!(openai_hits.load(Ordering::SeqCst), 0);
+
+        // 5. OASP: ws:// reachability, unreachable clean error, http:// /v1/models, and multi-user SSRF check
+        let oasp_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let oasp_addr = oasp_listener.local_addr().unwrap();
+        let oasp_accept = tokio::spawn(async move {
+            let _ = oasp_listener.accept().await;
+        });
+        let oasp_ws_ok = dispatch(
+            &state,
+            &solo_id,
+            methods::PROFILE_LLM_TEST,
+            json!({
+                "provider": "oasp",
+                "base_url": format!("ws://{oasp_addr}/v1/oasp/ws")
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(oasp_ws_ok["ok"], true);
+        oasp_accept.abort();
+
+        // Bind then drop a listener to guarantee an unused closed port on loopback
+        let closed_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let closed_addr = closed_listener.local_addr().unwrap();
+        drop(closed_listener);
+        let oasp_ws_down = dispatch(
+            &state,
+            &solo_id,
+            methods::PROFILE_LLM_TEST,
+            json!({
+                "provider": "oasp",
+                "base_url": format!("ws://{closed_addr}/v1/oasp/ws")
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(oasp_ws_down["ok"], false);
+        assert!(
+            oasp_ws_down["message"]
+                .as_str()
+                .is_some_and(|m| m.contains("failed to connect"))
+        );
+
+        // OASP with http:// hits /v1/models and parses models
+        let oasp_http_ok = dispatch(
+            &state,
+            &solo_id,
+            methods::PROFILE_LLM_FETCH_MODELS,
+            json!({
+                "provider": "oasp",
+                "base_url": format!("http://{openai_addr}")
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(oasp_http_ok["ok"], true);
+        assert_eq!(oasp_http_ok["models"], json!(["gpt-5"]));
+        openai_task.abort();
+
+        // Multi-user SSRF check rejects private ws:// and unix:// for OASP and loopback for Vertex
+        let (_mu_dir, mu_state, _mu_solo) = make_test_state(false);
+        let mu_user = mu_state
+            .store
+            .create_user("user@example.com", "User", UserRole::User)
+            .unwrap();
+        let mu_id = AuthIdentity {
+            user: mu_user,
+            is_admin_token: false,
+            raw_token: None,
+        };
+        for (provider, url) in [
+            ("oasp", "ws://127.0.0.1:8000/v1/oasp/ws"),
+            ("oasp", "ws://localhost:8000/v1/oasp/ws"),
+            ("oasp", "unix:///tmp/oasp.sock"),
+            ("vertex", "http://127.0.0.1:8000"),
+        ] {
+            let err = dispatch(
+                &mu_state,
+                &mu_id,
+                methods::PROFILE_LLM_TEST,
+                json!({ "provider": provider, "base_url": url }),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(
+                err.code,
+                octos_ui_protocol::rpc_error_codes::PERMISSION_DENIED,
+                "expected SSRF/scheme PERMISSION_DENIED for {provider} {url}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn permission_profile_list_returns_current_profile_and_session_summary_carries_team_seat()
+    {
+        let (_dir, state, _solo) = make_test_state(false);
+        let owner = state
+            .store
+            .create_user("owner@example.com", "Owner", UserRole::User)
+            .unwrap();
+        let editor = state
+            .store
+            .create_user("editor@example.com", "Editor", UserRole::User)
+            .unwrap();
+        let reviewer = state
+            .store
+            .create_user("reviewer@example.com", "Reviewer", UserRole::User)
+            .unwrap();
+        let outsider = state
+            .store
+            .create_user("outsider@example.com", "Outsider", UserRole::User)
+            .unwrap();
+
+        let owner_id = AuthIdentity {
+            user: owner.clone(),
+            is_admin_token: false,
+            raw_token: None,
+        };
+        let editor_id = AuthIdentity {
+            user: editor.clone(),
+            is_admin_token: false,
+            raw_token: None,
+        };
+        let reviewer_id = AuthIdentity {
+            user: reviewer.clone(),
+            is_admin_token: false,
+            raw_token: None,
+        };
+        let outsider_id = AuthIdentity {
+            user: outsider.clone(),
+            is_admin_token: false,
+            raw_token: None,
+        };
+
+        // 1. permission/profile/list without session_id (empty object or null) stays compatible
+        let bare = dispatch(
+            &state,
+            &owner_id,
+            methods::PERMISSION_PROFILE_LIST,
+            json!({}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(bare["profiles"].as_array().unwrap().len(), 3);
+        assert!(bare.get("current_profile").is_none());
+        let null_params = dispatch(
+            &state,
+            &owner_id,
+            methods::PERMISSION_PROFILE_LIST,
+            Value::Null,
+        )
+        .await
+        .unwrap();
+        assert_eq!(null_params["profiles"].as_array().unwrap().len(), 3);
+
+        // 2. Personal session omits `seat` and reports current_profile accurately
+        let personal = dispatch(&state, &owner_id, methods::SESSION_OPEN, json!({}))
+            .await
+            .unwrap();
+        let personal_sid = personal["session"]["session_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(personal["session"].get("seat").is_none());
+
+        let perm_default = dispatch(
+            &state,
+            &owner_id,
+            methods::PERMISSION_PROFILE_LIST,
+            json!({ "session_id": personal_sid }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(perm_default["current_profile"], "sandbox");
+
+        dispatch(
+            &state,
+            &owner_id,
+            methods::PERMISSION_PROFILE_SET,
+            json!({ "session_id": personal_sid, "profile": "read_only" }),
+        )
+        .await
+        .unwrap();
+        let perm_updated = dispatch(
+            &state,
+            &owner_id,
+            methods::PERMISSION_PROFILE_LIST,
+            json!({ "session_id": personal_sid }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(perm_updated["current_profile"], "read_only");
+
+        // Unauthorized caller cannot read another user's session permission profile
+        let denied = dispatch(
+            &state,
+            &outsider_id,
+            methods::PERMISSION_PROFILE_LIST,
+            json!({ "session_id": personal_sid }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            denied.code,
+            octos_ui_protocol::rpc_error_codes::PERMISSION_DENIED
+        );
+
+        // 3. Team sessions populate caller's seat on open, hydrate, list, and fork
+        state.store.set_team_owner(&owner.id).unwrap();
+        let tws = state
+            .store
+            .create_team_workspace(&owner.id, "Seat Team", None)
+            .unwrap();
+        let (_, ed_tok) = state
+            .store
+            .create_invitation(
+                &owner.id,
+                &editor.email,
+                &tws.workspace_id,
+                TeamSeat::Editor,
+            )
+            .unwrap();
+        state
+            .store
+            .accept_invitation(&ed_tok, editor_id.team_actor(), &editor.email)
+            .unwrap();
+        let (_, rev_tok) = state
+            .store
+            .create_invitation(
+                &owner.id,
+                &reviewer.email,
+                &tws.workspace_id,
+                TeamSeat::Reviewer,
+            )
+            .unwrap();
+        state
+            .store
+            .accept_invitation(&rev_tok, reviewer_id.team_actor(), &reviewer.email)
+            .unwrap();
+
+        let opened = dispatch(
+            &state,
+            &owner_id,
+            methods::SESSION_OPEN,
+            json!({ "team_workspace_id": tws.workspace_id }),
+        )
+        .await
+        .unwrap();
+        let team_sid = opened["session"]["session_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert_eq!(opened["session"]["seat"], "owner");
+
+        for (caller, expected_seat) in [
+            (&owner_id, "owner"),
+            (&editor_id, "editor"),
+            (&reviewer_id, "reviewer"),
+        ] {
+            let reopened = dispatch(
+                &state,
+                caller,
+                methods::SESSION_OPEN,
+                json!({ "session_id": team_sid }),
+            )
+            .await
+            .unwrap();
+            assert_eq!(reopened["session"]["seat"], expected_seat);
+
+            let hydrated = dispatch(
+                &state,
+                caller,
+                methods::SESSION_HYDRATE,
+                json!({ "session_id": team_sid }),
+            )
+            .await
+            .unwrap();
+            assert_eq!(hydrated["session"]["seat"], expected_seat);
+
+            let listed = dispatch(
+                &state,
+                caller,
+                methods::SESSION_LIST,
+                json!({ "team_workspace_id": tws.workspace_id }),
+            )
+            .await
+            .unwrap();
+            assert_eq!(listed["sessions"][0]["seat"], expected_seat);
+        }
+
+        // permission/profile/list accepts optional team_workspace_id alongside session_id
+        let team_perm = dispatch(
+            &state,
+            &reviewer_id,
+            methods::PERMISSION_PROFILE_LIST,
+            json!({ "session_id": team_sid, "team_workspace_id": tws.workspace_id }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(team_perm["current_profile"], "sandbox");
     }
 
     #[tokio::test]

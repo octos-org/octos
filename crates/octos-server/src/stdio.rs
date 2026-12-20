@@ -362,30 +362,17 @@ where
                     return;
                 }
             };
-            let reply_text =
-                match crate::rpc::dispatch(&state_cl, &fresh_identity, &method, params).await {
-                    Ok(result) => {
-                        let mut subs = subs_cl.write().await;
-                        if let Some(sid) = req_sid {
-                            if method == methods::SESSION_DELETE {
-                                subs.remove(&sid);
-                            } else {
-                                subs.insert(sid);
-                            }
-                        }
-                        if let Some(sid) = result
-                            .get("session")
-                            .and_then(|s| s.get("session_id"))
-                            .and_then(|v| v.as_str())
-                            .filter(|s| !s.is_empty())
-                        {
-                            subs.insert(sid.to_string());
-                        }
-                        drop(subs);
-                        to_compact_json(&RpcResponse::new(req_id, result)).ok()
-                    }
-                    Err(err) => to_compact_json(&RpcErrorResponse::new(Some(req_id), err)).ok(),
-                };
+            let reply_text = match crate::rpc::dispatch(&state_cl, &fresh_identity, &method, params)
+                .await
+            {
+                Ok(result) => {
+                    let mut subs = subs_cl.write().await;
+                    crate::ws::update_subscriptions_from_rpc(&mut subs, &method, req_sid, &result);
+                    drop(subs);
+                    to_compact_json(&RpcResponse::new(req_id, result)).ok()
+                }
+                Err(err) => to_compact_json(&RpcErrorResponse::new(Some(req_id), err)).ok(),
+            };
             if let Some(raw) = reply_text {
                 let _ = out_cl.send(raw).await;
             }
