@@ -5,17 +5,31 @@
 //! each configured backup provider in order and invokes an optional failover callback.
 
 use std::{
-    sync::{Arc, Mutex},
+    collections::HashMap,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, Instant},
 };
 
-use futures::{StreamExt, stream::BoxStream};
+use futures::{StreamExt, future::BoxFuture, stream::BoxStream};
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 
-use crate::{Error, Event, LlmProvider, Request};
+use crate::{Error, Event, LlmProvider, Request, SessionControl};
 
 const DEFAULT_ROUTE_COOLDOWN: Duration = Duration::from_secs(60);
+const MAX_FALLBACK_CONTEXTS: usize = 128;
+
+#[derive(Default)]
+struct FallbackContext {
+    /// Lazily-created per-route context IDs, indexed by `FallbackProvider::providers`.
+    route_ids: Vec<Option<String>>,
+    /// Index of the route that last succeeded for this context.
+    active_route: Option<usize>,
+    last_used: u64,
+}
 
 /// A provider paired with a human-readable label (e.g. `openai/gpt-4.1`).
 #[derive(Clone)]
@@ -50,6 +64,8 @@ pub struct FallbackProvider {
     on_failover: Option<FailoverCallback>,
     cooldown: Duration,
     cooldown_until: Arc<Mutex<Vec<Option<Instant>>>>,
+    contexts: Arc<Mutex<HashMap<String, FallbackContext>>>,
+    context_tick: Arc<AtomicU64>,
 }
 
 impl FallbackProvider {
@@ -63,6 +79,8 @@ impl FallbackProvider {
             on_failover: None,
             cooldown: DEFAULT_ROUTE_COOLDOWN,
             cooldown_until: Arc::new(Mutex::new(vec![None; len])),
+            contexts: Arc::new(Mutex::new(HashMap::new())),
+            context_tick: Arc::new(AtomicU64::new(1)),
         }
     }
 
@@ -111,11 +129,93 @@ impl FallbackProvider {
         }
     }
 
+    fn next_context_tick(&self) -> u64 {
+        self.context_tick.fetch_add(1, Ordering::Relaxed)
+    }
+
+    async fn route_context_id(&self, logical_id: &str, route_idx: usize) -> Option<String> {
+        let control = self.providers.get(route_idx)?.provider.control()?;
+        {
+            let mut map = self.contexts.lock().unwrap();
+            let entry = map.get_mut(logical_id)?;
+            entry.last_used = self.next_context_tick();
+            if let Some(existing) = entry.route_ids.get(route_idx).and_then(Option::as_ref) {
+                return Some(existing.clone());
+            }
+        }
+        let created = control.create_context(None).await.ok()?;
+        let winner = {
+            let mut map = self.contexts.lock().unwrap();
+            if let Some(entry) = map.get_mut(logical_id) {
+                entry.last_used = self.next_context_tick();
+                if let Some(slot) = entry.route_ids.get_mut(route_idx) {
+                    if let Some(existing) = slot.as_ref() {
+                        Some(existing.clone())
+                    } else {
+                        *slot = Some(created.clone());
+                        return Some(created);
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        };
+        let _ = control.drop_context(&created).await;
+        winner
+    }
+
+    fn active_route_context(&self, logical_id: &str) -> Option<(usize, String)> {
+        let mut map = self.contexts.lock().unwrap();
+        let entry = map.get_mut(logical_id)?;
+        entry.last_used = self.next_context_tick();
+        if let Some(active) = entry.active_route
+            && let Some(id) = entry.route_ids.get(active).and_then(Option::as_ref)
+        {
+            return Some((active, id.clone()));
+        }
+        entry
+            .route_ids
+            .iter()
+            .enumerate()
+            .find_map(|(idx, id)| id.as_ref().map(|id| (idx, id.clone())))
+    }
+
+    async fn drop_route_contexts(
+        providers: &[NamedProvider],
+        route_ids: Vec<Option<String>>,
+    ) -> Result<(), Error> {
+        let mut first_error = None;
+        for (idx, route_ctx) in route_ids.into_iter().enumerate() {
+            let Some(route_ctx) = route_ctx else {
+                continue;
+            };
+            let Some(control) = providers.get(idx).and_then(|p| p.provider.control()) else {
+                continue;
+            };
+            if let Err(err) = control.drop_context(&route_ctx).await
+                && first_error.is_none()
+            {
+                first_error = Some(err);
+            }
+        }
+        match first_error {
+            Some(err) => Err(err),
+            None => Ok(()),
+        }
+    }
+
     async fn run(self, request: Request, tx: &mpsc::Sender<Result<Event, Error>>) {
         let order = self.candidate_order();
+        let logical_context = request.context_id.clone();
         for (pos, &idx) in order.iter().enumerate() {
             let entry = &self.providers[idx];
-            let mut stream = entry.provider.stream(request.clone());
+            let mut route_req = request.clone();
+            if let Some(ref logical_id) = logical_context {
+                route_req.context_id = self.route_context_id(logical_id, idx).await;
+            }
+            let mut stream = entry.provider.stream(route_req);
             let mut emitted_any = false;
             let mut failed: Option<Error> = None;
 
@@ -136,6 +236,12 @@ impl FallbackProvider {
 
             let Some(err) = failed else {
                 self.clear_cooldown(idx);
+                if let Some(ref logical_id) = logical_context
+                    && let Some(ctx) = self.contexts.lock().unwrap().get_mut(logical_id)
+                {
+                    ctx.active_route = Some(idx);
+                    ctx.last_used = self.next_context_tick();
+                }
                 return;
             };
 
@@ -164,6 +270,131 @@ impl FallbackProvider {
     }
 }
 
+impl SessionControl for FallbackProvider {
+    fn create_context<'a>(
+        &'a self,
+        parent: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<String, Error>> {
+        Box::pin(async move {
+            static NEXT: AtomicU64 = AtomicU64::new(1);
+            let id = format!("fb-ctx-{}", NEXT.fetch_add(1, Ordering::Relaxed));
+            let mut route_ids = vec![None; self.providers.len()];
+            let mut active_route = None;
+            if let Some(parent_id) = parent {
+                let parent_snapshot = {
+                    let mut map = self.contexts.lock().unwrap();
+                    map.get_mut(parent_id).map(|entry| {
+                        entry.last_used = self.next_context_tick();
+                        (entry.route_ids.clone(), entry.active_route)
+                    })
+                };
+                if let Some((parent_routes, parent_active)) = parent_snapshot {
+                    for (idx, parent_route_ctx) in parent_routes.into_iter().enumerate() {
+                        let Some(parent_route_ctx) = parent_route_ctx else {
+                            continue;
+                        };
+                        let Some(control) =
+                            self.providers.get(idx).and_then(|p| p.provider.control())
+                        else {
+                            continue;
+                        };
+                        match control.create_context(Some(&parent_route_ctx)).await {
+                            Ok(forked) => route_ids[idx] = Some(forked),
+                            Err(err) => {
+                                let _ = Self::drop_route_contexts(&self.providers, route_ids).await;
+                                return Err(err);
+                            }
+                        }
+                    }
+                    active_route = parent_active;
+                }
+            }
+            let evicted = {
+                let mut map = self.contexts.lock().unwrap();
+                let mut evicted = Vec::new();
+                while map.len() >= MAX_FALLBACK_CONTEXTS {
+                    let Some(oldest) = map
+                        .iter()
+                        .min_by_key(|(_, entry)| entry.last_used)
+                        .map(|(k, _)| k.clone())
+                    else {
+                        break;
+                    };
+                    if let Some(removed) = map.remove(&oldest) {
+                        evicted.push(removed.route_ids);
+                    }
+                }
+                map.insert(
+                    id.clone(),
+                    FallbackContext {
+                        route_ids,
+                        active_route,
+                        last_used: self.next_context_tick(),
+                    },
+                );
+                evicted
+            };
+            if !evicted.is_empty()
+                && let Ok(rt) = tokio::runtime::Handle::try_current()
+            {
+                let providers = self.providers.clone();
+                rt.spawn(async move {
+                    for route_ids in evicted {
+                        let _ = Self::drop_route_contexts(&providers, route_ids).await;
+                    }
+                });
+            }
+            Ok(id)
+        })
+    }
+
+    fn drop_context<'a>(&'a self, id: &'a str) -> BoxFuture<'a, Result<(), Error>> {
+        Box::pin(async move {
+            let removed = self.contexts.lock().unwrap().remove(id);
+            if let Some(entry) = removed {
+                Self::drop_route_contexts(&self.providers, entry.route_ids).await?;
+            }
+            Ok(())
+        })
+    }
+
+    fn pin_context<'a>(&'a self, id: &'a str, ttl: Duration) -> BoxFuture<'a, Result<(), Error>> {
+        Box::pin(async move {
+            let Some((route_idx, route_ctx)) = self.active_route_context(id) else {
+                return Ok(());
+            };
+            let Some(control) = self
+                .providers
+                .get(route_idx)
+                .and_then(|p| p.provider.control())
+            else {
+                return Ok(());
+            };
+            control.pin_context(&route_ctx, ttl).await
+        })
+    }
+
+    fn hint_tool_wait<'a>(
+        &'a self,
+        id: &'a str,
+        eta: Duration,
+    ) -> BoxFuture<'a, Result<(), Error>> {
+        Box::pin(async move {
+            let Some((route_idx, route_ctx)) = self.active_route_context(id) else {
+                return Ok(());
+            };
+            let Some(control) = self
+                .providers
+                .get(route_idx)
+                .and_then(|p| p.provider.control())
+            else {
+                return Ok(());
+            };
+            control.hint_tool_wait(&route_ctx, eta).await
+        })
+    }
+}
+
 impl LlmProvider for FallbackProvider {
     fn stream(&self, request: Request) -> BoxStream<'static, Result<Event, Error>> {
         let runner = self.clone();
@@ -177,10 +408,13 @@ impl LlmProvider for FallbackProvider {
         ReceiverStream::new(rx).boxed()
     }
 
-    /// The contexts of the primary route. A backup does not know them and
-    /// answers a request that names one as if it named none.
-    fn control(&self) -> Option<&dyn crate::SessionControl> {
-        self.providers.first()?.provider.control()
+    /// Context lifecycle across whichever primary or backup routes support
+    /// [`SessionControl`], materialized lazily per route on first use.
+    fn control(&self) -> Option<&dyn SessionControl> {
+        self.providers
+            .iter()
+            .any(|p| p.provider.control().is_some())
+            .then_some(self)
     }
 }
 
@@ -406,5 +640,188 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(35)).await;
         let _ = fp.stream(dummy_request()).collect::<Vec<_>>().await;
         assert_eq!(primary_hits.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn session_control_lazily_materializes_and_cleans_up_backup_and_primary_contexts() {
+        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+        struct ContextRoute {
+            prefix: &'static str,
+            next_id: AtomicU64,
+            fail: AtomicBool,
+            events: Arc<Mutex<Vec<String>>>,
+        }
+
+        impl ContextRoute {
+            fn new(prefix: &'static str, fail: bool) -> Arc<Self> {
+                Arc::new(Self {
+                    prefix,
+                    next_id: AtomicU64::new(1),
+                    fail: AtomicBool::new(fail),
+                    events: Arc::new(Mutex::new(Vec::new())),
+                })
+            }
+        }
+
+        impl SessionControl for ContextRoute {
+            fn create_context<'a>(
+                &'a self,
+                parent: Option<&'a str>,
+            ) -> BoxFuture<'a, Result<String, Error>> {
+                let id = format!(
+                    "{}-{}",
+                    self.prefix,
+                    self.next_id.fetch_add(1, Ordering::Relaxed)
+                );
+                self.events
+                    .lock()
+                    .unwrap()
+                    .push(format!("create({parent:?})->{id}"));
+                Box::pin(async move { Ok(id) })
+            }
+
+            fn drop_context<'a>(&'a self, id: &'a str) -> BoxFuture<'a, Result<(), Error>> {
+                self.events.lock().unwrap().push(format!("drop({id})"));
+                Box::pin(async { Ok(()) })
+            }
+
+            fn pin_context<'a>(
+                &'a self,
+                id: &'a str,
+                _ttl: Duration,
+            ) -> BoxFuture<'a, Result<(), Error>> {
+                self.events.lock().unwrap().push(format!("pin({id})"));
+                Box::pin(async { Ok(()) })
+            }
+
+            fn hint_tool_wait<'a>(
+                &'a self,
+                id: &'a str,
+                _eta: Duration,
+            ) -> BoxFuture<'a, Result<(), Error>> {
+                self.events.lock().unwrap().push(format!("hint({id})"));
+                Box::pin(async { Ok(()) })
+            }
+        }
+
+        impl LlmProvider for ContextRoute {
+            fn stream(&self, request: Request) -> BoxStream<'static, Result<Event, Error>> {
+                self.events
+                    .lock()
+                    .unwrap()
+                    .push(format!("stream({:?})", request.context_id));
+                if self.fail.load(Ordering::SeqCst) {
+                    return Box::pin(stream::iter(vec![Err(Error::Http {
+                        status: 503,
+                        message: "overloaded".into(),
+                    })]));
+                }
+                Box::pin(stream::iter(vec![Ok(Event::Done {
+                    reason: StopReason::EndTurn,
+                    blocks: vec![Block::Text {
+                        text: format!("ok-{}", self.prefix),
+                    }],
+                })]))
+            }
+
+            fn control(&self) -> Option<&dyn SessionControl> {
+                Some(self)
+            }
+        }
+
+        // Plain non-context routes still advertise no SessionControl.
+        let plain = FallbackProvider::new(
+            NamedProvider::new("p1", Arc::new(StaticStreamProvider { items: vec![] })),
+            vec![NamedProvider::new(
+                "p2",
+                Arc::new(StaticStreamProvider { items: vec![] }),
+            )],
+        );
+        assert!(plain.control().is_none());
+
+        // Non-context failing primary + context-capable backup: backup context is created lazily
+        // only when failover occurs, reused across turns, receives pin/hint, and is dropped.
+        let backup = ContextRoute::new("bak", false);
+        let fp = FallbackProvider::new(
+            NamedProvider::new(
+                "http/primary",
+                Arc::new(StaticStreamProvider {
+                    items: vec![Err(Error::Http {
+                        status: 503,
+                        message: "down".into(),
+                    })],
+                }),
+            ),
+            vec![NamedProvider::new("oasp/backup", backup.clone())],
+        );
+        let ctrl = fp.control().expect("backup supports SessionControl");
+        let logical = ctrl.create_context(None).await.unwrap();
+        assert!(
+            backup.events.lock().unwrap().is_empty(),
+            "backup context must stay lazy before failover"
+        );
+        let mut req = dummy_request();
+        req.context_id = Some(logical.clone());
+        let _: Vec<_> = fp.stream(req.clone()).collect().await;
+        let _: Vec<_> = fp.stream(req).collect().await;
+        ctrl.hint_tool_wait(&logical, Duration::from_secs(5))
+            .await
+            .unwrap();
+        ctrl.pin_context(&logical, Duration::from_secs(60))
+            .await
+            .unwrap();
+        ctrl.drop_context(&logical).await.unwrap();
+        assert_eq!(
+            *backup.events.lock().unwrap(),
+            vec![
+                "create(None)->bak-1",
+                "stream(Some(\"bak-1\"))",
+                "stream(Some(\"bak-1\"))",
+                "hint(bak-1)",
+                "pin(bak-1)",
+                "drop(bak-1)",
+            ]
+        );
+
+        // Two context-capable routes: primary runs Turn 1, then fails over to backup on Turn 2.
+        // Forking copies materialized routes and drop cleans up both routes.
+        let p_route = ContextRoute::new("pri", false);
+        let b_route = ContextRoute::new("bak", false);
+        let fp2 = FallbackProvider::new(
+            NamedProvider::new("oasp/primary", p_route.clone()),
+            vec![NamedProvider::new("oasp/backup", b_route.clone())],
+        );
+        let ctrl2 = fp2.control().unwrap();
+        let parent = ctrl2.create_context(None).await.unwrap();
+        let mut req2 = dummy_request();
+        req2.context_id = Some(parent.clone());
+        let _: Vec<_> = fp2.stream(req2.clone()).collect().await;
+        p_route.fail.store(true, Ordering::SeqCst);
+        let _: Vec<_> = fp2.stream(req2).collect().await;
+        let child = ctrl2.create_context(Some(&parent)).await.unwrap();
+        ctrl2.drop_context(&parent).await.unwrap();
+        ctrl2.drop_context(&child).await.unwrap();
+        assert_eq!(
+            *p_route.events.lock().unwrap(),
+            vec![
+                "create(None)->pri-1",
+                "stream(Some(\"pri-1\"))",
+                "stream(Some(\"pri-1\"))",
+                "create(Some(\"pri-1\"))->pri-2",
+                "drop(pri-1)",
+                "drop(pri-2)",
+            ]
+        );
+        assert_eq!(
+            *b_route.events.lock().unwrap(),
+            vec![
+                "create(None)->bak-1",
+                "stream(Some(\"bak-1\"))",
+                "create(Some(\"bak-1\"))->bak-2",
+                "drop(bak-1)",
+                "drop(bak-2)",
+            ]
+        );
     }
 }
