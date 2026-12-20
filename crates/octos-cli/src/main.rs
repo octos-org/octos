@@ -1088,10 +1088,18 @@ async fn run_chat(data_dir: PathBuf, args: ChatArgs) -> Result<()> {
     };
     // A session that was here before goes on from what was said in it.
     if let (Some(s), Some(sid)) = (&store, tracked_session_id.as_deref()) {
-        session = session.with_history(convert_history(&s.list_messages_after(sid, 0)?));
+        let stored_messages = s.list_messages_after(sid, 0)?;
+        let last_message_id = stored_messages.last().map(|m| m.id.as_str());
+        session = session.with_history(convert_history(&stored_messages));
         if protocol == Protocol::Oasp
-            && let Some(snapshot) =
-                load_oasp_context(&data_dir, sid, &model, &base_url, session.history().len())
+            && let Some(snapshot) = load_oasp_context(
+                &data_dir,
+                sid,
+                &model,
+                &base_url,
+                session.history().len(),
+                last_message_id,
+            )
         {
             session = session.with_seeded_context(snapshot);
         }
@@ -1130,7 +1138,7 @@ async fn run_chat(data_dir: PathBuf, args: ChatArgs) -> Result<()> {
                 }
             };
             let (reasoning, tool_calls) = console.take_captured();
-            persist_turn_if_tracked(
+            let last_message_id = persist_turn_if_tracked(
                 &store,
                 tracked_session_id.as_deref(),
                 trimmed,
@@ -1145,6 +1153,7 @@ async fn run_chat(data_dir: PathBuf, args: ChatArgs) -> Result<()> {
                 &session,
                 &model,
                 &base_url,
+                last_message_id.as_deref(),
             );
             show_result(args.json, &model, result);
         }
@@ -1170,7 +1179,7 @@ async fn run_chat(data_dir: PathBuf, args: ChatArgs) -> Result<()> {
             }
         };
         let (reasoning, tool_calls) = console.take_captured();
-        persist_turn_if_tracked(
+        let last_message_id = persist_turn_if_tracked(
             &store,
             tracked_session_id.as_deref(),
             &prompt,
@@ -1185,6 +1194,7 @@ async fn run_chat(data_dir: PathBuf, args: ChatArgs) -> Result<()> {
             &session,
             &model,
             &base_url,
+            last_message_id.as_deref(),
         );
         finish_session(session, persisted_oasp_ctx).await;
         show_result(args.json, &model, result);
@@ -1199,6 +1209,10 @@ struct PersistedOaspContext {
     server_ctx_id: String,
     engine_epoch_id: String,
     known_messages: usize,
+    #[serde(default)]
+    system_tools_sha256: String,
+    #[serde(default)]
+    last_message_id: Option<String>,
     model: String,
     base_url: String,
 }
@@ -1227,14 +1241,17 @@ fn load_oasp_context(
     model: &str,
     base_url: &str,
     history_len: usize,
+    last_message_id: Option<&str>,
 ) -> Option<octos_llm::ContextSnapshot> {
     let path = oasp_ctx_path(data_dir, session_id)?;
     let raw = std::fs::read(path).ok()?;
     let saved: PersistedOaspContext = serde_json::from_slice(&raw).ok()?;
     if saved.server_ctx_id.is_empty()
+        || saved.system_tools_sha256.is_empty()
         || saved.model != model
         || saved.base_url != base_url
         || saved.known_messages != history_len
+        || saved.last_message_id.as_deref() != last_message_id
     {
         return None;
     }
@@ -1242,6 +1259,7 @@ fn load_oasp_context(
         server_ctx_id: saved.server_ctx_id,
         engine_epoch_id: saved.engine_epoch_id,
         known_messages: saved.known_messages,
+        system_tools_sha256: saved.system_tools_sha256,
     })
 }
 
@@ -1251,7 +1269,11 @@ fn save_oasp_context(
     snapshot: &octos_llm::ContextSnapshot,
     model: &str,
     base_url: &str,
+    last_message_id: Option<&str>,
 ) -> Result<bool> {
+    if snapshot.system_tools_sha256.is_empty() {
+        return Ok(false);
+    }
     let Some(path) = oasp_ctx_path(data_dir, session_id) else {
         return Ok(false);
     };
@@ -1262,6 +1284,8 @@ fn save_oasp_context(
         server_ctx_id: snapshot.server_ctx_id.clone(),
         engine_epoch_id: snapshot.engine_epoch_id.clone(),
         known_messages: snapshot.known_messages,
+        system_tools_sha256: snapshot.system_tools_sha256.clone(),
+        last_message_id: last_message_id.map(str::to_string),
         model: model.to_string(),
         base_url: base_url.to_string(),
     };
@@ -1306,14 +1330,17 @@ fn persist_oasp_ctx_if_tracked(
     session: &Session,
     model: &str,
     base_url: &str,
+    last_message_id: Option<&str>,
 ) -> bool {
     if protocol != Protocol::Oasp {
         return false;
     }
-    let (Some(sid), Some(snapshot)) = (session_id, session.context_snapshot()) else {
+    let (Some(sid), Some(snapshot), Some(last_id)) =
+        (session_id, session.context_snapshot(), last_message_id)
+    else {
         return false;
     };
-    match save_oasp_context(data_dir, sid, &snapshot, model, base_url) {
+    match save_oasp_context(data_dir, sid, &snapshot, model, base_url, Some(last_id)) {
         Ok(saved) => saved,
         Err(err) => {
             eprintln!("warning: could not persist OASP session context: {err}");
@@ -1363,9 +1390,9 @@ fn persist_turn_if_tracked(
     result: &octos_harness::TurnResult,
     reasoning: Option<&str>,
     tool_calls: &[octos_ui_protocol::ToolCallRecord],
-) {
+) -> Option<String> {
     let (Some(store), Some(sid)) = (store, session_id) else {
-        return;
+        return None;
     };
     let tid = format!("trn_{}", Uuid::now_v7().simple());
     let _ = store.append_message(sid, Some(&tid), "user", prompt, None, &[], &[], None);
@@ -1375,16 +1402,19 @@ fn persist_turn_if_tracked(
         cache_read_tokens: result.usage.cache_read_tokens,
         cache_write_tokens: 0,
     };
-    let _ = store.append_message(
-        sid,
-        Some(&tid),
-        "assistant",
-        &result.text,
-        reasoning,
-        tool_calls,
-        &[],
-        Some(&usage),
-    );
+    store
+        .append_message(
+            sid,
+            Some(&tid),
+            "assistant",
+            &result.text,
+            reasoning,
+            tool_calls,
+            &[],
+            Some(&usage),
+        )
+        .ok()
+        .map(|msg| msg.id)
 }
 
 fn show_result(json_output: bool, model: &str, result: octos_harness::TurnResult) {
@@ -1777,6 +1807,7 @@ mod tests {
             server_ctx_id: "srv_ctx_42".into(),
             engine_epoch_id: "ep_abc".into(),
             known_messages: 4,
+            system_tools_sha256: octos_llm::system_tools_digest("sys", &[]),
         };
         let saved = save_oasp_context(
             dir.path(),
@@ -1784,6 +1815,7 @@ mod tests {
             &snap,
             "qwen4",
             "ws://127.0.0.1:8000/v1/oasp/ws",
+            Some("msg_004"),
         )
         .unwrap();
         assert!(saved);
@@ -1805,11 +1837,12 @@ mod tests {
                 "qwen4",
                 "ws://127.0.0.1:8000/v1/oasp/ws",
                 4,
+                Some("msg_004"),
             ),
             Some(snap.clone())
         );
 
-        // Model, base_url, or message-count mismatch is rejected.
+        // Model, base_url, message-count, or last_message_id mismatch is rejected.
         assert_eq!(
             load_oasp_context(
                 dir.path(),
@@ -1817,6 +1850,7 @@ mod tests {
                 "other-model",
                 "ws://127.0.0.1:8000/v1/oasp/ws",
                 4,
+                Some("msg_004"),
             ),
             None
         );
@@ -1827,6 +1861,7 @@ mod tests {
                 "qwen4",
                 "ws://127.0.0.1:9000/v1/oasp/ws",
                 4,
+                Some("msg_004"),
             ),
             None
         );
@@ -1837,8 +1872,37 @@ mod tests {
                 "qwen4",
                 "ws://127.0.0.1:8000/v1/oasp/ws",
                 2,
+                Some("msg_004"),
             ),
             None
+        );
+        assert_eq!(
+            load_oasp_context(
+                dir.path(),
+                "ses_cli_01",
+                "qwen4",
+                "ws://127.0.0.1:8000/v1/oasp/ws",
+                4,
+                Some("msg_different_after_rollback"),
+            ),
+            None
+        );
+
+        // Snapshots without a system/tools digest are refused.
+        let unsigned = octos_llm::ContextSnapshot {
+            system_tools_sha256: String::new(),
+            ..snap.clone()
+        };
+        assert!(
+            !save_oasp_context(
+                dir.path(),
+                "ses_unsigned",
+                &unsigned,
+                "qwen4",
+                "ws://127.0.0.1:8000/v1/oasp/ws",
+                Some("msg_004"),
+            )
+            .unwrap()
         );
 
         // Path traversal session IDs are rejected without writing outside sessions/.
@@ -1849,6 +1913,7 @@ mod tests {
                 &snap,
                 "qwen4",
                 "ws://127.0.0.1:8000/v1/oasp/ws",
+                Some("msg_004"),
             )
             .unwrap()
         );
@@ -1859,6 +1924,7 @@ mod tests {
                 "qwen4",
                 "ws://127.0.0.1:8000/v1/oasp/ws",
                 4,
+                Some("msg_004"),
             ),
             None
         );

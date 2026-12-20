@@ -1612,11 +1612,12 @@ impl SessionControl for OaspProvider {
     }
 
     fn snapshot_context(&self, id: &str) -> Option<ContextSnapshot> {
-        let (server_ctx_id, known_messages, seeded_epoch) = {
+        let (server_ctx_id, known_messages, system_tools_sha256, seeded_epoch) = {
             let held = self.held.lock().unwrap();
             let entry = held.get(id)?;
             let server = entry.server.clone()?;
-            (server, entry.sent.len(), entry.seeded_epoch.clone())
+            let digest = crate::system_tools_digest(&entry.system, &entry.tools);
+            (server, entry.sent.len(), digest, entry.seeded_epoch.clone())
         };
         let engine_epoch_id = self
             .epoch
@@ -1629,6 +1630,7 @@ impl SessionControl for OaspProvider {
             server_ctx_id,
             engine_epoch_id,
             known_messages,
+            system_tools_sha256,
         })
     }
 
@@ -1640,7 +1642,11 @@ impl SessionControl for OaspProvider {
         tools: Vec<ToolSpec>,
         sent: Vec<Message>,
     ) {
-        if snapshot.server_ctx_id.is_empty() || snapshot.known_messages != sent.len() {
+        if snapshot.server_ctx_id.is_empty()
+            || snapshot.known_messages != sent.len()
+            || snapshot.system_tools_sha256.is_empty()
+            || snapshot.system_tools_sha256 != crate::system_tools_digest(&system, &tools)
+        {
             return;
         }
         if let Some(current_epoch) = self.epoch.lock().unwrap().as_deref()
@@ -3557,12 +3563,14 @@ mod tests {
         let snap1 = c1
             .snapshot_context(&ctx1)
             .expect("OASP context snapshot available after Turn 1");
+        let sys_digest = crate::system_tools_digest("sys", &[]);
         assert_eq!(
             snap1,
             ContextSnapshot {
                 server_ctx_id: "srv1".into(),
                 engine_epoch_id: "ep_1".into(),
                 known_messages: 2,
+                system_tools_sha256: sys_digest.clone(),
             }
         );
         drop(p1);
@@ -3576,7 +3584,13 @@ mod tests {
             Message::text(Role::User, "hello"),
             Message::text(Role::Assistant, "ok"),
         ];
-        c2.seed_context(&ctx2, snap1.clone(), "sys".into(), Vec::new(), prior);
+        c2.seed_context(
+            &ctx2,
+            snap1.clone(),
+            "sys".into(),
+            Vec::new(),
+            prior.clone(),
+        );
         let ev2: Vec<_> = p2
             .stream(ask(
                 Some(&ctx2),
@@ -3592,9 +3606,53 @@ mod tests {
                 server_ctx_id: "srv2".into(),
                 engine_epoch_id: "ep_1".into(),
                 known_messages: 4,
+                system_tools_sha256: sys_digest,
             }
         );
         drop(p2);
+
+        // Process 2b (same epoch ep_1, changed system prompt or tools): seed MUST be
+        // rejected so Turn 2b sends full instructions + history instead of reusing stale KV!
+        let p2b = HttpProvider::new(Protocol::Oasp, &base, None, "qwen4").unwrap();
+        let c2b = p2b.control().unwrap();
+        let ctx2b = c2b.create_context(None).await.unwrap();
+        c2b.seed_context(
+            &ctx2b,
+            snap1.clone(),
+            "sys-updated".into(),
+            Vec::new(),
+            prior.clone(),
+        );
+        let mut req2b = ask(
+            Some(&ctx2b),
+            &[
+                (USER, "hello"),
+                (ASSISTANT, "ok"),
+                (USER, "after-prompt-edit"),
+            ],
+        );
+        req2b.system = "sys-updated".into();
+        let ev2b: Vec<_> = p2b.stream(req2b).collect().await;
+        assert!(ev2b.iter().any(|e| matches!(e, Ok(Event::Done { .. }))));
+        drop(p2b);
+
+        let p2c = HttpProvider::new(Protocol::Oasp, &base, None, "qwen4").unwrap();
+        let c2c = p2c.control().unwrap();
+        let ctx2c = c2c.create_context(None).await.unwrap();
+        let added_tool = vec![ToolSpec {
+            name: "mcp__new".into(),
+            description: "Added MCP tool".into(),
+            parameters: json!({"type": "object"}),
+        }];
+        c2c.seed_context(&ctx2c, snap1, "sys".into(), added_tool.clone(), prior);
+        let mut req2c = ask(
+            Some(&ctx2c),
+            &[(USER, "hello"), (ASSISTANT, "ok"), (USER, "after-mcp-add")],
+        );
+        req2c.tools = added_tool;
+        let ev2c: Vec<_> = p2c.stream(req2c).collect().await;
+        assert!(ev2c.iter().any(|e| matches!(e, Ok(Event::Done { .. }))));
+        drop(p2c);
 
         // Process 3 (server restarted -> ep_2 != ep_1): seeded srv2 MUST be invalidated on connect
         // so Turn 3 sends full history + instructions with NO stale ctx_id!
@@ -3626,18 +3684,26 @@ mod tests {
         drop(p3);
 
         let all_submits = called(&calls, "task.submit");
-        assert_eq!(all_submits.len(), 3);
+        assert_eq!(all_submits.len(), 5);
         // Turn 1: fresh whole request.
         assert!(all_submits[0].1.get("ctx_id").is_none());
         assert_eq!(all_submits[0].1["instructions"], "sys");
-        // Turn 2 (Process 2, same epoch): continued srv1, omitted instructions, 1-message delta.
+        // Turn 2 (Process 2, same epoch + matching system/tools): continued srv1, 1-message delta.
         assert_eq!(all_submits[1].1["ctx_id"], "srv1");
         assert!(all_submits[1].1.get("instructions").is_none());
         assert_eq!(all_submits[1].1["delta"].as_array().unwrap().len(), 1);
-        // Turn 3 (Process 3, restarted epoch ep_2): invalidated srv2, whole history + instructions.
+        // Turn 2b (system prompt changed): seed rejected -> full instructions + 3 messages.
         assert!(all_submits[2].1.get("ctx_id").is_none());
-        assert_eq!(all_submits[2].1["instructions"], "sys");
-        assert_eq!(all_submits[2].1["delta"].as_array().unwrap().len(), 5);
+        assert_eq!(all_submits[2].1["instructions"], "sys-updated");
+        assert_eq!(all_submits[2].1["delta"].as_array().unwrap().len(), 3);
+        // Turn 2c (tools changed): seed rejected -> full instructions + 3 messages.
+        assert!(all_submits[3].1.get("ctx_id").is_none());
+        assert_eq!(all_submits[3].1["instructions"], "sys");
+        assert_eq!(all_submits[3].1["delta"].as_array().unwrap().len(), 3);
+        // Turn 3 (Process 3, restarted epoch ep_2): invalidated srv2, whole history + instructions.
+        assert!(all_submits[4].1.get("ctx_id").is_none());
+        assert_eq!(all_submits[4].1["instructions"], "sys");
+        assert_eq!(all_submits[4].1["delta"].as_array().unwrap().len(), 5);
     }
 
     #[tokio::test]

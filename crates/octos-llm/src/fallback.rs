@@ -206,7 +206,13 @@ impl FallbackProvider {
                         Claim::Existing(existing.clone())
                     } else {
                         *slot = Some(created.clone());
-                        Claim::Inserted(entry.pending_seed.take())
+                        // Only apply a cross-process seed to the primary route (index 0) whose
+                        // endpoint/model was matched by the caller.
+                        Claim::Inserted(if route_idx == 0 {
+                            entry.pending_seed.take()
+                        } else {
+                            None
+                        })
                     }
                 } else {
                     Claim::Missing
@@ -400,12 +406,12 @@ impl SessionControl for FallbackProvider {
         tools: &'a [ToolSpec],
     ) -> BoxFuture<'a, Result<Option<String>, Error>> {
         Box::pin(async move {
-            let Some((idx, control)) = self.candidate_order().into_iter().find_map(|idx| {
-                self.providers
-                    .get(idx)
-                    .and_then(|p| p.provider.control())
-                    .map(|control| (idx, control))
-            }) else {
+            // Only warm the currently preferred route; never skip past a healthy
+            // non-OASP primary to eagerly dial and warm a cold backup.
+            let Some(&idx) = self.candidate_order().first() else {
+                return Ok(None);
+            };
+            let Some(control) = self.providers.get(idx).and_then(|p| p.provider.control()) else {
                 return Ok(None);
             };
             let Some(route_ctx) = control
@@ -477,30 +483,26 @@ impl SessionControl for FallbackProvider {
     }
 
     fn snapshot_context(&self, id: &str) -> Option<ContextSnapshot> {
-        let target = {
+        // Cross-process snapshots are bound to the primary route's endpoint/model,
+        // so refuse to export a backup route's context ID after failover.
+        let primary_ctx = {
             let mut map = self.contexts.lock().unwrap();
             let entry = map.get_mut(id)?;
             entry.last_used = self.next_context_tick();
-            if let Some(active) = entry.active_route {
-                entry
-                    .route_ids
-                    .get(active)
-                    .and_then(Option::as_ref)
-                    .map(|route_ctx| (active, route_ctx.clone()))
-            } else if let Some(found) = entry
-                .route_ids
-                .iter()
-                .enumerate()
-                .find_map(|(idx, cid)| cid.as_ref().map(|cid| (idx, cid.clone())))
-            {
-                Some(found)
-            } else {
-                return entry.pending_seed.as_ref().map(|s| s.snapshot.clone());
+            match entry.active_route {
+                Some(0) => entry.route_ids.first().and_then(Option::as_ref).cloned(),
+                Some(_) => return None,
+                None => {
+                    if let Some(cid) = entry.route_ids.first().and_then(Option::as_ref) {
+                        Some(cid.clone())
+                    } else {
+                        return entry.pending_seed.as_ref().map(|s| s.snapshot.clone());
+                    }
+                }
             }
-        };
-        let (route_idx, route_ctx) = target?;
-        let control = self.providers.get(route_idx)?.provider.control()?;
-        control.snapshot_context(&route_ctx)
+        }?;
+        let control = self.providers.first()?.provider.control()?;
+        control.snapshot_context(&primary_ctx)
     }
 
     fn seed_context(
@@ -511,26 +513,18 @@ impl SessionControl for FallbackProvider {
         tools: Vec<ToolSpec>,
         sent: Vec<Message>,
     ) {
-        let existing = {
+        let primary_ctx = {
             let mut map = self.contexts.lock().unwrap();
             let Some(entry) = map.get_mut(id) else {
                 return;
             };
             entry.last_used = self.next_context_tick();
-            let resolved = if let Some(active) = entry.active_route {
-                entry
-                    .route_ids
-                    .get(active)
-                    .and_then(Option::as_ref)
-                    .map(|cid| (active, cid.clone()))
+            if entry.active_route.is_some_and(|idx| idx != 0) {
+                return;
+            }
+            if let Some(cid) = entry.route_ids.first().and_then(Option::as_ref) {
+                Some(cid.clone())
             } else {
-                entry
-                    .route_ids
-                    .iter()
-                    .enumerate()
-                    .find_map(|(idx, cid)| cid.as_ref().map(|cid| (idx, cid.clone())))
-            };
-            if resolved.is_none() {
                 entry.pending_seed = Some(PendingSeed {
                     snapshot,
                     system,
@@ -539,13 +533,9 @@ impl SessionControl for FallbackProvider {
                 });
                 return;
             }
-            resolved
         };
-        if let Some((route_idx, route_ctx)) = existing
-            && let Some(control) = self
-                .providers
-                .get(route_idx)
-                .and_then(|p| p.provider.control())
+        if let Some(route_ctx) = primary_ctx
+            && let Some(control) = self.providers.first().and_then(|p| p.provider.control())
         {
             control.seed_context(&route_ctx, snapshot, system, tools, sent);
         }
@@ -1059,6 +1049,7 @@ mod tests {
                     server_ctx_id: format!("srv-{id}"),
                     engine_epoch_id: "ep1".into(),
                     known_messages: 2,
+                    system_tools_sha256: crate::system_tools_digest("sys", &[]),
                 })
             }
 
@@ -1119,6 +1110,7 @@ mod tests {
             server_ctx_id: "srv-prev".into(),
             engine_epoch_id: "ep1".into(),
             known_messages: 2,
+            system_tools_sha256: crate::system_tools_digest("sys", &[]),
         };
         ctrl.seed_context(&resumed, snap, "sys".into(), Vec::new(), Vec::new());
         let mut req2 = dummy_request();
@@ -1130,6 +1122,7 @@ mod tests {
                 server_ctx_id: "srv-pri-2".into(),
                 engine_epoch_id: "ep1".into(),
                 known_messages: 2,
+                system_tools_sha256: crate::system_tools_digest("sys", &[]),
             })
         );
         ctrl.drop_context(&resumed).await.unwrap();
@@ -1147,5 +1140,70 @@ mod tests {
             ]
         );
         assert!(backup.events.lock().unwrap().is_empty());
+
+        // Healthy non-OASP primary + OASP backup must NOT eagerly warm the cold backup.
+        let cold_backup = RichContextRoute::new("cold");
+        let http_plus_oasp = FallbackProvider::new(
+            NamedProvider::new(
+                "http/primary",
+                Arc::new(StaticStreamProvider {
+                    items: vec![Ok(Event::Done {
+                        reason: StopReason::EndTurn,
+                        blocks: vec![Block::Text { text: "ok".into() }],
+                    })],
+                }),
+            ),
+            vec![NamedProvider::new("oasp/backup", cold_backup.clone())],
+        );
+        let mixed_ctrl = http_plus_oasp.control().unwrap();
+        assert_eq!(
+            mixed_ctrl
+                .create_context_with_system_root("sys-child", &[])
+                .await
+                .unwrap(),
+            None
+        );
+        assert!(
+            cold_backup.events.lock().unwrap().is_empty(),
+            "healthy non-OASP primary must keep backup system-root warmup lazy"
+        );
+
+        // Failover to an OASP backup must NOT apply primary-bound pending_seed or
+        // export the backup's ctx_id as the primary snapshot.
+        let failover_backup = RichContextRoute::new("fb");
+        let failing_primary = FallbackProvider::new(
+            NamedProvider::new(
+                "http/down",
+                Arc::new(StaticStreamProvider {
+                    items: vec![Err(Error::Http {
+                        status: 503,
+                        message: "down".into(),
+                    })],
+                }),
+            ),
+            vec![NamedProvider::new("oasp/backup", failover_backup.clone())],
+        );
+        let fb_ctrl = failing_primary.control().unwrap();
+        let fb_ctx = fb_ctrl.create_context(None).await.unwrap();
+        fb_ctrl.seed_context(
+            &fb_ctx,
+            ContextSnapshot {
+                server_ctx_id: "srv-primary-only".into(),
+                engine_epoch_id: "ep1".into(),
+                known_messages: 2,
+                system_tools_sha256: crate::system_tools_digest("sys", &[]),
+            },
+            "sys".into(),
+            Vec::new(),
+            Vec::new(),
+        );
+        let mut req3 = dummy_request();
+        req3.context_id = Some(fb_ctx.clone());
+        let _: Vec<_> = failing_primary.stream(req3).collect().await;
+        assert_eq!(fb_ctrl.snapshot_context(&fb_ctx), None);
+        assert_eq!(
+            *failover_backup.events.lock().unwrap(),
+            vec!["create->fb-1", "stream(Some(\"fb-1\"))"]
+        );
     }
 }

@@ -1648,7 +1648,9 @@ mod tests {
             assert_eq!(mode(&b1.join("config.json")), 0o600);
             assert_eq!(mode(&b1.join("profiles/coding.json")), 0o600);
             assert_eq!(mode(&b1.join("octos.db")), 0o600);
-            assert_eq!(mode(&b1.join("master.key")), 0o600);
+            if std::env::var_os(octos_store::crypto::ENV_MASTER_KEY).is_none_or(|v| v.is_empty()) {
+                assert_eq!(mode(&b1.join("master.key")), 0o600);
+            }
         }
     }
 

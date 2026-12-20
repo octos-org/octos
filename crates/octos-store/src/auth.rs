@@ -371,8 +371,21 @@ impl Store {
 
     /// Return (or lazily create) a persistent secret used to sign team preview URLs.
     pub fn get_or_create_signing_secret(&self) -> Result<String> {
+        {
+            let conn = self.read_conn();
+            if let Some(stored) = conn
+                .query_row(
+                    "SELECT value FROM kv_meta WHERE key = ?1",
+                    params![META_SIGNING_SECRET],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()?
+            {
+                return self.master_key.decrypt_if_encrypted(&stored);
+            }
+        }
         let conn = self.lock_conn();
-        if let Some(secret) = conn
+        if let Some(stored) = conn
             .query_row(
                 "SELECT value FROM kv_meta WHERE key = ?1",
                 params![META_SIGNING_SECRET],
@@ -380,13 +393,25 @@ impl Store {
             )
             .optional()?
         {
-            return Ok(secret);
+            return self.master_key.decrypt_if_encrypted(&stored);
         }
         let secret = generate_token();
-        conn.execute(
-            "INSERT INTO kv_meta (key, value, updated_at_ms) VALUES (?1, ?2, ?3)",
-            params![META_SIGNING_SECRET, secret, now_ms()],
+        let encrypted = self.master_key.encrypt(&secret)?;
+        let changed = conn.execute(
+            "INSERT OR IGNORE INTO kv_meta (key, value, updated_at_ms) VALUES (?1, ?2, ?3)",
+            params![META_SIGNING_SECRET, encrypted, now_ms()],
         )?;
+        if changed == 0
+            && let Some(stored) = conn
+                .query_row(
+                    "SELECT value FROM kv_meta WHERE key = ?1",
+                    params![META_SIGNING_SECRET],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()?
+        {
+            return self.master_key.decrypt_if_encrypted(&stored);
+        }
         Ok(secret)
     }
 }

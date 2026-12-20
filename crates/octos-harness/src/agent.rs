@@ -2613,6 +2613,7 @@ mod tests {
                     server_ctx_id: format!("srv-{id}"),
                     engine_epoch_id: "ep_1".into(),
                     known_messages: 4,
+                    system_tools_sha256: "digest-1".into(),
                 })
             }
 
@@ -2660,6 +2661,7 @@ mod tests {
             server_ctx_id: "srv-prior".into(),
             engine_epoch_id: "ep_1".into(),
             known_messages: 2,
+            system_tools_sha256: "digest-1".into(),
         };
         let prior = vec![
             Message::text(octos_llm::Role::User, "hi"),
@@ -2688,6 +2690,7 @@ mod tests {
                 server_ctx_id: "srv-ctx-seeded".into(),
                 engine_epoch_id: "ep_1".into(),
                 known_messages: 4,
+                system_tools_sha256: "digest-1".into(),
             })
         );
         session.pin_context().await.unwrap();
