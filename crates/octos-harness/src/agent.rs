@@ -113,6 +113,8 @@ pub struct Session {
     /// How many images the model has turned out to accept, once it refused some.
     vision: Mutex<Option<usize>>,
     context: Option<Context>,
+    /// Optional server-side context snapshot to seed into the provider on the next turn.
+    pending_snapshot: Option<octos_llm::ContextSnapshot>,
 }
 
 /// A context a provider keeps for a session. The provider is told to drop
@@ -173,6 +175,7 @@ impl Session {
             instructions: String::new(),
             vision: Mutex::new(None),
             context: None,
+            pending_snapshot: None,
         })
     }
 
@@ -187,6 +190,40 @@ impl Session {
         match context.provider.control() {
             Some(control) => control.drop_context(&context.id).await,
             None => Ok(()),
+        }
+    }
+
+    /// Snapshot the current provider-side server context, if available.
+    pub fn context_snapshot(&self) -> Option<octos_llm::ContextSnapshot> {
+        let context = self.context.as_ref()?;
+        let control = context.provider.control()?;
+        control.snapshot_context(&context.id)
+    }
+
+    /// Seed the next turn with a persisted server-side context snapshot when the
+    /// loaded history length matches `snapshot.known_messages`.
+    pub fn with_seeded_context(mut self, snapshot: octos_llm::ContextSnapshot) -> Self {
+        self.pending_snapshot = Some(snapshot);
+        self
+    }
+
+    /// Pin the provider-side context for idle retention between invocations and
+    /// wait for the provider to acknowledge it, without dropping the context.
+    pub async fn pin_context(&self) -> Result<(), octos_llm::Error> {
+        let Some(context) = &self.context else {
+            return Ok(());
+        };
+        match context.provider.control() {
+            Some(control) => control.pin_context(&context.id, IDLE).await,
+            None => Ok(()),
+        }
+    }
+
+    /// Detach the provider-side context without asking the provider to drop it
+    /// (for cross-process session resumption).
+    pub fn detach_context(&mut self) {
+        if let Some(mut context) = self.context.take() {
+            context.over = true;
         }
     }
 
@@ -213,6 +250,7 @@ impl Session {
             instructions: self.instructions.clone(),
             vision: Mutex::new(*self.vision.lock().unwrap()),
             context,
+            pending_snapshot: None,
         })
     }
 
@@ -328,21 +366,6 @@ impl Agent {
         child: bool,
         budget: &Budget,
     ) -> Result<String, Failure> {
-        // A context of this provider, for a provider that keeps contexts.
-        let held = session.context.as_ref();
-        if !held.is_some_and(|held| Arc::ptr_eq(&held.provider, &self.provider)) {
-            session.context = None;
-            let control = self.provider.control().filter(|_| self.config.contexts);
-            if let Some(control) = control
-                && let Ok(id) = control.create_context(None).await
-            {
-                session.context = Some(Context {
-                    provider: self.provider.clone(),
-                    id,
-                    over: false,
-                });
-            }
-        }
         let Session {
             workspace,
             commands,
@@ -350,9 +373,9 @@ impl Agent {
             instructions,
             vision,
             context,
+            pending_snapshot,
             ..
         } = session;
-        let context = &*context;
         let vision = &*vision;
         let system = if instructions.is_empty() {
             self.config.system_prompt.clone()
@@ -398,9 +421,52 @@ impl Agent {
         tools.extend(subagent.as_ref().map(|subagent| subagent as &dyn Tools));
         tools.extend(ask_user.as_ref().map(|ask_user| ask_user as &dyn Tools));
         tools.push(&mcp);
-        let declared = tools.iter().flat_map(|tools| tools.specs());
+        let declared: Vec<ToolSpec> = tools.iter().flat_map(|tools| tools.specs()).collect();
+
+        // A context of this provider, for a provider that keeps contexts.
+        let held = context.as_ref();
+        if !held.is_some_and(|held| Arc::ptr_eq(&held.provider, &self.provider)) {
+            *context = None;
+            let control = self.provider.control().filter(|_| self.config.contexts);
+            if let Some(control) = control {
+                let created = if child {
+                    match control
+                        .create_context_with_system_root(&system, &declared)
+                        .await
+                    {
+                        Ok(Some(id)) => Ok(id),
+                        Ok(None) | Err(_) => control.create_context(None).await,
+                    }
+                } else {
+                    control.create_context(None).await
+                };
+                if let Ok(id) = created {
+                    *context = Some(Context {
+                        provider: self.provider.clone(),
+                        id,
+                        over: false,
+                    });
+                }
+            }
+        }
+        if let Some(snapshot) = pending_snapshot.take()
+            && !child
+            && history.len() == snapshot.known_messages
+            && let Some(ctx) = context.as_ref()
+            && let Some(control) = self.provider.control()
+        {
+            control.seed_context(
+                &ctx.id,
+                snapshot,
+                system.clone(),
+                declared.clone(),
+                history.clone(),
+            );
+        }
+        let context = &*context;
         let fixed = context::estimate_text(&system)
             + declared
+                .iter()
                 .map(|s| context::estimate_text(&s.parameters.to_string()) + 24)
                 .sum::<usize>();
         let policy = Policy {
@@ -2300,6 +2366,339 @@ mod tests {
         assert!(
             context::estimate(&seen_text[1]) < context::estimate(&seen_text[0]),
             "text-only bare 413 should compact history on retry"
+        );
+    }
+
+    #[tokio::test]
+    async fn subagent_uses_system_root_warmup_without_parent_history_and_falls_back_when_unsupported()
+     {
+        enum RootMode {
+            Supported,
+            Unsupported,
+            Error,
+        }
+
+        struct SubagentControl {
+            mode: RootMode,
+            next: std::sync::atomic::AtomicU64,
+            root_calls: Mutex<Vec<(String, Vec<String>)>>,
+            create_calls: Mutex<Vec<Option<String>>>,
+            drops: Mutex<Vec<String>>,
+        }
+
+        impl octos_llm::SessionControl for SubagentControl {
+            fn create_context<'a>(
+                &'a self,
+                parent: Option<&'a str>,
+            ) -> futures::future::BoxFuture<'a, Result<String, octos_llm::Error>> {
+                self.create_calls
+                    .lock()
+                    .unwrap()
+                    .push(parent.map(str::to_string));
+                let id = format!("plain-{}", self.next.fetch_add(1, Ordering::Relaxed) + 1);
+                Box::pin(async move { Ok(id) })
+            }
+
+            fn create_context_with_system_root<'a>(
+                &'a self,
+                system: &'a str,
+                tools: &'a [ToolSpec],
+            ) -> futures::future::BoxFuture<'a, Result<Option<String>, octos_llm::Error>>
+            {
+                self.root_calls.lock().unwrap().push((
+                    system.to_string(),
+                    tools.iter().map(|t| t.name.clone()).collect(),
+                ));
+                match self.mode {
+                    RootMode::Supported => {
+                        let id =
+                            format!("sysroot-{}", self.next.fetch_add(1, Ordering::Relaxed) + 1);
+                        Box::pin(async move { Ok(Some(id)) })
+                    }
+                    RootMode::Unsupported => Box::pin(async { Ok(None) }),
+                    RootMode::Error => Box::pin(async {
+                        Err(octos_llm::Error::Protocol("ctx.fork unsupported".into()))
+                    }),
+                }
+            }
+
+            fn drop_context<'a>(
+                &'a self,
+                id: &'a str,
+            ) -> futures::future::BoxFuture<'a, Result<(), octos_llm::Error>> {
+                self.drops.lock().unwrap().push(id.to_string());
+                Box::pin(async { Ok(()) })
+            }
+
+            fn pin_context<'a>(
+                &'a self,
+                _id: &'a str,
+                _ttl: Duration,
+            ) -> futures::future::BoxFuture<'a, Result<(), octos_llm::Error>> {
+                Box::pin(async { Ok(()) })
+            }
+
+            fn hint_tool_wait<'a>(
+                &'a self,
+                _id: &'a str,
+                _eta: Duration,
+            ) -> futures::future::BoxFuture<'a, Result<(), octos_llm::Error>> {
+                Box::pin(async { Ok(()) })
+            }
+        }
+
+        struct SubagentProvider {
+            control: SubagentControl,
+            replies: Mutex<VecDeque<Vec<Block>>>,
+            seen_requests: Mutex<Vec<(Option<String>, usize)>>,
+        }
+
+        impl LlmProvider for SubagentProvider {
+            fn stream(
+                &self,
+                request: Request,
+            ) -> futures::stream::BoxStream<'static, Result<Event, octos_llm::Error>> {
+                self.seen_requests
+                    .lock()
+                    .unwrap()
+                    .push((request.context_id, request.messages.len()));
+                let blocks = self.replies.lock().unwrap().pop_front().unwrap();
+                let reason = if blocks.iter().any(|b| matches!(b, Block::ToolCall(_))) {
+                    StopReason::ToolUse
+                } else {
+                    StopReason::EndTurn
+                };
+                Box::pin(futures::stream::iter(vec![Ok(Event::Done {
+                    reason,
+                    blocks,
+                })]))
+            }
+
+            fn control(&self) -> Option<&dyn octos_llm::SessionControl> {
+                Some(&self.control)
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let cancel = CancellationToken::new();
+
+        let make_provider = |mode: RootMode| {
+            Arc::new(SubagentProvider {
+                control: SubagentControl {
+                    mode,
+                    next: std::sync::atomic::AtomicU64::new(0),
+                    root_calls: Mutex::new(Vec::new()),
+                    create_calls: Mutex::new(Vec::new()),
+                    drops: Mutex::new(Vec::new()),
+                },
+                replies: Mutex::new(VecDeque::from([
+                    // Parent delegates to subagent.
+                    vec![Block::ToolCall(ToolCall {
+                        id: "sub_1".into(),
+                        name: "subagent".into(),
+                        arguments: serde_json::json!({"task": "check repo"}),
+                        signature: None,
+                        invalid_arguments: false,
+                    })],
+                    // Subagent answers.
+                    vec![Block::Text {
+                        text: "subagent answer".into(),
+                    }],
+                    // Parent finishes.
+                    vec![Block::Text {
+                        text: "parent done".into(),
+                    }],
+                ])),
+                seen_requests: Mutex::new(Vec::new()),
+            })
+        };
+
+        // 1. Supported provider: parent uses create_context(None); subagent uses
+        //    create_context_with_system_root (without subagent tool and with 1-message fresh history).
+        let p_ok = make_provider(RootMode::Supported);
+        let cfg = AgentConfig {
+            require_approval: false,
+            keep_between_turns: false,
+            ..AgentConfig::default()
+        };
+        let prior = vec![
+            Message::text(octos_llm::Role::User, "old parent turn"),
+            Message::text(octos_llm::Role::Assistant, "old parent reply"),
+        ];
+        let mut s_ok = Session::new(dir.path())
+            .unwrap()
+            .with_instructions("project rules")
+            .with_history(prior);
+        let res = Agent::new(p_ok.clone(), cfg.clone())
+            .turn(&mut s_ok, "delegate", &(), &cancel)
+            .await
+            .unwrap();
+        assert_eq!(res.text, "parent done");
+        assert_eq!(*p_ok.control.create_calls.lock().unwrap(), vec![None]);
+        {
+            let root_calls = p_ok.control.root_calls.lock().unwrap();
+            assert_eq!(root_calls.len(), 1);
+            assert!(root_calls[0].0.contains("project rules"));
+            assert!(!root_calls[0].1.iter().any(|name| name == "subagent"));
+            let reqs = p_ok.seen_requests.lock().unwrap();
+            assert_eq!(reqs.len(), 3);
+            assert_eq!(reqs[0], (Some("plain-1".into()), 3)); // parent had prior(2) + new(1)
+            assert_eq!(reqs[1], (Some("sysroot-2".into()), 1)); // subagent did NOT inherit parent history
+            assert_eq!(reqs[2], (Some("plain-1".into()), 5)); // parent continued its own context
+        }
+        assert_eq!(*p_ok.control.drops.lock().unwrap(), vec!["sysroot-2"]);
+
+        // 2. Unsupported (Ok(None)) and erroring (Err(_)) providers fall back to create_context(None).
+        for mode in [RootMode::Unsupported, RootMode::Error] {
+            let p_fb = make_provider(mode);
+            let mut s_fb = Session::new(dir.path()).unwrap();
+            let res_fb = Agent::new(p_fb.clone(), cfg.clone())
+                .turn(&mut s_fb, "delegate", &(), &cancel)
+                .await
+                .unwrap();
+            assert_eq!(res_fb.text, "parent done");
+            assert_eq!(p_fb.control.root_calls.lock().unwrap().len(), 1);
+            assert_eq!(*p_fb.control.create_calls.lock().unwrap(), vec![None, None]);
+            {
+                let reqs_fb = p_fb.seen_requests.lock().unwrap();
+                assert_eq!(reqs_fb[1], (Some("plain-2".into()), 1));
+            }
+            assert_eq!(*p_fb.control.drops.lock().unwrap(), vec!["plain-2"]);
+        }
+    }
+
+    #[tokio::test]
+    async fn session_seeded_context_snapshot_pin_and_detach_skip_drop() {
+        struct SeedControl {
+            seeded: Mutex<Vec<(String, octos_llm::ContextSnapshot, usize)>>,
+            pinned: Mutex<Vec<String>>,
+            dropped: Mutex<Vec<String>>,
+        }
+
+        impl octos_llm::SessionControl for SeedControl {
+            fn create_context<'a>(
+                &'a self,
+                _parent: Option<&'a str>,
+            ) -> futures::future::BoxFuture<'a, Result<String, octos_llm::Error>> {
+                Box::pin(async { Ok("ctx-seeded".into()) })
+            }
+
+            fn drop_context<'a>(
+                &'a self,
+                id: &'a str,
+            ) -> futures::future::BoxFuture<'a, Result<(), octos_llm::Error>> {
+                self.dropped.lock().unwrap().push(id.to_string());
+                Box::pin(async { Ok(()) })
+            }
+
+            fn pin_context<'a>(
+                &'a self,
+                id: &'a str,
+                _ttl: Duration,
+            ) -> futures::future::BoxFuture<'a, Result<(), octos_llm::Error>> {
+                self.pinned.lock().unwrap().push(id.to_string());
+                Box::pin(async { Ok(()) })
+            }
+
+            fn hint_tool_wait<'a>(
+                &'a self,
+                _id: &'a str,
+                _eta: Duration,
+            ) -> futures::future::BoxFuture<'a, Result<(), octos_llm::Error>> {
+                Box::pin(async { Ok(()) })
+            }
+
+            fn snapshot_context(&self, id: &str) -> Option<octos_llm::ContextSnapshot> {
+                Some(octos_llm::ContextSnapshot {
+                    server_ctx_id: format!("srv-{id}"),
+                    engine_epoch_id: "ep_1".into(),
+                    known_messages: 4,
+                })
+            }
+
+            fn seed_context(
+                &self,
+                id: &str,
+                snapshot: octos_llm::ContextSnapshot,
+                _system: String,
+                _tools: Vec<ToolSpec>,
+                sent: Vec<Message>,
+            ) {
+                self.seeded
+                    .lock()
+                    .unwrap()
+                    .push((id.to_string(), snapshot, sent.len()));
+            }
+        }
+
+        struct SeedProvider(SeedControl);
+
+        impl LlmProvider for SeedProvider {
+            fn stream(
+                &self,
+                _request: Request,
+            ) -> futures::stream::BoxStream<'static, Result<Event, octos_llm::Error>> {
+                Box::pin(futures::stream::iter(vec![Ok(Event::Done {
+                    reason: StopReason::EndTurn,
+                    blocks: vec![Block::Text { text: "ok".into() }],
+                })]))
+            }
+
+            fn control(&self) -> Option<&dyn octos_llm::SessionControl> {
+                Some(&self.0)
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let cancel = CancellationToken::new();
+        let provider = Arc::new(SeedProvider(SeedControl {
+            seeded: Mutex::new(Vec::new()),
+            pinned: Mutex::new(Vec::new()),
+            dropped: Mutex::new(Vec::new()),
+        }));
+        let snap = octos_llm::ContextSnapshot {
+            server_ctx_id: "srv-prior".into(),
+            engine_epoch_id: "ep_1".into(),
+            known_messages: 2,
+        };
+        let prior = vec![
+            Message::text(octos_llm::Role::User, "hi"),
+            Message::text(octos_llm::Role::Assistant, "hello"),
+        ];
+        let mut session = Session::new(dir.path())
+            .unwrap()
+            .with_history(prior)
+            .with_seeded_context(snap.clone());
+        let cfg = AgentConfig {
+            keep_between_turns: false,
+            ..AgentConfig::default()
+        };
+        Agent::new(provider.clone(), cfg)
+            .turn(&mut session, "next", &(), &cancel)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            *provider.0.seeded.lock().unwrap(),
+            vec![("ctx-seeded".to_string(), snap, 2)]
+        );
+        assert_eq!(
+            session.context_snapshot(),
+            Some(octos_llm::ContextSnapshot {
+                server_ctx_id: "srv-ctx-seeded".into(),
+                engine_epoch_id: "ep_1".into(),
+                known_messages: 4,
+            })
+        );
+        session.pin_context().await.unwrap();
+        session.detach_context();
+        drop(session);
+        tokio::task::yield_now().await;
+
+        assert_eq!(*provider.0.pinned.lock().unwrap(), vec!["ctx-seeded"]);
+        assert!(
+            provider.0.dropped.lock().unwrap().is_empty(),
+            "detach_context must not drop the server context on Session drop"
         );
     }
 }

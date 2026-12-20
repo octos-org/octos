@@ -17,10 +17,19 @@ use futures::{StreamExt, future::BoxFuture, stream::BoxStream};
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 
-use crate::{Error, Event, LlmProvider, Request, SessionControl};
+use crate::{
+    ContextSnapshot, Error, Event, LlmProvider, Message, Request, SessionControl, ToolSpec,
+};
 
 const DEFAULT_ROUTE_COOLDOWN: Duration = Duration::from_secs(60);
 const MAX_FALLBACK_CONTEXTS: usize = 128;
+
+struct PendingSeed {
+    snapshot: ContextSnapshot,
+    system: String,
+    tools: Vec<ToolSpec>,
+    sent: Vec<Message>,
+}
 
 #[derive(Default)]
 struct FallbackContext {
@@ -28,6 +37,8 @@ struct FallbackContext {
     route_ids: Vec<Option<String>>,
     /// Index of the route that last succeeded for this context.
     active_route: Option<usize>,
+    /// Deferred cross-process seed applied once the first context-capable route materializes.
+    pending_seed: Option<PendingSeed>,
     last_used: u64,
 }
 
@@ -133,6 +144,43 @@ impl FallbackProvider {
         self.context_tick.fetch_add(1, Ordering::Relaxed)
     }
 
+    fn next_logical_id() -> String {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        format!("fb-ctx-{}", NEXT.fetch_add(1, Ordering::Relaxed))
+    }
+
+    fn insert_context(&self, id: String, mut ctx: FallbackContext) {
+        let evicted = {
+            let mut map = self.contexts.lock().unwrap();
+            let mut evicted = Vec::new();
+            while map.len() >= MAX_FALLBACK_CONTEXTS {
+                let Some(oldest) = map
+                    .iter()
+                    .min_by_key(|(_, entry)| entry.last_used)
+                    .map(|(k, _)| k.clone())
+                else {
+                    break;
+                };
+                if let Some(removed) = map.remove(&oldest) {
+                    evicted.push(removed.route_ids);
+                }
+            }
+            ctx.last_used = self.next_context_tick();
+            map.insert(id, ctx);
+            evicted
+        };
+        if !evicted.is_empty()
+            && let Ok(rt) = tokio::runtime::Handle::try_current()
+        {
+            let providers = self.providers.clone();
+            rt.spawn(async move {
+                for route_ids in evicted {
+                    let _ = Self::drop_route_contexts(&providers, route_ids).await;
+                }
+            });
+        }
+    }
+
     async fn route_context_id(&self, logical_id: &str, route_idx: usize) -> Option<String> {
         let control = self.providers.get(route_idx)?.provider.control()?;
         {
@@ -144,26 +192,51 @@ impl FallbackProvider {
             }
         }
         let created = control.create_context(None).await.ok()?;
-        let winner = {
+        enum Claim {
+            Inserted(Option<PendingSeed>),
+            Existing(String),
+            Missing,
+        }
+        let claim = {
             let mut map = self.contexts.lock().unwrap();
             if let Some(entry) = map.get_mut(logical_id) {
                 entry.last_used = self.next_context_tick();
                 if let Some(slot) = entry.route_ids.get_mut(route_idx) {
                     if let Some(existing) = slot.as_ref() {
-                        Some(existing.clone())
+                        Claim::Existing(existing.clone())
                     } else {
                         *slot = Some(created.clone());
-                        return Some(created);
+                        Claim::Inserted(entry.pending_seed.take())
                     }
                 } else {
-                    None
+                    Claim::Missing
                 }
             } else {
-                None
+                Claim::Missing
             }
         };
-        let _ = control.drop_context(&created).await;
-        winner
+        match claim {
+            Claim::Inserted(seed) => {
+                if let Some(seed) = seed {
+                    control.seed_context(
+                        &created,
+                        seed.snapshot,
+                        seed.system,
+                        seed.tools,
+                        seed.sent,
+                    );
+                }
+                Some(created)
+            }
+            Claim::Existing(existing) => {
+                let _ = control.drop_context(&created).await;
+                Some(existing)
+            }
+            Claim::Missing => {
+                let _ = control.drop_context(&created).await;
+                None
+            }
+        }
     }
 
     fn active_route_context(&self, logical_id: &str) -> Option<(usize, String)> {
@@ -276,8 +349,7 @@ impl SessionControl for FallbackProvider {
         parent: Option<&'a str>,
     ) -> BoxFuture<'a, Result<String, Error>> {
         Box::pin(async move {
-            static NEXT: AtomicU64 = AtomicU64::new(1);
-            let id = format!("fb-ctx-{}", NEXT.fetch_add(1, Ordering::Relaxed));
+            let id = Self::next_logical_id();
             let mut route_ids = vec![None; self.providers.len()];
             let mut active_route = None;
             if let Some(parent_id) = parent {
@@ -309,42 +381,52 @@ impl SessionControl for FallbackProvider {
                     active_route = parent_active;
                 }
             }
-            let evicted = {
-                let mut map = self.contexts.lock().unwrap();
-                let mut evicted = Vec::new();
-                while map.len() >= MAX_FALLBACK_CONTEXTS {
-                    let Some(oldest) = map
-                        .iter()
-                        .min_by_key(|(_, entry)| entry.last_used)
-                        .map(|(k, _)| k.clone())
-                    else {
-                        break;
-                    };
-                    if let Some(removed) = map.remove(&oldest) {
-                        evicted.push(removed.route_ids);
-                    }
-                }
-                map.insert(
-                    id.clone(),
-                    FallbackContext {
-                        route_ids,
-                        active_route,
-                        last_used: self.next_context_tick(),
-                    },
-                );
-                evicted
-            };
-            if !evicted.is_empty()
-                && let Ok(rt) = tokio::runtime::Handle::try_current()
-            {
-                let providers = self.providers.clone();
-                rt.spawn(async move {
-                    for route_ids in evicted {
-                        let _ = Self::drop_route_contexts(&providers, route_ids).await;
-                    }
-                });
-            }
+            self.insert_context(
+                id.clone(),
+                FallbackContext {
+                    route_ids,
+                    active_route,
+                    pending_seed: None,
+                    last_used: 0,
+                },
+            );
             Ok(id)
+        })
+    }
+
+    fn create_context_with_system_root<'a>(
+        &'a self,
+        system: &'a str,
+        tools: &'a [ToolSpec],
+    ) -> BoxFuture<'a, Result<Option<String>, Error>> {
+        Box::pin(async move {
+            let Some((idx, control)) = self.candidate_order().into_iter().find_map(|idx| {
+                self.providers
+                    .get(idx)
+                    .and_then(|p| p.provider.control())
+                    .map(|control| (idx, control))
+            }) else {
+                return Ok(None);
+            };
+            let Some(route_ctx) = control
+                .create_context_with_system_root(system, tools)
+                .await?
+            else {
+                return Ok(None);
+            };
+            let id = Self::next_logical_id();
+            let mut route_ids = vec![None; self.providers.len()];
+            route_ids[idx] = Some(route_ctx);
+            self.insert_context(
+                id.clone(),
+                FallbackContext {
+                    route_ids,
+                    active_route: Some(idx),
+                    pending_seed: None,
+                    last_used: 0,
+                },
+            );
+            Ok(Some(id))
         })
     }
 
@@ -392,6 +474,81 @@ impl SessionControl for FallbackProvider {
             };
             control.hint_tool_wait(&route_ctx, eta).await
         })
+    }
+
+    fn snapshot_context(&self, id: &str) -> Option<ContextSnapshot> {
+        let target = {
+            let mut map = self.contexts.lock().unwrap();
+            let entry = map.get_mut(id)?;
+            entry.last_used = self.next_context_tick();
+            if let Some(active) = entry.active_route {
+                entry
+                    .route_ids
+                    .get(active)
+                    .and_then(Option::as_ref)
+                    .map(|route_ctx| (active, route_ctx.clone()))
+            } else if let Some(found) = entry
+                .route_ids
+                .iter()
+                .enumerate()
+                .find_map(|(idx, cid)| cid.as_ref().map(|cid| (idx, cid.clone())))
+            {
+                Some(found)
+            } else {
+                return entry.pending_seed.as_ref().map(|s| s.snapshot.clone());
+            }
+        };
+        let (route_idx, route_ctx) = target?;
+        let control = self.providers.get(route_idx)?.provider.control()?;
+        control.snapshot_context(&route_ctx)
+    }
+
+    fn seed_context(
+        &self,
+        id: &str,
+        snapshot: ContextSnapshot,
+        system: String,
+        tools: Vec<ToolSpec>,
+        sent: Vec<Message>,
+    ) {
+        let existing = {
+            let mut map = self.contexts.lock().unwrap();
+            let Some(entry) = map.get_mut(id) else {
+                return;
+            };
+            entry.last_used = self.next_context_tick();
+            let resolved = if let Some(active) = entry.active_route {
+                entry
+                    .route_ids
+                    .get(active)
+                    .and_then(Option::as_ref)
+                    .map(|cid| (active, cid.clone()))
+            } else {
+                entry
+                    .route_ids
+                    .iter()
+                    .enumerate()
+                    .find_map(|(idx, cid)| cid.as_ref().map(|cid| (idx, cid.clone())))
+            };
+            if resolved.is_none() {
+                entry.pending_seed = Some(PendingSeed {
+                    snapshot,
+                    system,
+                    tools,
+                    sent,
+                });
+                return;
+            }
+            resolved
+        };
+        if let Some((route_idx, route_ctx)) = existing
+            && let Some(control) = self
+                .providers
+                .get(route_idx)
+                .and_then(|p| p.provider.control())
+        {
+            control.seed_context(&route_ctx, snapshot, system, tools, sent);
+        }
     }
 }
 
@@ -823,5 +980,172 @@ mod tests {
                 "drop(bak-2)",
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn fallback_forwards_system_root_warmup_snapshot_and_deferred_seed() {
+        use std::sync::atomic::AtomicU64;
+
+        struct RichContextRoute {
+            prefix: &'static str,
+            next_id: AtomicU64,
+            events: Arc<Mutex<Vec<String>>>,
+        }
+
+        impl RichContextRoute {
+            fn new(prefix: &'static str) -> Arc<Self> {
+                Arc::new(Self {
+                    prefix,
+                    next_id: AtomicU64::new(1),
+                    events: Arc::new(Mutex::new(Vec::new())),
+                })
+            }
+        }
+
+        impl SessionControl for RichContextRoute {
+            fn create_context<'a>(
+                &'a self,
+                _parent: Option<&'a str>,
+            ) -> BoxFuture<'a, Result<String, Error>> {
+                let id = format!(
+                    "{}-{}",
+                    self.prefix,
+                    self.next_id.fetch_add(1, Ordering::Relaxed)
+                );
+                self.events.lock().unwrap().push(format!("create->{id}"));
+                Box::pin(async move { Ok(id) })
+            }
+
+            fn create_context_with_system_root<'a>(
+                &'a self,
+                system: &'a str,
+                _tools: &'a [ToolSpec],
+            ) -> BoxFuture<'a, Result<Option<String>, Error>> {
+                let id = format!(
+                    "{}-root-{}",
+                    self.prefix,
+                    self.next_id.fetch_add(1, Ordering::Relaxed)
+                );
+                self.events
+                    .lock()
+                    .unwrap()
+                    .push(format!("sys_root({system})->{id}"));
+                Box::pin(async move { Ok(Some(id)) })
+            }
+
+            fn drop_context<'a>(&'a self, id: &'a str) -> BoxFuture<'a, Result<(), Error>> {
+                self.events.lock().unwrap().push(format!("drop({id})"));
+                Box::pin(async { Ok(()) })
+            }
+
+            fn pin_context<'a>(
+                &'a self,
+                _id: &'a str,
+                _ttl: Duration,
+            ) -> BoxFuture<'a, Result<(), Error>> {
+                Box::pin(async { Ok(()) })
+            }
+
+            fn hint_tool_wait<'a>(
+                &'a self,
+                _id: &'a str,
+                _eta: Duration,
+            ) -> BoxFuture<'a, Result<(), Error>> {
+                Box::pin(async { Ok(()) })
+            }
+
+            fn snapshot_context(&self, id: &str) -> Option<ContextSnapshot> {
+                Some(ContextSnapshot {
+                    server_ctx_id: format!("srv-{id}"),
+                    engine_epoch_id: "ep1".into(),
+                    known_messages: 2,
+                })
+            }
+
+            fn seed_context(
+                &self,
+                id: &str,
+                snapshot: ContextSnapshot,
+                _system: String,
+                _tools: Vec<ToolSpec>,
+                _sent: Vec<Message>,
+            ) {
+                self.events
+                    .lock()
+                    .unwrap()
+                    .push(format!("seed({id},{})", snapshot.server_ctx_id));
+            }
+        }
+
+        impl LlmProvider for RichContextRoute {
+            fn stream(&self, request: Request) -> BoxStream<'static, Result<Event, Error>> {
+                self.events
+                    .lock()
+                    .unwrap()
+                    .push(format!("stream({:?})", request.context_id));
+                Box::pin(stream::iter(vec![Ok(Event::Done {
+                    reason: StopReason::EndTurn,
+                    blocks: vec![Block::Text { text: "ok".into() }],
+                })]))
+            }
+
+            fn control(&self) -> Option<&dyn SessionControl> {
+                Some(self)
+            }
+        }
+
+        let primary = RichContextRoute::new("pri");
+        let backup = RichContextRoute::new("bak");
+        let fp = FallbackProvider::new(
+            NamedProvider::new("oasp/primary", primary.clone()),
+            vec![NamedProvider::new("oasp/backup", backup.clone())],
+        );
+        let ctrl = fp.control().unwrap();
+
+        // System-root warmup selects primary non-cooled route and streams directly onto it.
+        let child = ctrl
+            .create_context_with_system_root("sys-child", &[])
+            .await
+            .unwrap()
+            .expect("logical child id");
+        let mut req = dummy_request();
+        req.context_id = Some(child.clone());
+        let _: Vec<_> = fp.stream(req).collect().await;
+        ctrl.drop_context(&child).await.unwrap();
+
+        // Deferred seed on freshly created logical context applies when primary materializes.
+        let resumed = ctrl.create_context(None).await.unwrap();
+        let snap = ContextSnapshot {
+            server_ctx_id: "srv-prev".into(),
+            engine_epoch_id: "ep1".into(),
+            known_messages: 2,
+        };
+        ctrl.seed_context(&resumed, snap, "sys".into(), Vec::new(), Vec::new());
+        let mut req2 = dummy_request();
+        req2.context_id = Some(resumed.clone());
+        let _: Vec<_> = fp.stream(req2).collect().await;
+        assert_eq!(
+            ctrl.snapshot_context(&resumed),
+            Some(ContextSnapshot {
+                server_ctx_id: "srv-pri-2".into(),
+                engine_epoch_id: "ep1".into(),
+                known_messages: 2,
+            })
+        );
+        ctrl.drop_context(&resumed).await.unwrap();
+
+        assert_eq!(
+            *primary.events.lock().unwrap(),
+            vec![
+                "sys_root(sys-child)->pri-root-1",
+                "stream(Some(\"pri-root-1\"))",
+                "drop(pri-root-1)",
+                "create->pri-2",
+                "seed(pri-2,srv-prev)",
+                "stream(Some(\"pri-2\"))",
+                "drop(pri-2)",
+            ]
+        );
+        assert!(backup.events.lock().unwrap().is_empty());
     }
 }
