@@ -1,11 +1,27 @@
 # Octos UI Protocol Wire Inventory
 
-Status: current; kept in sync with the live server method lists in code
-(historical `scripts/lint-ui-protocol-inventory.py` was retired in #3514)
-Protocol: `octos-ui/v1alpha1`
+Status: Octos 3.0 (`next`) ships **`octos-ui/v2`** (`schema_version = 2`) for
+the slim wire surface; the table below preserves the historical Octos 2.x
+`octos-ui/v1alpha1` wire inventory for reference and migration.
+(Historical `scripts/lint-ui-protocol-inventory.py` was retired in #3514.)
+Protocol (Octos 3.0): `octos-ui/v2` (`schema_version = 2`, `UI_PROTOCOL_V2`)
+Protocol (Octos 2.x legacy): `octos-ui/v1alpha1` (`schema_version = 1`, deprecated `UI_PROTOCOL_V1`)
 
-This inventory reconciles the shipped AppUI/UI Protocol wire surface with the
-spec and UPCR documents. The authoritative source remains code:
+Authoritative sources for Octos 3.0 (`octos-ui/v2`):
+
+- protocol constants, methods, features, and events:
+  [crates/octos-ui-protocol/src/lib.rs](../crates/octos-ui-protocol/src/lib.rs)
+  (`UI_PROTOCOL_V2`, `UI_PROTOCOL_V2_SCHEMA_VERSION`, `methods::ALL_BASE_METHODS`,
+  `methods::TEAM_METHODS`, `events::ALL_BASE_EVENTS`, `events::TEAM_EVENTS`,
+  `features::BASE_FEATURES`)
+- payload types: [crates/octos-ui-protocol/src/types.rs](../crates/octos-ui-protocol/src/types.rs)
+  (`UiProtocolVersion`, `CapabilitiesPayload`, `ServerInstanceResult`)
+- JSON-RPC dispatcher and capability advertisement:
+  [crates/octos-server/src/rpc.rs](../crates/octos-server/src/rpc.rs),
+  WebSocket transport in [crates/octos-server/src/ws.rs](../crates/octos-server/src/ws.rs),
+  and stdio transport in [crates/octos-server/src/stdio.rs](../crates/octos-server/src/stdio.rs)
+
+Historical Octos 2.x (`octos-ui/v1alpha1`) inventory (retained below for migration reference):
 
 - commands: `crates/octos-ui-protocol/src/ui_protocol.rs::UI_PROTOCOL_FIRST_SERVER_METHODS`,
   `crates/octos-server/src/api/oup/constants.rs::APPUI_EXTRA_METHODS`, and the

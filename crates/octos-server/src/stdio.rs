@@ -438,7 +438,10 @@ mod tests {
 
     use async_trait::async_trait;
     use octos_store::Store;
-    use octos_ui_protocol::{ApprovalDecision, RpcRequest, ToolStatusItem, UI_PROTOCOL_V1};
+    use octos_ui_protocol::{
+        ApprovalDecision, JSON_RPC_VERSION, RpcRequest, ToolStatusItem,
+        UI_PROTOCOL_CAPABILITIES_SCHEMA_VERSION, UI_PROTOCOL_V2, UI_PROTOCOL_V2_SCHEMA_VERSION,
+    };
     use serde_json::Value;
 
     use crate::ServerConfig;
@@ -620,7 +623,27 @@ mod tests {
         );
         let caps = read_json_line(&cli_in).await;
         assert_eq!(caps["id"], "1");
-        assert_eq!(caps["result"]["capabilities"]["protocol"], UI_PROTOCOL_V1);
+        assert_eq!(caps["result"]["capabilities"]["protocol"], UI_PROTOCOL_V2);
+        assert_eq!(
+            caps["result"]["capabilities"]["schema_version"],
+            UI_PROTOCOL_V2_SCHEMA_VERSION
+        );
+        assert_eq!(
+            caps["result"]["capabilities"]["version"]["protocol"],
+            UI_PROTOCOL_V2
+        );
+        assert_eq!(
+            caps["result"]["capabilities"]["version"]["schema_version"],
+            UI_PROTOCOL_V2_SCHEMA_VERSION
+        );
+        assert_eq!(
+            caps["result"]["capabilities"]["version"]["jsonrpc"],
+            JSON_RPC_VERSION
+        );
+        assert_eq!(
+            caps["result"]["capabilities"]["capabilities_schema_version"],
+            UI_PROTOCOL_CAPABILITIES_SCHEMA_VERSION
+        );
         let supported = caps["result"]["capabilities"]["supported_methods"]
             .as_array()
             .unwrap();
@@ -629,6 +652,11 @@ mod tests {
                 .iter()
                 .any(|m| m.as_str() == Some(methods::SERVER_SHUTDOWN))
         );
+
+        write_request(&mut cli_out, "1b", methods::SERVER_INSTANCE_GET, json!({}));
+        let inst = read_json_line(&cli_in).await;
+        assert_eq!(inst["id"], "1b");
+        assert_eq!(inst["result"]["protocol"], UI_PROTOCOL_V2);
 
         // 2. Open session
         write_request(&mut cli_out, "2", methods::SESSION_OPEN, json!({}));
@@ -765,7 +793,15 @@ mod tests {
         );
         let ok = read_json_line(&cli_in).await;
         assert_eq!(ok["id"], "after-errors");
-        assert_eq!(ok["result"]["capabilities"]["protocol"], UI_PROTOCOL_V1);
+        assert_eq!(ok["result"]["capabilities"]["protocol"], UI_PROTOCOL_V2);
+        assert_eq!(
+            ok["result"]["capabilities"]["version"]["protocol"],
+            UI_PROTOCOL_V2
+        );
+        assert_eq!(
+            ok["result"]["capabilities"]["version"]["schema_version"],
+            UI_PROTOCOL_V2_SCHEMA_VERSION
+        );
 
         drop(cli_out_writer);
         tokio::time::timeout(Duration::from_secs(5), server_task)

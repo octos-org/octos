@@ -1,4 +1,4 @@
-//! Minimal Octos UI Protocol (OUP) wire types, JSON-RPC 2.0 codec, and shared REST DTOs.
+//! Minimal Octos UI Protocol (OUP v2) wire types, JSON-RPC 2.0 codec, and shared REST DTOs.
 //!
 //! Aligned with the `v3-slim` minimal API surface for `octos` <-> `octoscode-web`.
 
@@ -8,11 +8,21 @@ pub mod types;
 pub use rpc::*;
 pub use types::*;
 
-/// Protocol identifier negotiated over WebSocket.
-pub const UI_PROTOCOL_V1: &str = "octos-ui/v1alpha1";
+/// Protocol identifier negotiated for Octos 3.0 OUP v2 (slim wire surface).
+pub const UI_PROTOCOL_V2: &str = "octos-ui/v2";
 
-/// Schema version for OUP v1 payloads.
-pub const UI_PROTOCOL_SCHEMA_VERSION: u32 = 1;
+/// Schema version for OUP v2 payloads.
+pub const UI_PROTOCOL_V2_SCHEMA_VERSION: u32 = 2;
+
+/// Active protocol schema version advertised by this crate (OUP v2).
+pub const UI_PROTOCOL_SCHEMA_VERSION: u32 = UI_PROTOCOL_V2_SCHEMA_VERSION;
+
+/// Capabilities envelope schema version advertised by `config/capabilities/list`.
+pub const UI_PROTOCOL_CAPABILITIES_SCHEMA_VERSION: u32 = 2;
+
+/// Legacy Octos 2.x OUP v1 protocol identifier; retained only for migration and compatibility checks.
+#[deprecated(note = "Octos 3.0 speaks OUP v2 (`UI_PROTOCOL_V2`)")]
+pub const UI_PROTOCOL_V1: &str = "octos-ui/v1alpha1";
 
 /// JSON-RPC version string.
 pub const JSON_RPC_VERSION: &str = "2.0";
@@ -236,4 +246,31 @@ pub mod events {
     pub const PROTOCOL_REPLAY_LOSSY: &str = "protocol/replay_lossy";
     pub const TEAM_GRANT_REVOKED: &str = "team/grant/revoked";
     pub const GOAL_UPDATED: &str = "goal/updated";
+
+    pub const ALL_BASE_EVENTS: &[&str] = &[
+        TURN_STARTED,
+        TURN_COMPLETED,
+        TURN_ERROR,
+        MODEL_RESPONSE,
+        MESSAGE_DELTA,
+        MESSAGE_REASONING_DELTA,
+        TOOL_STARTED,
+        TOOL_PROGRESS,
+        TOOL_COMPLETED,
+        APPROVAL_REQUESTED,
+        APPROVAL_AUTO_RESOLVED,
+        APPROVAL_DECIDED,
+        APPROVAL_CANCELLED,
+        USER_QUESTION_REQUESTED,
+        USER_QUESTION_ANSWERED,
+        USER_QUESTION_CANCELLED,
+        FILE_ATTACHED,
+        PLAN_UPDATED,
+        PROGRESS_UPDATED,
+        WARNING,
+        PROTOCOL_REPLAY_LOSSY,
+        GOAL_UPDATED,
+    ];
+
+    pub const TEAM_EVENTS: &[&str] = &[TEAM_GRANT_REVOKED];
 }
