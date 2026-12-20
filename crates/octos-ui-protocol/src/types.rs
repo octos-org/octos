@@ -246,6 +246,8 @@ pub struct SessionSummary {
     pub workspace_root: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub team_workspace_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seat: Option<TeamSeat>,
     pub title: String,
     pub permission_profile: PermissionProfile,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -464,6 +466,14 @@ pub struct UserQuestionRespondParams {
     pub answers: Value,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct PermissionProfileListParams {
+    #[serde(default)]
+    pub session_id: Option<String>,
+    #[serde(default)]
+    pub team_workspace_id: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PermissionProfileSetParams {
     pub session_id: String,
@@ -649,6 +659,8 @@ pub struct ProfileLlmSelectParams {
     pub model: String,
     #[serde(default)]
     pub effort: Option<String>,
+    #[serde(default)]
+    pub route_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

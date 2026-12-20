@@ -26,6 +26,7 @@ fn row_to_session(row: &rusqlite::Row<'_>) -> rusqlite::Result<SessionSummary> {
         profile_id: row.get(2)?,
         workspace_root: row.get(3)?,
         team_workspace_id: row.get(4)?,
+        seat: None,
         title: row.get(5)?,
         permission_profile: PermissionProfile::parse(&perm_str).unwrap_or_default(),
         model: row.get(7)?,

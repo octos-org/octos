@@ -107,6 +107,48 @@ async fn prune_revoked_subscriptions(
     }
 }
 
+pub(crate) fn update_subscriptions_from_rpc(
+    subs: &mut HashSet<String>,
+    method: &str,
+    req_sid: Option<String>,
+    result: &serde_json::Value,
+) {
+    if let Some(sid) = req_sid {
+        if method == methods::SESSION_DELETE {
+            subs.remove(&sid);
+        } else {
+            subs.insert(sid);
+        }
+    }
+    if let Some(sid) = result
+        .get("session")
+        .and_then(|s| s.get("session_id"))
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+    {
+        subs.insert(sid.to_string());
+    }
+    if let Some(sid) = result
+        .get("goal")
+        .and_then(|g| g.get("session_id"))
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+    {
+        subs.insert(sid.to_string());
+    }
+    if let Some(goals) = result.get("goals").and_then(|v| v.as_array()) {
+        for g in goals {
+            if let Some(sid) = g
+                .get("session_id")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+            {
+                subs.insert(sid.to_string());
+            }
+        }
+    }
+}
+
 async fn handle_socket(socket: WebSocket, state: Arc<AppState>, identity: AuthIdentity) {
     let (mut ws_tx, mut ws_rx) = socket.split();
     let (out_tx, mut out_rx) = mpsc::channel::<String>(256);
@@ -258,21 +300,7 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>, identity: AuthId
                 match crate::rpc::dispatch(&state_cl, &fresh_identity, &method, params).await {
                     Ok(result) => {
                         let mut subs = subs_cl.write().await;
-                        if let Some(sid) = req_sid {
-                            if method == methods::SESSION_DELETE {
-                                subs.remove(&sid);
-                            } else {
-                                subs.insert(sid);
-                            }
-                        }
-                        if let Some(sid) = result
-                            .get("session")
-                            .and_then(|s| s.get("session_id"))
-                            .and_then(|v| v.as_str())
-                            .filter(|s| !s.is_empty())
-                        {
-                            subs.insert(sid.to_string());
-                        }
+                        update_subscriptions_from_rpc(&mut subs, &method, req_sid, &result);
                         drop(subs);
                         to_compact_json(&RpcResponse::new(req_id, result)).ok()
                     }
@@ -287,4 +315,55 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>, identity: AuthId
     forwarder.abort();
     drop(out_tx);
     let _ = writer.await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn update_subscriptions_from_rpc_tracks_session_and_goal_session_ids() {
+        let mut subs = HashSet::new();
+
+        update_subscriptions_from_rpc(
+            &mut subs,
+            methods::SESSION_OPEN,
+            None,
+            &json!({ "session": { "session_id": "ses_open_1" } }),
+        );
+        assert!(subs.contains("ses_open_1"));
+
+        update_subscriptions_from_rpc(
+            &mut subs,
+            methods::GOAL_CREATE,
+            None,
+            &json!({ "goal": { "id": "goal_1", "session_id": "ses_goal_1" } }),
+        );
+        assert!(subs.contains("ses_goal_1"));
+
+        update_subscriptions_from_rpc(
+            &mut subs,
+            methods::GOAL_LIST,
+            None,
+            &json!({
+                "goals": [
+                    { "id": "goal_2", "session_id": "ses_goal_2" },
+                    { "id": "goal_3", "session_id": "ses_goal_3" },
+                    { "id": "goal_empty", "session_id": "" }
+                ]
+            }),
+        );
+        assert!(subs.contains("ses_goal_2"));
+        assert!(subs.contains("ses_goal_3"));
+        assert!(!subs.contains(""));
+
+        update_subscriptions_from_rpc(
+            &mut subs,
+            methods::SESSION_DELETE,
+            Some("ses_open_1".into()),
+            &json!({ "ok": true }),
+        );
+        assert!(!subs.contains("ses_open_1"));
+        assert!(subs.contains("ses_goal_1"));
+    }
 }

@@ -2132,4 +2132,124 @@ mod tests {
         assert_eq!(new_resp.status(), StatusCode::OK);
         assert_eq!(body_json(new_resp).await["source"], "store");
     }
+
+    #[tokio::test]
+    async fn websocket_subscribes_to_goal_sessions_and_delivers_goal_updated_pushes() {
+        let (_dir, state) = make_state(true, None);
+        let solo = auth::ensure_solo_user(&state, None, None).unwrap();
+        let tok = state
+            .store
+            .create_auth_session(&solo.user.id, UserRole::Admin, false, 3600)
+            .unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = build_router(state.clone());
+        let server_task = tokio::spawn(async move {
+            let _ = axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await;
+        });
+
+        let connect_ws = || {
+            let ws_url = format!("ws://{addr}/api/ui-protocol/ws");
+            let req = tokio_tungstenite::tungstenite::http::Request::builder()
+                .uri(&ws_url)
+                .header("Host", addr.to_string())
+                .header("Connection", "Upgrade")
+                .header("Upgrade", "websocket")
+                .header("Sec-WebSocket-Version", "13")
+                .header("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ==")
+                .header("Sec-WebSocket-Protocol", format!("octos.bearer, {tok}"))
+                .body(())
+                .unwrap();
+            tokio_tungstenite::connect_async(req)
+        };
+
+        // 1. WS client A calls goal/create -> subscribes to result.goal.session_id
+        let (mut ws_a, _) = connect_ws().await.unwrap();
+        let create_req = RpcRequest::new(
+            "g1",
+            methods::GOAL_CREATE,
+            json!({ "title": "Nightly check", "prompt": "check repo status" }),
+        );
+        ws_a.send(tokio_tungstenite::tungstenite::Message::Text(
+            serde_json::to_string(&create_req).unwrap().into(),
+        ))
+        .await
+        .unwrap();
+        let created_msg = ws_a.next().await.unwrap().unwrap();
+        let created_val: Value = serde_json::from_str(created_msg.to_text().unwrap()).unwrap();
+        assert_eq!(created_val["id"], "g1");
+        let goal_id = created_val["result"]["goal"]["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let goal_sid = created_val["result"]["goal"]["session_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        // 2. WS client B ONLY calls goal/list (never session/open) -> subscribes to every listed goal's session_id
+        let (mut ws_b, _) = connect_ws().await.unwrap();
+        let list_req = RpcRequest::new("g2", methods::GOAL_LIST, json!({}));
+        ws_b.send(tokio_tungstenite::tungstenite::Message::Text(
+            serde_json::to_string(&list_req).unwrap().into(),
+        ))
+        .await
+        .unwrap();
+        let listed_msg = ws_b.next().await.unwrap().unwrap();
+        let listed_val: Value = serde_json::from_str(listed_msg.to_text().unwrap()).unwrap();
+        assert_eq!(listed_val["id"], "g2");
+        assert_eq!(listed_val["result"]["goals"][0]["id"], goal_id);
+
+        // 3. Updating the goal emits `goal/updated` over the hub -> BOTH ws_a and ws_b receive it!
+        let identity = AuthIdentity {
+            user: solo.user,
+            is_admin_token: false,
+            raw_token: Some(tok),
+        };
+        rpc::dispatch(
+            &state,
+            &identity,
+            methods::GOAL_UPDATE,
+            json!({ "goal_id": goal_id, "status": "paused" }),
+        )
+        .await
+        .unwrap();
+
+        for (label, ws) in [
+            ("ws_a (goal/create)", &mut ws_a),
+            ("ws_b (goal/list)", &mut ws_b),
+        ] {
+            let mut saw_paused = false;
+            for _ in 0..2 {
+                let push = tokio::time::timeout(std::time::Duration::from_secs(3), ws.next())
+                    .await
+                    .unwrap_or_else(|_| panic!("{label} timed out waiting for goal/updated"))
+                    .unwrap()
+                    .unwrap();
+                let push_val: Value = serde_json::from_str(push.to_text().unwrap()).unwrap();
+                assert_eq!(
+                    push_val["method"],
+                    octos_ui_protocol::events::GOAL_UPDATED,
+                    "{label} should receive goal/updated notification"
+                );
+                assert_eq!(push_val["params"]["session_id"], goal_sid);
+                assert_eq!(push_val["params"]["payload"]["id"], goal_id);
+                if push_val["params"]["payload"]["status"] == "paused" {
+                    saw_paused = true;
+                    break;
+                }
+            }
+            assert!(
+                saw_paused,
+                "{label} did not receive paused goal/updated notification"
+            );
+        }
+
+        server_task.abort();
+    }
 }

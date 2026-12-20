@@ -74,17 +74,13 @@ fn is_disallowed_hostname(host: &str) -> bool {
         || lower == "metadata.google.internal"
 }
 
-/// Synchronously validate an outbound HTTP(S) URL against non-HTTP schemes and private literal IPs/local hostnames.
-pub fn validate_http_url_static(raw_url: &str, allow_private: bool) -> Result<url::Url, String> {
-    let parsed = url::Url::parse(raw_url.trim()).map_err(|e| format!("invalid URL: {e}"))?;
-    if !matches!(parsed.scheme(), "http" | "https") {
-        return Err("only http:// and https:// URLs are allowed".into());
-    }
+/// Synchronously validate a parsed URL's host against private literal IPs and local hostnames.
+pub fn validate_url_host_static(parsed: &url::Url, allow_private: bool) -> Result<(), String> {
     let Some(host) = parsed.host() else {
         return Err("URL must include a host".into());
     };
     if allow_private {
-        return Ok(parsed);
+        return Ok(());
     }
     match host {
         url::Host::Ipv4(ip) => {
@@ -111,6 +107,16 @@ pub fn validate_http_url_static(raw_url: &str, allow_private: bool) -> Result<ur
             }
         }
     }
+    Ok(())
+}
+
+/// Synchronously validate an outbound HTTP(S) URL against non-HTTP schemes and private literal IPs/local hostnames.
+pub fn validate_http_url_static(raw_url: &str, allow_private: bool) -> Result<url::Url, String> {
+    let parsed = url::Url::parse(raw_url.trim()).map_err(|e| format!("invalid URL: {e}"))?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err("only http:// and https:// URLs are allowed".into());
+    }
+    validate_url_host_static(&parsed, allow_private)?;
     Ok(parsed)
 }
 
