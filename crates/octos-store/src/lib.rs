@@ -118,8 +118,17 @@ impl Store {
     }
 
     pub(crate) fn read_conn(&self) -> std::sync::MutexGuard<'_, Connection> {
-        let idx = self.read_idx.fetch_add(1, Ordering::Relaxed) % self.read_pool.len();
-        self.read_pool[idx]
+        let len = self.read_pool.len();
+        let start = self.read_idx.fetch_add(1, Ordering::Relaxed) % len;
+        for offset in 0..len {
+            let idx = (start + offset) % len;
+            match self.read_pool[idx].try_lock() {
+                Ok(guard) => return guard,
+                Err(std::sync::TryLockError::Poisoned(poisoned)) => return poisoned.into_inner(),
+                Err(std::sync::TryLockError::WouldBlock) => continue,
+            }
+        }
+        self.read_pool[start]
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
@@ -810,7 +819,7 @@ mod tests {
         let store = Store::open(dir.path()).unwrap();
 
         #[cfg(unix)]
-        {
+        if std::env::var_os(crypto::ENV_MASTER_KEY).is_none_or(|v| v.is_empty()) {
             use std::os::unix::fs::PermissionsExt;
             let key_path = dir.path().join("master.key");
             assert!(key_path.is_file(), "master.key should be created");
@@ -1056,6 +1065,60 @@ mod tests {
         assert_eq!(
             store.get_profile("p1").unwrap().unwrap().name,
             "Profile Updated"
+        );
+    }
+
+    #[test]
+    fn signing_secret_uses_read_pool_is_encrypted_at_rest_and_reads_legacy_plaintext() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = std::sync::Arc::new(Store::open(dir.path()).unwrap());
+
+        let first = store.get_or_create_signing_secret().unwrap();
+        assert!(!first.is_empty());
+        assert_eq!(store.get_or_create_signing_secret().unwrap(), first);
+
+        // Stored value on disk must be encrypted with `enc:v1:`.
+        let raw_db = Connection::open(dir.path().join("octos.db")).unwrap();
+        let stored: String = raw_db
+            .query_row(
+                "SELECT value FROM kv_meta WHERE key = 'preview_signing_secret'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(
+            stored.starts_with(crypto::CIPHERTEXT_PREFIX),
+            "preview_signing_secret must be encrypted at rest"
+        );
+        assert!(!stored.contains(&first));
+
+        // Hit path uses read_conn() and succeeds even while write lock is held.
+        let _write_guard = store.lock_conn();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let reader_store = std::sync::Arc::clone(&store);
+        let expected = first.clone();
+        let handle = std::thread::spawn(move || {
+            assert_eq!(
+                reader_store.get_or_create_signing_secret().unwrap(),
+                expected
+            );
+            tx.send(()).unwrap();
+        });
+        rx.recv_timeout(std::time::Duration::from_secs(5))
+            .expect("get_or_create_signing_secret hit path blocked on write lock");
+        drop(_write_guard);
+        handle.join().unwrap();
+
+        // Legacy plaintext signing_secret row reads transparently.
+        raw_db
+            .execute(
+                "UPDATE kv_meta SET value = 'legacy-signing-secret-plain' WHERE key = 'preview_signing_secret'",
+                [],
+            )
+            .unwrap();
+        assert_eq!(
+            store.get_or_create_signing_secret().unwrap(),
+            "legacy-signing-secret-plain"
         );
     }
 }

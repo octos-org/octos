@@ -90,6 +90,15 @@ impl MasterKey {
         rand::rngs::OsRng.fill_bytes(&mut bytes);
         let payload = format!("{}\n", encode_hex(&bytes));
 
+        let mut tmp_nonce = [0u8; 8];
+        rand::rngs::OsRng.fill_bytes(&mut tmp_nonce);
+        let tmp_name = format!(
+            ".master.key.{}.{}.tmp",
+            std::process::id(),
+            encode_hex(&tmp_nonce)
+        );
+        let tmp_path = key_path.with_file_name(tmp_name);
+
         let mut opts = OpenOptions::new();
         opts.write(true).create_new(true);
         #[cfg(unix)]
@@ -98,17 +107,34 @@ impl MasterKey {
             opts.mode(0o600);
         }
 
-        match opts.open(key_path) {
-            Ok(mut file) => {
-                file.write_all(payload.as_bytes())
-                    .and_then(|()| file.sync_all())
-                    .with_context(|| {
-                        format!("failed to write master key at {}", key_path.display())
-                    })?;
+        // Write and sync a complete 0600 sibling temp file first, then publish
+        // atomically via hard_link so concurrent readers never observe an empty
+        // or partially written `master.key` and mid-write crashes leave no
+        // 0-byte `master.key` behind.
+        let mut tmp_file = opts.open(&tmp_path).with_context(|| {
+            format!("failed to create temp master key at {}", tmp_path.display())
+        })?;
+        if let Err(err) = tmp_file
+            .write_all(payload.as_bytes())
+            .and_then(|()| tmp_file.sync_all())
+        {
+            drop(tmp_file);
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(err).with_context(|| {
+                format!("failed to write temp master key at {}", tmp_path.display())
+            });
+        }
+        drop(tmp_file);
+        set_private_file_mode(&tmp_path);
+
+        match std::fs::hard_link(&tmp_path, key_path) {
+            Ok(()) => {
+                let _ = std::fs::remove_file(&tmp_path);
                 set_private_file_mode(key_path);
                 Self::from_bytes(&bytes)
             }
             Err(err) if err.kind() == ErrorKind::AlreadyExists => {
+                let _ = std::fs::remove_file(&tmp_path);
                 let raw = std::fs::read_to_string(key_path).with_context(|| {
                     format!(
                         "failed to read existing master key at {}",
@@ -119,8 +145,46 @@ impl MasterKey {
                 Self::from_encoded(&raw)
                     .with_context(|| format!("invalid master key in {}", key_path.display()))
             }
-            Err(err) => Err(err)
-                .with_context(|| format!("failed to create master key at {}", key_path.display())),
+            Err(err) if err.kind() == ErrorKind::Unsupported => {
+                let _ = std::fs::remove_file(&tmp_path);
+                match opts.open(key_path) {
+                    Ok(mut file) => {
+                        if let Err(write_err) = file
+                            .write_all(payload.as_bytes())
+                            .and_then(|()| file.sync_all())
+                        {
+                            drop(file);
+                            let _ = std::fs::remove_file(key_path);
+                            return Err(write_err).with_context(|| {
+                                format!("failed to write master key at {}", key_path.display())
+                            });
+                        }
+                        set_private_file_mode(key_path);
+                        Self::from_bytes(&bytes)
+                    }
+                    Err(open_err) if open_err.kind() == ErrorKind::AlreadyExists => {
+                        let raw = std::fs::read_to_string(key_path).with_context(|| {
+                            format!(
+                                "failed to read existing master key at {}",
+                                key_path.display()
+                            )
+                        })?;
+                        set_private_file_mode(key_path);
+                        Self::from_encoded(&raw).with_context(|| {
+                            format!("invalid master key in {}", key_path.display())
+                        })
+                    }
+                    Err(open_err) => Err(open_err).with_context(|| {
+                        format!("failed to create master key at {}", key_path.display())
+                    }),
+                }
+            }
+            Err(err) => {
+                let _ = std::fs::remove_file(&tmp_path);
+                Err(err).with_context(|| {
+                    format!("failed to publish master key at {}", key_path.display())
+                })
+            }
         }
     }
 
@@ -361,6 +425,42 @@ mod tests {
         assert_eq!(
             from_file_2.decrypt_if_encrypted(&file_ct).unwrap(),
             "file-secret"
+        );
+    }
+
+    #[test]
+    fn concurrent_load_or_create_file_is_atomic_and_consistent() {
+        let dir = tempfile::tempdir().unwrap();
+        let threads = 8;
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(threads));
+        let mut handles = Vec::with_capacity(threads);
+
+        for _ in 0..threads {
+            let path = dir.path().to_path_buf();
+            let barrier = std::sync::Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                barrier.wait();
+                MasterKey::load_from_env_or_dir(None, &path).unwrap()
+            }));
+        }
+
+        let keys: Vec<MasterKey> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        let ct = keys[0].encrypt("shared-concurrent-secret").unwrap();
+        for key in &keys[1..] {
+            assert_eq!(
+                key.decrypt_if_encrypted(&ct).unwrap(),
+                "shared-concurrent-secret"
+            );
+        }
+
+        let leftover_tmp: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(
+            leftover_tmp.is_empty(),
+            "temp master key files must be cleaned up: {leftover_tmp:?}"
         );
     }
 }

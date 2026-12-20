@@ -313,6 +313,71 @@ pub struct ContextSnapshot {
     pub server_ctx_id: String,
     pub engine_epoch_id: String,
     pub known_messages: usize,
+    /// Lowercase hex SHA-256 digest of the `(system, tools)` prefix resident on
+    /// the server when this snapshot was captured.
+    #[serde(default)]
+    pub system_tools_sha256: String,
+}
+
+/// Compute a deterministic lowercase hex SHA-256 digest of `(system, tools)` so
+/// cross-process context resumption never reuses a server KV prefix whose
+/// instructions or tool declarations have drifted.
+pub fn system_tools_digest(system: &str, tools: &[ToolSpec]) -> String {
+    use sha2::{Digest, Sha256};
+
+    fn hash_len_str(hasher: &mut Sha256, s: &str) {
+        hasher.update((s.len() as u64).to_le_bytes());
+        hasher.update(s.as_bytes());
+    }
+
+    fn hash_json(hasher: &mut Sha256, value: &Value) {
+        match value {
+            Value::Null => hasher.update(b"n"),
+            Value::Bool(b) => hasher.update([b'b', u8::from(*b)]),
+            Value::Number(num) => {
+                hasher.update(b"d");
+                hash_len_str(hasher, &num.to_string());
+            }
+            Value::String(s) => {
+                hasher.update(b"s");
+                hash_len_str(hasher, s);
+            }
+            Value::Array(items) => {
+                hasher.update(b"a");
+                hasher.update((items.len() as u64).to_le_bytes());
+                for item in items {
+                    hash_json(hasher, item);
+                }
+            }
+            Value::Object(map) => {
+                hasher.update(b"o");
+                hasher.update((map.len() as u64).to_le_bytes());
+                let mut entries: Vec<(&String, &Value)> = map.iter().collect();
+                entries.sort_by_key(|(a, _)| *a);
+                for (k, v) in entries {
+                    hash_len_str(hasher, k);
+                    hash_json(hasher, v);
+                }
+            }
+        }
+    }
+
+    let mut hasher = Sha256::new();
+    hasher.update(b"octos-system-tools-v1\0");
+    hash_len_str(&mut hasher, system);
+    hasher.update((tools.len() as u64).to_le_bytes());
+    for tool in tools {
+        hash_len_str(&mut hasher, &tool.name);
+        hash_len_str(&mut hasher, &tool.description);
+        hash_json(&mut hasher, &tool.parameters);
+    }
+    let digest = hasher.finalize();
+    let mut out = String::with_capacity(digest.len() * 2);
+    for b in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
 }
 
 /// Contexts a provider keeps between requests, for a caller that knows when
