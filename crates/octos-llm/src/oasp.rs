@@ -19,9 +19,9 @@ use std::{
 
 use futures::future::BoxFuture;
 use oasp_sdk::{
-    ClientInfo, CtxForkParams, CtxHintParams, CtxHintState, CtxPinParams, GenerationParams,
-    HelloParams, Modality, OaspClient, OaspError, OaspErrorCode, ReasoningEffort, Schedule,
-    TaskEvent, TaskSubmitParams, TaskUsage, WorkloadClass,
+    CachePolicy, ClientInfo, CtxForkParams, CtxHintParams, CtxHintState, CtxPinParams,
+    GenerationParams, HelloParams, Modality, OaspClient, OaspError, OaspErrorCode, ReasoningEffort,
+    Schedule, TaskEvent, TaskSubmitParams, TaskUsage, WorkloadClass,
 };
 pub use oasp_sdk::{
     GroupCancelResult, GroupCreateParams, GroupCreateResult, GroupEvent, GroupPolicy,
@@ -152,15 +152,7 @@ fn build_submit_params_typed(
     };
 
     let (ctx_id, instructions) = match reuse {
-        Some(Reuse::Held(server, _)) => (
-            Some(server.clone()),
-            if input.system.is_empty() {
-                None
-            } else {
-                Some(input.system.clone())
-            },
-        ),
-        Some(Reuse::Shared(shared)) => (Some(shared.clone()), None),
+        Some(Reuse::Held(server, _)) | Some(Reuse::Shared(server)) => (Some(server.clone()), None),
         None => (
             None,
             if input.system.is_empty() {
@@ -180,6 +172,11 @@ fn build_submit_params_typed(
         delta: Some(Value::Array(delta)),
         group_id: overrides.group.clone(),
         schedule,
+        cache: Some(CachePolicy {
+            read: Some(true),
+            write: Some(true),
+            ..Default::default()
+        }),
         generation: Some(generation),
         ..Default::default()
     }
@@ -1956,14 +1953,23 @@ mod tests {
         assert!(submits.iter().all(|(connection, _)| *connection == 0));
         assert_eq!(called(&calls, "oasp/hello").len(), 1);
         assert!(submits[0].1.get("ctx_id").is_none());
+        assert_eq!(submits[0].1["instructions"], "sys");
+        assert_eq!(submits[0].1["cache"], json!({"read": true, "write": true}));
         assert_eq!(submits[1].1["ctx_id"], "srv1");
+        assert!(
+            submits[1].1.get("instructions").is_none(),
+            "continued context must omit redundant instructions"
+        );
+        assert_eq!(submits[1].1["cache"], json!({"read": true, "write": true}));
         let delta = submits[1].1["delta"].as_array().unwrap();
         assert_eq!(delta.len(), 1);
         assert_eq!(telemetry["request_bytes"], submits[1].1.to_string().len());
         assert!(delta[0].to_string().contains("two") && !delta[0].to_string().contains("one"));
         assert!(submits[2].1.get("ctx_id").is_none());
+        assert_eq!(submits[2].1["instructions"], "sys");
         assert_eq!(submits[2].1["delta"].as_array().unwrap().len(), 5);
         assert!(submits[3].1.get("ctx_id").is_none());
+        assert_eq!(submits[3].1["instructions"], "sys");
         // The line that whole request replaced is freed: its two
         // contexts, the newer first, and nothing that descends from them.
         let freed = async {
@@ -2120,7 +2126,9 @@ mod tests {
         let submits = called(&calls, "task.submit");
         assert_eq!(submits.len(), 3);
         assert_eq!(submits[1].1["ctx_id"], "srv1");
+        assert!(submits[1].1.get("instructions").is_none());
         assert!(submits[2].1.get("ctx_id").is_none());
+        assert_eq!(submits[2].1["instructions"], "sys");
         assert_eq!(submits[2].1["delta"].as_array().unwrap().len(), 3);
         // The line the server would not continue is freed by the new reply.
         until(&calls, "ctx.drop").await;
@@ -3082,5 +3090,52 @@ mod tests {
             seq2 > seq1,
             "expected strictly increasing seq: {k1} -> {k2}"
         );
+    }
+
+    #[tokio::test]
+    async fn fallback_to_oasp_backup_keeps_stateful_ctx_id_and_omits_instructions() {
+        struct FailingPrimary;
+        impl LlmProvider for FailingPrimary {
+            fn stream(
+                &self,
+                _request: Request,
+            ) -> futures::stream::BoxStream<'static, Result<Event, Error>> {
+                Box::pin(futures::stream::iter(vec![Err(Error::Http {
+                    status: 503,
+                    message: "primary unavailable".into(),
+                })]))
+            }
+        }
+
+        let (backup, calls) = serve(answering()).await;
+        let fp = crate::FallbackProvider::new(
+            crate::NamedProvider::new("http/primary", Arc::new(FailingPrimary)),
+            vec![crate::NamedProvider::new("oasp/backup", Arc::new(backup))],
+        );
+        let control = fp.control().expect("OASP backup exposes SessionControl");
+        let ctx = control.create_context(None).await.unwrap();
+
+        let first: Vec<_> = fp.stream(ask(Some(&ctx), &[(USER, "one")])).collect().await;
+        assert!(first.iter().any(|e| matches!(e, Ok(Event::Done { .. }))));
+        let turns = [(USER, "one"), (ASSISTANT, "ok"), (USER, "two")];
+        let second: Vec<_> = fp.stream(ask(Some(&ctx), &turns)).collect().await;
+        assert!(second.iter().any(|e| matches!(e, Ok(Event::Done { .. }))));
+        control.drop_context(&ctx).await.unwrap();
+
+        let submits = called(&calls, "task.submit");
+        assert_eq!(submits.len(), 2);
+        assert!(submits[0].1.get("ctx_id").is_none());
+        assert_eq!(submits[0].1["instructions"], "sys");
+        assert_eq!(submits[0].1["cache"], json!({"read": true, "write": true}));
+        assert_eq!(submits[1].1["ctx_id"], "srv1");
+        assert!(submits[1].1.get("instructions").is_none());
+        assert_eq!(submits[1].1["cache"], json!({"read": true, "write": true}));
+        assert_eq!(submits[1].1["delta"].as_array().unwrap().len(), 1);
+        let drops = called(&calls, "ctx.drop");
+        let dropped: Vec<&str> = drops
+            .iter()
+            .filter_map(|(_, p)| p["ctx_id"].as_str())
+            .collect();
+        assert_eq!(dropped, vec!["srv2", "srv1"]);
     }
 }
