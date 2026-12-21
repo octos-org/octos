@@ -54,3 +54,16 @@ octos skill remove office
 octos mcp add my-tool -- /path/to/my-mcp-binary --flag
 octos mcp add remote-tool --url http://127.0.0.1:9000/mcp
 ```
+
+## Building a Generic `workflow_driver` MCP Extension
+
+Any standalone MCP server (PPTX, XLSX, DOCX, UI/code review, etc.) can plug into `octos-harness`'s domain-agnostic `workflow_run` tool without adding a single line of domain code to Octos core. Expose one MCP tool named `workflow_driver` (automatically hidden from direct LLM calls and invoked only by `WorkflowRunner`) supporting three verbs:
+
+1. **`op: "prepare"`** — receives `{ workflow, coordinator, tool_prefix, input }`, validates/pins inputs, optionally precomputes deterministic drafts/previews, and returns `{ workflow_id, status: "ready", deliverable, items: [...], max_rounds, max_calls_per_turn }`.
+2. **`op: "next"`** — receives `{ workflow, workflow_id, coordinator, tool_prefix }`. Consumes any finished worker outputs, advances domain state deterministically, and returns `{ done, blocked, jobs: [...], summary }`. Each job in `jobs` supports:
+   - Required: `item`, `phase`, `role`, `identity` (injected into the worker's MCP env as `OCTOS_AGENT_IDENTITY` / `OCTOS_CONTINUATION_OWNER`), `prompt`.
+   - Scheduling: optional `serial_group`, `state_key`, `max_model_calls` (`1..=256`), `allowed_tools` (`null` = default tools, `[]` = single-turn structured output with no tools).
+   - **Packed single-turn mode (recommended for high speed & low context):** set `attachments: ["rel/img1.jpg", ...]` (workspace-confined images injected inline before `prompt`), `system_instructions` (shared role prompt for OASP system-root prefix caching), `allowed_tools: []`, `max_model_calls: 1`, `fresh_session: true` (drops KV context immediately on exit), `output_path: ".octos/.../reply.txt"` (atomically written by `WorkflowRunner` for `op: "next"` to parse and execute deterministically in pure code), plus optional `effort` (`off|low|medium|high|max`) and `max_output_tokens`.
+3. **`op: "finalize"`** — called once `op: "next"` reports `done: true` with no in-flight workers; assembles and verifies the final deliverable.
+
+When running on an OASP provider, `workflow_run` automatically opens a correlated `policy=all` work group with `straggler_boost=true`, binds all worker contexts to it, schedules items continuously via `FuturesUnordered` (no round barriers), and seals the group on exit. Reference implementation: `octos-office` (`src/workflow.rs` + `src/pptx_packed.rs`).

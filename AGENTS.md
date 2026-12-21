@@ -36,7 +36,7 @@ proxy.
 |---|---|---|
 | L0 | `crates/octos-llm` | Streaming LLM wire clients (OpenAI, OpenAI-compatible, Anthropic, Gemini, OASP), overload/transient retry backoff, `FallbackProvider`, prompt cache breakpoints, and `Effort` encoding. No agent loop or tool knowledge. |
 | L1 | `crates/octos-kernel` | Policy-free agent loop (`Agent::run`), `Tools` trait, `Hook` policy/telemetry interface, and `Budget`. Zero product policy and zero filesystem/shell/store coupling. |
-| L2 | `crates/octos-harness` | Product policy hooks (context compaction, per-iteration `MaxTokens` recovery, repeated-call guard, plan-only nudge), built-in coding tools (`exec_command`, `read_file`, `write_file`, `edit_file`, `apply_patch`, `search`, `subagent`), cross-platform sandbox (Linux `bwrap` / macOS Seatbelt), workspace/memory/skill loading, MCP client (`stdio` + Streamable HTTP), and `OCTOS_RECORD`. |
+| L2 | `crates/octos-harness` | Product policy hooks (context compaction, per-iteration `MaxTokens` recovery, repeated-call guard, plan-only nudge), built-in coding tools (`exec_command`, `read_file`, `write_file`, `edit_file`, `apply_patch`, `search`, `subagent`, `workflow_run`), cross-platform sandbox (Linux `bwrap` / macOS Seatbelt), workspace/memory/skill loading (with read-only `skill_read_roots`), MCP client (`stdio` + Streamable HTTP), and `OCTOS_RECORD`. |
 | Wire | `crates/octos-ui-protocol` | Minimal Octos UI Protocol (OUP) JSON-RPC 2.0 wire types, event constants, and frame codec. |
 | Store | `crates/octos-store` | Unified SQLite + JSONL persistence for sessions, messages, usage, users, one-time login links, team workspace grants, goals/cron, LLM routes, and MCP connectors. |
 | Server | `crates/octos-server` | Thin Axum HTTP + `/api/ui-protocol/ws` server driving `octos-harness` via `HarnessTurnBackend`, with solo loopback mode, minimal multi-user / team workspace auth, and unified `GoalRunner` (goals + cron). |
@@ -62,6 +62,17 @@ proxy.
   standalone opt-in extension repositories attached via MCP / OUP (see
   [docs/EXTENSIONS.md](docs/EXTENSIONS.md)); do not re-embed them in the core
   7-crate workspace.
+- Multi-role domain workflows (PPTX, XLSX, DOCX, code audits, etc.) MUST use
+  `octos-harness`'s domain-agnostic 3-verb MCP protocol (`workflow_run` calling
+  an extension's `workflow_driver` tool with `op: prepare | next | finalize` —
+  see `crates/octos-harness/src/workflow.rs` and
+  [docs/EXTENSIONS.md](docs/EXTENSIONS.md#building-a-generic-workflow_driver-mcp-extension)).
+  Core owns only continuous `FuturesUnordered` scheduling, role-isolated OS env
+  identities (`OCTOS_AGENT_IDENTITY` / `OCTOS_CONTINUATION_OWNER`), OASP
+  work-group `straggler_boost`, and optional packed single-turn multimodal job
+  execution (`attachments`, `system_instructions`, `allowed_tools: []`,
+  `fresh_session`, `output_path`, `effort`, `max_output_tokens`). Never put
+  domain workflow semantics into core crates.
 - Protocol changes must align `crates/octos-ui-protocol`, `crates/octos-server`,
   capability/permission checks, and affected clients. Read
   [the protocol specification](api/OCTOS_UI_PROTOCOL_V1_SPEC_2026-04-24.md).

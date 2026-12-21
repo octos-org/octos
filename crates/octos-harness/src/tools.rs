@@ -144,8 +144,8 @@ pub(crate) fn workflow_run_spec(drivers: &[String]) -> ToolSpec {
             "max_rounds": {
                 "type": "integer",
                 "minimum": 1,
-                "maximum": 32,
-                "description": "Maximum orchestration rounds (defaults to driver value, typically 12)."
+                "maximum": 48,
+                "description": "Maximum per-item orchestration dispatches (defaults to driver value, typically 16)."
             },
             "concurrency": {
                 "type": "integer",
