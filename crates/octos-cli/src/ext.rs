@@ -35,7 +35,7 @@ pub const OFFICIAL_EXTENSIONS: &[OfficialExtension] = &[
         package: "octos-web-tools",
         binary: "octos-web-tools",
         repo: "https://github.com/octos-org/octos-web-tools",
-        rev: "8a23a1a8e3e38368cdd4129bb46b1ca3045cffa4",
+        rev: "a6b2f547c7ae0c7cc130b09416e6881fdaa63800",
         description: "Metasearch (18 engines), deep research workflow, recursive crawl, web fetch & browser (MCP)",
         mcp_args: &[],
         register_mcp: true,
