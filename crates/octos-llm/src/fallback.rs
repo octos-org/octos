@@ -540,6 +540,49 @@ impl SessionControl for FallbackProvider {
             control.seed_context(&route_ctx, snapshot, system, tools, sent);
         }
     }
+
+    fn create_work_group<'a>(
+        &'a self,
+        expected_members: usize,
+        straggler_boost: bool,
+    ) -> BoxFuture<'a, Result<Option<String>, Error>> {
+        Box::pin(async move {
+            let Some(&idx) = self.candidate_order().first() else {
+                return Ok(None);
+            };
+            let Some(control) = self.providers.get(idx).and_then(|p| p.provider.control()) else {
+                return Ok(None);
+            };
+            control
+                .create_work_group(expected_members, straggler_boost)
+                .await
+        })
+    }
+
+    fn bind_context_group(&self, id: &str, group_id: &str) {
+        let Some((route_idx, route_ctx)) = self.active_route_context(id) else {
+            return;
+        };
+        if let Some(control) = self
+            .providers
+            .get(route_idx)
+            .and_then(|p| p.provider.control())
+        {
+            control.bind_context_group(&route_ctx, group_id);
+        }
+    }
+
+    fn seal_work_group<'a>(&'a self, group_id: &'a str) -> BoxFuture<'a, Result<(), Error>> {
+        Box::pin(async move {
+            let Some(&idx) = self.candidate_order().first() else {
+                return Ok(());
+            };
+            let Some(control) = self.providers.get(idx).and_then(|p| p.provider.control()) else {
+                return Ok(());
+            };
+            control.seal_work_group(group_id).await
+        })
+    }
 }
 
 impl LlmProvider for FallbackProvider {

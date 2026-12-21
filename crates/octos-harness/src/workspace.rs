@@ -19,6 +19,7 @@ static TEMP_FILE_ID: AtomicU64 = AtomicU64::new(0);
 pub(crate) struct Workspace {
     root: PathBuf,
     dir: Arc<File>,
+    read_roots: Vec<(PathBuf, Arc<File>)>,
 }
 
 pub(crate) struct Location {
@@ -33,11 +34,59 @@ impl Workspace {
         Ok(Self {
             root,
             dir: Arc::new(dir),
+            read_roots: Vec::new(),
         })
+    }
+
+    pub(crate) fn with_read_roots(mut self, roots: Vec<PathBuf>) -> Self {
+        let mut opened = Vec::new();
+        for raw in roots {
+            if let Ok(canon) = raw.canonicalize()
+                && canon != self.root
+                && !opened.iter().any(|(existing, _)| existing == &canon)
+                && let Ok(dir) = cap::open_ambient_dir(&canon, ambient_authority())
+            {
+                opened.push((canon, Arc::new(dir)));
+            }
+        }
+        self.read_roots = opened;
+        self
+    }
+
+    pub(crate) fn read_root_paths(&self) -> Vec<PathBuf> {
+        self.read_roots.iter().map(|(p, _)| p.clone()).collect()
     }
 
     pub(crate) fn root(&self) -> &Path {
         &self.root
+    }
+
+    /// Locate a file for read-only access, permitting configured read-only roots
+    /// (such as installed skill directories) in addition to the session workspace.
+    pub(crate) fn locate_read(&self, input: &Path, confined: bool) -> Result<Location> {
+        match self.locate(input, confined) {
+            Ok(loc) => Ok(loc),
+            Err(err) if confined && input.is_absolute() => {
+                for (root, dir) in &self.read_roots {
+                    if let Ok(relative) = input.strip_prefix(root)
+                        && relative
+                            .components()
+                            .all(|c| matches!(c, Component::Normal(_) | Component::CurDir))
+                    {
+                        return Ok(Location {
+                            dir: dir.try_clone()?,
+                            relative: if relative.as_os_str().is_empty() {
+                                ".".into()
+                            } else {
+                                relative.to_owned()
+                            },
+                        });
+                    }
+                }
+                Err(err)
+            }
+            Err(err) => Err(err),
+        }
     }
 
     pub(crate) fn locate(&self, input: &Path, confined: bool) -> Result<Location> {
@@ -241,6 +290,25 @@ impl Location {
     }
 }
 
+/// Return existing installed skill directories that may be opened read-only
+/// (for reading `SKILL.md` and `references/*.md` under workspace confinement).
+pub fn skill_read_roots(workspace: &Path, data_dir: Option<&Path>) -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    for rel in [".octos/skills", ".agents/skills"] {
+        let p = workspace.join(rel);
+        if p.is_dir() {
+            roots.push(p);
+        }
+    }
+    if let Some(data) = data_dir {
+        let p = data.join("skills");
+        if p.is_dir() {
+            roots.push(p);
+        }
+    }
+    roots
+}
+
 /// Load root instructions, optional `MEMORY.md` files, and a bounded catalog of skills.
 /// Always includes the long-term memory maintenance hint (for interactive REPL and `octos serve`).
 pub fn instructions(workspace: &Path, data_dir: Option<&Path>) -> Result<String> {
@@ -407,14 +475,42 @@ fn add_skills(workspace: &Workspace, dir: &Path, text: &mut String) {
         }
         match skill.text() {
             Ok(content) => {
-                if text.len() >= 24_000 {
+                const TOTAL_SKILL_BUDGET: usize = 40_000;
+                const PER_SKILL_BUDGET: usize = 12_000;
+                if text.len() >= TOTAL_SKILL_BUDGET {
                     break;
                 }
+                let skill_dir = dir.join(entry.file_name());
+                let full_skill_path = workspace.root().join(&path);
                 text.push_str(&format!(
                     "\nSkill {}\n{}\n",
-                    workspace.root().join(path).display(),
-                    crate::context::shorten(&content, (24_000 - text.len()).min(3000))
+                    full_skill_path.display(),
+                    crate::context::shorten(
+                        &content,
+                        (TOTAL_SKILL_BUDGET - text.len()).min(PER_SKILL_BUDGET)
+                    )
                 ));
+                let refs_dir = workspace.root().join(&skill_dir).join("references");
+                if refs_dir.is_dir() {
+                    let mut ref_files = Vec::new();
+                    collect_reference_files(&refs_dir, &refs_dir, &mut ref_files, 2);
+                    ref_files.sort();
+                    if !ref_files.is_empty() && text.len() < TOTAL_SKILL_BUDGET {
+                        let list = ref_files
+                            .iter()
+                            .take(40)
+                            .map(|rel| refs_dir.join(rel).display().to_string())
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        text.push_str(&format!(
+                            "Skill references (read on demand with read_file): {}\n",
+                            crate::context::shorten(
+                                &list,
+                                (TOTAL_SKILL_BUDGET - text.len()).min(2000)
+                            )
+                        ));
+                    }
+                }
             }
             Err(error) => {
                 eprintln!(
@@ -422,6 +518,28 @@ fn add_skills(workspace: &Workspace, dir: &Path, text: &mut String) {
                     workspace.root().join(&path).display()
                 );
             }
+        }
+    }
+}
+
+fn collect_reference_files(root: &Path, dir: &Path, out: &mut Vec<PathBuf>, depth: usize) {
+    if depth == 0 {
+        return;
+    }
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in rd.flatten() {
+        let p = entry.path();
+        if p.is_dir() {
+            collect_reference_files(root, &p, out, depth - 1);
+        } else if p
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("md"))
+            && let Ok(rel) = p.strip_prefix(root)
+        {
+            out.push(rel.to_path_buf());
         }
     }
 }
@@ -506,5 +624,30 @@ mod tests {
         let deduped = instructions(ws.path(), Some(&octos_dir)).unwrap();
         assert_eq!(deduped.matches("unique-project-memory").count(), 1);
         assert_eq!(deduped.matches("good-skill-body").count(), 1);
+    }
+
+    #[test]
+    fn read_roots_allow_reading_installed_skill_references_without_allowing_writes() {
+        let ws = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let ref_file = data.path().join("skills/demo/references/guide.md");
+        std::fs::create_dir_all(ref_file.parent().unwrap()).unwrap();
+        std::fs::write(data.path().join("skills/demo/SKILL.md"), "# Demo skill").unwrap();
+        std::fs::write(&ref_file, "Reference details").unwrap();
+
+        let roots = skill_read_roots(ws.path(), Some(data.path()));
+        let workspace = Workspace::new(ws.path()).unwrap().with_read_roots(roots);
+
+        let canon_ref = ref_file.canonicalize().unwrap();
+        let loc = workspace.locate_read(&canon_ref, true).unwrap();
+        assert_eq!(loc.text().unwrap(), "Reference details");
+
+        // Regular locate (used by write_file/edit_file) must still reject paths outside workspace.
+        assert!(workspace.locate(&canon_ref, true).is_err());
+
+        // Instructions include reference path hints.
+        let loaded = instructions(ws.path(), Some(data.path())).unwrap();
+        assert!(loaded.contains("Skill references (read on demand with read_file):"));
+        assert!(loaded.contains("guide.md"));
     }
 }

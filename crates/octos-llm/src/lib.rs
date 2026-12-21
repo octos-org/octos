@@ -430,6 +430,26 @@ pub trait SessionControl: Send + Sync {
         _sent: Vec<Message>,
     ) {
     }
+
+    /// Create a correlated server-side work group (`policy: all`) for a fan-out
+    /// workflow so the inference engine can co-schedule members and apply
+    /// `straggler_boost` to tail tasks. Returns `Ok(None)` when unsupported.
+    fn create_work_group<'a>(
+        &'a self,
+        _expected_members: usize,
+        _straggler_boost: bool,
+    ) -> BoxFuture<'a, Result<Option<String>, Error>> {
+        Box::pin(async { Ok(None) })
+    }
+
+    /// Associate a logical context `id` with a previously created `group_id` so
+    /// subsequent requests on that context carry the group tag.
+    fn bind_context_group(&self, _id: &str, _group_id: &str) {}
+
+    /// Seal a previously created work group so no further members can join.
+    fn seal_work_group<'a>(&'a self, _group_id: &'a str) -> BoxFuture<'a, Result<(), Error>> {
+        Box::pin(async { Ok(()) })
+    }
 }
 
 pub(crate) fn redact_secrets(endpoint: &url::Url, api_key: Option<&str>, message: &str) -> String {

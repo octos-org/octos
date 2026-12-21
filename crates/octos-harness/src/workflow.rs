@@ -1,0 +1,817 @@
+//! Domain-agnostic multi-role workflow runner (`workflow_run`).
+//!
+//! Speaks a generic 3-verb protocol (`op: prepare | next | finalize`) with any connected MCP
+//! server that exposes a `workflow_driver` tool. `octos-harness` owns ONLY execution, concurrency,
+//! role-identity env injection (`OCTOS_AGENT_IDENTITY` / `OCTOS_CONTINUATION_OWNER`), and tool
+//! confinement; the MCP extension owns all domain semantics and acceptance checks.
+
+use std::{
+    collections::{BTreeMap, HashMap, HashSet},
+    path::{Component, Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::Duration,
+};
+
+use async_trait::async_trait;
+use base64::{Engine as _, engine::general_purpose::STANDARD};
+use eyre::{Result, bail, eyre};
+use futures::stream::{FuturesUnordered, StreamExt};
+use octos_kernel::{Budget, Output, Tools};
+use octos_llm::{Block, ToolCall, ToolSpec};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use tokio_util::sync::CancellationToken;
+
+use crate::{Agent, ApprovalSink, Hook, McpManager, Session, TurnEvent, tools};
+
+static RUN_SEQ: AtomicU64 = AtomicU64::new(1);
+
+const DEFAULT_MAX_ROUNDS: usize = 16;
+const DEFAULT_CONCURRENCY: usize = 4;
+const MAX_AUTO_CONCURRENCY: usize = 24;
+const MAX_CONCURRENCY: usize = 32;
+const DEFAULT_WORKER_CALLS: usize = 80;
+const MAX_STALL_RETRIES: u32 = 3;
+const MAX_ATTACHMENT_BYTES: u64 = 5 * 1024 * 1024;
+const MAX_ATTACHMENTS_PER_JOB: usize = 8;
+
+#[derive(Debug, Deserialize)]
+struct DriverJob {
+    item: String,
+    phase: String,
+    role: String,
+    identity: String,
+    #[serde(default)]
+    serial_group: Option<String>,
+    prompt: String,
+    /// Optional workspace-relative image paths attached inline before `prompt`,
+    /// allowing multimodal workers to see target/rendered visuals on turn 1
+    /// without extra file-read round trips.
+    #[serde(default)]
+    attachments: Vec<String>,
+    /// Optional system-instructions override for this worker role (shared
+    /// across same-role workers so OASP system-root prefix caching applies).
+    #[serde(default)]
+    system_instructions: Option<String>,
+    /// Tool allowlist (`Some([])` = single-turn structured output with no tools;
+    /// `None` = default tool set).
+    #[serde(default)]
+    allowed_tools: Option<Vec<String>>,
+    #[serde(default)]
+    max_model_calls: Option<usize>,
+    /// When true, run in a clean per-job Session (closed immediately on exit)
+    /// rather than reusing the persistent per-identity Session.
+    #[serde(default)]
+    fresh_session: bool,
+    /// Optional workspace-relative path where the runner saves the worker's
+    /// final assistant text response atomically on success.
+    #[serde(default)]
+    output_path: Option<String>,
+    /// Optional reasoning effort override (`off | low | medium | high | max`).
+    #[serde(default)]
+    effort: Option<String>,
+    /// Optional per-job max output tokens override.
+    #[serde(default)]
+    max_output_tokens: Option<u32>,
+    #[serde(default)]
+    state_key: Option<String>,
+}
+
+pub(crate) struct WorkflowRunner<'a> {
+    pub(crate) spec: ToolSpec,
+    pub(crate) agent: &'a Agent,
+    pub(crate) workspace: &'a Path,
+    pub(crate) read_roots: Vec<PathBuf>,
+    pub(crate) instructions: &'a str,
+    pub(crate) host: &'a dyn Hook,
+    pub(crate) budget: &'a Budget,
+}
+
+struct ChildHook<'a>(&'a dyn Hook);
+
+impl Hook for ChildHook<'_> {
+    fn event(&self, event: TurnEvent) {
+        if matches!(event, TurnEvent::ModelResponse { .. }) {
+            self.0.event(event);
+        }
+    }
+
+    fn approvals(&self) -> Option<&dyn ApprovalSink> {
+        self.0.approvals()
+    }
+}
+
+pub(crate) fn role_env(identity: &str) -> BTreeMap<String, String> {
+    let mut env = BTreeMap::new();
+    env.insert("OCTOS_AGENT_IDENTITY".into(), identity.to_string());
+    env.insert("OCTOS_CONTINUATION_OWNER".into(), identity.to_string());
+    env
+}
+
+#[async_trait]
+impl Tools for WorkflowRunner<'_> {
+    fn specs(&self) -> Vec<ToolSpec> {
+        vec![self.spec.clone()]
+    }
+
+    async fn run(&self, call: &ToolCall, cancel: &CancellationToken) -> Output {
+        tools::output(self.execute(&call.arguments, cancel).await)
+    }
+}
+
+impl WorkflowRunner<'_> {
+    async fn execute(&self, args: &Value, cancel: &CancellationToken) -> Result<tools::Output> {
+        let workflow = args["workflow"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| eyre!("workflow_run requires non-empty `workflow`"))?;
+        let input = args
+            .get("input")
+            .filter(|v| v.is_object())
+            .cloned()
+            .ok_or_else(|| eyre!("workflow_run requires object `input`"))?;
+
+        let drivers = self.agent.mcp.workflow_drivers();
+        if drivers.is_empty() {
+            bail!("no connected MCP server exposes `workflow_driver`");
+        }
+        let requested_driver = args["driver"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let (server_name, driver_tool, tool_prefix) = match requested_driver {
+            Some(wanted) => drivers
+                .into_iter()
+                .find(|(server, _, _)| server == wanted)
+                .ok_or_else(|| eyre!("unknown workflow driver `{wanted}`"))?,
+            None if drivers.len() == 1 => drivers.into_iter().next().unwrap(),
+            None => {
+                let names: Vec<_> = drivers.iter().map(|(s, _, _)| s.as_str()).collect();
+                bail!(
+                    "multiple workflow drivers connected ({}); specify `driver`",
+                    names.join(", ")
+                );
+            }
+        };
+
+        let seq = RUN_SEQ.fetch_add(1, Ordering::Relaxed);
+        let coordinator = format!("session:wf-{}-{seq}-coordinator", std::process::id());
+        let coord_mcp = self
+            .agent
+            .mcp
+            .clone_server_with_env(&server_name, role_env(&coordinator))
+            .await?;
+
+        let prepared = coord_mcp
+            .call_json(
+                &driver_tool,
+                json!({
+                    "op": "prepare",
+                    "workflow": workflow,
+                    "coordinator": coordinator,
+                    "tool_prefix": tool_prefix,
+                    "input": input
+                }),
+            )
+            .await?;
+
+        let workflow_id = prepared["workflow_id"]
+            .as_str()
+            .unwrap_or("default")
+            .to_string();
+        let item_count = prepared["items"]
+            .as_array()
+            .map(Vec::len)
+            .unwrap_or(0)
+            .max(1);
+        let max_rounds = args["max_rounds"]
+            .as_u64()
+            .or_else(|| prepared["max_rounds"].as_u64())
+            .unwrap_or(DEFAULT_MAX_ROUNDS as u64)
+            .clamp(1, 48) as usize;
+        let concurrency = args["concurrency"]
+            .as_u64()
+            .map(|c| c.clamp(1, MAX_CONCURRENCY as u64) as usize)
+            .unwrap_or_else(|| item_count.clamp(DEFAULT_CONCURRENCY, MAX_AUTO_CONCURRENCY));
+        let default_calls = prepared["max_calls_per_turn"]
+            .as_u64()
+            .unwrap_or(DEFAULT_WORKER_CALLS as u64)
+            .clamp(1, 256) as usize;
+
+        // When backed by an OASP-capable provider, create an open correlated `policy=all`
+        // work group with `straggler_boost=true` (leaving `expected_members` unset so
+        // multi-turn worker iterations stay accepted until `seal_work_group` at exit).
+        let oasp_group_id = if let Some(control) = self.agent.provider.control() {
+            control.create_work_group(0, true).await.ok().flatten()
+        } else {
+            None
+        };
+
+        // Warm role-scoped MCP & Session pools: each role identity gets one persistent
+        // stdio MCP server (with unforgeable OS env identity) and one persistent Session
+        // (preserving history + OASP KV prefix cache across repair/retry rounds) while
+        // keeping distinct roles (e.g. maker vs reviewer) strictly isolated.
+        let mut role_mcps: HashMap<String, Arc<McpManager>> = HashMap::new();
+        let mut role_sessions: HashMap<String, Arc<tokio::sync::Mutex<Session>>> = HashMap::new();
+        let mut last_state: HashMap<String, (String, u32)> = HashMap::new();
+        let mut item_dispatches: HashMap<String, usize> = HashMap::new();
+        let mut stalled_set: HashSet<String> = HashSet::new();
+        let mut stalled_items: Vec<Value> = Vec::new();
+        let mut worker_log: Vec<Value> = Vec::new();
+        let mut in_flight_items: HashSet<String> = HashSet::new();
+        let mut in_flight_groups: HashSet<String> = HashSet::new();
+        let mut in_flight = FuturesUnordered::new();
+        let mut schedule_ticks = 0usize;
+        let mut completed = false;
+        let mut blocked = false;
+        let mut last_next = Value::Null;
+
+        // Continuous per-item pipeline scheduling: whenever any worker completes,
+        // immediately query `op=next` and dispatch newly unblocked phases for that
+        // item without waiting for slower sibling items in a round barrier.
+        loop {
+            if cancel.is_cancelled() {
+                drop(in_flight);
+                for (_, session) in role_sessions {
+                    if let Ok(mutex) = Arc::try_unwrap(session) {
+                        let _ = tokio::time::timeout(
+                            Duration::from_secs(5),
+                            mutex.into_inner().close(),
+                        )
+                        .await;
+                    }
+                }
+                bail!("workflow_run cancelled");
+            }
+
+            if in_flight.len() < concurrency {
+                schedule_ticks += 1;
+                let next = coord_mcp
+                    .call_json(
+                        &driver_tool,
+                        json!({
+                            "op": "next",
+                            "workflow": workflow,
+                            "workflow_id": workflow_id,
+                            "coordinator": coordinator,
+                            "tool_prefix": tool_prefix
+                        }),
+                    )
+                    .await?;
+                last_next = next.clone();
+
+                if next["done"] == true && in_flight.is_empty() {
+                    completed = true;
+                    break;
+                }
+
+                let raw_jobs = next["jobs"].as_array().cloned().unwrap_or_default();
+                if next["blocked"] != true {
+                    for raw in raw_jobs {
+                        if in_flight.len() >= concurrency {
+                            break;
+                        }
+                        let job: DriverJob = serde_json::from_value(raw)
+                            .map_err(|e| eyre!("invalid job from workflow_driver: {e}"))?;
+                        if in_flight_items.contains(&job.item) || stalled_set.contains(&job.item) {
+                            continue;
+                        }
+                        let group = job
+                            .serial_group
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(ToOwned::to_owned);
+                        if let Some(g) = &group
+                            && in_flight_groups.contains(g)
+                        {
+                            continue;
+                        }
+                        let dispatches = item_dispatches.get(&job.item).copied().unwrap_or(0);
+                        if dispatches >= max_rounds {
+                            if stalled_set.insert(job.item.clone()) {
+                                stalled_items.push(json!({
+                                    "item": job.item,
+                                    "phase": job.phase,
+                                    "role": job.role,
+                                    "reason": format!("reached max_rounds ({max_rounds}) for item")
+                                }));
+                            }
+                            continue;
+                        }
+
+                        let key = job
+                            .state_key
+                            .clone()
+                            .unwrap_or_else(|| format!("{}:{}", job.phase, job.role));
+                        let entry = last_state
+                            .entry(job.item.clone())
+                            .or_insert((String::new(), 0));
+                        if entry.0 == key {
+                            entry.1 += 1;
+                        } else {
+                            *entry = (key, 0);
+                        }
+                        let retry = entry.1;
+                        if retry >= MAX_STALL_RETRIES {
+                            if stalled_set.insert(job.item.clone()) {
+                                stalled_items.push(json!({
+                                    "item": job.item,
+                                    "phase": job.phase,
+                                    "role": job.role,
+                                    "reason": "no state progress across retries"
+                                }));
+                            }
+                            continue;
+                        }
+
+                        let needs_mcp = !matches!(job.allowed_tools.as_deref(), Some([]));
+                        let mcp = if needs_mcp {
+                            if !role_mcps.contains_key(&job.identity) {
+                                let cloned = self
+                                    .agent
+                                    .mcp
+                                    .clone_server_with_env(&server_name, role_env(&job.identity))
+                                    .await?;
+                                role_mcps.insert(job.identity.clone(), Arc::new(cloned));
+                            }
+                            Some(Arc::clone(&role_mcps[&job.identity]))
+                        } else {
+                            None
+                        };
+
+                        let shared_session = if job.fresh_session {
+                            None
+                        } else {
+                            if !role_sessions.contains_key(&job.identity) {
+                                let instr = job
+                                    .system_instructions
+                                    .as_deref()
+                                    .unwrap_or(self.instructions);
+                                let session = Session::new(self.workspace)?
+                                    .with_read_roots(self.read_roots.clone())
+                                    .with_instructions(instr)
+                                    .with_group_id(oasp_group_id.clone());
+                                role_sessions.insert(
+                                    job.identity.clone(),
+                                    Arc::new(tokio::sync::Mutex::new(session)),
+                                );
+                            }
+                            Some(Arc::clone(&role_sessions[&job.identity]))
+                        };
+
+                        *item_dispatches.entry(job.item.clone()).or_insert(0) += 1;
+                        let item_id = job.item.clone();
+                        in_flight_items.insert(item_id.clone());
+                        if let Some(g) = &group {
+                            in_flight_groups.insert(g.clone());
+                        }
+                        let group_id = oasp_group_id.clone();
+                        in_flight.push(async move {
+                            let log = self
+                                .run_worker(
+                                    job,
+                                    retry,
+                                    default_calls,
+                                    mcp,
+                                    shared_session,
+                                    group_id,
+                                    cancel,
+                                )
+                                .await;
+                            (item_id, group, log)
+                        });
+                    }
+                }
+            }
+
+            if in_flight.is_empty() {
+                if last_next["done"] == true {
+                    completed = true;
+                } else {
+                    blocked = true;
+                }
+                break;
+            }
+
+            if let Some((done_item, done_group, log_entry)) = in_flight.next().await {
+                in_flight_items.remove(&done_item);
+                if let Some(g) = done_group {
+                    in_flight_groups.remove(&g);
+                }
+                worker_log.push(log_entry);
+            }
+        }
+
+        let rounds_run = item_dispatches
+            .values()
+            .copied()
+            .max()
+            .unwrap_or(schedule_ticks.min(1));
+
+        // Release all role-scoped server contexts and seal any OASP work group cleanly.
+        drop(in_flight);
+        for (_, session) in role_sessions {
+            if let Ok(mutex) = Arc::try_unwrap(session) {
+                let _ =
+                    tokio::time::timeout(Duration::from_secs(5), mutex.into_inner().close()).await;
+            }
+        }
+        if let Some(gid) = oasp_group_id.as_deref()
+            && let Some(control) = self.agent.provider.control()
+        {
+            let _ =
+                tokio::time::timeout(Duration::from_secs(5), control.seal_work_group(gid)).await;
+        }
+
+        let finalized = if completed {
+            Some(
+                coord_mcp
+                    .call_json(
+                        &driver_tool,
+                        json!({
+                            "op": "finalize",
+                            "workflow": workflow,
+                            "workflow_id": workflow_id,
+                            "coordinator": coordinator,
+                            "tool_prefix": tool_prefix
+                        }),
+                    )
+                    .await?,
+            )
+        } else {
+            None
+        };
+
+        let status = if completed {
+            "completed"
+        } else if blocked {
+            "blocked"
+        } else {
+            "max_rounds_reached"
+        };
+        let summary = json!({
+            "status": status,
+            "workflow": workflow,
+            "workflow_id": workflow_id,
+            "deliverable": prepared["deliverable"],
+            "concurrency": concurrency,
+            "oasp_group_id": oasp_group_id,
+            "rounds": rounds_run,
+            "stalled_items": stalled_items,
+            "finalize": finalized,
+            "last_state": last_next["summary"],
+            "worker_turns": worker_log
+        });
+        Ok(tools::Output::text(
+            serde_json::to_string_pretty(&summary).unwrap_or_else(|_| summary.to_string()),
+        ))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn run_worker(
+        &self,
+        job: DriverJob,
+        retry: u32,
+        default_calls: usize,
+        mcp: Option<Arc<McpManager>>,
+        shared_session: Option<Arc<tokio::sync::Mutex<Session>>>,
+        group_id: Option<String>,
+        cancel: &CancellationToken,
+    ) -> Value {
+        let mut blocks = Vec::with_capacity(job.attachments.len() + 1);
+        for rel in job.attachments.iter().take(MAX_ATTACHMENTS_PER_JOB) {
+            match load_image_attachment(self.workspace, rel) {
+                Ok(block) => blocks.push(block),
+                Err(err) => {
+                    return json!({
+                        "item": job.item,
+                        "phase": job.phase,
+                        "role": job.role,
+                        "ok": false,
+                        "model_calls": 0,
+                        "error": format!("failed to load attachment `{rel}`: {err:#}")
+                    });
+                }
+            }
+        }
+
+        let prompt = if retry > 0 {
+            format!(
+                "{}\n\n[Retry notice: your previous turn finished without advancing `{}` out of phase `{}`. Complete and submit the required output before ending this turn.]",
+                job.prompt, job.item, job.phase
+            )
+        } else {
+            job.prompt
+        };
+        blocks.push(Block::Text { text: prompt });
+
+        let cap = job.max_model_calls.unwrap_or(default_calls).clamp(1, 256);
+        let available = self.budget.calls.load(Ordering::Relaxed);
+        let share_limit = available.min(cap).max(1);
+        let child_budget = Budget::new(share_limit);
+        let host = ChildHook(self.host);
+
+        let model_override = if job.effort.is_some() || job.max_output_tokens.is_some() {
+            let mut m = self.agent.config.model.clone();
+            if let Some(eff) = job.effort.as_deref().and_then(parse_effort) {
+                m.effort = Some(eff);
+            }
+            if let Some(tok) = job.max_output_tokens.filter(|&n| n > 0) {
+                m.max_output_tokens = tok;
+            }
+            Some(m)
+        } else {
+            None
+        };
+
+        let result = if let Some(shared) = shared_session {
+            let mut session = shared.lock().await;
+            self.agent
+                .run_with_overrides(
+                    &mut session,
+                    blocks,
+                    &host,
+                    cancel,
+                    true,
+                    &child_budget,
+                    mcp.as_deref(),
+                    job.allowed_tools.as_deref(),
+                    model_override,
+                )
+                .await
+        } else {
+            let instr = job
+                .system_instructions
+                .as_deref()
+                .unwrap_or(self.instructions);
+            let mut fresh = match Session::new(self.workspace) {
+                Ok(s) => s
+                    .with_read_roots(self.read_roots.clone())
+                    .with_instructions(instr)
+                    .with_group_id(group_id),
+                Err(err) => {
+                    return json!({
+                        "item": job.item,
+                        "phase": job.phase,
+                        "role": job.role,
+                        "ok": false,
+                        "model_calls": 0,
+                        "error": format!("failed to open worker session: {err:#}")
+                    });
+                }
+            };
+            let res = self
+                .agent
+                .run_with_overrides(
+                    &mut fresh,
+                    blocks,
+                    &host,
+                    cancel,
+                    true,
+                    &child_budget,
+                    mcp.as_deref(),
+                    job.allowed_tools.as_deref(),
+                    model_override,
+                )
+                .await;
+            let _ = tokio::time::timeout(Duration::from_secs(5), fresh.close()).await;
+            res
+        };
+
+        let unused = child_budget.calls.load(Ordering::Acquire);
+        let spent = share_limit.saturating_sub(unused);
+        let _ = self
+            .budget
+            .calls
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |calls| {
+                Some(calls.saturating_sub(spent))
+            });
+        self.budget.add(child_budget.usage());
+
+        match result {
+            Ok(text) => {
+                if let Some(rel) = job.output_path.as_deref() {
+                    if text.trim().is_empty() {
+                        return json!({
+                            "item": job.item,
+                            "phase": job.phase,
+                            "role": job.role,
+                            "ok": false,
+                            "model_calls": spent,
+                            "error": "worker returned empty text for output_path"
+                        });
+                    }
+                    if let Err(err) = write_worker_output(self.workspace, rel, &text) {
+                        return json!({
+                            "item": job.item,
+                            "phase": job.phase,
+                            "role": job.role,
+                            "ok": false,
+                            "model_calls": spent,
+                            "error": format!("failed to write worker output `{rel}`: {err:#}")
+                        });
+                    }
+                }
+                json!({
+                    "item": job.item,
+                    "phase": job.phase,
+                    "role": job.role,
+                    "ok": true,
+                    "model_calls": spent,
+                    "output_path": job.output_path,
+                    "summary": crate::context::shorten(&text, 600)
+                })
+            }
+            Err((code, msg)) => json!({
+                "item": job.item,
+                "phase": job.phase,
+                "role": job.role,
+                "ok": false,
+                "model_calls": spent,
+                "code": code,
+                "error": msg
+            }),
+        }
+    }
+}
+
+fn parse_effort(raw: &str) -> Option<octos_llm::Effort> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "off" | "none" => Some(octos_llm::Effort::Off),
+        "low" => Some(octos_llm::Effort::Low),
+        "medium" => Some(octos_llm::Effort::Medium),
+        "high" => Some(octos_llm::Effort::High),
+        "max" => Some(octos_llm::Effort::Max),
+        _ => None,
+    }
+}
+
+fn is_safe_relative(rel: &str) -> bool {
+    !rel.is_empty()
+        && !rel.contains(['\\', ':'])
+        && Path::new(rel)
+            .components()
+            .all(|c| matches!(c, Component::Normal(_)))
+}
+
+fn detect_image_mime(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        Some("image/png")
+    } else if bytes.starts_with(b"\xff\xd8\xff") {
+        Some("image/jpeg")
+    } else if bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP") {
+        Some("image/webp")
+    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        Some("image/gif")
+    } else {
+        None
+    }
+}
+
+fn load_image_attachment(workspace: &Path, rel: &str) -> Result<Block> {
+    if !is_safe_relative(rel) {
+        bail!("attachment path must be a clean workspace-relative path");
+    }
+    let canon_root = workspace.canonicalize()?;
+    let canon = canon_root.join(rel).canonicalize()?;
+    if !canon.starts_with(&canon_root) || !canon.is_file() {
+        bail!("attachment must be a regular file inside the workspace");
+    }
+    let meta = std::fs::metadata(&canon)?;
+    if meta.len() == 0 || meta.len() > MAX_ATTACHMENT_BYTES {
+        bail!(
+            "attachment size {} outside allowed 1..={} bytes",
+            meta.len(),
+            MAX_ATTACHMENT_BYTES
+        );
+    }
+    let bytes = std::fs::read(&canon)?;
+    let media_type = detect_image_mime(&bytes).ok_or_else(|| eyre!("unsupported image format"))?;
+    Ok(Block::Image {
+        media_type: media_type.into(),
+        data: STANDARD.encode(bytes),
+    })
+}
+
+fn write_worker_output(workspace: &Path, rel: &str, text: &str) -> Result<()> {
+    if !is_safe_relative(rel) {
+        bail!("output_path must be a clean workspace-relative path");
+    }
+    let canon_root = workspace.canonicalize()?;
+    let dest = canon_root.join(rel);
+    let parent = dest
+        .parent()
+        .ok_or_else(|| eyre!("output_path has no parent directory"))?;
+    std::fs::create_dir_all(parent)?;
+    let canon_parent = parent.canonicalize()?;
+    if !canon_parent.starts_with(&canon_root) {
+        bail!("output_path escapes workspace");
+    }
+    let seq = RUN_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = canon_parent.join(format!(".wf-out-{}-{seq}.tmp", std::process::id()));
+    std::fs::write(&tmp, text.as_bytes())?;
+    std::fs::rename(&tmp, canon_parent.join(dest.file_name().unwrap()))?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn role_env_sets_both_generic_and_continuation_owner() {
+        let env = role_env("session:wf-1-maker");
+        assert_eq!(
+            env.get("OCTOS_AGENT_IDENTITY").map(String::as_str),
+            Some("session:wf-1-maker")
+        );
+        assert_eq!(
+            env.get("OCTOS_CONTINUATION_OWNER").map(String::as_str),
+            Some("session:wf-1-maker")
+        );
+    }
+
+    #[test]
+    fn workflow_run_spec_declares_generic_parameters_without_domain_coupling() {
+        let spec = tools::workflow_run_spec(&["office".into()]);
+        assert_eq!(spec.name, "workflow_run");
+        assert_eq!(spec.parameters["required"], json!(["workflow", "input"]));
+        assert!(spec.parameters["properties"]["driver"].is_object());
+        assert!(spec.parameters["properties"]["max_rounds"].is_object());
+        assert!(spec.parameters["properties"]["concurrency"].is_object());
+    }
+
+    #[test]
+    fn driver_job_supports_packed_single_turn_fields_and_defaults() {
+        let legacy: DriverJob = serde_json::from_value(json!({
+            "item": "P01",
+            "phase": "make",
+            "role": "maker",
+            "identity": "session:m1",
+            "prompt": "do work"
+        }))
+        .unwrap();
+        assert!(legacy.attachments.is_empty());
+        assert!(!legacy.fresh_session);
+        assert!(legacy.output_path.is_none());
+        assert!(legacy.system_instructions.is_none());
+
+        let packed: DriverJob = serde_json::from_value(json!({
+            "item": "P01",
+            "phase": "make",
+            "role": "maker",
+            "identity": "session:m1",
+            "prompt": "return JSON",
+            "attachments": ["a.jpg", "b.jpg"],
+            "system_instructions": "Return strict JSON only.",
+            "allowed_tools": [],
+            "max_model_calls": 1,
+            "fresh_session": true,
+            "output_path": ".octos/out.txt"
+        }))
+        .unwrap();
+        assert_eq!(packed.attachments, vec!["a.jpg", "b.jpg"]);
+        assert!(packed.fresh_session);
+        assert_eq!(packed.allowed_tools, Some(vec![]));
+        assert_eq!(packed.max_model_calls, Some(1));
+        assert_eq!(packed.output_path.as_deref(), Some(".octos/out.txt"));
+        assert_eq!(
+            packed.system_instructions.as_deref(),
+            Some("Return strict JSON only.")
+        );
+    }
+
+    #[test]
+    fn worker_output_and_attachments_enforce_workspace_confinement() {
+        let dir = std::env::temp_dir().join(format!("octos-wf-io-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        assert!(write_worker_output(&dir, "../escape.txt", "bad").is_err());
+        write_worker_output(&dir, "sub/reply.json", "{\"ok\":true}").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dir.join("sub/reply.json")).unwrap(),
+            "{\"ok\":true}"
+        );
+
+        // Minimal valid PNG header for MIME detection check.
+        let png = b"\x89PNG\r\n\x1a\nfake";
+        std::fs::write(dir.join("img.png"), png).unwrap();
+        let block = load_image_attachment(&dir, "img.png").unwrap();
+        match block {
+            Block::Image { media_type, data } => {
+                assert_eq!(media_type, "image/png");
+                assert_eq!(data, STANDARD.encode(png));
+            }
+            other => panic!("expected image block, got {other:?}"),
+        }
+        assert!(load_image_attachment(&dir, "../escape.png").is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

@@ -15,7 +15,7 @@ The `next` branch consolidates Octos into **7 focused crates (~20K LOC)** with a
 |---|---|
 | `crates/octos-llm` | L0 streaming client for OpenAI, OpenAI-compatible, Anthropic, Gemini, and OASP with retry, failover, prompt caching (`cache_read_tokens`), and `effort` passthrough. |
 | `crates/octos-kernel` | L1 policy-free agent loop (`Agent::run`), `Tools` trait, `Hook` policy/telemetry interface, and `Budget`. |
-| `crates/octos-harness` | L2 harness policy hooks, context compaction, core coding tools (`exec_command`, `read_file`, `write_file`, `edit_file`, `apply_patch`, `search`, `subagent`), cross-platform sandbox (Linux `bwrap` / macOS Seatbelt), and MCP client (`stdio` + Streamable HTTP). |
+| `crates/octos-harness` | L2 harness policy hooks, context compaction, core coding tools (`exec_command`, `read_file`, `write_file`, `edit_file`, `apply_patch`, `search`, `subagent`, `workflow_run`), cross-platform sandbox (Linux `bwrap` / macOS Seatbelt), and MCP client (`stdio` + Streamable HTTP). |
 | `crates/octos-ui-protocol` | Minimal Octos UI Protocol (OUP) JSON-RPC 2.0 wire types and frame codec. |
 | `crates/octos-store` | Unified SQLite + JSONL persistence for sessions, messages, users, one-time login links, team workspace grants, goals/cron, LLM routes, and MCP connectors. |
 | `crates/octos-server` | Thin Axum HTTP + `/api/ui-protocol/ws` server driving `octos-harness` via `HarnessTurnBackend`, supporting solo loopback mode and minimal multi-user / team workspaces. |

@@ -1,6 +1,6 @@
 use std::{
     collections::{BTreeMap, VecDeque},
-    path::Path,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex, atomic::Ordering},
     time::Duration,
 };
@@ -14,7 +14,7 @@ use octos_llm::{
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
-use crate::{McpManager, context, exec::Commands, summary, tools, workspace::Workspace};
+use crate::{McpManager, context, exec::Commands, summary, tools, workflow, workspace::Workspace};
 
 const DEFAULT_PROMPT: &str = "You are a coding agent working in the supplied repository. Before editing, write a plan of 3-6 short steps once. Inspect the code, make focused changes, and run the relevant checks. Keep the change small and focused on what the task asks. Finish the task before responding. Keep working through ordinary command and test failures. Give a concise final answer.";
 
@@ -58,7 +58,7 @@ impl Default for AgentConfig {
                 ..Options::default()
             },
             max_model_calls: 256,
-            max_images: 4,
+            max_images: 12,
             sandbox: true,
             require_approval: true,
             tools: None,
@@ -115,6 +115,8 @@ pub struct Session {
     context: Option<Context>,
     /// Optional server-side context snapshot to seed into the provider on the next turn.
     pending_snapshot: Option<octos_llm::ContextSnapshot>,
+    /// Optional provider work-group id (e.g. OASP correlated group with straggler_boost).
+    group_id: Option<String>,
 }
 
 /// A context a provider keeps for a session. The provider is told to drop
@@ -176,6 +178,7 @@ impl Session {
             vision: Mutex::new(None),
             context: None,
             pending_snapshot: None,
+            group_id: None,
         })
     }
 
@@ -227,6 +230,12 @@ impl Session {
         }
     }
 
+    /// Attach a provider work-group id (e.g. OASP correlated group with straggler_boost).
+    pub(crate) fn with_group_id(mut self, group_id: Option<String>) -> Self {
+        self.group_id = group_id;
+        self
+    }
+
     /// Fork this session's history, instructions, and (when supported by the
     /// provider) its server-side context via [`SessionControl::create_context`].
     pub async fn fork(&self) -> eyre::Result<Self> {
@@ -243,7 +252,8 @@ impl Session {
             None
         };
         Ok(Self {
-            workspace: Workspace::new(self.workspace.root())?,
+            workspace: Workspace::new(self.workspace.root())?
+                .with_read_roots(self.workspace.read_root_paths()),
             commands: Commands::default(),
             history: self.history.clone(),
             usage: Usage::default(),
@@ -251,7 +261,15 @@ impl Session {
             vision: Mutex::new(*self.vision.lock().unwrap()),
             context,
             pending_snapshot: None,
+            group_id: self.group_id.clone(),
         })
+    }
+
+    /// Grant read-only access to additional directories (such as installed skill trees)
+    /// while keeping all writes strictly confined to the session workspace.
+    pub fn with_read_roots(mut self, roots: Vec<PathBuf>) -> Self {
+        self.workspace = self.workspace.with_read_roots(roots);
+        self
     }
 
     pub fn with_history(mut self, history: Vec<Message>) -> Self {
@@ -283,7 +301,7 @@ impl Session {
 }
 
 pub struct Agent {
-    provider: Arc<dyn LlmProvider>,
+    pub(crate) provider: Arc<dyn LlmProvider>,
     pub(crate) config: AgentConfig,
     pub(crate) mcp: McpManager,
 }
@@ -366,6 +384,25 @@ impl Agent {
         child: bool,
         budget: &Budget,
     ) -> Result<String, Failure> {
+        self.run_with_overrides(
+            session, blocks, hook, cancel, child, budget, None, None, None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn run_with_overrides(
+        &self,
+        session: &mut Session,
+        blocks: Vec<octos_llm::Block>,
+        hook: &dyn Hook,
+        cancel: &CancellationToken,
+        child: bool,
+        budget: &Budget,
+        mcp_override: Option<&McpManager>,
+        tools_override: Option<&[String]>,
+        model_override: Option<Options>,
+    ) -> Result<String, Failure> {
         let Session {
             workspace,
             commands,
@@ -374,21 +411,42 @@ impl Agent {
             vision,
             context,
             pending_snapshot,
+            group_id,
             ..
         } = session;
         let vision = &*vision;
+        let active_mcp = mcp_override.unwrap_or(&self.mcp);
+        let active_tools = tools_override.or(self.config.tools.as_deref());
         let system = if instructions.is_empty() {
             self.config.system_prompt.clone()
         } else {
             format!("{}\n\n{}", self.config.system_prompt, instructions)
         };
-        let mut specs = tools::specs(self.config.tools.as_deref(), child);
+        let mut specs = tools::specs(active_tools, child);
         let subagent = specs
             .pop_if(|spec| spec.name == "subagent")
             .map(|spec| Subagent {
                 spec,
                 agent: self,
                 workspace: workspace.root(),
+                read_roots: workspace.read_root_paths(),
+                instructions,
+                host: hook,
+                budget,
+            });
+        let driver_names: Vec<String> = active_mcp
+            .workflow_drivers()
+            .into_iter()
+            .map(|(server, _, _)| server)
+            .collect();
+        let workflow_runner = (!child && !driver_names.is_empty())
+            .then(|| active_tools.is_none_or(|allowed| allowed.iter().any(|n| n == "workflow_run")))
+            .filter(|&allowed| allowed)
+            .map(|_| workflow::WorkflowRunner {
+                spec: tools::workflow_run_spec(&driver_names),
+                agent: self,
+                workspace: workspace.root(),
+                read_roots: workspace.read_root_paths(),
                 instructions,
                 host: hook,
                 budget,
@@ -397,10 +455,7 @@ impl Agent {
             .questions()
             .filter(|_| !child)
             .filter(|_| {
-                self.config
-                    .tools
-                    .as_deref()
-                    .is_none_or(|allowed| allowed.iter().any(|name| name == "ask_user"))
+                active_tools.is_none_or(|allowed| allowed.iter().any(|name| name == "ask_user"))
             })
             .map(|sink| AskUser {
                 spec: tools::ask_user_spec(),
@@ -412,13 +467,15 @@ impl Agent {
             commands,
             vision,
             config: &self.config,
+            allow_unknown: active_tools.is_none(),
         };
         let mcp = McpTools {
-            mcp: &self.mcp,
-            allowed: self.config.tools.as_deref(),
+            mcp: active_mcp,
+            allowed: active_tools,
         };
         let mut tools: Vec<&dyn Tools> = vec![&builtin];
         tools.extend(subagent.as_ref().map(|subagent| subagent as &dyn Tools));
+        tools.extend(workflow_runner.as_ref().map(|runner| runner as &dyn Tools));
         tools.extend(ask_user.as_ref().map(|ask_user| ask_user as &dyn Tools));
         tools.push(&mcp);
         let declared: Vec<ToolSpec> = tools.iter().flat_map(|tools| tools.specs()).collect();
@@ -441,6 +498,9 @@ impl Agent {
                     control.create_context(None).await
                 };
                 if let Ok(id) = created {
+                    if let Some(gid) = group_id.as_deref() {
+                        control.bind_context_group(&id, gid);
+                    }
                     *context = Some(Context {
                         provider: self.provider.clone(),
                         id,
@@ -469,6 +529,7 @@ impl Agent {
                 .iter()
                 .map(|s| context::estimate_text(&s.parameters.to_string()) + 24)
                 .sum::<usize>();
+        let active_model = model_override.unwrap_or_else(|| self.config.model.clone());
         let policy = Policy {
             config: &self.config,
             host: hook,
@@ -481,19 +542,15 @@ impl Agent {
             cancel,
             state: Mutex::new(State {
                 task: history.len(),
-                model: self.config.model.clone(),
-                image_limit: vision
-                    .lock()
-                    .unwrap()
-                    .unwrap_or(self.config.max_images)
-                    .min(4),
+                model: active_model.clone(),
+                image_limit: vision.lock().unwrap().unwrap_or(self.config.max_images),
                 ..State::default()
             }),
         };
         let kernel = octos_kernel::Agent {
             provider: &*self.provider,
             system,
-            options: self.config.model.clone(),
+            options: active_model,
             tools,
             hooks: vec![&policy],
             context: context.as_ref().map(|context| context.id.clone()),
@@ -509,6 +566,7 @@ struct Builtin<'a> {
     commands: &'a Commands,
     vision: &'a Mutex<Option<usize>>,
     config: &'a AgentConfig,
+    allow_unknown: bool,
 }
 
 #[async_trait]
@@ -520,7 +578,7 @@ impl Tools for Builtin<'_> {
     /// With no tool list configured, a name nothing declares is still asked
     /// about and then reported as unknown, as it was before the split.
     fn accepts(&self, name: &str) -> bool {
-        self.config.tools.is_none() && !matches!(name, "subagent" | "ask_user")
+        self.allow_unknown && !matches!(name, "subagent" | "ask_user" | "workflow_run")
     }
 
     fn read_only(&self, call: &ToolCall) -> bool {
@@ -611,6 +669,7 @@ struct Subagent<'a> {
     spec: ToolSpec,
     agent: &'a Agent,
     workspace: &'a Path,
+    read_roots: Vec<PathBuf>,
     instructions: &'a str,
     host: &'a dyn Hook,
     budget: &'a Budget,
@@ -641,8 +700,45 @@ impl Tools for Subagent<'_> {
         else {
             return Output::error("subagent requires a task");
         };
+        let role = call.arguments["role"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let child_tools: Option<Vec<String>> = call
+            .arguments
+            .get("tools")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .filter(|name| {
+                        self.agent
+                            .config
+                            .tools
+                            .as_deref()
+                            .is_none_or(|parent_allowed| parent_allowed.contains(name))
+                    })
+                    .collect()
+            });
+        let role_mcp = if let Some(role) = role {
+            let identity = format!("session:subagent-{}-{role}", std::process::id());
+            match self
+                .agent
+                .mcp
+                .clone_with_env(workflow::role_env(&identity))
+                .await
+            {
+                Ok(mcp) => Some(mcp),
+                Err(error) => return Output::error(error.to_string()),
+            }
+        } else {
+            None
+        };
         let mut session = match Session::new(self.workspace) {
-            Ok(session) => session.with_instructions(self.instructions),
+            Ok(session) => session
+                .with_read_roots(self.read_roots.clone())
+                .with_instructions(self.instructions),
             Err(error) => return Output::error(error.to_string()),
         };
         // What the child used goes to the parent when this is dropped, which
@@ -661,16 +757,19 @@ impl Tools for Subagent<'_> {
                 self.0.add(self.1.usage());
             }
         }
-        let share = self.budget.calls.load(Ordering::Relaxed).min(24);
+        let share = self.budget.calls.load(Ordering::Relaxed).min(32);
         let share = Share(self.budget, Budget::new(share), share);
         let host = ChildHook(self.host);
-        let run = self.agent.run(
+        let run = self.agent.run_with_overrides(
             &mut session,
             vec![octos_llm::Block::Text { text: task.into() }],
             &host,
             cancel,
             true,
             &share.1,
+            role_mcp.as_ref(),
+            child_tools.as_deref(),
+            None,
         );
         let result = run.await;
         let _ = tokio::time::timeout(Duration::from_secs(5), session.close()).await;
@@ -928,7 +1027,7 @@ impl octos_kernel::Hook for Policy<'_> {
     async fn permit(&self, call: &ToolCall, read_only: bool) -> bool {
         if !self.config.require_approval
             || read_only
-            || matches!(call.name.as_str(), "subagent" | "ask_user")
+            || matches!(call.name.as_str(), "subagent" | "ask_user" | "workflow_run")
         {
             return true;
         }

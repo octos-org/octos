@@ -17,7 +17,7 @@ use octos_harness::{
     Agent, AgentConfig, ApprovalSink, Block as HarnessBlock, CancellationToken, Effort, Hook,
     McpConfig, McpManager, Message as HarnessMessage, QuestionSink, Role as HarnessRole,
     Session as HarnessSession, ToolCall as HarnessToolCall, TurnEvent as HarnessEvent,
-    UserQuestion as HarnessUserQuestion, instructions,
+    UserQuestion as HarnessUserQuestion, instructions, skill_read_roots,
 };
 use octos_llm::{FallbackProvider, HttpProvider, LlmProvider, NamedProvider, Protocol};
 use octos_store::LlmRouteSecret;
@@ -190,6 +190,7 @@ impl HarnessTurnBackend {
             let inst = instructions(&ws, self.data_dir.as_deref()).unwrap_or_default();
             let converted = convert_history(history);
             let session = HarnessSession::new(&ws)?
+                .with_read_roots(skill_read_roots(&ws, self.data_dir.as_deref()))
                 .with_history(converted)
                 .with_instructions(inst);
             let arc = Arc::new(AsyncMutex::new(session));
