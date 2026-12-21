@@ -896,7 +896,22 @@ pub async fn dispatch(
                 .ok_or_else(|| RpcError::not_found("mcp connector not found"))?;
             let target_profile =
                 resolve_scoped_profile_id(identity, Some(existing.profile_id.as_str()))?;
-            if let Some(ref transport) = p.transport {
+            let mut updated_transport = p.transport;
+            if let Some(McpTransport::Http {
+                ref url,
+                ref mut headers,
+            }) = updated_transport
+                && headers.is_empty()
+                && let McpTransport::Http {
+                    url: ref existing_url,
+                    headers: ref existing_headers,
+                } = existing.transport
+                && !existing_headers.is_empty()
+                && urls_share_origin(existing_url, url)
+            {
+                *headers = existing_headers.clone();
+            }
+            if let Some(ref transport) = updated_transport {
                 authorize_mcp_transport(state, identity, transport)?;
             } else if p.enabled == Some(true) {
                 authorize_mcp_transport(state, identity, &existing.transport)?;
@@ -907,7 +922,7 @@ pub async fn dispatch(
                     &p.id,
                     target_profile,
                     p.name.as_deref(),
-                    p.transport.as_ref(),
+                    updated_transport.as_ref(),
                     p.enabled,
                 )
                 .map_err(map_store_err)?
@@ -1893,6 +1908,22 @@ fn validate_team_workspace_custom_root(
         ));
     }
     Ok(resolved.to_string_lossy().to_string())
+}
+
+fn urls_share_origin(a: &str, b: &str) -> bool {
+    let Ok(ua) = url::Url::parse(a.trim()) else {
+        return false;
+    };
+    let Ok(ub) = url::Url::parse(b.trim()) else {
+        return false;
+    };
+    ua.scheme() == ub.scheme()
+        && ua.host() == ub.host()
+        && ua.port_or_known_default() == ub.port_or_known_default()
+        && ua.username().is_empty()
+        && ub.username().is_empty()
+        && ua.password().is_none()
+        && ub.password().is_none()
 }
 
 fn urls_match_for_credential_reuse(a: &str, b: &str) -> bool {
@@ -3348,6 +3379,91 @@ mod tests {
             assert_eq!(inst_val["protocol"], "octos-ui/v2");
             assert_eq!(inst_val["solo_mode"], solo_mode);
             assert_eq!(inst_val["multi_user"], !solo_mode);
+        }
+    }
+
+    #[tokio::test]
+    async fn mcp_connector_update_preserves_http_headers_same_origin_and_drops_cross_origin() {
+        let (_dir, state, identity) = make_test_state(false);
+        let created = dispatch(
+            &state,
+            &identity,
+            methods::MCP_CONNECTOR_CREATE,
+            json!({
+                "name": "remote-mcp",
+                "transport": {
+                    "type": "http",
+                    "url": "https://mcp.example.com/v1/rpc",
+                    "headers": {
+                        "Authorization": "Bearer real-secret-token-9988",
+                        "X-Tenant": "acme"
+                    }
+                },
+                "enabled": true
+            }),
+        )
+        .await
+        .unwrap();
+        let id = created["connector"]["id"].as_str().unwrap().to_string();
+        // Response is redacted; DB holds the real secret.
+        assert_ne!(
+            created["connector"]["transport"]["headers"]["Authorization"],
+            "Bearer real-secret-token-9988"
+        );
+
+        // 1. Same-origin URL path edit without headers preserves decrypted headers in store.
+        dispatch(
+            &state,
+            &identity,
+            methods::MCP_CONNECTOR_UPDATE,
+            json!({
+                "id": id,
+                "transport": {
+                    "type": "http",
+                    "url": "https://mcp.example.com/v2/rpc"
+                }
+            }),
+        )
+        .await
+        .unwrap();
+        let after_same = state.store.get_mcp_connector(&id).unwrap().unwrap();
+        match &after_same.transport {
+            McpTransport::Http { url, headers } => {
+                assert_eq!(url, "https://mcp.example.com/v2/rpc");
+                assert_eq!(
+                    headers.get("Authorization").map(String::as_str),
+                    Some("Bearer real-secret-token-9988")
+                );
+                assert_eq!(headers.get("X-Tenant").map(String::as_str), Some("acme"));
+            }
+            other => panic!("unexpected transport: {other:?}"),
+        }
+
+        // 2. Cross-origin URL edit without headers must NOT carry existing headers over.
+        dispatch(
+            &state,
+            &identity,
+            methods::MCP_CONNECTOR_UPDATE,
+            json!({
+                "id": id,
+                "transport": {
+                    "type": "http",
+                    "url": "https://other.example.com/v2/rpc"
+                }
+            }),
+        )
+        .await
+        .unwrap();
+        let after_cross = state.store.get_mcp_connector(&id).unwrap().unwrap();
+        match &after_cross.transport {
+            McpTransport::Http { url, headers } => {
+                assert_eq!(url, "https://other.example.com/v2/rpc");
+                assert!(
+                    headers.is_empty(),
+                    "cross-origin URL edit must drop prior headers: {headers:?}"
+                );
+            }
+            other => panic!("unexpected transport: {other:?}"),
         }
     }
 }
