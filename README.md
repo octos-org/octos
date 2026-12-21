@@ -34,6 +34,9 @@ octos init --provider openai --base-url https://api.openai.com/v1 --model gpt-5
 octos ext list
 octos ext install web-tools office voice
 
+# Optional: set encrypted env vars (e.g. search API keys) on a stdio MCP connector
+octos mcp env web-tools TAVILY_API_KEY=... BRAVE_API_KEY=...
+
 # Terminal coding agent (interactive or single-shot)
 octos chat --prompt "Inspect this repo and run tests"
 
