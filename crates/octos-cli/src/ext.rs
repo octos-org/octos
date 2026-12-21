@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use clap::Subcommand;
 use eyre::{Result, WrapErr, bail, eyre};
-use octos_server::mcp::{install_skill, list_local_skills, remove_skill};
+use octos_server::mcp::{install_skill, install_skill_bundle, list_local_skills, remove_skill};
 use octos_store::Store;
 use octos_ui_protocol::McpTransport;
 use tokio::process::Command;
@@ -22,7 +22,12 @@ pub struct OfficialExtension {
     pub mcp_args: &'static [&'static str],
     pub register_mcp: bool,
     pub has_skill: bool,
+    pub extra_skills: &'static [&'static str],
+    pub font_bundle: Option<(&'static str, &'static str)>,
 }
+
+const CRAFT_FONTS_REPO: &str = "https://github.com/storytold/craft-fonts.git";
+const CRAFT_FONTS_REV: &str = "37827adc41fd165f9a9234ac40f94dbad353aa69";
 
 pub const OFFICIAL_EXTENSIONS: &[OfficialExtension] = &[
     OfficialExtension {
@@ -35,17 +40,21 @@ pub const OFFICIAL_EXTENSIONS: &[OfficialExtension] = &[
         mcp_args: &[],
         register_mcp: true,
         has_skill: true,
+        extra_skills: &[],
+        font_bundle: None,
     },
     OfficialExtension {
         name: "office",
         package: "octos-office",
         binary: "octos-office",
         repo: "https://github.com/octos-org/octos-office",
-        rev: "93f292d59cfdebd2d0610486c2181b146f007c5f",
-        description: "DOCX / XLSX / PPTX creation, extraction & OOXML tools (CLI + MCP)",
+        rev: "2beac67acbcea9248e1ca0c3d001b6ed2b29cf1b",
+        description: "DOCX / XLSX / Native DeckCraft PPTX, OCR & workflow driver (CLI + MCP)",
         mcp_args: &["mcp"],
         register_mcp: true,
         has_skill: true,
+        extra_skills: &["pptx"],
+        font_bundle: Some((CRAFT_FONTS_REPO, CRAFT_FONTS_REV)),
     },
     OfficialExtension {
         name: "voice",
@@ -57,6 +66,8 @@ pub const OFFICIAL_EXTENSIONS: &[OfficialExtension] = &[
         mcp_args: &[],
         register_mcp: true,
         has_skill: true,
+        extra_skills: &[],
+        font_bundle: None,
     },
     OfficialExtension {
         name: "channels",
@@ -68,6 +79,8 @@ pub const OFFICIAL_EXTENSIONS: &[OfficialExtension] = &[
         mcp_args: &[],
         register_mcp: false,
         has_skill: false,
+        extra_skills: &[],
+        font_bundle: None,
     },
 ];
 
@@ -281,6 +294,46 @@ pub async fn run_ext(
     }
 }
 
+async fn run_git_in(dir: &Path, args: &[&str]) -> Result<()> {
+    let status = Command::new("git")
+        .args(args)
+        .current_dir(dir)
+        .status()
+        .await
+        .wrap_err("failed to invoke `git` for font bundle")?;
+    if !status.success() {
+        bail!("git {args:?} failed for font bundle");
+    }
+    Ok(())
+}
+
+async fn ensure_font_bundle(data_dir: &Path, repo: &str, rev: &str) -> Result<PathBuf> {
+    if let Ok(existing) = std::env::var("CRAFT_FONTS_DIR")
+        && !existing.trim().is_empty()
+    {
+        let p = PathBuf::from(existing);
+        if p.join("fonts/manifest.txt").is_file() {
+            return Ok(p);
+        }
+    }
+    let dir = data_dir
+        .join("cache")
+        .join(format!("octos-pptx-fonts-{rev}"));
+    if !dir.join("fonts/manifest.txt").is_file() {
+        println!("  Fonts:  fetching font bundle @ {} ...", short_rev(rev));
+        if dir.exists() && !dir.join(".git").is_dir() {
+            std::fs::remove_dir_all(&dir)?;
+        }
+        std::fs::create_dir_all(&dir)?;
+        if !dir.join(".git").is_dir() {
+            run_git_in(&dir, &["init", "-q"]).await?;
+        }
+        run_git_in(&dir, &["fetch", "-q", "--depth=1", repo, rev]).await?;
+        run_git_in(&dir, &["checkout", "-q", "--detach", "FETCH_HEAD"]).await?;
+    }
+    Ok(dir.canonicalize().unwrap_or(dir))
+}
+
 async fn install_one_extension(
     data_dir: &Path,
     store: &Store,
@@ -296,8 +349,14 @@ async fn install_one_extension(
         ext.repo,
         short_rev(rev)
     );
-    let status = Command::new("cargo")
-        .args(&args)
+    let mut cmd = Command::new("cargo");
+    cmd.args(&args);
+    if let Some((font_repo, font_rev)) = ext.font_bundle {
+        let font_dir = ensure_font_bundle(data_dir, font_repo, font_rev).await?;
+        cmd.env("CRAFT_FONTS_DIR", &font_dir)
+            .env("CRAFT_FONTS_REQUIRED", "1");
+    }
+    let status = cmd
         .status()
         .await
         .wrap_err("failed to invoke `cargo` (ensure Rust/cargo is in PATH)")?;
@@ -340,10 +399,14 @@ async fn install_one_extension(
     }
 
     if ext.has_skill {
-        match install_skill(data_dir, ext.repo, Some(ext.name)).await {
-            Ok(summary) => println!("  Skill:  {}", summary.path),
+        match install_skill_bundle(data_dir, ext.repo, Some(rev), ext.name).await {
+            Ok(summaries) => {
+                for summary in summaries {
+                    println!("  Skill:  {}", summary.path);
+                }
+            }
             Err(err) => eprintln!(
-                "  Warning: failed to install SKILL.md for `{}`: {err}",
+                "  Warning: failed to install skills for `{}`: {err}",
                 ext.name
             ),
         }
@@ -415,12 +478,16 @@ async fn remove_one_extension(
         }
     }
 
-    if ext.has_skill && remove_skill(data_dir, ext.name)? {
-        println!(
-            "  Skill:  removed {}",
-            data_dir.join("skills").join(ext.name).display()
-        );
-        removed_any = true;
+    if ext.has_skill {
+        for skill_name in std::iter::once(ext.name).chain(ext.extra_skills.iter().copied()) {
+            if remove_skill(data_dir, skill_name)? {
+                println!(
+                    "  Skill:  removed {}",
+                    data_dir.join("skills").join(skill_name).display()
+                );
+                removed_any = true;
+            }
+        }
     }
 
     if removed_any {

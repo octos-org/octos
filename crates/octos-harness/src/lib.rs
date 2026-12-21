@@ -7,6 +7,7 @@ mod record;
 pub mod sandbox;
 mod summary;
 mod tools;
+mod workflow;
 mod workspace;
 
 pub use agent::{
@@ -17,4 +18,4 @@ pub use mcp::{McpConfig, McpManager};
 pub use octos_llm::{Block, ContextSnapshot, Effort, Message, Options, Role, ToolCall, Usage};
 pub use record::Record;
 pub use tokio_util::sync::CancellationToken;
-pub use workspace::{instructions, instructions_without_memory_hint};
+pub use workspace::{instructions, instructions_without_memory_hint, skill_read_roots};

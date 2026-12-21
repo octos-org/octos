@@ -525,6 +525,9 @@ fn first_non_empty_line(path: &Path) -> Option<String> {
 }
 
 const MAX_SKILL_BYTES: usize = 512 * 1024;
+const MAX_SKILL_TREE_FILES: usize = 256;
+const MAX_SKILL_TREE_BYTES: u64 = 16 * 1024 * 1024;
+const SKILL_COMPANION_DIRS: &[&str] = &["references", "agents", "workflows"];
 
 /// Validate a skill directory name against path traversal and invalid characters.
 pub fn validate_skill_name(raw: &str) -> eyre::Result<String> {
@@ -582,8 +585,8 @@ pub fn infer_skill_name(source: &str) -> String {
     }
 }
 
-/// Install a `SKILL.md` from a local file/directory, raw URL, or Git repository into
-/// `<data_dir>/skills/<name>/SKILL.md`.
+/// Install a `SKILL.md` (and companion `references/`, `agents/`, `workflows/` directories when
+/// installing from a local directory or Git repository) into `<data_dir>/skills/<name>/`.
 pub async fn install_skill(
     data_dir: &Path,
     source: &str,
@@ -595,24 +598,222 @@ pub async fn install_skill(
     }
     let inferred = infer_skill_name(source);
     let name = validate_skill_name(name_override.unwrap_or(&inferred))?;
+
+    let is_remote = source.starts_with("https://")
+        || source.starts_with("http://")
+        || source.starts_with("git@");
+    if !is_remote {
+        let p = Path::new(source);
+        if p.is_dir() {
+            return install_skill_dir(data_dir, p, &name);
+        }
+    }
+
     let content = fetch_skill_markdown(source).await?;
+    write_single_skill_markdown(data_dir, &name, &content, source)
+}
+
+/// Install the primary skill plus any nested `skills/<subname>/SKILL.md` packages from a local
+/// directory or a Git repository (optionally pinned to `rev`), preserving companion directories
+/// (`references/`, `agents/`, `workflows/`).
+pub async fn install_skill_bundle(
+    data_dir: &Path,
+    source: &str,
+    rev: Option<&str>,
+    primary_name: &str,
+) -> eyre::Result<Vec<SkillSummary>> {
+    let source = source.trim();
+    if source.is_empty() || source.contains('\0') {
+        eyre::bail!("skill source cannot be empty");
+    }
+    let primary_name = validate_skill_name(primary_name)?;
+    let is_remote = source.starts_with("https://")
+        || source.starts_with("http://")
+        || source.starts_with("git@");
+
+    if !is_remote {
+        let p = Path::new(source);
+        if p.is_dir() {
+            return install_bundle_from_dir(data_dir, p, &primary_name);
+        }
+        return Ok(vec![
+            install_skill(data_dir, source, Some(&primary_name)).await?,
+        ]);
+    }
+
+    let tmp_dir =
+        std::env::temp_dir().join(format!("octos-skill-{}", uuid::Uuid::now_v7().simple()));
+    let cloned = clone_skill_repo(source, rev, &tmp_dir).await;
+    let result = match cloned {
+        Ok(()) => install_bundle_from_dir(data_dir, &tmp_dir, &primary_name),
+        Err(err) => {
+            // Fall back to single SKILL.md fetch if git clone is unavailable.
+            match fetch_skill_markdown(source).await {
+                Ok(content) => {
+                    write_single_skill_markdown(data_dir, &primary_name, &content, source)
+                        .map(|s| vec![s])
+                }
+                Err(_) => Err(err),
+            }
+        }
+    };
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    result
+}
+
+fn write_single_skill_markdown(
+    data_dir: &Path,
+    name: &str,
+    content: &str,
+    source: &str,
+) -> eyre::Result<SkillSummary> {
     if content.trim().is_empty() {
         eyre::bail!("SKILL.md from `{source}` is empty");
     }
     if content.len() > MAX_SKILL_BYTES {
         eyre::bail!("SKILL.md exceeds maximum allowed size ({MAX_SKILL_BYTES} bytes)");
     }
-
     let skills_root = data_dir.join("skills");
-    let dest_dir = skills_root.join(&name);
+    let dest_dir = skills_root.join(name);
     std::fs::create_dir_all(&dest_dir)?;
     let dest_file = dest_dir.join("SKILL.md");
-    std::fs::write(&dest_file, &content)?;
+    std::fs::write(&dest_file, content)?;
     Ok(SkillSummary {
-        name,
+        name: name.to_string(),
         path: dest_file.to_string_lossy().to_string(),
         description: first_non_empty_line(&dest_file),
     })
+}
+
+fn install_bundle_from_dir(
+    data_dir: &Path,
+    repo_root: &Path,
+    primary_name: &str,
+) -> eyre::Result<Vec<SkillSummary>> {
+    let mut installed = Vec::new();
+    if repo_root.join("SKILL.md").is_file() {
+        installed.push(install_skill_dir(data_dir, repo_root, primary_name)?);
+    }
+    let nested_root = repo_root.join("skills");
+    if nested_root.is_dir() {
+        let mut entries: Vec<_> = std::fs::read_dir(&nested_root)?
+            .flatten()
+            .filter(|e| e.path().join("SKILL.md").is_file())
+            .collect();
+        entries.sort_by_key(|e| e.file_name());
+        for entry in entries {
+            let raw_name = entry.file_name().to_string_lossy().to_string();
+            let valid_name = validate_skill_name(&raw_name)?;
+            if valid_name == primary_name && !installed.is_empty() {
+                continue;
+            }
+            installed.push(install_skill_dir(data_dir, &entry.path(), &valid_name)?);
+        }
+    }
+    if installed.is_empty() {
+        eyre::bail!("no SKILL.md found in {}", repo_root.display());
+    }
+    Ok(installed)
+}
+
+fn install_skill_dir(data_dir: &Path, src_dir: &Path, name: &str) -> eyre::Result<SkillSummary> {
+    let skill_md = src_dir.join("SKILL.md");
+    if !skill_md.is_file() {
+        eyre::bail!("no SKILL.md found at {}", skill_md.display());
+    }
+    let content = std::fs::read_to_string(&skill_md)?;
+    let summary =
+        write_single_skill_markdown(data_dir, name, &content, &skill_md.to_string_lossy())?;
+    let dest_dir = data_dir.join("skills").join(name);
+    let mut files = 1usize;
+    let mut bytes = content.len() as u64;
+    for sub in SKILL_COMPANION_DIRS {
+        let src_sub = src_dir.join(sub);
+        if src_sub.is_dir() {
+            let dest_sub = dest_dir.join(sub);
+            if dest_sub.exists() {
+                std::fs::remove_dir_all(&dest_sub)?;
+            }
+            copy_skill_subtree(&src_sub, &dest_sub, &mut files, &mut bytes)?;
+        }
+    }
+    Ok(summary)
+}
+
+fn copy_skill_subtree(
+    src: &Path,
+    dst: &Path,
+    files: &mut usize,
+    bytes: &mut u64,
+) -> eyre::Result<()> {
+    std::fs::create_dir_all(dst)?;
+    for entry in std::fs::read_dir(src)? {
+        let entry = entry?;
+        let meta = entry.metadata()?;
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        let target = dst.join(entry.file_name());
+        if meta.is_dir() {
+            copy_skill_subtree(&entry.path(), &target, files, bytes)?;
+        } else if meta.is_file() {
+            *files += 1;
+            *bytes += meta.len();
+            if *files > MAX_SKILL_TREE_FILES || *bytes > MAX_SKILL_TREE_BYTES {
+                eyre::bail!("skill directory exceeds file/size safety limit");
+            }
+            std::fs::copy(entry.path(), target)?;
+        }
+    }
+    Ok(())
+}
+
+async fn clone_skill_repo(source: &str, rev: Option<&str>, tmp_dir: &Path) -> eyre::Result<()> {
+    if let Some(rev) = rev {
+        std::fs::create_dir_all(tmp_dir)?;
+        let init = Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(tmp_dir)
+            .output()
+            .await?;
+        if !init.status.success() {
+            eyre::bail!("git init failed for `{source}`");
+        }
+        let fetch = Command::new("git")
+            .args(["fetch", "-q", "--depth", "1", source, rev])
+            .current_dir(tmp_dir)
+            .output()
+            .await?;
+        if !fetch.status.success() {
+            eyre::bail!(
+                "git fetch `{source}` @ `{rev}` failed: {}",
+                String::from_utf8_lossy(&fetch.stderr).trim()
+            );
+        }
+        let checkout = Command::new("git")
+            .args(["checkout", "-q", "--detach", "FETCH_HEAD"])
+            .current_dir(tmp_dir)
+            .output()
+            .await?;
+        if !checkout.status.success() {
+            eyre::bail!("git checkout failed for `{source}` @ `{rev}`");
+        }
+        return Ok(());
+    }
+    let out = Command::new("git")
+        .args(["clone", "--depth", "1", source])
+        .arg(tmp_dir)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .output()
+        .await?;
+    if !out.status.success() {
+        eyre::bail!(
+            "git clone failed for `{source}`: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    Ok(())
 }
 
 /// Remove `<data_dir>/skills/<name>` with strict path-traversal protection.
@@ -727,4 +928,34 @@ fn parse_github_owner_repo(raw: &str) -> Option<(String, String)> {
 
 pub fn new_shared_mcp_manager() -> Arc<McpManager> {
     Arc::new(McpManager::new())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn install_skill_bundle_copies_primary_nested_skills_and_references() {
+        let src = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+
+        std::fs::write(src.path().join("SKILL.md"), "# Office\nRoot skill").unwrap();
+        let nested = src.path().join("skills/pptx/references");
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::write(src.path().join("skills/pptx/SKILL.md"), "# PPTX\nNested").unwrap();
+        std::fs::write(nested.join("guide.md"), "Detailed guide").unwrap();
+
+        let installed =
+            install_skill_bundle(data.path(), src.path().to_str().unwrap(), None, "office")
+                .await
+                .unwrap();
+        let names: Vec<_> = installed.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names, vec!["office", "pptx"]);
+        assert!(data.path().join("skills/office/SKILL.md").is_file());
+        assert!(data.path().join("skills/pptx/SKILL.md").is_file());
+        assert_eq!(
+            std::fs::read_to_string(data.path().join("skills/pptx/references/guide.md")).unwrap(),
+            "Detailed guide"
+        );
+    }
 }

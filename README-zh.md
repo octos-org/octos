@@ -15,7 +15,7 @@
 |---|---|
 | `crates/octos-llm` | L0 流式 LLM 客户端，支持 OpenAI、OpenAI 兼容端、Anthropic、Gemini 与 OASP，内置重试退避、多线路 failover、前缀缓存（`cache_read_tokens`）与 `effort` 透传。 |
 | `crates/octos-kernel` | L1 无策略 Agent 主循环（`Agent::run`）、`Tools` trait、`Hook` 策略/遥测接口与 `Budget`。 |
-| `crates/octos-harness` | L2 Harness 策略钩子、上下文压缩、核心编码工具（`exec_command`、`read_file`、`write_file`、`edit_file`、`apply_patch`、`search`、`subagent`）、跨平台沙箱（Linux `bwrap` / macOS Seatbelt）与 MCP 客户端（`stdio` + Streamable HTTP）。 |
+| `crates/octos-harness` | L2 Harness 策略钩子、上下文压缩、核心编码工具（`exec_command`、`read_file`、`write_file`、`edit_file`、`apply_patch`、`search`、`subagent`、`workflow_run`）、跨平台沙箱（Linux `bwrap` / macOS Seatbelt）与 MCP 客户端（`stdio` + Streamable HTTP）。 |
 | `crates/octos-ui-protocol` | 极简 Octos UI 协议（OUP）JSON-RPC 2.0 线缆类型与帧编解码器。 |
 | `crates/octos-store` | 统一的 SQLite + JSONL 持久化层，管理会话、消息、用量统计、用户、一次性登录链接、团队工作区授权、Goal/Cron、LLM 线路与 MCP 连接器。 |
 | `crates/octos-server` | 轻量 Axum HTTP + `/api/ui-protocol/ws` 服务端，通过 `HarnessTurnBackend` 驱动 `octos-harness`，支持本机 Solo 模式与极简多用户 / 团队工作区。 |

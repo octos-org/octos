@@ -746,6 +746,8 @@ struct Held {
     /// Engine epoch recorded for a cross-process seeded context, verified when
     /// the connection negotiates `oasp/hello`.
     seeded_epoch: Option<String>,
+    /// Optional OASP correlated work group attached to this context.
+    group_id: Option<String>,
     last_used: u64,
 }
 
@@ -1136,6 +1138,7 @@ impl OaspProvider {
             // Its line is kept by name, to be freed when a reply replaces it.
             *held = Held {
                 line: std::mem::take(&mut held.line),
+                group_id: held.group_id.clone(),
                 last_used: self.next_held_tick(),
                 ..Held::default()
             };
@@ -1169,13 +1172,22 @@ impl OaspProvider {
     ) -> Result<(), (Error, Option<Duration>, bool)> {
         let before = |(error, retry)| (error, retry, false);
         let submit_epoch = client.engine_epoch_id().to_string();
-        let params = build_submit_params_typed(
+        let mut params = build_submit_params_typed(
             &self.model,
             request,
             &self.set,
             reuse.as_ref(),
             Some(next_idempotency_key()),
         );
+        if let Some(ctx_group) = request.context_id.as_deref().and_then(|id| {
+            self.held
+                .lock()
+                .unwrap()
+                .get(id)
+                .and_then(|entry| entry.group_id.clone())
+        }) {
+            params.group_id = Some(ctx_group);
+        }
         // How much is sent for this reply: the JSON of the params of
         // task.submit, which on a continued context hold only what is new.
         let sent = serde_json::to_string(&params).map(|s| s.len()).unwrap_or(0);
@@ -1463,6 +1475,7 @@ impl SessionControl for OaspProvider {
                     tools,
                     sent,
                     seeded_epoch: None,
+                    group_id: None,
                     last_used: 0,
                 };
             }
@@ -1552,6 +1565,7 @@ impl SessionControl for OaspProvider {
                 tools: tools.to_vec(),
                 sent: Vec::new(),
                 seeded_epoch: None,
+                group_id: None,
                 last_used: 0,
             };
             self.insert_held(id.clone(), held).await;
@@ -1664,6 +1678,42 @@ impl SessionControl for OaspProvider {
         entry.sent = sent;
         entry.seeded_epoch = Some(snapshot.engine_epoch_id);
         entry.last_used = tick;
+    }
+
+    fn create_work_group<'a>(
+        &'a self,
+        expected_members: usize,
+        straggler_boost: bool,
+    ) -> BoxFuture<'a, Result<Option<String>, Error>> {
+        Box::pin(async move {
+            let result = self
+                .create_group(GroupCreateParams {
+                    expected_members: (expected_members > 0).then_some(expected_members),
+                    straggler_boost: Some(straggler_boost),
+                    ..GroupCreateParams::new(GroupPolicy::All)
+                })
+                .await?;
+            Ok((!result.group_id.is_empty()).then_some(result.group_id))
+        })
+    }
+
+    fn bind_context_group(&self, id: &str, group_id: &str) {
+        if group_id.is_empty() {
+            return;
+        }
+        let mut held = self.held.lock().unwrap();
+        if let Some(entry) = held.get_mut(id) {
+            entry.group_id = Some(group_id.to_string());
+        }
+    }
+
+    fn seal_work_group<'a>(&'a self, group_id: &'a str) -> BoxFuture<'a, Result<(), Error>> {
+        Box::pin(async move {
+            if !group_id.is_empty() {
+                let _ = self.seal_group(group_id).await?;
+            }
+            Ok(())
+        })
     }
 }
 

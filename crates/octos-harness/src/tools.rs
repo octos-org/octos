@@ -95,7 +95,16 @@ pub(crate) fn specs(allowed: Option<&[String]>, child: bool) -> Vec<ToolSpec> {
         ),
     ];
     if !child {
-        tools.push(spec("subagent", "Delegate a focused task to a separate model context in this workspace. It runs synchronously and returns a concise result.", &["task"], json!({"task":string})));
+        tools.push(spec(
+            "subagent",
+            "Delegate a focused task to a separate model context in this workspace. Optionally specify `role` (propagated to MCP servers as host-enforced identity) and `tools` (tool allowlist).",
+            &["task"],
+            json!({
+                "task": string,
+                "role": string,
+                "tools": { "type": "array", "items": string }
+            }),
+        ));
     }
     if let Some(allowed) = allowed {
         tools.retain(|t| allowed.contains(&t.name));
@@ -109,6 +118,43 @@ fn spec(name: &str, description: &str, required: &[&str], properties: Value) -> 
         description: description.into(),
         parameters: json!({"type":"object","properties":properties,"required":required}),
     }
+}
+
+pub(crate) fn workflow_run_spec(drivers: &[String]) -> ToolSpec {
+    spec(
+        "workflow_run",
+        "Run a verified multi-role workflow driven by a connected MCP workflow driver (prepare -> parallel/serial isolated worker turns with host-enforced role identities and tool confinement -> finalize).",
+        &["workflow", "input"],
+        json!({
+            "driver": {
+                "type": "string",
+                "description": format!(
+                    "MCP server name exposing workflow_driver (available: {}; optional when only one driver is connected).",
+                    drivers.join(", ")
+                )
+            },
+            "workflow": {
+                "type": "string",
+                "description": "Workflow kind handled by the driver (as documented by the installed skill)."
+            },
+            "input": {
+                "type": "object",
+                "description": "Workflow-specific input payload passed to op=prepare."
+            },
+            "max_rounds": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 48,
+                "description": "Maximum per-item orchestration dispatches (defaults to driver value, typically 16)."
+            },
+            "concurrency": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 32,
+                "description": "Maximum concurrent worker turns without a serial_group (defaults to the number of workflow items up to 24)."
+            }
+        }),
+    )
 }
 
 pub(crate) fn ask_user_spec() -> ToolSpec {
@@ -390,7 +436,7 @@ fn read_file(
     confined: bool,
     images: bool,
 ) -> Result<Output> {
-    let file = workspace.locate(Path::new(path), confined)?;
+    let file = workspace.locate_read(Path::new(path), confined)?;
     if file.is_dir()? {
         return Ok(Output::text(file.list()?));
     }
@@ -410,7 +456,7 @@ fn read_file(
         let mut output = Output::text(format!(
             "Image file {path} ({media_type}). Inspect it with Python/PIL or OCR if it is not shown."
         ));
-        if images && bytes.len() <= 3 * 1024 * 1024 {
+        if images && bytes.len() <= 5 * 1024 * 1024 {
             output.content.push(Block::Image {
                 media_type: media_type.into(),
                 data: STANDARD.encode(bytes),
@@ -440,8 +486,16 @@ fn search(
     confined: bool,
 ) -> Result<Output> {
     let path = Path::new(path.unwrap_or("."));
-    let root = workspace.root().join(path).canonicalize()?;
-    if confined && !root.starts_with(workspace.root()) {
+    let root = if path.is_absolute() {
+        path.canonicalize()?
+    } else {
+        workspace.root().join(path).canonicalize()?
+    };
+    let in_read_root = workspace
+        .read_root_paths()
+        .iter()
+        .any(|allowed| root.starts_with(allowed));
+    if confined && !root.starts_with(workspace.root()) && !in_read_root {
         bail!("search path is outside the workspace");
     }
     let glob = args["glob"]
@@ -482,7 +536,7 @@ fn search(
             .unwrap_or(entry.path())
             .display();
         if let Some(pattern) = &pattern {
-            let file = workspace.locate(entry.path(), confined)?;
+            let file = workspace.locate_read(entry.path(), confined)?;
             let Ok(content) = file.text() else {
                 continue;
             };

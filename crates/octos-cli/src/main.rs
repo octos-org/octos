@@ -17,6 +17,7 @@ use eyre::{Result, WrapErr, bail, eyre};
 use octos_harness::{
     Agent, AgentConfig, ApprovalSink, CancellationToken, Effort, Hook, McpConfig, McpManager,
     Session, ToolCall, TurnEvent as HarnessEvent, instructions, instructions_without_memory_hint,
+    skill_read_roots,
 };
 use octos_llm::{HttpProvider, Protocol};
 use octos_server::{
@@ -1013,13 +1014,14 @@ async fn run_chat(data_dir: PathBuf, args: ChatArgs) -> Result<()> {
             "apply_patch",
             "search",
             "subagent",
+            "workflow_run",
         ];
         agent_config.tools = Some(
             names
                 .into_iter()
                 .filter(|name| {
                     let group = match *name {
-                        "exec_command" | "subagent" => "group:runtime",
+                        "exec_command" | "subagent" | "workflow_run" => "group:runtime",
                         "search" => "group:search",
                         _ => "group:fs",
                     };
@@ -1068,7 +1070,9 @@ async fn run_chat(data_dir: PathBuf, args: ChatArgs) -> Result<()> {
     } else {
         instructions_without_memory_hint(&cwd, Some(&data_dir))?
     };
-    let mut session = Session::new(&cwd)?.with_instructions(inst);
+    let mut session = Session::new(&cwd)?
+        .with_read_roots(skill_read_roots(&cwd, Some(&data_dir)))
+        .with_instructions(inst);
 
     // Optional store session tracking when `--session` is explicitly provided.
     let tracked_session_id = if let (Some(s), Some(sid)) = (&store, args.session.as_deref()) {

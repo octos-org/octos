@@ -47,16 +47,43 @@ pub enum McpConfig {
 #[derive(Default)]
 pub struct McpManager {
     tools: BTreeMap<String, RemoteTool>,
+    configs: BTreeMap<String, McpConfig>,
 }
 
 struct RemoteTool {
+    server_name: String,
     remote_name: String,
     spec: ToolSpec,
     client: Arc<RunningService<RoleClient, ()>>,
 }
 
+const DEFAULT_MCP_CALL_TIMEOUT_SECS: u64 = 600;
+const MAX_MCP_IMAGE_BYTES: usize = 5 * 1024 * 1024;
+
+fn mcp_call_timeout() -> Duration {
+    let secs = std::env::var("OCTOS_MCP_TIMEOUT_SECS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|&v| v > 0)
+        .unwrap_or(DEFAULT_MCP_CALL_TIMEOUT_SECS);
+    Duration::from_secs(secs)
+}
+
+fn sanitize_tool_name(raw: &str) -> String {
+    raw.chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect()
+}
+
 impl McpManager {
     pub async fn connect(&mut self, name: &str, config: McpConfig) -> Result<usize> {
+        let saved_config = config.clone();
         let client = tokio::time::timeout(Duration::from_secs(25), async {
             let client = match config {
                 McpConfig::Stdio {
@@ -66,6 +93,13 @@ impl McpManager {
                     cwd,
                 } => {
                     let mut command = Command::new(command);
+                    let mut merged_env = filter_stdio_env(env);
+                    if let Some(ref dir) = cwd {
+                        merged_env
+                            .entry("OCTOS_SESSION_WORKSPACE".into())
+                            .or_insert_with(|| dir.to_string_lossy().to_string());
+                        command.current_dir(dir);
+                    }
                     command
                         .args(args)
                         .env_clear()
@@ -86,10 +120,7 @@ impl McpManager {
                                 )
                             )
                         }))
-                        .envs(filter_stdio_env(env));
-                    if let Some(cwd) = cwd {
-                        command.current_dir(cwd);
-                    }
+                        .envs(merged_env);
                     ().serve(TokioChildProcess::new(command)?).await?
                 }
                 McpConfig::Http {
@@ -123,15 +154,8 @@ impl McpManager {
         let mut pending = BTreeMap::new();
         for tool in tools {
             let remote_name = tool.name.into_owned();
-            let local_name: String = format!("mcp__{name}__{remote_name}")
+            let local_name: String = sanitize_tool_name(&format!("mcp__{name}__{remote_name}"))
                 .chars()
-                .map(|c| {
-                    if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') {
-                        c
-                    } else {
-                        '_'
-                    }
-                })
                 .take(64)
                 .collect();
             if self.tools.contains_key(&local_name) || pending.contains_key(&local_name) {
@@ -145,6 +169,7 @@ impl McpManager {
             pending.insert(
                 local_name,
                 RemoteTool {
+                    server_name: name.to_string(),
                     remote_name,
                     spec,
                     client: client.clone(),
@@ -153,11 +178,86 @@ impl McpManager {
         }
         let count = pending.len();
         self.tools.extend(pending);
+        self.configs.insert(name.to_string(), saved_config);
         Ok(count)
     }
 
+    /// Connect a fresh `McpManager` containing all configured servers with `extra_env`
+    /// merged into every stdio server's environment (used for role-isolated child sessions).
+    pub async fn clone_with_env(&self, extra_env: BTreeMap<String, String>) -> Result<Self> {
+        let mut cloned = Self::default();
+        for (name, cfg) in &self.configs {
+            cloned
+                .connect(name, apply_extra_env(cfg, &extra_env))
+                .await?;
+        }
+        Ok(cloned)
+    }
+
+    /// Connect a fresh `McpManager` for a single named server with host-injected `extra_env`.
+    pub async fn clone_server_with_env(
+        &self,
+        server_name: &str,
+        extra_env: BTreeMap<String, String>,
+    ) -> Result<Self> {
+        let cfg = self
+            .configs
+            .get(server_name)
+            .ok_or_else(|| eyre!("unknown MCP server `{server_name}`"))?;
+        let mut cloned = Self::default();
+        cloned
+            .connect(server_name, apply_extra_env(cfg, &extra_env))
+            .await?;
+        Ok(cloned)
+    }
+
+    /// Return `(server_name, local_driver_tool_name, tool_prefix)` for every connected server
+    /// that exposes the generic `workflow_driver` MCP tool.
+    pub(crate) fn workflow_drivers(&self) -> Vec<(String, String, String)> {
+        self.tools
+            .iter()
+            .filter(|(_, tool)| tool.remote_name == "workflow_driver")
+            .map(|(local_name, tool)| {
+                let prefix = sanitize_tool_name(&format!("mcp__{}__", tool.server_name));
+                (tool.server_name.clone(), local_name.clone(), prefix)
+            })
+            .collect()
+    }
+
     pub fn specs(&self) -> Vec<ToolSpec> {
-        self.tools.values().map(|tool| tool.spec.clone()).collect()
+        self.tools
+            .values()
+            .filter(|tool| tool.remote_name != "workflow_driver")
+            .map(|tool| tool.spec.clone())
+            .collect()
+    }
+
+    /// Invoke a connected MCP tool directly and parse its first text payload as JSON.
+    pub(crate) async fn call_json(
+        &self,
+        local_name: &str,
+        arguments: serde_json::Value,
+    ) -> Result<serde_json::Value> {
+        let call = ToolCall {
+            id: "internal".into(),
+            name: local_name.into(),
+            arguments,
+            signature: None,
+            invalid_arguments: false,
+        };
+        let out = self.call(&call).await?;
+        let text = out
+            .content
+            .iter()
+            .find_map(|b| match b {
+                Block::Text { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .unwrap_or("");
+        if out.is_error {
+            bail!("{text}");
+        }
+        serde_json::from_str(text).map_err(|e| eyre!("invalid JSON from {local_name}: {e}: {text}"))
     }
 
     pub(crate) async fn call(&self, call: &ToolCall) -> Result<Output> {
@@ -171,7 +271,7 @@ impl McpManager {
             .cloned()
             .ok_or_else(|| eyre!("MCP arguments must be an object"))?;
         let result = tokio::time::timeout(
-            Duration::from_secs(180),
+            mcp_call_timeout(),
             tool.client.call_tool(
                 CallToolRequestParams::new(tool.remote_name.clone()).with_arguments(args),
             ),
@@ -182,20 +282,25 @@ impl McpManager {
         if let Some(structured) = result.structured_content {
             text.push_str(&structured.to_string());
         }
+        let text_limit = if tool.remote_name == "workflow_driver" {
+            256_000
+        } else {
+            24_000
+        };
         for item in &result.content {
             if let Some(value) = item.as_text() {
-                if text.len() < 24_000 {
+                if text.len() < text_limit {
                     if !text.is_empty() {
                         text.push('\n');
                     }
                     text.push_str(context::shorten(
                         &value.text,
-                        24_000 - text.len().min(24_000),
+                        text_limit - text.len().min(text_limit),
                     ));
                 }
             } else if let Some(image) = item.as_image()
                 && content.len() < 4
-                && image.data.len() <= 4 * 1024 * 1024
+                && image.data.len() <= MAX_MCP_IMAGE_BYTES * 4 / 3 + 1024
             {
                 content.push(Block::Image {
                     media_type: image.mime_type.clone(),
@@ -203,7 +308,7 @@ impl McpManager {
                 });
             }
         }
-        context::truncate(&mut text, 24_000);
+        context::truncate(&mut text, text_limit);
         if !text.is_empty() || content.is_empty() {
             content.insert(0, Block::Text { text });
         }
@@ -211,6 +316,29 @@ impl McpManager {
             content,
             is_error: result.is_error.unwrap_or(false),
         })
+    }
+}
+
+fn apply_extra_env(config: &McpConfig, extra: &BTreeMap<String, String>) -> McpConfig {
+    match config {
+        McpConfig::Stdio {
+            command,
+            args,
+            env,
+            cwd,
+        } => {
+            let mut merged = env.clone();
+            for (k, v) in extra {
+                merged.insert(k.clone(), v.clone());
+            }
+            McpConfig::Stdio {
+                command: command.clone(),
+                args: args.clone(),
+                env: merged,
+                cwd: cwd.clone(),
+            }
+        }
+        McpConfig::Http { .. } => config.clone(),
     }
 }
 
@@ -575,6 +703,7 @@ impl McpManager {
             self.tools.insert(
                 local_name,
                 RemoteTool {
+                    server_name: name.to_string(),
                     remote_name,
                     spec,
                     client: client.clone(),
