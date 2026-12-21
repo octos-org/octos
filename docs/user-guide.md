@@ -409,7 +409,7 @@ Octos supports 20 LLM provider families out of the box. Cloud providers require 
 1. Create an API key on [Hopscotch](https://platform.hopscotchlabs.ai/keys)
 2. Set it: `export HOPSCOTCH_API_KEY="your-key"`
 3. Default model: `z-ai/glm-5.3` (OpenAI-compatible at `https://api.hopscotchlabs.ai/v1`)
-4. Note: model names are `provider/model`, such as `z-ai/glm-5.3` or `anthropic/claude-sonnet-5-5`; Hopscotch has no embeddings endpoint
+4. Note: model names are `provider/model`, such as `z-ai/glm-5.3` or `anthropic/claude-sonnet-5-5`; this entry covers chat. Hopscotch also serves embeddings at `/v1/embeddings` (for example `cohere/embed-english-v3.0`), which this entry does not use; embeddings come from the separate `embedding` config
 
 ### 3.2 Configuration Methods
 

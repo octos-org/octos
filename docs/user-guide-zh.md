@@ -313,7 +313,7 @@ Octos 开箱即用支持 20 个 LLM 提供商家族。云端提供商需要设�
 1. 在 [Hopscotch](https://platform.hopscotchlabs.ai/keys) 创建 API 密钥
 2. 设置环境变量：`export HOPSCOTCH_API_KEY="your-key"`
 3. 默认模型：`z-ai/glm-5.3`（OpenAI 兼容端点 `https://api.hopscotchlabs.ai/v1`）
-4. 注意：模型名称采用 `provider/model` 形式，例如 `z-ai/glm-5.3`、`anthropic/claude-sonnet-5-5`；Hopscotch 不提供 embeddings
+4. 注意：模型名称采用 `provider/model` 形式，例如 `z-ai/glm-5.3`、`anthropic/claude-sonnet-5-5`；此条目仅用于对话。Hopscotch 也在 `/v1/embeddings` 提供 embeddings（例如 `cohere/embed-english-v3.0`），但此条目不使用它；embeddings 由单独的 `embedding` 配置提供
 
 ### 3.2 配置方法
 
