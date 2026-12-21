@@ -167,7 +167,22 @@ impl HttpProvider {
             }
             Protocol::Gemini if !path.ends_with(":streamGenerateContent") => {
                 let model = model.strip_prefix("models/").unwrap_or(&model);
-                let base = if path.is_empty() { "/v1beta" } else { path };
+                let is_legacy_openai_suffix = (path.len() >= "/v1beta/openai".len()
+                    && path[path.len() - "/v1beta/openai".len()..]
+                        .eq_ignore_ascii_case("/v1beta/openai"))
+                    || (path.len() >= "/v1/openai".len()
+                        && path[path.len() - "/v1/openai".len()..]
+                            .eq_ignore_ascii_case("/v1/openai"));
+                let normalized = if is_legacy_openai_suffix {
+                    &path[..path.len() - "/openai".len()]
+                } else {
+                    path
+                };
+                let base = if normalized.is_empty() {
+                    "/v1beta"
+                } else {
+                    normalized
+                };
                 format!("{base}/models/{model}:streamGenerateContent")
             }
             _ => path.to_owned(),
@@ -921,6 +936,19 @@ mod tests {
             .filter(|(k, _)| k == "alt")
             .count();
         assert_eq!(alt_count, 1);
+
+        // Legacy Gemini /v1beta/openai URLs normalize cleanly to native /v1beta.
+        let legacy_gemini = HttpProvider::new(
+            Protocol::Gemini,
+            "https://generativelanguage.googleapis.com/v1beta/openai",
+            Some("k".into()),
+            "gemini-2.5-pro",
+        )
+        .unwrap();
+        assert_eq!(
+            legacy_gemini.endpoint.as_str(),
+            "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-pro:streamGenerateContent?alt=sse"
+        );
 
         assert_eq!(
             max_retries_for(
