@@ -48,7 +48,7 @@ pub const OFFICIAL_EXTENSIONS: &[OfficialExtension] = &[
         package: "octos-office",
         binary: "octos-office",
         repo: "https://github.com/octos-org/octos-office",
-        rev: "b742cf022057f562709414d6c1be43cb22bd45e3",
+        rev: "903ad39da7e33a7420556efba7c4df306a00a8dd",
         description: "DOCX / XLSX / Native DeckCraft PPTX, OCR, vtracer & restyle workflow driver (CLI + MCP)",
         mcp_args: &["mcp"],
         register_mcp: true,
