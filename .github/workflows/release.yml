@@ -69,7 +69,7 @@ jobs:
           # On workflow_dispatch for a specific tag, check out THAT tag —
           # otherwise we build main's HEAD but publish under the tag.
           ref: ${{ inputs.tag || github.ref }}
-      - uses: dtolnay/rust-toolchain@686976e191b89faba57d3206551f0f330d8cb249 # stable
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
           toolchain: ${{ env.RUST_VERSION }}
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
@@ -125,7 +125,7 @@ jobs:
           # On workflow_dispatch for a specific tag, check out THAT tag —
           # otherwise we build main's HEAD but publish under the tag.
           ref: ${{ inputs.tag || github.ref }}
-      - uses: dtolnay/rust-toolchain@686976e191b89faba57d3206551f0f330d8cb249 # stable
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
           toolchain: ${{ env.RUST_VERSION }}
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
@@ -179,7 +179,7 @@ jobs:
           # On workflow_dispatch for a specific tag, check out THAT tag —
           # otherwise we build main's HEAD but publish under the tag.
           ref: ${{ inputs.tag || github.ref }}
-      - uses: dtolnay/rust-toolchain@686976e191b89faba57d3206551f0f330d8cb249 # stable
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
           toolchain: ${{ env.RUST_VERSION }}
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
@@ -235,7 +235,7 @@ jobs:
           # On workflow_dispatch for a specific tag, check out THAT tag —
           # otherwise we build main's HEAD but publish under the tag.
           ref: ${{ inputs.tag || github.ref }}
-      - uses: dtolnay/rust-toolchain@686976e191b89faba57d3206551f0f330d8cb249 # stable
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
           toolchain: ${{ env.RUST_VERSION }}
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
