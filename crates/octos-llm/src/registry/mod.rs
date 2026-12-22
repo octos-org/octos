@@ -370,7 +370,8 @@ static ALL: &[ProviderEntry] = &[
     // pinned `provider/model` (`z-ai/glm-5.3`, `anthropic/claude-sonnet-5-5`),
     // so hints come from the upstream id. `/v1/models` is the standard
     // OpenAI list endpoint, so discovery reuses OPENAI_MODELS.
-    // Only chat completions are wired here; Hopscotch has no embeddings endpoint.
+    // Only chat completions are wired here. Hopscotch also serves
+    // `/v1/embeddings`; embeddings in octos come from the separate `embedding` config.
     openai_compat_entry! {
         name: "hopscotch",
         aliases: &[],
