@@ -73,6 +73,9 @@ struct DriverJob {
     /// Optional reasoning effort override (`off | low | medium | high | max`).
     #[serde(default)]
     effort: Option<String>,
+    /// Optional sampling temperature override (`0.0..=2.0`).
+    #[serde(default)]
+    temperature: Option<f64>,
     /// Optional per-job max output tokens override.
     #[serde(default)]
     max_output_tokens: Option<u32>,
@@ -248,8 +251,15 @@ impl WorkflowRunner<'_> {
                 bail!("workflow_run cancelled");
             }
 
-            if in_flight.len() < concurrency {
+            while in_flight.len() < concurrency {
                 schedule_ticks += 1;
+                let available_slots = concurrency.saturating_sub(in_flight.len());
+                let mut exclude: Vec<&str> = in_flight_items
+                    .iter()
+                    .chain(stalled_set.iter())
+                    .map(String::as_str)
+                    .collect();
+                exclude.sort_unstable();
                 let next = coord_mcp
                     .call_json(
                         &driver_tool,
@@ -258,134 +268,139 @@ impl WorkflowRunner<'_> {
                             "workflow": workflow,
                             "workflow_id": workflow_id,
                             "coordinator": coordinator,
-                            "tool_prefix": tool_prefix
+                            "tool_prefix": tool_prefix,
+                            "limit": available_slots,
+                            "exclude_items": exclude
                         }),
                     )
                     .await?;
                 last_next = next.clone();
 
-                if next["done"] == true && in_flight.is_empty() {
-                    completed = true;
+                if next["done"] == true || next["blocked"] == true {
                     break;
                 }
 
                 let raw_jobs = next["jobs"].as_array().cloned().unwrap_or_default();
-                if next["blocked"] != true {
-                    for raw in raw_jobs {
-                        if in_flight.len() >= concurrency {
-                            break;
-                        }
-                        let job: DriverJob = serde_json::from_value(raw)
-                            .map_err(|e| eyre!("invalid job from workflow_driver: {e}"))?;
-                        if in_flight_items.contains(&job.item) || stalled_set.contains(&job.item) {
-                            continue;
-                        }
-                        let group = job
-                            .serial_group
-                            .as_deref()
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                            .map(ToOwned::to_owned);
-                        if let Some(g) = &group
-                            && in_flight_groups.contains(g)
-                        {
-                            continue;
-                        }
-                        let dispatches = item_dispatches.get(&job.item).copied().unwrap_or(0);
-                        if dispatches >= max_rounds {
-                            if stalled_set.insert(job.item.clone()) {
-                                stalled_items.push(json!({
-                                    "item": job.item,
-                                    "phase": job.phase,
-                                    "role": job.role,
-                                    "reason": format!("reached max_rounds ({max_rounds}) for item")
-                                }));
-                            }
-                            continue;
-                        }
-
-                        let key = job
-                            .state_key
-                            .clone()
-                            .unwrap_or_else(|| format!("{}:{}", job.phase, job.role));
-                        let entry = last_state
-                            .entry(job.item.clone())
-                            .or_insert((String::new(), 0));
-                        if entry.0 == key {
-                            entry.1 += 1;
-                        } else {
-                            *entry = (key, 0);
-                        }
-                        let retry = entry.1;
-                        if retry >= MAX_STALL_RETRIES {
-                            if stalled_set.insert(job.item.clone()) {
-                                stalled_items.push(json!({
-                                    "item": job.item,
-                                    "phase": job.phase,
-                                    "role": job.role,
-                                    "reason": "no state progress across retries"
-                                }));
-                            }
-                            continue;
-                        }
-
-                        let needs_mcp = !matches!(job.allowed_tools.as_deref(), Some([]));
-                        let mcp = if needs_mcp {
-                            if !role_mcps.contains_key(&job.identity) {
-                                let cloned = self
-                                    .agent
-                                    .mcp
-                                    .clone_server_with_env(&server_name, role_env(&job.identity))
-                                    .await?;
-                                role_mcps.insert(job.identity.clone(), Arc::new(cloned));
-                            }
-                            Some(Arc::clone(&role_mcps[&job.identity]))
-                        } else {
-                            None
-                        };
-
-                        let shared_session = if job.fresh_session {
-                            None
-                        } else {
-                            if !role_sessions.contains_key(&job.identity) {
-                                let instr = job
-                                    .system_instructions
-                                    .as_deref()
-                                    .unwrap_or(self.instructions);
-                                let session = Session::new(self.workspace)?
-                                    .with_read_roots(self.read_roots.clone())
-                                    .with_instructions(instr)
-                                    .with_group_id(oasp_group_id.clone());
-                                role_sessions.insert(
-                                    job.identity.clone(),
-                                    Arc::new(tokio::sync::Mutex::new(session)),
-                                );
-                            }
-                            Some(Arc::clone(&role_sessions[&job.identity]))
-                        };
-
-                        *item_dispatches.entry(job.item.clone()).or_insert(0) += 1;
-                        let item_id = job.item.clone();
-                        in_flight_items.insert(item_id.clone());
-                        if let Some(g) = &group {
-                            in_flight_groups.insert(g.clone());
-                        }
-                        let group_id = oasp_group_id.clone();
-                        in_flight.push(async move {
-                            let log = self
-                                .run_worker(
-                                    job,
-                                    retry,
-                                    default_calls,
-                                    mcp,
-                                    shared_session,
-                                    group_id,
-                                    cancel,
-                                )
-                                .await;
-                            (item_id, group, log)
-                        });
+                let mut dispatched = 0usize;
+                for raw in raw_jobs {
+                    if in_flight.len() >= concurrency {
+                        break;
                     }
+                    let job: DriverJob = serde_json::from_value(raw)
+                        .map_err(|e| eyre!("invalid job from workflow_driver: {e}"))?;
+                    if in_flight_items.contains(&job.item) || stalled_set.contains(&job.item) {
+                        continue;
+                    }
+                    let group = job
+                        .serial_group
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToOwned::to_owned);
+                    if let Some(g) = &group
+                        && in_flight_groups.contains(g)
+                    {
+                        continue;
+                    }
+                    let dispatches = item_dispatches.get(&job.item).copied().unwrap_or(0);
+                    if dispatches >= max_rounds {
+                        if stalled_set.insert(job.item.clone()) {
+                            stalled_items.push(json!({
+                                "item": job.item,
+                                "phase": job.phase,
+                                "role": job.role,
+                                "reason": format!("reached max_rounds ({max_rounds}) for item")
+                            }));
+                        }
+                        continue;
+                    }
+
+                    let key = job
+                        .state_key
+                        .clone()
+                        .unwrap_or_else(|| format!("{}:{}", job.phase, job.role));
+                    let entry = last_state
+                        .entry(job.item.clone())
+                        .or_insert((String::new(), 0));
+                    if entry.0 == key {
+                        entry.1 += 1;
+                    } else {
+                        *entry = (key, 0);
+                    }
+                    let retry = entry.1;
+                    if retry >= MAX_STALL_RETRIES {
+                        if stalled_set.insert(job.item.clone()) {
+                            stalled_items.push(json!({
+                                "item": job.item,
+                                "phase": job.phase,
+                                "role": job.role,
+                                "reason": "no state progress across retries"
+                            }));
+                        }
+                        continue;
+                    }
+
+                    let needs_mcp = !matches!(job.allowed_tools.as_deref(), Some([]));
+                    let mcp = if needs_mcp {
+                        if !role_mcps.contains_key(&job.identity) {
+                            let cloned = self
+                                .agent
+                                .mcp
+                                .clone_server_with_env(&server_name, role_env(&job.identity))
+                                .await?;
+                            role_mcps.insert(job.identity.clone(), Arc::new(cloned));
+                        }
+                        Some(Arc::clone(&role_mcps[&job.identity]))
+                    } else {
+                        None
+                    };
+
+                    let shared_session = if job.fresh_session {
+                        None
+                    } else {
+                        if !role_sessions.contains_key(&job.identity) {
+                            let instr = job
+                                .system_instructions
+                                .as_deref()
+                                .unwrap_or(self.instructions);
+                            let session = Session::new(self.workspace)?
+                                .with_read_roots(self.read_roots.clone())
+                                .with_instructions(instr)
+                                .with_group_id(oasp_group_id.clone());
+                            role_sessions.insert(
+                                job.identity.clone(),
+                                Arc::new(tokio::sync::Mutex::new(session)),
+                            );
+                        }
+                        Some(Arc::clone(&role_sessions[&job.identity]))
+                    };
+
+                    *item_dispatches.entry(job.item.clone()).or_insert(0) += 1;
+                    let item_id = job.item.clone();
+                    in_flight_items.insert(item_id.clone());
+                    if let Some(g) = &group {
+                        in_flight_groups.insert(g.clone());
+                    }
+                    dispatched += 1;
+                    let group_id = oasp_group_id.clone();
+                    in_flight.push(async move {
+                        let log = self
+                            .run_worker(
+                                job,
+                                retry,
+                                default_calls,
+                                mcp,
+                                shared_session,
+                                group_id,
+                                cancel,
+                            )
+                            .await;
+                        (item_id, group, log)
+                    });
+                }
+
+                if dispatched == 0 || next["has_more"] != true {
+                    break;
                 }
             }
 
@@ -516,18 +531,26 @@ impl WorkflowRunner<'_> {
         let child_budget = Budget::new(share_limit);
         let host = ChildHook(self.host);
 
-        let model_override = if job.effort.is_some() || job.max_output_tokens.is_some() {
-            let mut m = self.agent.config.model.clone();
-            if let Some(eff) = job.effort.as_deref().and_then(parse_effort) {
-                m.effort = Some(eff);
-            }
-            if let Some(tok) = job.max_output_tokens.filter(|&n| n > 0) {
-                m.max_output_tokens = tok;
-            }
-            Some(m)
-        } else {
-            None
-        };
+        let model_override =
+            if job.effort.is_some() || job.max_output_tokens.is_some() || job.temperature.is_some()
+            {
+                let mut m = self.agent.config.model.clone();
+                if let Some(eff) = job.effort.as_deref().and_then(parse_effort) {
+                    m.effort = Some(eff);
+                }
+                if let Some(tok) = job.max_output_tokens.filter(|&n| n > 0) {
+                    m.max_output_tokens = tok;
+                }
+                if let Some(temp) = job
+                    .temperature
+                    .filter(|t| t.is_finite() && (0.0..=2.0).contains(t))
+                {
+                    m.temperature = Some(temp);
+                }
+                Some(m)
+            } else {
+                None
+            };
 
         let result = if let Some(shared) = shared_session {
             let mut session = shared.lock().await;
@@ -760,6 +783,7 @@ mod tests {
         assert!(!legacy.fresh_session);
         assert!(legacy.output_path.is_none());
         assert!(legacy.system_instructions.is_none());
+        assert!(legacy.temperature.is_none());
 
         let packed: DriverJob = serde_json::from_value(json!({
             "item": "P01",
@@ -772,6 +796,7 @@ mod tests {
             "allowed_tools": [],
             "max_model_calls": 1,
             "fresh_session": true,
+            "temperature": 0.6,
             "output_path": ".octos/out.txt"
         }))
         .unwrap();
@@ -779,6 +804,7 @@ mod tests {
         assert!(packed.fresh_session);
         assert_eq!(packed.allowed_tools, Some(vec![]));
         assert_eq!(packed.max_model_calls, Some(1));
+        assert_eq!(packed.temperature, Some(0.6));
         assert_eq!(packed.output_path.as_deref(), Some(".octos/out.txt"));
         assert_eq!(
             packed.system_instructions.as_deref(),
