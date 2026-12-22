@@ -316,6 +316,16 @@ enum McpCommands {
     Enable { id_or_name: String },
     /// Disable an MCP server by ID or name.
     Disable { id_or_name: String },
+    /// View, set, or unset encrypted environment variables on a stdio MCP server.
+    Env {
+        /// MCP connector ID or name (e.g. web-tools).
+        id_or_name: String,
+        /// Environment variables KEY=VALUE to set or update.
+        pairs: Vec<String>,
+        /// Environment variable keys to remove (repeatable).
+        #[arg(long = "unset")]
+        unset: Vec<String>,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -1509,8 +1519,83 @@ fn run_mcp(store: &Store, profile: &str, action: McpCommands) -> Result<()> {
             store.set_mcp_connector_enabled(&conn.id, false)?;
             println!("Disabled MCP connector {}", conn.name);
         }
+        McpCommands::Env {
+            id_or_name,
+            pairs,
+            unset,
+        } => {
+            let output = update_mcp_env(store, profile, &id_or_name, &pairs, &unset)?;
+            println!("{output}");
+        }
     }
     Ok(())
+}
+
+fn update_mcp_env(
+    store: &Store,
+    profile: &str,
+    id_or_name: &str,
+    pairs: &[String],
+    unset: &[String],
+) -> Result<String> {
+    let Some(conn) = store.find_mcp_connector_by_id_or_name(profile, id_or_name)? else {
+        return Err(eyre!("MCP connector not found: {id_or_name}"));
+    };
+    let McpTransport::Stdio {
+        command,
+        args,
+        mut env,
+    } = conn.transport
+    else {
+        return Err(eyre!(
+            "MCP connector `{}` uses HTTP transport; `octos mcp env` only applies to stdio connectors",
+            conn.name
+        ));
+    };
+
+    if pairs.is_empty() && unset.is_empty() {
+        if env.is_empty() {
+            return Ok(format!(
+                "MCP connector `{}` has no configured environment variables.",
+                conn.name
+            ));
+        }
+        let lines: Vec<String> = env
+            .iter()
+            .map(|(k, v)| format!("{k}={}", octos_store::mask_secret(v)))
+            .collect();
+        return Ok(lines.join("\n"));
+    }
+
+    let mut changed_keys = Vec::new();
+    for (k, v) in parse_kv_pairs(pairs)? {
+        if k.is_empty() || k.chars().any(char::is_whitespace) {
+            return Err(eyre!("invalid environment variable name `{k}`"));
+        }
+        env.insert(k.clone(), v);
+        changed_keys.push(format!("+{k}"));
+    }
+    for raw in unset {
+        let k = raw.trim();
+        if !k.is_empty() && env.remove(k).is_some() {
+            changed_keys.push(format!("-{k}"));
+        }
+    }
+
+    let updated = McpTransport::Stdio { command, args, env };
+    store.update_mcp_connector(&conn.id, None, Some(&updated), None)?;
+    if changed_keys.is_empty() {
+        Ok(format!(
+            "No environment changes applied to MCP connector `{}`.",
+            conn.name
+        ))
+    } else {
+        Ok(format!(
+            "Updated encrypted env for MCP connector `{}`: {}",
+            conn.name,
+            changed_keys.join(", ")
+        ))
+    }
 }
 
 fn run_user(store: &Store, action: UserCommands) -> Result<()> {
@@ -1957,5 +2042,107 @@ mod tests {
                 ..
             }) if id == "ctx_prewarmed_1" && sid == "ses_cli_01"
         ));
+    }
+
+    #[test]
+    fn mcp_env_subcommand_sets_masks_and_unsets_encrypted_env() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        store
+            .create_mcp_connector(
+                "local",
+                "web-tools",
+                &McpTransport::Stdio {
+                    command: "octos-web-tools".into(),
+                    args: Vec::new(),
+                    env: BTreeMap::new(),
+                },
+                true,
+            )
+            .unwrap();
+
+        // CLI argument parsing for `octos mcp env`.
+        let parsed = Cli::try_parse_from([
+            "octos",
+            "mcp",
+            "env",
+            "web-tools",
+            "TAVILY_API_KEY=tvly-live-secret-9999",
+            "BRAVE_API_KEY=bsa-key-8888",
+            "--unset",
+            "OLD_KEY",
+        ])
+        .unwrap();
+        assert!(matches!(
+            parsed.command,
+            Commands::Mcp {
+                action: McpCommands::Env {
+                    ref id_or_name,
+                    ref pairs,
+                    ref unset,
+                },
+                ..
+            } if id_or_name == "web-tools" && pairs.len() == 2 && unset == &["OLD_KEY"]
+        ));
+
+        // Set keys and verify encrypted round-trip + masked listing.
+        let set_out = update_mcp_env(
+            &store,
+            "local",
+            "web-tools",
+            &[
+                "TAVILY_API_KEY=tvly-live-secret-9999".into(),
+                "BRAVE_API_KEY=bsa-key-8888".into(),
+            ],
+            &[],
+        )
+        .unwrap();
+        assert!(set_out.contains("+TAVILY_API_KEY"));
+        assert!(!set_out.contains("tvly-live-secret-9999"));
+
+        let list_out = update_mcp_env(&store, "local", "web-tools", &[], &[]).unwrap();
+        assert!(list_out.contains("TAVILY_API_KEY="));
+        assert!(!list_out.contains("tvly-live-secret-9999"));
+
+        // Unset one key and keep the other intact.
+        let unset_out = update_mcp_env(
+            &store,
+            "local",
+            "web-tools",
+            &[],
+            &["TAVILY_API_KEY".into()],
+        )
+        .unwrap();
+        assert!(unset_out.contains("-TAVILY_API_KEY"));
+        let conn = store
+            .find_mcp_connector_by_id_or_name("local", "web-tools")
+            .unwrap()
+            .unwrap();
+        match conn.transport {
+            McpTransport::Stdio { env, .. } => {
+                assert!(!env.contains_key("TAVILY_API_KEY"));
+                assert_eq!(
+                    env.get("BRAVE_API_KEY").map(String::as_str),
+                    Some("bsa-key-8888")
+                );
+            }
+            other => panic!("expected stdio transport, got {other:?}"),
+        }
+
+        // Reject HTTP connectors cleanly.
+        store
+            .create_mcp_connector(
+                "local",
+                "remote-http",
+                &McpTransport::Http {
+                    url: "https://example.com/mcp".into(),
+                    headers: BTreeMap::new(),
+                },
+                true,
+            )
+            .unwrap();
+        let err =
+            update_mcp_env(&store, "local", "remote-http", &["FOO=bar".into()], &[]).unwrap_err();
+        assert!(err.to_string().contains("HTTP transport"));
     }
 }

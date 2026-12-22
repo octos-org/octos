@@ -35,12 +35,12 @@ pub const OFFICIAL_EXTENSIONS: &[OfficialExtension] = &[
         package: "octos-web-tools",
         binary: "octos-web-tools",
         repo: "https://github.com/octos-org/octos-web-tools",
-        rev: "7703be791d07f208a5629b8414370836aceb571f",
-        description: "Browser automation, web fetch & web search (MCP)",
+        rev: "dd7510beb9489bbe6f4ac90d6829252ee0cdd846",
+        description: "Metasearch (18 engines), deep research workflow, recursive crawl, web fetch & browser (MCP)",
         mcp_args: &[],
         register_mcp: true,
         has_skill: true,
-        extra_skills: &[],
+        extra_skills: &["deep-research", "deep-crawl"],
         font_bundle: None,
     },
     OfficialExtension {
@@ -378,24 +378,8 @@ async fn install_one_extension(
     println!("  Binary: {}", bin_path.display());
 
     if ext.register_mcp {
-        let transport = McpTransport::Stdio {
-            command: bin_path.to_string_lossy().to_string(),
-            args: ext.mcp_args.iter().map(|s| (*s).to_string()).collect(),
-            env: BTreeMap::new(),
-        };
-        if let Some(existing) = store.find_mcp_connector_by_id_or_name(profile, ext.name)? {
-            store.update_mcp_connector(&existing.id, None, Some(&transport), Some(true))?;
-            println!(
-                "  MCP:    updated connector `{}` ({})",
-                ext.name, existing.id
-            );
-        } else {
-            let conn = store.create_mcp_connector(profile, ext.name, &transport, true)?;
-            println!(
-                "  MCP:    registered connector `{}` ({})",
-                conn.name, conn.id
-            );
-        }
+        let (action, id) = upsert_extension_mcp_connector(store, profile, ext, &bin_path)?;
+        println!("  MCP:    {action} connector `{}` ({id})", ext.name);
     }
 
     if ext.has_skill {
@@ -438,6 +422,36 @@ async fn install_one_extension(
     }
 
     Ok(())
+}
+
+fn upsert_extension_mcp_connector(
+    store: &Store,
+    profile: &str,
+    ext: &OfficialExtension,
+    bin_path: &Path,
+) -> Result<(&'static str, String)> {
+    let args: Vec<String> = ext.mcp_args.iter().map(|s| (*s).to_string()).collect();
+    if let Some(existing) = store.find_mcp_connector_by_id_or_name(profile, ext.name)? {
+        let preserved_env = match existing.transport {
+            McpTransport::Stdio { env, .. } => env,
+            McpTransport::Http { .. } => BTreeMap::new(),
+        };
+        let transport = McpTransport::Stdio {
+            command: bin_path.to_string_lossy().to_string(),
+            args,
+            env: preserved_env,
+        };
+        store.update_mcp_connector(&existing.id, None, Some(&transport), Some(true))?;
+        Ok(("updated", existing.id))
+    } else {
+        let transport = McpTransport::Stdio {
+            command: bin_path.to_string_lossy().to_string(),
+            args,
+            env: BTreeMap::new(),
+        };
+        let conn = store.create_mcp_connector(profile, ext.name, &transport, true)?;
+        Ok(("registered", conn.id))
+    }
 }
 
 async fn remove_one_extension(
@@ -636,5 +650,48 @@ mod tests {
         .await
         .unwrap_err();
         assert!(err.to_string().contains("--rev"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn upsert_extension_mcp_connector_preserves_existing_encrypted_env() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let ext = find_extension("web-tools").unwrap();
+        let bin = dir.path().join("bin/octos-web-tools");
+
+        // Initial install creates connector with empty env.
+        let (action1, id) = upsert_extension_mcp_connector(&store, "local", ext, &bin).unwrap();
+        assert_eq!(action1, "registered");
+
+        // Operator configures encrypted search keys on the connector.
+        let mut seeded = BTreeMap::new();
+        seeded.insert("TAVILY_API_KEY".into(), "tvly-secret-123".into());
+        seeded.insert("SEARXNG_URL".into(), "http://127.0.0.1:8888".into());
+        let seeded_transport = McpTransport::Stdio {
+            command: bin.to_string_lossy().to_string(),
+            args: Vec::new(),
+            env: seeded.clone(),
+        };
+        store
+            .update_mcp_connector(&id, None, Some(&seeded_transport), None)
+            .unwrap();
+
+        // Re-installing/upgrading preserves the existing env map.
+        let bin_v2 = dir.path().join("bin/octos-web-tools-v2");
+        let (action2, id2) = upsert_extension_mcp_connector(&store, "local", ext, &bin_v2).unwrap();
+        assert_eq!(action2, "updated");
+        assert_eq!(id2, id);
+
+        let after = store
+            .find_mcp_connector_by_id_or_name("local", "web-tools")
+            .unwrap()
+            .unwrap();
+        match after.transport {
+            McpTransport::Stdio { command, env, .. } => {
+                assert_eq!(command, bin_v2.to_string_lossy());
+                assert_eq!(env, seeded);
+            }
+            other => panic!("expected stdio transport, got {other:?}"),
+        }
     }
 }

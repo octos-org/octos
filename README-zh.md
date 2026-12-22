@@ -34,6 +34,9 @@ octos init --provider openai --base-url https://api.openai.com/v1 --model gpt-5
 octos ext list
 octos ext install web-tools office voice
 
+# 可选：为 stdio MCP 连接器设置加密环境变量（如搜索 API Key）
+octos mcp env web-tools TAVILY_API_KEY=... BRAVE_API_KEY=...
+
 # 终端编码 Agent（交互式 REPL 或单次执行）
 octos chat --prompt "Inspect this repo and run tests"
 
