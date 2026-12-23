@@ -1158,6 +1158,7 @@ impl WebSearchTool {
             .post("https://api.perplexity.ai/chat/completions")
             .header("Authorization", format!("Bearer {api_key}"))
             .header("Content-Type", "application/json")
+            .header("X-Pplx-Integration", "octos")
             .json(&serde_json::json!({
                 "model": "sonar",
                 "messages": [{"role": "user", "content": query}]

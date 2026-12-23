@@ -1509,6 +1509,7 @@ pub async fn test_search(
                 .post("https://api.perplexity.ai/chat/completions")
                 .header("Authorization", format!("Bearer {api_key}"))
                 .header("Content-Type", "application/json")
+                .header("X-Pplx-Integration", "octos")
                 .json(&body)
                 .send()
                 .await

@@ -485,6 +485,7 @@ async fn run_provider(
                 client
                     .post("https://api.perplexity.ai/chat/completions")
                     .bearer_auth(key("PERPLEXITY_API_KEY")?)
+                    .header("X-Pplx-Integration", "octos")
                     .json(&body),
                 "Perplexity",
             )
