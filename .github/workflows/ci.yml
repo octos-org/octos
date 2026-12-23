@@ -19,7 +19,7 @@ env:
 
 jobs:
   check:
-    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository || github.event.pull_request.head.repo.owner.login == 'anantheparty' || github.event.pull_request.head.repo.owner.login == 'BH3GEI' || github.event.pull_request.head.repo.owner.login == 'ymote') && 'octos-linux' || 'ubuntu-latest' }}
+    runs-on: octos-linux
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
