@@ -52,11 +52,7 @@ const MAX_CONTINUATION_ENTRIES: usize = 128;
 const MAX_MID_STREAM_REATTACHES: usize = 2;
 const ENSURE_READY_TIMEOUT: Duration = Duration::from_secs(5);
 
-// OASP/1.0-draft §13 error codes not yet named as variants in oasp-sdk v0.1.1.
-pub(super) const OASP_CODE_OVERLOADED_SHED: i32 = -32021;
-const OASP_CODE_CONTEXT_WINDOW_EXCEEDED: i32 = -32022;
-const OASP_CODE_CONSTRAINT_INVALID: i32 = -32031;
-const OASP_CODE_PREEMPTED_UNRECOVERABLE: i32 = -32040;
+// OASP/1.0-draft §13 application error codes are named variants on oasp_sdk::OaspErrorCode.
 
 #[derive(Clone, Debug)]
 pub(super) struct ContinuationAnchor {
@@ -151,7 +147,7 @@ pub struct OaspProvider {
     default_group_id: Option<String>,
     shared_ctx_id: Option<String>,
     default_seed: Option<i64>,
-    temperature_override: Option<f32>,
+    temperature_override: Option<f64>,
     continuations: Arc<Mutex<HashMap<PrefixKey, ContinuationAnchor>>>,
     raw_call_ids: Arc<std::sync::Mutex<RawCallIdMap>>,
     latest_ctx_id: Arc<std::sync::Mutex<Option<String>>>,
@@ -233,7 +229,7 @@ impl OaspProvider {
         self
     }
 
-    pub fn with_temperature_override(mut self, temperature: f32) -> Self {
+    pub fn with_temperature_override(mut self, temperature: f64) -> Self {
         self.temperature_override = Some(temperature);
         self
     }
@@ -242,7 +238,7 @@ impl OaspProvider {
     /// - `OASP_GROUP_ID`: fallback `group_id` when no in-process `OaspTaskScope` specifies one
     /// - `OASP_SHARED_CTX_ID`: pre-warmed Turn-1 root `ctx_id` (falls back to full history on `-32010`)
     /// - `OASP_SEED`: default sampling seed (`i64`) when `sampling_params.seed` is unset
-    /// - `OASP_TEMPERATURE`: sampling temperature override (`f32`)
+    /// - `OASP_TEMPERATURE`: sampling temperature override (`f64`)
     /// - `OASP_SCHEDULE_CLASS`: `control` | `interactive` | `agent` | `batch` | `background`
     /// - `OASP_PRIORITY`: scheduling priority (`0..=255`)
     pub fn with_env_overrides(mut self) -> Self {
@@ -264,7 +260,7 @@ impl OaspProvider {
             self.default_seed = Some(seed);
         }
         if let Ok(v) = std::env::var("OASP_TEMPERATURE")
-            && let Ok(temp) = v.trim().parse::<f32>()
+            && let Ok(temp) = v.trim().parse::<f64>()
             && temp.is_finite()
             && temp >= 0.0
         {
@@ -350,13 +346,30 @@ impl OaspProvider {
         let (kind, msg) = match err {
             OaspError::HttpStatus { .. } => unreachable!(),
             OaspError::Rpc(rpc) => {
+                let lower = rpc.message.to_ascii_lowercase();
                 let mut msg = format!("OASP RPC {}: {}", rpc.code, rpc.message);
                 let kind = match rpc.kind() {
                     OaspErrorCode::PermissionDenied => LlmErrorKind::Authentication,
-                    OaspErrorCode::InvalidParams
-                    | OaspErrorCode::UnsupportedModality
+                    OaspErrorCode::InvalidParams => {
+                        if LlmError::is_context_overflow_message(&rpc.message)
+                            || lower.contains("too large")
+                        {
+                            LlmErrorKind::ContextOverflow {
+                                limit: None,
+                                used: None,
+                            }
+                        } else {
+                            LlmErrorKind::InvalidRequest {
+                                detail: rpc.message.chars().take(200).collect(),
+                            }
+                        }
+                    }
+                    OaspErrorCode::UnsupportedModality
+                    | OaspErrorCode::ConstraintInvalid
                     | OaspErrorCode::GroupClosed
-                    | OaspErrorCode::Other(OASP_CODE_CONSTRAINT_INVALID) => {
+                    | OaspErrorCode::GroupNotFound
+                    | OaspErrorCode::ContextNotFound
+                    | OaspErrorCode::TaskNotFound => {
                         if LlmError::is_context_overflow_message(&rpc.message) {
                             LlmErrorKind::ContextOverflow {
                                 limit: None,
@@ -377,17 +390,13 @@ impl OaspProvider {
                         }
                         LlmErrorKind::StreamError
                     }
-                    OaspErrorCode::Other(OASP_CODE_OVERLOADED_SHED) => {
+                    OaspErrorCode::OverloadedShed => {
                         let retry_after_secs = rpc
-                            .data
-                            .as_ref()
-                            .and_then(|d| d.get("retry_after_ms"))
-                            .and_then(Value::as_u64)
+                            .retry_after_ms()
                             .map(|ms| ms.div_ceil(1000).max(1));
                         LlmErrorKind::RateLimited { retry_after_secs }
                     }
-                    OaspErrorCode::ContextLengthExceeded
-                    | OaspErrorCode::Other(OASP_CODE_CONTEXT_WINDOW_EXCEEDED) => {
+                    OaspErrorCode::ContextLengthExceeded => {
                         let limit = rpc
                             .data
                             .as_ref()
@@ -402,11 +411,10 @@ impl OaspProvider {
                             .and_then(|v| u32::try_from(v).ok());
                         LlmErrorKind::ContextOverflow { limit, used }
                     }
-                    OaspErrorCode::Other(OASP_CODE_PREEMPTED_UNRECOVERABLE) => {
+                    OaspErrorCode::PreemptedUnrecoverable => {
                         LlmErrorKind::ServerError { status: 503 }
                     }
                     OaspErrorCode::UpstreamError | OaspErrorCode::InternalError => {
-                        let lower = rpc.message.to_ascii_lowercase();
                         if LlmError::is_context_overflow_message(&rpc.message)
                             || lower.contains("too large")
                         {
@@ -418,15 +426,15 @@ impl OaspProvider {
                             LlmErrorKind::ServerError { status: 502 }
                         }
                     }
-                    _ if LlmError::is_context_overflow_message(&rpc.message) => {
+                    _ if LlmError::is_context_overflow_message(&rpc.message)
+                        || rpc.message.to_ascii_lowercase().contains("too large") =>
+                    {
                         LlmErrorKind::ContextOverflow {
                             limit: None,
                             used: None,
                         }
                     }
-                    _ => LlmErrorKind::Provider {
-                        code: Some(rpc.code.to_string()),
-                    },
+                    _ => LlmErrorKind::ServerError { status: 502 },
                 };
                 (kind, msg)
             }
@@ -573,13 +581,18 @@ impl OaspProvider {
 
         let generation = GenerationParams {
             max_output_tokens: config.max_tokens,
-            temperature: self.temperature_override.or(config.temperature),
+            temperature: self.temperature_override.or(config.temperature.map(f64::from)),
             top_p: config
                 .sampling_params
                 .as_ref()
                 .and_then(|s| s.get("top_p"))
-                .and_then(Value::as_f64)
-                .map(|v| v as f32),
+                .and_then(Value::as_f64),
+            top_k: config
+                .sampling_params
+                .as_ref()
+                .and_then(|s| s.get("top_k"))
+                .and_then(Value::as_u64)
+                .and_then(|v| u32::try_from(v).ok()),
             seed: config
                 .sampling_params
                 .as_ref()
@@ -804,13 +817,17 @@ impl LlmProvider for OaspProvider {
         };
 
         if done.event_type != "task.completed" {
-            let msg = oasp_terminal_error_msg(&done);
-            let kind = classify_terminal_error_kind(&done, &msg);
-            return Err(eyre::Report::new(
-                LlmError::new(kind, msg)
-                    .with_provider(self.lane_label())
-                    .with_api_style(ApiStyle::Oasp),
-            ));
+            let msg = terminal_event_message(&done);
+            let err = LlmError::from_oasp_terminal(
+                done.code,
+                &done.event_type,
+                done.is_overloaded_shed(),
+                done.is_context_length_exceeded(),
+                &msg,
+            )
+            .with_provider(self.lane_label())
+            .with_api_style(ApiStyle::Oasp);
+            return Err(eyre::Report::new(err));
         }
 
         log_completed_telemetry(&self.model, &task_id, &done);
@@ -845,7 +862,7 @@ impl LlmProvider for OaspProvider {
                 .await;
         }
 
-        let stop_reason = oasp_stop_reason(!tool_calls.is_empty(), done.status.as_ref());
+        let stop_reason = oasp_stop_reason(!tool_calls.is_empty(), done.is_incomplete());
         let usage = map_usage(done.usage.as_ref());
         Ok(ChatResponse {
             content: (!final_text.is_empty()).then_some(final_text),
@@ -1001,7 +1018,18 @@ async fn try_reattach_task(
             reconnected.engine_epoch_id()
         )));
     }
-    let attached = reconnected.task_attach(task_id, last_seq).await?;
+    let attached = reconnected
+        .task_attach(task_id, last_seq)
+        .await
+        .map_err(|err| {
+            if err.rpc_code() == Some(OaspErrorCode::TaskNotFound) {
+                OaspError::Transport(format!(
+                    "OASP task {task_id} is gone on the server (-32011); cannot reattach"
+                ))
+            } else {
+                err
+            }
+        })?;
     pending.update_client(reconnected.clone());
     tracing::info!(
         task_id,
@@ -1028,36 +1056,6 @@ fn log_completed_telemetry(model: &str, task_id: &str, ev: &TaskEvent) {
         );
     } else if kv_tier.is_some() {
         tracing::debug!(model, task_id, kv_tier = ?kv_tier, "OASP task completed");
-    }
-}
-
-fn classify_terminal_error_kind(done: &TaskEvent, msg: &str) -> LlmErrorKind {
-    if done.event_type == "task.deadline_missed" {
-        LlmErrorKind::Timeout
-    } else if done.event_type == "task.cancelled" {
-        LlmErrorKind::Provider {
-            code: Some("task_cancelled".to_string()),
-        }
-    } else if done.is_context_length_exceeded()
-        || done.code == Some(OASP_CODE_CONTEXT_WINDOW_EXCEEDED)
-        || LlmError::is_context_overflow_message(msg)
-    {
-        LlmErrorKind::ContextOverflow {
-            limit: None,
-            used: None,
-        }
-    } else if done.code == Some(OASP_CODE_OVERLOADED_SHED) {
-        LlmErrorKind::RateLimited {
-            retry_after_secs: None,
-        }
-    } else if done.code == Some(OASP_CODE_CONSTRAINT_INVALID) {
-        LlmErrorKind::InvalidRequest {
-            detail: msg.chars().take(200).collect(),
-        }
-    } else if done.code == Some(OASP_CODE_PREEMPTED_UNRECOVERABLE) {
-        LlmErrorKind::ServerError { status: 503 }
-    } else {
-        LlmErrorKind::ServerError { status: 502 }
     }
 }
 
@@ -1274,14 +1272,20 @@ fn async_stream_from_task(
                     if ev.usage.is_some() {
                         let _ = tx.send(StreamEvent::Usage(map_usage(ev.usage.as_ref())));
                     }
-                    let stop = oasp_stop_reason(!final_calls.is_empty(), ev.status.as_ref());
+                    let stop = oasp_stop_reason(!final_calls.is_empty(), ev.is_incomplete());
                     let _ = tx.send(StreamEvent::Done(stop));
                     break;
                 }
                 "task.failed" | "task.cancelled" | "task.deadline_missed" => {
                     finished = true;
                     cancel_guard.disarm();
-                    let _ = tx.send(StreamEvent::Error(oasp_terminal_error_msg(&ev)));
+                    let _ = tx.send(StreamEvent::Error(LlmError::format_oasp_terminal(
+                        ev.code,
+                        &ev.event_type,
+                        ev.is_overloaded_shed(),
+                        ev.is_context_length_exceeded(),
+                        &terminal_event_message(&ev),
+                    )));
                     break;
                 }
                 _ => {}
@@ -1338,29 +1342,21 @@ fn parse_function_call_start(item: &Value) -> Option<(String, String, String, St
     })
 }
 
-fn oasp_stop_reason(has_tool_calls: bool, status: Option<&Value>) -> StopReason {
-    if has_tool_calls {
-        StopReason::ToolUse
-    } else if status.and_then(Value::as_str) == Some("incomplete") {
+fn oasp_stop_reason(has_tool_calls: bool, incomplete: bool) -> StopReason {
+    if incomplete {
         StopReason::MaxTokens
+    } else if has_tool_calls {
+        StopReason::ToolUse
     } else {
         StopReason::EndTurn
     }
 }
 
-fn oasp_terminal_error_msg(ev: &TaskEvent) -> String {
-    let msg = ev
-        .message
+fn terminal_event_message(ev: &TaskEvent) -> String {
+    ev.message
         .clone()
         .or_else(|| ev.reason.clone())
-        .unwrap_or_else(|| format!("OASP task ended with {}", ev.event_type));
-    if (ev.is_context_length_exceeded() || ev.code == Some(OASP_CODE_CONTEXT_WINDOW_EXCEEDED))
-        && !LlmError::is_context_overflow_message(&msg)
-    {
-        format!("context_length_exceeded: {msg}")
-    } else {
-        msg
-    }
+        .unwrap_or_else(|| format!("OASP task ended with {}", ev.event_type))
 }
 
 fn map_response_format(rf: Option<&ResponseFormat>) -> Option<Value> {
@@ -1610,6 +1606,27 @@ mod group_override_tests {
         assert!(provider.continuations.try_lock().unwrap().is_empty());
 
         server.abort();
+    }
+
+    #[test]
+    fn terminal_and_stream_error_kinds_follow_protocol_codes() {
+        let check = |code: i32, ty: &str, msg: &str| {
+            let e = LlmError::from_oasp_terminal(Some(code), ty, false, false, msg);
+            let s = LlmError::format_oasp_terminal(Some(code), ty, false, false, msg);
+            assert_eq!(e.kind, LlmError::from_oasp_stream_message(&s).unwrap().kind);
+            e.kind
+        };
+        assert!(matches!(check(-32021, "task.cancelled", "shed"), LlmErrorKind::RateLimited { .. }));
+        assert!(matches!(check(-32003, "task.failed", "denied"), LlmErrorKind::Authentication));
+        assert!(matches!(check(-32022, "task.failed", "full"), LlmErrorKind::ContextOverflow { .. }));
+        assert!(matches!(check(-32602, "task.failed", "prompt too large"), LlmErrorKind::ContextOverflow { .. }));
+        assert!(matches!(check(-32014, "task.failed", "closed"), LlmErrorKind::InvalidRequest { .. }));
+        assert!(matches!(check(-32099, "task.failed", "upstream"), LlmErrorKind::ServerError { status: 502 }));
+        let deadline = LlmError::format_oasp_terminal(None, "task.deadline_missed", false, false, "late");
+        assert!(matches!(LlmError::from_oasp_stream_message(&deadline).unwrap().kind, LlmErrorKind::Timeout));
+        let cancel = LlmError::format_oasp_terminal(None, "task.cancelled", false, false, "group won");
+        assert!(cancel.starts_with("OASP task cancelled:"));
+        assert!(!LlmError::from_oasp_stream_message(&cancel).unwrap().is_retryable());
     }
 
     #[test]

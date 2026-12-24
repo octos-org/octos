@@ -145,6 +145,9 @@ impl Agent {
     /// "stream error" substring under some rendering but is explicitly
     /// non-retryable so the model can self-correct on its next turn).
     pub(super) fn is_retryable_stream_error(err: &eyre::Report) -> bool {
+        if let Some(llm) = err.downcast_ref::<octos_llm::LlmError>() {
+            return llm.is_retryable();
+        }
         if let Some(stream_err) = err.downcast_ref::<octos_llm::StreamError>() {
             return stream_err.is_retryable();
         }

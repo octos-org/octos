@@ -762,14 +762,8 @@ impl Agent {
 /// the agent loop runs `CompactAndRetry` immediately instead of burning
 /// transport retries on an oversized prompt.
 fn stream_event_error_to_report(err: String) -> eyre::Report {
-    if octos_llm::LlmError::is_context_overflow_message(&err) {
-        return eyre::Report::new(octos_llm::LlmError::new(
-            octos_llm::LlmErrorKind::ContextOverflow {
-                limit: None,
-                used: None,
-            },
-            err,
-        ));
+    if let Some(llm) = octos_llm::LlmError::from_oasp_stream_message(&err) {
+        return eyre::Report::new(llm);
     }
     eyre::Report::new(StreamError::Transport { detail: err })
 }
