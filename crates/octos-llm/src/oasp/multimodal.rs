@@ -13,7 +13,6 @@ use serde_json::{Value, json};
 
 use crate::embedding::{EmbedQueueFull, EmbeddingPriority, EmbeddingProvider};
 
-use super::OASP_CODE_OVERLOADED_SHED;
 use super::session::{OaspCancelGuard, OaspSessionHandle, next_idempotency_key};
 
 /// Result of an OASP `Modality::Asr` transcription task.
@@ -107,7 +106,7 @@ impl EmbeddingProvider for OaspEmbedder {
             Ok(ev) => ev,
             Err(OaspError::Rpc(rpc))
                 if priority == EmbeddingPriority::Background
-                    && rpc.kind() == OaspErrorCode::Other(OASP_CODE_OVERLOADED_SHED) =>
+                    && rpc.kind() == OaspErrorCode::OverloadedShed =>
             {
                 return Err(EmbedQueueFull {
                     detail: format!("OASP overloaded_shed: {}", rpc.message),

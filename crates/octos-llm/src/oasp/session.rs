@@ -541,8 +541,8 @@ impl OaspSessionHandle {
         let Some(state) = self.cached_engine_state() else {
             return false;
         };
-        let matching: Vec<_> = state
-            .replicas
+        let replicas = state.effective_replicas();
+        let matching: Vec<_> = replicas
             .iter()
             .filter(|r| r.models.is_empty() || r.models.iter().any(|m| m == self.model.as_ref()))
             .collect();
@@ -558,8 +558,8 @@ impl OaspSessionHandle {
             WorkloadClass::Background => "background",
         };
         let state = self.cached_engine_state()?;
-        state
-            .replicas
+        let replicas = state.effective_replicas();
+        replicas
             .iter()
             .filter(|r| r.models.is_empty() || r.models.iter().any(|m| m == self.model.as_ref()))
             .filter_map(|r| r.estimated_ttft_ms.get(key).copied())

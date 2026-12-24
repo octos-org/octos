@@ -125,6 +125,8 @@ impl OaspGroupHandle {
                     if st.satisfied
                         || matches!(st.state.as_str(), "satisfied" | "failed" | "cancelled")
                     {
+                        let completed = Some(st.completed);
+                        let required = st.expected_members;
                         return Ok(GroupEvent {
                             event_type: if st.satisfied || st.state == "satisfied" {
                                 "group.satisfied".to_string()
@@ -134,6 +136,8 @@ impl OaspGroupHandle {
                             group_id: st.group_id,
                             policy: Some(st.policy),
                             reason: (!st.satisfied).then_some(st.state),
+                            completed,
+                            required,
                             winner_task_ids: st.winner_task_ids,
                             cancelled_task_ids: Vec::new(),
                             ts_ms: 0,

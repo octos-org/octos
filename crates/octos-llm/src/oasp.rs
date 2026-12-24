@@ -52,11 +52,7 @@ const MAX_CONTINUATION_ENTRIES: usize = 128;
 const MAX_MID_STREAM_REATTACHES: usize = 2;
 const ENSURE_READY_TIMEOUT: Duration = Duration::from_secs(5);
 
-// OASP/1.0-draft §13 error codes not yet named as variants in oasp-sdk v0.1.1.
-pub(super) const OASP_CODE_OVERLOADED_SHED: i32 = -32021;
-const OASP_CODE_CONTEXT_WINDOW_EXCEEDED: i32 = -32022;
-const OASP_CODE_CONSTRAINT_INVALID: i32 = -32031;
-const OASP_CODE_PREEMPTED_UNRECOVERABLE: i32 = -32040;
+// OASP/1.0-draft §13 application error codes are named variants on oasp_sdk::OaspErrorCode.
 
 #[derive(Clone, Debug)]
 pub(super) struct ContinuationAnchor {
@@ -151,7 +147,7 @@ pub struct OaspProvider {
     default_group_id: Option<String>,
     shared_ctx_id: Option<String>,
     default_seed: Option<i64>,
-    temperature_override: Option<f32>,
+    temperature_override: Option<f64>,
     continuations: Arc<Mutex<HashMap<PrefixKey, ContinuationAnchor>>>,
     raw_call_ids: Arc<std::sync::Mutex<RawCallIdMap>>,
     latest_ctx_id: Arc<std::sync::Mutex<Option<String>>>,
@@ -195,8 +191,9 @@ impl OaspProvider {
         api_key: Option<String>,
         model: impl Into<String>,
     ) -> Result<Self> {
+        // `OaspEndpoint::parse` already redacts URL credentials and query tokens.
         let ep = OaspEndpoint::parse(base_url, api_key)
-            .map_err(|e| eyre::eyre!("invalid OASP endpoint '{base_url}': {e}"))?;
+            .map_err(|e| eyre::eyre!("invalid OASP endpoint: {e}"))?;
         Ok(Self::new(ep, model))
     }
 
@@ -233,7 +230,7 @@ impl OaspProvider {
         self
     }
 
-    pub fn with_temperature_override(mut self, temperature: f32) -> Self {
+    pub fn with_temperature_override(mut self, temperature: f64) -> Self {
         self.temperature_override = Some(temperature);
         self
     }
@@ -242,7 +239,7 @@ impl OaspProvider {
     /// - `OASP_GROUP_ID`: fallback `group_id` when no in-process `OaspTaskScope` specifies one
     /// - `OASP_SHARED_CTX_ID`: pre-warmed Turn-1 root `ctx_id` (falls back to full history on `-32010`)
     /// - `OASP_SEED`: default sampling seed (`i64`) when `sampling_params.seed` is unset
-    /// - `OASP_TEMPERATURE`: sampling temperature override (`f32`)
+    /// - `OASP_TEMPERATURE`: sampling temperature override (`f64`)
     /// - `OASP_SCHEDULE_CLASS`: `control` | `interactive` | `agent` | `batch` | `background`
     /// - `OASP_PRIORITY`: scheduling priority (`0..=255`)
     pub fn with_env_overrides(mut self) -> Self {
@@ -264,7 +261,7 @@ impl OaspProvider {
             self.default_seed = Some(seed);
         }
         if let Ok(v) = std::env::var("OASP_TEMPERATURE")
-            && let Ok(temp) = v.trim().parse::<f32>()
+            && let Ok(temp) = v.trim().parse::<f64>()
             && temp.is_finite()
             && temp >= 0.0
         {
@@ -351,82 +348,43 @@ impl OaspProvider {
             OaspError::HttpStatus { .. } => unreachable!(),
             OaspError::Rpc(rpc) => {
                 let mut msg = format!("OASP RPC {}: {}", rpc.code, rpc.message);
-                let kind = match rpc.kind() {
-                    OaspErrorCode::PermissionDenied => LlmErrorKind::Authentication,
-                    OaspErrorCode::InvalidParams
-                    | OaspErrorCode::UnsupportedModality
-                    | OaspErrorCode::GroupClosed
-                    | OaspErrorCode::Other(OASP_CODE_CONSTRAINT_INVALID) => {
-                        if LlmError::is_context_overflow_message(&rpc.message) {
-                            LlmErrorKind::ContextOverflow {
-                                limit: None,
-                                used: None,
-                            }
-                        } else {
-                            LlmErrorKind::InvalidRequest {
-                                detail: rpc.message.chars().take(200).collect(),
-                            }
-                        }
+                let kind = if rpc.kind() == OaspErrorCode::ReplayCursorExpired {
+                    if let Some((earliest, latest)) = rpc.replay_bounds() {
+                        msg.push_str(&format!(" (earliest_seq={earliest}, latest_seq={latest})"));
                     }
-                    OaspErrorCode::DeadlineMissed => LlmErrorKind::Timeout,
-                    OaspErrorCode::ReplayCursorExpired => {
-                        if let Some((earliest, latest)) = rpc.replay_bounds() {
-                            msg.push_str(&format!(
-                                " (earliest_seq={earliest}, latest_seq={latest})"
-                            ));
-                        }
-                        LlmErrorKind::StreamError
-                    }
-                    OaspErrorCode::Other(OASP_CODE_OVERLOADED_SHED) => {
-                        let retry_after_secs = rpc
-                            .data
-                            .as_ref()
-                            .and_then(|d| d.get("retry_after_ms"))
-                            .and_then(Value::as_u64)
-                            .map(|ms| ms.div_ceil(1000).max(1));
-                        LlmErrorKind::RateLimited { retry_after_secs }
-                    }
-                    OaspErrorCode::ContextLengthExceeded
-                    | OaspErrorCode::Other(OASP_CODE_CONTEXT_WINDOW_EXCEEDED) => {
-                        let limit = rpc
-                            .data
-                            .as_ref()
-                            .and_then(|d| d.get("context_window"))
-                            .and_then(Value::as_u64)
-                            .and_then(|v| u32::try_from(v).ok());
-                        let used = rpc
-                            .data
-                            .as_ref()
-                            .and_then(|d| d.get("token_count"))
-                            .and_then(Value::as_u64)
-                            .and_then(|v| u32::try_from(v).ok());
-                        LlmErrorKind::ContextOverflow { limit, used }
-                    }
-                    OaspErrorCode::Other(OASP_CODE_PREEMPTED_UNRECOVERABLE) => {
-                        LlmErrorKind::ServerError { status: 503 }
-                    }
-                    OaspErrorCode::UpstreamError | OaspErrorCode::InternalError => {
-                        let lower = rpc.message.to_ascii_lowercase();
-                        if LlmError::is_context_overflow_message(&rpc.message)
-                            || lower.contains("too large")
+                    LlmErrorKind::StreamError
+                } else {
+                    let kind = LlmError::from_oasp_terminal(
+                        Some(rpc.code),
+                        "task.failed",
+                        false,
+                        false,
+                        &rpc.message,
+                    )
+                    .kind;
+                    match kind {
+                        LlmErrorKind::ContextOverflow { .. }
+                            if rpc.kind() == OaspErrorCode::ContextLengthExceeded =>
                         {
+                            let field = |k: &str| {
+                                rpc.data
+                                    .as_ref()?
+                                    .get(k)?
+                                    .as_u64()
+                                    .and_then(|v| u32::try_from(v).ok())
+                            };
                             LlmErrorKind::ContextOverflow {
-                                limit: None,
-                                used: None,
+                                limit: field("context_window"),
+                                used: field("token_count"),
                             }
-                        } else {
-                            LlmErrorKind::ServerError { status: 502 }
                         }
-                    }
-                    _ if LlmError::is_context_overflow_message(&rpc.message) => {
-                        LlmErrorKind::ContextOverflow {
-                            limit: None,
-                            used: None,
+                        LlmErrorKind::RateLimited { .. } => {
+                            let retry_after_secs =
+                                rpc.retry_after_ms().map(|ms| ms.div_ceil(1000).max(1));
+                            LlmErrorKind::RateLimited { retry_after_secs }
                         }
+                        other => other,
                     }
-                    _ => LlmErrorKind::Provider {
-                        code: Some(rpc.code.to_string()),
-                    },
                 };
                 (kind, msg)
             }
@@ -537,7 +495,7 @@ impl OaspProvider {
                     scope_root,
                     &inherited_raw_call_ids,
                 );
-                (Some(scoped_ctx.clone()), items, None, instructions)
+                (Some(scoped_ctx.clone()), items, None, None)
             } else if allow_continuation && let Some(ref shared_cid) = self.shared_ctx_id {
                 let items =
                     build_oasp_input_items(messages, 0, scope_root, &inherited_raw_call_ids);
@@ -573,13 +531,20 @@ impl OaspProvider {
 
         let generation = GenerationParams {
             max_output_tokens: config.max_tokens,
-            temperature: self.temperature_override.or(config.temperature),
+            temperature: self
+                .temperature_override
+                .or(config.temperature.map(f64::from)),
             top_p: config
                 .sampling_params
                 .as_ref()
                 .and_then(|s| s.get("top_p"))
-                .and_then(Value::as_f64)
-                .map(|v| v as f32),
+                .and_then(Value::as_f64),
+            top_k: config
+                .sampling_params
+                .as_ref()
+                .and_then(|s| s.get("top_k"))
+                .and_then(Value::as_u64)
+                .and_then(|v| u32::try_from(v).ok()),
             seed: config
                 .sampling_params
                 .as_ref()
@@ -606,7 +571,7 @@ impl OaspProvider {
                 .or_else(|| self.default_group_id.clone()),
             schedule: Some(schedule),
             cache: Some(CachePolicy {
-                read: Some(cache_write),
+                read: Some(true),
                 write: Some(cache_write),
                 pin_ttl_ms: scope.as_ref().and_then(|s| s.pin_ttl_ms),
                 on_complete: scope.as_ref().and_then(|s| s.on_complete),
@@ -655,13 +620,18 @@ impl OaspProvider {
             .await;
         match self.submit_and_finalize(&client, params.clone()).await {
             Ok(handle) => Ok((handle, pending, client)),
-            Err(err) if err.is_context_not_found() && params.ctx_id.is_some() => {
+            Err(err)
+                if err.rpc_code() == Some(OaspErrorCode::TaskNotFound)
+                    || ((err.is_context_not_found() || is_context_overflow_error(&err))
+                        && params.ctx_id.is_some()) =>
+            {
                 if let Some(key) = matched_key {
                     self.continuations.lock().await.remove(&key);
                 }
                 tracing::info!(
                     model = %self.model,
-                    "OASP cached ctx_id expired (-32010); retrying with full history"
+                    error = %err,
+                    "OASP continuation rejected (expired ctx or context overflow); retrying with full history"
                 );
                 let (full_params, full_pending, _) = self
                     .build_submit_plan(&client, messages, tools, config, false)
@@ -737,7 +707,7 @@ impl LlmProvider for OaspProvider {
                             }
                         }
                         Some("reasoning") => {
-                            if let Some(d) = ev.delta.as_deref() {
+                            if let Some(d) = oasp_reasoning_delta(&ev) {
                                 streamed_reasoning.push_str(d);
                             }
                         }
@@ -749,22 +719,43 @@ impl LlmProvider for OaspProvider {
                         Some("tool_call_args") => {
                             if let Some(item_id) = ev.item_id.as_deref()
                                 && let Some(delta) = ev.delta.as_deref()
-                                && let Some(entry) = tool_calls_map
-                                    .iter_mut()
-                                    .find(|(iid, _, _, _)| iid == item_id)
+                                && let Some(entry) =
+                                    tool_calls_map.iter_mut().find(|(iid, cid, ..)| {
+                                        (!iid.is_empty() && iid == item_id)
+                                            || (!cid.is_empty() && cid == item_id)
+                                    })
                             {
                                 entry.3.push_str(delta);
                             }
                         }
                         Some("tool_call") => {
                             let item_id = ev.item_id.unwrap_or_default();
-                            let call_id = ev.call_id.unwrap_or_else(|| item_id.clone());
-                            tool_calls_map.push((
-                                item_id,
-                                call_id,
-                                ev.name.unwrap_or_default(),
-                                ev.arguments.unwrap_or_default(),
-                            ));
+                            let call_id = ev
+                                .call_id
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or_else(|| item_id.clone());
+                            let name = ev.name.unwrap_or_default();
+                            let args = ev.arguments.unwrap_or_default();
+                            let existing = tool_calls_map.iter_mut().find(|(iid, cid, ..)| {
+                                (!item_id.is_empty() && iid == &item_id)
+                                    || (!call_id.is_empty() && cid == &call_id)
+                            });
+                            if let Some(slot) = existing {
+                                if !item_id.is_empty() {
+                                    slot.0 = item_id;
+                                }
+                                if !call_id.is_empty() {
+                                    slot.1 = call_id;
+                                }
+                                if !name.is_empty() {
+                                    slot.2 = name;
+                                }
+                                if !args.is_empty() {
+                                    slot.3 = args;
+                                }
+                            } else {
+                                tool_calls_map.push((item_id, call_id, name, args));
+                            }
                         }
                         _ => {}
                     },
@@ -804,13 +795,17 @@ impl LlmProvider for OaspProvider {
         };
 
         if done.event_type != "task.completed" {
-            let msg = oasp_terminal_error_msg(&done);
-            let kind = classify_terminal_error_kind(&done, &msg);
-            return Err(eyre::Report::new(
-                LlmError::new(kind, msg)
-                    .with_provider(self.lane_label())
-                    .with_api_style(ApiStyle::Oasp),
-            ));
+            let msg = terminal_event_message(&done);
+            let err = LlmError::from_oasp_terminal(
+                done.code,
+                &done.event_type,
+                done.is_overloaded_shed(),
+                done.is_context_length_exceeded(),
+                &msg,
+            )
+            .with_provider(self.lane_label())
+            .with_api_style(ApiStyle::Oasp);
+            return Err(eyre::Report::new(err));
         }
 
         log_completed_telemetry(&self.model, &task_id, &done);
@@ -821,7 +816,7 @@ impl LlmProvider for OaspProvider {
         } else {
             streamed_text
         };
-        let from_reason = done.completed_reasoning();
+        let from_reason = oasp_completed_reasoning(&done);
         let final_reasoning = if !from_reason.is_empty() {
             from_reason
         } else {
@@ -845,7 +840,7 @@ impl LlmProvider for OaspProvider {
                 .await;
         }
 
-        let stop_reason = oasp_stop_reason(!tool_calls.is_empty(), done.status.as_ref());
+        let stop_reason = oasp_stop_reason(!tool_calls.is_empty(), done.is_incomplete());
         let usage = map_usage(done.usage.as_ref());
         Ok(ChatResponse {
             content: (!final_text.is_empty()).then_some(final_text),
@@ -1001,7 +996,18 @@ async fn try_reattach_task(
             reconnected.engine_epoch_id()
         )));
     }
-    let attached = reconnected.task_attach(task_id, last_seq).await?;
+    let attached = reconnected
+        .task_attach(task_id, last_seq)
+        .await
+        .map_err(|err| {
+            if err.rpc_code() == Some(OaspErrorCode::TaskNotFound) {
+                OaspError::Transport(format!(
+                    "OASP task {task_id} is gone on the server (-32011); cannot reattach"
+                ))
+            } else {
+                err
+            }
+        })?;
     pending.update_client(reconnected.clone());
     tracing::info!(
         task_id,
@@ -1028,36 +1034,6 @@ fn log_completed_telemetry(model: &str, task_id: &str, ev: &TaskEvent) {
         );
     } else if kv_tier.is_some() {
         tracing::debug!(model, task_id, kv_tier = ?kv_tier, "OASP task completed");
-    }
-}
-
-fn classify_terminal_error_kind(done: &TaskEvent, msg: &str) -> LlmErrorKind {
-    if done.event_type == "task.deadline_missed" {
-        LlmErrorKind::Timeout
-    } else if done.event_type == "task.cancelled" {
-        LlmErrorKind::Provider {
-            code: Some("task_cancelled".to_string()),
-        }
-    } else if done.is_context_length_exceeded()
-        || done.code == Some(OASP_CODE_CONTEXT_WINDOW_EXCEEDED)
-        || LlmError::is_context_overflow_message(msg)
-    {
-        LlmErrorKind::ContextOverflow {
-            limit: None,
-            used: None,
-        }
-    } else if done.code == Some(OASP_CODE_OVERLOADED_SHED) {
-        LlmErrorKind::RateLimited {
-            retry_after_secs: None,
-        }
-    } else if done.code == Some(OASP_CODE_CONSTRAINT_INVALID) {
-        LlmErrorKind::InvalidRequest {
-            detail: msg.chars().take(200).collect(),
-        }
-    } else if done.code == Some(OASP_CODE_PREEMPTED_UNRECOVERABLE) {
-        LlmErrorKind::ServerError { status: 503 }
-    } else {
-        LlmErrorKind::ServerError { status: 502 }
     }
 }
 
@@ -1143,9 +1119,8 @@ fn async_stream_from_task(
                         }
                     }
                     Some("reasoning") => {
-                        if let Some(delta) = ev.delta
-                            && !delta.is_empty()
-                        {
+                        if let Some(delta) = oasp_reasoning_delta(&ev) {
+                            let delta = delta.to_string();
                             acc_reasoning.push_str(&delta);
                             if tx.send(StreamEvent::ReasoningDelta(delta)).is_err() {
                                 return;
@@ -1197,25 +1172,83 @@ fn async_stream_from_task(
                         }
                     }
                     Some("tool_call") => {
-                        let call_id = ev
-                            .call_id
-                            .or(ev.item_id)
-                            .unwrap_or_else(|| format!("call_{next_tool_index}"));
+                        // `tool_call` may be the final full snapshot of a call already
+                        // opened by `tool_call_start` / `tool_call_args`. Merge it into
+                        // the existing slot and emit only arguments not yet streamed.
+                        let iid = ev.item_id.unwrap_or_default();
+                        let cid = ev.call_id.filter(|s| !s.is_empty());
                         let name = ev.name.unwrap_or_default();
                         let args = ev.arguments.unwrap_or_default();
-                        let idx = next_tool_index;
-                        next_tool_index += 1;
-                        emitted_tools.push((call_id.clone(), name.clone(), args.clone()));
-                        if tx
-                            .send(StreamEvent::ToolCallDelta {
-                                index: idx,
-                                id: Some(call_id),
-                                name: Some(name),
-                                arguments_delta: args,
-                            })
-                            .is_err()
-                        {
-                            return;
+                        let found = (!iid.is_empty())
+                            .then(|| tool_index_by_item_id.get(&iid).copied())
+                            .flatten()
+                            .or_else(|| {
+                                cid.as_deref().and_then(|c| {
+                                    emitted_tools.iter().position(|(scid, _, _)| scid == c)
+                                })
+                            });
+                        if let Some(idx) = found {
+                            let prev_id = emitted_tools[idx].0.clone();
+                            let prev_name = emitted_tools[idx].1.clone();
+                            let prev_args = emitted_tools[idx].2.clone();
+                            let emit_id = if prev_id.is_empty() {
+                                cid.clone()
+                            } else {
+                                None
+                            };
+                            let emit_name = if prev_name.is_empty() && !name.is_empty() {
+                                Some(name.clone())
+                            } else {
+                                None
+                            };
+                            let suffix = if args.starts_with(&prev_args) {
+                                args[prev_args.len()..].to_string()
+                            } else {
+                                String::new()
+                            };
+                            if !iid.is_empty() {
+                                tool_index_by_item_id.insert(iid, idx);
+                            }
+                            if let Some(c) = cid {
+                                emitted_tools[idx].0 = c;
+                            }
+                            if !name.is_empty() {
+                                emitted_tools[idx].1 = name;
+                            }
+                            emitted_tools[idx].2 = if args.is_empty() { prev_args } else { args };
+                            if (!suffix.is_empty() || emit_id.is_some() || emit_name.is_some())
+                                && tx
+                                    .send(StreamEvent::ToolCallDelta {
+                                        index: idx,
+                                        id: emit_id,
+                                        name: emit_name,
+                                        arguments_delta: suffix,
+                                    })
+                                    .is_err()
+                            {
+                                return;
+                            }
+                        } else {
+                            let call_id = cid
+                                .or_else(|| (!iid.is_empty()).then(|| iid.clone()))
+                                .unwrap_or_else(|| format!("call_{next_tool_index}"));
+                            let idx = next_tool_index;
+                            next_tool_index += 1;
+                            if !iid.is_empty() {
+                                tool_index_by_item_id.insert(iid, idx);
+                            }
+                            emitted_tools.push((call_id.clone(), name.clone(), args.clone()));
+                            if tx
+                                .send(StreamEvent::ToolCallDelta {
+                                    index: idx,
+                                    id: Some(call_id),
+                                    name: Some(name),
+                                    arguments_delta: args,
+                                })
+                                .is_err()
+                            {
+                                return;
+                            }
                         }
                     }
                     _ => {}
@@ -1252,7 +1285,7 @@ fn async_stream_from_task(
                     let final_reasoning = if !acc_reasoning.is_empty() {
                         acc_reasoning.clone()
                     } else {
-                        let fallback = ev.completed_reasoning();
+                        let fallback = oasp_completed_reasoning(&ev);
                         if !fallback.is_empty() {
                             let _ = tx.send(StreamEvent::ReasoningDelta(fallback.clone()));
                         }
@@ -1274,14 +1307,20 @@ fn async_stream_from_task(
                     if ev.usage.is_some() {
                         let _ = tx.send(StreamEvent::Usage(map_usage(ev.usage.as_ref())));
                     }
-                    let stop = oasp_stop_reason(!final_calls.is_empty(), ev.status.as_ref());
+                    let stop = oasp_stop_reason(!final_calls.is_empty(), ev.is_incomplete());
                     let _ = tx.send(StreamEvent::Done(stop));
                     break;
                 }
                 "task.failed" | "task.cancelled" | "task.deadline_missed" => {
                     finished = true;
                     cancel_guard.disarm();
-                    let _ = tx.send(StreamEvent::Error(oasp_terminal_error_msg(&ev)));
+                    let _ = tx.send(StreamEvent::Error(LlmError::format_oasp_terminal(
+                        ev.code,
+                        &ev.event_type,
+                        ev.is_overloaded_shed(),
+                        ev.is_context_length_exceeded(),
+                        &terminal_event_message(&ev),
+                    )));
                     break;
                 }
                 _ => {}
@@ -1338,29 +1377,47 @@ fn parse_function_call_start(item: &Value) -> Option<(String, String, String, St
     })
 }
 
-fn oasp_stop_reason(has_tool_calls: bool, status: Option<&Value>) -> StopReason {
-    if has_tool_calls {
-        StopReason::ToolUse
-    } else if status.and_then(Value::as_str) == Some("incomplete") {
+fn oasp_reasoning_delta(ev: &TaskEvent) -> Option<&str> {
+    ev.delta
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .or_else(|| ev.reasoning_content.as_deref().filter(|s| !s.is_empty()))
+}
+
+fn oasp_completed_reasoning(ev: &TaskEvent) -> String {
+    match ev.reasoning_content.as_deref().filter(|s| !s.is_empty()) {
+        Some(s) => s.to_string(),
+        None => ev.completed_reasoning(),
+    }
+}
+
+fn is_context_overflow_error(err: &OaspError) -> bool {
+    if err.is_context_length_exceeded() {
+        return true;
+    }
+    let msg = match err {
+        OaspError::Rpc(rpc) => rpc.message.as_str(),
+        OaspError::HttpStatus { body, .. } => body.as_str(),
+        _ => return false,
+    };
+    LlmError::is_context_overflow_message(msg) || msg.to_ascii_lowercase().contains("too large")
+}
+
+fn oasp_stop_reason(has_tool_calls: bool, incomplete: bool) -> StopReason {
+    if incomplete {
         StopReason::MaxTokens
+    } else if has_tool_calls {
+        StopReason::ToolUse
     } else {
         StopReason::EndTurn
     }
 }
 
-fn oasp_terminal_error_msg(ev: &TaskEvent) -> String {
-    let msg = ev
-        .message
+fn terminal_event_message(ev: &TaskEvent) -> String {
+    ev.message
         .clone()
         .or_else(|| ev.reason.clone())
-        .unwrap_or_else(|| format!("OASP task ended with {}", ev.event_type));
-    if (ev.is_context_length_exceeded() || ev.code == Some(OASP_CODE_CONTEXT_WINDOW_EXCEEDED))
-        && !LlmError::is_context_overflow_message(&msg)
-    {
-        format!("context_length_exceeded: {msg}")
-    } else {
-        msg
-    }
+        .unwrap_or_else(|| format!("OASP task ended with {}", ev.event_type))
 }
 
 fn map_response_format(rf: Option<&ResponseFormat>) -> Option<Value> {
@@ -1502,11 +1559,21 @@ mod group_override_tests {
                     "task.submit" => {
                         turn += 1;
                         submits_bg.lock().await.push(req["params"].clone());
-                        if turn == 3 {
+                        let raw = req["params"].to_string();
+                        if raw.contains("group closed") {
                             let err = json!({
                                 "jsonrpc": "2.0",
                                 "id": id,
                                 "error": {"code": -32014, "message": "group 'grp_race_1' is closed"}
+                            });
+                            w.write_all(format!("{err}\n").as_bytes()).await.unwrap();
+                            continue;
+                        }
+                        if raw.contains("force overflow") && req["params"].get("ctx_id").is_some() {
+                            let err = json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "error": {"code": -32015, "message": "context_length_exceeded"}
                             });
                             w.write_all(format!("{err}\n").as_bytes()).await.unwrap();
                             continue;
@@ -1580,16 +1647,24 @@ mod group_override_tests {
         assert_eq!(r2.content.as_deref(), Some("reply 2"));
 
         messages.push(Message::assistant("reply 2"));
-        messages.push(Message::user("late turn"));
+        messages.push(Message::user("group closed probe"));
         let err = provider
             .chat(&messages, &[], &ChatConfig::default())
             .await
             .unwrap_err();
         let llm_err = err.downcast_ref::<LlmError>().expect("LlmError");
         assert!(matches!(llm_err.kind, LlmErrorKind::InvalidRequest { .. }));
+        assert!(!llm_err.is_retryable());
+        messages.pop();
+        messages.push(Message::user("continue after refusal"));
+        let r4 = provider
+            .chat(&messages, &[], &ChatConfig::default())
+            .await
+            .unwrap();
+        assert_eq!(r4.content.as_deref(), Some("reply 4"));
 
         let submits = captured_submits.lock().await;
-        assert_eq!(submits.len(), 3);
+        assert_eq!(submits.len(), 4);
         assert_eq!(submits[0]["group_id"], "grp_race_1");
         assert_eq!(submits[0]["ctx_id"], "ctx_shared_root");
         assert!(submits[0].get("instructions").is_none());
@@ -1597,18 +1672,265 @@ mod group_override_tests {
         assert!((submits[0]["generation"]["temperature"].as_f64().unwrap() - 0.65).abs() < 1e-4);
         assert_eq!(submits[0]["schedule"]["class"], "interactive");
         assert_eq!(submits[0]["schedule"]["priority"], 210);
+        assert_eq!(submits[0]["cache"]["read"], true);
+        assert_eq!(submits[0]["cache"]["write"], true);
 
         assert_eq!(submits[1]["group_id"], "grp_race_1");
         assert_eq!(submits[1]["ctx_id"], "ctx_ov_1");
+        assert_eq!(submits[2]["ctx_id"], "ctx_ov_2");
+        assert_eq!(submits[3]["ctx_id"], "ctx_ov_2");
+        drop(submits);
 
-        // Dropping context anchors must synchronously clear local continuations
-        // and latest_ctx_id so an immediate ContextOverflow retry cannot race
-        // and reuse a stale pre-overflow anchor.
         assert!(provider.session_handle().latest_ctx_id().is_some());
         provider.drop_context_anchors();
         assert!(provider.session_handle().latest_ctx_id().is_none());
         assert!(provider.continuations.try_lock().unwrap().is_empty());
 
+        // Explicit scoped ctx_id continuation carries only non-system input and
+        // omits instructions; cache read stays enabled when cache writes are off.
+        let r5 = with_oasp_task_scope(
+            OaspTaskScope {
+                ctx_id: Some("ctx_explicit_root".to_string()),
+                ..Default::default()
+            },
+            provider.chat(&messages, &[], &ChatConfig::default()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(r5.content.as_deref(), Some("reply 5"));
+        let cfg_no_write = ChatConfig {
+            cache_retention: CacheRetention::None,
+            ..Default::default()
+        };
+        messages.push(Message::assistant("reply 5"));
+        messages.push(Message::user("no cache write"));
+        let r6 = provider.chat(&messages, &[], &cfg_no_write).await.unwrap();
+        assert_eq!(r6.content.as_deref(), Some("reply 6"));
+        messages.push(Message::assistant("reply 6"));
+        messages.push(Message::user("force overflow retry"));
+        let r8 = with_oasp_task_scope(
+            OaspTaskScope {
+                ctx_id: Some("ctx_overflow_root".to_string()),
+                ..Default::default()
+            },
+            provider.chat(&messages, &[], &ChatConfig::default()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(r8.content.as_deref(), Some("reply 8"));
+        let submits = captured_submits.lock().await;
+        assert_eq!(submits.len(), 8);
+        assert_eq!(submits[4]["ctx_id"], "ctx_explicit_root");
+        assert!(submits[4].get("instructions").is_none());
+        assert_eq!(submits[5]["cache"]["read"], true);
+        assert_eq!(submits[5]["cache"]["write"], false);
+        assert!(submits[6]["ctx_id"].is_string());
+        assert!(submits[7].get("ctx_id").is_none());
+        assert!(submits[7].get("instructions").is_some());
+
+        server.abort();
+    }
+
+    #[test]
+    fn terminal_and_stream_error_kinds_follow_protocol_codes() {
+        let check = |code: i32, ty: &str, msg: &str| {
+            let e = LlmError::from_oasp_terminal(Some(code), ty, false, false, msg);
+            let s = LlmError::format_oasp_terminal(Some(code), ty, false, false, msg);
+            assert_eq!(e.kind, LlmError::from_oasp_stream_message(&s).unwrap().kind);
+            e.kind
+        };
+        assert!(matches!(
+            check(-32021, "task.cancelled", "shed"),
+            LlmErrorKind::RateLimited { .. }
+        ));
+        assert!(matches!(
+            check(-32003, "task.failed", "denied"),
+            LlmErrorKind::Authentication
+        ));
+        assert!(matches!(
+            check(-32022, "task.failed", "full"),
+            LlmErrorKind::ContextOverflow { .. }
+        ));
+        assert!(matches!(
+            check(-32602, "task.failed", "prompt too large"),
+            LlmErrorKind::ContextOverflow { .. }
+        ));
+        assert!(matches!(
+            check(-32014, "task.failed", "closed"),
+            LlmErrorKind::InvalidRequest { .. }
+        ));
+        assert!(matches!(
+            check(-32099, "task.failed", "upstream"),
+            LlmErrorKind::ServerError { status: 502 }
+        ));
+        let deadline =
+            LlmError::format_oasp_terminal(None, "task.deadline_missed", false, false, "late");
+        assert!(matches!(
+            LlmError::from_oasp_stream_message(&deadline).unwrap().kind,
+            LlmErrorKind::Timeout
+        ));
+        let cancel =
+            LlmError::format_oasp_terminal(None, "task.cancelled", false, false, "group won");
+        assert!(cancel.starts_with("OASP task cancelled:"));
+        assert!(
+            !LlmError::from_oasp_stream_message(&cancel)
+                .unwrap()
+                .is_retryable()
+        );
+        let plain = LlmError::format_oasp_terminal(None, "task.failed", false, false, "boom");
+        assert!(plain.starts_with("OASP server error:"));
+        assert!(matches!(
+            LlmError::from_oasp_stream_message(&plain).unwrap().kind,
+            LlmErrorKind::ServerError { status: 502 }
+        ));
+        let too_large =
+            LlmError::format_oasp_terminal(None, "task.failed", false, false, "input too large");
+        assert!(matches!(
+            LlmError::from_oasp_stream_message(&too_large).unwrap().kind,
+            LlmErrorKind::ContextOverflow { .. }
+        ));
+        let overloaded = LlmError::format_oasp_terminal(None, "task.failed", true, false, "busy");
+        assert!(matches!(
+            LlmError::from_oasp_stream_message(&overloaded)
+                .unwrap()
+                .kind,
+            LlmErrorKind::RateLimited { .. }
+        ));
+        assert!(matches!(
+            check(-32020, "task.deadline_missed", "late"),
+            LlmErrorKind::Timeout
+        ));
+    }
+
+    #[tokio::test]
+    async fn oasp_stream_merges_tool_call_snapshot_and_reads_reasoning_content() {
+        use futures::StreamExt;
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("oasp_stream.sock");
+        let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (r, mut w) = stream.into_split();
+            let mut lines = BufReader::new(r).lines();
+            let mut turn = 0usize;
+            while let Ok(Some(line)) = lines.next_line().await {
+                let req: Value = serde_json::from_str(&line).unwrap();
+                let id = req.get("id").cloned().unwrap_or(Value::Null);
+                if req["method"] == "oasp/hello" {
+                    let resp = json!({
+                        "jsonrpc": "2.0", "id": id,
+                        "result": {
+                            "protocol": "oasp/1.0-draft", "engine_epoch_id": "ep_stream",
+                            "principal_id": "unix:test", "accepted_profiles": ["oasp.core.v1"],
+                            "limits": {"replay_capacity_events": 128, "replay_ttl_ms": 300000,
+                                "idempotency_ttl_ms": 900000, "max_class": "interactive", "max_priority": 255},
+                            "models": [{"id": "glm-5.3", "modality": "llm", "context_window": 92800}]
+                        }
+                    });
+                    w.write_all(format!("{resp}\n").as_bytes()).await.unwrap();
+                    continue;
+                }
+                if req["method"] != "task.submit" {
+                    continue;
+                }
+                turn += 1;
+                let tid = format!("tsk_stream_{turn}");
+                let ack = json!({"jsonrpc": "2.0", "id": id, "result": {
+                    "task_id": tid, "state": "queued", "deduplicated": false,
+                    "effective_schedule": {"class": "interactive", "priority": 200,
+                        "preemptible": false, "clamped": false}
+                }});
+                w.write_all(format!("{ack}\n").as_bytes()).await.unwrap();
+                let events: Vec<Value> = if turn == 1 {
+                    vec![
+                        json!({"jsonrpc": "2.0", "method": "task/event", "params": {"task_id": tid, "seq": 1, "type": "task.delta", "kind": "reasoning", "reasoning_content": "think-a"}}),
+                        json!({"jsonrpc": "2.0", "method": "task/event", "params": {"task_id": tid, "seq": 2, "type": "task.delta", "kind": "tool_call_start", "item": {"type": "function_call", "id": "it_1", "call_id": "call_1", "name": "lookup", "arguments": "{\"q\":"}}}),
+                        json!({"jsonrpc": "2.0", "method": "task/event", "params": {"task_id": tid, "seq": 3, "type": "task.delta", "kind": "tool_call_args", "item_id": "it_1", "delta": "\"x\"}"}}),
+                        json!({"jsonrpc": "2.0", "method": "task/event", "params": {"task_id": tid, "seq": 4, "type": "task.delta", "kind": "tool_call", "item_id": "it_1", "call_id": "call_1", "name": "lookup", "arguments": "{\"q\":\"x\"}"}}),
+                        json!({"jsonrpc": "2.0", "method": "task/event", "params": {"task_id": tid, "seq": 5, "type": "task.completed", "status": "incomplete", "finish_reason": "length", "output_ctx_id": "ctx_stream_1", "output": [{"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "partial"}]}]}}),
+                    ]
+                } else {
+                    vec![
+                        json!({"jsonrpc": "2.0", "method": "task/event", "params": {"task_id": tid, "seq": 1, "type": "task.completed", "status": "completed", "output_ctx_id": "ctx_stream_2", "reasoning_content": "final-reason", "output": [{"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "done"}]}]}}),
+                    ]
+                };
+                for ev in events {
+                    w.write_all(format!("{ev}\n").as_bytes()).await.unwrap();
+                }
+            }
+        });
+
+        let endpoint = OaspEndpoint::parse(&format!("unix://{}", sock.display()), None).unwrap();
+        let provider = OaspProvider::new(endpoint, "glm-5.3");
+        let mut stream = provider
+            .chat_stream(&[Message::user("hi")], &[], &ChatConfig::default())
+            .await
+            .unwrap();
+        let mut text = String::new();
+        let mut reasoning = String::new();
+        let mut tools: Vec<(Option<String>, Option<String>, String)> = Vec::new();
+        let mut done = None;
+        while let Some(ev) = stream.next().await {
+            match ev {
+                StreamEvent::TextDelta(d) => text.push_str(&d),
+                StreamEvent::ReasoningDelta(d) => reasoning.push_str(&d),
+                StreamEvent::ToolCallDelta {
+                    index,
+                    id,
+                    name,
+                    arguments_delta,
+                } => {
+                    while tools.len() <= index {
+                        tools.push((None, None, String::new()));
+                    }
+                    if let Some(id) = id {
+                        tools[index].0 = Some(id);
+                    }
+                    if let Some(name) = name {
+                        tools[index].1 = Some(name);
+                    }
+                    tools[index].2.push_str(&arguments_delta);
+                }
+                StreamEvent::Done(reason) => done = Some(reason),
+                StreamEvent::Error(e) => panic!("stream error: {e}"),
+                _ => {}
+            }
+        }
+        assert_eq!(reasoning, "think-a");
+        assert_eq!(text, "partial");
+        assert_eq!(tools.len(), 1);
+        assert_eq!(tools[0].0.as_deref(), Some("call_1"));
+        assert_eq!(tools[0].1.as_deref(), Some("lookup"));
+        assert_eq!(tools[0].2, "{\"q\":\"x\"}");
+        assert_eq!(done, Some(StopReason::MaxTokens));
+        assert_eq!(
+            provider.session_handle().latest_ctx_id().as_deref(),
+            Some("ctx_stream_1")
+        );
+
+        let mut stream = provider
+            .chat_stream(&[Message::user("second")], &[], &ChatConfig::default())
+            .await
+            .unwrap();
+        let mut text = String::new();
+        let mut reasoning = String::new();
+        let mut done = None;
+        while let Some(ev) = stream.next().await {
+            match ev {
+                StreamEvent::TextDelta(d) => text.push_str(&d),
+                StreamEvent::ReasoningDelta(d) => reasoning.push_str(&d),
+                StreamEvent::Done(reason) => done = Some(reason),
+                StreamEvent::Error(e) => panic!("stream error: {e}"),
+                _ => {}
+            }
+        }
+        assert_eq!(reasoning, "final-reason");
+        assert_eq!(text, "done");
+        assert_eq!(done, Some(StopReason::EndTurn));
+        assert_eq!(
+            provider.session_handle().latest_ctx_id().as_deref(),
+            Some("ctx_stream_2")
+        );
         server.abort();
     }
 
