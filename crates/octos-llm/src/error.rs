@@ -475,13 +475,16 @@ impl LlmError {
         if overloaded {
             return format!("OASP error {OASP_CODE_OVERLOADED_SHED}: {message}");
         }
-        if context_exceeded || Self::is_context_overflow_message(message) {
+        if context_exceeded
+            || Self::is_context_overflow_message(message)
+            || message.to_ascii_lowercase().contains("too large")
+        {
             return Self::from_oasp_terminal(None, event_type, false, true, message).message;
         }
         if event_type == "task.cancelled" {
             return format!("OASP task cancelled: {message}");
         }
-        message.to_string()
+        format!("OASP server error: {message}")
     }
 
     /// Parse an in-band stream error produced by [`Self::format_oasp_terminal`]
@@ -516,7 +519,18 @@ impl LlmError {
                 rest,
             ));
         }
-        if Self::is_context_overflow_message(message) {
+        if let Some(rest) = message.strip_prefix("OASP server error: ") {
+            return Some(Self::from_oasp_terminal(
+                None,
+                "task.failed",
+                false,
+                false,
+                rest,
+            ));
+        }
+        if Self::is_context_overflow_message(message)
+            || message.to_ascii_lowercase().contains("too large")
+        {
             return Some(Self::from_oasp_terminal(
                 None,
                 "task.failed",
