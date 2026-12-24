@@ -184,6 +184,7 @@ fn build_cargo_install_args(data_dir: &Path, ext: &OfficialExtension, rev: &str)
         OsString::from(rev),
         OsString::from("--locked"),
         OsString::from("--force"),
+        OsString::from(ext.package),
     ]
 }
 
@@ -589,6 +590,7 @@ mod tests {
             ext.rev.into(),
             "--locked".into(),
             "--force".into(),
+            ext.package.into(),
         ];
         assert_eq!(args, expected);
     }
