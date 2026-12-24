@@ -353,15 +353,14 @@ impl OaspProvider {
                     }
                     LlmErrorKind::StreamError
                 } else {
-                    let kind =
-                        LlmError::from_oasp_terminal(
-                            Some(rpc.code),
-                            "task.failed",
-                            false,
-                            false,
-                            &rpc.message,
-                        )
-                        .kind;
+                    let kind = LlmError::from_oasp_terminal(
+                        Some(rpc.code),
+                        "task.failed",
+                        false,
+                        false,
+                        &rpc.message,
+                    )
+                    .kind;
                     match kind {
                         LlmErrorKind::ContextOverflow { .. }
                             if rpc.kind() == OaspErrorCode::ContextLengthExceeded =>
