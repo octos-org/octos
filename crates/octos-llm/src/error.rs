@@ -399,9 +399,7 @@ impl LlmError {
                     LlmErrorKind::ServerError { status: 503 },
                     message.to_string(),
                 ),
-                OASP_CODE_PERMISSION_DENIED => {
-                    (LlmErrorKind::Authentication, message.to_string())
-                }
+                OASP_CODE_PERMISSION_DENIED => (LlmErrorKind::Authentication, message.to_string()),
                 OASP_CODE_CONTEXT_NOT_FOUND
                 | OASP_CODE_TASK_NOT_FOUND
                 | OASP_CODE_GROUP_NOT_FOUND
@@ -421,7 +419,10 @@ impl LlmError {
                     }
                 }
                 _ if overflow => (overflow_kind, overflow_text()),
-                _ => (LlmErrorKind::ServerError { status: 502 }, message.to_string()),
+                _ => (
+                    LlmErrorKind::ServerError { status: 502 },
+                    message.to_string(),
+                ),
             }
         } else if overloaded {
             (
@@ -440,7 +441,10 @@ impl LlmError {
                 format!("OASP task cancelled: {message}"),
             )
         } else {
-            (LlmErrorKind::ServerError { status: 502 }, message.to_string())
+            (
+                LlmErrorKind::ServerError { status: 502 },
+                message.to_string(),
+            )
         };
         Self::new(kind, text)
     }
@@ -505,12 +509,20 @@ impl LlmError {
             let (code, rest) = rest.split_once(": ")?;
             let code = code.parse::<i32>().ok()?;
             return Some(Self::from_oasp_terminal(
-                Some(code), "task.failed", false, false, rest,
+                Some(code),
+                "task.failed",
+                false,
+                false,
+                rest,
             ));
         }
         if Self::is_context_overflow_message(message) {
             return Some(Self::from_oasp_terminal(
-                None, "task.failed", false, true, message,
+                None,
+                "task.failed",
+                false,
+                true,
+                message,
             ));
         }
         None
