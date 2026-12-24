@@ -281,7 +281,7 @@ Full walkthrough (including a minimal Python client): `docs/OCTOS_WORK_SECRET_SE
 
 ## 3. Setting Up LLM Providers
 
-Octos supports 20 LLM provider families out of the box. Cloud providers require an API key set as an environment variable; local servers (see [3.6](#36-local-models-llamacpp-ollama-vllm-lm-studio)) need none.
+Octos supports 21 LLM provider families out of the box. Cloud providers require an API key set as an environment variable; local servers (see [3.6](#36-local-models-llamacpp-ollama-vllm-lm-studio)) need none.
 
 ### 3.1 Supported Providers
 
@@ -294,6 +294,7 @@ Octos supports 20 LLM provider families out of the box. Cloud providers require 
 | `orcarouter` | `ORCAROUTER_API_KEY` | openai/gpt-4o-mini | OpenAI-compatible (`https://api.orcarouter.ai/v1`) | — |
 | `nodecode` | `NODECODE_API_KEY` | nodecode-cyber-v1 | OpenAI-compatible (`https://api.nodecode.ai/v1`, [docs](https://nodecode.ai/docs/cyber)) | - |
 | `hopscotch` | `HOPSCOTCH_API_KEY` | z-ai/glm-5.3 | OpenAI-compatible (`https://api.hopscotchlabs.ai/v1`, [docs](https://docs.hopscotchlabs.ai/integrations/overview)) | - |
+| `martllm` | `MARTLLM_API_KEY` | z-ai/glm-5.3 | OpenAI-compatible (`https://api.martllm.com/v1`, [docs](https://martllm.com/docs)) | - |
 | `r9s` | `R9S_API_KEY` | claude-sonnet-4-6 | Anthropic / OpenAI auto-detected | `r9s.ai` |
 | `deepseek` | `DEEPSEEK_API_KEY` | deepseek-chat | OpenAI-compatible | — |
 | `groq` | `GROQ_API_KEY` | llama-3.3-70b-versatile | OpenAI-compatible | — |
@@ -410,6 +411,12 @@ Octos supports 20 LLM provider families out of the box. Cloud providers require 
 2. Set it: `export HOPSCOTCH_API_KEY="your-key"`
 3. Default model: `z-ai/glm-5.3` (OpenAI-compatible at `https://api.hopscotchlabs.ai/v1`)
 4. Note: model names are `provider/model`, such as `z-ai/glm-5.3` or `anthropic/claude-sonnet-5-5`; this entry covers chat. Hopscotch also serves embeddings at `/v1/embeddings` (for example `cohere/embed-english-v3.0`), which this entry does not use; embeddings come from the separate `embedding` config
+
+**MartLLM:**
+1. Create an API key on [MartLLM](https://martllm.com/signup?ref=agent:octos&next=/dashboard/keys)
+2. Set it: `export MARTLLM_API_KEY="your-key"`
+3. Default model: `z-ai/glm-5.3` (OpenAI-compatible at `https://api.martllm.com/v1`)
+4. Note: model names are `maker/model`, such as `z-ai/glm-5.3` or `anthropic/claude-sonnet-5.5`; `GET https://api.martllm.com/v1/models` lists them with no key. This entry covers chat only
 
 ### 3.2 Configuration Methods
 
@@ -2085,6 +2092,7 @@ Bot: [uses translate tool with text="Hello world", target_lang="JA"]
 | `ORCAROUTER_API_KEY` | OrcaRouter API key (`sk-orca-…`) |
 | `NODECODE_API_KEY` | Nodecode API key (`sk-nc-...`) |
 | `HOPSCOTCH_API_KEY` | Hopscotch API key |
+| `MARTLLM_API_KEY` | MartLLM API key |
 | `DEEPSEEK_API_KEY` | DeepSeek API key |
 | `GROQ_API_KEY` | Groq API key |
 | `MOONSHOT_API_KEY` | Moonshot/Kimi API key |

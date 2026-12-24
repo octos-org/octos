@@ -832,6 +832,21 @@
       "default": true
     },
     {
+      "provider": "martllm/z-ai/glm-5.3",
+      "supports_tools": true,
+      "type": "strong",
+      "stability": 1.0,
+      "tool_avg_ms": 0,
+      "p95_ms": 0,
+      "score": 0.0,
+      "ds_output": 0,
+      "cost_in": 0.15,
+      "cost_out": 0.51,
+      "context_window": 1000000,
+      "max_output": 131072,
+      "default": true
+    },
+    {
       "provider": "nvidia/deepseek-ai/deepseek-v3.2",
       "type": "fast",
       "cost_in": 0.0,
