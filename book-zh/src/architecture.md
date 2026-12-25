@@ -1,10 +1,12 @@
 # 架构文档：octos
 
+> 本章介绍 Octos 2.x。当前工作区的分层与职责请参阅 [3.0 架构](https://github.com/octos-org/octos/blob/main/docs/ARCHITECTURE.md)。
+
 ## 概述
 
 octos 是一个 Rust 工作区（Edition 2024，rust-version 1.85.0），提供编码 Agent CLI 和多频道消息网关。通过 rustls 实现纯 Rust TLS（无 OpenSSL 依赖）。错误处理使用 `eyre`/`color-eyre`。
 
-工作区成员以[根目录 Cargo.toml](https://github.com/octos-org/octos/blob/main/Cargo.toml)为准。
+工作区成员以[根目录 Cargo.toml](https://github.com/octos-org/octos/blob/release/v2/Cargo.toml)为准。
 
 [Octoscode Web](https://github.com/octos-org/octoscode-web) 和 [Octoscode 终端客户端](https://github.com/octos-org/octoscode) 通过 UI Protocol 连接 `octos serve`。
 
@@ -26,11 +28,104 @@ octos 是一个 Rust 工作区（Edition 2024，rust-version 1.85.0），提供�
 
 ---
 
-{{#include ../../docs/ARCHITECTURE.md:arch-octos-core-a}}
+## octos-core — Foundation Types
+
+Shared types with no internal dependencies. Only depends on `serde`, `serde_json`, `chrono`, `uuid`, and `sha2`.
+
+`MessageRole` implements `as_str() -> &'static str` and `Display` for consistent string conversion across providers (system/user/assistant/tool).
+
+### Task Model
+
+```rust
+pub struct Task {
+    pub id: TaskId,                   // UUID v7 (temporal ordering)
+    pub kind: TaskKind,
+    pub context: TaskContext,
+}
+```
+
+**TaskId**: Newtype over `Uuid`. Generates UUID v7 via `Uuid::now_v7()`. Implements Display, FromStr, Default.
+
+**TaskKind** (tagged enum, `"type"` discriminant):
+- `Code { instruction: String, files: Vec<PathBuf> }`
+- `Custom { name: String, params: serde_json::Value }`
+
+**TaskContext**:
+- `working_dir: PathBuf`, `working_memory: Vec<Message>`
+
+**TaskResult** (durable v1 ABI, `TASK_RESULT_SCHEMA_VERSION = 1`):
+- `schema_version: u32`, `success: bool`, `output: String`, `files_modified: Vec<PathBuf>`, `files_to_send: Vec<PathBuf>`, `subtasks: Vec<TaskId>`, `token_usage: TokenUsage`
+
+**SessionSummary** (durable v1 ABI, `SESSION_SUMMARY_SCHEMA_VERSION = 1`):
+- `schema_version: u32`, `goal: String`, `constraints: Vec<String>`, `progress_done: Vec<String>`, `progress_in_progress: Vec<String>`, `decisions: Vec<DecisionRecord>`, `files: Vec<FileRecord>`, `next_steps: Vec<String>` (validated via `validate_schema_version() -> Result<(), UnsupportedSessionSummaryVersion>`)
+
+**TokenUsage**: `input_tokens: u32`, `output_tokens: u32`, plus optional `reasoning_tokens: u32`, `cache_read_tokens: u32`, `cache_write_tokens: u32` (all default to 0)
+
+### Message Types
+
+```rust
+pub struct Message {
+    pub role: MessageRole,           // System | User | Assistant | Tool
+    pub content: String,
+    pub media: Vec<String>,          // File paths (images, audio)
+    pub tool_calls: Option<Vec<ToolCall>>,
+    pub tool_call_id: Option<String>,
+    pub timestamp: DateTime<Utc>,
+}
+
+pub struct ToolCall {
+    pub id: String,
+    pub name: String,
+    pub arguments: serde_json::Value,
+}
+```
+
+### Gateway Protocol
+
+```rust
+pub struct InboundMessage {       // channel → agent
+    pub channel: String,          // "telegram", "cli", "discord", etc.
+    pub sender_id: String,
+    pub chat_id: String,
+    pub content: String,
+    pub timestamp: DateTime<Utc>,
+    pub media: Vec<String>,
+    pub metadata: serde_json::Value,
+}
+
+pub struct OutboundMessage {      // agent → channel
+    pub channel: String,
+    pub chat_id: String,
+    pub content: String,
+    pub reply_to: Option<String>,
+    pub media: Vec<String>,
+    pub metadata: serde_json::Value,
+}
+```
+
+`InboundMessage::session_key()` derives `SessionKey::new(channel, chat_id)` — format `"{channel}:{chat_id}"`.
+
 
 关于多 Agent 协作——当前轮次内派生的**子 Agent**，以及通过文件黑板（而非带内消息）协作的自治**对等 Agent（Peers）**——见[子 Agent 与对等 Agent](#子-agent-与对等-agent)。
 
-{{#include ../../docs/ARCHITECTURE.md:arch-octos-core-b}}
+### Error System
+
+```rust
+pub struct Error {
+    pub kind: ErrorKind,
+    pub context: Option<String>,      // Chained context
+    pub suggestion: Option<String>,   // Actionable fix hint
+}
+```
+
+**ErrorKind variants**: TaskNotFound, AgentNotFound, InvalidStateTransition, LlmError, ApiError (status-aware: 401→check key, 429→rate limit), ToolError, ConfigError, ApiKeyNotSet, UnknownProvider, Timeout, ChannelError, SessionError, IoError, SerializationError, Other(eyre::Report).
+
+### Utilities
+
+`truncate_utf8(s: &mut String, max_len: usize, suffix: &str)` — in-place truncation at UTF-8 char boundaries. Appends suffix after truncation. Used across all tool outputs.
+
+---
+
 
 ## octos-llm — LLM 提供商抽象
 
@@ -327,7 +422,7 @@ redb 数据库位于 `.octos/episodes.redb`，包含三张表：
 |---|---|---|---|
 | episodes | &str (episode_id) | &str (JSON) | 完整的片段记录 |
 | cwd_index | &str (working_dir) | &str (JSON array of IDs) | 按目录范围的查找 |
-| embeddings | &str (episode_id) | &[u8] (bincode Vec<f32>) | 向量嵌入 |
+| embeddings | &str (episode_id) | &[u8] (bincode `Vec<f32>`) | 向量嵌入 |
 
 ```rust
 pub struct Episode {

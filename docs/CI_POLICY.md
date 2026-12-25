@@ -3,6 +3,9 @@
 Owner: repo maintainers. See also
 [`.github/BRANCH_LIFECYCLE.md`](../.github/BRANCH_LIFECYCLE.md).
 
+See [CONTRIBUTING.md](../CONTRIBUTING.md) for the fork workflow and
+[TESTING.md](TESTING.md) for the local checks.
+
 ## What CI runs
 
 `.github/workflows/ci.yml` runs for PRs targeting `main` and `next`, in the merge queue, on pushes to both branches and nightly.

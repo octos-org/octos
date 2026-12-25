@@ -1,6 +1,6 @@
 # Octos 应用技能开发指南
 
-[English](app-skill-dev-guide.md) | [中文](app-skill-dev-guide-zh.md)
+[English](https://github.com/octos-org/octos/blob/release/v2/docs/app-skill-dev-guide.md) | [中文](https://github.com/octos-org/octos/blob/release/v2/docs/app-skill-dev-guide-zh.md)
 
 本指南涵盖了构建、注册和部署 octos 应用技能所需的全部内容。
 

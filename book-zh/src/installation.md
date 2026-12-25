@@ -61,7 +61,7 @@ tar xzf "octos-bundle-${TARGET}.tar.gz" -C ~/.octos/bin
 
 `install.sh --uninstall` 移除服务与二进制；`install.sh --doctor` 检查安装与服务健康。
 升级就是用新 bundle 替换二进制——精确的替换/回滚命令和 v2.1.0 Chat 工作区布局约束见
-[升级到 Octos v2.1.0](../../docs/UPGRADE-v2.1.0.md)。
+[升级到 Octos v2.1.0](https://github.com/octos-org/octos/blob/release/v2/docs/UPGRADE-v2.1.0.md)。
 
 ## 从源码编译
 

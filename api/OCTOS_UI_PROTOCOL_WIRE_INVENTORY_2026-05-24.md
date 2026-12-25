@@ -355,4 +355,4 @@ explicit scope uses the authorized session binding.
 | `task/run/read` | `task.background_runs.v1` and `workspace.session_refs.v1` | Authenticated WebSocket |
 | `task/run/resume` | `task.background_runs.v1` and `workspace.session_refs.v1` | Authenticated WebSocket |
 
-See [UPCR-2026-R94F8B0DC](../docs/OCTOS_UI_PROTOCOL_CHANGE_REQUEST_UPCR_2026_R94F8B0DC_DURABLE_BACKGROUND_RUNS.md) for revisions, replay, and retained deliveries.
+See [UPCR-2026-R94F8B0DC](https://github.com/octos-org/octos/blob/release/v2/docs/OCTOS_UI_PROTOCOL_CHANGE_REQUEST_UPCR_2026_R94F8B0DC_DURABLE_BACKGROUND_RUNS.md) for revisions, replay, and retained deliveries.

@@ -1,4 +1,4 @@
-# Contributing to octos
+# Contributing to Octos 3.0
 
 Thanks for helping. This file is intentionally short — the authoritative
 rules live in the documents linked below, so they never have two sources.
@@ -6,27 +6,21 @@ rules live in the documents linked below, so they never have two sources.
 ## Before you start
 
 - Read [AGENTS.md](AGENTS.md) for how to work in this repository
-  (build and test commands, boundaries, verification, and documentation rules).
-- Architecture changes go through the processes in
-  [docs/CI_POLICY.md](docs/CI_POLICY.md) and the UPCR documents under
-  `docs/upcr/` for UI Protocol changes.
+  (hard rules, build/test commands, layering boundaries, and documentation rules).
+- CI and governance rules live in [docs/CI_POLICY.md](docs/CI_POLICY.md),
+  local verification commands in [docs/TESTING.md](docs/TESTING.md), and the
+  7-crate architecture in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
 ## Making a change
 
-1. Open an issue (or pick an existing one) before large changes.
-2. Keep PRs small and single-purpose; verify with the focused tests and
-   repository-wide checks listed in [README.md](README.md).
-3. Run `cargo fmt --all -- --check`, `cargo clippy --workspace`, and
-   `git diff --check`; record the executed checks in the PR description.
-4. Keep English and Chinese documentation entry points aligned.
+1. Push feature branches to your personal fork and open PRs against `octos-org/octos` (`base: main`).
+2. Keep PRs small and single-purpose; verify with `cargo +1.97.1 fmt --all -- --check`,
+   `cargo +1.97.1 check --workspace --all-targets --locked`,
+   `cargo +1.97.1 clippy --workspace --all-targets --locked -- -D warnings`,
+   `cargo +1.97.1 test --workspace --locked`, and `git diff --check`.
+3. Record the executed checks in the PR description.
+4. Keep English (`README.md`) and Chinese (`README-zh.md`) entry points aligned.
 
 ## Security
 
-Do not open public issues for vulnerabilities — follow
-[SECURITY.md](SECURITY.md).
-
-## Code of conduct
-
-There is currently no separate Code of Conduct document; the maintainers
-set expectations in issues and reviews. Any adoption of a formal CoC is a
-maintainer decision and will land as its own change.
+Do not open public issues for vulnerabilities — follow [SECURITY.md](SECURITY.md).

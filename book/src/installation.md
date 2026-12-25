@@ -66,7 +66,7 @@ tar xzf "octos-bundle-${TARGET}.tar.gz" -C ~/.octos/bin
 `install.sh --doctor` checks installation and service health. Upgrading
 swaps the binary for a newer bundle — the exact swap/rollback commands and
 the v2.1.0 Chat-workspace layout constraints are in
-[Upgrading to Octos v2.1.0](../../docs/UPGRADE-v2.1.0.md).
+[Upgrading to Octos v2.1.0](https://github.com/octos-org/octos/blob/release/v2/docs/UPGRADE-v2.1.0.md).
 
 ## Build from Source
 

@@ -32,7 +32,7 @@ gone.
 
 ## Create
 
-- Branch from up-to-date `main`.
+- Branch from up-to-date `main` and push to your personal fork.
 - Name it per the table above. CI enforces this on the PR.
 - Open the PR early (draft is fine) and link the issue — a branch with an open
   PR is never swept by the automated cleanup.
@@ -40,16 +40,14 @@ gone.
 ## While working
 
 - Commit and push often. Long-idle branches rot and become expensive to merge.
-- Rebase on `main` before requesting review. `main` protection uses
-  "require branches to be up to date", so a stale branch cannot merge.
+- Sync with `main` before requesting review. The merge queue tests the
+  proposed merge against the latest base.
 
 ## Merge
 
-- At least one approval (see `docs/CI_POLICY.md` for the current setting);
-  stale approvals are dismissed on new pushes.
-- All required checks green — `CI required` is the single aggregate gate.
-- Squash or rebase to keep `main` linear-friendly; both are enabled.
-- The branch is deleted automatically on merge (`delete_branch_on_merge`).
+- Wait for `CI required` to pass. Changes to workflows or the CI budget
+  check need a maintainer review under the [CI policy](../docs/CI_POLICY.md).
+- Submit the PR to the merge queue, which squashes it into `main`.
 
 ## Delete
 
@@ -73,7 +71,7 @@ for 90 days. Restore with
 - `scripts/branch-audit.sh --deep` — **reports** merged, patch-equivalent,
   stale, and valuable branches. Use it to decide what to review or close.
 
-See [`docs/reports/branch-audit-2026-10.md`](../docs/reports/branch-audit-2026-10.md)
+See [`docs/reports/branch-audit-2026-10.md`](https://github.com/octos-org/octos/blob/release/v2/docs/reports/branch-audit-2026-10.md)
 for the baseline audit that started this policy.
 
 ## Merging into `main`

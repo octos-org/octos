@@ -6,7 +6,7 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use eyre::{Result, bail, eyre};
@@ -17,6 +17,8 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 
 const OUTPUT_BYTES: usize = 24_000;
+const MAX_JOBS: usize = 64;
+const COMPLETED_JOB_TTL: Duration = Duration::from_secs(600);
 
 #[derive(Default)]
 pub(crate) struct Commands {
@@ -24,11 +26,17 @@ pub(crate) struct Commands {
     jobs: Mutex<HashMap<u64, Arc<Job>>>,
 }
 
+#[derive(Clone)]
+struct FinishedJob {
+    status: String,
+    finished_at: Instant,
+}
+
 struct Job {
     child_id: Option<u32>,
     backgrounded: AtomicBool,
     reaped: Arc<AtomicBool>,
-    done: watch::Receiver<Option<String>>,
+    done: watch::Receiver<Option<FinishedJob>>,
     output: Arc<Mutex<Buffer>>,
     cancel: CancellationToken,
 }
@@ -77,6 +85,44 @@ impl Commands {
         wait_jobs_stopped(jobs).await;
     }
 
+    fn reap_completed(
+        jobs: &mut HashMap<u64, Arc<Job>>,
+        now: Instant,
+        ttl: Duration,
+        max_jobs: usize,
+        protect_id: Option<u64>,
+    ) {
+        // Proactively reclaim unpolled completed jobs past TTL on every operation.
+        jobs.retain(|&id, job| {
+            if Some(id) == protect_id {
+                return true;
+            }
+            match job.done.borrow().as_ref() {
+                Some(done) => now.saturating_duration_since(done.finished_at) < ttl,
+                None => true,
+            }
+        });
+
+        // If still at capacity, evict the oldest completed jobs first rather than wiping all.
+        if jobs.len() >= max_jobs {
+            let mut completed: Vec<(u64, Instant)> = jobs
+                .iter()
+                .filter(|&(&id, _)| Some(id) != protect_id)
+                .filter_map(|(&id, job)| {
+                    job.done
+                        .borrow()
+                        .as_ref()
+                        .map(|done| (id, done.finished_at))
+                })
+                .collect();
+            completed.sort_by_key(|&(_, finished_at)| finished_at);
+            let to_remove = jobs.len().saturating_sub(max_jobs.saturating_sub(1));
+            for (id, _) in completed.into_iter().take(to_remove) {
+                jobs.remove(&id);
+            }
+        }
+    }
+
     pub(crate) async fn exec(
         &self,
         script: &str,
@@ -88,11 +134,8 @@ impl Commands {
     ) -> Result<(String, bool)> {
         {
             let mut jobs = self.jobs.lock().unwrap();
-            if jobs.len() >= 64 {
-                // Completed jobs can still be collected. Expire them only when at capacity.
-                jobs.retain(|_, job| job.done.borrow().is_none());
-            }
-            if jobs.len() >= 64 {
+            Self::reap_completed(&mut jobs, Instant::now(), COMPLETED_JOB_TTL, MAX_JOBS, None);
+            if jobs.len() >= MAX_JOBS {
                 bail!("too many background commands");
             }
         }
@@ -160,25 +203,34 @@ impl Commands {
                 out.abort();
                 err.abort();
             }
-            report.send_replace(Some(status));
+            report.send_replace(Some(FinishedJob {
+                status,
+                finished_at: Instant::now(),
+            }));
         });
         self.poll(id, if background { Duration::ZERO } else { wait })
             .await
     }
 
     pub(crate) async fn poll(&self, id: u64, wait: Duration) -> Result<(String, bool)> {
-        let job = self
-            .jobs
-            .lock()
-            .unwrap()
-            .get(&id)
-            .cloned()
-            .ok_or_else(|| eyre!("unknown or collected job {id}"))?;
+        let job = {
+            let mut jobs = self.jobs.lock().unwrap();
+            Self::reap_completed(
+                &mut jobs,
+                Instant::now(),
+                COMPLETED_JOB_TTL,
+                MAX_JOBS,
+                Some(id),
+            );
+            jobs.get(&id)
+                .cloned()
+                .ok_or_else(|| eyre!("unknown or collected job {id}"))?
+        };
         let mut done = job.done.clone();
         if done.borrow().is_none() && !wait.is_zero() {
             let _ = tokio::time::timeout(wait, done.changed()).await;
         }
-        let status = done.borrow().clone();
+        let status = done.borrow().as_ref().map(|d| d.status.clone());
         let mut buffer = job.output.lock().unwrap();
         let bytes: Vec<_> = buffer.bytes.drain(..).collect();
         let prefix = if std::mem::take(&mut buffer.truncated) {
@@ -329,10 +381,63 @@ mod tests {
         reaped.store(true, Ordering::Release);
         assert!(!should_stop_group(&job));
 
-        // Done watch populated (even if reaped flag were somehow false): must NOT signal PID.
+        // Done (even if reaped wasn't flipped): must NOT signal PID.
         reaped.store(false, Ordering::Release);
-        tx.send_replace(Some("0".into()));
+        tx.send_replace(Some(FinishedJob {
+            status: "0".into(),
+            finished_at: Instant::now(),
+        }));
         assert!(!should_stop_group(&job));
+    }
+
+    #[test]
+    fn reap_completed_expires_by_ttl_and_evicts_oldest_first_at_capacity() {
+        let base = Instant::now();
+        let make_job = |finished_at: Option<Instant>| {
+            let (_tx, rx) = watch::channel(finished_at.map(|t| FinishedJob {
+                status: "0".into(),
+                finished_at: t,
+            }));
+            Arc::new(Job {
+                child_id: None,
+                backgrounded: AtomicBool::new(true),
+                reaped: Arc::new(AtomicBool::new(finished_at.is_some())),
+                done: rx,
+                output: Arc::new(Mutex::new(Buffer::default())),
+                cancel: CancellationToken::new(),
+            })
+        };
+
+        let mut jobs = HashMap::new();
+        jobs.insert(1, make_job(Some(base)));
+        jobs.insert(2, make_job(Some(base + Duration::from_secs(300))));
+        jobs.insert(3, make_job(Some(base + Duration::from_secs(550))));
+        jobs.insert(4, make_job(None)); // still running
+
+        // At t = base + 600s with TTL = 600s: job #1 expires proactively even well below capacity.
+        Commands::reap_completed(
+            &mut jobs,
+            base + Duration::from_secs(600),
+            Duration::from_secs(600),
+            64,
+            None,
+        );
+        assert!(!jobs.contains_key(&1));
+        assert!(jobs.contains_key(&2));
+        assert!(jobs.contains_key(&3));
+        assert!(jobs.contains_key(&4));
+
+        // At capacity (max_jobs = 3, currently 3 jobs): evicts oldest completed (#2), keeps newer (#3) and live (#4).
+        Commands::reap_completed(
+            &mut jobs,
+            base + Duration::from_secs(600),
+            Duration::from_secs(600),
+            3,
+            None,
+        );
+        assert!(!jobs.contains_key(&2));
+        assert!(jobs.contains_key(&3));
+        assert!(jobs.contains_key(&4));
     }
 
     #[tokio::test]
@@ -392,7 +497,10 @@ mod tests {
         {
             let mut map = commands.jobs.lock().unwrap();
             for id in 1..=64 {
-                let (_tx, rx) = watch::channel(Some("0".into()));
+                let (_tx, rx) = watch::channel(Some(FinishedJob {
+                    status: "0".into(),
+                    finished_at: Instant::now(),
+                }));
                 map.insert(
                     id,
                     Arc::new(Job {

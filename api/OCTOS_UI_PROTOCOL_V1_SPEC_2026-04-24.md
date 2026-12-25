@@ -93,7 +93,7 @@ Recommended transport:
 - JSON-RPC 2.0 over WebSocket
 - JSON-RPC 2.0 over stdio for trusted local-process clients, governed by
   accepted
-  [UPCR-2026-016](../docs/OCTOS_UI_PROTOCOL_CHANGE_REQUEST_UPCR_2026_016_STDIO_TRANSPORT.md)
+  [UPCR-2026-016](https://github.com/octos-org/octos/blob/release/v2/docs/OCTOS_UI_PROTOCOL_CHANGE_REQUEST_UPCR_2026_016_STDIO_TRANSPORT.md)
 
 Why:
 
@@ -144,7 +144,7 @@ Session-ingress transport rules:
   speaks the same UI Protocol v1 JSON-RPC frames as `/api/ui-protocol/ws`,
   but authenticates with a short-lived, session-scoped work secret instead
   of the dashboard credential. The full walkthrough lives in
-  [OCTOS_WORK_SECRET_SESSION_INGRESS.md](../docs/OCTOS_WORK_SECRET_SESSION_INGRESS.md).
+  [OCTOS_WORK_SECRET_SESSION_INGRESS.md](https://github.com/octos-org/octos/blob/release/v2/docs/OCTOS_WORK_SECRET_SESSION_INGRESS.md).
 - Credentials: clients send `Authorization: Bearer {session_ingress_token}`.
   WebSocket clients that cannot set headers may fall back to
   `?token={session_ingress_token}`; the server logs that deprecated form
@@ -235,7 +235,7 @@ Rules:
 Opt-in `mcp.elicitation.form_text.v1` enables `mcp/elicitation/respond` and
 connection-local `mcp/elicitation/requested` / `mcp/elicitation/closed` events for
 one reviewed public text field. See
-[UPCR-2026-R8E794D1E](../docs/OCTOS_UI_PROTOCOL_CHANGE_REQUEST_UPCR_2026_R8E794D1E_MCP_TEXT_ELICITATION.md).
+[UPCR-2026-R8E794D1E](https://github.com/octos-org/octos/blob/release/v2/docs/OCTOS_UI_PROTOCOL_CHANGE_REQUEST_UPCR_2026_R8E794D1E_MCP_TEXT_ELICITATION.md).
 
 ### 4.1 Change Control
 
@@ -275,7 +275,7 @@ Formal change request required:
 Process:
 
 1. Create a change request from
-   [OCTOS_UI_PROTOCOL_CHANGE_REQUEST_TEMPLATE.md](../docs/OCTOS_UI_PROTOCOL_CHANGE_REQUEST_TEMPLATE.md).
+   [OCTOS_UI_PROTOCOL_CHANGE_REQUEST_TEMPLATE.md](https://github.com/octos-org/octos/blob/release/v2/docs/OCTOS_UI_PROTOCOL_CHANGE_REQUEST_TEMPLATE.md).
 2. Mark it `proposed` and link the related M issue.
 3. Review compatibility, capability negotiation, tests, and rollout plan.
 4. Mark it `accepted` before code changes land.
@@ -298,45 +298,45 @@ Current M9 sandbox-parity decision:
 - `M9.10`, `M9.12`, `M9.13`, and `M9.15` should not require protocol changes.
   They are internal config/runtime/sandbox enforcement work.
 - `M9.14` additive approval payload fields are governed by accepted
-  [UPCR-2026-001](../docs/OCTOS_UI_PROTOCOL_CHANGE_REQUEST_UPCR_2026_001_TYPED_APPROVAL.md).
+  [UPCR-2026-001](https://github.com/octos-org/octos/blob/release/v2/docs/OCTOS_UI_PROTOCOL_CHANGE_REQUEST_UPCR_2026_001_TYPED_APPROVAL.md).
   Any additional approval semantics, persistent policy mutation, or non-additive
   field change requires another accepted UPCR.
 - `M9.17` workspace/artifact/git pane snapshot payloads are governed by
   accepted
-  [UPCR-2026-002](../docs/OCTOS_UI_PROTOCOL_CHANGE_REQUEST_UPCR_2026_002_PANE_SNAPSHOTS.md).
+  [UPCR-2026-002](https://github.com/octos-org/octos/blob/release/v2/docs/OCTOS_UI_PROTOCOL_CHANGE_REQUEST_UPCR_2026_002_PANE_SNAPSHOTS.md).
   That UPCR authorizes snapshot hydration only; live pane-update notifications
   require a future accepted UPCR.
 - Per-session workspace cwd selection is governed by accepted
-  [UPCR-2026-003](../docs/OCTOS_UI_PROTOCOL_CHANGE_REQUEST_UPCR_2026_003_SESSION_WORKSPACE_CWD.md).
+  [UPCR-2026-003](https://github.com/octos-org/octos/blob/release/v2/docs/OCTOS_UI_PROTOCOL_CHANGE_REQUEST_UPCR_2026_003_SESSION_WORKSPACE_CWD.md).
   That UPCR authorizes launch/open-time workspace binding only; in-session cwd
   mutation UX or persistent cwd approval policy requires a future accepted UPCR.
 - The additive `cancelled` variant on `TaskRuntimeState` (used by the
   `task/updated` notification) is governed by accepted
-  [UPCR-2026-004](../docs/OCTOS_UI_PROTOCOL_CHANGE_REQUEST_UPCR_2026_004_TASK_RUNTIME_CANCELLED.md).
+  [UPCR-2026-004](https://github.com/octos-org/octos/blob/release/v2/docs/OCTOS_UI_PROTOCOL_CHANGE_REQUEST_UPCR_2026_004_TASK_RUNTIME_CANCELLED.md).
   That UPCR carries the `task_supervisor` cancellation lifecycle through to
   the wire so cancelled tasks no longer fall back to `Running` in the UI.
 - The additive `task/list`, `task/cancel`, and `task/restart_from_node`
   command methods are governed by accepted
-  [UPCR-2026-005](../docs/OCTOS_UI_PROTOCOL_CHANGE_REQUEST_UPCR_2026_005_TASK_CONTROL_RPCS.md).
+  [UPCR-2026-005](https://github.com/octos-org/octos/blob/release/v2/docs/OCTOS_UI_PROTOCOL_CHANGE_REQUEST_UPCR_2026_005_TASK_CONTROL_RPCS.md).
   That UPCR closes M9 harness audit gap #704 by giving clients first-class
   AppUi RPCs for the supervisor's `cancel` / `relaunch` / task-snapshot
   primitives, gated behind the `harness.task_control.v1` feature flag.
 - The additive `is_snapshot_projection: bool` field on the
   `task/output/read` result is governed by accepted
-  [UPCR-2026-006](../docs/OCTOS_UI_PROTOCOL_CHANGE_REQUEST_UPCR_2026_006_TASK_OUTPUT_SNAPSHOT_PROJECTION.md).
+  [UPCR-2026-006](https://github.com/octos-org/octos/blob/release/v2/docs/OCTOS_UI_PROTOCOL_CHANGE_REQUEST_UPCR_2026_006_TASK_OUTPUT_SNAPSHOT_PROJECTION.md).
   That UPCR closes M9 harness audit gap #707 by giving clients a single
   wire-level boolean for snapshot vs. live-tail semantics, independent of the
   open `source` enum and the free-form `limitations[]` registry.
 - The additive `reason`, `terminal_state`, and `ack_timeout` optional fields
   on `TurnInterruptResult` are governed by accepted
-  [UPCR-2026-008](../docs/OCTOS_UI_PROTOCOL_CHANGE_REQUEST_UPCR_2026_008_TURN_INTERRUPT_TYPED_FIELDS.md).
+  [UPCR-2026-008](https://github.com/octos-org/octos/blob/release/v2/docs/OCTOS_UI_PROTOCOL_CHANGE_REQUEST_UPCR_2026_008_TURN_INTERRUPT_TYPED_FIELDS.md).
   That UPCR closes M9 protocol-as-contract audit issue #721 by codifying the
   diagnostic fields the `turn/interrupt` handler has been emitting since the
   protocol shipped. The typed contract is now equivalent to the wire shape;
   the canonical minimal `{ "interrupted": <bool> }` response is preserved.
 - The additive `capabilities` field on `SessionOpened` (carrying the
   negotiated `UiProtocolCapabilities` payload) is governed by accepted
-  [UPCR-2026-007](../docs/OCTOS_UI_PROTOCOL_CHANGE_REQUEST_UPCR_2026_007_SESSION_OPEN_CAPABILITIES.md).
+  [UPCR-2026-007](https://github.com/octos-org/octos/blob/release/v2/docs/OCTOS_UI_PROTOCOL_CHANGE_REQUEST_UPCR_2026_007_SESSION_OPEN_CAPABILITIES.md).
   That UPCR closes M9 harness audit gap #720 by emitting the negotiated
   method/notification/feature surface in-band so clients no longer have
   to read the spec doc to know which `X-Octos-Ui-Features` tokens the
@@ -348,18 +348,18 @@ Current M9 sandbox-parity decision:
 - The additive `session/hydrate` command (returning the authoritative
   chat-state projection: messages, threads, turns, pending approvals) is
   governed by accepted
-  [UPCR-2026-009](../docs/OCTOS_UI_PROTOCOL_CHANGE_REQUEST_UPCR_2026_009_SESSION_HYDRATE.md),
+  [UPCR-2026-009](https://github.com/octos-org/octos/blob/release/v2/docs/OCTOS_UI_PROTOCOL_CHANGE_REQUEST_UPCR_2026_009_SESSION_HYDRATE.md),
   gated behind the `state.session_hydrate.v1` feature flag.
 - The additive `thread/graph/get` command (lifting the in-memory
   `Session::threads()` partition onto the wire so clients no longer
   reconstruct grouping from message-ordering heuristics) is governed by
   accepted
-  [UPCR-2026-010](../docs/OCTOS_UI_PROTOCOL_CHANGE_REQUEST_UPCR_2026_010_THREAD_GRAPH_GET.md),
+  [UPCR-2026-010](https://github.com/octos-org/octos/blob/release/v2/docs/OCTOS_UI_PROTOCOL_CHANGE_REQUEST_UPCR_2026_010_THREAD_GRAPH_GET.md),
   gated behind `state.thread_graph.v1`.
 - The additive `turn/state/get` command (deterministic turn lifecycle
   introspection backed by the active-turn registry AND a durable ledger
   projection) is governed by accepted
-  [UPCR-2026-011](../docs/OCTOS_UI_PROTOCOL_CHANGE_REQUEST_UPCR_2026_011_TURN_STATE_GET.md),
+  [UPCR-2026-011](https://github.com/octos-org/octos/blob/release/v2/docs/OCTOS_UI_PROTOCOL_CHANGE_REQUEST_UPCR_2026_011_TURN_STATE_GET.md),
   gated behind `state.turn_state_get.v1`. Returns `state: "unknown"`
   rather than an error for missing turns.
 - `message/persisted` (UPCR-2026-012) and the original v1 projection
@@ -368,7 +368,7 @@ Current M9 sandbox-parity decision:
   source lifecycle notifications. See §14 for payloads, terminal semantics,
   and the remaining v2 hydration capability.
 - The additive stdio AppUI transport is governed by accepted
-  [UPCR-2026-016](../docs/OCTOS_UI_PROTOCOL_CHANGE_REQUEST_UPCR_2026_016_STDIO_TRANSPORT.md).
+  [UPCR-2026-016](https://github.com/octos-org/octos/blob/release/v2/docs/OCTOS_UI_PROTOCOL_CHANGE_REQUEST_UPCR_2026_016_STDIO_TRANSPORT.md).
   It changes only framing and process launch. Method names, params, results,
   notifications, errors, and capability semantics remain shared with the
   WebSocket transport.
@@ -376,25 +376,25 @@ Current M9 sandbox-parity decision:
   (`config/capabilities/list`, `session/status/read`, `auth/*`,
   `profile/llm/*`, `mcp/status/list`, `tool/status/list`) are governed by
   accepted
-  [UPCR-2026-017](../docs/OCTOS_UI_PROTOCOL_CHANGE_REQUEST_UPCR_2026_017_RUNTIME_PROFILE_INSPECTION.md).
+  [UPCR-2026-017](https://github.com/octos-org/octos/blob/release/v2/docs/OCTOS_UI_PROTOCOL_CHANGE_REQUEST_UPCR_2026_017_RUNTIME_PROFILE_INSPECTION.md).
   They let TUI and other non-web clients render dashboard-equivalent login,
   provider, model, MCP, tool, and runtime status from server truth.
 - The additive local solo onboarding and permission-policy inspection methods
   (`profile/local/create`, `permission/profile/list`,
   `permission/profile/set`, and the extended `session/status/read` runtime
   policy stamp) are governed by accepted
-  [UPCR-2026-018](../docs/OCTOS_UI_PROTOCOL_CHANGE_REQUEST_UPCR_2026_018_LOCAL_SOLO_ONBOARDING_AND_POLICY.md).
+  [UPCR-2026-018](https://github.com/octos-org/octos/blob/release/v2/docs/OCTOS_UI_PROTOCOL_CHANGE_REQUEST_UPCR_2026_018_LOCAL_SOLO_ONBOARDING_AND_POLICY.md).
   They let local clients create a no-OTP solo owner profile and render the
   server's effective sandbox/approval/filesystem/network policy.
 - The additive backend-owned review workflow method (`review/start`) is
   governed by
-  [UPCR-2026-019](../docs/OCTOS_UI_PROTOCOL_CHANGE_REQUEST_UPCR_2026_019_AGENT_SUPERVISION.md),
+  [UPCR-2026-019](https://github.com/octos-org/octos/blob/release/v2/docs/OCTOS_UI_PROTOCOL_CHANGE_REQUEST_UPCR_2026_019_AGENT_SUPERVISION.md),
   gated behind `review.start.v1`. It starts a product-level review workflow
   that the backend implements with native/CLI/MCP specialist agents. It is
   not a generic UI-side subagent scheduler.
 - The additive coding tool contract inspection fields on `tool/status/list`
   and `session/status/read` are governed by proposed
-  [UPCR-2026-020](../docs/OCTOS_UI_PROTOCOL_CHANGE_REQUEST_UPCR_2026_020_CODEX_TOOL_PARITY.md).
+  [UPCR-2026-020](https://github.com/octos-org/octos/blob/release/v2/docs/OCTOS_UI_PROTOCOL_CHANGE_REQUEST_UPCR_2026_020_CODEX_TOOL_PARITY.md).
   They let clients verify that the backend exposes Codex-compatible
   model-visible coding tools without letting clients invoke those tools
   directly.
@@ -412,7 +412,7 @@ Current M9 sandbox-parity decision:
   `user_question/respond` command, the `user_question/requested` notification,
   the `questions[]` / `answers[]` payloads, and the new `question_id`
   correlation id) is governed by proposed
-  [UPCR-2026-023](../docs/OCTOS_UI_PROTOCOL_CHANGE_REQUEST_UPCR_2026_023_ASK_USER_QUESTION.md),
+  [UPCR-2026-023](https://github.com/octos-org/octos/blob/release/v2/docs/OCTOS_UI_PROTOCOL_CHANGE_REQUEST_UPCR_2026_023_ASK_USER_QUESTION.md),
   gated behind the `user_question.v1` feature flag. It is the codex/Claude
   `AskUserQuestion` shape implemented as "approval + choices + free-text": the
   agent tool blocks the turn at a deterministic tool boundary (mirroring
@@ -421,11 +421,11 @@ Current M9 sandbox-parity decision:
   `user_question/respond` resumes the waiting tool. A turn interrupt cancels
   pending questions; a client lacking the capability receives the agent tool's
   structured-metadata/generic-text fallback instead of a blocking question. See
-  [docs/design/ask-user-question-2026-06-03.md](../docs/design/ask-user-question-2026-06-03.md).
+  [docs/design/ask-user-question-2026-06-03.md](https://github.com/octos-org/octos/blob/release/v2/docs/design/ask-user-question-2026-06-03.md).
 - The additive manifest-declared skill action surface
   (`skill/action/list`, `skill/action/invoke`, and the `skill.actions.v1`
   capability feature) is governed by accepted
-  [UPCR-2026-044](../docs/OCTOS_UI_PROTOCOL_CHANGE_REQUEST_UPCR_2026_044_SKILL_ACTIONS.md).
+  [UPCR-2026-044](https://github.com/octos-org/octos/blob/release/v2/docs/OCTOS_UI_PROTOCOL_CHANGE_REQUEST_UPCR_2026_044_SKILL_ACTIONS.md).
   It lets clients render and invoke skill-owned UI actions without gaining a
   generic AppUI tool-call primitive. Skill manifests own the action id, input
   schema, UI hints, bound backend tool, and any file-materialization mode.
@@ -433,27 +433,27 @@ Current M9 sandbox-parity decision:
   (`skill/action/job/list`, `skill/action/job/read`, the
   `skill/action/job/updated` notification, and the `skill.action_jobs.v1`
   capability feature) is governed by accepted
-  [UPCR-2026-045](../docs/OCTOS_UI_PROTOCOL_CHANGE_REQUEST_UPCR_2026_045_SKILL_ACTION_JOBS.md).
+  [UPCR-2026-045](https://github.com/octos-org/octos/blob/release/v2/docs/OCTOS_UI_PROTOCOL_CHANGE_REQUEST_UPCR_2026_045_SKILL_ACTION_JOBS.md).
   It lets clients observe manifest-declared background actions through generic
   projections of persisted supervised tasks. It does not introduce
   notebook-specific routes or a generic client-selected tool-call primitive.
 - The optional `client_commands` param of `session/open` (its per-open
   lifecycle, release on disconnect, and server-side name filtering) is
   governed by accepted
-  [UPCR-2026-037](../docs/OCTOS_UI_PROTOCOL_CHANGE_REQUEST_UPCR_2026_037_CLIENT_COMMANDS.md).
+  [UPCR-2026-037](https://github.com/octos-org/octos/blob/release/v2/docs/OCTOS_UI_PROTOCOL_CHANGE_REQUEST_UPCR_2026_037_CLIENT_COMMANDS.md).
   The param is ungated and the request records the contract as shipped; it
   changes no wire shape.
 - The additive `accepted_client_commands` field on `SessionOpened`, which
   echoes the `client_commands` names the server accepted, is governed by
   accepted
-  [UPCR-2026-038](../docs/OCTOS_UI_PROTOCOL_CHANGE_REQUEST_UPCR_2026_038_ACCEPTED_CLIENT_COMMANDS.md).
+  [UPCR-2026-038](https://github.com/octos-org/octos/blob/release/v2/docs/OCTOS_UI_PROTOCOL_CHANGE_REQUEST_UPCR_2026_038_ACCEPTED_CLIENT_COMMANDS.md).
   The field is ungated.
 - The additive `tool_call_id`, `tool_name` and `tool_calls` fields on
   `session/hydrate` message rows (and on `session/rollback`'s trimmed thread),
   which name a tool row's call and tool, are governed by accepted
-  [UPCR-2026-039](../docs/OCTOS_UI_PROTOCOL_CHANGE_REQUEST_UPCR_2026_039_HYDRATED_TOOL_CALL_IDENTITY.md).
+  [UPCR-2026-039](https://github.com/octos-org/octos/blob/release/v2/docs/OCTOS_UI_PROTOCOL_CHANGE_REQUEST_UPCR_2026_039_HYDRATED_TOOL_CALL_IDENTITY.md).
 - `UPCR-2026-086` — hydrated tool-result outcome (`is_error`), accepted, see
-  [UPCR-2026-086](../docs/OCTOS_UI_PROTOCOL_CHANGE_REQUEST_UPCR_2026_086_HYDRATED_TOOL_RESULT_OUTCOME.md).
+  [UPCR-2026-086](https://github.com/octos-org/octos/blob/release/v2/docs/OCTOS_UI_PROTOCOL_CHANGE_REQUEST_UPCR_2026_086_HYDRATED_TOOL_RESULT_OUTCOME.md).
   The fields are ungated.
 
 ## 5. Identity Model
@@ -683,7 +683,7 @@ Private IM notifications are available on authenticated interactive WebSockets.
 
 An approval opened from a notification carries `notification_event_id` on
 `approval/respond`. The server checks its deadline while deciding the pending
-approval. See the [subscription and delivery contract](../docs/OCTOS_UI_PROTOCOL_CHANGE_REQUEST_UPCR_2026_R541523F1_NOTIFICATION_SUBSCRIPTIONS.md).
+approval. See the [subscription and delivery contract](https://github.com/octos-org/octos/blob/release/v2/docs/OCTOS_UI_PROTOCOL_CHANGE_REQUEST_UPCR_2026_R541523F1_NOTIFICATION_SUBSCRIPTIONS.md).
 
 Workspace group binding management uses an owned workspace `session_ref` on
 the same authenticated interactive WebSocket. `im/group_binding/list` returns
@@ -693,7 +693,7 @@ as `/octos-pair <challenge>` while mentioning the selected bot in the group.
 `im/group_binding/set` accepts exactly one of `pairing_id` and `binding_id`,
 the complete member roster and the expected collection revision.
 `im/group_binding/revoke` also compares that revision. All three mutations
-take an idempotency key. See the [group binding UPCR](../docs/OCTOS_UI_PROTOCOL_CHANGE_REQUEST_UPCR_2026_R2CD7A8C6_GROUP_WORKSPACE_BINDINGS.md).
+take an idempotency key. See the [group binding UPCR](https://github.com/octos-org/octos/blob/release/v2/docs/OCTOS_UI_PROTOCOL_CHANGE_REQUEST_UPCR_2026_R2CD7A8C6_GROUP_WORKSPACE_BINDINGS.md).
 
 M12 Phase-D auxiliary REST→WS surface (all gated `auxiliary.rest_to_ws.v1`):
 
@@ -706,12 +706,12 @@ M12 Phase-D auxiliary REST→WS surface (all gated `auxiliary.rest_to_ws.v1`):
   original when Core can coordinate its writers. An identical save returns
   its durable receipt across reconnects and permission changes. Clients that also
   negotiate `session.delivered_text.html.v1` can open and save HTML source with
-  the same conditions ([HTML extension](../docs/OCTOS_UI_PROTOCOL_CHANGE_REQUEST_UPCR_2026_R7A4DF6A5_DELIVERED_HTML_SOURCE.md)). See the
-  [edit contract](../docs/OCTOS_UI_PROTOCOL_CHANGE_REQUEST_UPCR_2026_R36BA863C_DELIVERED_TEXT_EDIT.md).
+  the same conditions ([HTML extension](https://github.com/octos-org/octos/blob/release/v2/docs/OCTOS_UI_PROTOCOL_CHANGE_REQUEST_UPCR_2026_R7A4DF6A5_DELIVERED_HTML_SOURCE.md)). See the
+  [edit contract](https://github.com/octos-org/octos/blob/release/v2/docs/OCTOS_UI_PROTOCOL_CHANGE_REQUEST_UPCR_2026_R36BA863C_DELIVERED_TEXT_EDIT.md).
 - `session/pending/list` and the `session/pending/updated` notification (gate
   `session.pending.v1`): one cross-session inbox of pending approvals,
   questions, failed turns and delivered files. See the
-  [inbox UPCR](../docs/OCTOS_UI_PROTOCOL_CHANGE_REQUEST_UPCR_2026_R4F86D414_SESSION_PENDING_INBOX.md).
+  [inbox UPCR](https://github.com/octos-org/octos/blob/release/v2/docs/OCTOS_UI_PROTOCOL_CHANGE_REQUEST_UPCR_2026_R4F86D414_SESSION_PENDING_INBOX.md).
 - `session/turn_commit/prepare`, `session/turn_commit/apply` (gate `session.turn_commit.v1`, UPCR-2026-RF89F478A)
 - `session/files/read` (gate `session.files.read.v1`, accepted `UPCR-2026-057`)
 - `workspace/list`, `workspace/register`, `workspace/get`, `session/create` (gate `workspace.session_refs.v1`, accepted `UPCR-2026-060`)
@@ -981,7 +981,7 @@ Runtime, auth, profile, and onboarding inspection (server-handled
   connected"; idempotent; `peer/tools/register` restores the route; refused
   to external clients)
 - `server/instance.get` (shared local server identity; returns no credential;
-  see [workspace teams ADR](../docs/adr/automatic-workspace-peer-teams.md)).
+  see [workspace teams ADR](https://github.com/octos-org/octos/blob/release/v2/docs/adr/automatic-workspace-peer-teams.md)).
 - `peer/team/list`, `peer/team/leader/set`, `peer/team/message` (automatic
   workspace teams; capability `peer.workspace_team.v1`; contract below).
 - `peer/gather` (#1801 v2 blackboard read: per staged peer its brief + the
@@ -994,7 +994,7 @@ Runtime, auth, profile, and onboarding inspection (server-handled
   `profile/skills/install`, `profile/skills/remove` (server-handled skills
   management). Installed list rows may include a package-local plain-text
   `description` (up to 1,024 UTF-8 bytes), omitted when unavailable.
-  See [UPCR-2026-R54FDFF12](../docs/OCTOS_UI_PROTOCOL_CHANGE_REQUEST_UPCR_2026_R54FDFF12_INSTALLED_SKILL_DESCRIPTION.md)
+  See [UPCR-2026-R54FDFF12](https://github.com/octos-org/octos/blob/release/v2/docs/OCTOS_UI_PROTOCOL_CHANGE_REQUEST_UPCR_2026_R54FDFF12_INSTALLED_SKILL_DESCRIPTION.md)
   for source precedence, account/version binding, and compatibility.
 - `profile/skills/install_reviewed` (gate `profile.skills.reviewed_install.v1`,
   accepted `UPCR-2026-R48CB467B`; strict opt-in review-bound install: params
@@ -1294,7 +1294,7 @@ Background activity — the human sink (#2019, gate `event.background_activity.v
 
 ### Durable background runs
 
-[UPCR-2026-R94F8B0DC](../docs/OCTOS_UI_PROTOCOL_CHANGE_REQUEST_UPCR_2026_R94F8B0DC_DURABLE_BACKGROUND_RUNS.md) defines `task/run/list`, `task/run/read`, and `task/run/resume`. Authenticated WebSocket clients explicitly negotiate both `workspace.session_refs.v1` and `task.background_runs.v1`. A run is addressed by its original `session_ref` and independent `run_id`; each supervised attempt has a separate task ID. A resume request commits its expected revision and caller-scoped request ID with the attempt reservation. A replay returns the original acceptance snapshot.
+[UPCR-2026-R94F8B0DC](https://github.com/octos-org/octos/blob/release/v2/docs/OCTOS_UI_PROTOCOL_CHANGE_REQUEST_UPCR_2026_R94F8B0DC_DURABLE_BACKGROUND_RUNS.md) defines `task/run/list`, `task/run/read`, and `task/run/resume`. Authenticated WebSocket clients explicitly negotiate both `workspace.session_refs.v1` and `task.background_runs.v1`. A run is addressed by its original `session_ref` and independent `run_id`; each supervised attempt has a separate task ID. A resume request commits its expected revision and caller-scoped request ID with the attempt reservation. A replay returns the original acceptance snapshot.
 
 A trusted single-invocation background skill action opts in with `checkpoint_version` in its manifest. Its existing `skill/action/invoke` response includes the initial snapshot in `run`. Core passes the validated action `arguments`, `run_id`, and the private `checkpoint` (initially null) to the bound tool. A tool can return `{"state":"recoverable","checkpoint":…}` or `{"state":"succeeded","outputs":[…]}`. Each output supplies a stable `logical_output_key`, workspace `source`, and `display_name`. Stored copies use the session-authorized download route.
 
@@ -1448,7 +1448,7 @@ Send `{profile_id, scope, query, limit?, cursor?}`. Use
 `{work_mode:"code", cwd}` for a cwd-scoped Code store or `{work_mode:"chat"}`
 for the profile's Chat catalog. The trimmed literal query accepts 1–256 UTF-8
 bytes and matches case-insensitively. The limit defaults to 25 and clamps to 1–50.
-See the [request and result example](../docs/OCTOS_UI_PROTOCOL_CHANGE_REQUEST_UPCR_2026_R0181EB25_SCOPED_SESSION_TEXT_SEARCH.md).
+See the [request and result example](https://github.com/octos-org/octos/blob/release/v2/docs/OCTOS_UI_PROTOCOL_CHANGE_REQUEST_UPCR_2026_R0181EB25_SCOPED_SESSION_TEXT_SEARCH.md).
 
 The first page fixes the candidate order by descending catalog update time,
 then ascending full session ID. Later additions are outside this search.
@@ -1613,7 +1613,7 @@ Purpose:
 - with `state = "unknown"`, return `running = false` when the server is certain
   it is not executing the turn (no registry entry, no ledger record, no
   admission in flight), so a client can stop holding for a turn lost across a
-  restart ([UPCR-2026-031](../docs/OCTOS_UI_PROTOCOL_CHANGE_REQUEST_UPCR_2026_031_TURN_STATE_NOT_RUNNING.md))
+  restart ([UPCR-2026-031](https://github.com/octos-org/octos/blob/release/v2/docs/OCTOS_UI_PROTOCOL_CHANGE_REQUEST_UPCR_2026_031_TURN_STATE_NOT_RUNNING.md))
 
 Gate:
 
@@ -1793,7 +1793,7 @@ profile. Get optionally accepts a `session_ref` for that profile. Set replaces
 both nullable limits using the revision returned by get. A version conflict
 includes the confirmed settings in `error.data.current`. Amounts use integer
 millionths of USD at the deployment's configured model prices.
-See the [spend limits contract](../docs/OCTOS_UI_PROTOCOL_CHANGE_REQUEST_UPCR_2026_R196BC347_PROVIDER_SPEND_LIMITS.md) for the request and balance fields.
+See the [spend limits contract](https://github.com/octos-org/octos/blob/release/v2/docs/OCTOS_UI_PROTOCOL_CHANGE_REQUEST_UPCR_2026_R196BC347_PROVIDER_SPEND_LIMITS.md) for the request and balance fields.
 
 ### `approval/respond`
 
@@ -1820,7 +1820,7 @@ A `spend` approval accepts one explicit decision from the profile owner or an
 authorized administrator. Omit `approval_scope` or use the request scope.
 A successful reply with `runtime_resumed: false` confirms the stored decision.
 Provider admission rechecks the terms before spending. See
-[UPCR-2026-R196BC347](../docs/OCTOS_UI_PROTOCOL_CHANGE_REQUEST_UPCR_2026_R196BC347_PROVIDER_SPEND_LIMITS.md).
+[UPCR-2026-R196BC347](https://github.com/octos-org/octos/blob/release/v2/docs/OCTOS_UI_PROTOCOL_CHANGE_REQUEST_UPCR_2026_R196BC347_PROVIDER_SPEND_LIMITS.md).
 
 ### `user_question/respond`
 
@@ -1890,7 +1890,7 @@ the full struct):
   the same task). Today's `runtime_projection` source always reports
   `false`.
 - `is_snapshot_projection: bool` — required, governed by accepted
-  [UPCR-2026-006](../docs/OCTOS_UI_PROTOCOL_CHANGE_REQUEST_UPCR_2026_006_TASK_OUTPUT_SNAPSHOT_PROJECTION.md).
+  [UPCR-2026-006](https://github.com/octos-org/octos/blob/release/v2/docs/OCTOS_UI_PROTOCOL_CHANGE_REQUEST_UPCR_2026_006_TASK_OUTPUT_SNAPSHOT_PROJECTION.md).
   When `true`, the response was projected from a point-in-time snapshot of
   the task ledger; `cursor` / `next_cursor` are advisory across reads
   because a fresh `task/output/read` may project a different snapshot.
@@ -2203,7 +2203,7 @@ Clients must use that method list to enable or disable slash commands.
   and `semantic_head_kind`. These are opaque, display-only diagnostics owned
   by the backend; clients must not put them into model prompts or use them to
   choose compaction boundaries. Missing fields do not establish a cache hit
-  or miss. See [UPCR-2026-029](../docs/OCTOS_UI_PROTOCOL_CHANGE_REQUEST_UPCR_2026_029_SEMANTIC_CONTEXT_CACHE_DIAGNOSTICS.md).
+  or miss. See [UPCR-2026-029](https://github.com/octos-org/octos/blob/release/v2/docs/OCTOS_UI_PROTOCOL_CHANGE_REQUEST_UPCR_2026_029_SEMANTIC_CONTEXT_CACHE_DIAGNOSTICS.md).
 - `session/open`, `session/hydrate`, legacy REST-bridge
   `session/status.get`, and `turn/state/get` also include `context` and
   `context_state` when `context.lifecycle.v1` is available.
@@ -2531,7 +2531,7 @@ client may approve once, deny, or approve with `approval_scope = "chat_connector
 to remember that exact tool for the current grant. Revoking the grant, disabling
 or deleting the connector, and changing its transport invalidate prior authority.
 Attempts to answer with a broader scope fail. For queued or in-flight calls,
-see [the Chat connector consent contract](../docs/OCTOS_UI_PROTOCOL_CHANGE_REQUEST_UPCR_2026_R0B2F353C_CHAT_CONNECTOR_CONSENT.md).
+see [the Chat connector consent contract](https://github.com/octos-org/octos/blob/release/v2/docs/OCTOS_UI_PROTOCOL_CHANGE_REQUEST_UPCR_2026_R0B2F353C_CHAT_CONNECTOR_CONSENT.md).
 
 `mcp/oauth/*` (UPCR-2026-062, gate `mcp.oauth.v1`, PR2):
 
@@ -2776,7 +2776,7 @@ JSON result shapes specified below directly.
 - Both sample modes use the owned-workspace isolation and read-only default.
   `session/delete` removes the sample workspace and record after any running
   turn ends. The next prepare allocates a new session. See
-  [the change request](../docs/OCTOS_UI_PROTOCOL_CHANGE_REQUEST_UPCR_2026_REF2A0107_MANAGED_SAMPLE_WORKSPACES.md).
+  [the change request](https://github.com/octos-org/octos/blob/release/v2/docs/OCTOS_UI_PROTOCOL_CHANGE_REQUEST_UPCR_2026_REF2A0107_MANAGED_SAMPLE_WORKSPACES.md).
 
 #### Workspace and SessionRef catalog (UPCR-2026-060)
 
@@ -2883,7 +2883,7 @@ JSON result shapes specified below directly.
 
 An authenticated client explicitly requests `session.turn_commit.v1`. For a writable, idle Code session with a local repository, `session/turn_commit/prepare` takes `{ session_id, turn_id }` and returns `{ session_id, turn_id, review_id, branch, head, files: [{ path, patch }], suggested_message }`, or the existing receipt. Only complete tool-writer images from the completed turn can authorize a file. The review covers at most 100 paths and 256 KiB of complete UTF-8 patches.
 
-After the user has seen the patch, branch and editable message, `session/turn_commit/apply` takes `{ session_id, turn_id, review_id, message, new_branch }`. Pass null for the current branch or an unused name to create a local branch without changing the checkout. The receipt contains `{ session_id, turn_id, review_id, branch, commit }`. Retry the identical request after disconnect. Scope, exact file-state comparisons, error kinds and publication recovery are specified in [UPCR-2026-RF89F478A](../docs/OCTOS_UI_PROTOCOL_CHANGE_REQUEST_UPCR_2026_RF89F478A_CODE_TURN_LOCAL_COMMIT.md).
+After the user has seen the patch, branch and editable message, `session/turn_commit/apply` takes `{ session_id, turn_id, review_id, message, new_branch }`. Pass null for the current branch or an unused name to create a local branch without changing the checkout. The receipt contains `{ session_id, turn_id, review_id, branch, commit }`. Retry the identical request after disconnect. Scope, exact file-state comparisons, error kinds and publication recovery are specified in [UPCR-2026-RF89F478A](https://github.com/octos-org/octos/blob/release/v2/docs/OCTOS_UI_PROTOCOL_CHANGE_REQUEST_UPCR_2026_RF89F478A_CODE_TURN_LOCAL_COMMIT.md).
 
 #### `session/files/read`
 
@@ -2910,7 +2910,7 @@ Chat edits require authority over the profile. Existing files with
 uncoordinated writers are read-only. UTF-8 content is limited to 64 KiB.
 On `data.kind: instruction_revision_conflict`, read the current revision
 before retrying. Cleared sources contribute no text to the next turn. See
-[UPCR-2026-R8B7DC5D5](../docs/OCTOS_UI_PROTOCOL_CHANGE_REQUEST_UPCR_2026_R8B7DC5D5_SESSION_INSTRUCTION_SOURCES.md).
+[UPCR-2026-R8B7DC5D5](https://github.com/octos-org/octos/blob/release/v2/docs/OCTOS_UI_PROTOCOL_CHANGE_REQUEST_UPCR_2026_R8B7DC5D5_SESSION_INSTRUCTION_SOURCES.md).
 
 #### `session/execution_environment/read`
 
@@ -3255,7 +3255,7 @@ reopen raw sessions before using their memory.
 
 #### `memory/request`
 
-Change record: [UPCR-2026-052](../docs/OCTOS_UI_PROTOCOL_CHANGE_REQUEST_UPCR_2026_052_APP_MEMORY_ACCESS.md).
+Change record: [UPCR-2026-052](https://github.com/octos-org/octos/blob/release/v2/docs/OCTOS_UI_PROTOCOL_CHANGE_REQUEST_UPCR_2026_052_APP_MEMORY_ACCESS.md).
 
 - Gate: `auxiliary.rest_to_ws.v1`. Requires authenticated `/api/my/*`
   profile resolution, exactly as `memory/ingest`. Session-ingress and
@@ -3275,7 +3275,7 @@ Change record: [UPCR-2026-052](../docs/OCTOS_UI_PROTOCOL_CHANGE_REQUEST_UPCR_202
   refresh_enabled }`. Acceptance means durable admission, NOT that memory has
   changed. `refresh_enabled` reports configuration, not worker health or a
   completion deadline. With refresh disabled, the request remains staged.
-- Failed requests ([UPCR-2026-RDC3DC04D](../docs/OCTOS_UI_PROTOCOL_CHANGE_REQUEST_UPCR_2026_RDC3DC04D_MEMORY_REQUEST_FAILED.md)):
+- Failed requests ([UPCR-2026-RDC3DC04D](https://github.com/octos-org/octos/blob/release/v2/docs/OCTOS_UI_PROTOCOL_CHANGE_REQUEST_UPCR_2026_RDC3DC04D_MEMORY_REQUEST_FAILED.md)):
   consolidation retries a request whose merge failed after 5 minutes, then
   after 10 more. After the third failed merge (`STUCK_ASK_THRESHOLD`) it parks
   the request in `staging/failed/` and stops retrying. The request is kept, never
@@ -3336,7 +3336,7 @@ Change record: [UPCR-2026-052](../docs/OCTOS_UI_PROTOCOL_CHANGE_REQUEST_UPCR_202
 
 #### `memory/records`, `memory/record_sources` and `memory/record_delete`
 
-[UPCR-2026-RB971189D](../docs/OCTOS_UI_PROTOCOL_CHANGE_REQUEST_UPCR_2026_RB971189D_RECALL_RECORD_MANAGEMENT.md).
+[UPCR-2026-RB971189D](https://github.com/octos-org/octos/blob/release/v2/docs/OCTOS_UI_PROTOCOL_CHANGE_REQUEST_UPCR_2026_RB971189D_RECALL_RECORD_MANAGEMENT.md).
 Negotiate each method in `supported_methods` under `auxiliary.rest_to_ws.v1`.
 All three use the authenticated profile or the authorized explicit `session_id`
 under `memory.session_scope.v1`, with the same scope and runtime resolution
@@ -3371,7 +3371,7 @@ and MEMORY.md keep their own lifecycle.
 
 #### `memory/entries`
 
-Change record: [UPCR-2026-RD1002E7E](../docs/OCTOS_UI_PROTOCOL_CHANGE_REQUEST_UPCR_2026_RD1002E7E_MEMORY_ENTRY_EDIT_DELETE.md).
+Change record: [UPCR-2026-RD1002E7E](https://github.com/octos-org/octos/blob/release/v2/docs/OCTOS_UI_PROTOCOL_CHANGE_REQUEST_UPCR_2026_RD1002E7E_MEMORY_ENTRY_EDIT_DELETE.md).
 
 - Gate and authentication: same as `memory/request` (`auxiliary.rest_to_ws.v1`;
   optional `session_id` under `memory.session_scope.v1`; refused for
@@ -3390,7 +3390,7 @@ Change record: [UPCR-2026-RD1002E7E](../docs/OCTOS_UI_PROTOCOL_CHANGE_REQUEST_UP
 
 #### `memory/edit`
 
-Change record: [UPCR-2026-RD1002E7E](../docs/OCTOS_UI_PROTOCOL_CHANGE_REQUEST_UPCR_2026_RD1002E7E_MEMORY_ENTRY_EDIT_DELETE.md).
+Change record: [UPCR-2026-RD1002E7E](https://github.com/octos-org/octos/blob/release/v2/docs/OCTOS_UI_PROTOCOL_CHANGE_REQUEST_UPCR_2026_RD1002E7E_MEMORY_ENTRY_EDIT_DELETE.md).
 
 - Gate and authentication: same as `memory/entries`.
 - Params: `MemoryEditParams` — `{ session_id?, entry_id, version, content }`.
@@ -3428,7 +3428,7 @@ Change record: [UPCR-2026-RD1002E7E](../docs/OCTOS_UI_PROTOCOL_CHANGE_REQUEST_UP
 
 #### `memory/delete`
 
-Change record: [UPCR-2026-RD1002E7E](../docs/OCTOS_UI_PROTOCOL_CHANGE_REQUEST_UPCR_2026_RD1002E7E_MEMORY_ENTRY_EDIT_DELETE.md).
+Change record: [UPCR-2026-RD1002E7E](https://github.com/octos-org/octos/blob/release/v2/docs/OCTOS_UI_PROTOCOL_CHANGE_REQUEST_UPCR_2026_RD1002E7E_MEMORY_ENTRY_EDIT_DELETE.md).
 
 - Gate and authentication: same as `memory/entries`.
 - Params: `MemoryDeleteParams` — `{ session_id?, entry_id, version }` with
@@ -3473,8 +3473,8 @@ Change record: [UPCR-2026-RD1002E7E](../docs/OCTOS_UI_PROTOCOL_CHANGE_REQUEST_UP
 - New expressions are stored and returned with weekday names (or `*` for all days). Existing persisted numeric expressions retain their historical cron-crate semantics (1 = Sunday, 7 = Saturday); list/create/toggle rows project those stored values to names without rewriting storage. Thus an old `1-5` is displayed as `SUN,MON,TUE,WED,THU`, and copying it into a new create preserves the old execution days. Clients should display/copy the returned expression, not reinterpret numbers from an older cached row; use names when targeting older servers. Legacy display is rebuilt from parsed fields, including lists/ranges with internal spaces; explicit year restrictions remain visible, but the six-field create contract is unchanged. CLI/tool input retains field-internal list/range/step whitespace and optional years; OUP checks the original six whitespace tokens before normalization and does not accept those extended forms.
 - `cron/delete` accepts `{session_id,job_id}` and is idempotent after successful scope resolution. A missing job in that profile returns `{deleted: true}`; a present job whose persistence fails is an error, not a success.
 - Effective profile is shared by create/delete/list/toggle. A tenant host wins and rejects a mismatched session prefix; a user remains confined to its own profile; an admin token with a profile-prefixed session uses that registered profile (`profile_not_found` if unknown), while an unprefixed session retains the admin default. Scoped list/toggle omit `session_id` to preserve legacy behavior. Stored schedules are not rewritten; unrepresentable timing is isolated as described below.
-- A session-scoped `cron/list` advertises workspace folder watches with `folder_trigger_supported: true`. On those sessions, `cron/create` accepts `{kind:"Folder", path:"inbox"}` for a fixed-prompt agent task. Folder rows use `next_run: null`. Details and limits are in [UPCR-2026-RF8FB89F1](../docs/OCTOS_UI_PROTOCOL_CHANGE_REQUEST_UPCR_2026_RF8FB89F1_CRON_FOLDER_ARRIVALS.md).
-- `At.at_ms` must be a representable UTC instant before 2100-01-01T00:00:00Z; unrepresentable values (including `i64::MIN`) return 400 before persistence. Representable past instants remain accepted. At runtime, an unrepresentable stored `At.at_ms` or `next_run_at_ms` disables only that job with `next_run: null`, `last_status: "error"`, and an explanatory `last_error`; healthy jobs continue. The schedule remains for repair and explicit re-enable. Quarantine is persisted; a failed write is warned and the job stays disabled in memory until startup retries. Listing an inactive store does not rewrite it and renders an invalid deadline as `next_in: "invalid timestamp"`. See [UPCR-058](../docs/OCTOS_UI_PROTOCOL_CHANGE_REQUEST_UPCR_2026_058_CRON_CREATE_DELETE.md).
+- A session-scoped `cron/list` advertises workspace folder watches with `folder_trigger_supported: true`. On those sessions, `cron/create` accepts `{kind:"Folder", path:"inbox"}` for a fixed-prompt agent task. Folder rows use `next_run: null`. Details and limits are in [UPCR-2026-RF8FB89F1](https://github.com/octos-org/octos/blob/release/v2/docs/OCTOS_UI_PROTOCOL_CHANGE_REQUEST_UPCR_2026_RF8FB89F1_CRON_FOLDER_ARRIVALS.md).
+- `At.at_ms` must be a representable UTC instant before 2100-01-01T00:00:00Z; unrepresentable values (including `i64::MIN`) return 400 before persistence. Representable past instants remain accepted. At runtime, an unrepresentable stored `At.at_ms` or `next_run_at_ms` disables only that job with `next_run: null`, `last_status: "error"`, and an explanatory `last_error`; healthy jobs continue. The schedule remains for repair and explicit re-enable. Quarantine is persisted; a failed write is warned and the job stays disabled in memory until startup retries. Listing an inactive store does not rewrite it and renders an invalid deadline as `next_in: "invalid timestamp"`. See [UPCR-058](https://github.com/octos-org/octos/blob/release/v2/docs/OCTOS_UI_PROTOCOL_CHANGE_REQUEST_UPCR_2026_058_CRON_CREATE_DELETE.md).
 - Acknowledged delivery remains unchanged: queue acceptance is the commit point. Delivery refusal retains `last_error` and disables after five 15-minute retries; startup catch-up is one late occurrence, not a replay of every missed interval.
 
 #### `cron/update` (UPCR-2026-RDEDF83D1)
@@ -3482,7 +3482,7 @@ Change record: [UPCR-2026-RD1002E7E](../docs/OCTOS_UI_PROTOCOL_CHANGE_REQUEST_UP
 - Gate: `cron.management.v1` and advertised `cron/update`, with the same authenticated profile scope and gateway-owner exclusion as `cron/create`.
 - Accepts `{session_id,job_id,expected_revision,patch}` and returns `{job}`. A stale revision conflicts without changing the job. The patch accepts replacement `schedule`, `message`, `timezone`, `starts_at_ms`, or `ends_at_ms`. Omitted values are preserved, and null clears a timezone or bound. The short list prompt is a preview.
 - Timer rows include opaque `revision` and nullable UTC `starts_at_ms` (inclusive) and `ends_at_ms` (exclusive). A client that negotiates the feature may set the bounds on create. Timer configuration writers advance the revision. A disabled job remains disabled when edited. A change to timing recomputes the next eligible fire. A prompt-only change preserves the existing deadline and any delivery retry.
-- Weekdays and monthly recurrence use the existing six-field calendar syntax. The following [UPCR](../docs/OCTOS_UI_PROTOCOL_CHANGE_REQUEST_UPCR_2026_RDEDF83D1_CRON_MANAGEMENT_AND_RUN_HISTORY.md) describes the companion run management methods.
+- Weekdays and monthly recurrence use the existing six-field calendar syntax. The following [UPCR](https://github.com/octos-org/octos/blob/release/v2/docs/OCTOS_UI_PROTOCOL_CHANGE_REQUEST_UPCR_2026_RDEDF83D1_CRON_MANAGEMENT_AND_RUN_HISTORY.md) describes the companion run management methods.
 
 #### `cron/run_now` and `cron/runs` (UPCR-2026-RDEDF83D1)
 
@@ -3493,7 +3493,7 @@ Change record: [UPCR-2026-RD1002E7E](../docs/OCTOS_UI_PROTOCOL_CHANGE_REQUEST_UP
 - A run advances from `queued` to `running` only as a specific turn is admitted. The terminal status, error and artifacts come from that turn. Cost is absent when Core cannot identify it exactly. A direct reminder has zero model cost, and its outcome is unknown without a delivery confirmation.
 - Scheduled delivery failures retry with the same occurrence identity; failure after admission does not replay the turn. Three consecutive failed scheduled turns pause recurrence. Interruption, manual outcomes and notification delivery are independent.
 
-#### Event triggers ([UPCR-2026-R42D607C9](../docs/OCTOS_UI_PROTOCOL_CHANGE_REQUEST_UPCR_2026_R42D607C9_EVENT_AUTOMATION.md))
+#### Event triggers ([UPCR-2026-R42D607C9](https://github.com/octos-org/octos/blob/release/v2/docs/OCTOS_UI_PROTOCOL_CHANGE_REQUEST_UPCR_2026_R42D607C9_EVENT_AUTOMATION.md))
 
 - `cron/list` reports `webhook_trigger_supported` for an eligible Serve session. `cron/create` accepts `Webhook` with a server key alias. POST admission uses the exact path returned in the job schedule.
 - `email_trigger_supported` advertises an `Email` trigger with a dedicated server-side account alias and one selected IMAP folder. Sending from its run requires one explicit approval per call.
@@ -3841,7 +3841,7 @@ A text turn whose provider exhausted its rate-limit retry budget uses the
 `rate_limited` error code (UPCR-2026-RC31B5B37).
 
 The additive optional fields from
-[UPCR-2026-030](../docs/OCTOS_UI_PROTOCOL_CHANGE_REQUEST_UPCR_2026_030_INCOMPLETE_TURN_RESULTS.md)
+[UPCR-2026-030](https://github.com/octos-org/octos/blob/release/v2/docs/OCTOS_UI_PROTOCOL_CHANGE_REQUEST_UPCR_2026_030_INCOMPLETE_TURN_RESULTS.md)
 preserve evidence for failed turns:
 
 - `token_usage`: exact measured usage for this turn, using `EnvelopeTokenUsage`
@@ -3877,7 +3877,7 @@ Required fields: `session_id`, `task_id`, `seq`, `message_id`, `source`,
 `thread_id`, `tool_call_id`, `response_to_client_message_id`, `media`.
 
 Full field set and semantics are documented by
-[UPCR-2026-022](../docs/OCTOS_UI_PROTOCOL_CHANGE_REQUEST_UPCR_2026_022_WIRE_CONTRACTS_BACKFILL.md).
+[UPCR-2026-022](https://github.com/octos-org/octos/blob/release/v2/docs/OCTOS_UI_PROTOCOL_CHANGE_REQUEST_UPCR_2026_022_WIRE_CONTRACTS_BACKFILL.md).
 
 ### `approval/auto_resolved`
 
@@ -3887,7 +3887,7 @@ a previously recorded scope policy entry, instead of surfacing a fresh
 
 Required fields: `session_id`, `approval_id`, `turn_id`, `tool_name`,
 `scope`, `scope_match`, `decision`. Full field set documented by
-[UPCR-2026-022](../docs/OCTOS_UI_PROTOCOL_CHANGE_REQUEST_UPCR_2026_022_WIRE_CONTRACTS_BACKFILL.md).
+[UPCR-2026-022](https://github.com/octos-org/octos/blob/release/v2/docs/OCTOS_UI_PROTOCOL_CHANGE_REQUEST_UPCR_2026_022_WIRE_CONTRACTS_BACKFILL.md).
 
 ### `approval/decided`
 
@@ -3900,7 +3900,7 @@ intentionally omitted for compliance / PII reasons.
 Required fields: `session_id`, `approval_id`, `turn_id`, `decision`,
 `decided_at`, `decided_by`, `auto_resolved`. Optional fields: `scope`,
 `policy_id`, `client_note`. Full field set documented by
-[UPCR-2026-022](../docs/OCTOS_UI_PROTOCOL_CHANGE_REQUEST_UPCR_2026_022_WIRE_CONTRACTS_BACKFILL.md).
+[UPCR-2026-022](https://github.com/octos-org/octos/blob/release/v2/docs/OCTOS_UI_PROTOCOL_CHANGE_REQUEST_UPCR_2026_022_WIRE_CONTRACTS_BACKFILL.md).
 
 ### `approval/cancelled`
 
@@ -3912,7 +3912,7 @@ new entries as future drains land (e.g. `session_closed`). Initial values:
 
 Required fields: `session_id`, `approval_id`, `turn_id`, `reason`. Full
 field set documented by
-[UPCR-2026-022](../docs/OCTOS_UI_PROTOCOL_CHANGE_REQUEST_UPCR_2026_022_WIRE_CONTRACTS_BACKFILL.md).
+[UPCR-2026-022](https://github.com/octos-org/octos/blob/release/v2/docs/OCTOS_UI_PROTOCOL_CHANGE_REQUEST_UPCR_2026_022_WIRE_CONTRACTS_BACKFILL.md).
 
 ### `progress/updated`
 
@@ -3925,7 +3925,7 @@ Required fields: `session_id`, `metadata`. Optional field: `turn_id`. The
 `metadata.kind` field is an open registry; initial values include `status`,
 `retry_backoff`, `file_mutation`, and `token_cost_update`. Full field set,
 typed sub-objects, and forward-compat `extra` map documented by
-[UPCR-2026-022](../docs/OCTOS_UI_PROTOCOL_CHANGE_REQUEST_UPCR_2026_022_WIRE_CONTRACTS_BACKFILL.md).
+[UPCR-2026-022](https://github.com/octos-org/octos/blob/release/v2/docs/OCTOS_UI_PROTOCOL_CHANGE_REQUEST_UPCR_2026_022_WIRE_CONTRACTS_BACKFILL.md).
 
 `progress/updated` is a durable ledger event. Each frame is committed to
 the per-session append-only ledger before the wire frame is enqueued, so
@@ -3949,7 +3949,7 @@ Capability gate: `context.lifecycle.v1`.
 Required fields: `session_id`, `context_state`, `compaction`. Full field
 set, `UiContextState` shape, and `UiContextCompactionRecord` shape
 documented by
-[UPCR-2026-022](../docs/OCTOS_UI_PROTOCOL_CHANGE_REQUEST_UPCR_2026_022_WIRE_CONTRACTS_BACKFILL.md).
+[UPCR-2026-022](https://github.com/octos-org/octos/blob/release/v2/docs/OCTOS_UI_PROTOCOL_CHANGE_REQUEST_UPCR_2026_022_WIRE_CONTRACTS_BACKFILL.md).
 
 ### `context/compaction_started`
 
@@ -3969,7 +3969,7 @@ Capability gate: `context.lifecycle.v1`.
 
 Required fields: `session_id`, `context_state`, `trigger`,
 `threshold_tokens`. Documented by
-[UPCR-2026-026](../docs/OCTOS_UI_PROTOCOL_CHANGE_REQUEST_UPCR_2026_026_COMPACTION_STARTED.md).
+[UPCR-2026-026](https://github.com/octos-org/octos/blob/release/v2/docs/OCTOS_UI_PROTOCOL_CHANGE_REQUEST_UPCR_2026_026_COMPACTION_STARTED.md).
 
 ### `context/state_reported`
 
@@ -4009,7 +4009,7 @@ Capability gate: `context.lifecycle.v1`.
 
 Required fields: `session_id`, `context_state`, `normalization`. Full field
 set and the `UiContextNormalizationReport` shape documented by
-[UPCR-2026-022](../docs/OCTOS_UI_PROTOCOL_CHANGE_REQUEST_UPCR_2026_022_WIRE_CONTRACTS_BACKFILL.md).
+[UPCR-2026-022](https://github.com/octos-org/octos/blob/release/v2/docs/OCTOS_UI_PROTOCOL_CHANGE_REQUEST_UPCR_2026_022_WIRE_CONTRACTS_BACKFILL.md).
 
 ### `protocol/replay_lossy`
 
@@ -4030,7 +4030,7 @@ rules.
 
 Required fields: `session_id`, `dropped_count`. Optional field:
 `last_durable_cursor`. Full field set documented by
-[UPCR-2026-022](../docs/OCTOS_UI_PROTOCOL_CHANGE_REQUEST_UPCR_2026_022_WIRE_CONTRACTS_BACKFILL.md).
+[UPCR-2026-022](https://github.com/octos-org/octos/blob/release/v2/docs/OCTOS_UI_PROTOCOL_CHANGE_REQUEST_UPCR_2026_022_WIRE_CONTRACTS_BACKFILL.md).
 
 ## 9. Reconnect and Cursor Rules
 
@@ -4076,7 +4076,7 @@ reports a *backlog* condition (durable frames dropped from the live socket)
 rather than its own durability, so reconnecting clients observe the signal
 on replay alongside the surrounding durable events. The full wire contract
 for the signal is documented by
-[UPCR-2026-022](../docs/OCTOS_UI_PROTOCOL_CHANGE_REQUEST_UPCR_2026_022_WIRE_CONTRACTS_BACKFILL.md).
+[UPCR-2026-022](https://github.com/octos-org/octos/blob/release/v2/docs/OCTOS_UI_PROTOCOL_CHANGE_REQUEST_UPCR_2026_022_WIRE_CONTRACTS_BACKFILL.md).
 
 ### 9.1 Ledger Durability Contract (M9-FIX-05 / #643)
 
