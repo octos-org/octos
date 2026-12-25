@@ -18,4 +18,6 @@ pub use mcp::{McpConfig, McpManager};
 pub use octos_llm::{Block, ContextSnapshot, Effort, Message, Options, Role, ToolCall, Usage};
 pub use record::Record;
 pub use tokio_util::sync::CancellationToken;
-pub use workspace::{instructions, instructions_without_memory_hint, skill_read_roots};
+pub use workspace::{
+    bundled_skills_dir, instructions, instructions_without_memory_hint, skill_read_roots,
+};

@@ -5,7 +5,9 @@ FROM rust:1.97-slim-bookworm AS builder
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
         build-essential \
+        ca-certificates \
         cmake \
+        git \
         pkg-config \
     && rm -rf /var/lib/apt/lists/*
 
@@ -32,11 +34,25 @@ RUN mkdir -p crates/octos-llm/src && touch crates/octos-llm/src/lib.rs && \
 
 RUN cargo build --release --locked --bin octos 2>/dev/null || true
 
-# Copy workspace sources and build final release binary
+# Copy workspace sources and build final release binaries (octos + pre-bundled octos-office)
 COPY model_catalog.json ./
 COPY crates crates
 RUN find crates -name '*.rs' -exec touch {} + && \
-    cargo build --release --locked --bin octos
+    cargo build --release --locked --bin octos && \
+    OFFICE_REV=$(awk '/name: *"office"/ { in_office = 1; next } in_office && /rev:/ { sub(/.*rev: *"/, ""); sub(/".*/, ""); print; exit }' crates/octos-cli/src/ext.rs) && \
+    [ "${#OFFICE_REV}" -eq 40 ] && \
+    mkdir -p /tmp/octos-office /src/bundled-skills/office && \
+    git -C /tmp/octos-office init -q && \
+    git -C /tmp/octos-office fetch -q --depth=1 https://github.com/octos-org/octos-office.git "$OFFICE_REV" && \
+    git -C /tmp/octos-office checkout -q --detach FETCH_HEAD && \
+    bash -c 'set -euo pipefail; source /tmp/octos-office/scripts/prepare-pptx-fonts.sh && cargo build --release --locked --manifest-path /tmp/octos-office/Cargo.toml --bin octos-office' && \
+    cp /tmp/octos-office/target/release/octos-office /src/target/release/octos-office && \
+    cp /tmp/octos-office/SKILL.md /src/bundled-skills/office/SKILL.md && \
+    for sub in /tmp/octos-office/skills/*; do \
+        [ -f "$sub/SKILL.md" ] || continue; \
+        cp -R "$sub" "/src/bundled-skills/$(basename "$sub")"; \
+    done && \
+    rm -rf /tmp/octos-office
 
 # ============================================================
 # Stage 2: Minimal runtime image
@@ -51,6 +67,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 
 COPY --from=builder /src/target/release/octos /usr/local/bin/octos
+COPY --from=builder /src/target/release/octos-office /usr/local/bin/octos-office
+COPY --from=builder /src/bundled-skills /usr/local/share/octos/bundled-skills
 
 RUN mkdir -p /root/.octos /workspace
 WORKDIR /workspace

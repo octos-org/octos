@@ -462,7 +462,16 @@ fn parse_mcp_tools(val: &Value) -> Vec<McpToolInfo> {
 
 /// Scan a workspace and optional data directory for `SKILL.md` / `AGENTS.md` files (read-only).
 pub fn list_local_skills(roots: &[&Path]) -> Vec<SkillSummary> {
+    let bundled = octos_harness::bundled_skills_dir();
+    list_local_skills_with_bundled(roots, bundled.as_deref())
+}
+
+fn list_local_skills_with_bundled(
+    roots: &[&Path],
+    bundled_dir: Option<&Path>,
+) -> Vec<SkillSummary> {
     let mut out = Vec::new();
+    let mut seen_named = std::collections::HashSet::new();
     for root in roots {
         if !root.exists() {
             continue;
@@ -479,10 +488,32 @@ pub fn list_local_skills(roots: &[&Path]) -> Vec<SkillSummary> {
         }
         let skills_dir = root.join("skills");
         if let Ok(rd) = std::fs::read_dir(&skills_dir) {
-            for entry in rd.flatten() {
+            let mut entries: Vec<_> = rd.flatten().collect();
+            entries.sort_by_key(|e| e.file_name());
+            for entry in entries {
                 let p = entry.path().join("SKILL.md");
                 if p.is_file() {
                     let name = entry.file_name().to_string_lossy().to_string();
+                    seen_named.insert(name.clone());
+                    out.push(SkillSummary {
+                        name,
+                        path: p.to_string_lossy().to_string(),
+                        description: first_non_empty_line(&p),
+                    });
+                }
+            }
+        }
+    }
+    if let Some(bundled) = bundled_dir
+        && let Ok(rd) = std::fs::read_dir(bundled)
+    {
+        let mut entries: Vec<_> = rd.flatten().collect();
+        entries.sort_by_key(|e| e.file_name());
+        for entry in entries {
+            let p = entry.path().join("SKILL.md");
+            if p.is_file() {
+                let name = entry.file_name().to_string_lossy().to_string();
+                if seen_named.insert(name.clone()) {
                     out.push(SkillSummary {
                         name,
                         path: p.to_string_lossy().to_string(),
@@ -956,6 +987,33 @@ mod tests {
         assert_eq!(
             std::fs::read_to_string(data.path().join("skills/pptx/references/guide.md")).unwrap(),
             "Detailed guide"
+        );
+    }
+
+    #[test]
+    fn list_local_skills_includes_bundled_skills_without_shadowing_user_skills() {
+        let data = tempfile::tempdir().unwrap();
+        let bundled = tempfile::tempdir().unwrap();
+
+        std::fs::create_dir_all(data.path().join("skills/pptx")).unwrap();
+        std::fs::write(data.path().join("skills/pptx/SKILL.md"), "# User PPTX").unwrap();
+
+        std::fs::create_dir_all(bundled.path().join("pptx")).unwrap();
+        std::fs::write(bundled.path().join("pptx/SKILL.md"), "# Bundled PPTX").unwrap();
+        std::fs::create_dir_all(bundled.path().join("designcraft-editorial")).unwrap();
+        std::fs::write(
+            bundled.path().join("designcraft-editorial/SKILL.md"),
+            "# DesignCraft Editorial",
+        )
+        .unwrap();
+
+        let listed = list_local_skills_with_bundled(&[data.path()], Some(bundled.path()));
+        let names: Vec<_> = listed.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names, vec!["pptx", "designcraft-editorial"]);
+        assert_eq!(listed[0].description.as_deref(), Some("User PPTX"));
+        assert_eq!(
+            listed[1].description.as_deref(),
+            Some("DesignCraft Editorial")
         );
     }
 }

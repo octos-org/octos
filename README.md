@@ -70,12 +70,14 @@ docker compose --profile chat run --rm octos-chat --prompt "Inspect this repo"
 
 The server uses `OCTOS_ADMIN_TOKEN` for a static administrator token and `GET /healthz` for health checks. Use the installer from the same release as the binary.
 
-## Official Opt-In Extensions (Migrated Peripheral Features)
+## Official Extensions (Migrated Peripheral Features)
 
-| Extension | Replaces (2.x) | Standalone Repo | Install |
+Release bundles (`install.sh`, `install.ps1`, Homebrew, Docker) ship **`office`** (`octos-office` + `office`, `pptx`, and `designcraft-editorial` skills) pre-bundled and auto-registered out of the box; all other extensions install on demand via `octos ext install`:
+
+| Extension | Replaces (2.x) | Standalone Repo | Install / Upgrade |
 |---|---|---|---|
 | `web-tools` | `tools/browser`, `octos-research`, `deep-search`, `deep-crawl` | [`octos-org/octos-web-tools`](https://github.com/octos-org/octos-web-tools) | `octos ext install web-tools` |
-| `office` | `app-skills/office`, `pptx-runtime` | [`octos-org/octos-office`](https://github.com/octos-org/octos-office) | `octos ext install office` |
+| `office` | `app-skills/office`, `pptx-runtime` | [`octos-org/octos-office`](https://github.com/octos-org/octos-office) | Pre-bundled in releases (or `octos ext install office`) |
 | `voice` | `octos-ext-voice`, `platform-skills/voice` | [`octos-org/octos-voice`](https://github.com/octos-org/octos-voice) | `octos ext install voice` |
 | `channels` | `octos-bus` (Telegram, Discord, Feishu, WeCom, Matrix) | [`octos-org/octos-channels`](https://github.com/octos-org/octos-channels) | `octos ext install channels` |
 

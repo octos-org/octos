@@ -27,10 +27,14 @@ Each legacy module in 2.x falls into one of three categories: **Extracted (core 
 
 ---
 
-## One-Line Extension Management (`octos ext`)
+## Pre-Bundled `office` Extension & One-Line Management (`octos ext`)
+
+Official release bundles (`install.sh`, `install.ps1`, `deploy.ps1`, Homebrew, and `Dockerfile`) pre-bundle `octos-office` alongside `octos` together with a read-only `bundled-skills/` directory (`office`, `pptx`, and `designcraft-editorial`). On first startup (`octos init`, `octos chat`, or `octos serve`), `octos` automatically detects the co-located `octos-office` binary, registers the `office` MCP connector once (preserving any subsequent `octos mcp disable` / `octos mcp remove` / `octos ext remove`), and loads `bundled-skills/` at lower precedence than workspace (`.octos/skills`, `.agents/skills`) and user (`<data_dir>/skills`) skills.
+
+Use `octos ext` to inspect bundled/installed extensions, install opt-in extensions, or upgrade/override `office` from source:
 
 ```bash
-# Inspect available extensions and current installation state
+# Inspect available extensions and current installation state (installed / bundled / no)
 octos ext list
 
 # Install one or more extensions into ~/.octos/bin (auto-registers MCP + installs SKILL.md)

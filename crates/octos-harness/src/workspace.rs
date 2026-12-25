@@ -1,4 +1,5 @@
 use std::{
+    collections::HashSet,
     fs::File,
     io::{self, Read, Write},
     path::{Component, Path, PathBuf},
@@ -290,9 +291,45 @@ impl Location {
     }
 }
 
+/// Locate a read-only `bundled-skills/` directory shipped alongside the running `octos`
+/// executable (`<exe_dir>/bundled-skills` from release tarballs/installers, or
+/// `<exe_dir>/../share/octos/bundled-skills` from Homebrew/Docker/FHS packages).
+pub fn bundled_skills_dir() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    bundled_skills_dir_for_exe(&exe)
+}
+
+fn bundled_skills_dir_for_exe(exe: &Path) -> Option<PathBuf> {
+    let mut candidates = Vec::new();
+    let mut push_for = |path: &Path| {
+        if let Some(bin_dir) = path.parent() {
+            candidates.push(bin_dir.join("bundled-skills"));
+            if let Some(prefix) = bin_dir.parent() {
+                candidates.push(prefix.join("share").join("octos").join("bundled-skills"));
+            }
+        }
+    };
+    push_for(exe);
+    if let Ok(canon) = exe.canonicalize()
+        && canon != exe
+    {
+        push_for(&canon);
+    }
+    candidates.into_iter().find(|dir| dir.is_dir())
+}
+
 /// Return existing installed skill directories that may be opened read-only
 /// (for reading `SKILL.md` and `references/*.md` under workspace confinement).
 pub fn skill_read_roots(workspace: &Path, data_dir: Option<&Path>) -> Vec<PathBuf> {
+    let bundled = bundled_skills_dir();
+    skill_read_roots_with_bundled(workspace, data_dir, bundled.as_deref())
+}
+
+fn skill_read_roots_with_bundled(
+    workspace: &Path,
+    data_dir: Option<&Path>,
+    bundled_dir: Option<&Path>,
+) -> Vec<PathBuf> {
     let mut roots = Vec::new();
     for rel in [".octos/skills", ".agents/skills"] {
         let p = workspace.join(rel);
@@ -306,13 +343,19 @@ pub fn skill_read_roots(workspace: &Path, data_dir: Option<&Path>) -> Vec<PathBu
             roots.push(p);
         }
     }
+    if let Some(bundled) = bundled_dir
+        && bundled.is_dir()
+    {
+        roots.push(bundled.to_path_buf());
+    }
     roots
 }
 
 /// Load root instructions, optional `MEMORY.md` files, and a bounded catalog of skills.
 /// Always includes the long-term memory maintenance hint (for interactive REPL and `octos serve`).
 pub fn instructions(workspace: &Path, data_dir: Option<&Path>) -> Result<String> {
-    build_instructions(workspace, data_dir, true)
+    let bundled = bundled_skills_dir();
+    build_instructions_with_bundled(workspace, data_dir, bundled.as_deref(), true)
 }
 
 /// Same as [`instructions`], but omits the long-term memory write hint unless an existing
@@ -321,15 +364,18 @@ pub fn instructions_without_memory_hint(
     workspace: &Path,
     data_dir: Option<&Path>,
 ) -> Result<String> {
-    build_instructions(workspace, data_dir, false)
+    let bundled = bundled_skills_dir();
+    build_instructions_with_bundled(workspace, data_dir, bundled.as_deref(), false)
 }
 
-fn build_instructions(
+fn build_instructions_with_bundled(
     workspace: &Path,
     data_dir: Option<&Path>,
+    bundled_dir: Option<&Path>,
     hint_when_absent: bool,
 ) -> Result<String> {
     let mut text = String::new();
+    let mut seen_skills = HashSet::new();
     let workspace = Workspace::new(workspace)?;
     load_instruction(
         &workspace,
@@ -343,8 +389,18 @@ fn build_instructions(
         "Project MEMORY.md",
         &mut text,
     );
-    add_skills(&workspace, Path::new(".octos/skills"), &mut text);
-    add_skills(&workspace, Path::new(".agents/skills"), &mut text);
+    add_skills(
+        &workspace,
+        Path::new(".octos/skills"),
+        &mut text,
+        &mut seen_skills,
+    );
+    add_skills(
+        &workspace,
+        Path::new(".agents/skills"),
+        &mut text,
+        &mut seen_skills,
+    );
     if let Some(data_dir) = data_dir {
         match Workspace::new(data_dir) {
             Ok(data) => {
@@ -365,7 +421,7 @@ fn build_instructions(
                 if !same_as_ws_octos {
                     has_memory |=
                         load_memory(&data, Path::new("MEMORY.md"), "User MEMORY.md", &mut text);
-                    add_skills(&data, Path::new("skills"), &mut text);
+                    add_skills(&data, Path::new("skills"), &mut text, &mut seen_skills);
                 }
             }
             Err(error) => {
@@ -380,6 +436,11 @@ fn build_instructions(
                 }
             }
         }
+    }
+    if let Some(bundled_dir) = bundled_dir
+        && let Ok(bundled) = Workspace::new(bundled_dir)
+    {
+        add_skills(&bundled, Path::new("."), &mut text, &mut seen_skills);
     }
     if hint_when_absent || has_memory {
         text.push_str(
@@ -432,7 +493,12 @@ fn load_instruction(workspace: &Workspace, path: &Path, label: &str, text: &mut 
     }
 }
 
-fn add_skills(workspace: &Workspace, dir: &Path, text: &mut String) {
+fn add_skills(
+    workspace: &Workspace,
+    dir: &Path,
+    text: &mut String,
+    seen_skills: &mut HashSet<String>,
+) {
     let Ok(location) = workspace.locate(dir, true) else {
         return;
     };
@@ -466,7 +532,16 @@ fn add_skills(workspace: &Workspace, dir: &Path, text: &mut String) {
         if !matches!(entry.file_type(), Ok(ft) if ft.is_dir()) {
             continue;
         }
-        let path = dir.join(entry.file_name()).join("SKILL.md");
+        let skill_name = entry.file_name().to_string_lossy().to_string();
+        if seen_skills.contains(&skill_name) {
+            continue;
+        }
+        let skill_dir = if dir == Path::new(".") {
+            PathBuf::from(entry.file_name())
+        } else {
+            dir.join(entry.file_name())
+        };
+        let path = skill_dir.join("SKILL.md");
         let Ok(skill) = workspace.locate(&path, true) else {
             continue;
         };
@@ -480,7 +555,7 @@ fn add_skills(workspace: &Workspace, dir: &Path, text: &mut String) {
                 if text.len() >= TOTAL_SKILL_BUDGET {
                     break;
                 }
-                let skill_dir = dir.join(entry.file_name());
+                seen_skills.insert(skill_name);
                 let full_skill_path = workspace.root().join(&path);
                 text.push_str(&format!(
                     "\nSkill {}\n{}\n",
@@ -649,5 +724,74 @@ mod tests {
         let loaded = instructions(ws.path(), Some(data.path())).unwrap();
         assert!(loaded.contains("Skill references (read on demand with read_file):"));
         assert!(loaded.contains("guide.md"));
+    }
+
+    #[test]
+    fn bundled_skills_dir_discovers_sibling_and_homebrew_share_layouts() {
+        let sibling_root = tempfile::tempdir().unwrap();
+        let sibling_exe = sibling_root.path().join("octos");
+        let sibling_skills = sibling_root.path().join("bundled-skills");
+        std::fs::write(&sibling_exe, b"").unwrap();
+        std::fs::create_dir_all(&sibling_skills).unwrap();
+        assert_eq!(
+            bundled_skills_dir_for_exe(&sibling_exe),
+            Some(sibling_skills)
+        );
+
+        let prefix_root = tempfile::tempdir().unwrap();
+        let prefix_exe = prefix_root.path().join("bin/octos");
+        let share_skills = prefix_root.path().join("share/octos/bundled-skills");
+        std::fs::create_dir_all(prefix_exe.parent().unwrap()).unwrap();
+        std::fs::write(&prefix_exe, b"").unwrap();
+        std::fs::create_dir_all(&share_skills).unwrap();
+        assert_eq!(bundled_skills_dir_for_exe(&prefix_exe), Some(share_skills));
+    }
+
+    #[test]
+    fn bundled_skills_load_with_lowest_precedence_and_readonly_references() {
+        let ws = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let bundled = tempfile::tempdir().unwrap();
+
+        // User overrides `pptx` in data_dir; `designcraft-editorial` only lives in bundled.
+        std::fs::create_dir_all(data.path().join("skills/pptx")).unwrap();
+        std::fs::write(
+            data.path().join("skills/pptx/SKILL.md"),
+            "user-pptx-override",
+        )
+        .unwrap();
+
+        let bundled_pptx = bundled.path().join("pptx");
+        let bundled_dc_refs = bundled.path().join("designcraft-editorial/references");
+        std::fs::create_dir_all(&bundled_pptx).unwrap();
+        std::fs::create_dir_all(&bundled_dc_refs).unwrap();
+        std::fs::write(bundled_pptx.join("SKILL.md"), "bundled-pptx-default").unwrap();
+        std::fs::write(
+            bundled.path().join("designcraft-editorial/SKILL.md"),
+            "bundled-designcraft-body",
+        )
+        .unwrap();
+        std::fs::write(bundled_dc_refs.join("nyt.md"), "NYT broadsheet grid").unwrap();
+
+        let loaded = build_instructions_with_bundled(
+            ws.path(),
+            Some(data.path()),
+            Some(bundled.path()),
+            false,
+        )
+        .unwrap();
+        assert!(loaded.contains("user-pptx-override"));
+        assert!(!loaded.contains("bundled-pptx-default"));
+        assert!(loaded.contains("bundled-designcraft-body"));
+        assert!(loaded.contains("nyt.md"));
+        assert!(!loaded.contains("/./"));
+
+        let roots =
+            skill_read_roots_with_bundled(ws.path(), Some(data.path()), Some(bundled.path()));
+        let workspace = Workspace::new(ws.path()).unwrap().with_read_roots(roots);
+        let canon_ref = bundled_dc_refs.join("nyt.md").canonicalize().unwrap();
+        let loc = workspace.locate_read(&canon_ref, true).unwrap();
+        assert_eq!(loc.text().unwrap(), "NYT broadsheet grid");
+        assert!(workspace.locate(&canon_ref, true).is_err());
     }
 }
