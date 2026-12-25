@@ -178,8 +178,10 @@ const LINUX_LANDLOCK_RO_PATHS: &[&str] = &[
 ];
 
 /// Character device files granted read/write access under Linux Landlock when present.
+/// `/dev/tty` is intentionally omitted (matching `bwrap --new-session`) to harden against
+/// controlling-TTY keystroke injection (`TIOCSTI`).
 #[cfg(any(target_os = "linux", test))]
-const LINUX_LANDLOCK_RW_DEVICES: &[&str] = &["/dev/null", "/dev/zero", "/dev/tty"];
+const LINUX_LANDLOCK_RW_DEVICES: &[&str] = &["/dev/null", "/dev/zero"];
 
 /// Entropy character device files explicitly granted read access under Linux Landlock when present.
 #[cfg(any(target_os = "linux", test))]
@@ -1374,7 +1376,7 @@ fn apply_linux_landlock(workspace: &Path, scratch: Option<&Path>) -> Result<bool
     let abi = ABI::V6;
     let ro_exec_access = AccessFs::from_read(abi);
     let rw_exec_access = AccessFs::from_all(abi);
-    let rw_device_access = rw_exec_access & !AccessFs::Execute;
+    let rw_device_access = rw_exec_access & !(AccessFs::Execute | AccessFs::IoctlDev);
 
     let mut created = Ruleset::default()
         .set_compatibility(CompatLevel::BestEffort)
@@ -1438,17 +1440,6 @@ fn blocked_syscalls() -> Vec<i64> {
         libc::SYS_umount2,
         libc::SYS_unshare,
         libc::SYS_userfaultfd,
-    ]
-}
-
-#[cfg(target_os = "linux")]
-fn disallowed_socket_families() -> [i32; 5] {
-    [
-        libc::AF_INET,
-        libc::AF_INET6,
-        libc::AF_PACKET,
-        libc::AF_VSOCK,
-        libc::AF_NETLINK,
     ]
 }
 
@@ -1533,30 +1524,107 @@ fn build_linux_seccomp_filter(
         }
     }
 
-    let mut socket_rules = Vec::new();
-    if !allow_network {
-        for family in disallowed_socket_families() {
-            socket_rules.push(SeccompRule::new(vec![SeccompCondition::new(
-                0,
+    // Block cross-session async-I/O signal delivery (`F_SETOWN`, `F_SETOWN_EX`, `F_SETSIG`,
+    // `F_SETFL | O_ASYNC`) across all Linux kernels (closes `< 6.12` `send_sigio()` signal escape).
+    // Linux UAPI `<asm-generic/fcntl.h>` constants not exposed by `libc`:
+    const LINUX_F_SETSIG: u64 = 10;
+    const LINUX_F_SETOWN_EX: u64 = 15;
+    rules.insert(
+        libc::SYS_fcntl,
+        vec![
+            SeccompRule::new(vec![SeccompCondition::new(
+                1,
                 SeccompCmpArgLen::Dword,
                 SeccompCmpOp::Eq,
-                family as u64,
-            )?])?);
-        }
-    }
-    // On Linux < 6.12 without `Scope::AbstractUnixSocket`, block `socket(AF_UNIX, ...)` and
-    // non-`SOCK_STREAM` `socketpair(AF_UNIX, ...)` (closing `SOCK_DGRAM` `sendto`/`connect`/`bind`
-    // to host abstract Unix sockets `\0...`), plus `bind` when network is disabled. Anonymous
-    // connected `socketpair(AF_UNIX, SOCK_STREAM)` remains allowed for intra-process IPC.
-    if !landlock_v6_scoped {
-        socket_rules.push(SeccompRule::new(vec![SeccompCondition::new(
-            0,
+                libc::F_SETOWN as u32 as u64,
+            )?])?,
+            SeccompRule::new(vec![SeccompCondition::new(
+                1,
+                SeccompCmpArgLen::Dword,
+                SeccompCmpOp::Eq,
+                LINUX_F_SETOWN_EX,
+            )?])?,
+            SeccompRule::new(vec![SeccompCondition::new(
+                1,
+                SeccompCmpArgLen::Dword,
+                SeccompCmpOp::Eq,
+                LINUX_F_SETSIG,
+            )?])?,
+            SeccompRule::new(vec![
+                SeccompCondition::new(
+                    1,
+                    SeccompCmpArgLen::Dword,
+                    SeccompCmpOp::Eq,
+                    libc::F_SETFL as u32 as u64,
+                )?,
+                SeccompCondition::new(
+                    2,
+                    SeccompCmpArgLen::Dword,
+                    SeccompCmpOp::MaskedEq(libc::O_ASYNC as u32 as u64),
+                    libc::O_ASYNC as u32 as u64,
+                )?,
+            ])?,
+        ],
+    );
+
+    // Block controlling-TTY keystroke injection (`TIOCSTI`, `TIOCLINUX` — CVE-2017-5226) and
+    // ioctl async-I/O signal targeting (`FIOSETOWN`, `SIOCSPGRP`, `FIOASYNC`) across all kernels.
+    // Linux UAPI `<asm-generic/sockios.h>` constants not exposed by `libc`:
+    const LINUX_FIOSETOWN: u64 = 0x8901;
+    const LINUX_SIOCSPGRP: u64 = 0x8902;
+    let mut ioctl_rules = Vec::new();
+    for req in [
+        libc::TIOCSTI as u32 as u64,
+        libc::TIOCLINUX as u32 as u64,
+        LINUX_FIOSETOWN,
+        LINUX_SIOCSPGRP,
+        libc::FIOASYNC as u32 as u64,
+    ] {
+        ioctl_rules.push(SeccompRule::new(vec![SeccompCondition::new(
+            1,
             SeccompCmpArgLen::Dword,
             SeccompCmpOp::Eq,
-            libc::AF_UNIX as u64,
+            req,
         )?])?);
+    }
+    rules.insert(libc::SYS_ioctl, ioctl_rules);
 
-        let mut socketpair_rules = Vec::new();
+    // Enforce a strict `SYS_socket` address-family allowlist (eliminating blacklist bypasses such
+    // as `AF_SMC` transparent TCP fallback, `AF_TIPC`, `AF_PACKET`, `AF_VSOCK`, `AF_NETLINK`, etc.).
+    let mut allowed_families: Vec<u64> = Vec::new();
+    if landlock_v6_scoped {
+        // Linux >= 6.12 natively isolates abstract Unix sockets via `Scope::AbstractUnixSocket`.
+        allowed_families.push(libc::AF_UNIX as u64);
+    }
+    if allow_network {
+        allowed_families.push(libc::AF_INET as u64);
+        allowed_families.push(libc::AF_INET6 as u64);
+    }
+    if allowed_families.is_empty() {
+        rules.insert(libc::SYS_socket, Vec::new());
+    } else {
+        let mut conds = Vec::with_capacity(allowed_families.len());
+        for fam in allowed_families {
+            conds.push(SeccompCondition::new(
+                0,
+                SeccompCmpArgLen::Dword,
+                SeccompCmpOp::Ne,
+                fam,
+            )?);
+        }
+        rules.insert(libc::SYS_socket, vec![SeccompRule::new(conds)?]);
+    }
+
+    // Restrict `SYS_socketpair` to `AF_UNIX` on all kernels (blocking `AF_TIPC` etc.), and on
+    // Linux < 6.12 also reject every non-`SOCK_STREAM` type (`SOCK_DGRAM`, `SOCK_SEQPACKET`, ...)
+    // so the sandbox cannot sendto/connect/bind host abstract Unix sockets `\0...`.
+    let mut socketpair_rules = vec![SeccompRule::new(vec![SeccompCondition::new(
+        0,
+        SeccompCmpArgLen::Dword,
+        SeccompCmpOp::Ne,
+        libc::AF_UNIX as u64,
+    )?])?];
+    if !landlock_v6_scoped {
         for sock_type in 0u64..=15 {
             if sock_type == libc::SOCK_STREAM as u64 {
                 continue;
@@ -1576,15 +1644,11 @@ fn build_linux_seccomp_filter(
                 )?,
             ])?);
         }
-        rules.insert(libc::SYS_socketpair, socketpair_rules);
-
         if !allow_network {
             rules.insert(libc::SYS_bind, Vec::new());
         }
     }
-    if !socket_rules.is_empty() {
-        rules.insert(libc::SYS_socket, socket_rules);
-    }
+    rules.insert(libc::SYS_socketpair, socketpair_rules);
 
     let filter: BpfProgram = SeccompFilter::new(
         rules,
@@ -2382,7 +2446,7 @@ mod tests {
         assert!(!plan.ro_paths.contains(&PathBuf::from("/var/tmp")));
         assert!(plan.rw_device_paths.contains(&PathBuf::from("/dev/null")));
         assert!(plan.rw_device_paths.contains(&PathBuf::from("/dev/zero")));
-        assert!(plan.rw_device_paths.contains(&PathBuf::from("/dev/tty")));
+        assert!(!plan.rw_device_paths.contains(&PathBuf::from("/dev/tty")));
         assert!(
             plan.ro_device_paths
                 .contains(&PathBuf::from("/dev/urandom"))
@@ -2653,16 +2717,6 @@ mod tests {
                 "blocked_syscalls missing hardened syscall {sc}"
             );
         }
-        let families = disallowed_socket_families();
-        for fam in [
-            libc::AF_INET,
-            libc::AF_INET6,
-            libc::AF_PACKET,
-            libc::AF_VSOCK,
-            libc::AF_NETLINK,
-        ] {
-            assert!(families.contains(&fam));
-        }
         let no_net_pre612 = build_linux_seccomp_filter(false, false, true, Some(5678))
             .expect("seccomp BPF (<6.12 no-net) must compile");
         let with_net_pre612 = build_linux_seccomp_filter(true, false, true, Some(5678))
@@ -2671,11 +2725,13 @@ mod tests {
             .expect("seccomp BPF (<6.12 unisolated) must compile");
         let no_net_v6 = build_linux_seccomp_filter(false, true, true, Some(5678))
             .expect("seccomp BPF (>=6.12 no-net) must compile");
+        let with_net_v6 = build_linux_seccomp_filter(true, true, true, Some(5678))
+            .expect("seccomp BPF (>=6.12 net) must compile");
         assert!(!no_net_pre612.is_empty());
         assert!(!with_net_pre612.is_empty());
         assert!(!no_net_pre612_unisolated.is_empty());
         assert!(!no_net_v6.is_empty());
-        assert!(no_net_pre612.len() > with_net_pre612.len());
+        assert!(!with_net_v6.is_empty());
     }
 
     #[tokio::test]

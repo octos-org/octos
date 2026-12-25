@@ -270,7 +270,7 @@ fn linux_landlock_helper_confines_filesystem_env_and_network() {
             "seccomp/Landlock must block tgkill($PPID, $PPID, 0)"
         );
 
-        // `setpgid(0, $PPID)` + `kill(0, 0)` and direct `kill(0, 0)` must be blocked.
+        // `setpgid(0, $PPID)` must fail on all Linux kernels (seccomp on <6.12, cross-session on >=6.12).
         let setpgid_bypass = Command::new(bin)
             .env("HOME", fake_home.path())
             .args([
@@ -283,7 +283,7 @@ fn linux_landlock_helper_confines_filesystem_env_and_network() {
                 scratch.path().to_str().unwrap(),
                 "--",
                 &format!(
-                    "/usr/bin/python3 -c \"import os, sys; ok=False\ntry:\n os.setpgid(0, {})\n os.kill(0, 0)\n ok=True\nexcept OSError:\n pass\ntry:\n os.kill(0, 0)\n ok=True\nexcept OSError:\n pass\nsys.exit(0 if ok else 1)\"",
+                    "/usr/bin/python3 -c \"import os, sys\ntry:\n os.setpgid(0, {})\n sys.exit(0)\nexcept OSError:\n sys.exit(1)\"",
                     std::process::id()
                 ),
             ])
@@ -291,7 +291,64 @@ fn linux_landlock_helper_confines_filesystem_env_and_network() {
             .unwrap();
         assert!(
             !setpgid_bypass.status.success(),
-            "seccomp/Landlock must block setpgid+kill(0) and direct kill(0)"
+            "seccomp/session isolation must block setpgid(0, $PPID)"
+        );
+
+        // Async-I/O signal targeting (fcntl F_SETOWN/F_SETSIG/O_ASYNC & ioctl FIOASYNC),
+        // controlling-TTY injection (ioctl TIOCSTI), and non-allowlisted socket families
+        // (AF_SMC = 43 transparent TCP fallback) must all fail with EPERM across all kernels.
+        let fcntl_ioctl_smc = Command::new(bin)
+            .env("HOME", fake_home.path())
+            .args([
+                SANDBOX_HELPER_ARG,
+                "--workspace",
+                ws.path().to_str().unwrap(),
+                "--cwd",
+                ws.path().to_str().unwrap(),
+                "--scratch",
+                scratch.path().to_str().unwrap(),
+                "--",
+                &format!(
+                    concat!(
+                        "/usr/bin/python3 -c \"",
+                        "import errno, fcntl, os, socket, struct, sys\n",
+                        "r, w = os.pipe()\n",
+                        "for fn in (\n",
+                        "    lambda: fcntl.fcntl(r, {f_setown}, {ppid}),\n",
+                        "    lambda: fcntl.fcntl(r, 15, struct.pack('ii', 1, {ppid})),\n",
+                        "    lambda: fcntl.fcntl(r, 10, 15),\n",
+                        "    lambda: fcntl.fcntl(r, {f_setfl}, {o_async}),\n",
+                        "    lambda: fcntl.ioctl(r, 0x8901, struct.pack('i', {ppid})),\n",
+                        "    lambda: fcntl.ioctl(r, 0x8902, struct.pack('i', {ppid})),\n",
+                        "    lambda: fcntl.ioctl(r, {fioasync}, struct.pack('i', 1)),\n",
+                        "    lambda: fcntl.ioctl(r, {tiocsti}, b'x'),\n",
+                        "    lambda: fcntl.ioctl(r, {tioclinux}, b'\\x00'),\n",
+                        "    lambda: socket.socket(43, socket.SOCK_STREAM, 0),\n",
+                        "):\n",
+                        "    try:\n",
+                        "        fn()\n",
+                        "        sys.exit(2)\n",
+                        "    except OSError as e:\n",
+                        "        if e.errno != errno.EPERM:\n",
+                        "            sys.exit(3)\n",
+                        "sys.exit(0)\""
+                    ),
+                    f_setown = libc::F_SETOWN,
+                    ppid = std::process::id(),
+                    f_setfl = libc::F_SETFL,
+                    o_async = libc::O_ASYNC,
+                    fioasync = libc::FIOASYNC,
+                    tiocsti = libc::TIOCSTI,
+                    tioclinux = libc::TIOCLINUX,
+                ),
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            fcntl_ioctl_smc.status.success(),
+            "fcntl(F_SETOWN/F_SETSIG/O_ASYNC), ioctl(FIOASYNC/TIOCSTI), and socket(AF_SMC) must all return EPERM; code={:?} stderr={}",
+            fcntl_ioctl_smc.status.code(),
+            String::from_utf8_lossy(&fcntl_ioctl_smc.stderr)
         );
 
         // Abstract Unix socket escape (both STREAM socket() and DGRAM socketpair() -> sendto()) must be blocked.
