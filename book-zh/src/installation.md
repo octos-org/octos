@@ -1,5 +1,7 @@
 # 安装与部署
 
+> **Octos 2.x** — 本文说明适用于 [release/v2](https://github.com/octos-org/octos/tree/release/v2)。使用 3.0 请参阅[安装与迁移说明](https://github.com/octos-org/octos/blob/main/README-zh.md)。
+
 ## 前置条件
 
 | 条件 | 版本 | 备注 |
@@ -64,7 +66,7 @@ tar xzf "octos-bundle-${TARGET}.tar.gz" -C ~/.octos/bin
 ## 从源码编译
 
 ```bash
-git clone https://github.com/octos-org/octos
+git clone --branch release/v2 https://github.com/octos-org/octos
 cd octos
 
 # 推荐：规范特性集。
@@ -136,7 +138,7 @@ brew install node ffmpeg poppler
 brew install --cask libreoffice
 
 # 3. 克隆并部署
-git clone https://github.com/octos-org/octos.git
+git clone --branch release/v2 https://github.com/octos-org/octos.git
 cd octos
 ./scripts/local-tenant-deploy.sh --full
 
@@ -178,7 +180,7 @@ source "$HOME/.cargo/env"
 sudo apt install -y nodejs npm ffmpeg poppler-utils
 
 # 4. 克隆并部署
-git clone https://github.com/octos-org/octos.git
+git clone --branch release/v2 https://github.com/octos-org/octos.git
 cd octos
 ./scripts/local-tenant-deploy.sh --full
 
@@ -227,7 +229,7 @@ rustup-init.exe
 
 # 2. 克隆并使用规范特性集编译
 #    （若只想要 `octos chat` 可省略特性；`octos serve` 需要 api 特性）
-git clone https://github.com/octos-org/octos.git
+git clone --branch release/v2 https://github.com/octos-org/octos.git
 cd octos
 cargo install --path crates/octos-cli `
     --features "api,telegram,discord,feishu,wecom,wecom-bot,audio_mp3"

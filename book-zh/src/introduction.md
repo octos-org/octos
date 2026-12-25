@@ -1,5 +1,7 @@
 # 简介
 
+> **Octos 2.x** — 本文说明适用于 [release/v2](https://github.com/octos-org/octos/tree/release/v2)。使用 3.0 请参阅[安装与迁移说明](https://github.com/octos-org/octos/blob/main/README-zh.md)。
+
 <img src="images/octos-logo.svg" alt="Octos logo" width="96" height="96">
 
 > 🌐 **[English Documentation](/octos/)**

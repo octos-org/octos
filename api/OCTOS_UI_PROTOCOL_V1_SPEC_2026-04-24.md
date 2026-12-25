@@ -284,7 +284,7 @@ Process:
 
 Executable contract gate:
 
-- [crates/octos-ui-protocol/src/ui_protocol.rs](../crates/octos-ui-protocol/src/ui_protocol.rs)
+- [crates/octos-ui-protocol/src/ui_protocol.rs](https://github.com/octos-org/octos/blob/release/v2/crates/octos-ui-protocol/src/ui_protocol.rs)
   contains literal golden tests for the v1 protocol identifier, schema
   versions, JSON-RPC version, command method set, notification method set, and
   representative wire payloads.
@@ -481,7 +481,7 @@ These ids need to be stable and client-visible:
 - `event_cursor`
   A resumable position in the ordered protocol event stream.
 
-Current Rust types for `turn_id`, `approval_id`, `preview_id`, `output_cursor`, and `event_cursor` live in [ui_protocol.rs](../crates/octos-ui-protocol/src/ui_protocol.rs).
+Current Rust types for `turn_id`, `approval_id`, `preview_id`, `output_cursor`, and `event_cursor` live in [ui_protocol.rs](https://github.com/octos-org/octos/blob/release/v2/crates/octos-ui-protocol/src/ui_protocol.rs).
 
 ### 5.1 M9-γ projection identity (UPCR-2026-014)
 
@@ -498,7 +498,7 @@ Client commands are JSON-RPC requests.
 
 Server notifications are JSON-RPC notifications.
 
-The shared [frame codec](../crates/octos-ui-protocol/src/app_ui_codec.rs) accepts
+The shared [frame codec](https://github.com/octos-org/octos/blob/release/v2/crates/octos-ui-protocol/src/app_ui_codec.rs) accepts
 one compact, single-line JSON object per frame, with `jsonrpc: "2.0"`.
 Batch arrays and embedded literal line breaks are not supported. Stdio strips
 one trailing LF or CRLF before applying the same validation. The text-frame
@@ -4288,7 +4288,7 @@ the in-repo TypeScript bridge; changes must keep both consumers passing.
 ## 14. Canonical v2 Projection Envelope
 
 Status: shipped. `projection/envelope` carries `EnvelopeV2` / `PayloadV2`
-from [octos-ui-protocol](../crates/octos-ui-protocol/src/ui_protocol.rs). The outer protocol
+from [octos-ui-protocol](https://github.com/octos-org/octos/blob/release/v2/crates/octos-ui-protocol/src/ui_protocol.rs). The outer protocol
 identifier remains `octos-ui/v1alpha1`; envelope v2 is a payload format, not
 another transport version. This section supersedes the historical v1
 projection description in UPCR-2026-014.

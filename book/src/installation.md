@@ -1,5 +1,7 @@
 # Installation & Deployment
 
+> **Octos 2.x** — These instructions apply to [release/v2](https://github.com/octos-org/octos/tree/release/v2). For 3.0, see the [installation and migration instructions](https://github.com/octos-org/octos/blob/main/README.md#upgrading-from-2x).
+
 ## Prerequisites
 
 | Requirement | Version | Notes |
@@ -69,7 +71,7 @@ the v2.1.0 Chat-workspace layout constraints are in
 ## Build from Source
 
 ```bash
-git clone https://github.com/octos-org/octos
+git clone --branch release/v2 https://github.com/octos-org/octos
 cd octos
 
 # Recommended: canonical feature set.
@@ -144,7 +146,7 @@ brew install node ffmpeg poppler
 brew install --cask libreoffice
 
 # 3. Clone and deploy
-git clone https://github.com/octos-org/octos.git
+git clone --branch release/v2 https://github.com/octos-org/octos.git
 cd octos
 ./scripts/local-tenant-deploy.sh --full
 
@@ -186,7 +188,7 @@ source "$HOME/.cargo/env"
 sudo apt install -y nodejs npm ffmpeg poppler-utils
 
 # 4. Clone and deploy
-git clone https://github.com/octos-org/octos.git
+git clone --branch release/v2 https://github.com/octos-org/octos.git
 cd octos
 ./scripts/local-tenant-deploy.sh --full
 
@@ -236,7 +238,7 @@ rustup-init.exe
 # 2. Clone and build with the canonical feature set
 #    (omit features only if you just want `octos chat`; `octos serve`
 #    requires the `api` feature).
-git clone https://github.com/octos-org/octos.git
+git clone --branch release/v2 https://github.com/octos-org/octos.git
 cd octos
 cargo install --path crates/octos-cli `
     --features "api,telegram,discord,feishu,wecom,wecom-bot,audio_mp3"

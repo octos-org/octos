@@ -1,5 +1,7 @@
 # Octos User Guide
 
+> **Octos 2.x** — These instructions apply to [release/v2](https://github.com/octos-org/octos/tree/release/v2). For 3.0, see the [installation and migration instructions](https://github.com/octos-org/octos/blob/main/README.md#upgrading-from-2x).
+
 A comprehensive guide for deploying, configuring, and using the Octos AI agent platform.
 
 ---
