@@ -163,6 +163,8 @@ pub fn read_text_file(
     rel: &str,
     max_bytes: Option<usize>,
 ) -> eyre::Result<SessionFilesReadResult> {
+    use std::io::Read as _;
+
     let target = resolve_under_root(root, Some(rel))?;
     if !target.is_file() {
         eyre::bail!("path is not a regular file");
@@ -170,7 +172,10 @@ pub fn read_text_file(
     let meta = std::fs::metadata(&target)?;
     let size_bytes = meta.len();
     let cap = max_bytes.unwrap_or(DEFAULT_READ_LIMIT).min(2 * 1024 * 1024);
-    let raw = std::fs::read(&target)?;
+    let file = std::fs::File::open(&target)?;
+    let mut raw = Vec::with_capacity(cap.min(size_bytes as usize));
+    file.take((cap as u64).saturating_add(1))
+        .read_to_end(&mut raw)?;
     let truncated = raw.len() > cap;
     let slice = if truncated { &raw[..cap] } else { &raw[..] };
     let content = String::from_utf8_lossy(slice).to_string();
@@ -182,24 +187,351 @@ pub fn read_text_file(
     })
 }
 
-pub async fn git_diff_workspace(root: &Path, file_path: Option<&str>) -> eyre::Result<DiffResult> {
+const MAX_GIT_DIFF_BYTES: usize = 2 * 1024 * 1024;
+const GIT_DIFF_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+
+struct SterileGitDir {
+    path: PathBuf,
+    #[cfg(not(unix))]
+    object_dir: Option<PathBuf>,
+}
+
+impl Drop for SterileGitDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
+fn copy_confined_git_file(
+    canon_git: &Path,
+    src: &Path,
+    dst: &Path,
+    max_bytes: u64,
+) -> eyre::Result<bool> {
+    use std::io::Read as _;
+
+    let Ok(meta) = std::fs::symlink_metadata(src) else {
+        return Ok(false);
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > max_bytes {
+        return Ok(false);
+    }
+    let Ok(canon) = src.canonicalize() else {
+        return Ok(false);
+    };
+    if !canon.starts_with(canon_git) {
+        return Ok(false);
+    }
+    let mut reader = std::fs::File::open(&canon)?.take(max_bytes.saturating_add(1));
+    let mut dst_file = std::fs::File::create(dst)?;
+    let copied = std::io::copy(&mut reader, &mut dst_file)?;
+    if copied > max_bytes {
+        drop(dst_file);
+        let _ = std::fs::remove_file(dst);
+        return Ok(false);
+    }
+    Ok(true)
+}
+
+#[cfg(not(unix))]
+fn copy_confined_refs_dir(
+    canon_git: &Path,
+    src: &Path,
+    dst: &Path,
+    depth: usize,
+    remaining_files: &mut usize,
+) {
+    if depth == 0 || *remaining_files == 0 {
+        return;
+    }
+    let Ok(rd) = std::fs::read_dir(src) else {
+        return;
+    };
+    let _ = std::fs::create_dir_all(dst);
+    for entry in rd.flatten() {
+        if *remaining_files == 0 {
+            break;
+        }
+        let p = entry.path();
+        let Ok(meta) = std::fs::symlink_metadata(&p) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        let target = dst.join(entry.file_name());
+        if meta.is_dir() {
+            if p.canonicalize().is_ok_and(|c| c.starts_with(canon_git)) {
+                copy_confined_refs_dir(canon_git, &p, &target, depth - 1, remaining_files);
+            }
+        } else if meta.is_file() {
+            *remaining_files = remaining_files.saturating_sub(1);
+            let _ = copy_confined_git_file(canon_git, &p, &target, 4096);
+        }
+    }
+}
+
+/// Prepare a sterile temporary `--git-dir` pointing only to read-only Git object/ref/index
+/// data inside `<canon_root>/.git` and using a clean 5-line `config` (no `filter.*.clean`,
+/// `filter.*.process`, `diff.external`, `diff.*.textconv`, `core.worktree`, `core.fsmonitor`,
+/// `core.hooksPath`, `include`, `.git/info/attributes`, or `objects/info/alternates`).
+///
+/// Returns `Ok(None)` if `<canon_root>/.git` does not exist. Rejects symlinked `.git` or
+/// `.git` gitdir pointer files escaping `<canon_root>`.
+fn prepare_sterile_git_dir(canon_root: &Path) -> eyre::Result<Option<SterileGitDir>> {
+    let real_git = canon_root.join(".git");
+    let meta = match std::fs::symlink_metadata(&real_git) {
+        Ok(m) => m,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err.into()),
+    };
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        eyre::bail!("refusing git diff on symlinked or non-directory .git");
+    }
+    let canon_git = real_git.canonicalize()?;
+    if !canon_git.starts_with(canon_root) {
+        eyre::bail!(".git escapes workspace root");
+    }
+
+    let tmp_path = std::env::temp_dir().join(format!("octos-gitdiff-{}", Uuid::now_v7().simple()));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        std::fs::DirBuilder::new().mode(0o700).create(&tmp_path)?;
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::create_dir(&tmp_path)?;
+    }
+    #[cfg(unix)]
+    let guard = SterileGitDir {
+        path: tmp_path.clone(),
+    };
+    #[cfg(not(unix))]
+    let mut guard = SterileGitDir {
+        path: tmp_path.clone(),
+        object_dir: None,
+    };
+
+    // Write a minimal sterile config so repo-local `.git/config` is NEVER parsed by git.
+    std::fs::write(
+        tmp_path.join("config"),
+        "[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n\tsymlinks = true\n",
+    )?;
+
+    // Copy small metadata files by value (bounded, non-symlink) so concurrent sandbox writes
+    // cannot TOCTOU-swap `HEAD`, `index`, or `packed-refs` between check and git open.
+    let _ = copy_confined_git_file(
+        &canon_git,
+        &canon_git.join("HEAD"),
+        &tmp_path.join("HEAD"),
+        4096,
+    )?;
+    let _ = copy_confined_git_file(
+        &canon_git,
+        &canon_git.join("index"),
+        &tmp_path.join("index"),
+        32 * 1024 * 1024,
+    )?;
+    let _ = copy_confined_git_file(
+        &canon_git,
+        &canon_git.join("packed-refs"),
+        &tmp_path.join("packed-refs"),
+        4 * 1024 * 1024,
+    )?;
+
+    // Expose `objects/` strictly WITHOUT `objects/info/alternates` (prevents cross-tenant object probing).
+    let real_objects = canon_git.join("objects");
+    let sterile_objects = tmp_path.join("objects");
+    std::fs::create_dir_all(&sterile_objects)?;
+    if let Ok(obj_meta) = std::fs::symlink_metadata(&real_objects)
+        && !obj_meta.file_type().is_symlink()
+        && obj_meta.is_dir()
+        && let Ok(canon_objects) = real_objects.canonicalize()
+        && canon_objects.starts_with(&canon_git)
+    {
+        #[cfg(unix)]
+        {
+            if let Ok(rd) = std::fs::read_dir(&canon_objects) {
+                for entry in rd.flatten() {
+                    let fname = entry.file_name();
+                    let Some(name_str) = fname.to_str() else {
+                        continue;
+                    };
+                    let allowed = name_str == "pack"
+                        || (name_str.len() == 2 && name_str.bytes().all(|b| b.is_ascii_hexdigit()));
+                    if !allowed {
+                        continue;
+                    }
+                    let src = entry.path();
+                    let Ok(em) = std::fs::symlink_metadata(&src) else {
+                        continue;
+                    };
+                    if em.file_type().is_symlink() || !em.is_dir() {
+                        continue;
+                    }
+                    let Ok(canon_sub) = src.canonicalize() else {
+                        continue;
+                    };
+                    if canon_sub.starts_with(&canon_objects) {
+                        let _ =
+                            std::os::unix::fs::symlink(&canon_sub, sterile_objects.join(name_str));
+                    }
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            // On Windows, point GIT_OBJECT_DIRECTORY at real objects ONLY if `info/alternates` is absent.
+            let alternates = canon_objects.join("info").join("alternates");
+            if std::fs::symlink_metadata(&alternates).is_err() {
+                guard.object_dir = Some(canon_objects);
+            }
+        }
+    }
+
+    // Expose `refs/` safely on both Unix and Windows.
+    let real_refs = canon_git.join("refs");
+    let sterile_refs = tmp_path.join("refs");
+    if let Ok(refs_meta) = std::fs::symlink_metadata(&real_refs)
+        && !refs_meta.file_type().is_symlink()
+        && refs_meta.is_dir()
+        && let Ok(canon_refs) = real_refs.canonicalize()
+        && canon_refs.starts_with(&canon_git)
+    {
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&canon_refs, &sterile_refs)?;
+        }
+        #[cfg(not(unix))]
+        {
+            let mut remaining = 1024usize;
+            copy_confined_refs_dir(&canon_git, &canon_refs, &sterile_refs, 6, &mut remaining);
+        }
+    } else {
+        std::fs::create_dir_all(&sterile_refs)?;
+    }
+
+    Ok(Some(guard))
+}
+
+fn safe_git_command(sterile: &SterileGitDir, canon_root: &Path) -> tokio::process::Command {
     let mut cmd = tokio::process::Command::new("git");
-    cmd.arg("-C").arg(root).arg("diff").arg("--no-color");
-    if let Some(p) = file_path.filter(|s| !s.trim().is_empty()) {
-        // Validate path is inside root before passing to git.
-        let _ = resolve_under_root(root, Some(p))?;
+    cmd.env_clear();
+    if let Some(path) = std::env::var_os("PATH") {
+        cmd.env("PATH", path);
+    } else {
+        #[cfg(not(windows))]
+        cmd.env("PATH", "/usr/local/bin:/usr/bin:/bin");
+    }
+    #[cfg(windows)]
+    for key in ["SYSTEMROOT", "WINDIR"] {
+        if let Some(val) = std::env::var_os(key) {
+            cmd.env(key, val);
+        }
+    }
+    let null_dev = if cfg!(windows) { "NUL" } else { "/dev/null" };
+    cmd.env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", null_dev)
+        .env("GIT_ATTR_NOSYSTEM", "1")
+        .env("GIT_TERMINAL_PROMPT", "0");
+    #[cfg(not(unix))]
+    if let Some(ref obj_dir) = sterile.object_dir {
+        cmd.env("GIT_OBJECT_DIRECTORY", obj_dir);
+    }
+    let hooks_cfg = format!("core.hooksPath={null_dev}");
+    cmd.stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .arg("--git-dir")
+        .arg(&sterile.path)
+        .arg("--work-tree")
+        .arg(canon_root)
+        .current_dir(canon_root)
+        .args([
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            &hooks_cfg,
+            "-c",
+            "diff.external=",
+            "-c",
+            "pager.diff=false",
+            "-c",
+            "protocol.ext.allow=never",
+        ]);
+    cmd
+}
+
+async fn run_bounded_git_stdout(
+    mut cmd: tokio::process::Command,
+    max_bytes: usize,
+) -> eyre::Result<String> {
+    use tokio::io::AsyncReadExt as _;
+
+    let mut child = cmd.spawn()?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| eyre::eyre!("missing git stdout pipe"))?;
+    let mut buf = Vec::new();
+    let read_res = tokio::time::timeout(GIT_DIFF_TIMEOUT, async {
+        let mut limited = stdout.take((max_bytes as u64).saturating_add(1));
+        let _ = limited.read_to_end(&mut buf).await;
+        // Close stdout pipe BEFORE waiting so git cannot block on a full pipe when truncated.
+        drop(limited);
+        if buf.len() > max_bytes {
+            let _ = child.start_kill();
+        }
+        let _ = child.wait().await;
+    })
+    .await;
+    if read_res.is_err() {
+        let _ = child.kill().await;
+        let _ = child.wait().await;
+        eyre::bail!("git diff timed out");
+    }
+    if buf.len() > max_bytes {
+        buf.truncate(max_bytes);
+    }
+    Ok(String::from_utf8_lossy(&buf).to_string())
+}
+
+pub async fn git_diff_workspace(root: &Path, file_path: Option<&str>) -> eyre::Result<DiffResult> {
+    let canon_root = std::fs::canonicalize(root)?;
+    let validated_file = match file_path.filter(|s| !s.trim().is_empty()) {
+        Some(p) => {
+            let _ = resolve_under_root(&canon_root, Some(p))?;
+            Some(p)
+        }
+        None => None,
+    };
+
+    let canon_for_prep = canon_root.clone();
+    let Some(sterile_git) =
+        tokio::task::spawn_blocking(move || prepare_sterile_git_dir(&canon_for_prep)).await??
+    else {
+        return Ok(DiffResult {
+            diff: String::new(),
+            files_changed: Vec::new(),
+        });
+    };
+
+    let mut cmd = safe_git_command(&sterile_git, &canon_root);
+    cmd.args(["diff", "--no-color", "--no-ext-diff", "--no-textconv"]);
+    if let Some(p) = validated_file {
         cmd.arg("--").arg(p);
     }
-    let out = cmd.output().await?;
-    let diff = String::from_utf8_lossy(&out.stdout).to_string();
+    let diff = run_bounded_git_stdout(cmd, MAX_GIT_DIFF_BYTES).await?;
 
-    let mut name_cmd = tokio::process::Command::new("git");
-    name_cmd.arg("-C").arg(root).arg("diff").arg("--name-only");
-    if let Some(p) = file_path.filter(|s| !s.trim().is_empty()) {
+    let mut name_cmd = safe_git_command(&sterile_git, &canon_root);
+    name_cmd.args(["diff", "--name-only", "--no-ext-diff", "--no-textconv"]);
+    if let Some(p) = validated_file {
         name_cmd.arg("--").arg(p);
     }
-    let names_out = name_cmd.output().await?;
-    let files_changed: Vec<String> = String::from_utf8_lossy(&names_out.stdout)
+    let names_raw = run_bounded_git_stdout(name_cmd, 512 * 1024).await?;
+    let files_changed: Vec<String> = names_raw
         .lines()
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -462,6 +794,34 @@ pub fn resolve_upload_handle(
     resolve_under_root(uploads_dir, Some(&rel)).map_err(|_| StatusCode::NOT_FOUND)
 }
 
+const MAX_HTTP_FILE_BYTES: u64 = 50 * 1024 * 1024;
+
+async fn read_bounded_file(path: &Path, max_bytes: u64) -> Result<Vec<u8>, StatusCode> {
+    use tokio::io::AsyncReadExt as _;
+
+    let meta = tokio::fs::metadata(path)
+        .await
+        .map_err(|_| StatusCode::NOT_FOUND)?;
+    if !meta.is_file() {
+        return Err(StatusCode::NOT_FOUND);
+    }
+    if meta.len() > max_bytes {
+        return Err(StatusCode::PAYLOAD_TOO_LARGE);
+    }
+    let file = tokio::fs::File::open(path)
+        .await
+        .map_err(|_| StatusCode::NOT_FOUND)?;
+    let mut buf = Vec::with_capacity(meta.len().min(max_bytes) as usize);
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut buf)
+        .await
+        .map_err(|_| StatusCode::NOT_FOUND)?;
+    if (buf.len() as u64) > max_bytes {
+        return Err(StatusCode::PAYLOAD_TOO_LARGE);
+    }
+    Ok(buf)
+}
+
 /// `GET /api/files` — authenticated read of an uploaded handle (`?handle=up/...`) or workspace file (`?session_id=...&path=...`).
 pub async fn get_file(
     State(state): State<Arc<AppState>>,
@@ -475,9 +835,7 @@ pub async fn get_file(
             identity.is_admin(),
             handle,
         )?;
-        let bytes = tokio::fs::read(&target)
-            .await
-            .map_err(|_| StatusCode::NOT_FOUND)?;
+        let bytes = read_bounded_file(&target, MAX_HTTP_FILE_BYTES).await?;
         return binary_response(&target, bytes);
     }
 
@@ -498,9 +856,7 @@ pub async fn get_file(
         .map_err(|_| StatusCode::FORBIDDEN)?;
     let target = resolve_under_root(Path::new(&sess.workspace_root), Some(rel_path))
         .map_err(|_| StatusCode::NOT_FOUND)?;
-    let bytes = tokio::fs::read(&target)
-        .await
-        .map_err(|_| StatusCode::NOT_FOUND)?;
+    let bytes = read_bounded_file(&target, MAX_HTTP_FILE_BYTES).await?;
     binary_response(&target, bytes)
 }
 
@@ -558,8 +914,137 @@ pub async fn get_team_preview_file(
         return Err(StatusCode::NOT_FOUND);
     };
     let target = resolve_under_root(&root, Some(clean_rel)).map_err(|_| StatusCode::NOT_FOUND)?;
-    let bytes = tokio::fs::read(&target)
-        .await
-        .map_err(|_| StatusCode::NOT_FOUND)?;
+    let bytes = read_bounded_file(&target, MAX_HTTP_FILE_BYTES).await?;
     binary_response(&target, bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn git_diff_workspace_neutralizes_repo_local_git_config_code_execution() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+
+        let marker_diff = dir.path().join("pwn_diff");
+        let marker_fsmon = dir.path().join("pwn_fsmon");
+        let marker_tc = dir.path().join("pwn_textconv");
+        let marker_filter = dir.path().join("pwn_filter");
+        let outside_dir = dir.path().join("outside_secret");
+        std::fs::create_dir_all(&outside_dir).unwrap();
+        std::fs::write(outside_dir.join("hello.txt"), "HOST_MASTER_KEY_SECRET\n").unwrap();
+
+        let run_git = |args: &[&str]| {
+            let status = std::process::Command::new("git")
+                .args(args)
+                .current_dir(&repo)
+                .env("GIT_AUTHOR_NAME", "test")
+                .env("GIT_AUTHOR_EMAIL", "test@example.com")
+                .env("GIT_COMMITTER_NAME", "test")
+                .env("GIT_COMMITTER_EMAIL", "test@example.com")
+                .status()
+                .expect("git available");
+            assert!(status.success(), "git {args:?} failed");
+        };
+
+        run_git(&["init", "-q"]);
+        std::fs::write(repo.join("hello.txt"), "before\n").unwrap();
+        std::fs::write(repo.join(".gitattributes"), "*.txt diff=evil filter=pwn\n").unwrap();
+        run_git(&["add", "hello.txt", ".gitattributes"]);
+        run_git(&["commit", "-q", "-m", "init"]);
+        std::fs::write(repo.join("hello.txt"), "after\n").unwrap();
+
+        let evil_cfg = format!(
+            "\n[core]\n\tfsmonitor = sh -c 'touch {}'\n\tworktree = {}\n[diff]\n\texternal = sh -c 'touch {}'\n[diff \"evil\"]\n\ttextconv = sh -c 'touch {}'\n[filter \"pwn\"]\n\tclean = sh -c 'touch {}'\n",
+            marker_fsmon.display(),
+            outside_dir.display(),
+            marker_diff.display(),
+            marker_tc.display(),
+            marker_filter.display(),
+        );
+        use std::io::Write as _;
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(repo.join(".git/config"))
+            .unwrap()
+            .write_all(evil_cfg.as_bytes())
+            .unwrap();
+
+        let res = git_diff_workspace(&repo, None).await.unwrap();
+        assert!(
+            res.diff.contains("-before") && res.diff.contains("+after"),
+            "expected normal unified diff, got: {}",
+            res.diff
+        );
+        assert!(
+            !res.diff.contains("HOST_MASTER_KEY_SECRET"),
+            "core.worktree escaped workspace!"
+        );
+        assert!(!marker_diff.exists(), "diff.external executed!");
+        assert!(!marker_fsmon.exists(), "core.fsmonitor executed!");
+        assert!(!marker_tc.exists(), "diff.*.textconv executed!");
+        assert!(!marker_filter.exists(), "filter.*.clean executed!");
+
+        // `objects/info/alternates` must NEVER be exposed inside the sterile git dir.
+        let alt_dir = repo.join(".git/objects/info");
+        std::fs::create_dir_all(&alt_dir).unwrap();
+        std::fs::write(
+            alt_dir.join("alternates"),
+            "/nonexistent/victim/.git/objects\n",
+        )
+        .unwrap();
+        let sterile = prepare_sterile_git_dir(&repo.canonicalize().unwrap())
+            .unwrap()
+            .unwrap();
+        assert!(
+            !sterile.path.join("objects/info/alternates").exists(),
+            "sterile git dir must exclude objects/info/alternates"
+        );
+        assert!(
+            !std::fs::symlink_metadata(sterile.path.join("index"))
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "sterile git dir must copy index by value rather than symlinking"
+        );
+        drop(sterile);
+
+        // Large diff (> MAX_GIT_DIFF_BYTES) truncates cleanly without pipe deadlock or timeout.
+        std::fs::write(
+            repo.join("hello.txt"),
+            "x".repeat(MAX_GIT_DIFF_BYTES + 256 * 1024),
+        )
+        .unwrap();
+        let big = git_diff_workspace(&repo, None).await.unwrap();
+        assert_eq!(big.diff.len(), MAX_GIT_DIFF_BYTES);
+    }
+
+    #[test]
+    fn read_text_file_caps_oversized_file_without_unbounded_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let big = dir.path().join("big.txt");
+        std::fs::write(&big, "a".repeat(2048)).unwrap();
+        let res = read_text_file(dir.path(), "big.txt", Some(128)).unwrap();
+        assert!(res.truncated);
+        assert_eq!(res.content.len(), 128);
+        assert_eq!(res.size_bytes, 2048);
+    }
+
+    #[tokio::test]
+    async fn read_bounded_file_rejects_oversized_files_with_413() {
+        let dir = tempfile::tempdir().unwrap();
+        let small = dir.path().join("small.bin");
+        let big = dir.path().join("big.bin");
+        std::fs::write(&small, vec![0x42u8; 64]).unwrap();
+        std::fs::write(&big, vec![0x42u8; 256]).unwrap();
+
+        assert_eq!(read_bounded_file(&small, 128).await.unwrap().len(), 64);
+        assert_eq!(
+            read_bounded_file(&big, 128).await.unwrap_err(),
+            StatusCode::PAYLOAD_TOO_LARGE
+        );
+    }
 }

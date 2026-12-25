@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "Minimal Octos CLI (chat, serve, init, mcp, user)"
+description = "Minimal Octos CLI (chat, serve, init, ext, skill, mcp, goal, cron, user, migrate)"
 
 [[bin]]
 name = "octos"

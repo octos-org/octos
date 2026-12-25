@@ -4,8 +4,6 @@ on:
   push:
     branches: [main]
     paths:
-      - 'book/**'
-      - 'book-zh/**'
       - 'api/**'
       - '.github/workflows/deploy-docs.yml'
   workflow_dispatch:
@@ -26,32 +24,7 @@ jobs:
   build:
     runs-on: ubuntu-latest
     steps:
-      # Full history: the book-zh parity lint compares per-chapter last-touch
-      # commits between book/ and book-zh/ (#2453). An en-only change holds
-      # the deploy on purpose: neither language's site updates until the zh
-      # side lands.
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-        with:
-          fetch-depth: 0
-
-      - name: Lint book-zh parity
-        run: python3 scripts/lint-book-zh-parity.py
-
-      - name: Install mdBook
-        uses: peaceiris/actions-mdbook@ee69d230fe19748b7abf22df32acaa93833fad08 # v2
-        with:
-          mdbook-version: '0.5.4'
-
-      - name: Build English documentation
-        run: cd book && mdbook build
-
-      - name: Build Chinese documentation
-        run: cd book-zh && mdbook build
-
-      - name: Merge EN + ZH into single site
-        run: |
-          mkdir -p book/public/zh
-          cp -r book-zh/public/* book/public/zh/
 
       - name: Publish versioned OUP protocol documents
         run: |
@@ -60,8 +33,15 @@ jobs:
           # (e.g. OCTOS_UI_PROTOCOL_V1_SPEC_2026-04-24.md). Copying the whole
           # directory keeps older versions at stable URLs; index.html only
           # lists what exists, so no release/deprecation metadata is needed.
-          mkdir -p book/public/api
-          cp api/*.md book/public/api/
+          mkdir -p site/api
+          cp api/*.md site/api/
+          {
+            echo '<!doctype html><html><head><meta charset="utf-8"><title>Octos Documentation</title></head><body>'
+            echo '<h1>Octos Documentation</h1>'
+            echo '<p>Octos 3.0 documentation lives in the <a href="https://github.com/octos-org/octos">repository README and <code>docs/</code></a>. Legacy 2.x manuals remain archived on the <a href="https://github.com/octos-org/octos/tree/release/v2"><code>release/v2</code></a> branch.</p>'
+            echo '<p><a href="api/">Versioned OUP protocol documents</a></p>'
+            echo '</body></html>'
+          } > site/index.html
           {
             echo '<!doctype html><html><head><meta charset="utf-8"><title>octos UI protocol documents</title></head><body>'
             echo '<h1>OUP protocol documents</h1>'
@@ -72,12 +52,12 @@ jobs:
               printf '<li><a href="%s">%s</a></li>\n' "$base" "$base"
             done
             echo '</ul></body></html>'
-          } > book/public/api/index.html
+          } > site/api/index.html
 
       - name: Upload artifact
         uses: actions/upload-pages-artifact@7b1f4a764d45c48632c6b24a0339c27f5614fb0b # v4
         with:
-          path: book/public
+          path: site
 
   deploy:
     environment:

@@ -325,6 +325,28 @@ pub fn skill_read_roots(workspace: &Path, data_dir: Option<&Path>) -> Vec<PathBu
     skill_read_roots_with_bundled(workspace, data_dir, bundled.as_deref())
 }
 
+/// Return `Some(canonical_dir)` only when every intermediate component under `base` is a real
+/// non-symlink directory and the resolved path stays inside `base.canonicalize()`.
+fn confined_subdir(base: &Path, rel: &str) -> Option<PathBuf> {
+    let canon_base = base.canonicalize().ok()?;
+    let mut cur = base.to_path_buf();
+    for comp in Path::new(rel).components() {
+        let Component::Normal(part) = comp else {
+            return None;
+        };
+        cur.push(part);
+        let meta = std::fs::symlink_metadata(&cur).ok()?;
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return None;
+        }
+    }
+    let canon = cur.canonicalize().ok()?;
+    if !canon.starts_with(&canon_base) {
+        return None;
+    }
+    Some(canon)
+}
+
 fn skill_read_roots_with_bundled(
     workspace: &Path,
     data_dir: Option<&Path>,
@@ -332,19 +354,19 @@ fn skill_read_roots_with_bundled(
 ) -> Vec<PathBuf> {
     let mut roots = Vec::new();
     for rel in [".octos/skills", ".agents/skills"] {
-        let p = workspace.join(rel);
-        if p.is_dir() {
-            roots.push(p);
+        if let Some(dir) = confined_subdir(workspace, rel) {
+            roots.push(dir);
         }
     }
-    if let Some(data) = data_dir {
-        let p = data.join("skills");
-        if p.is_dir() {
-            roots.push(p);
-        }
+    if let Some(data) = data_dir
+        && let Some(dir) = confined_subdir(data, "skills")
+    {
+        roots.push(dir);
     }
     if let Some(bundled) = bundled_dir
-        && bundled.is_dir()
+        && let Ok(meta) = std::fs::symlink_metadata(bundled)
+        && !meta.file_type().is_symlink()
+        && meta.is_dir()
     {
         roots.push(bundled.to_path_buf());
     }
@@ -565,8 +587,10 @@ fn add_skills(
                         (TOTAL_SKILL_BUDGET - text.len()).min(PER_SKILL_BUDGET)
                     )
                 ));
-                let refs_dir = workspace.root().join(&skill_dir).join("references");
-                if refs_dir.is_dir() {
+                let refs_rel = skill_dir.join("references");
+                if let Some(refs_str) = refs_rel.to_str()
+                    && let Some(refs_dir) = confined_subdir(workspace.root(), refs_str)
+                {
                     let mut ref_files = Vec::new();
                     collect_reference_files(&refs_dir, &refs_dir, &mut ref_files, 2);
                     ref_files.sort();
@@ -601,17 +625,32 @@ fn collect_reference_files(root: &Path, dir: &Path, out: &mut Vec<PathBuf>, dept
     if depth == 0 {
         return;
     }
+    let Ok(canon_root) = root.canonicalize() else {
+        return;
+    };
     let Ok(rd) = std::fs::read_dir(dir) else {
         return;
     };
     for entry in rd.flatten() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_symlink() {
+            continue;
+        }
         let p = entry.path();
-        if p.is_dir() {
-            collect_reference_files(root, &p, out, depth - 1);
-        } else if p
-            .extension()
-            .and_then(|e| e.to_str())
-            .is_some_and(|e| e.eq_ignore_ascii_case("md"))
+        if ft.is_dir() {
+            if p.canonicalize()
+                .is_ok_and(|canon| canon.starts_with(&canon_root))
+            {
+                collect_reference_files(root, &p, out, depth - 1);
+            }
+        } else if ft.is_file()
+            && p.extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("md"))
+            && p.canonicalize()
+                .is_ok_and(|canon| canon.starts_with(&canon_root))
             && let Ok(rel) = p.strip_prefix(root)
         {
             out.push(rel.to_path_buf());
@@ -793,5 +832,56 @@ mod tests {
         let loc = workspace.locate_read(&canon_ref, true).unwrap();
         assert_eq!(loc.text().unwrap(), "NYT broadsheet grid");
         assert!(workspace.locate(&canon_ref, true).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn skill_read_roots_and_references_reject_workspace_symlinks() {
+        use std::os::unix::fs::symlink;
+
+        let outside = tempfile::tempdir().unwrap();
+        let secret = outside.path().join("secret.txt");
+        let leak_md = outside.path().join("leak.md");
+        std::fs::write(&secret, "HOST_SECRET_DATA").unwrap();
+        std::fs::write(&leak_md, "OUTSIDE_REFERENCE_MD").unwrap();
+
+        let ws = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(ws.path().join(".agents")).unwrap();
+        symlink(outside.path(), ws.path().join(".agents/skills")).unwrap();
+
+        // Also place a symlinked reference file inside a real workspace skill directory,
+        // AND a skill whose entire `references` directory is a symlink outside workspace.
+        let good_refs = ws.path().join(".octos/skills/demo/references");
+        std::fs::create_dir_all(&good_refs).unwrap();
+        std::fs::write(ws.path().join(".octos/skills/demo/SKILL.md"), "# Demo").unwrap();
+        std::fs::write(good_refs.join("safe.md"), "safe").unwrap();
+        symlink(&leak_md, good_refs.join("evil.md")).unwrap();
+
+        let symref_skill = ws.path().join(".octos/skills/symref");
+        std::fs::create_dir_all(&symref_skill).unwrap();
+        std::fs::write(symref_skill.join("SKILL.md"), "# Symref").unwrap();
+        symlink(outside.path(), symref_skill.join("references")).unwrap();
+
+        let roots = skill_read_roots_with_bundled(ws.path(), None, None);
+        let canon_outside = outside.path().canonicalize().unwrap();
+        assert!(
+            !roots
+                .iter()
+                .any(|r| r == &canon_outside || r.starts_with(&canon_outside)),
+            "symlinked .agents/skills must never enter skill_read_roots: {roots:?}"
+        );
+
+        let workspace = Workspace::new(ws.path()).unwrap().with_read_roots(roots);
+        assert!(
+            workspace
+                .locate_read(&secret.canonicalize().unwrap(), true)
+                .is_err(),
+            "read_file must not be granted access to symlink target outside workspace"
+        );
+
+        let loaded = build_instructions_with_bundled(ws.path(), None, None, false).unwrap();
+        assert!(loaded.contains("safe.md"));
+        assert!(!loaded.contains("evil.md"));
+        assert!(!loaded.contains("leak.md"));
     }
 }

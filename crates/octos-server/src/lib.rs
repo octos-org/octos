@@ -9,6 +9,7 @@ pub mod harness_backend;
 pub mod hub;
 pub mod mcp;
 pub mod rpc;
+pub mod skills;
 pub mod stdio;
 pub mod ws;
 
@@ -31,7 +32,7 @@ use tower_http::trace::TraceLayer;
 use uuid::Uuid;
 
 pub use auth::AuthIdentity;
-pub use backend::{DefaultTurnBackend, TurnBackend, TurnEvent, TurnHandle, TurnRequest};
+pub use backend::{TurnBackend, TurnEvent, TurnHandle, TurnRequest};
 pub use harness_backend::HarnessTurnBackend;
 pub use stdio::serve_stdio;
 
@@ -163,12 +164,13 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             auth::require_auth,
         ));
 
+    let solo_mode = state.config.solo_mode;
     let cors = CorsLayer::new()
-        .allow_origin(AllowOrigin::predicate(|origin, _| {
+        .allow_origin(AllowOrigin::predicate(move |origin, req_parts| {
             origin
                 .to_str()
                 .ok()
-                .is_some_and(auth::is_allowed_browser_origin)
+                .is_some_and(|raw| auth::is_allowed_cors_origin(raw, &req_parts.headers, solo_mode))
         }))
         .allow_methods(Any)
         .allow_headers(AllowHeaders::mirror_request());
@@ -291,7 +293,7 @@ mod tests {
         let mut cfg = ServerConfig::new("127.0.0.1:0".parse().unwrap(), solo, ws);
         cfg.admin_token = admin_token.map(ToOwned::to_owned);
         cfg.allow_missing_connect_info_for_tests = true;
-        let state = AppState::new(cfg, store, Arc::new(DefaultTurnBackend::new()));
+        let state = AppState::new(cfg, store, Arc::new(backend::StubTurnBackend::new()));
         (dir, state)
     }
 
@@ -1139,6 +1141,7 @@ mod tests {
         let local_cookie = Request::builder()
             .uri("/api/auth/me")
             .header("cookie", format!("octos_session={tok}"))
+            .header("host", "127.0.0.1:8080")
             .header("origin", "http://localhost:5173")
             .body(Body::empty())
             .unwrap();
@@ -1150,6 +1153,24 @@ mod tests {
                 .unwrap()
                 .status(),
             StatusCode::OK
+        );
+
+        // Localhost Origin against a remote multi-user Host must be rejected (blocks localhost CSWSH).
+        let remote_localhost_cookie = Request::builder()
+            .uri("/api/auth/me")
+            .header("cookie", format!("octos_session={tok}"))
+            .header("host", "octos.example.com")
+            .header("origin", "http://localhost:5173")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(
+            multi_app
+                .clone()
+                .oneshot(remote_localhost_cookie)
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::FORBIDDEN
         );
 
         // Same-origin LAN & reverse-proxy cookie requests succeed without OCTOS_CORS_ORIGINS

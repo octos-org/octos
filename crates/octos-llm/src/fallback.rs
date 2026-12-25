@@ -79,6 +79,7 @@ pub struct FallbackProvider {
     cooldown: Duration,
     cooldown_until: Arc<Mutex<Vec<Option<Instant>>>>,
     contexts: Arc<Mutex<HashMap<String, FallbackContext>>>,
+    work_groups: Arc<Mutex<HashMap<String, usize>>>,
     context_tick: Arc<AtomicU64>,
     eviction_drop_failures: Arc<AtomicU64>,
 }
@@ -95,6 +96,7 @@ impl FallbackProvider {
             cooldown: DEFAULT_ROUTE_COOLDOWN,
             cooldown_until: Arc::new(Mutex::new(vec![None; len])),
             contexts: Arc::new(Mutex::new(HashMap::new())),
+            work_groups: Arc::new(Mutex::new(HashMap::new())),
             context_tick: Arc::new(AtomicU64::new(1)),
             eviction_drop_failures: Arc::new(AtomicU64::new(0)),
         }
@@ -121,7 +123,10 @@ impl FallbackProvider {
 
     fn candidate_order(&self) -> Vec<usize> {
         let now = Instant::now();
-        let slots = self.cooldown_until.lock().unwrap();
+        let slots = self
+            .cooldown_until
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let mut active = Vec::with_capacity(self.providers.len());
         let mut cooled = Vec::new();
         for (idx, until) in slots.iter().enumerate() {
@@ -139,13 +144,23 @@ impl FallbackProvider {
         if self.cooldown.is_zero() {
             return;
         }
-        if let Some(slot) = self.cooldown_until.lock().unwrap().get_mut(idx) {
+        if let Some(slot) = self
+            .cooldown_until
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_mut(idx)
+        {
             *slot = Some(Instant::now() + self.cooldown);
         }
     }
 
     fn clear_cooldown(&self, idx: usize) {
-        if let Some(slot) = self.cooldown_until.lock().unwrap().get_mut(idx) {
+        if let Some(slot) = self
+            .cooldown_until
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_mut(idx)
+        {
             *slot = None;
         }
     }
@@ -161,7 +176,7 @@ impl FallbackProvider {
 
     async fn insert_context(&self, id: String, mut ctx: FallbackContext) {
         let evicted = {
-            let mut map = self.contexts.lock().unwrap();
+            let mut map = self.contexts.lock().unwrap_or_else(|e| e.into_inner());
             let mut evicted = Vec::new();
             while map.len() >= MAX_FALLBACK_CONTEXTS {
                 let Some(oldest) = map
@@ -264,7 +279,7 @@ impl FallbackProvider {
     async fn route_context_id(&self, logical_id: &str, route_idx: usize) -> Option<String> {
         let control = self.providers.get(route_idx)?.provider.control()?;
         {
-            let mut map = self.contexts.lock().unwrap();
+            let mut map = self.contexts.lock().unwrap_or_else(|e| e.into_inner());
             let entry = map.get_mut(logical_id)?;
             entry.last_used = self.next_context_tick();
             if let Some(existing) = entry.route_ids.get(route_idx).and_then(Option::as_ref) {
@@ -278,7 +293,7 @@ impl FallbackProvider {
             Missing,
         }
         let claim = {
-            let mut map = self.contexts.lock().unwrap();
+            let mut map = self.contexts.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(entry) = map.get_mut(logical_id) {
                 entry.last_used = self.next_context_tick();
                 if let Some(slot) = entry.route_ids.get_mut(route_idx) {
@@ -326,7 +341,7 @@ impl FallbackProvider {
     }
 
     fn active_route_context(&self, logical_id: &str) -> Option<(usize, String)> {
-        let mut map = self.contexts.lock().unwrap();
+        let mut map = self.contexts.lock().unwrap_or_else(|e| e.into_inner());
         let entry = map.get_mut(logical_id)?;
         entry.last_used = self.next_context_tick();
         if let Some(active) = entry.active_route
@@ -396,7 +411,11 @@ impl FallbackProvider {
             let Some(err) = failed else {
                 self.clear_cooldown(idx);
                 if let Some(ref logical_id) = logical_context
-                    && let Some(ctx) = self.contexts.lock().unwrap().get_mut(logical_id)
+                    && let Some(ctx) = self
+                        .contexts
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .get_mut(logical_id)
                 {
                     ctx.active_route = Some(idx);
                     ctx.last_used = self.next_context_tick();
@@ -440,7 +459,7 @@ impl SessionControl for FallbackProvider {
             let mut active_route = None;
             if let Some(parent_id) = parent {
                 let parent_snapshot = {
-                    let mut map = self.contexts.lock().unwrap();
+                    let mut map = self.contexts.lock().unwrap_or_else(|e| e.into_inner());
                     map.get_mut(parent_id).map(|entry| {
                         entry.last_used = self.next_context_tick();
                         (entry.route_ids.clone(), entry.active_route)
@@ -526,7 +545,11 @@ impl SessionControl for FallbackProvider {
 
     fn drop_context<'a>(&'a self, id: &'a str) -> BoxFuture<'a, Result<(), Error>> {
         Box::pin(async move {
-            let removed = self.contexts.lock().unwrap().remove(id);
+            let removed = self
+                .contexts
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(id);
             if let Some(entry) = removed {
                 Self::drop_route_contexts(&self.providers, entry.route_ids).await?;
             }
@@ -574,7 +597,7 @@ impl SessionControl for FallbackProvider {
         // Cross-process snapshots are bound to the primary route's endpoint/model,
         // so refuse to export a backup route's context ID after failover.
         let primary_ctx = {
-            let mut map = self.contexts.lock().unwrap();
+            let mut map = self.contexts.lock().unwrap_or_else(|e| e.into_inner());
             let entry = map.get_mut(id)?;
             entry.last_used = self.next_context_tick();
             match entry.active_route {
@@ -602,7 +625,7 @@ impl SessionControl for FallbackProvider {
         sent: Vec<Message>,
     ) {
         let primary_ctx = {
-            let mut map = self.contexts.lock().unwrap();
+            let mut map = self.contexts.lock().unwrap_or_else(|e| e.into_inner());
             let Some(entry) = map.get_mut(id) else {
                 return;
             };
@@ -641,9 +664,19 @@ impl SessionControl for FallbackProvider {
             let Some(control) = self.providers.get(idx).and_then(|p| p.provider.control()) else {
                 return Ok(None);
             };
-            control
+            let group_id = control
                 .create_work_group(expected_members, straggler_boost)
-                .await
+                .await?;
+            if let Some(ref gid) = group_id {
+                let mut groups = self.work_groups.lock().unwrap_or_else(|e| e.into_inner());
+                if groups.len() >= 256
+                    && let Some(stale) = groups.keys().next().cloned()
+                {
+                    groups.remove(&stale);
+                }
+                groups.insert(gid.clone(), idx);
+            }
+            Ok(group_id)
         })
     }
 
@@ -662,7 +695,13 @@ impl SessionControl for FallbackProvider {
 
     fn seal_work_group<'a>(&'a self, group_id: &'a str) -> BoxFuture<'a, Result<(), Error>> {
         Box::pin(async move {
-            let Some(&idx) = self.candidate_order().first() else {
+            let route_idx = self
+                .work_groups
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(group_id)
+                .or_else(|| self.candidate_order().first().copied());
+            let Some(idx) = route_idx else {
                 return Ok(());
             };
             let Some(control) = self.providers.get(idx).and_then(|p| p.provider.control()) else {

@@ -26,7 +26,6 @@ COPY crates/octos-cli/Cargo.toml crates/octos-cli/Cargo.toml
 RUN mkdir -p crates/octos-llm/src && touch crates/octos-llm/src/lib.rs && \
     mkdir -p crates/octos-kernel/src && touch crates/octos-kernel/src/lib.rs && \
     mkdir -p crates/octos-harness/src && touch crates/octos-harness/src/lib.rs && \
-    printf 'fn main() {}\n' > crates/octos-harness/src/main.rs && \
     mkdir -p crates/octos-ui-protocol/src && touch crates/octos-ui-protocol/src/lib.rs && \
     mkdir -p crates/octos-store/src && touch crates/octos-store/src/lib.rs && \
     mkdir -p crates/octos-server/src && touch crates/octos-server/src/lib.rs && \
@@ -70,7 +69,13 @@ COPY --from=builder /src/target/release/octos /usr/local/bin/octos
 COPY --from=builder /src/target/release/octos-office /usr/local/bin/octos-office
 COPY --from=builder /src/bundled-skills /usr/local/share/octos/bundled-skills
 
-RUN mkdir -p /root/.octos /workspace
+RUN groupadd --gid 1000 octos && \
+    useradd --uid 1000 --gid 1000 --create-home --home-dir /home/octos --shell /bin/bash octos && \
+    mkdir -p /home/octos/.octos /workspace && \
+    chown -R octos:octos /home/octos /workspace
+
+USER octos
+ENV HOME=/home/octos
 WORKDIR /workspace
 
 EXPOSE 8080

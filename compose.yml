@@ -23,7 +23,7 @@ services:
       OCTOS_SOLO_LOGIN: ${OCTOS_SOLO_LOGIN:-}
       RUST_LOG: ${RUST_LOG:-info}
     volumes:
-      - octos-data:/root/.octos
+      - octos-data:/home/octos/.octos
       - ${OCTOS_WORKSPACE:-.}:/workspace
     command: ["serve", "--host", "0.0.0.0", "--port", "8080", "--workspace", "/workspace"]
 
@@ -47,7 +47,7 @@ services:
       ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
       GEMINI_API_KEY: ${GEMINI_API_KEY:-}
     volumes:
-      - octos-data:/root/.octos
+      - octos-data:/home/octos/.octos
       - ${OCTOS_WORKSPACE:-.}:/workspace
     entrypoint: ["octos", "chat"]
     stdin_open: true

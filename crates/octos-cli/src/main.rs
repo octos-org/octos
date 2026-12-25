@@ -17,7 +17,7 @@ use eyre::{Result, WrapErr, bail, eyre};
 use octos_harness::{
     Agent, AgentConfig, ApprovalSink, CancellationToken, Effort, Hook, McpConfig, McpManager,
     Session, ToolCall, TurnEvent as HarnessEvent, instructions, instructions_without_memory_hint,
-    skill_read_roots,
+    parse_effort, skill_read_roots,
 };
 use octos_llm::{HttpProvider, Protocol};
 use octos_server::{
@@ -25,7 +25,7 @@ use octos_server::{
     auth::{LOGIN_LINK_TTL_SECS, SOLO_USER_ID},
     backend::TurnBackend,
     goal::GoalRunner,
-    harness_backend::{convert_history, parse_effort, parse_protocol},
+    harness_backend::{convert_history, parse_protocol},
 };
 use octos_store::Store;
 use octos_ui_protocol::{McpTransport, TurnUsage, UserRole};
@@ -719,7 +719,18 @@ async fn run_serve(data_dir: PathBuf, args: ServeArgs) -> Result<()> {
         .workspace
         .or_else(|| std::env::current_dir().ok())
         .unwrap_or_else(|| data_dir.clone());
-    let backend = Arc::new(HarnessTurnBackend::new().with_data_dir(data_dir));
+    let solo = args.stdio
+        || args.solo
+        || matches!(
+            std::env::var("OCTOS_SOLO_LOGIN").as_deref(),
+            Ok("1" | "true" | "TRUE" | "yes")
+        );
+    let backend = Arc::new(
+        HarnessTurnBackend::new()
+            .with_data_dir(data_dir)
+            .with_allow_full_permission(solo)
+            .with_allow_private_mcp_urls(octos_server::mcp::allow_private_urls(solo)),
+    );
 
     if args.stdio {
         let cfg = ServerConfig::new(SocketAddr::from(([127, 0, 0, 1], 0)), true, default_ws);
@@ -757,12 +768,6 @@ async fn run_serve(data_dir: PathBuf, args: ServeArgs) -> Result<()> {
         backend.shutdown().await;
         return res;
     }
-
-    let solo = args.solo
-        || matches!(
-            std::env::var("OCTOS_SOLO_LOGIN").as_deref(),
-            Ok("1" | "true" | "TRUE" | "yes")
-        );
     let admin_token = args.admin_token.or_else(|| {
         std::env::var("OCTOS_ADMIN_TOKEN")
             .ok()

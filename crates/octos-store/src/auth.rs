@@ -20,23 +20,6 @@ pub struct AuthSessionRecord {
     pub expires_at: DateTime<Utc>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum StoreError {
-    NotFound(String),
-    AlreadyExists(String),
-    InvalidInput(String),
-}
-
-impl std::fmt::Display for StoreError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::NotFound(m) | Self::AlreadyExists(m) | Self::InvalidInput(m) => f.write_str(m),
-        }
-    }
-}
-
-impl std::error::Error for StoreError {}
-
 fn row_to_user(row: &rusqlite::Row<'_>) -> rusqlite::Result<UserRecord> {
     let role_str: String = row.get(3)?;
     let created_ms: i64 = row.get(4)?;

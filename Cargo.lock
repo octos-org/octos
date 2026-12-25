@@ -1457,7 +1457,6 @@ dependencies = [
  "async-trait",
  "base64",
  "cap-primitives",
- "clap",
  "eyre",
  "futures",
  "globset",
@@ -1469,6 +1468,7 @@ dependencies = [
  "octos-llm",
  "rappct",
  "regex",
+ "reqwest",
  "rmcp",
  "rustix",
  "seccompiler",
@@ -1555,12 +1555,10 @@ dependencies = [
  "octos-ui-protocol",
  "rand 0.8.8",
  "rusqlite",
- "serde",
  "serde_json",
  "sha2",
  "subtle",
  "tempfile",
- "tracing",
  "uuid",
 ]
 
@@ -1571,7 +1569,6 @@ dependencies = [
  "chrono",
  "serde",
  "serde_json",
- "uuid",
 ]
 
 [[package]]

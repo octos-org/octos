@@ -937,7 +937,7 @@ impl OaspProvider {
 
     /// Verify any cross-process seeded contexts against the live engine epoch.
     fn reconcile_seeded_epoch(&self, current_epoch: &str) {
-        let mut held = self.held.lock().unwrap();
+        let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());
         for entry in held.values_mut() {
             if let Some(expected) = entry.seeded_epoch.take()
                 && expected != current_epoch
@@ -950,7 +950,7 @@ impl OaspProvider {
 
     /// Return the current engine epoch ID negotiated on `oasp/hello`, if known.
     pub fn engine_epoch_id(&self) -> Option<String> {
-        self.epoch.lock().unwrap().clone()
+        self.epoch.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     /// The SDK client, reconnecting when the previous link has closed.
@@ -977,7 +977,7 @@ impl OaspProvider {
             })?;
         let new_epoch = client.engine_epoch_id();
         let epoch_changed = if !new_epoch.is_empty() {
-            let mut epoch_slot = self.epoch.lock().unwrap();
+            let mut epoch_slot = self.epoch.lock().unwrap_or_else(|e| e.into_inner());
             let changed = epoch_slot.as_deref().is_some_and(|prev| prev != new_epoch);
             *epoch_slot = Some(new_epoch.to_string());
             changed
@@ -986,14 +986,17 @@ impl OaspProvider {
         };
         if epoch_changed {
             {
-                let mut held = self.held.lock().unwrap();
+                let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());
                 for entry in held.values_mut() {
                     entry.server = None;
                     entry.line.clear();
                     entry.seeded_epoch = None;
                 }
             }
-            self.system_roots.lock().unwrap().clear();
+            self.system_roots
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clear();
         }
         self.reconcile_seeded_epoch(new_epoch);
         *slot = Some(client.clone());
@@ -1053,7 +1056,7 @@ impl OaspProvider {
     /// already holds (with the count of messages already on the server), or an
     /// externally pre-warmed root context (`OASP_SHARED_CTX_ID`) on Turn 1.
     fn reuse(&self, request: &Request) -> Option<Reuse> {
-        let mut held = self.held.lock().unwrap();
+        let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(id) = request.context_id.as_ref()
             && let Some(entry) = held.get_mut(id)
         {
@@ -1133,7 +1136,11 @@ impl OaspProvider {
         // held continuation before returning or retrying whole so the next attempt
         // does not lean on that context.
         if let Some(id) = &request.context_id
-            && let Some(held) = self.held.lock().unwrap().get_mut(id)
+            && let Some(held) = self
+                .held
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get_mut(id)
         {
             // Its line is kept by name, to be freed when a reply replaces it.
             *held = Held {
@@ -1149,7 +1156,7 @@ impl OaspProvider {
         if let Some(stale_root) = reused_system_root {
             self.system_roots
                 .lock()
-                .unwrap()
+                .unwrap_or_else(|e| e.into_inner())
                 .retain(|entry| entry.server_ctx_id != stale_root);
         }
         let client = self
@@ -1182,7 +1189,7 @@ impl OaspProvider {
         if let Some(ctx_group) = request.context_id.as_deref().and_then(|id| {
             self.held
                 .lock()
-                .unwrap()
+                .unwrap_or_else(|e| e.into_inner())
                 .get(id)
                 .and_then(|entry| entry.group_id.clone())
         }) {
@@ -1307,7 +1314,11 @@ impl OaspProvider {
                 // The context now holds the request and this reply.
                 if let (Event::Done { blocks, .. }, Some(id)) = (&item, &request.context_id)
                     && let Some(server) = left.take()
-                    && let Some(held) = self.held.lock().unwrap().get_mut(id)
+                    && let Some(held) = self
+                        .held
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .get_mut(id)
                 {
                     // A reply to a whole request starts a new line; the one
                     // it replaces, as after a rewritten history, is freed.
@@ -1392,7 +1403,7 @@ impl OaspProvider {
 
     /// The server context a caller's context stands for, once a reply has left one.
     fn server(&self, id: &str) -> Option<String> {
-        let mut map = self.held.lock().unwrap();
+        let mut map = self.held.lock().unwrap_or_else(|e| e.into_inner());
         let held = map.get_mut(id)?;
         let server = held.server.clone()?;
         held.last_used = self.next_held_tick();
@@ -1401,7 +1412,7 @@ impl OaspProvider {
 
     async fn insert_held(&self, id: String, mut held: Held) {
         let evicted = {
-            let mut map = self.held.lock().unwrap();
+            let mut map = self.held.lock().unwrap_or_else(|e| e.into_inner());
             let mut evicted = Vec::new();
             while map.len() >= MAX_HELD_CONTEXTS {
                 let Some(oldest) = map
@@ -1445,7 +1456,7 @@ impl SessionControl for OaspProvider {
         Box::pin(async move {
             let id = Self::next_context_id();
             let parent = parent.and_then(|parent| {
-                let mut map = self.held.lock().unwrap();
+                let mut map = self.held.lock().unwrap_or_else(|e| e.into_inner());
                 let entry = map.get_mut(parent)?;
                 entry.last_used = self.next_held_tick();
                 Some(entry.clone())
@@ -1493,7 +1504,7 @@ impl SessionControl for OaspProvider {
             let client = self.client().await.map_err(|(e, _)| e)?;
             let epoch = client.engine_epoch_id().to_string();
             let cached = {
-                let mut roots = self.system_roots.lock().unwrap();
+                let mut roots = self.system_roots.lock().unwrap_or_else(|e| e.into_inner());
                 roots
                     .iter_mut()
                     .find(|entry| {
@@ -1524,33 +1535,50 @@ impl SessionControl for OaspProvider {
                     }
                     let root_ctx_id = forked.ctx_id;
                     let tick = self.next_held_tick();
-                    let mut roots = self.system_roots.lock().unwrap();
-                    if let Some(existing) = roots
-                        .iter_mut()
-                        .find(|entry| entry.system == system && entry.tools == tools)
+                    let mut evicted_roots: Vec<String> = Vec::new();
                     {
-                        existing.server_ctx_id = root_ctx_id.clone();
-                        existing.engine_epoch_id = epoch;
-                        existing.last_used = tick;
-                    } else {
-                        while roots.len() >= MAX_SYSTEM_ROOTS {
-                            if let Some((oldest_idx, _)) = roots
-                                .iter()
-                                .enumerate()
-                                .min_by_key(|(_, entry)| entry.last_used)
-                            {
-                                roots.swap_remove(oldest_idx);
-                            } else {
-                                break;
+                        let mut roots = self.system_roots.lock().unwrap_or_else(|e| e.into_inner());
+                        if let Some(existing) = roots
+                            .iter_mut()
+                            .find(|entry| entry.system == system && entry.tools == tools)
+                        {
+                            let old =
+                                std::mem::replace(&mut existing.server_ctx_id, root_ctx_id.clone());
+                            if !old.is_empty() && old != root_ctx_id {
+                                evicted_roots.push(old);
                             }
+                            existing.engine_epoch_id = epoch;
+                            existing.last_used = tick;
+                        } else {
+                            while roots.len() >= MAX_SYSTEM_ROOTS {
+                                if let Some((oldest_idx, _)) = roots
+                                    .iter()
+                                    .enumerate()
+                                    .min_by_key(|(_, entry)| entry.last_used)
+                                {
+                                    let removed = roots.swap_remove(oldest_idx);
+                                    if !removed.server_ctx_id.is_empty() {
+                                        evicted_roots.push(removed.server_ctx_id);
+                                    }
+                                } else {
+                                    break;
+                                }
+                            }
+                            roots.push(SystemRoot {
+                                system: system.to_string(),
+                                tools: tools.to_vec(),
+                                server_ctx_id: root_ctx_id.clone(),
+                                engine_epoch_id: epoch,
+                                last_used: tick,
+                            });
                         }
-                        roots.push(SystemRoot {
-                            system: system.to_string(),
-                            tools: tools.to_vec(),
-                            server_ctx_id: root_ctx_id.clone(),
-                            engine_epoch_id: epoch,
-                            last_used: tick,
-                        });
+                    }
+                    for evicted in evicted_roots {
+                        let _ = tokio::time::timeout(
+                            Duration::from_secs(5),
+                            client.ctx_drop(&evicted, false),
+                        )
+                        .await;
                     }
                     root_ctx_id
                 }
@@ -1575,7 +1603,11 @@ impl SessionControl for OaspProvider {
 
     fn drop_context<'a>(&'a self, id: &'a str) -> BoxFuture<'a, Result<(), Error>> {
         Box::pin(async move {
-            let held = self.held.lock().unwrap().remove(id);
+            let held = self
+                .held
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(id);
             if let Some(held) = held.filter(|held| !held.line.is_empty()) {
                 let client = self.client().await.map_err(|(e, _)| e)?;
                 Self::drop_line(&client, held.line)
@@ -1627,7 +1659,7 @@ impl SessionControl for OaspProvider {
 
     fn snapshot_context(&self, id: &str) -> Option<ContextSnapshot> {
         let (server_ctx_id, known_messages, system_tools_sha256, seeded_epoch) = {
-            let held = self.held.lock().unwrap();
+            let held = self.held.lock().unwrap_or_else(|e| e.into_inner());
             let entry = held.get(id)?;
             let server = entry.server.clone()?;
             let digest = crate::system_tools_digest(&entry.system, &entry.tools);
@@ -1636,7 +1668,7 @@ impl SessionControl for OaspProvider {
         let engine_epoch_id = self
             .epoch
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .clone()
             .or(seeded_epoch)
             .unwrap_or_default();
@@ -1663,13 +1695,17 @@ impl SessionControl for OaspProvider {
         {
             return;
         }
-        if let Some(current_epoch) = self.epoch.lock().unwrap().as_deref()
+        if let Some(current_epoch) = self
+            .epoch
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_deref()
             && current_epoch != snapshot.engine_epoch_id
         {
             return;
         }
         let tick = self.next_held_tick();
-        let mut held = self.held.lock().unwrap();
+        let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());
         let entry = held.entry(id.to_string()).or_default();
         entry.server = Some(snapshot.server_ctx_id);
         entry.line.clear();
@@ -1701,7 +1737,7 @@ impl SessionControl for OaspProvider {
         if group_id.is_empty() {
             return;
         }
-        let mut held = self.held.lock().unwrap();
+        let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(entry) = held.get_mut(id) {
             entry.group_id = Some(group_id.to_string());
         }

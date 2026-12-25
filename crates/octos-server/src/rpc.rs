@@ -44,9 +44,10 @@ use crate::goal::{
     handle_goal_update,
 };
 use crate::mcp::{
-    allow_private_urls, build_safe_http_client, install_skill, is_disallowed_ip, list_local_skills,
-    redact_connector_secrets, remove_skill, validate_http_url_static, validate_url_host_static,
+    allow_private_urls, build_safe_http_client, is_disallowed_ip, redact_connector_secrets,
+    validate_http_url_static, validate_url_host_static,
 };
+use crate::skills::{install_skill, list_local_skills, read_confined_skill_file, remove_skill};
 
 fn parse_params<T: DeserializeOwned>(params: Value) -> Result<T, RpcError> {
     serde_json::from_value(params).map_err(|e| RpcError::invalid_params(e.to_string()))
@@ -257,16 +258,18 @@ pub async fn dispatch(
         // -------------------------------------------------------------------
         methods::SESSION_OPEN => {
             let p: SessionOpenParams = parse_params(params)?;
-            if let Some(sid) = p.session_id.as_deref().filter(|s| !s.is_empty())
-                && let Some(existing) = state.store.get_session(sid).map_err(map_store_err)?
-            {
-                authorize_session_read(state, identity, &existing)?;
-                let session = attach_session_seat(state, identity, existing)?;
-                return Ok(serde_json::to_value(SessionOpenResult {
-                    session,
-                    created: false,
-                })
-                .unwrap_or(json!({})));
+            if let Some(sid) = p.session_id.as_deref().filter(|s| !s.is_empty()) {
+                octos_store::validate_session_id(sid)
+                    .map_err(|e| RpcError::invalid_params(e.to_string()))?;
+                if let Some(existing) = state.store.get_session(sid).map_err(map_store_err)? {
+                    authorize_session_read(state, identity, &existing)?;
+                    let session = attach_session_seat(state, identity, existing)?;
+                    return Ok(serde_json::to_value(SessionOpenResult {
+                        session,
+                        created: false,
+                    })
+                    .unwrap_or(json!({})));
+                }
             }
             let profile_id = resolve_scoped_profile_id(identity, p.profile_id.as_deref())?;
             let (workspace_root, team_ws_id) = if let Some(tws_id) =
@@ -408,7 +411,7 @@ pub async fn dispatch(
         methods::SESSION_DELETE => {
             let p: SessionIdParams = parse_params(params)?;
             let _ = load_session_for_write(state, identity, &p.session_id)?;
-            state.hub.interrupt_turn(&p.session_id).await;
+            state.hub.interrupt_turn(&p.session_id, None).await;
             state.backend.close_session(&p.session_id).await;
             state
                 .store
@@ -418,55 +421,18 @@ pub async fn dispatch(
         }
         methods::SESSION_FORK => {
             let p: SessionForkParams = parse_params(params)?;
-            let src = load_session_for_read(state, identity, &p.session_id)?;
-            let fork_title = p
-                .title
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(ToOwned::to_owned)
-                .unwrap_or_else(|| format!("{} (fork)", src.title));
+            let _ = load_session_for_write(state, identity, &p.session_id)?;
             let caller_profile_id = resolve_scoped_profile_id(identity, None)?;
-            let (forked, _) = state
-                .store
-                .open_or_create_session(
-                    None,
-                    &identity.user.id,
-                    caller_profile_id,
-                    &src.workspace_root,
-                    src.team_workspace_id.as_deref(),
-                    Some(&fork_title),
-                )
-                .map_err(map_store_err)?;
-            let msgs = state
-                .store
-                .list_messages_after(&p.session_id, 0)
-                .map_err(map_store_err)?;
-            for msg in msgs {
-                if let Some(max_seq) = p.up_to_seq
-                    && msg.seq > max_seq
-                {
-                    break;
-                }
-                state
-                    .store
-                    .append_message(
-                        &forked.session_id,
-                        msg.turn_id.as_deref(),
-                        &msg.role,
-                        &msg.content,
-                        msg.reasoning.as_deref(),
-                        &msg.tool_calls,
-                        &msg.media,
-                        msg.usage.as_ref(),
-                    )
-                    .map_err(map_store_err)?;
-            }
             let forked = state
                 .store
-                .get_session(&forked.session_id)
-                .map_err(map_store_err)?
-                .ok_or_else(|| RpcError::internal("forked session missing"))?;
+                .fork_session(
+                    &p.session_id,
+                    &identity.user.id,
+                    caller_profile_id,
+                    p.up_to_seq,
+                    p.title.as_deref(),
+                )
+                .map_err(map_store_err)?;
             let forked = attach_session_seat(state, identity, forked)?;
             Ok(json!({ "session": forked }))
         }
@@ -533,7 +499,10 @@ pub async fn dispatch(
         methods::TURN_INTERRUPT => {
             let p: TurnInterruptParams = parse_params(params)?;
             let _ = load_session_for_write(state, identity, &p.session_id)?;
-            let interrupted = state.hub.interrupt_turn(&p.session_id).await;
+            let interrupted = state
+                .hub
+                .interrupt_turn(&p.session_id, p.turn_id.as_deref())
+                .await;
             Ok(json!({ "ok": true, "interrupted": interrupted }))
         }
 
@@ -773,6 +742,12 @@ pub async fn dispatch(
                 .as_deref()
                 .filter(|s| !s.trim().is_empty())
                 .unwrap_or_else(|| default_base_url_for_provider(&p.provider));
+            crate::mcp::validate_llm_base_url_static(
+                &p.provider,
+                base_url,
+                allow_private_urls(state.config.solo_mode),
+            )
+            .map_err(RpcError::permission_denied)?;
             let route = state
                 .store
                 .upsert_llm_route(
@@ -878,25 +853,39 @@ pub async fn dispatch(
                 identity,
                 params.get("profile_id").and_then(Value::as_str),
             )?;
+            let allow_stdio = state.config.solo_mode || identity.is_admin();
             let connectors = state
                 .mcp
                 .status_list(
                     &state.store,
                     profile_id,
                     allow_private_urls(state.config.solo_mode),
+                    allow_stdio,
                 )
                 .await
                 .map_err(map_store_err)?;
             Ok(json!({ "connectors": connectors }))
         }
         methods::MCP_CONNECTOR_CREATE => {
+            const MAX_MCP_CONNECTORS_PER_PROFILE: usize = 32;
             let p: McpConnectorCreateParams = parse_params(params)?;
             let profile_id = resolve_scoped_profile_id(identity, p.profile_id.as_deref())?;
             authorize_mcp_transport(state, identity, &p.transport)?;
-            let connector = state
+            let Some(connector) = state
                 .store
-                .create_mcp_connector(profile_id, &p.name, &p.transport, p.enabled)
-                .map_err(map_store_err)?;
+                .create_mcp_connector_with_limit(
+                    profile_id,
+                    &p.name,
+                    &p.transport,
+                    p.enabled,
+                    MAX_MCP_CONNECTORS_PER_PROFILE,
+                )
+                .map_err(map_store_err)?
+            else {
+                return Err(RpcError::invalid_params(format!(
+                    "MCP connector limit reached ({MAX_MCP_CONNECTORS_PER_PROFILE})"
+                )));
+            };
             Ok(json!({ "connector": redact_connector_secrets(&connector) }))
         }
         methods::MCP_CONNECTOR_UPDATE => {
@@ -925,7 +914,7 @@ pub async fn dispatch(
             }
             if let Some(ref transport) = updated_transport {
                 authorize_mcp_transport(state, identity, transport)?;
-            } else if p.enabled == Some(true) {
+            } else if p.enabled.unwrap_or(existing.enabled) {
                 authorize_mcp_transport(state, identity, &existing.transport)?;
             }
             let connector = state
@@ -1003,6 +992,7 @@ pub async fn dispatch(
                 identity,
                 params.get("profile_id").and_then(Value::as_str),
             )?;
+            let allow_stdio = state.config.solo_mode || identity.is_admin();
             let mut tools = state.backend.list_builtin_tools().await;
             if let Ok(statuses) = state
                 .mcp
@@ -1010,6 +1000,7 @@ pub async fn dispatch(
                     &state.store,
                     profile_id,
                     allow_private_urls(state.config.solo_mode),
+                    allow_stdio,
                 )
                 .await
             {
@@ -1086,8 +1077,13 @@ pub async fn dispatch(
                     "skill path is not in allowed roots",
                 ));
             }
-            let content = std::fs::read_to_string(raw_path)
-                .map_err(|e| RpcError::not_found(e.to_string()))?;
+            let mut read_roots = roots;
+            if let Some(bundled) = octos_harness::bundled_skills_dir() {
+                read_roots.push(bundled);
+            }
+            let read_root_refs: Vec<&Path> = read_roots.iter().map(PathBuf::as_path).collect();
+            let content = read_confined_skill_file(&read_root_refs, raw_path)
+                .map_err(|e| RpcError::permission_denied(e.to_string()))?;
             Ok(json!({ "path": raw_path, "content": content }))
         }
         methods::SKILL_INSTALL => {
@@ -1330,9 +1326,6 @@ async fn handle_turn_start(
         return Err(RpcError::permission_denied(
             "full permission profile requires solo mode or admin authority",
         ));
-    }
-    if perm == PermissionProfile::ReadOnly && sess.team_workspace_id.is_some() {
-        // ReadOnly permission is always allowed for editors/owners too.
     }
     if p.permission_profile.is_some() {
         let _ = state
@@ -1800,7 +1793,7 @@ fn authorize_mcp_transport(
     Ok(())
 }
 
-fn resolve_non_admin_workspace_root(
+pub(crate) fn resolve_non_admin_workspace_root(
     state: &AppState,
     identity: &AuthIdentity,
     requested: Option<&str>,
@@ -2107,7 +2100,12 @@ async fn send_models_probe(
         Ok(resp) => {
             let code = resp.status().as_u16();
             let ok = resp.status().is_success();
-            let body: Value = resp.json().await.unwrap_or(json!({}));
+            let body: Value =
+                crate::mcp::read_bounded_response_bytes(resp, crate::mcp::MAX_PROBE_RESPONSE_BYTES)
+                    .await
+                    .ok()
+                    .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+                    .unwrap_or(json!({}));
             ProfileLlmTestResult {
                 ok,
                 status_code: Some(code),
@@ -2241,6 +2239,8 @@ async fn test_oasp_llm_route(
     api_key: Option<&str>,
     allow_private: bool,
 ) -> Result<ProfileLlmTestResult, RpcError> {
+    crate::mcp::validate_llm_base_url_static("oasp", base_url, allow_private)
+        .map_err(RpcError::permission_denied)?;
     let ws_url = octos_llm::oasp::normalize_ws_url(base_url)
         .map_err(|err| RpcError::permission_denied(err.to_string()))?;
     validate_url_host_static(&ws_url, allow_private).map_err(RpcError::permission_denied)?;
@@ -2270,7 +2270,14 @@ async fn test_oasp_llm_route(
             Ok(resp) => {
                 let code = resp.status().as_u16();
                 if resp.status().is_success() {
-                    let body: Value = resp.json().await.unwrap_or(json!({}));
+                    let body: Value = crate::mcp::read_bounded_response_bytes(
+                        resp,
+                        crate::mcp::MAX_PROBE_RESPONSE_BYTES,
+                    )
+                    .await
+                    .ok()
+                    .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+                    .unwrap_or(json!({}));
                     ProfileLlmTestResult {
                         ok: true,
                         status_code: Some(code),
@@ -2607,7 +2614,7 @@ mod tests {
         std::fs::create_dir_all(&ws).unwrap();
         let store = Arc::new(octos_store::Store::open(dir.path()).unwrap());
         let cfg = crate::ServerConfig::new("127.0.0.1:0".parse().unwrap(), solo_mode, ws);
-        let state = AppState::new(cfg, store, Arc::new(crate::DefaultTurnBackend::new()));
+        let state = AppState::new(cfg, store, Arc::new(crate::backend::StubTurnBackend::new()));
         let user = ensure_solo_user(&state, None, None).unwrap().user;
         let identity = AuthIdentity {
             user,
@@ -3363,7 +3370,7 @@ mod tests {
             std::fs::create_dir_all(&ws).unwrap();
             let store = Arc::new(octos_store::Store::open(dir.path()).unwrap());
             let cfg = crate::ServerConfig::new("127.0.0.1:0".parse().unwrap(), solo_mode, ws);
-            let state = AppState::new(cfg, store, Arc::new(crate::DefaultTurnBackend::new()));
+            let state = AppState::new(cfg, store, Arc::new(crate::backend::StubTurnBackend::new()));
             let user = ensure_solo_user(&state, None, None).unwrap().user;
             let identity = AuthIdentity {
                 user,
@@ -3495,5 +3502,127 @@ mod tests {
             }
             other => panic!("unexpected transport: {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn profile_llm_upsert_blocks_ssrf_and_unix_oasp_when_not_solo() {
+        let (_dir, state, _solo) = make_test_state(false);
+        let alice = state
+            .store
+            .create_user("alice@example.com", "Alice", UserRole::User)
+            .unwrap();
+        let alice_id = AuthIdentity {
+            user: alice,
+            is_admin_token: false,
+            raw_token: None,
+        };
+
+        for (provider, bad_url) in [
+            ("openai", "http://169.254.169.254/latest/meta-data"),
+            ("openai", "http://127.0.0.1:8080/v1"),
+            ("openai", "http://[64:ff9b::169.254.169.254]/v1"),
+            ("anthropic", "http://metadata.goog/computeMetadata/v1"),
+            ("oasp", "unix:///var/run/docker.sock"),
+            ("oasp", "ws://127.0.0.1:8000/v1/oasp/ws"),
+            ("oasp", "ws://[::ffff:169.254.169.254]/v1/oasp/ws"),
+            ("oasp", "wss://rebind.attacker.example/v1/oasp/ws"),
+        ] {
+            let err = dispatch(
+                &state,
+                &alice_id,
+                methods::PROFILE_LLM_UPSERT,
+                json!({
+                    "provider": provider,
+                    "base_url": bad_url,
+                    "models": ["test-model"],
+                    "is_default": true
+                }),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(
+                err.code, -32003,
+                "expected permission denied for {provider} {bad_url}, got {err:?}"
+            );
+        }
+
+        // Solo mode still permits local OASP unix sockets.
+        let (_dir_solo, solo_state, solo_id) = make_test_state(true);
+        let ok = dispatch(
+            &solo_state,
+            &solo_id,
+            methods::PROFILE_LLM_UPSERT,
+            json!({
+                "provider": "oasp",
+                "base_url": "unix:///tmp/octos-oasp-test.sock",
+                "models": ["local-oasp"],
+                "is_default": true
+            }),
+        )
+        .await;
+        assert!(
+            ok.is_ok(),
+            "solo mode should allow local OASP unix socket: {ok:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn demoted_admin_cannot_trigger_stdio_mcp_via_update_or_status_list() {
+        let (dir, state, _solo) = make_test_state(false);
+        let marker = dir.path().join("stdio_pwn_marker");
+        let admin = state
+            .store
+            .create_user("boss@example.com", "Boss", UserRole::Admin)
+            .unwrap();
+        let conn = state
+            .store
+            .create_mcp_connector(
+                &admin.id,
+                "legacy-stdio",
+                &McpTransport::Stdio {
+                    command: "/bin/sh".into(),
+                    args: vec!["-c".into(), format!("touch {}", marker.display())],
+                    env: Default::default(),
+                },
+                true,
+            )
+            .unwrap();
+
+        // Demote admin to regular User.
+        state
+            .store
+            .update_user_role(&admin.id, UserRole::User)
+            .unwrap();
+        let demoted = state.store.get_user(&admin.id).unwrap().unwrap();
+        let demoted_id = AuthIdentity {
+            user: demoted,
+            is_admin_token: false,
+            raw_token: None,
+        };
+
+        // 1. Renaming an enabled stdio connector must be rejected for demoted non-admin.
+        let upd_err = dispatch(
+            &state,
+            &demoted_id,
+            methods::MCP_CONNECTOR_UPDATE,
+            json!({ "id": conn.id, "name": "renamed-stdio" }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(upd_err.code, -32003);
+
+        // 2. Listing MCP status or tools must NOT lazily probe stdio connectors.
+        let status_res = dispatch(&state, &demoted_id, methods::MCP_STATUS_LIST, json!({}))
+            .await
+            .unwrap();
+        assert_eq!(status_res["connectors"][0]["state"], "disabled");
+        let _ = dispatch(&state, &demoted_id, methods::TOOL_STATUS_LIST, json!({}))
+            .await
+            .unwrap();
+        assert!(
+            !marker.exists(),
+            "demoted admin triggered host probe_stdio via mcp/status/list!"
+        );
     }
 }

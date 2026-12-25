@@ -100,14 +100,11 @@ fn is_loopback_origin(parsed: &url::Url) -> bool {
     }
 }
 
-/// Check whether a browser `Origin` header value is permitted by loopback rules or `extra_csv`.
-pub fn is_allowed_browser_origin_with_extra(raw: &str, extra_csv: Option<&str>) -> bool {
+/// Check whether a browser `Origin` header value is explicitly listed in `extra_csv`.
+fn is_explicitly_allowed_browser_origin_with_extra(raw: &str, extra_csv: Option<&str>) -> bool {
     let Some(parsed) = parse_browser_origin(raw, false) else {
         return false;
     };
-    if is_loopback_origin(&parsed) {
-        return true;
-    }
     let canonical = parsed.origin().ascii_serialization();
     extra_csv.is_some_and(|csv| {
         csv.split(',')
@@ -116,10 +113,78 @@ pub fn is_allowed_browser_origin_with_extra(raw: &str, extra_csv: Option<&str>) 
     })
 }
 
+/// Check whether a browser `Origin` header value is permitted by loopback rules or `extra_csv`.
+pub fn is_allowed_browser_origin_with_extra(raw: &str, extra_csv: Option<&str>) -> bool {
+    let Some(parsed) = parse_browser_origin(raw, false) else {
+        return false;
+    };
+    if is_loopback_origin(&parsed) {
+        return true;
+    }
+    is_explicitly_allowed_browser_origin_with_extra(raw, extra_csv)
+}
+
 /// Check whether a browser `Origin` header value is permitted by loopback rules or `OCTOS_CORS_ORIGINS`.
 pub fn is_allowed_browser_origin(raw: &str) -> bool {
     let extra = std::env::var("OCTOS_CORS_ORIGINS").ok();
     is_allowed_browser_origin_with_extra(raw, extra.as_deref())
+}
+
+fn request_host_authority(headers: &HeaderMap) -> Option<&str> {
+    if let Some(xfh) = headers.get("x-forwarded-host") {
+        xfh.to_str()
+            .ok()
+            .and_then(|s| s.split(',').next())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    } else if let Some(host_hdr) = headers.get(HOST) {
+        host_hdr
+            .to_str()
+            .ok()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    } else {
+        None
+    }
+}
+
+fn is_loopback_request_host(headers: &HeaderMap) -> bool {
+    let Some(authority) = request_host_authority(headers) else {
+        return false;
+    };
+    if authority
+        .chars()
+        .any(|c| c.is_whitespace() || matches!(c, '/' | '?' | '#' | '@' | '\\'))
+    {
+        return false;
+    }
+    let Ok(parsed) = url::Url::parse(&format!("http://{authority}")) else {
+        return false;
+    };
+    parsed.username().is_empty()
+        && parsed.password().is_none()
+        && parsed.path() == "/"
+        && parsed.query().is_none()
+        && parsed.fragment().is_none()
+        && is_loopback_origin(&parsed)
+}
+
+/// Check whether a CORS `Origin` header is permitted for the given request headers & server mode.
+///
+/// Permits explicit `OCTOS_CORS_ORIGINS`, same-origin requests, and loopback origins ONLY when
+/// running in `--solo` mode or when the request `Host`/`X-Forwarded-Host` is itself loopback.
+pub fn is_allowed_cors_origin(raw: &str, headers: &HeaderMap, solo_mode: bool) -> bool {
+    let extra = std::env::var("OCTOS_CORS_ORIGINS").ok();
+    if is_explicitly_allowed_browser_origin_with_extra(raw, extra.as_deref()) {
+        return true;
+    }
+    let Some(parsed) = parse_browser_origin(raw, false) else {
+        return false;
+    };
+    if is_loopback_origin(&parsed) && (solo_mode || is_loopback_request_host(headers)) {
+        return true;
+    }
+    is_same_origin_request(&parsed, headers)
 }
 
 fn is_same_origin_request(origin: &url::Url, headers: &HeaderMap) -> bool {
@@ -194,21 +259,25 @@ fn is_same_origin_request(origin: &url::Url, headers: &HeaderMap) -> bool {
 
 /// Reject requests carrying a non-allowed browser `Origin` header with `403 Forbidden`.
 ///
-/// Permits requests without an `Origin` header (native/CLI clients), loopback and
-/// `OCTOS_CORS_ORIGINS` allowlisted origins, and same-origin requests whose `Origin`
-/// matches the request `Host` (or reverse-proxy `X-Forwarded-Host`, plus `X-Forwarded-Proto`
-/// scheme when present).
+/// Permits requests without an `Origin` header (native/CLI clients), explicitly configured
+/// `OCTOS_CORS_ORIGINS`, same-origin requests whose `Origin` matches the request `Host`
+/// (or reverse-proxy `X-Forwarded-Host`, plus `X-Forwarded-Proto` scheme when present),
+/// and cross-port loopback origins ONLY when the request host is itself loopback.
 pub fn require_allowed_origin_if_present(headers: &HeaderMap) -> Result<(), StatusCode> {
     if let Some(raw) = headers.get(ORIGIN) {
         let Ok(origin) = raw.to_str() else {
             return Err(StatusCode::FORBIDDEN);
         };
-        if is_allowed_browser_origin(origin) {
+        let extra = std::env::var("OCTOS_CORS_ORIGINS").ok();
+        if is_explicitly_allowed_browser_origin_with_extra(origin, extra.as_deref()) {
             return Ok(());
         }
         let Some(parsed) = parse_browser_origin(origin, false) else {
             return Err(StatusCode::FORBIDDEN);
         };
+        if is_loopback_origin(&parsed) && is_loopback_request_host(headers) {
+            return Ok(());
+        }
         if !is_same_origin_request(&parsed, headers) {
             return Err(StatusCode::FORBIDDEN);
         }
@@ -648,6 +717,10 @@ pub async fn logout(
     if let Some(tok) = identity.raw_token.as_deref() {
         let _ = state.store.revoke_auth_session(tok);
     }
+    state
+        .hub
+        .revoke_user(&identity.user.id, None, "session_logged_out")
+        .await;
     Ok(Json(serde_json::json!({ "ok": true })))
 }
 
@@ -768,6 +841,31 @@ mod tests {
             require_solo_origin_if_present(&dns_rebind),
             Err(StatusCode::FORBIDDEN)
         );
+
+        // Cross-origin localhost against a remote Host must be rejected (prevents localhost CSWSH).
+        let remote_from_localhost = headers_with(&[
+            ("origin", "http://localhost:3000"),
+            ("host", "octos.example.com"),
+        ]);
+        assert_eq!(
+            require_allowed_origin_if_present(&remote_from_localhost),
+            Err(StatusCode::FORBIDDEN)
+        );
+        let proxied_remote_from_localhost = headers_with(&[
+            ("origin", "http://127.0.0.1:5173"),
+            ("host", "127.0.0.1:8080"),
+            ("x-forwarded-host", "octos.example.com"),
+        ]);
+        assert_eq!(
+            require_allowed_origin_if_present(&proxied_remote_from_localhost),
+            Err(StatusCode::FORBIDDEN)
+        );
+        // Local dev cross-port loopback -> loopback remains allowed.
+        let local_dev = headers_with(&[
+            ("origin", "http://localhost:5173"),
+            ("host", "127.0.0.1:8080"),
+        ]);
+        assert_eq!(require_allowed_origin_if_present(&local_dev), Ok(()));
 
         // Malformed Host/X-Forwarded-Host or null Origin rejected
         for bad in [

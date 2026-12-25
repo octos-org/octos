@@ -25,10 +25,11 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 
-pub use auth::{AuthSessionRecord, StoreError};
+pub use auth::AuthSessionRecord;
 pub use config::LlmRouteSecret;
 pub use crypto::MasterKey;
 pub use goal::{DEFAULT_GOAL_MAX_TURNS, GoalPatch, cron_is_due, validate_cron_expr};
+pub use session::validate_session_id;
 pub use team::{EffectiveGrant, TeamActor, TeamError};
 
 const READ_POOL_SIZE: usize = 4;
@@ -493,7 +494,13 @@ mod tests {
         assert_eq!(jsonl.lines().count(), 2);
 
         let forked = store
-            .fork_session(&sess.session_id, &alice.id, Some(1), Some("Fork"))
+            .fork_session(
+                &sess.session_id,
+                &alice.id,
+                &alice.id,
+                Some(1),
+                Some("Fork"),
+            )
             .unwrap();
         assert_eq!(
             store

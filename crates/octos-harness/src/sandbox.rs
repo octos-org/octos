@@ -1,8 +1,8 @@
 //! Cross-platform command sandbox for `exec_command`:
 //! - Linux: prefers `bwrap` (bubblewrap) mount/namespace isolation (RO system dirs, RW workspace
 //!   root, tmpfs `/tmp`). When `bwrap` is unavailable (e.g., restricted user namespaces), falls
-//!   back to a single-binary self-reexec Landlock (`ABI::V5`, best-effort) + seccomp-bpf helper
-//!   invoked through [`maybe_run_sandbox_helper`]. Fails closed by default if both are unavailable;
+//!   back to a single-binary self-reexec Landlock (`ABI::V6` with best-effort signal/abstract-socket
+//!   scoping) + seccomp-bpf helper invoked through [`maybe_run_sandbox_helper`]. Fails closed by default if both are unavailable;
 //!   degrades to an unsandboxed host shell only when `OCTOS_SANDBOX_STRICT=0` is explicitly set.
 //! - macOS: `/usr/bin/sandbox-exec` (Seatbelt SBPL, `(deny default)`) confining writes to workspace + a
 //!   validated scoped temp dir, blocking network and cross-process signals, and denying read/write access
@@ -17,9 +17,29 @@ use std::process::Command as StdCommand;
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 use std::sync::OnceLock;
 use std::{
+    collections::hash_map::RandomState,
     ffi::OsString,
+    hash::{BuildHasher, Hasher},
     path::{Component, Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
 };
+
+/// Removes a per-invocation sandbox scratch directory when the owning child process exits.
+pub(crate) struct ScratchDirGuard(PathBuf);
+
+impl Drop for ScratchDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+static SCRATCH_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn unique_scratch_dirname(pid: u32) -> String {
+    let seq = SCRATCH_SEQ.fetch_add(1, Ordering::Relaxed);
+    let rand_bits = RandomState::new().build_hasher().finish();
+    format!("octos-sb-{pid}-{seq}-{rand_bits:016x}")
+}
 
 use eyre::{Result, bail, ensure};
 use tokio::process::Command;
@@ -150,16 +170,18 @@ const LINUX_RO_BINDS: &[&str] = &[
 ];
 
 /// Read-only system trees granted Read+Execute under Linux Landlock when present.
-/// `$HOME` is intentionally omitted so `~/.ssh`, `~/.aws`, `~/.octos`, and `~/.gnupg`
-/// remain inaccessible.
+/// `$HOME` and `/proc` are intentionally omitted so `~/.ssh`, `~/.aws`, `~/.octos`,
+/// `~/.gnupg`, and `/proc/$PPID/environ` remain inaccessible.
 #[cfg(any(target_os = "linux", test))]
 const LINUX_LANDLOCK_RO_PATHS: &[&str] = &[
-    "/usr", "/bin", "/sbin", "/lib", "/lib64", "/lib32", "/etc", "/proc", "/dev", "/opt", "/nix",
+    "/usr", "/bin", "/sbin", "/lib", "/lib64", "/lib32", "/etc", "/dev", "/opt", "/nix",
 ];
 
 /// Character device files granted read/write access under Linux Landlock when present.
+/// `/dev/tty` is intentionally omitted (matching `bwrap --new-session`) to harden against
+/// controlling-TTY keystroke injection (`TIOCSTI`).
 #[cfg(any(target_os = "linux", test))]
-const LINUX_LANDLOCK_RW_DEVICES: &[&str] = &["/dev/null", "/dev/zero", "/dev/tty"];
+const LINUX_LANDLOCK_RW_DEVICES: &[&str] = &["/dev/null", "/dev/zero"];
 
 /// Entropy character device files explicitly granted read access under Linux Landlock when present.
 #[cfg(any(target_os = "linux", test))]
@@ -454,10 +476,33 @@ fn run_helper_request(request: HelperRequest) -> i32 {
     }
 }
 
-/// Build a `tokio::process::Command` for `script` under `root`/`cwd`.
-pub fn build_command(script: &str, root: &Path, cwd: &Path, sandbox: bool) -> Result<Command> {
+/// Build a `tokio::process::Command` for `script` under `root`/`cwd` (test helper).
+#[cfg(test)]
+fn build_command(script: &str, root: &Path, cwd: &Path, sandbox: bool) -> Result<Command> {
+    let (cmd, _scratch) = build_command_inner(script, root, cwd, sandbox)?;
+    Ok(cmd)
+}
+
+/// Build a `tokio::process::Command` together with a drop guard that cleans up the
+/// per-invocation sandbox scratch directory after the spawned process exits.
+pub(crate) fn build_command_with_guard(
+    script: &str,
+    root: &Path,
+    cwd: &Path,
+    sandbox: bool,
+) -> Result<(Command, Option<ScratchDirGuard>)> {
+    let (cmd, scratch) = build_command_inner(script, root, cwd, sandbox)?;
+    Ok((cmd, scratch.map(ScratchDirGuard)))
+}
+
+fn build_command_inner(
+    script: &str,
+    root: &Path,
+    cwd: &Path,
+    sandbox: bool,
+) -> Result<(Command, Option<PathBuf>)> {
     if !sandbox {
-        return Ok(direct_shell(script, cwd, false));
+        return Ok((direct_shell(script, cwd, false), None));
     }
 
     let canon_root = root.canonicalize()?;
@@ -476,7 +521,7 @@ pub fn build_command(script: &str, root: &Path, cwd: &Path, sandbox: bool) -> Re
             cmd.env_clear()
                 .env("PATH", "/usr/local/bin:/usr/bin:/bin")
                 .args(args);
-            return Ok(cmd);
+            return Ok((cmd, None));
         }
         if probe_landlock_usable()
             && let Ok(exe) = std::env::current_exe()
@@ -497,13 +542,13 @@ pub fn build_command(script: &str, root: &Path, cwd: &Path, sandbox: bool) -> Re
             if let Some(ref tmp) = scratch {
                 cmd.env("TMPDIR", tmp).env("TEMP", tmp).env("TMP", tmp);
             }
-            return Ok(cmd);
+            return Ok((cmd, scratch));
         }
         ensure_sandbox_fallback_allowed(
             strict,
             "working bubblewrap (`bwrap`) or Linux Landlock+seccomp helper",
         )?;
-        Ok(direct_shell(script, &canon_cwd, true))
+        Ok((direct_shell(script, &canon_cwd, true), None))
     }
 
     #[cfg(target_os = "macos")]
@@ -519,10 +564,10 @@ pub fn build_command(script: &str, root: &Path, cwd: &Path, sandbox: bool) -> Re
             if let Some(ref tmp) = scratch {
                 cmd.env("TMPDIR", tmp).env("TEMP", tmp).env("TMP", tmp);
             }
-            return Ok(cmd);
+            return Ok((cmd, scratch));
         }
         ensure_sandbox_fallback_allowed(strict, "/usr/bin/sandbox-exec on macOS")?;
-        Ok(direct_shell(script, &canon_cwd, true))
+        Ok((direct_shell(script, &canon_cwd, true), None))
     }
 
     #[cfg(target_os = "windows")]
@@ -541,16 +586,16 @@ pub fn build_command(script: &str, root: &Path, cwd: &Path, sandbox: bool) -> Re
             if let Some(ref tmp) = scratch {
                 cmd.env("TMPDIR", tmp).env("TEMP", tmp).env("TMP", tmp);
             }
-            return Ok(cmd);
+            return Ok((cmd, scratch));
         }
         ensure_sandbox_fallback_allowed(strict, "Windows AppContainer sandbox helper")?;
-        Ok(direct_shell(script, &cwd_dir, true))
+        Ok((direct_shell(script, &cwd_dir, true), None))
     }
 
     #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
     {
         ensure_sandbox_fallback_allowed(strict, "a supported OS sandbox backend on this platform")?;
-        Ok(direct_shell(script, &canon_cwd, true))
+        Ok((direct_shell(script, &canon_cwd, true), None))
     }
 }
 
@@ -680,11 +725,15 @@ pub fn generate_macos_sbpl(
          (deny default)\n\
          (allow process-exec)\n\
          (allow process-fork)\n\
-         (allow process-info*)\n\
+         (allow process-info* (target same-sandbox))\n\
          (allow sysctl-read)\n\
-         (allow mach-lookup)\n\
-         (allow mach-register)\n\
-         (allow ipc-posix*)\n\
+         (allow mach-lookup\n\
+           (global-name \"com.apple.system.logger\")\n\
+           (global-name \"com.apple.system.opendirectoryd.libinfo\")\n\
+           (global-name \"com.apple.bsd.dirhelper\")\n\
+           (global-name \"com.apple.diagnosticd\")\n\
+           (global-name \"com.apple.cfprefsd.daemon\")\n\
+           (global-name \"com.apple.cfprefsd.agent\"))\n\
          (allow signal (target self))\n\
          (allow file-ioctl)\n\
          (deny network*)\n\
@@ -726,7 +775,6 @@ pub fn generate_macos_sbpl(
     }
     profile.push_str(
         "  (literal \"/dev/null\")\n\
-           (literal \"/dev/tty\")\n\
            (literal \"/dev/dtracehelper\"))\n",
     );
 
@@ -742,9 +790,14 @@ pub fn generate_macos_sbpl(
         }
     }
 
-    // Explicit last-match-wins denies for system keychains and sensitive credential stores
-    // under $HOME (emitting both raw and canonicalized paths to close symlink bypasses).
-    profile.push_str("(deny file-read* file-write* (subpath \"/Library/Keychains\"))\n");
+    // Explicit last-match-wins denies for controlling TTY devices (closes CVE-2017-5226 TIOCSTI
+    // keystroke injection), system keychains, and sensitive credential stores under $HOME
+    // (emitting both raw and canonicalized paths to close symlink bypasses).
+    profile.push_str(
+        "(deny file-read* file-write* file-ioctl (literal \"/dev/tty\"))\n\
+         (deny file-read* file-write* file-ioctl (regex #\"^/dev/tty[a-z0-9]+$\"))\n\
+         (deny file-read* file-write* (subpath \"/Library/Keychains\"))\n",
+    );
     if let Some(home) = home_dir
         && home.is_absolute()
     {
@@ -775,7 +828,7 @@ pub fn generate_macos_sbpl(
 }
 
 /// Whether `name` is a known code-injection environment variable.
-pub(crate) fn is_code_injection_env(name: &str) -> bool {
+pub fn is_code_injection_env(name: &str) -> bool {
     let upper = name.to_ascii_uppercase();
     BLOCKED_ENV_VARS.contains(&upper.as_str())
         || upper.starts_with("GIT_CONFIG_KEY_")
@@ -988,22 +1041,31 @@ fn macos_scratch_dir(canon_ws: &Path, home_dir: Option<&Path>) -> Option<PathBuf
         .and_then(|tmp| validated_extra_temp(&tmp, canon_ws, home_dir))
         .filter(|resolved| !resolved.starts_with(canon_ws))
         .unwrap_or_else(|| PathBuf::from("/private/tmp"));
-    let dir = base.join(format!("octos-sandbox-{}", std::process::id()));
-    if canonicalize_lexical(&dir).starts_with(canon_ws) {
-        return None;
+    for _ in 0..8 {
+        let dir = base.join(unique_scratch_dirname(std::process::id()));
+        if canonicalize_lexical(&dir).starts_with(canon_ws) {
+            return None;
+        }
+        let mut builder = std::fs::DirBuilder::new();
+        builder.mode(0o700);
+        match builder.create(&dir) {
+            Ok(()) => {
+                let meta = std::fs::symlink_metadata(&dir).ok()?;
+                if meta.file_type().is_symlink() || !meta.is_dir() {
+                    return None;
+                }
+                let canon = dir.canonicalize().ok()?;
+                if canon.starts_with(canon_ws) {
+                    let _ = std::fs::remove_dir_all(&dir);
+                    return None;
+                }
+                return validated_extra_temp(&canon, canon_ws, home_dir);
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(_) => return None,
+        }
     }
-    let mut builder = std::fs::DirBuilder::new();
-    builder.recursive(true).mode(0o700);
-    builder.create(&dir).ok()?;
-    let meta = std::fs::symlink_metadata(&dir).ok()?;
-    if meta.file_type().is_symlink() || !meta.is_dir() {
-        return None;
-    }
-    let canon = dir.canonicalize().ok()?;
-    if canon.starts_with(canon_ws) {
-        return None;
-    }
-    validated_extra_temp(&canon, canon_ws, home_dir)
+    None
 }
 
 #[cfg(target_os = "windows")]
@@ -1100,8 +1162,8 @@ fn validate_linux_scratch_path(
     }
 }
 
-/// Choose a dedicated Linux scratch directory candidate outside `workspace` and `$HOME`,
-/// handling `/tmp` and `/var/tmp` symlink overlap in canonical space.
+/// Choose a dedicated per-invocation Linux scratch directory candidate outside `workspace`
+/// and `$HOME`, handling `/tmp` and `/var/tmp` symlink overlap in canonical space.
 #[cfg(any(target_os = "linux", test))]
 fn plan_linux_scratch_candidate(
     workspace: &Path,
@@ -1109,7 +1171,7 @@ fn plan_linux_scratch_candidate(
     home_dir: Option<&Path>,
     pid: u32,
 ) -> Option<PathBuf> {
-    let unique = format!("octos-sandbox-{pid}");
+    let unique = unique_scratch_dirname(pid);
     let mut bases: Vec<PathBuf> = Vec::with_capacity(LINUX_SCRATCH_ROOTS.len() + 1);
     if let Some(tmp) = env_tmpdir
         && tmp.is_absolute()
@@ -1155,17 +1217,29 @@ fn linux_scratch_dir(canon_ws: &Path, home_dir: Option<&Path>) -> Option<PathBuf
     use std::os::unix::fs::DirBuilderExt;
 
     let env_tmp = std::env::var_os("TMPDIR").map(PathBuf::from);
-    let candidate =
-        plan_linux_scratch_candidate(canon_ws, env_tmp.as_deref(), home_dir, std::process::id())?;
-    let mut builder = std::fs::DirBuilder::new();
-    builder.recursive(true).mode(0o700);
-    builder.create(&candidate).ok()?;
-    let meta = std::fs::symlink_metadata(&candidate).ok()?;
-    if meta.file_type().is_symlink() || !meta.is_dir() {
-        return None;
+    for _ in 0..8 {
+        let candidate = plan_linux_scratch_candidate(
+            canon_ws,
+            env_tmp.as_deref(),
+            home_dir,
+            std::process::id(),
+        )?;
+        let mut builder = std::fs::DirBuilder::new();
+        builder.mode(0o700);
+        match builder.create(&candidate) {
+            Ok(()) => {
+                let meta = std::fs::symlink_metadata(&candidate).ok()?;
+                if meta.file_type().is_symlink() || !meta.is_dir() {
+                    return None;
+                }
+                let canon = candidate.canonicalize().ok()?;
+                return validate_linux_scratch_path(&canon, canon_ws, home_dir);
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(_) => return None,
+        }
     }
-    let canon = candidate.canonicalize().ok()?;
-    validate_linux_scratch_path(&canon, canon_ws, home_dir)
+    None
 }
 
 #[cfg(target_os = "linux")]
@@ -1186,7 +1260,7 @@ fn probe_bwrap_usable() -> bool {
 /// self-reexec and the running Linux kernel enforces both.
 ///
 /// Note: during `cargo test`, `current_exe()` is the Rust test runner binary rather
-/// than `octos` / `octos-chat`, so it does not dispatch `SANDBOX_HELPER_ARG` and
+/// than `octos`, so it does not dispatch `SANDBOX_HELPER_ARG` and
 /// this probe returns `false` cleanly (letting unit tests fall back without error).
 #[cfg(target_os = "linux")]
 fn probe_landlock_usable() -> bool {
@@ -1208,8 +1282,8 @@ fn probe_landlock_usable() -> bool {
 #[cfg(target_os = "linux")]
 fn probe_linux_self() -> Result<()> {
     let cwd = std::env::current_dir()?;
-    apply_linux_landlock(&cwd, None)?;
-    apply_linux_seccomp(false)?;
+    let v6_scoped = apply_linux_landlock(&cwd, None)?;
+    apply_linux_seccomp(false, v6_scoped, false, None)?;
     Ok(())
 }
 
@@ -1257,9 +1331,22 @@ fn exec_linux_landlock(req: &HelperExecRequest) -> Result<()> {
         .clone()
         .unwrap_or_else(|| PathBuf::from(preferred_shell()));
 
-    apply_linux_landlock(&canon_ws, verified_scratch.as_deref())
+    let self_pid = std::process::id();
+    // Ensure we occupy our own dedicated process group (`pgid == self_pid`) before installing
+    // seccomp. When spawned directly without `exec.rs`'s `process_group(0)`, prefer `setsid()`
+    // (fresh isolated session + PGID == self_pid) and fall back to `setpgid(0, 0)`.
+    let mut pgid_isolated = rustix::process::getpgrp().as_raw_nonzero().get() as u32 == self_pid;
+    if !pgid_isolated {
+        if rustix::process::setsid().is_ok() {
+            pgid_isolated = true;
+        } else if rustix::process::setpgid(None, None).is_ok() {
+            pgid_isolated = rustix::process::getpgrp().as_raw_nonzero().get() as u32 == self_pid;
+        }
+    }
+    let v6_scoped = apply_linux_landlock(&canon_ws, verified_scratch.as_deref())
         .wrap_err("failed to apply Linux Landlock ruleset")?;
-    apply_linux_seccomp(req.allow_network).wrap_err("failed to apply Linux seccomp filter")?;
+    apply_linux_seccomp(req.allow_network, v6_scoped, pgid_isolated, Some(self_pid))
+        .wrap_err("failed to apply Linux seccomp filter")?;
 
     std::env::set_current_dir(&canon_cwd)
         .wrap_err_with(|| format!("failed to chdir to {}", canon_cwd.display()))?;
@@ -1275,24 +1362,30 @@ fn exec_linux_landlock(req: &HelperExecRequest) -> Result<()> {
     Err(eyre::eyre!("failed to exec {}: {err}", shell.display()))
 }
 
+/// Apply Landlock filesystem & ABI::V6 scope rules.
+///
+/// Returns `Ok(true)` when the kernel fully enforced `ABI::V6` (including `Scope::Signal` and
+/// `Scope::AbstractUnixSocket`, Linux >= 6.12), or `Ok(false)` on older kernels where Landlock
+/// filesystem rules are active but V6 scopes were silently dropped by best-effort compatibility.
 #[cfg(target_os = "linux")]
-fn apply_linux_landlock(workspace: &Path, scratch: Option<&Path>) -> Result<()> {
+fn apply_linux_landlock(workspace: &Path, scratch: Option<&Path>) -> Result<bool> {
     use landlock::{
         ABI, Access, AccessFs, CompatLevel, Compatible, PathBeneath, PathFd, Ruleset, RulesetAttr,
-        RulesetCreatedAttr, RulesetStatus, path_beneath_rules,
+        RulesetCreatedAttr, RulesetStatus, Scope, path_beneath_rules,
     };
 
     let home = std::env::var_os("HOME").map(PathBuf::from);
     let plan = plan_landlock_paths(workspace, scratch, home.as_deref());
 
-    let abi = ABI::V5;
+    let abi = ABI::V6;
     let ro_exec_access = AccessFs::from_read(abi);
     let rw_exec_access = AccessFs::from_all(abi);
-    let rw_device_access = rw_exec_access & !AccessFs::Execute;
+    let rw_device_access = rw_exec_access & !(AccessFs::Execute | AccessFs::IoctlDev);
 
     let mut created = Ruleset::default()
         .set_compatibility(CompatLevel::BestEffort)
         .handle_access(AccessFs::from_all(abi))?
+        .scope(Scope::AbstractUnixSocket | Scope::Signal)?
         .create()?
         .add_rules(path_beneath_rules(
             plan.ro_paths.iter().map(PathBuf::as_path),
@@ -1319,7 +1412,7 @@ fn apply_linux_landlock(workspace: &Path, scratch: Option<&Path>) -> Result<()> 
     if status.ruleset == RulesetStatus::NotEnforced {
         bail!("Landlock ruleset was not enforced: {:?}", status.ruleset);
     }
-    Ok(())
+    Ok(status.ruleset == RulesetStatus::FullyEnforced)
 }
 
 #[cfg(target_os = "linux")]
@@ -1336,13 +1429,18 @@ fn blocked_syscalls() -> Vec<i64> {
         libc::SYS_mount,
         libc::SYS_open_by_handle_at,
         libc::SYS_perf_event_open,
+        libc::SYS_pidfd_open,
+        libc::SYS_pidfd_send_signal,
         libc::SYS_pivot_root,
         libc::SYS_process_vm_readv,
         libc::SYS_process_vm_writev,
         libc::SYS_ptrace,
         libc::SYS_reboot,
         libc::SYS_request_key,
+        libc::SYS_rt_sigqueueinfo,
+        libc::SYS_rt_tgsigqueueinfo,
         libc::SYS_setns,
+        libc::SYS_tkill,
         libc::SYS_umount2,
         libc::SYS_unshare,
         libc::SYS_userfaultfd,
@@ -1350,17 +1448,12 @@ fn blocked_syscalls() -> Vec<i64> {
 }
 
 #[cfg(target_os = "linux")]
-fn disallowed_socket_families() -> [i32; 4] {
-    [
-        libc::AF_INET,
-        libc::AF_INET6,
-        libc::AF_PACKET,
-        libc::AF_VSOCK,
-    ]
-}
-
-#[cfg(target_os = "linux")]
-fn build_linux_seccomp_filter(allow_network: bool) -> Result<seccompiler::BpfProgram> {
+fn build_linux_seccomp_filter(
+    allow_network: bool,
+    landlock_v6_scoped: bool,
+    pgid_isolated: bool,
+    self_pid: Option<u32>,
+) -> Result<seccompiler::BpfProgram> {
     use seccompiler::{
         BpfProgram, SeccompAction, SeccompCmpArgLen, SeccompCmpOp, SeccompCondition, SeccompFilter,
         SeccompRule,
@@ -1372,18 +1465,194 @@ fn build_linux_seccomp_filter(allow_network: bool) -> Result<seccompiler::BpfPro
         .map(|syscall| (syscall, Vec::new()))
         .collect();
 
-    if !allow_network {
-        let mut socket_rules = Vec::new();
-        for family in disallowed_socket_families() {
-            socket_rules.push(SeccompRule::new(vec![SeccompCondition::new(
+    if landlock_v6_scoped {
+        // Linux >= 6.12: Landlock ABI::V6 `Scope::Signal` natively isolates ALL cross-domain
+        // signals (including `kill`, `tgkill`, and `setpgid + kill(0)`) while allowing sandboxed
+        // child processes to call `raise()` / `abort()` natively. Keep minimal defense-in-depth
+        // `SYS_kill` blocks on broadcast `-1` and PID `1`.
+        rules.insert(
+            libc::SYS_kill,
+            vec![
+                SeccompRule::new(vec![SeccompCondition::new(
+                    0,
+                    SeccompCmpArgLen::Dword,
+                    SeccompCmpOp::Eq,
+                    u32::MAX as u64,
+                )?])?,
+                SeccompRule::new(vec![SeccompCondition::new(
+                    0,
+                    SeccompCmpArgLen::Dword,
+                    SeccompCmpOp::Eq,
+                    1,
+                )?])?,
+            ],
+        );
+    } else {
+        // Linux < 6.12 (no Landlock `Scope::Signal` / `Scope::AbstractUnixSocket`):
+        // 1. Block `SYS_setpgid` unconditionally so the sandbox cannot migrate into PID 1's or a
+        //    sibling's process group within the same Linux session.
+        rules.insert(libc::SYS_setpgid, Vec::new());
+
+        // 2. Enforce a strict `SYS_kill` allowlist permitting ONLY `self_pid` (and `-self_pid`
+        //    strictly when `pgid_isolated` was verified before seccomp). `0` is NEVER allowed.
+        if let Some(pid) = self_pid.filter(|&p| p > 1) {
+            let mut kill_conds = vec![SeccompCondition::new(
                 0,
                 SeccompCmpArgLen::Dword,
-                SeccompCmpOp::Eq,
-                family as u64,
-            )?])?);
+                SeccompCmpOp::Ne,
+                pid as u64,
+            )?];
+            if pgid_isolated {
+                let neg_self = (-(pid as i32)) as u32;
+                kill_conds.push(SeccompCondition::new(
+                    0,
+                    SeccompCmpArgLen::Dword,
+                    SeccompCmpOp::Ne,
+                    neg_self as u64,
+                )?);
+            }
+            rules.insert(libc::SYS_kill, vec![SeccompRule::new(kill_conds)?]);
+            // Block cross-process `tgkill` against PID 1, `$PPID`, and sibling same-UID processes.
+            rules.insert(
+                libc::SYS_tgkill,
+                vec![SeccompRule::new(vec![SeccompCondition::new(
+                    0,
+                    SeccompCmpArgLen::Dword,
+                    SeccompCmpOp::Ne,
+                    pid as u64,
+                )?])?],
+            );
+        } else {
+            rules.insert(libc::SYS_kill, Vec::new());
+            rules.insert(libc::SYS_tgkill, Vec::new());
         }
-        rules.insert(libc::SYS_socket, socket_rules);
     }
+
+    // Block cross-session async-I/O signal delivery (`F_SETOWN`, `F_SETOWN_EX`, `F_SETSIG`,
+    // `F_SETFL | O_ASYNC`) across all Linux kernels (closes `< 6.12` `send_sigio()` signal escape).
+    // Linux UAPI `<asm-generic/fcntl.h>` constants not exposed by `libc`:
+    const LINUX_F_SETSIG: u64 = 10;
+    const LINUX_F_SETOWN_EX: u64 = 15;
+    rules.insert(
+        libc::SYS_fcntl,
+        vec![
+            SeccompRule::new(vec![SeccompCondition::new(
+                1,
+                SeccompCmpArgLen::Dword,
+                SeccompCmpOp::Eq,
+                libc::F_SETOWN as u32 as u64,
+            )?])?,
+            SeccompRule::new(vec![SeccompCondition::new(
+                1,
+                SeccompCmpArgLen::Dword,
+                SeccompCmpOp::Eq,
+                LINUX_F_SETOWN_EX,
+            )?])?,
+            SeccompRule::new(vec![SeccompCondition::new(
+                1,
+                SeccompCmpArgLen::Dword,
+                SeccompCmpOp::Eq,
+                LINUX_F_SETSIG,
+            )?])?,
+            SeccompRule::new(vec![
+                SeccompCondition::new(
+                    1,
+                    SeccompCmpArgLen::Dword,
+                    SeccompCmpOp::Eq,
+                    libc::F_SETFL as u32 as u64,
+                )?,
+                SeccompCondition::new(
+                    2,
+                    SeccompCmpArgLen::Dword,
+                    SeccompCmpOp::MaskedEq(libc::O_ASYNC as u32 as u64),
+                    libc::O_ASYNC as u32 as u64,
+                )?,
+            ])?,
+        ],
+    );
+
+    // Block controlling-TTY keystroke injection (`TIOCSTI`, `TIOCLINUX` — CVE-2017-5226) and
+    // ioctl async-I/O signal targeting (`FIOSETOWN`, `SIOCSPGRP`, `FIOASYNC`) across all kernels.
+    // Linux UAPI `<asm-generic/sockios.h>` constants not exposed by `libc`:
+    const LINUX_FIOSETOWN: u64 = 0x8901;
+    const LINUX_SIOCSPGRP: u64 = 0x8902;
+    let mut ioctl_rules = Vec::new();
+    for req in [
+        libc::TIOCSTI as u32 as u64,
+        libc::TIOCLINUX as u32 as u64,
+        LINUX_FIOSETOWN,
+        LINUX_SIOCSPGRP,
+        libc::FIOASYNC as u32 as u64,
+    ] {
+        ioctl_rules.push(SeccompRule::new(vec![SeccompCondition::new(
+            1,
+            SeccompCmpArgLen::Dword,
+            SeccompCmpOp::Eq,
+            req,
+        )?])?);
+    }
+    rules.insert(libc::SYS_ioctl, ioctl_rules);
+
+    // Enforce a strict `SYS_socket` address-family allowlist (eliminating blacklist bypasses such
+    // as `AF_SMC` transparent TCP fallback, `AF_TIPC`, `AF_PACKET`, `AF_VSOCK`, `AF_NETLINK`, etc.).
+    let mut allowed_families: Vec<u64> = Vec::new();
+    if landlock_v6_scoped {
+        // Linux >= 6.12 natively isolates abstract Unix sockets via `Scope::AbstractUnixSocket`.
+        allowed_families.push(libc::AF_UNIX as u64);
+    }
+    if allow_network {
+        allowed_families.push(libc::AF_INET as u64);
+        allowed_families.push(libc::AF_INET6 as u64);
+    }
+    if allowed_families.is_empty() {
+        rules.insert(libc::SYS_socket, Vec::new());
+    } else {
+        let mut conds = Vec::with_capacity(allowed_families.len());
+        for fam in allowed_families {
+            conds.push(SeccompCondition::new(
+                0,
+                SeccompCmpArgLen::Dword,
+                SeccompCmpOp::Ne,
+                fam,
+            )?);
+        }
+        rules.insert(libc::SYS_socket, vec![SeccompRule::new(conds)?]);
+    }
+
+    // Restrict `SYS_socketpair` to `AF_UNIX` on all kernels (blocking `AF_TIPC` etc.), and on
+    // Linux < 6.12 also reject every non-`SOCK_STREAM` type (`SOCK_DGRAM`, `SOCK_SEQPACKET`, ...)
+    // so the sandbox cannot sendto/connect/bind host abstract Unix sockets `\0...`.
+    let mut socketpair_rules = vec![SeccompRule::new(vec![SeccompCondition::new(
+        0,
+        SeccompCmpArgLen::Dword,
+        SeccompCmpOp::Ne,
+        libc::AF_UNIX as u64,
+    )?])?];
+    if !landlock_v6_scoped {
+        for sock_type in 0u64..=15 {
+            if sock_type == libc::SOCK_STREAM as u64 {
+                continue;
+            }
+            socketpair_rules.push(SeccompRule::new(vec![
+                SeccompCondition::new(
+                    0,
+                    SeccompCmpArgLen::Dword,
+                    SeccompCmpOp::Eq,
+                    libc::AF_UNIX as u64,
+                )?,
+                SeccompCondition::new(
+                    1,
+                    SeccompCmpArgLen::Dword,
+                    SeccompCmpOp::MaskedEq(0xF),
+                    sock_type,
+                )?,
+            ])?);
+        }
+        if !allow_network {
+            rules.insert(libc::SYS_bind, Vec::new());
+        }
+    }
+    rules.insert(libc::SYS_socketpair, socketpair_rules);
 
     let filter: BpfProgram = SeccompFilter::new(
         rules,
@@ -1395,11 +1664,64 @@ fn build_linux_seccomp_filter(allow_network: bool) -> Result<seccompiler::BpfPro
     Ok(filter)
 }
 
+/// Deny Linux x32 ABI syscalls (`nr >= __X32_SYSCALL_BIT = 0x4000_0000`) on `x86_64` with `EPERM`
+/// so a default-allow native-x86_64 seccomp filter cannot be bypassed on `CONFIG_X86_X32_ABI=y` kernels.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn build_linux_x32_deny_filter() -> seccompiler::BpfProgram {
+    const BPF_LD_W_ABS: u16 = 0x20;
+    const BPF_JMP_JGE_K: u16 = 0x35;
+    const BPF_RET_K: u16 = 0x06;
+    const X32_SYSCALL_BIT: u32 = 0x4000_0000;
+    const SECCOMP_RET_ERRNO: u32 = 0x0005_0000;
+    const SECCOMP_RET_ALLOW: u32 = 0x7fff_0000;
+
+    vec![
+        // A = seccomp_data.nr (byte offset 0)
+        seccompiler::sock_filter {
+            code: BPF_LD_W_ABS,
+            jt: 0,
+            jf: 0,
+            k: 0,
+        },
+        // if A >= 0x4000_0000 { goto ERRNO } else { goto ALLOW }
+        seccompiler::sock_filter {
+            code: BPF_JMP_JGE_K,
+            jt: 0,
+            jf: 1,
+            k: X32_SYSCALL_BIT,
+        },
+        seccompiler::sock_filter {
+            code: BPF_RET_K,
+            jt: 0,
+            jf: 0,
+            k: SECCOMP_RET_ERRNO | (libc::EPERM as u32),
+        },
+        seccompiler::sock_filter {
+            code: BPF_RET_K,
+            jt: 0,
+            jf: 0,
+            k: SECCOMP_RET_ALLOW,
+        },
+    ]
+}
+
 #[cfg(target_os = "linux")]
-fn apply_linux_seccomp(allow_network: bool) -> Result<()> {
+fn apply_linux_seccomp(
+    allow_network: bool,
+    landlock_v6_scoped: bool,
+    pgid_isolated: bool,
+    self_pid: Option<u32>,
+) -> Result<()> {
     use eyre::WrapErr;
 
-    let filter = build_linux_seccomp_filter(allow_network)?;
+    #[cfg(target_arch = "x86_64")]
+    {
+        let x32_deny = build_linux_x32_deny_filter();
+        seccompiler::apply_filter(&x32_deny).wrap_err("x32 seccomp filter installation failed")?;
+    }
+
+    let filter =
+        build_linux_seccomp_filter(allow_network, landlock_v6_scoped, pgid_isolated, self_pid)?;
     seccompiler::apply_filter(&filter).wrap_err("seccomp filter installation failed")?;
     Ok(())
 }
@@ -1551,14 +1873,22 @@ fn validate_windows_scratch_path(
 #[cfg(target_os = "windows")]
 fn windows_scratch_dir(ws_dir: &Path) -> Option<PathBuf> {
     let base = std::env::temp_dir();
-    let dir = base.join(format!("octos-sandbox-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).ok()?;
-    let meta = std::fs::symlink_metadata(&dir).ok()?;
-    if meta.file_type().is_symlink() || !meta.is_dir() {
-        return None;
+    for _ in 0..8 {
+        let dir = base.join(unique_scratch_dirname(std::process::id()));
+        match std::fs::create_dir(&dir) {
+            Ok(()) => {
+                let meta = std::fs::symlink_metadata(&dir).ok()?;
+                if meta.file_type().is_symlink() || !meta.is_dir() {
+                    return None;
+                }
+                let canon = strip_windows_verbatim_prefix(&dir.canonicalize().ok()?);
+                return validate_windows_scratch_path(&canon, ws_dir, &base);
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(_) => return None,
+        }
     }
-    let canon = strip_windows_verbatim_prefix(&dir.canonicalize().ok()?);
-    validate_windows_scratch_path(&canon, ws_dir, &base)
+    None
 }
 
 #[cfg(target_os = "windows")]
@@ -1773,12 +2103,24 @@ mod tests {
         assert!(!sbpl.contains("(allow default)"));
         assert!(sbpl.contains("(deny network*)"));
         assert!(sbpl.contains("(allow signal (target self))"));
+        assert!(!sbpl.contains("(allow mach-register)"));
+        assert!(!sbpl.contains("(allow ipc-posix*)"));
+        assert!(!sbpl.contains("(allow mach-lookup)\n"));
+        assert!(sbpl.contains("(global-name \"com.apple.system.logger\")"));
+        assert!(!sbpl.contains("pasteboard"));
         assert!(!sbpl.contains("(subpath \"/tmp\")"));
         assert!(!sbpl.contains("(subpath \"/private/tmp\")"));
         assert!(!sbpl.contains("(subpath \"/var/folders\")"));
         assert!(!sbpl.contains("(subpath \"/private/var/folders\")"));
         assert!(sbpl.contains("(subpath \"/Users/dev/project \\\"one\\\"\")"));
         assert!(sbpl.contains("/var/folders/ab/cd/T\""));
+        assert!(sbpl.contains("(deny file-read* file-write* file-ioctl (literal \"/dev/tty\"))"));
+        assert!(
+            sbpl.contains(
+                "(deny file-read* file-write* file-ioctl (regex #\"^/dev/tty[a-z0-9]+$\"))"
+            )
+        );
+        assert!(!sbpl.contains("(allow file-write*\n  (subpath \"/Users/dev/project \\\"one\\\"\")\n  (literal \"/dev/null\")\n  (literal \"/dev/tty\")"));
         for rel in [
             ".octos",
             ".ssh",
@@ -2152,7 +2494,7 @@ mod tests {
         assert!(plan.ro_paths.contains(&PathBuf::from("/usr")));
         assert!(plan.ro_paths.contains(&PathBuf::from("/bin")));
         assert!(plan.ro_paths.contains(&PathBuf::from("/etc")));
-        assert!(plan.ro_paths.contains(&PathBuf::from("/proc")));
+        assert!(!plan.ro_paths.contains(&PathBuf::from("/proc")));
         assert!(plan.ro_paths.contains(&PathBuf::from("/dev")));
         assert!(plan.ro_paths.contains(&PathBuf::from("/opt")));
         assert!(plan.ro_paths.contains(&PathBuf::from("/nix")));
@@ -2162,7 +2504,7 @@ mod tests {
         assert!(!plan.ro_paths.contains(&PathBuf::from("/var/tmp")));
         assert!(plan.rw_device_paths.contains(&PathBuf::from("/dev/null")));
         assert!(plan.rw_device_paths.contains(&PathBuf::from("/dev/zero")));
-        assert!(plan.rw_device_paths.contains(&PathBuf::from("/dev/tty")));
+        assert!(!plan.rw_device_paths.contains(&PathBuf::from("/dev/tty")));
         assert!(
             plan.ro_device_paths
                 .contains(&PathBuf::from("/dev/urandom"))
@@ -2201,12 +2543,21 @@ mod tests {
             );
         }
 
-        // TMPDIR inside $HOME is ignored in favor of /tmp/octos-sandbox-<pid>.
-        let chosen =
+        // TMPDIR inside $HOME is ignored in favor of a randomized per-invocation scratch dir under /tmp.
+        let chosen_a =
             plan_linux_scratch_candidate(ws, Some(Path::new("/home/dev/tmp")), Some(home), 77)
                 .unwrap();
-        assert!(!chosen.starts_with(home));
-        assert!(chosen.ends_with("octos-sandbox-77"));
+        let chosen_b =
+            plan_linux_scratch_candidate(ws, Some(Path::new("/home/dev/tmp")), Some(home), 77)
+                .unwrap();
+        assert!(!chosen_a.starts_with(home));
+        assert!(
+            chosen_a
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with("octos-sb-77-"))
+        );
+        assert_ne!(chosen_a, chosen_b);
 
         // When workspace IS /tmp, candidate under /tmp is rejected because it overlaps workspace.
         let ws_is_tmp = Path::new("/tmp");
@@ -2403,13 +2754,18 @@ mod tests {
             libc::SYS_mount,
             libc::SYS_open_by_handle_at,
             libc::SYS_perf_event_open,
+            libc::SYS_pidfd_open,
+            libc::SYS_pidfd_send_signal,
             libc::SYS_pivot_root,
             libc::SYS_process_vm_readv,
             libc::SYS_process_vm_writev,
             libc::SYS_ptrace,
             libc::SYS_reboot,
             libc::SYS_request_key,
+            libc::SYS_rt_sigqueueinfo,
+            libc::SYS_rt_tgsigqueueinfo,
             libc::SYS_setns,
+            libc::SYS_tkill,
             libc::SYS_umount2,
             libc::SYS_unshare,
             libc::SYS_userfaultfd,
@@ -2419,20 +2775,21 @@ mod tests {
                 "blocked_syscalls missing hardened syscall {sc}"
             );
         }
-        let families = disallowed_socket_families();
-        for fam in [
-            libc::AF_INET,
-            libc::AF_INET6,
-            libc::AF_PACKET,
-            libc::AF_VSOCK,
-        ] {
-            assert!(families.contains(&fam));
-        }
-        let no_net = build_linux_seccomp_filter(false).expect("seccomp BPF must compile");
-        let with_net = build_linux_seccomp_filter(true).expect("seccomp BPF must compile");
-        assert!(!no_net.is_empty());
-        assert!(!with_net.is_empty());
-        assert!(no_net.len() > with_net.len());
+        let no_net_pre612 = build_linux_seccomp_filter(false, false, true, Some(5678))
+            .expect("seccomp BPF (<6.12 no-net) must compile");
+        let with_net_pre612 = build_linux_seccomp_filter(true, false, true, Some(5678))
+            .expect("seccomp BPF (<6.12 net) must compile");
+        let no_net_pre612_unisolated = build_linux_seccomp_filter(false, false, false, Some(5678))
+            .expect("seccomp BPF (<6.12 unisolated) must compile");
+        let no_net_v6 = build_linux_seccomp_filter(false, true, true, Some(5678))
+            .expect("seccomp BPF (>=6.12 no-net) must compile");
+        let with_net_v6 = build_linux_seccomp_filter(true, true, true, Some(5678))
+            .expect("seccomp BPF (>=6.12 net) must compile");
+        assert!(!no_net_pre612.is_empty());
+        assert!(!with_net_pre612.is_empty());
+        assert!(!no_net_pre612_unisolated.is_empty());
+        assert!(!no_net_v6.is_empty());
+        assert!(!with_net_v6.is_empty());
     }
 
     #[tokio::test]

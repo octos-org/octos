@@ -14,10 +14,10 @@ use base64::Engine as _;
 use chrono::Utc;
 use eyre::{Result, eyre};
 use octos_harness::{
-    Agent, AgentConfig, ApprovalSink, Block as HarnessBlock, CancellationToken, Effort, Hook,
-    McpConfig, McpManager, Message as HarnessMessage, QuestionSink, Role as HarnessRole,
+    Agent, AgentConfig, ApprovalSink, Block as HarnessBlock, CancellationToken, Hook, McpConfig,
+    McpManager, Message as HarnessMessage, QuestionSink, Role as HarnessRole,
     Session as HarnessSession, ToolCall as HarnessToolCall, TurnEvent as HarnessEvent,
-    UserQuestion as HarnessUserQuestion, instructions, skill_read_roots,
+    UserQuestion as HarnessUserQuestion, instructions, parse_effort, skill_read_roots,
 };
 use octos_llm::{FallbackProvider, HttpProvider, LlmProvider, NamedProvider, Protocol};
 use octos_store::LlmRouteSecret;
@@ -107,8 +107,8 @@ impl HarnessTurnBackend {
             session_allowed_tools: Arc::new(StdMutex::new(HashMap::new())),
             data_dir: None,
             provider_override: None,
-            allow_full_permission: true,
-            allow_private_mcp_urls: true,
+            allow_full_permission: false,
+            allow_private_mcp_urls: false,
         }
     }
 
@@ -249,7 +249,7 @@ impl HarnessTurnBackend {
 
     /// The provider of this turn, where its failover warnings go (when the
     /// session keeps it), and the resolved model name for limit lookup.
-    fn resolve_provider(&self, req: &TurnRequest) -> Result<ResolvedProvider> {
+    async fn resolve_provider(&self, req: &TurnRequest) -> Result<ResolvedProvider> {
         if let Some(ref p) = self.provider_override {
             let model = req
                 .model
@@ -276,26 +276,37 @@ impl HarnessTurnBackend {
                 }
             })
             .collect();
-        let mut pool = self.providers.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(kept) = pool
-            .get(&req.session_id)
-            .filter(|kept| kept.primary == primary && kept.backups == backups)
         {
-            return Ok(ResolvedProvider {
-                provider: kept.provider.clone(),
-                warnings: Some(kept.warnings.clone()),
-                model: Some(resolved_model),
-            });
+            let pool = self.providers.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(kept) = pool
+                .get(&req.session_id)
+                .filter(|kept| kept.primary == primary && kept.backups == backups)
+            {
+                return Ok(ResolvedProvider {
+                    provider: kept.provider.clone(),
+                    warnings: Some(kept.warnings.clone()),
+                    model: Some(resolved_model),
+                });
+            }
         }
         let warnings = Warnings::default();
-        let provider = build_provider(&primary, &backups, warnings.clone())?;
+        let provider = build_provider(
+            &primary,
+            &backups,
+            warnings.clone(),
+            self.allow_private_mcp_urls,
+        )
+        .await?;
         let kept = Kept {
             primary,
             backups,
             provider: provider.clone(),
             warnings: warnings.clone(),
         };
-        pool.insert(req.session_id.clone(), kept);
+        self.providers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(req.session_id.clone(), kept);
         Ok(ResolvedProvider {
             provider,
             warnings: Some(warnings),
@@ -310,20 +321,40 @@ struct ResolvedProvider {
     model: Option<String>,
 }
 
-fn build_provider(
+async fn build_single_http_provider(
+    route: &Route,
+    allow_private_urls: bool,
+) -> Result<HttpProvider> {
+    if route.protocol == Protocol::Oasp {
+        let safe_url = crate::mcp::validate_oasp_endpoint(&route.base_url, allow_private_urls)
+            .await
+            .map_err(|msg| eyre::eyre!("{msg}"))?;
+        return Ok(HttpProvider::new(
+            route.protocol,
+            &safe_url,
+            route.api_key.clone(),
+            route.model.clone(),
+        )?);
+    }
+    let provider = HttpProvider::new(
+        route.protocol,
+        &route.base_url,
+        route.api_key.clone(),
+        route.model.clone(),
+    )?;
+    let client = crate::mcp::build_safe_llm_http_client(&route.base_url, allow_private_urls)
+        .await
+        .map_err(|msg| eyre::eyre!("{msg}"))?;
+    Ok(provider.with_http_client(client))
+}
+
+async fn build_provider(
     primary: &Route,
     backups: &[Route],
     warnings: Warnings,
+    allow_private_urls: bool,
 ) -> Result<Arc<dyn LlmProvider>> {
-    let http = |route: &Route| {
-        HttpProvider::new(
-            route.protocol,
-            &route.base_url,
-            route.api_key.clone(),
-            route.model.clone(),
-        )
-    };
-    let primary_http = http(primary)?;
+    let primary_http = build_single_http_provider(primary, allow_private_urls).await?;
     if backups.is_empty() {
         return Ok(Arc::new(primary_http));
     }
@@ -334,7 +365,7 @@ fn build_provider(
     );
     let mut named = Vec::with_capacity(backups.len());
     for (idx, route) in backups.iter().enumerate() {
-        let provider = http(route)?;
+        let provider = build_single_http_provider(route, allow_private_urls).await?;
         let provider = if idx + 1 == backups.len() {
             provider
         } else {
@@ -405,17 +436,6 @@ pub fn parse_protocol(provider: &str) -> (Protocol, &'static str, &'static [&'st
             "https://api.openai.com/v1",
             &["OPENAI_API_KEY"],
         ),
-    }
-}
-
-pub fn parse_effort(raw: Option<&str>) -> Option<Effort> {
-    match raw?.trim().to_ascii_lowercase().as_str() {
-        "off" | "none" => Some(Effort::Off),
-        "low" => Some(Effort::Low),
-        "medium" | "med" => Some(Effort::Medium),
-        "high" => Some(Effort::High),
-        "max" => Some(Effort::Max),
-        _ => None,
     }
 }
 
@@ -659,28 +679,16 @@ async fn connect_mcp_connectors(
                 env: env.clone(),
                 cwd: Some(workspace.to_path_buf()),
             },
-            McpTransport::Http { url, headers } => {
-                if !allow_private_mcp_urls
-                    && let Err(msg) = crate::mcp::build_safe_http_client(
-                        url,
-                        false,
-                        std::time::Duration::from_secs(5),
-                    )
-                    .await
-                {
-                    let _ = events.send(TurnEvent::Warning {
-                        message: format!("MCP connector `{}` blocked: {msg}", conn.name),
-                    });
-                    continue;
-                }
-                McpConfig::Http {
-                    url: url.clone(),
-                    bearer_token_env: None,
-                    headers: headers.clone(),
-                }
-            }
+            McpTransport::Http { url, headers } => McpConfig::Http {
+                url: url.clone(),
+                bearer_token_env: None,
+                headers: headers.clone(),
+            },
         };
-        if let Err(err) = manager.connect(&conn.name, cfg).await {
+        if let Err(err) = manager
+            .connect_with_policy(&conn.name, cfg, allow_private_mcp_urls)
+            .await
+        {
             let _ = events.send(TurnEvent::Warning {
                 message: format!("MCP connector `{}` failed to connect: {err}", conn.name),
             });
@@ -728,6 +736,34 @@ impl ApprovalSink for HarnessHook {
             .unwrap_or_else(|e| e.into_inner())
             .insert(request_id.clone(), (self.session_id.clone(), tx));
 
+        struct PendingApprovalCleanup {
+            pending_approvals: PendingApprovalMap,
+            events: mpsc::UnboundedSender<TurnEvent>,
+            request_id: String,
+            resolved: bool,
+        }
+
+        impl Drop for PendingApprovalCleanup {
+            fn drop(&mut self) {
+                self.pending_approvals
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&self.request_id);
+                if !self.resolved {
+                    let _ = self.events.send(TurnEvent::ApprovalCancelled {
+                        request_id: self.request_id.clone(),
+                    });
+                }
+            }
+        }
+
+        let mut cleanup = PendingApprovalCleanup {
+            pending_approvals: self.pending_approvals.clone(),
+            events: self.events.clone(),
+            request_id: request_id.clone(),
+            resolved: false,
+        };
+
         let approval = PendingApproval {
             request_id: request_id.clone(),
             session_id: self.session_id.clone(),
@@ -740,22 +776,14 @@ impl ApprovalSink for HarnessHook {
         let _ = self.events.send(TurnEvent::ApprovalRequested(approval));
 
         let decision = tokio::select! {
-            _ = self.cancel.cancelled() => {
-                self.pending_approvals
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .remove(&request_id);
-                let _ = self.events.send(TurnEvent::ApprovalCancelled { request_id });
-                return false;
-            }
+            _ = self.cancel.cancelled() => return false,
             res = rx => match res {
                 Ok(d) => d,
-                Err(_) => {
-                    let _ = self.events.send(TurnEvent::ApprovalCancelled { request_id });
-                    return false;
-                }
+                Err(_) => return false,
             }
         };
+
+        cleanup.resolved = true;
 
         if self.allow_saved_approval_scopes && matches!(decision, ApprovalDecision::AllowSession) {
             self.session_allowed_tools
@@ -1039,7 +1067,10 @@ impl TurnBackend for HarnessTurnBackend {
         req: TurnRequest,
         events: mpsc::Sender<TurnEvent>,
     ) -> Result<TurnHandle> {
-        if req.permission_profile == PermissionProfile::Full && !self.allow_full_permission {
+        if req.permission_profile == PermissionProfile::Full
+            && !self.allow_full_permission
+            && !req.actor_is_admin
+        {
             eyre::bail!("full permission profile requires solo mode or admin authority");
         }
         let handle = TurnHandle::new(req.turn_id.clone());
@@ -1063,7 +1094,7 @@ impl TurnBackend for HarnessTurnBackend {
             }
         });
 
-        let provider_res = self.resolve_provider(&req);
+        let provider_res = self.resolve_provider(&req).await;
         let session_res =
             self.get_or_open_session(&req.session_id, &req.workspace_root, &req.history);
         let pending_approvals = self.pending_approvals.clone();
@@ -1672,6 +1703,7 @@ mod tests {
         );
 
         let backend = HarnessTurnBackend::with_provider(Arc::new(fp))
+            .with_allow_full_permission(true)
             .with_data_dir(data.path().to_path_buf());
         let (tx, mut rx) = mpsc::channel(32);
         let req = TurnRequest {
@@ -1710,7 +1742,8 @@ mod tests {
 
     #[tokio::test]
     async fn a_session_keeps_its_provider_while_its_routes_stay_the_same() {
-        let backend = HarnessTurnBackend::new();
+        let strict_backend = HarnessTurnBackend::new();
+        let backend = HarnessTurnBackend::new().with_allow_private_mcp_urls(true);
         let ask = |session: &str, model: &str| TurnRequest {
             session_id: session.into(),
             turn_id: "trn".into(),
@@ -1743,20 +1776,78 @@ mod tests {
             fallback_routes: Vec::new(),
             mcp_connectors: Vec::new(),
         };
-        let provider = |request: &TurnRequest| backend.resolve_provider(request).unwrap().provider;
 
-        let first = provider(&ask("a", "one"));
+        // Fail-closed default must block loopback OASP, unix:// sockets, and cloud metadata SSRF.
+        assert!(
+            strict_backend
+                .resolve_provider(&ask("a", "one"))
+                .await
+                .is_err(),
+            "default fail-closed backend must reject loopback OASP route"
+        );
+        let mut unix_req = ask("a", "one");
+        unix_req.llm_route.as_mut().unwrap().config.base_url = "unix:///var/run/docker.sock".into();
+        assert!(
+            strict_backend.resolve_provider(&unix_req).await.is_err(),
+            "default fail-closed backend must reject unix:// OASP socket route"
+        );
+        let mut meta_req = ask("a", "one");
+        meta_req.llm_route.as_mut().unwrap().config.provider = "openai".into();
+        meta_req.llm_route.as_mut().unwrap().config.base_url =
+            "http://169.254.169.254/latest/meta-data".into();
+        assert!(
+            strict_backend.resolve_provider(&meta_req).await.is_err(),
+            "default fail-closed backend must reject metadata SSRF HTTP route"
+        );
+
+        let first = backend
+            .resolve_provider(&ask("a", "one"))
+            .await
+            .unwrap()
+            .provider;
         // An `oasp` route is one whose provider has contexts to keep.
         assert!(first.control().is_some());
-        assert!(Arc::ptr_eq(&first, &provider(&ask("a", "one"))));
+        assert!(Arc::ptr_eq(
+            &first,
+            &backend
+                .resolve_provider(&ask("a", "one"))
+                .await
+                .unwrap()
+                .provider
+        ));
         // Another session has its own, and so has a turn on another model.
-        assert!(!Arc::ptr_eq(&first, &provider(&ask("b", "one"))));
-        let other = provider(&ask("a", "two"));
+        assert!(!Arc::ptr_eq(
+            &first,
+            &backend
+                .resolve_provider(&ask("b", "one"))
+                .await
+                .unwrap()
+                .provider
+        ));
+        let other = backend
+            .resolve_provider(&ask("a", "two"))
+            .await
+            .unwrap()
+            .provider;
         assert!(!Arc::ptr_eq(&first, &other));
-        assert!(Arc::ptr_eq(&other, &provider(&ask("a", "two"))));
+        assert!(Arc::ptr_eq(
+            &other,
+            &backend
+                .resolve_provider(&ask("a", "two"))
+                .await
+                .unwrap()
+                .provider
+        ));
         // A closed session keeps nothing.
         backend.close_session("a").await;
-        assert!(!Arc::ptr_eq(&other, &provider(&ask("a", "two"))));
+        assert!(!Arc::ptr_eq(
+            &other,
+            &backend
+                .resolve_provider(&ask("a", "two"))
+                .await
+                .unwrap()
+                .provider
+        ));
     }
 
     struct FailingPrimary;
@@ -1927,7 +2018,8 @@ mod tests {
                 bg_b_shell.display()
             ),
         });
-        let backend = Arc::new(HarnessTurnBackend::with_provider(provider));
+        let backend =
+            Arc::new(HarnessTurnBackend::with_provider(provider).with_allow_full_permission(true));
 
         let make_req = |sid: &str, tid: &str, input: &str| TurnRequest {
             session_id: sid.into(),
@@ -3367,8 +3459,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn parse_protocol_and_default_url_support_vertex_providers() {
+    #[tokio::test]
+    async fn parse_protocol_and_default_url_support_vertex_providers() {
         for name in [
             "vertex",
             "vertex-ai",
@@ -3464,7 +3556,9 @@ mod tests {
         )
         .unwrap();
         assert!(
-            build_provider(&path_route, &[], Warnings::default()).is_err(),
+            build_provider(&path_route, &[], Warnings::default(), false)
+                .await
+                .is_err(),
             "server must never read host SA file paths from user-stored route.api_key"
         );
 
@@ -3494,8 +3588,140 @@ mod tests {
         )
         .unwrap();
         assert!(
-            build_provider(&ssrf_route, &[], Warnings::default()).is_err(),
+            build_provider(&ssrf_route, &[], Warnings::default(), false)
+                .await
+                .is_err(),
             "server must reject non-Google token_uri in Vertex service account JSON"
         );
+    }
+
+    #[tokio::test]
+    async fn interrupt_during_pending_approval_cancels_matching_turn_and_clears_pending() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("workspace");
+        std::fs::create_dir_all(&ws).unwrap();
+        let store = Arc::new(octos_store::Store::open(dir.path()).unwrap());
+        let owner = store
+            .ensure_user_with_id(
+                "usr_owner",
+                "owner@example.com",
+                "Owner",
+                octos_ui_protocol::UserRole::User,
+            )
+            .unwrap();
+        let intruder = store
+            .ensure_user_with_id(
+                "usr_intruder",
+                "intruder@example.com",
+                "Intruder",
+                octos_ui_protocol::UserRole::User,
+            )
+            .unwrap();
+        let owner_id = crate::auth::AuthIdentity {
+            user: owner.clone(),
+            is_admin_token: false,
+            raw_token: None,
+        };
+        let intruder_id = crate::auth::AuthIdentity {
+            user: intruder.clone(),
+            is_admin_token: false,
+            raw_token: None,
+        };
+        let (sess, _) = store
+            .open_or_create_session(
+                None,
+                &owner.id,
+                &owner.id,
+                &ws.to_string_lossy(),
+                None,
+                Some("approval cancel"),
+            )
+            .unwrap();
+        let backend = Arc::new(HarnessTurnBackend::with_provider(Arc::new(
+            ScriptedProvider {
+                step: AtomicUsize::new(0),
+            },
+        )));
+        let mut cfg = crate::ServerConfig::new("127.0.0.1:0".parse().unwrap(), false, ws.clone());
+        cfg.allow_missing_connect_info_for_tests = true;
+        let state = crate::AppState::new(cfg, store, backend.clone());
+        let mut rx = state.hub.subscribe_events();
+
+        let started = crate::rpc::dispatch(
+            &state,
+            &owner_id,
+            octos_ui_protocol::methods::TURN_START,
+            json!({
+                "session_id": sess.session_id,
+                "input": "create hello.txt",
+                "permission_profile": "sandbox"
+            }),
+        )
+        .await
+        .unwrap();
+        let turn_id = started["turn_id"].as_str().unwrap().to_string();
+
+        let mut saw_cancelled = false;
+        let mut saw_turn_error = false;
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        while tokio::time::Instant::now() < deadline {
+            let ev = tokio::time::timeout(std::time::Duration::from_secs(2), rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            if ev.session_id != sess.session_id {
+                continue;
+            }
+            if ev.notification.method == octos_ui_protocol::events::APPROVAL_REQUESTED {
+                // Intruder must not interrupt owner's turn.
+                let denied = crate::rpc::dispatch(
+                    &state,
+                    &intruder_id,
+                    octos_ui_protocol::methods::TURN_INTERRUPT,
+                    json!({ "session_id": sess.session_id, "turn_id": turn_id }),
+                )
+                .await;
+                assert!(denied.is_err());
+
+                // Stale turn_id must not interrupt the active turn.
+                let stale = crate::rpc::dispatch(
+                    &state,
+                    &owner_id,
+                    octos_ui_protocol::methods::TURN_INTERRUPT,
+                    json!({ "session_id": sess.session_id, "turn_id": "trn_stale" }),
+                )
+                .await
+                .unwrap();
+                assert_eq!(stale["interrupted"], json!(false));
+                assert_eq!(backend.pending_approvals.lock().unwrap().len(), 1);
+
+                // Matching turn_id cancels the turn and its pending approval.
+                let active = crate::rpc::dispatch(
+                    &state,
+                    &owner_id,
+                    octos_ui_protocol::methods::TURN_INTERRUPT,
+                    json!({ "session_id": sess.session_id, "turn_id": turn_id }),
+                )
+                .await
+                .unwrap();
+                assert_eq!(active["interrupted"], json!(true));
+            } else if ev.notification.method == octos_ui_protocol::events::APPROVAL_CANCELLED {
+                assert!(
+                    !saw_turn_error,
+                    "approval/cancelled must arrive before turn/error"
+                );
+                saw_cancelled = true;
+            } else if ev.notification.method == octos_ui_protocol::events::TURN_ERROR {
+                saw_turn_error = true;
+                break;
+            }
+        }
+        assert!(saw_cancelled, "expected approval/cancelled event");
+        assert!(saw_turn_error, "expected turn/error event");
+        assert!(
+            backend.pending_approvals.lock().unwrap().is_empty(),
+            "pending_approvals must be empty after interrupt"
+        );
+        assert!(!ws.join("hello.txt").exists());
     }
 }

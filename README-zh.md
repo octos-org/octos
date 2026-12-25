@@ -13,9 +13,9 @@ Octos 3.0 由 **7 个核心 crate** 组成，具备无策略的 L1 内核循环�
 
 | Crate | 职责 |
 |---|---|
-| `crates/octos-llm` | L0 流式 LLM 客户端，支持 OpenAI、OpenAI 兼容端、Anthropic、Gemini 与 OASP，内置重试退避、多线路 failover、前缀缓存（`cache_read_tokens`）与 `effort` 透传。 |
+| `crates/octos-llm` | L0 流式 LLM 客户端，支持 OpenAI、OpenAI Responses、Anthropic、Gemini、Vertex AI 与 OASP，内置重试退避、多线路 failover、前缀缓存（`cache_read_tokens`）与 `effort` 透传。 |
 | `crates/octos-kernel` | L1 无策略 Agent 主循环（`Agent::run`）、`Tools` trait、`Hook` 策略/遥测接口与 `Budget`。 |
-| `crates/octos-harness` | L2 Harness 策略钩子、上下文压缩、核心编码工具（`exec_command`、`read_file`、`write_file`、`edit_file`、`apply_patch`、`search`、`subagent`、`workflow_run`）、跨平台沙箱（Linux `bwrap` / macOS Seatbelt）与 MCP 客户端（`stdio` + Streamable HTTP）。 |
+| `crates/octos-harness` | L2 Harness 策略钩子、上下文压缩、核心编码工具（`exec_command`、`read_file`、`write_file`、`edit_file`、`apply_patch`、`search`、`subagent`、`workflow_run`）、跨平台沙箱（Linux `bwrap` / Landlock+seccomp、macOS Seatbelt、Windows AppContainer）与 MCP 客户端（`stdio` + Streamable HTTP）。 |
 | `crates/octos-ui-protocol` | 极简 Octos UI 协议（OUP）JSON-RPC 2.0 线缆类型与帧编解码器。 |
 | `crates/octos-store` | 统一的 SQLite + JSONL 持久化层，管理会话、消息、用量统计、用户、一次性登录链接、团队工作区授权、Goal/Cron、LLM 线路与 MCP 连接器。 |
 | `crates/octos-server` | 轻量 Axum HTTP + `/api/ui-protocol/ws` 服务端，通过 `HarnessTurnBackend` 驱动 `octos-harness`，支持本机 Solo 模式与极简多用户 / 团队工作区。 |
@@ -72,7 +72,7 @@ docker compose --profile chat run --rm octos-chat --prompt "Inspect this repo"
 
 ## 官方扩展（原外围功能迁移）
 
-官方发行包（`install.sh`、`install.ps1`、Homebrew、Docker）已**随包预装 `office`**（包含 `octos-office` 二进制与 `office`、`pptx`、`designcraft-editorial` skills，首次启动自动注册、开箱即用）；其余扩展通过 `octos ext install` 按需安装：
+3.0 发行包（`install.sh`、`install.ps1`、Docker，以及 `3.0.0` 打标发布后的 Homebrew——仓库根目录 `Formula/octos.rb` 始终跟踪最新已发布稳定版本）已**随包预装 `office`**（包含 `octos-office` 二进制与 `office`、`pptx`、`designcraft-editorial` skills，首次启动自动注册、开箱即用）；其余扩展通过 `octos ext install` 按需安装：
 
 | 扩展 | 替代原 2.x 模块 | 独立仓库 | 安装 / 升级 |
 |---|---|---|---|

@@ -2,6 +2,7 @@ mod agent;
 mod context;
 mod exec;
 mod mcp;
+pub mod net_guard;
 mod patch;
 mod record;
 pub mod sandbox;
@@ -12,7 +13,7 @@ mod workspace;
 
 pub use agent::{
     Agent, AgentConfig, ApprovalSink, Compaction, Hook, QuestionSink, Session, TurnError,
-    TurnEvent, TurnResult, UserQuestion,
+    TurnEvent, TurnResult, UserQuestion, parse_effort,
 };
 pub use mcp::{McpConfig, McpManager};
 pub use octos_llm::{Block, ContextSnapshot, Effort, Message, Options, Role, ToolCall, Usage};

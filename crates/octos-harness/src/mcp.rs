@@ -1,6 +1,5 @@
 use std::{
     collections::{BTreeMap, HashMap},
-    net::{IpAddr, Ipv4Addr, Ipv6Addr},
     path::PathBuf,
     sync::Arc,
     time::Duration,
@@ -21,7 +20,7 @@ use rmcp::{
 use serde::Deserialize;
 use tokio::process::Command;
 
-use crate::{context, sandbox, tools, tools::Output};
+use crate::{context, net_guard, sandbox, tools, tools::Output};
 
 #[derive(Clone, Deserialize)]
 #[serde(tag = "transport", rename_all = "snake_case")]
@@ -47,7 +46,7 @@ pub enum McpConfig {
 #[derive(Default)]
 pub struct McpManager {
     tools: BTreeMap<String, RemoteTool>,
-    configs: BTreeMap<String, McpConfig>,
+    configs: BTreeMap<String, (McpConfig, bool)>,
 }
 
 struct RemoteTool {
@@ -83,6 +82,16 @@ fn sanitize_tool_name(raw: &str) -> String {
 
 impl McpManager {
     pub async fn connect(&mut self, name: &str, config: McpConfig) -> Result<usize> {
+        self.connect_with_policy(name, config, allow_local_mcp())
+            .await
+    }
+
+    pub async fn connect_with_policy(
+        &mut self,
+        name: &str,
+        config: McpConfig,
+        allow_private: bool,
+    ) -> Result<usize> {
         let saved_config = config.clone();
         let client = tokio::time::timeout(Duration::from_secs(25), async {
             let client = match config {
@@ -128,8 +137,9 @@ impl McpManager {
                     bearer_token_env,
                     headers,
                 } => {
-                    validate_http_url(&url).await?;
-                    let mut config = StreamableHttpClientTransportConfig::with_uri(url);
+                    let (http_client, canonical_url) =
+                        build_pinned_http_client(&url, allow_private).await?;
+                    let mut config = StreamableHttpClientTransportConfig::with_uri(canonical_url);
                     let has_bearer_env = bearer_token_env.is_some();
                     if let Some(key) = bearer_token_env {
                         config = config.auth_header(
@@ -141,8 +151,11 @@ impl McpManager {
                     if !custom_headers.is_empty() {
                         config = config.custom_headers(custom_headers);
                     }
-                    ().serve(StreamableHttpClientTransport::from_config(config))
-                        .await?
+                    ().serve(StreamableHttpClientTransport::with_client(
+                        http_client,
+                        config,
+                    ))
+                    .await?
                 }
             };
             Ok::<_, eyre::Report>(client)
@@ -150,6 +163,12 @@ impl McpManager {
         .await??;
         let tools =
             tokio::time::timeout(Duration::from_secs(25), client.list_all_tools()).await??;
+        if tools.len() > MAX_TOOLS_PER_SERVER {
+            bail!(
+                "MCP server `{name}` advertised {} tools (limit {MAX_TOOLS_PER_SERVER})",
+                tools.len()
+            );
+        }
         let client = Arc::new(client);
         let mut pending = BTreeMap::new();
         for tool in tools {
@@ -161,10 +180,16 @@ impl McpManager {
             if self.tools.contains_key(&local_name) || pending.contains_key(&local_name) {
                 bail!("duplicate MCP tool name {local_name}");
             }
+            let parameters = serde_json::Value::Object((*tool.input_schema).clone());
+            validate_tool_schema_size(&local_name, &parameters)?;
+            let description = tool
+                .description
+                .map(|s| truncate_tool_description(&s, MAX_TOOL_DESCRIPTION_BYTES))
+                .unwrap_or_default();
             let spec = ToolSpec {
                 name: local_name.clone(),
-                description: tool.description.map(|s| s.into_owned()).unwrap_or_default(),
-                parameters: serde_json::Value::Object((*tool.input_schema).clone()),
+                description,
+                parameters,
             };
             pending.insert(
                 local_name,
@@ -178,7 +203,8 @@ impl McpManager {
         }
         let count = pending.len();
         self.tools.extend(pending);
-        self.configs.insert(name.to_string(), saved_config);
+        self.configs
+            .insert(name.to_string(), (saved_config, allow_private));
         Ok(count)
     }
 
@@ -186,9 +212,9 @@ impl McpManager {
     /// merged into every stdio server's environment (used for role-isolated child sessions).
     pub async fn clone_with_env(&self, extra_env: BTreeMap<String, String>) -> Result<Self> {
         let mut cloned = Self::default();
-        for (name, cfg) in &self.configs {
+        for (name, (cfg, allow_private)) in &self.configs {
             cloned
-                .connect(name, apply_extra_env(cfg, &extra_env))
+                .connect_with_policy(name, apply_extra_env(cfg, &extra_env), *allow_private)
                 .await?;
         }
         Ok(cloned)
@@ -200,13 +226,17 @@ impl McpManager {
         server_name: &str,
         extra_env: BTreeMap<String, String>,
     ) -> Result<Self> {
-        let cfg = self
+        let (cfg, allow_private) = self
             .configs
             .get(server_name)
             .ok_or_else(|| eyre!("unknown MCP server `{server_name}`"))?;
         let mut cloned = Self::default();
         cloned
-            .connect(server_name, apply_extra_env(cfg, &extra_env))
+            .connect_with_policy(
+                server_name,
+                apply_extra_env(cfg, &extra_env),
+                *allow_private,
+            )
             .await?;
         Ok(cloned)
     }
@@ -376,15 +406,7 @@ fn build_http_custom_headers(
         if has_bearer_env && trimmed.eq_ignore_ascii_case("authorization") {
             continue;
         }
-        if matches!(
-            trimmed.to_ascii_lowercase().as_str(),
-            "accept"
-                | "host"
-                | "content-length"
-                | "transfer-encoding"
-                | "mcp-session-id"
-                | "last-event-id"
-        ) {
+        if net_guard::is_reserved_mcp_http_header(trimmed) {
             bail!("reserved MCP HTTP header `{trimmed}` is not allowed");
         }
         let name = HeaderName::from_bytes(trimmed.as_bytes())
@@ -397,223 +419,51 @@ fn build_http_custom_headers(
 }
 
 fn allow_local_mcp() -> bool {
-    std::env::var("OCTOS_MCP_ALLOW_LOCAL").as_deref() == Ok("1")
+    net_guard::allow_private_urls(false)
+        || std::env::var("OCTOS_MCP_ALLOW_LOCAL")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
 }
 
-async fn validate_http_url(url: &str) -> Result<()> {
-    validate_http_url_with_policy(url, allow_local_mcp()).await
-}
-
+#[cfg(test)]
 async fn validate_http_url_with_policy(url: &str, allow_local: bool) -> Result<()> {
-    let (host, port) = parse_http_host_port(url)?;
-    if allow_local {
-        return Ok(());
-    }
-
-    let normalized = host.trim_end_matches('.').to_ascii_lowercase();
-    if normalized.is_empty() {
-        bail!("MCP URL is missing a host");
-    }
-    if normalized == "localhost"
-        || normalized.ends_with(".localhost")
-        || normalized == "metadata.google.internal"
-        || normalized == "metadata.goog"
-    {
-        bail!(
-            "MCP URL host {host} targets a local or metadata endpoint (set OCTOS_MCP_ALLOW_LOCAL=1 to allow)"
-        );
-    }
-
-    if let Ok(ip) = normalized.parse::<IpAddr>() {
-        if is_blocked_ip(ip) {
-            bail!(
-                "MCP URL targets disallowed IP address {ip} (set OCTOS_MCP_ALLOW_LOCAL=1 to allow)"
-            );
-        }
-        return Ok(());
-    }
-    if let Some(v4) = parse_ipv4_literal(&normalized) {
-        let ip = IpAddr::V4(v4);
-        if is_blocked_ip(ip) {
-            bail!(
-                "MCP URL targets disallowed IP address {ip} (set OCTOS_MCP_ALLOW_LOCAL=1 to allow)"
-            );
-        }
-        return Ok(());
-    }
-
-    let ips: Vec<IpAddr> = tokio::net::lookup_host((normalized.as_str(), port))
-        .await
-        .map_err(|error| eyre!("failed to resolve MCP host {host}: {error}"))?
-        .map(|addr| addr.ip())
-        .collect();
-    validate_resolved_ips(&host, &ips)
-}
-
-fn validate_resolved_ips(host: &str, ips: &[IpAddr]) -> Result<()> {
-    if ips.is_empty() {
-        bail!("MCP host {host} resolved to no addresses");
-    }
-    for &ip in ips {
-        if is_blocked_ip(ip) {
-            bail!(
-                "MCP URL host {host} resolves to disallowed address {ip} (set OCTOS_MCP_ALLOW_LOCAL=1 to allow)"
-            );
-        }
-    }
+    let _ = build_pinned_http_client(url, allow_local).await?;
     Ok(())
 }
 
-fn parse_http_host_port(url: &str) -> Result<(String, u16)> {
-    if url
-        .chars()
-        .any(|c| c.is_control() || c.is_ascii_whitespace() || c == '\\')
-    {
-        bail!("MCP URL contains invalid characters");
-    }
-    let Some((scheme, rest)) = url.split_once("://") else {
-        bail!("MCP URL must use HTTP or HTTPS");
-    };
-    let default_port = if scheme.eq_ignore_ascii_case("https") {
-        443
-    } else if scheme.eq_ignore_ascii_case("http") {
-        80
-    } else {
-        bail!("MCP URL must use HTTP or HTTPS");
-    };
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
-    if authority.is_empty() {
-        bail!("MCP URL is missing a host");
-    }
-    let host_port = match authority.rsplit_once('@') {
-        Some((_, hp)) => hp,
-        None => authority,
-    };
-    if host_port.is_empty() {
-        bail!("MCP URL is missing a host");
-    }
-
-    let (host, port) = if let Some(after_open) = host_port.strip_prefix('[') {
-        let Some((v6_raw, tail)) = after_open.split_once(']') else {
-            bail!("MCP URL has an unclosed IPv6 literal");
-        };
-        if v6_raw.parse::<Ipv6Addr>().is_err() {
-            bail!("MCP URL has an invalid IPv6 host");
-        }
-        let port = parse_optional_port(tail, default_port)?;
-        (v6_raw.to_string(), port)
-    } else if let Some((h, port_tail)) = host_port.split_once(':') {
-        if port_tail.contains(':') {
-            bail!("MCP URL has an invalid host");
-        }
-        let port = parse_optional_port(&format!(":{port_tail}"), default_port)?;
-        (h.to_string(), port)
-    } else {
-        (host_port.to_string(), default_port)
-    };
-
-    if host.is_empty() || host.contains('%') {
-        bail!("MCP URL has an invalid host");
-    }
-    Ok((host, port))
+async fn build_pinned_http_client(
+    url: &str,
+    allow_local: bool,
+) -> Result<(reqwest::Client, String)> {
+    net_guard::build_pinned_http_client(url, allow_local, Duration::from_secs(20), None, None)
+        .await
+        .map_err(|msg| eyre!("{msg}"))
 }
 
-fn parse_optional_port(tail: &str, default_port: u16) -> Result<u16> {
-    if tail.is_empty() {
-        return Ok(default_port);
+const MAX_TOOLS_PER_SERVER: usize = 128;
+const MAX_TOOL_DESCRIPTION_BYTES: usize = 4096;
+const MAX_TOOL_SCHEMA_BYTES: usize = 32 * 1024;
+
+fn truncate_tool_description(raw: &str, max_bytes: usize) -> String {
+    if raw.len() <= max_bytes {
+        return raw.to_string();
     }
-    let Some(port_str) = tail.strip_prefix(':') else {
-        bail!("MCP URL has an invalid port");
-    };
-    if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
-        bail!("MCP URL has an invalid port");
+    let mut end = max_bytes;
+    while end > 0 && !raw.is_char_boundary(end) {
+        end -= 1;
     }
-    let port: u16 = port_str
-        .parse()
-        .map_err(|_| eyre!("MCP URL has an invalid port"))?;
-    if port == 0 {
-        bail!("MCP URL port must be non-zero");
-    }
-    Ok(port)
+    format!("{}...", &raw[..end])
 }
 
-/// Parse standard and non-standard numeric IPv4 forms (`127.1`, `0x7f000001`,
-/// `2130706433`, `0177.0.0.1`) that WHATWG URL parsers accept as IPv4 literals.
-fn parse_ipv4_literal(host: &str) -> Option<Ipv4Addr> {
-    let parts: Vec<&str> = host.split('.').collect();
-    if parts.is_empty() || parts.len() > 4 || parts.iter().any(|p| p.is_empty()) {
-        return None;
+fn validate_tool_schema_size(name: &str, schema: &serde_json::Value) -> Result<()> {
+    let serialized = serde_json::to_vec(schema)?;
+    if serialized.len() > MAX_TOOL_SCHEMA_BYTES {
+        bail!(
+            "MCP tool `{name}` schema exceeds safety limit ({} > {MAX_TOOL_SCHEMA_BYTES} bytes)",
+            serialized.len()
+        );
     }
-    let mut nums = Vec::with_capacity(parts.len());
-    for part in parts {
-        let val = if let Some(hex) = part.strip_prefix("0x").or_else(|| part.strip_prefix("0X")) {
-            if hex.is_empty() {
-                return None;
-            }
-            u64::from_str_radix(hex, 16).ok()?
-        } else if part.len() > 1 && part.starts_with('0') {
-            u64::from_str_radix(part, 8).ok()?
-        } else {
-            part.parse::<u64>().ok()?
-        };
-        nums.push(val);
-    }
-    let last = *nums.last()?;
-    for &n in &nums[..nums.len() - 1] {
-        if n > 0xff {
-            return None;
-        }
-    }
-    let addr: u32 = match nums.as_slice() {
-        [a] if last <= u32::MAX as u64 => *a as u32,
-        [a, b] if last <= 0x00ff_ffff => ((*a as u32) << 24) | (*b as u32),
-        [a, b, c] if last <= 0xffff => ((*a as u32) << 24) | ((*b as u32) << 16) | (*c as u32),
-        [a, b, c, d] if last <= 0xff => {
-            ((*a as u32) << 24) | ((*b as u32) << 16) | ((*c as u32) << 8) | (*d as u32)
-        }
-        _ => return None,
-    };
-    Some(Ipv4Addr::from(addr))
-}
-
-fn is_blocked_ip(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(v4) => {
-            let [a, b, ..] = v4.octets();
-            v4.is_loopback()
-                || v4.is_private()
-                || v4.is_link_local()
-                || v4.is_unspecified()
-                || v4.is_broadcast()
-                || v4.is_multicast()
-                || a == 0 // 0.0.0.0/8 ("this network")
-                || (a == 100 && (b & 0b1100_0000) == 64) // 100.64.0.0/10 (CGNAT)
-        }
-        IpAddr::V6(v6) => {
-            if v6.is_loopback() || v6.is_unspecified() || v6.is_multicast() {
-                return true;
-            }
-            if let Some(v4) = v6.to_ipv4_mapped() {
-                return is_blocked_ip(IpAddr::V4(v4));
-            }
-            if let Some(v4) = v6.to_ipv4() {
-                return is_blocked_ip(IpAddr::V4(v4));
-            }
-            let seg = v6.segments();
-            // NAT64 well-known prefix 64:ff9b::/96
-            if seg[0] == 0x0064 && seg[1] == 0xff9b && seg[2..6] == [0, 0, 0, 0] {
-                let embedded = Ipv4Addr::new(
-                    (seg[6] >> 8) as u8,
-                    seg[6] as u8,
-                    (seg[7] >> 8) as u8,
-                    seg[7] as u8,
-                );
-                return is_blocked_ip(IpAddr::V4(embedded));
-            }
-            (seg[0] & 0xfe00) == 0xfc00 // fc00::/7 (unique local)
-                || (seg[0] & 0xffc0) == 0xfe80 // fe80::/10 (link-local)
-        }
-    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -717,6 +567,7 @@ impl McpManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::net::{IpAddr, Ipv4Addr};
 
     #[test]
     fn stdio_env_filter_strips_code_injection_vars_and_keeps_normal_vars() {
@@ -819,9 +670,9 @@ mod tests {
         assert!(err.to_string().contains("disallowed IP address"), "{err}");
 
         // DNS resolution check rejects empty results or any private/loopback IP in the result set.
-        assert!(validate_resolved_ips("empty.test", &[]).is_err());
+        assert!(net_guard::validate_resolved_ips("empty.test", &[]).is_err());
         assert!(
-            validate_resolved_ips(
+            net_guard::validate_resolved_ips(
                 "rebind.test",
                 &[
                     IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)),
@@ -831,7 +682,11 @@ mod tests {
             .is_err()
         );
         assert!(
-            validate_resolved_ips("public.test", &[IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1))]).is_ok()
+            net_guard::validate_resolved_ips(
+                "public.test",
+                &[IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1))]
+            )
+            .is_ok()
         );
     }
 
@@ -865,5 +720,22 @@ mod tests {
         let mut bad = BTreeMap::new();
         bad.insert("Mcp-Session-Id".into(), "evil".into());
         assert!(build_http_custom_headers(&bad, false).is_err());
+    }
+
+    #[test]
+    fn mcp_tool_description_truncates_utf8_and_oversized_schema_is_rejected() {
+        let long = "汉".repeat(2000);
+        let truncated = truncate_tool_description(&long, 100);
+        assert!(truncated.ends_with("..."));
+        assert!(truncated.len() <= 103);
+
+        let small = serde_json::json!({"type": "object"});
+        assert!(validate_tool_schema_size("ok", &small).is_ok());
+
+        let huge = serde_json::json!({
+            "type": "object",
+            "description": "x".repeat(MAX_TOOL_SCHEMA_BYTES + 128)
+        });
+        assert!(validate_tool_schema_size("huge", &huge).is_err());
     }
 }

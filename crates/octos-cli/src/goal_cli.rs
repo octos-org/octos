@@ -174,7 +174,12 @@ async fn call_goal_rpc(
     let state = AppState::new(
         ServerConfig::new("127.0.0.1:0".parse()?, true, cwd),
         store,
-        Arc::new(HarnessTurnBackend::new()),
+        Arc::new(
+            HarnessTurnBackend::new()
+                .with_data_dir(data_dir.to_path_buf())
+                .with_allow_full_permission(true)
+                .with_allow_private_mcp_urls(true),
+        ),
     );
     let id = AuthIdentity {
         user,
