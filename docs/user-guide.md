@@ -416,7 +416,7 @@ Octos supports 21 LLM provider families out of the box. Cloud providers require 
 1. Create an API key on [MartLLM](https://martllm.com/signup?ref=agent:octos&next=/dashboard/keys)
 2. Set it: `export MARTLLM_API_KEY="your-key"`
 3. Default model: `z-ai/glm-5.3` (OpenAI-compatible at `https://api.martllm.com/v1`)
-4. Note: model names are `maker/model`, such as `z-ai/glm-5.3` or `anthropic/claude-sonnet-5.5`; `GET https://api.martllm.com/v1/models` lists them with no key. This entry covers chat only
+4. Note: model names are `maker/model`, such as `z-ai/glm-5.3` or `deepseek/deepseek-v4.1-flash`; `GET https://api.martllm.com/v1/models` lists them with no key. This entry covers chat only
 
 ### 3.2 Configuration Methods
 

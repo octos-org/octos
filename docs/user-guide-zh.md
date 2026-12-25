@@ -320,7 +320,7 @@ Octos 开箱即用支持 21 个 LLM 提供商家族。云端提供商需要设�
 1. 在 [MartLLM](https://martllm.com/signup?ref=agent:octos&next=/dashboard/keys) 创建 API 密钥
 2. 设置环境变量：`export MARTLLM_API_KEY="your-key"`
 3. 默认模型：`z-ai/glm-5.3`（OpenAI 兼容端点 `https://api.martllm.com/v1`）
-4. 注意：模型名称采用 `maker/model` 形式，例如 `z-ai/glm-5.3`、`anthropic/claude-sonnet-5.5`；`GET https://api.martllm.com/v1/models` 无需密钥即可列出全部模型。此条目仅用于对话
+4. 注意：模型名称采用 `maker/model` 形式，例如 `z-ai/glm-5.3`、`deepseek/deepseek-v4.1-flash`；`GET https://api.martllm.com/v1/models` 无需密钥即可列出全部模型。此条目仅用于对话
 
 ### 3.2 配置方法
 

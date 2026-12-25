@@ -209,7 +209,7 @@ fn hopscotch_default_hints(model: &str) -> ModelHints {
 }
 
 fn martllm_default_hints(model: &str) -> ModelHints {
-    // MartLLM ids carry the maker (`z-ai/glm-5.3`, `anthropic/claude-sonnet-5.5`);
+    // MartLLM ids carry the maker (`z-ai/glm-5.3`, `deepseek/deepseek-v4.1-flash`);
     // hints are detected from the part after the last `/`, the model's own name.
     ModelHints::detect(model.rsplit('/').next().unwrap_or(model))
 }
