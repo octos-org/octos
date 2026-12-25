@@ -351,6 +351,36 @@ fn linux_landlock_helper_confines_filesystem_env_and_network() {
             String::from_utf8_lossy(&fcntl_ioctl_smc.stderr)
         );
 
+        // On x86_64, x32 ABI syscall numbers (`0x4000_0000 | nr`) must be rejected with EPERM
+        // by seccomp before kernel dispatch (never ENOSYS or Allow).
+        #[cfg(target_arch = "x86_64")]
+        {
+            let x32_probe = Command::new(bin)
+                .env("HOME", fake_home.path())
+                .args([
+                    SANDBOX_HELPER_ARG,
+                    "--workspace",
+                    ws.path().to_str().unwrap(),
+                    "--cwd",
+                    ws.path().to_str().unwrap(),
+                    "--scratch",
+                    scratch.path().to_str().unwrap(),
+                    "--",
+                    &format!(
+                        "/usr/bin/python3 -c \"import ctypes, errno, sys; libc=ctypes.CDLL(None, use_errno=True); rc=libc.syscall(0x40000000 | {}, 2, 1, 0); err=ctypes.get_errno(); sys.exit(0 if rc == -1 and err == errno.EPERM else 2)\"",
+                        libc::SYS_socket
+                    ),
+                ])
+                .output()
+                .unwrap();
+            assert!(
+                x32_probe.status.success(),
+                "x86_64 seccomp must reject x32 ABI syscalls with EPERM; code={:?} stderr={}",
+                x32_probe.status.code(),
+                String::from_utf8_lossy(&x32_probe.stderr)
+            );
+        }
+
         // Abstract Unix socket escape (both STREAM socket() and DGRAM socketpair() -> sendto()) must be blocked.
         let abstract_name = format!("octos-test-abstract-{}", std::process::id());
         let mut abstract_server = Command::new("/usr/bin/python3")

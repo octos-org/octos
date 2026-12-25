@@ -775,7 +775,6 @@ pub fn generate_macos_sbpl(
     }
     profile.push_str(
         "  (literal \"/dev/null\")\n\
-           (literal \"/dev/tty\")\n\
            (literal \"/dev/dtracehelper\"))\n",
     );
 
@@ -791,9 +790,14 @@ pub fn generate_macos_sbpl(
         }
     }
 
-    // Explicit last-match-wins denies for system keychains and sensitive credential stores
-    // under $HOME (emitting both raw and canonicalized paths to close symlink bypasses).
-    profile.push_str("(deny file-read* file-write* (subpath \"/Library/Keychains\"))\n");
+    // Explicit last-match-wins denies for controlling TTY devices (closes CVE-2017-5226 TIOCSTI
+    // keystroke injection), system keychains, and sensitive credential stores under $HOME
+    // (emitting both raw and canonicalized paths to close symlink bypasses).
+    profile.push_str(
+        "(deny file-read* file-write* file-ioctl (literal \"/dev/tty\"))\n\
+         (deny file-read* file-write* file-ioctl (regex #\"^/dev/tty[a-z0-9]+$\"))\n\
+         (deny file-read* file-write* (subpath \"/Library/Keychains\"))\n",
+    );
     if let Some(home) = home_dir
         && home.is_absolute()
     {
@@ -1660,6 +1664,47 @@ fn build_linux_seccomp_filter(
     Ok(filter)
 }
 
+/// Deny Linux x32 ABI syscalls (`nr >= __X32_SYSCALL_BIT = 0x4000_0000`) on `x86_64` with `EPERM`
+/// so a default-allow native-x86_64 seccomp filter cannot be bypassed on `CONFIG_X86_X32_ABI=y` kernels.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn build_linux_x32_deny_filter() -> seccompiler::BpfProgram {
+    const BPF_LD_W_ABS: u16 = 0x20;
+    const BPF_JMP_JGE_K: u16 = 0x35;
+    const BPF_RET_K: u16 = 0x06;
+    const X32_SYSCALL_BIT: u32 = 0x4000_0000;
+    const SECCOMP_RET_ERRNO: u32 = 0x0005_0000;
+    const SECCOMP_RET_ALLOW: u32 = 0x7fff_0000;
+
+    vec![
+        // A = seccomp_data.nr (byte offset 0)
+        seccompiler::sock_filter {
+            code: BPF_LD_W_ABS,
+            jt: 0,
+            jf: 0,
+            k: 0,
+        },
+        // if A >= 0x4000_0000 { goto ERRNO } else { goto ALLOW }
+        seccompiler::sock_filter {
+            code: BPF_JMP_JGE_K,
+            jt: 0,
+            jf: 1,
+            k: X32_SYSCALL_BIT,
+        },
+        seccompiler::sock_filter {
+            code: BPF_RET_K,
+            jt: 0,
+            jf: 0,
+            k: SECCOMP_RET_ERRNO | (libc::EPERM as u32),
+        },
+        seccompiler::sock_filter {
+            code: BPF_RET_K,
+            jt: 0,
+            jf: 0,
+            k: SECCOMP_RET_ALLOW,
+        },
+    ]
+}
+
 #[cfg(target_os = "linux")]
 fn apply_linux_seccomp(
     allow_network: bool,
@@ -1668,6 +1713,12 @@ fn apply_linux_seccomp(
     self_pid: Option<u32>,
 ) -> Result<()> {
     use eyre::WrapErr;
+
+    #[cfg(target_arch = "x86_64")]
+    {
+        let x32_deny = build_linux_x32_deny_filter();
+        seccompiler::apply_filter(&x32_deny).wrap_err("x32 seccomp filter installation failed")?;
+    }
 
     let filter =
         build_linux_seccomp_filter(allow_network, landlock_v6_scoped, pgid_isolated, self_pid)?;
@@ -2063,6 +2114,13 @@ mod tests {
         assert!(!sbpl.contains("(subpath \"/private/var/folders\")"));
         assert!(sbpl.contains("(subpath \"/Users/dev/project \\\"one\\\"\")"));
         assert!(sbpl.contains("/var/folders/ab/cd/T\""));
+        assert!(sbpl.contains("(deny file-read* file-write* file-ioctl (literal \"/dev/tty\"))"));
+        assert!(
+            sbpl.contains(
+                "(deny file-read* file-write* file-ioctl (regex #\"^/dev/tty[a-z0-9]+$\"))"
+            )
+        );
+        assert!(!sbpl.contains("(allow file-write*\n  (subpath \"/Users/dev/project \\\"one\\\"\")\n  (literal \"/dev/null\")\n  (literal \"/dev/tty\")"));
         for rel in [
             ".octos",
             ".ssh",
