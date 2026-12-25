@@ -178,17 +178,25 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>, identity: AuthId
     let user_id = identity.user.id.clone();
 
     let forwarder = tokio::spawn(async move {
+        const WS_AUTH_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(5);
+        let mut last_auth_ok: Option<std::time::Instant> = None;
         loop {
             tokio::select! {
                 ev = event_rx.recv() => {
                     match ev {
                         Ok(be) => {
                             if subs_for_events.read().await.contains(&be.session_id) {
-                                if revalidate_ws_identity(&state_for_events, &id_for_events)
-                                    .is_err()
-                                {
-                                    subs_for_events.write().await.clear();
-                                    continue;
+                                let cache_fresh = last_auth_ok
+                                    .is_some_and(|t| t.elapsed() < WS_AUTH_CACHE_TTL);
+                                if !cache_fresh {
+                                    if revalidate_ws_identity(&state_for_events, &id_for_events)
+                                        .is_err()
+                                    {
+                                        last_auth_ok = None;
+                                        subs_for_events.write().await.clear();
+                                        continue;
+                                    }
+                                    last_auth_ok = Some(std::time::Instant::now());
                                 }
                                 if let Ok(text) = to_compact_json(&be.notification)
                                     && out_for_events.send(text).await.is_err()
@@ -212,6 +220,7 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>, identity: AuthId
                 rev = revoke_rx.recv() => {
                     match rev {
                         Ok(payload) if payload.user_id == user_id => {
+                            last_auth_ok = None;
                             prune_revoked_subscriptions(
                                 &state_for_events,
                                 &id_for_events,
@@ -226,6 +235,7 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>, identity: AuthId
                         }
                         Ok(_) => {}
                         Err(broadcast::error::RecvError::Lagged(_)) => {
+                            last_auth_ok = None;
                             subs_for_events.write().await.clear();
                         }
                         Err(broadcast::error::RecvError::Closed) => break,

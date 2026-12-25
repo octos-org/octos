@@ -202,6 +202,31 @@ fn linux_landlock_helper_confines_filesystem_env_and_network() {
         !kill_broadcast.status.success(),
         "seccomp must block broadcast kill(-1)"
     );
+    if std::path::Path::new("/usr/bin/python3").is_file() {
+        let tgkill_parent = Command::new(bin)
+            .env("HOME", fake_home.path())
+            .args([
+                SANDBOX_HELPER_ARG,
+                "--workspace",
+                ws.path().to_str().unwrap(),
+                "--cwd",
+                ws.path().to_str().unwrap(),
+                "--scratch",
+                scratch.path().to_str().unwrap(),
+                "--",
+                &format!(
+                    "/usr/bin/python3 -c \"import ctypes, sys; libc=ctypes.CDLL(None); ppid={}; sys.exit(0 if libc.syscall({}, ppid, ppid, 0)==0 else 1)\"",
+                    std::process::id(),
+                    libc::SYS_tgkill
+                ),
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            !tgkill_parent.status.success(),
+            "seccomp must block tgkill($PPID, $PPID, 0)"
+        );
+    }
 
     // 4. Rejects cwd outside workspace before exec.
     let bad_cwd = Command::new(bin)

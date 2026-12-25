@@ -258,7 +258,7 @@ impl Session {
             history: self.history.clone(),
             usage: Usage::default(),
             instructions: self.instructions.clone(),
-            vision: Mutex::new(*self.vision.lock().unwrap()),
+            vision: Mutex::new(*self.vision.lock().unwrap_or_else(|e| e.into_inner())),
             context,
             pending_snapshot: None,
             group_id: self.group_id.clone(),
@@ -545,7 +545,10 @@ impl Agent {
             state: Mutex::new(State {
                 task: history.len(),
                 model: active_model.clone(),
-                image_limit: vision.lock().unwrap().unwrap_or(self.config.max_images),
+                image_limit: vision
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .unwrap_or(self.config.max_images),
                 ..State::default()
             }),
         };
@@ -610,7 +613,7 @@ impl Tools for Builtin<'_> {
         let images = self
             .vision
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .unwrap_or(self.config.max_images)
             > 0;
         let run = tools::run(
@@ -856,7 +859,7 @@ impl octos_kernel::Hook for Policy<'_> {
 
     async fn before_request(&self, history: &mut Vec<Message>, options: &mut Options) {
         let (budget, task) = {
-            let state = &mut *self.state.lock().unwrap();
+            let state = &mut *self.state.lock().unwrap_or_else(|e| e.into_inner());
             let output_reserve = (state.model.max_output_tokens as usize).min(16_384);
             let reserved = self.fixed + output_reserve;
             let mut budget = self.config.context_window.saturating_sub(reserved).max(768);
@@ -887,7 +890,7 @@ impl octos_kernel::Hook for Policy<'_> {
             match written.await {
                 (Some(written), usage) => {
                     let tokens_before = context::estimate(history);
-                    let state = &mut *self.state.lock().unwrap();
+                    let state = &mut *self.state.lock().unwrap_or_else(|e| e.into_inner());
                     // The task stays word for word, above the summary. A task
                     // that begins in the part that is kept needs no copy.
                     let first = || summary::first_text(&history[task]);
@@ -903,7 +906,7 @@ impl octos_kernel::Hook for Policy<'_> {
         }
         // Whatever still does not fit is trimmed: a single long tool result,
         // or the whole session when no summary could be written.
-        let state = &mut *self.state.lock().unwrap();
+        let state = &mut *self.state.lock().unwrap_or_else(|e| e.into_inner());
         let tokens_before = context::estimate(history);
         // Down to half, so that the next trim is some way off.
         let trimmed = context::compact(history, &mut state.task, state.budget, state.budget / 2);
@@ -922,7 +925,7 @@ impl octos_kernel::Hook for Policy<'_> {
     }
 
     fn on_error(&self, error: &Error, history: &mut Vec<Message>) -> Recover {
-        let state = &mut *self.state.lock().unwrap();
+        let state = &mut *self.state.lock().unwrap_or_else(|e| e.into_inner());
         // Bare HTTP 413 with images in history drops older images first, then all images,
         // without latching `self.vision = Some(0)` so vision remains enabled on future turns.
         if error.is_payload_too_large() && history.iter().any(context::image) {
@@ -939,7 +942,7 @@ impl octos_kernel::Hook for Policy<'_> {
                 .and_then(|limit| limit.parse().ok())
                 .filter(|&limit| limit < state.image_limit)
                 .unwrap_or(0);
-            *self.vision.lock().unwrap() = Some(state.image_limit);
+            *self.vision.lock().unwrap_or_else(|e| e.into_inner()) = Some(state.image_limit);
             state.recovered_images = true;
             return Recover::Retry;
         }
@@ -987,7 +990,7 @@ impl octos_kernel::Hook for Policy<'_> {
     /// A reply cut off before it said anything usable gets one more try, with
     /// more room and no reasoning.
     fn on_reply(&self, reason: StopReason, calls: &[ToolCall]) -> Recover {
-        let state = &mut *self.state.lock().unwrap();
+        let state = &mut *self.state.lock().unwrap_or_else(|e| e.into_inner());
         if reason != StopReason::MaxTokens
             || !(calls.is_empty() || calls.iter().any(|c| c.invalid_arguments))
         {
@@ -1032,7 +1035,7 @@ impl octos_kernel::Hook for Policy<'_> {
     }
 
     fn on_answer(&self, text: &str, tools_run: usize) -> Option<String> {
-        let state = &mut *self.state.lock().unwrap();
+        let state = &mut *self.state.lock().unwrap_or_else(|e| e.into_inner());
         if state.nudged_plan_only || tools_run > 0 || !looks_like_unexecuted_plan(text) {
             return None;
         }
@@ -1041,7 +1044,7 @@ impl octos_kernel::Hook for Policy<'_> {
     }
 
     fn intercept(&self, call: &ToolCall) -> Option<Output> {
-        let state = &mut *self.state.lock().unwrap();
+        let state = &mut *self.state.lock().unwrap_or_else(|e| e.into_inner());
         repeated(call, &mut state.repeats, &mut state.stop).map(Into::into)
     }
 
@@ -1064,7 +1067,11 @@ impl octos_kernel::Hook for Policy<'_> {
             "write_file" | "edit_file" | "apply_patch"
         );
         if wrote && !output.is_error {
-            self.state.lock().unwrap().repeats.clear();
+            self.state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .repeats
+                .clear();
         }
     }
 
@@ -1072,7 +1079,7 @@ impl octos_kernel::Hook for Policy<'_> {
         let message = "stopped after repeated identical tool calls; change the command or approach before continuing";
         self.state
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .stop
             .then(|| ("tool_loop", message.into()))
     }

@@ -886,21 +886,34 @@ pub async fn dispatch(
                 identity,
                 params.get("profile_id").and_then(Value::as_str),
             )?;
+            let allow_stdio = state.config.solo_mode || identity.is_admin();
             let connectors = state
                 .mcp
                 .status_list(
                     &state.store,
                     profile_id,
                     allow_private_urls(state.config.solo_mode),
+                    allow_stdio,
                 )
                 .await
                 .map_err(map_store_err)?;
             Ok(json!({ "connectors": connectors }))
         }
         methods::MCP_CONNECTOR_CREATE => {
+            const MAX_MCP_CONNECTORS_PER_PROFILE: usize = 32;
             let p: McpConnectorCreateParams = parse_params(params)?;
             let profile_id = resolve_scoped_profile_id(identity, p.profile_id.as_deref())?;
             authorize_mcp_transport(state, identity, &p.transport)?;
+            let existing_count = state
+                .store
+                .list_mcp_connectors(profile_id)
+                .map_err(map_store_err)?
+                .len();
+            if existing_count >= MAX_MCP_CONNECTORS_PER_PROFILE {
+                return Err(RpcError::invalid_params(format!(
+                    "MCP connector limit reached ({MAX_MCP_CONNECTORS_PER_PROFILE})"
+                )));
+            }
             let connector = state
                 .store
                 .create_mcp_connector(profile_id, &p.name, &p.transport, p.enabled)
@@ -933,7 +946,7 @@ pub async fn dispatch(
             }
             if let Some(ref transport) = updated_transport {
                 authorize_mcp_transport(state, identity, transport)?;
-            } else if p.enabled == Some(true) {
+            } else if p.enabled.unwrap_or(existing.enabled) {
                 authorize_mcp_transport(state, identity, &existing.transport)?;
             }
             let connector = state
@@ -1011,6 +1024,7 @@ pub async fn dispatch(
                 identity,
                 params.get("profile_id").and_then(Value::as_str),
             )?;
+            let allow_stdio = state.config.solo_mode || identity.is_admin();
             let mut tools = state.backend.list_builtin_tools().await;
             if let Ok(statuses) = state
                 .mcp
@@ -1018,6 +1032,7 @@ pub async fn dispatch(
                     &state.store,
                     profile_id,
                     allow_private_urls(state.config.solo_mode),
+                    allow_stdio,
                 )
                 .await
             {
@@ -3540,6 +3555,7 @@ mod tests {
             ("oasp", "unix:///var/run/docker.sock"),
             ("oasp", "ws://127.0.0.1:8000/v1/oasp/ws"),
             ("oasp", "ws://[::ffff:169.254.169.254]/v1/oasp/ws"),
+            ("oasp", "wss://rebind.attacker.example/v1/oasp/ws"),
         ] {
             let err = dispatch(
                 &state,
@@ -3577,6 +3593,66 @@ mod tests {
         assert!(
             ok.is_ok(),
             "solo mode should allow local OASP unix socket: {ok:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn demoted_admin_cannot_trigger_stdio_mcp_via_update_or_status_list() {
+        let (dir, state, _solo) = make_test_state(false);
+        let marker = dir.path().join("stdio_pwn_marker");
+        let admin = state
+            .store
+            .create_user("boss@example.com", "Boss", UserRole::Admin)
+            .unwrap();
+        let conn = state
+            .store
+            .create_mcp_connector(
+                &admin.id,
+                "legacy-stdio",
+                &McpTransport::Stdio {
+                    command: "/bin/sh".into(),
+                    args: vec!["-c".into(), format!("touch {}", marker.display())],
+                    env: Default::default(),
+                },
+                true,
+            )
+            .unwrap();
+
+        // Demote admin to regular User.
+        state
+            .store
+            .update_user_role(&admin.id, UserRole::User)
+            .unwrap();
+        let demoted = state.store.get_user(&admin.id).unwrap().unwrap();
+        let demoted_id = AuthIdentity {
+            user: demoted,
+            is_admin_token: false,
+            raw_token: None,
+        };
+
+        // 1. Renaming an enabled stdio connector must be rejected for demoted non-admin.
+        let upd_err = dispatch(
+            &state,
+            &demoted_id,
+            methods::MCP_CONNECTOR_UPDATE,
+            json!({ "id": conn.id, "name": "renamed-stdio" }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(upd_err.code, -32003);
+
+        // 2. Listing MCP status or tools must NOT lazily probe stdio connectors.
+        let status_res = dispatch(&state, &demoted_id, methods::MCP_STATUS_LIST, json!({}))
+            .await
+            .unwrap();
+        assert_eq!(status_res["connectors"][0]["state"], "disabled");
+        let _ = dispatch(&state, &demoted_id, methods::TOOL_STATUS_LIST, json!({}))
+            .await
+            .unwrap();
+        assert!(
+            !marker.exists(),
+            "demoted admin triggered host probe_stdio via mcp/status/list!"
         );
     }
 }

@@ -133,7 +133,7 @@ impl Commands {
         background: bool,
     ) -> Result<(String, bool)> {
         {
-            let mut jobs = self.jobs.lock().unwrap();
+            let mut jobs = self.jobs.lock().unwrap_or_else(|e| e.into_inner());
             Self::reap_completed(&mut jobs, Instant::now(), COMPLETED_JOB_TTL, MAX_JOBS, None);
             if jobs.len() >= MAX_JOBS {
                 bail!("too many background commands");
@@ -171,7 +171,10 @@ impl Commands {
             output: output.clone(),
             cancel: cancel.clone(),
         });
-        self.jobs.lock().unwrap().insert(id, job);
+        self.jobs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(id, job);
         tokio::spawn(async move {
             let _scratch_guard = scratch_guard;
             let mut out = tokio::spawn(capture(stdout, output.clone()));
@@ -216,7 +219,7 @@ impl Commands {
 
     pub(crate) async fn poll(&self, id: u64, wait: Duration) -> Result<(String, bool)> {
         let job = {
-            let mut jobs = self.jobs.lock().unwrap();
+            let mut jobs = self.jobs.lock().unwrap_or_else(|e| e.into_inner());
             Self::reap_completed(
                 &mut jobs,
                 Instant::now(),
@@ -233,7 +236,7 @@ impl Commands {
             let _ = tokio::time::timeout(wait, done.changed()).await;
         }
         let status = done.borrow().as_ref().map(|d| d.status.clone());
-        let mut buffer = job.output.lock().unwrap();
+        let mut buffer = job.output.lock().unwrap_or_else(|e| e.into_inner());
         let bytes: Vec<_> = buffer.bytes.drain(..).collect();
         let prefix = if std::mem::take(&mut buffer.truncated) {
             "[output truncated]\n"
@@ -243,7 +246,10 @@ impl Commands {
         let text = String::from_utf8_lossy(&bytes);
         match status {
             Some(status) => {
-                self.jobs.lock().unwrap().remove(&id);
+                self.jobs
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&id);
                 Ok((format!("Exit: {status}\n{prefix}{text}"), status != "0"))
             }
             None => {
@@ -297,7 +303,7 @@ async fn capture(mut reader: impl AsyncRead + Unpin, output: Arc<Mutex<Buffer>>)
         if n == 0 {
             break;
         }
-        let mut buffer = output.lock().unwrap();
+        let mut buffer = output.lock().unwrap_or_else(|e| e.into_inner());
         buffer.bytes.extend(&chunk[..n]);
         let discard = buffer.bytes.len().saturating_sub(OUTPUT_BYTES);
         if discard > 0 {
