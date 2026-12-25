@@ -1,225 +1,672 @@
-//! Minimal agent loop for octos.
+//! The agent loop and nothing else.
 //!
-//! One loop: stream an assistant message from the model, run the tool calls it
-//! asks for, append the results to one linear session, repeat until the model
-//! stops asking. The session is compacted explicitly before a request that
-//! would not fit. Everything else (approval, retries, budgets, persistence,
-//! transports, product features) lives outside and reaches the loop through
-//! [`Tool`], [`Hook`] and [`Extension`].
-//!
-//! The loop talks to the model through [`Model`]. With the `llm` feature,
-//! `LlmModel` runs it on any `octos_llm` provider; without it the crate
-//! depends on `octos-core` only and the caller implements [`Model`].
-//! The `tools` feature adds a shell tool, three file tools and a few
-//! extensions a host can load by name; it brings no dependency.
+//! One loop: send the session to the model, run the tool calls of its reply,
+//! append the results, repeat until the model answers without calling a tool.
+//! What a product decides (which tools exist, approval, what to do about a
+//! reply cut off or a request that does not fit, when to stop a model that
+//! repeats itself) is not written here: it reaches the loop through [`Tools`]
+//! and [`Hook`].
 
-mod agent;
-mod compact;
-#[cfg(feature = "tools")]
-pub mod extensions;
-#[cfg(feature = "llm")]
-mod llm;
-mod repeats;
-#[cfg(feature = "tools")]
-pub mod tools;
+use std::sync::{
+    Mutex,
+    atomic::{AtomicUsize, Ordering},
+};
 
-use std::sync::Arc;
-
-pub use agent::{Agent, RunEnd, RunOutcome};
-pub use async_trait::async_trait;
-pub use compact::Compaction;
-#[cfg(feature = "llm")]
-pub use llm::{AnthropicProvider, LlmModel, LlmProvider, OpenAIProvider, RetryProvider};
-pub use octos_core::chat_config::{ChatConfig, ReasoningEffort};
-pub use octos_core::llm_types::{StopReason, StreamEvent, TokenUsage, ToolSpec};
-pub use octos_core::{Message, MessageRole, ToolCall};
-pub use repeats::Repeats;
+use async_trait::async_trait;
+use futures::StreamExt;
+use octos_llm::{
+    Block, Error, Event, LlmProvider, Message, Options, Request, Role, StopReason, ToolCall,
+    ToolSpec, Usage,
+};
+use serde::Serialize;
 pub use tokio_util::sync::CancellationToken;
 
-/// The events of one streamed assistant message.
-pub type ModelStream = std::pin::Pin<Box<dyn futures::Stream<Item = StreamEvent> + Send>>;
-
-/// The model the loop runs on.
-#[async_trait]
-pub trait Model: Send + Sync {
-    /// Start streaming one assistant message for this request.
-    async fn stream(
-        &self,
-        messages: &[Message],
-        tools: &[ToolSpec],
-        config: &ChatConfig,
-    ) -> eyre::Result<ModelStream>;
-
-    /// Rough size of a request in tokens, used to decide when to compact.
-    /// The default counts one token per three bytes, which errs high.
-    fn estimate_tokens(&self, messages: &[Message], tools: &[ToolSpec]) -> u32 {
-        let mut bytes = 0;
-        for message in messages {
-            bytes += message.content.len() + 12;
-            for call in message.tool_calls.iter().flatten() {
-                bytes += call.name.len() + call.arguments.to_string().len();
-            }
-        }
-        for tool in tools {
-            bytes += tool.name.len() + tool.description.len() + tool.input_schema.to_string().len();
-        }
-        u32::try_from(bytes / 3).unwrap_or(u32::MAX)
-    }
-}
-
 /// What a tool hands back to the model.
-#[derive(Debug, Clone, Default)]
-pub struct ToolOutput {
-    pub content: String,
-    /// Media file paths the model should see with the result.
-    pub media: Vec<String>,
+pub struct Output {
+    pub content: Vec<Block>,
     pub is_error: bool,
-    /// When every call of a batch sets this, the run ends after the batch.
-    pub terminate: bool,
 }
 
-impl ToolOutput {
-    pub fn ok(content: impl Into<String>) -> Self {
+impl Output {
+    pub fn error(text: impl Into<String>) -> Self {
         Self {
-            content: content.into(),
-            ..Self::default()
-        }
-    }
-
-    pub fn error(content: impl Into<String>) -> Self {
-        Self {
-            content: content.into(),
+            content: vec![Block::Text { text: text.into() }],
             is_error: true,
-            ..Self::default()
         }
     }
 }
 
-/// Something the model can call.
-#[async_trait]
-pub trait Tool: Send + Sync {
-    fn spec(&self) -> ToolSpec;
+/// How a run that did not produce an answer ended: a stable code and a message.
+pub type Failure = (&'static str, String);
 
-    /// A sequential tool makes its whole batch run one call at a time.
-    fn sequential(&self) -> bool {
+/// A set of tools the model can call: the built-in ones, those of a
+/// connected server, one an extension adds.
+#[async_trait]
+pub trait Tools: Send + Sync {
+    fn specs(&self) -> Vec<ToolSpec>;
+
+    /// Whether a call to a name none of the sets declares comes here. The
+    /// first set that says so answers it.
+    fn accepts(&self, _name: &str) -> bool {
         false
     }
 
-    async fn execute(&self, call: &ToolCall, cancel: &CancellationToken) -> ToolOutput;
+    /// Neighbouring calls that only read run together; any other call runs alone.
+    fn read_only(&self, _call: &ToolCall) -> bool {
+        false
+    }
+
+    async fn run(&self, call: &ToolCall, cancel: &CancellationToken) -> Output;
 }
 
-/// What the loop reports while it runs.
-#[derive(Debug, Clone)]
-pub enum Event {
-    TurnStart,
-    TextDelta(String),
-    ReasoningDelta(String),
-    /// A message was appended to the session.
-    Message(Message),
-    ToolStart(ToolCall),
-    ToolEnd {
-        call_id: String,
-        output: ToolOutput,
-    },
-    /// The older part of the session was replaced by a summary. This is the
-    /// only time the session changes other than by appending, so whoever
-    /// stores the session needs it: the first `replaced` messages after the
-    /// system messages are gone and `summary` stands in their place.
-    Compacted {
-        tokens_before: u32,
-        tokens_after: u32,
-        replaced: usize,
-        summary: Message,
-    },
-    TurnEnd,
+/// What a hook wants done about a failed model call or a reply it does not accept.
+pub enum Recover {
+    /// Nothing; the next hook is asked.
+    No,
+    /// Drop the reply and ask the model again.
+    Retry,
+    Fail(Failure),
 }
 
-/// One finished turn: the assistant message and the results of its tool calls.
-pub struct Turn<'a> {
-    pub assistant: &'a Message,
-    pub stop: StopReason,
-    pub tool_results: &'a [Message],
-    /// Tokens used by this turn's model call, plus the summary call when the
-    /// session was compacted before it.
-    pub usage: &'a TokenUsage,
-    pub session: &'a [Message],
-}
-
-/// What a hook wants after a turn.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum TurnDecision {
-    /// Go on while the model asks for tools, stop when it does not.
-    #[default]
-    Natural,
-    /// End the run now.
-    End,
-    /// Run one more turn even though the model asked for no tools.
-    /// The request then ends on an assistant message, which some providers
-    /// reject; a hook that asks for this should also queue a steering message.
-    Continue,
-}
-
-/// Callbacks around the steps of the loop. Every method has a no-op default.
+/// The points where policy enters the loop. Every method has a default that
+/// leaves the loop as it is. Hooks are asked in order.
 #[async_trait]
 pub trait Hook: Send + Sync {
-    /// Rewrite the messages sent to the model. The session itself is not changed.
-    async fn before_request(&self, messages: Vec<Message>) -> Vec<Message> {
-        messages
+    fn event(&self, _event: TurnEvent) {}
+
+    /// Before each request: trim the session, set the options of this request.
+    async fn before_request(&self, _history: &mut Vec<Message>, _options: &mut Options) {}
+
+    fn on_error(&self, _error: &Error, _history: &mut Vec<Message>) -> Recover {
+        Recover::No
     }
 
-    /// Return an output to answer the call without running the tool.
-    async fn before_tool_call(&self, _call: &ToolCall) -> Option<ToolOutput> {
+    fn on_reply(&self, _reason: StopReason, _calls: &[ToolCall]) -> Recover {
+        Recover::No
+    }
+
+    /// The model answered without calling a tool. A returned message is sent
+    /// back to it as the user and the run goes on.
+    fn on_answer(&self, _text: &str, _tools_run: usize) -> Option<String> {
         None
     }
 
-    async fn after_tool_call(&self, _call: &ToolCall, output: ToolOutput) -> ToolOutput {
-        output
+    /// An output here answers the call; the tool does not run.
+    fn intercept(&self, _call: &ToolCall) -> Option<Output> {
+        None
     }
 
-    /// Whether this hook runs tool batches itself, in place of one
-    /// [`Tool::execute`] per call. The first hook that says so gets every batch.
-    fn runs_tool_batches(&self) -> bool {
-        false
+    /// Whether the call may run.
+    async fn permit(&self, _call: &ToolCall, _read_only: bool) -> bool {
+        true
     }
 
-    /// Run a whole batch, for an executor that schedules a batch itself.
-    /// `calls` are the calls with valid arguments, whether or not their tool
-    /// is declared to the loop: an executor can know tools it does not
-    /// advertise. Return one output per call, in order; a missing
-    /// output becomes an error result. `before_tool_call` and
-    /// `after_tool_call` are not asked for these calls.
-    async fn run_tool_batch(
-        &self,
-        _calls: &[ToolCall],
-        _cancel: &CancellationToken,
-    ) -> Vec<ToolOutput> {
-        Vec::new()
-    }
+    /// The tools of a reply are about to run.
+    fn before_batch(&self, _calls: &[ToolCall]) {}
 
-    async fn after_turn(&self, _turn: &Turn<'_>) -> TurnDecision {
-        TurnDecision::Natural
-    }
+    fn after_tool(&self, _call: &ToolCall, _output: &Output) {}
 
-    /// Messages to inject before the next request of a running run.
-    async fn steering(&self) -> Vec<Message> {
-        Vec::new()
+    /// After the results of a batch are in the session: end the run or go on.
+    fn after_batch(&self) -> Option<Failure> {
+        None
     }
-
-    /// Messages that start another turn when the run would otherwise end.
-    async fn follow_up(&self) -> Vec<Message> {
-        Vec::new()
-    }
-
-    fn on_event(&self, _event: &Event) {}
 }
 
-/// A unit of functionality added to an [`Agent`]: tools, a hook, or both.
-pub trait Extension: Send + Sync {
-    fn tools(&self) -> Vec<Arc<dyn Tool>> {
-        Vec::new()
+#[derive(Debug, Clone, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum TurnEvent {
+    Text {
+        text: String,
+    },
+    /// What the provider measured about a model call, as it reports it.
+    Telemetry {
+        data: serde_json::Value,
+    },
+    Reasoning {
+        text: String,
+    },
+    Reset,
+    ToolStarted {
+        call: ToolCall,
+    },
+    ToolFinished {
+        id: String,
+        name: String,
+        output: String,
+        is_error: bool,
+    },
+    ModelResponse {
+        iteration: usize,
+        reason: StopReason,
+        usage: Usage,
+        tool_calls: usize,
+        /// The names of the tools called, in order.
+        tool_names: Vec<String>,
+        /// Milliseconds from asking the provider to the first piece of text
+        /// or reasoning of the reply arriving here, and to where the reply
+        /// ended: its last piece, or its tool calls, which come whole after
+        /// the pieces. None for a reply that came without text or reasoning
+        /// in pieces. Of a reply the provider started over, the pieces of the
+        /// attempt that counted, on the same clock; a retry made here is
+        /// another call, timed from its own request.
+        first_output_ms: Option<u64>,
+        last_output_ms: Option<u64>,
+    },
+    /// A reply ran into the output limit before it held anything usable:
+    /// what was done about it (`retry` or `stop`), with the output limit and
+    /// whether reasoning is off. On a retry these are of the request that
+    /// follows; on a stop, of the request that was cut off.
+    Truncated {
+        how: &'static str,
+        max_output_tokens: u32,
+        reasoning_off: bool,
+    },
+    /// The session was cut down to fit: by which way, its estimated tokens
+    /// before and after, the messages it has now, and what the model calls
+    /// made for it used. The ways are `trim`, `summary` and, for a trim made
+    /// because no summary came back, `fallback`; a `fallback` is reported
+    /// even when the trim found nothing to cut, for the calls it stands for.
+    Compacted {
+        how: &'static str,
+        usage: Usage,
+        tokens_before: usize,
+        tokens_after: usize,
+        messages: usize,
+    },
+    Terminal {
+        result: Result<TurnResult, TurnError>,
+    },
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct TurnResult {
+    pub text: String,
+    pub usage: Usage,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct TurnError {
+    pub code: &'static str,
+    pub message: String,
+    pub usage: Usage,
+}
+
+impl std::fmt::Display for TurnError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for TurnError {}
+
+/// Model calls a run may still make and the tokens it has used. A tool that
+/// runs a loop of its own draws on the same budget.
+pub struct Budget {
+    pub calls: AtomicUsize,
+    usage: Mutex<Usage>,
+}
+
+impl Budget {
+    pub fn new(calls: usize) -> Self {
+        Self {
+            calls: AtomicUsize::new(calls),
+            usage: Mutex::new(Usage::default()),
+        }
     }
 
-    fn hook(&self) -> Option<Arc<dyn Hook>> {
-        None
+    /// Atomically consume one model call from the remaining budget.
+    /// Returns `false` when exhausted without underflowing.
+    pub fn take_call(&self) -> bool {
+        self.calls
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |calls| {
+                calls.checked_sub(1)
+            })
+            .is_ok()
+    }
+
+    pub fn add(&self, usage: Usage) {
+        *self.usage.lock().unwrap() += usage;
+    }
+
+    pub fn usage(&self) -> Usage {
+        *self.usage.lock().unwrap()
+    }
+}
+
+/// A model, the tools it may call and the hooks around the loop.
+pub struct Agent<'a> {
+    pub provider: &'a dyn LlmProvider,
+    pub system: String,
+    pub options: Options,
+    pub tools: Vec<&'a dyn Tools>,
+    pub hooks: Vec<&'a dyn Hook>,
+    /// A context the provider keeps for this session; every request names it.
+    pub context: Option<String>,
+}
+
+impl Agent<'_> {
+    /// Append `prompt` to `history` and run until the model answers without
+    /// calling a tool. `history` is the single record of the session.
+    pub async fn run(
+        &self,
+        history: &mut Vec<Message>,
+        prompt: String,
+        cancel: &CancellationToken,
+        budget: &Budget,
+    ) -> Result<String, Failure> {
+        self.run_blocks(history, vec![Block::Text { text: prompt }], cancel, budget)
+            .await
+    }
+
+    /// Append a user message with arbitrary content `blocks` (e.g. text + images)
+    /// to `history` and run until the model answers without calling a tool.
+    pub async fn run_blocks(
+        &self,
+        history: &mut Vec<Message>,
+        blocks: Vec<Block>,
+        cancel: &CancellationToken,
+        budget: &Budget,
+    ) -> Result<String, Failure> {
+        history.push(Message {
+            role: Role::User,
+            blocks,
+        });
+        let mut table: Vec<(ToolSpec, &dyn Tools)> = Vec::new();
+        for tools in &self.tools {
+            table.extend(tools.specs().into_iter().map(|spec| (spec, *tools)));
+        }
+        let specs: Vec<ToolSpec> = table.iter().map(|(spec, _)| spec.clone()).collect();
+        let owner = |call: &ToolCall| {
+            let found = table.iter().find(|(spec, _)| spec.name == call.name);
+            let named = found.map(|(_, tools)| *tools);
+            named.or_else(|| {
+                self.tools
+                    .iter()
+                    .copied()
+                    .find(|tools| tools.accepts(&call.name))
+            })
+        };
+        let reads = |call: &ToolCall| owner(call).is_some_and(|tools| tools.read_only(call));
+        let mut options = self.options.clone();
+        let mut tools_run = 0;
+        let mut iteration = 0;
+        while budget.calls.load(Ordering::Acquire) > 0 {
+            if cancel.is_cancelled() {
+                return Err(cancelled());
+            }
+            for hook in &self.hooks {
+                hook.before_request(history, &mut options).await;
+            }
+            if cancel.is_cancelled() {
+                return Err(cancelled());
+            }
+            if !budget.take_call() {
+                break;
+            }
+            let request = Request {
+                system: self.system.clone(),
+                messages: history.clone(),
+                tools: specs.clone(),
+                options: options.clone(),
+                context_id: self.context.clone(),
+            };
+            iteration += 1;
+            let asked = std::time::Instant::now();
+            let mut pieces: Option<(u64, u64)> = None;
+            let piece = |pieces: &mut Option<(u64, u64)>| {
+                let now = asked.elapsed().as_millis() as u64;
+                *pieces = Some((pieces.map_or(now, |(first, _)| first), now));
+            };
+            let mut stream = self.provider.stream(request);
+            // Usage of the attempt in flight; a restarted attempt is still paid for.
+            let mut attempt = Usage::default();
+            let mut streamed = false;
+            let resolved = loop {
+                let next = tokio::select! {
+                    _ = cancel.cancelled() => { budget.add(attempt); return Err(cancelled()); }
+                    next = stream.next() => next,
+                };
+                match next {
+                    Some(Ok(Event::TextDelta(text))) => {
+                        streamed = true;
+                        piece(&mut pieces);
+                        self.emit(TurnEvent::Text { text });
+                    }
+                    Some(Ok(Event::ReasoningDelta(text))) => {
+                        streamed = true;
+                        piece(&mut pieces);
+                        self.emit(TurnEvent::Reasoning { text });
+                    }
+                    Some(Ok(Event::Usage(next))) => attempt = next,
+                    Some(Ok(Event::Reset)) => {
+                        budget.add(std::mem::take(&mut attempt));
+                        self.reset(&mut streamed);
+                        pieces = None;
+                    }
+                    Some(Ok(Event::Done { reason, blocks })) => break Ok((reason, blocks)),
+                    Some(Ok(Event::Telemetry(data))) => self.emit(TurnEvent::Telemetry { data }),
+                    Some(Ok(Event::ToolCall(_))) => {
+                        if pieces.is_some() {
+                            piece(&mut pieces);
+                        }
+                    }
+                    Some(Err(error)) => break Err(error),
+                    None => {
+                        break Err(Error::Interrupted(
+                            "stream ended without a terminal event".into(),
+                        ));
+                    }
+                }
+            };
+            budget.add(attempt);
+            let (reason, mut blocks) = match resolved {
+                Ok(reply) => reply,
+                Err(error) => match self.recover(|hook| hook.on_error(&error, history)) {
+                    Recover::Retry => {
+                        self.reset(&mut streamed);
+                        continue;
+                    }
+                    Recover::Fail(failure) => return Err(failure),
+                    Recover::No => return Err(("provider_error", error.to_string())),
+                },
+            };
+            let text: String = blocks
+                .iter()
+                .filter_map(|block| match block {
+                    Block::Text { text } => Some(text.as_str()),
+                    _ => None,
+                })
+                .collect();
+            let calls: Vec<ToolCall> = blocks
+                .iter()
+                .filter_map(|block| match block {
+                    Block::ToolCall(call) => Some(call.clone()),
+                    _ => None,
+                })
+                .collect();
+            self.emit(TurnEvent::ModelResponse {
+                iteration,
+                reason,
+                usage: attempt,
+                tool_calls: calls.len(),
+                tool_names: calls.iter().map(|call| call.name.clone()).collect(),
+                first_output_ms: pieces.map(|(first, _)| first),
+                last_output_ms: pieces.map(|(_, last)| last),
+            });
+            if reason == StopReason::Refused {
+                let message = if text.trim().is_empty() {
+                    "the model refused the request".into()
+                } else {
+                    text
+                };
+                return Err(("model_refused", message));
+            }
+            match self.recover(|hook| hook.on_reply(reason, &calls)) {
+                Recover::Retry => {
+                    self.reset(&mut streamed);
+                    continue;
+                }
+                Recover::Fail(failure) => return Err(failure),
+                Recover::No => {}
+            }
+            if calls.is_empty() {
+                if text.trim().is_empty() {
+                    return Err((
+                        "empty_response",
+                        "the model stopped without a response or tool call".into(),
+                    ));
+                }
+                history.push(Message {
+                    role: Role::Assistant,
+                    blocks,
+                });
+                let go_on = (!specs.is_empty() && budget.calls.load(Ordering::Relaxed) > 0)
+                    .then(|| {
+                        self.hooks
+                            .iter()
+                            .find_map(|h| h.on_answer(&text, tools_run))
+                    })
+                    .flatten();
+                let Some(go_on) = go_on else {
+                    return Ok(text);
+                };
+                history.push(Message::text(Role::User, go_on));
+                self.reset(&mut streamed);
+                continue;
+            }
+            tools_run += calls.len();
+            // Malformed parameters are sent back as a tool error. Keep the paired call in history.
+            for block in &mut blocks {
+                if let Block::ToolCall(call) = block
+                    && !call.arguments.is_object()
+                {
+                    call.arguments = serde_json::json!({});
+                }
+            }
+            history.push(Message {
+                role: Role::Assistant,
+                blocks,
+            });
+            for hook in &self.hooks {
+                hook.before_batch(&calls);
+            }
+            let mut results = Vec::with_capacity(calls.len());
+            let mut at = 0;
+            while at < calls.len() {
+                if cancel.is_cancelled() {
+                    for call in &calls[at..] {
+                        results.push(result(call, Output::error("turn cancelled")));
+                    }
+                    break;
+                }
+                // Neighbouring calls that only read run together.
+                let end = if reads(&calls[at]) {
+                    (at + 1..calls.len())
+                        .find(|&i| !reads(&calls[i]))
+                        .unwrap_or(calls.len())
+                } else {
+                    at + 1
+                };
+                let batch = calls[at..end].iter().map(|call| {
+                    let answered = self.hooks.iter().find_map(|hook| hook.intercept(call));
+                    async {
+                        match answered {
+                            Some(output) => output,
+                            None => self.execute(call, owner(call), cancel).await,
+                        }
+                    }
+                });
+                let outputs = futures::future::join_all(batch).await;
+                for (call, output) in calls[at..end].iter().zip(outputs) {
+                    for hook in &self.hooks {
+                        hook.after_tool(call, &output);
+                    }
+                    results.push(result(call, output));
+                }
+                at = end;
+            }
+            history.push(Message {
+                role: Role::User,
+                blocks: results,
+            });
+            if cancel.is_cancelled() {
+                return Err(cancelled());
+            }
+            if let Some(failure) = self.hooks.iter().find_map(|hook| hook.after_batch()) {
+                return Err(failure);
+            }
+        }
+        Err(("budget_exhausted", "model call budget exhausted".into()))
+    }
+
+    fn emit(&self, event: TurnEvent) {
+        for hook in &self.hooks {
+            hook.event(event.clone());
+        }
+    }
+
+    /// Tell the listeners that the draft they were shown is being replaced.
+    fn reset(&self, streamed: &mut bool) {
+        if std::mem::take(streamed) {
+            self.emit(TurnEvent::Reset);
+        }
+    }
+
+    /// The first hook that wants something done decides.
+    fn recover(&self, mut ask: impl FnMut(&dyn Hook) -> Recover) -> Recover {
+        for hook in &self.hooks {
+            let answer = ask(*hook);
+            if !matches!(answer, Recover::No) {
+                return answer;
+            }
+        }
+        Recover::No
+    }
+
+    async fn execute(
+        &self,
+        call: &ToolCall,
+        tools: Option<&dyn Tools>,
+        cancel: &CancellationToken,
+    ) -> Output {
+        self.emit(TurnEvent::ToolStarted { call: call.clone() });
+        let output = if call.invalid_arguments {
+            Output::error("incomplete tool arguments; provide a JSON object")
+        } else if let Some(tools) = tools {
+            let run = async {
+                for hook in &self.hooks {
+                    if !hook.permit(call, tools.read_only(call)).await {
+                        return Output::error("tool approval denied");
+                    }
+                }
+                tools.run(call, cancel).await
+            };
+            tokio::select! {
+                _ = cancel.cancelled() => Output::error("turn cancelled"),
+                output = run => output,
+            }
+        } else {
+            Output::error("tool is unavailable")
+        };
+        self.emit(TurnEvent::ToolFinished {
+            id: call.id.clone(),
+            name: call.name.clone(),
+            output: preview(&output.content, 8192),
+            is_error: output.is_error,
+        });
+        output
+    }
+}
+
+fn result(call: &ToolCall, output: Output) -> Block {
+    Block::ToolResult {
+        id: call.id.clone(),
+        name: call.name.clone(),
+        content: output.content,
+        is_error: output.is_error,
+    }
+}
+
+fn cancelled() -> Failure {
+    ("cancelled", "turn cancelled".into())
+}
+
+/// The text of a tool result as listeners are shown it, cut at `max` bytes.
+fn preview(blocks: &[Block], max: usize) -> String {
+    let mut joined = String::new();
+    for block in blocks {
+        let piece = match block {
+            Block::Text { text } if !text.is_empty() => text.as_str(),
+            Block::Image { .. } => "[image]",
+            _ => continue,
+        };
+        if !joined.is_empty() {
+            joined.push('\n');
+        }
+        joined.push_str(piece);
+        if joined.len() > max {
+            break;
+        }
+    }
+    if joined.len() <= max {
+        return joined;
+    }
+    format!("{}…", &joined[..joined.floor_char_boundary(max)])
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn budget_take_call_is_atomic_and_never_underflows() {
+        let empty = Budget::new(0);
+        assert!(!empty.take_call());
+        assert_eq!(empty.calls.load(Ordering::SeqCst), 0);
+
+        let budget = Arc::new(Budget::new(5));
+        let mut handles = Vec::new();
+        for _ in 0..64 {
+            let b = budget.clone();
+            handles.push(tokio::spawn(async move { b.take_call() }));
+        }
+        let mut granted = 0;
+        for handle in handles {
+            if handle.await.unwrap() {
+                granted += 1;
+            }
+        }
+        assert_eq!(granted, 5);
+        assert_eq!(budget.calls.load(Ordering::SeqCst), 0);
+        assert!(!budget.take_call());
+        assert_eq!(budget.calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn agent_run_does_not_underflow_when_before_request_exhausts_budget() {
+        struct CountingProvider(AtomicUsize);
+        impl LlmProvider for CountingProvider {
+            fn stream(
+                &self,
+                _request: Request,
+            ) -> futures::stream::BoxStream<'static, Result<Event, Error>> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Box::pin(futures::stream::iter(vec![Ok(Event::Done {
+                    reason: StopReason::EndTurn,
+                    blocks: vec![Block::Text { text: "ok".into() }],
+                })]))
+            }
+        }
+
+        struct DrainHook<'a>(&'a Budget);
+        #[async_trait]
+        impl Hook for DrainHook<'_> {
+            async fn before_request(&self, _history: &mut Vec<Message>, _options: &mut Options) {
+                assert!(self.0.take_call());
+            }
+        }
+
+        let provider = CountingProvider(AtomicUsize::new(0));
+        let budget = Budget::new(1);
+        let hook = DrainHook(&budget);
+        let agent = Agent {
+            provider: &provider,
+            system: String::new(),
+            options: Options::default(),
+            tools: Vec::new(),
+            hooks: vec![&hook],
+            context: None,
+        };
+        let mut history = Vec::new();
+        let cancel = CancellationToken::new();
+        let err = agent
+            .run(&mut history, "hello".into(), &cancel, &budget)
+            .await
+            .unwrap_err();
+        assert_eq!(err.0, "budget_exhausted");
+        assert_eq!(budget.calls.load(Ordering::SeqCst), 0);
+        assert_eq!(provider.0.load(Ordering::SeqCst), 0);
     }
 }

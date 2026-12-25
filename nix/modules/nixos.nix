@@ -12,16 +12,15 @@ in
 
     systemd.services.octos-serve = lib.mkIf serviceCfg.enable {
       script = ''
-        exec ${cfg.finalPackage}/bin/octos serve \
+        exec ${cfg.package}/bin/octos serve \
           --port ${toString serviceCfg.port} \
           --host ${lib.escapeShellArg serviceCfg.host} \
           --data-dir ${lib.escapeShellArg serviceCfg.dataDir} \
-          --auth-token ${lib.escapeShellArg serviceCfg.authToken}
+          --admin-token ${lib.escapeShellArg serviceCfg.adminToken}
       '';
 
       environment = {
         OCTOS_DATA_DIR = serviceCfg.dataDir;
-        OCTOS_AUTH_TOKEN = serviceCfg.authToken;
       };
 
       serviceConfig = {

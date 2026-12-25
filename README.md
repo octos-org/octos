@@ -1,102 +1,86 @@
-<div align="center">
-
-<img src="docs/images/octos-logo.svg" alt="Octos logo" width="128" height="128">
-
-</div>
-
 # Octos
 
-**An AI agent harness framework, written in Rust.** [中文](README-zh.md)
+[中文](README-zh.md)
 
-At the center is the kernel ([`octos-kernel`](crates/octos-kernel)): one loop
-that streams the model, runs the tools it asks for, and keeps one linear,
-compacted session. Everything else is a layer around it: model providers,
-tools, sandboxing, memory, skills, sessions, and the server that hosts the
-runtime behind **OUP** (the Octos UI Protocol, JSON-RPC 2.0). Product features
-live in the clients, such as [Octoscode Web](https://github.com/octos-org/octoscode-web)
-and [Octoscode](https://github.com/octos-org/octoscode), not in this repository.
+> **Looking for legacy modules (`octos-bus`, `browser`, `research`, `office`, `voice`)?**
+> They were extracted into standalone opt-in repos or simplified. See **[`docs/EXTENSIONS.md`](docs/EXTENSIONS.md)** for the full accounting and one-line `octos ext install`. The previous server is preserved on [`release/v2`](https://github.com/octos-org/octos/tree/release/v2).
 
-## Install
+Minimal, fast Rust coding agent harness, thin WebSocket/HTTP server, and CLI.
 
-Install the prebuilt runtime (Linux x86-64/ARM64, macOS ARM64, Windows x86-64):
+Octos 3.0 consists of **7 crates** with a policy-free L1 kernel loop, L0/L1/L2 separation, minimal multi-user auth, and opt-in external extensions over MCP / OUP.
 
-```bash
-curl -fsSL https://github.com/octos-org/octos/releases/download/v2.1.0-rc.1/install.sh | bash -s -- --version v2.1.0-rc.1
-```
+## Architecture (7 crates)
 
-The script checks the bundle against its `.sha256` file and installs under `~/.octos/bin`.
-Run `install.sh --help` for `--prefix`, `--port`, `--uninstall` and `--doctor`.
-Registering the background service needs sudo; without it, run the binary
-directly.
+| Crate | Role |
+|---|---|
+| `crates/octos-llm` | L0 streaming client for OpenAI, OpenAI-compatible, Anthropic, Gemini, and OASP with retry, failover, prompt caching (`cache_read_tokens`), and `effort` passthrough. |
+| `crates/octos-kernel` | L1 policy-free agent loop (`Agent::run`), `Tools` trait, `Hook` policy/telemetry interface, and `Budget`. |
+| `crates/octos-harness` | L2 harness policy hooks, context compaction, core coding tools (`exec_command`, `read_file`, `write_file`, `edit_file`, `apply_patch`, `search`, `subagent`, `workflow_run`), cross-platform sandbox (Linux `bwrap` / macOS Seatbelt), and MCP client (`stdio` + Streamable HTTP). |
+| `crates/octos-ui-protocol` | Minimal Octos UI Protocol (OUP) JSON-RPC 2.0 wire types and frame codec. |
+| `crates/octos-store` | Unified SQLite + JSONL persistence for sessions, messages, users, one-time login links, team workspace grants, goals/cron, LLM routes, and MCP connectors. |
+| `crates/octos-server` | Thin Axum HTTP + `/api/ui-protocol/ws` server driving `octos-harness` via `HarnessTurnBackend`, supporting solo loopback mode and minimal multi-user / team workspaces. |
+| `crates/octos-cli` | Thin `octos` binary: `chat`, `serve`, `init`, `ext`, `skill`, `mcp`, `goal`, `cron`, `user`, `migrate`. |
 
-Or build from source:
+## Upgrading from 2.x
 
-```bash
-cargo install --path crates/octos-cli --features "api,telegram,discord,feishu,wecom,wecom-bot,audio_mp3"
-```
-
-The default `embed-llama` feature needs cmake and a C++ toolchain. Use
-`--no-default-features --features api` to skip it.
-
-## Run
+Update [Web](https://github.com/octos-org/octoscode-web) first. Current Web accepts both `octos-ui/v1alpha1` and `octos-ui/v2`. Octos 3.0 serves the latter. For a first import, keep the old directory and use a separate destination. Stop writers before applying the import.
 
 ```bash
-octos init                      # create a profile and pick a model provider
-octos serve --port 8080         # host the runtime; dashboard at http://127.0.0.1:8080
-octos serve --stdio             # speak OUP on stdin/stdout to an embedding host
-octos chat                      # interactive terminal session
+cargo build --locked -p octos-cli
+export OCTOS_DATA_DIR="$HOME/.octos-v3"
+./target/debug/octos migrate --from "$HOME/.octos" --dry-run
+# Review the plan, then confirm the import interactively.
+./target/debug/octos migrate --from "$HOME/.octos"
 ```
 
-To embed Octos instead of hosting it, depend on the crates (pin them all to one
-revision) and start from `octos-kernel` or `octos-agent`.
+The import reads profiles, routes, MCP connectors and transcripts, including root sessions without `config.json`. It backs up the configuration and existing destination database before writing. Review keychain warnings and re-enter those secrets. Regular files under each source's `media/` up to 50 MiB can be copied. Missing, external or linked files remain references. Keep the original data for rollback with the [2.x server](https://github.com/octos-org/octos/tree/release/v2) and [matching Web](https://github.com/octos-org/octoscode-web/tree/release/v2). New 3.0 conversations stay in the new directory.
 
-## The kernel alone: `octos-minimal`
-
-The kernel also ships by itself, as one executable of about 3 MB: the loop,
-one model endpoint, and a shell tool with three file tools. It contains no
-server, dashboard, MCP, browser, memory or skills, and installing it puts one
-file on the machine: no service, no configuration directory, nothing in
-`~/.octos`. It is a separate executable built from the same kernel crates, so
-it leaves an existing `octos` installation as it is, and the full `octos`
-keeps every command and feature it has.
-
-Build it from a checkout of this repository. Cargo compiles the four kernel
-crates and what they depend on, and none of the other crates:
+## Quick Start
 
 ```bash
-cargo build --locked --profile minimal -p octos-drivers --features minimal
-mkdir -p ~/.local/bin && install target/minimal/octos-kernel ~/.local/bin/octos-minimal
+# Build and test the workspace
+cargo test --workspace --locked
+cargo install --locked --path crates/octos-cli
+
+# Initialize local profile & default LLM route
+octos init --provider openai --base-url https://api.openai.com/v1 --model gpt-5
+
+# Install official on-demand extensions (builds binary, registers MCP, installs SKILL.md)
+octos ext list
+octos ext install web-tools office voice
+
+# Optional: set encrypted env vars (e.g. search API keys) on a stdio MCP connector
+octos mcp env web-tools TAVILY_API_KEY=... BRAVE_API_KEY=...
+
+# Terminal coding agent (interactive or single-shot)
+octos chat --prompt "Inspect this repo and run tests"
+
+# Start local solo server for octoscode-web
+octos serve --solo --port 8080
+
+# Minimal multi-user server + one-time passwordless login link
+octos user create alice@example.com --name "Alice" --admin
+octos user create-login-link alice@example.com --base-url https://octos.example.com
+octos serve --host 0.0.0.0 --port 8080
+
+# Alternatively, use Docker Compose for the server or a single CLI turn
+docker compose up -d
+docker compose --profile chat run --rm octos-chat --prompt "Inspect this repo"
 ```
 
-From the next tagged release on, prebuilt archives
-(`octos-minimal-<target>.tar.gz`, for Linux x86-64/ARM64 as static files,
-macOS ARM64/x86-64 and Windows x86-64) are attached to the GitHub release.
+The server uses `OCTOS_ADMIN_TOKEN` for a static administrator token and `GET /healthz` for health checks. Use the installer from the same release as the binary.
 
-Run it against any OpenAI-compatible or Anthropic endpoint. It is configured
-by flags and environment variables only:
+## Official Opt-In Extensions (Migrated Peripheral Features)
 
-```bash
-export OPENAI_API_KEY=... OPENAI_BASE_URL=https://your-endpoint/v1 OPENAI_MODEL=your-model
-octos-minimal --tools bash,read,write,edit                   # a conversation: one message per line
-octos-minimal --tools bash,read,write,edit -m "fix the failing test"   # one message, then exit
-```
+| Extension | Replaces (2.x) | Standalone Repo | Install |
+|---|---|---|---|
+| `web-tools` | `tools/browser`, `octos-research`, `deep-search`, `deep-crawl` | [`octos-org/octos-web-tools`](https://github.com/octos-org/octos-web-tools) | `octos ext install web-tools` |
+| `office` | `app-skills/office`, `pptx-runtime` | [`octos-org/octos-office`](https://github.com/octos-org/octos-office) | `octos ext install office` |
+| `voice` | `octos-ext-voice`, `platform-skills/voice` | [`octos-org/octos-voice`](https://github.com/octos-org/octos-voice) | `octos ext install voice` |
+| `channels` | `octos-bus` (Telegram, Discord, Feishu, WeCom, Matrix) | [`octos-org/octos-channels`](https://github.com/octos-org/octos-channels) | `octos ext install channels` |
 
-For an Anthropic endpoint, add `--api-type anthropic`; the variables are then
-`ANTHROPIC_API_KEY`, `ANTHROPIC_BASE_URL` and `ANTHROPIC_MODEL`.
-
-The shell tool runs commands in the current directory without approval or
-sandbox; add `--ext approve` to confirm each tool call. `octos-minimal --help`
-lists the rest. The same entry is available in the full binary as
-`octos --minimal`.
-
-## Documentation
-
-- [Documentation site](https://octos-org.github.io/octos/) (sources in [book/](book) and [book-zh/](book-zh))
-- [Runtime architecture](docs/ARCHITECTURE.md)
-- [OUP specification](api/OCTOS_UI_PROTOCOL_V1_SPEC_2026-04-24.md)
-- [Upgrading to v2.1](docs/UPGRADE-v2.1.0.md)
-- [Contributing](CONTRIBUTING.md) and [guidance for coding agents](AGENTS.md)
+See **[`docs/EXTENSIONS.md`](docs/EXTENSIONS.md)** for full migration notes, `octos skill install`, and custom MCP attachment. See [AGENTS.md](AGENTS.md) for development guidance.
 
 ## License
 
-Apache-2.0. See [LICENSE](LICENSE).
+[Apache-2.0](LICENSE).

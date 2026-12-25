@@ -1,0 +1,2806 @@
+use std::{
+    collections::{BTreeMap, VecDeque},
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex, atomic::Ordering},
+    time::Duration,
+};
+
+use async_trait::async_trait;
+use octos_kernel::{Budget, Failure, Output, Recover, Tools};
+pub use octos_kernel::{TurnError, TurnEvent, TurnResult};
+use octos_llm::{
+    Effort, Error, LlmProvider, Message, Options, StopReason, ToolCall, ToolSpec, Usage,
+};
+use serde_json::Value;
+use tokio_util::sync::CancellationToken;
+
+use crate::{McpManager, context, exec::Commands, summary, tools, workflow, workspace::Workspace};
+
+const DEFAULT_PROMPT: &str = "You are a coding agent working in the supplied repository. Before editing, write a plan of 3-6 short steps once. Inspect the code, make focused changes, and run the relevant checks. Keep the change small and focused on what the task asks. Finish the task before responding. Keep working through ordinary command and test failures. Give a concise final answer.";
+
+#[derive(Clone)]
+pub struct AgentConfig {
+    pub system_prompt: String,
+    pub context_window: usize,
+    pub model: Options,
+    pub max_model_calls: usize,
+    pub max_images: usize,
+    pub sandbox: bool,
+    pub require_approval: bool,
+    /// None enables every built-in and connected MCP tool; Some restricts both to the named allowlist.
+    pub tools: Option<Vec<String>>,
+    pub compaction: Compaction,
+    /// Ask a provider that keeps contexts between requests for one a
+    /// session. Other providers have none to ask for.
+    pub contexts: bool,
+    /// Have the context kept ready after a turn, for the next one. Of use
+    /// only where the next turn runs on the same provider.
+    pub keep_between_turns: bool,
+}
+
+/// What is done about a session that no longer fits the context window.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub enum Compaction {
+    /// Older messages are cut down in place; no model call.
+    #[default]
+    Trim,
+    /// The model writes a summary of the older part; see `summary`.
+    Summary,
+}
+
+impl Default for AgentConfig {
+    fn default() -> Self {
+        Self {
+            system_prompt: DEFAULT_PROMPT.into(),
+            context_window: 65_536,
+            model: Options {
+                max_output_tokens: 8192,
+                ..Options::default()
+            },
+            max_model_calls: 256,
+            max_images: 12,
+            sandbox: true,
+            require_approval: true,
+            tools: None,
+            // For comparing the two on the same build: OCTOS_COMPACTION=summary.
+            compaction: match std::env::var("OCTOS_COMPACTION").as_deref() {
+                Ok("summary") => Compaction::Summary,
+                _ => Compaction::Trim,
+            },
+            // OCTOS_CONTEXTS=0 sends every request whole, as before.
+            contexts: std::env::var("OCTOS_CONTEXTS").as_deref() != Ok("0"),
+            keep_between_turns: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UserQuestion {
+    pub id: String,
+    pub question: String,
+    pub options: Vec<String>,
+    pub multi_select: bool,
+}
+
+#[async_trait]
+pub trait ApprovalSink: Send + Sync {
+    async fn approve(&self, call: &ToolCall, workspace: &Path) -> bool;
+}
+
+#[async_trait]
+pub trait QuestionSink: Send + Sync {
+    async fn ask(&self, questions: Vec<UserQuestion>) -> Option<Value>;
+}
+
+pub trait Hook: Send + Sync {
+    fn event(&self, _event: TurnEvent) {}
+    fn approvals(&self) -> Option<&dyn ApprovalSink> {
+        None
+    }
+    fn questions(&self) -> Option<&dyn QuestionSink> {
+        None
+    }
+}
+
+impl Hook for () {}
+
+pub struct Session {
+    pub(crate) workspace: Workspace,
+    pub(crate) commands: Commands,
+    history: Vec<Message>,
+    pub usage: Usage,
+    instructions: String,
+    /// How many images the model has turned out to accept, once it refused some.
+    vision: Mutex<Option<usize>>,
+    context: Option<Context>,
+    /// Optional server-side context snapshot to seed into the provider on the next turn.
+    pending_snapshot: Option<octos_llm::ContextSnapshot>,
+    /// Optional provider work-group id (e.g. OASP correlated group with straggler_boost).
+    group_id: Option<String>,
+}
+
+/// A context a provider keeps for a session. The provider is told to drop
+/// it when the session ends.
+struct Context {
+    provider: Arc<dyn LlmProvider>,
+    id: String,
+    /// The provider has been told already, by a caller that waited for it.
+    over: bool,
+}
+
+impl Context {
+    /// Tell the provider something about the context, without waiting for it.
+    fn tell(&self, what: Told) {
+        let (provider, id) = (self.provider.clone(), self.id.clone());
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        runtime.spawn(async move {
+            let Some(control) = provider.control() else {
+                return;
+            };
+            let _ = match what {
+                Told::ToolsRun => control.hint_tool_wait(&id, TOOL_WAIT).await,
+                Told::Idle => control.pin_context(&id, IDLE).await,
+                Told::Over => control.drop_context(&id).await,
+            };
+        });
+    }
+}
+
+enum Told {
+    ToolsRun,
+    Idle,
+    Over,
+}
+
+/// How long the tools of a reply are taken to run, for a provider that asks.
+const TOOL_WAIT: Duration = Duration::from_secs(15);
+/// How long a session's context is kept ready between turns.
+const IDLE: Duration = Duration::from_secs(600);
+
+impl Drop for Context {
+    fn drop(&mut self) {
+        if !self.over {
+            self.tell(Told::Over);
+        }
+    }
+}
+
+impl Session {
+    pub fn new(workspace: impl AsRef<Path>) -> eyre::Result<Self> {
+        Ok(Self {
+            workspace: Workspace::new(workspace.as_ref())?,
+            commands: Commands::default(),
+            history: Vec::new(),
+            usage: Usage::default(),
+            instructions: String::new(),
+            vision: Mutex::new(None),
+            context: None,
+            pending_snapshot: None,
+            group_id: None,
+        })
+    }
+
+    /// End the session, and wait until its provider has let go of the
+    /// context it kept for it. Dropping a session tells the provider too,
+    /// without waiting: a process about to exit may be gone before that.
+    pub async fn close(mut self) -> Result<(), octos_llm::Error> {
+        let Some(mut context) = self.context.take() else {
+            return Ok(());
+        };
+        context.over = true;
+        match context.provider.control() {
+            Some(control) => control.drop_context(&context.id).await,
+            None => Ok(()),
+        }
+    }
+
+    /// Snapshot the current provider-side server context, if available.
+    pub fn context_snapshot(&self) -> Option<octos_llm::ContextSnapshot> {
+        let context = self.context.as_ref()?;
+        let control = context.provider.control()?;
+        control.snapshot_context(&context.id)
+    }
+
+    /// Seed the next turn with a persisted server-side context snapshot when the
+    /// loaded history length matches `snapshot.known_messages`.
+    pub fn with_seeded_context(mut self, snapshot: octos_llm::ContextSnapshot) -> Self {
+        self.pending_snapshot = Some(snapshot);
+        self
+    }
+
+    /// Pin the provider-side context for idle retention between invocations and
+    /// wait for the provider to acknowledge it, without dropping the context.
+    pub async fn pin_context(&self) -> Result<(), octos_llm::Error> {
+        let Some(context) = &self.context else {
+            return Ok(());
+        };
+        match context.provider.control() {
+            Some(control) => control.pin_context(&context.id, IDLE).await,
+            None => Ok(()),
+        }
+    }
+
+    /// Detach the provider-side context without asking the provider to drop it
+    /// (for cross-process session resumption).
+    pub fn detach_context(&mut self) {
+        if let Some(mut context) = self.context.take() {
+            context.over = true;
+        }
+    }
+
+    /// Attach a provider work-group id (e.g. OASP correlated group with straggler_boost).
+    pub(crate) fn with_group_id(mut self, group_id: Option<String>) -> Self {
+        self.group_id = group_id;
+        self
+    }
+
+    /// Fork this session's history, instructions, and (when supported by the
+    /// provider) its server-side context via [`SessionControl::create_context`].
+    pub async fn fork(&self) -> eyre::Result<Self> {
+        let context = if let Some(parent) = &self.context
+            && let Some(control) = parent.provider.control()
+            && let Ok(id) = control.create_context(Some(&parent.id)).await
+        {
+            Some(Context {
+                provider: parent.provider.clone(),
+                id,
+                over: false,
+            })
+        } else {
+            None
+        };
+        Ok(Self {
+            workspace: Workspace::new(self.workspace.root())?
+                .with_read_roots(self.workspace.read_root_paths()),
+            commands: Commands::default(),
+            history: self.history.clone(),
+            usage: Usage::default(),
+            instructions: self.instructions.clone(),
+            vision: Mutex::new(*self.vision.lock().unwrap()),
+            context,
+            pending_snapshot: None,
+            group_id: self.group_id.clone(),
+        })
+    }
+
+    /// Grant read-only access to additional directories (such as installed skill trees)
+    /// while keeping all writes strictly confined to the session workspace.
+    pub fn with_read_roots(mut self, roots: Vec<PathBuf>) -> Self {
+        self.workspace = self.workspace.with_read_roots(roots);
+        self
+    }
+
+    pub fn with_history(mut self, history: Vec<Message>) -> Self {
+        self.history = history;
+        self
+    }
+
+    pub fn with_instructions(mut self, instructions: impl Into<String>) -> Self {
+        self.instructions = instructions.into();
+        self
+    }
+
+    pub fn history(&self) -> &[Message] {
+        &self.history
+    }
+    pub fn workspace(&self) -> &Path {
+        self.workspace.root()
+    }
+
+    /// Synchronously kill all command process groups spawned in this session.
+    pub fn stop_all_commands(&self) {
+        self.commands.stop_all();
+    }
+
+    /// Kill all command process groups spawned in this session and wait briefly for reaping.
+    pub async fn stop_all_commands_and_wait(&self) {
+        self.commands.stop_all_and_wait().await;
+    }
+}
+
+pub struct Agent {
+    pub(crate) provider: Arc<dyn LlmProvider>,
+    pub(crate) config: AgentConfig,
+    pub(crate) mcp: McpManager,
+}
+
+impl Agent {
+    pub fn new(provider: Arc<dyn LlmProvider>, config: AgentConfig) -> Self {
+        Self {
+            provider,
+            config,
+            mcp: McpManager::default(),
+        }
+    }
+
+    pub fn with_mcp(mut self, mcp: McpManager) -> Self {
+        self.mcp = mcp;
+        self
+    }
+
+    pub async fn turn(
+        &self,
+        session: &mut Session,
+        prompt: impl Into<String>,
+        hook: &dyn Hook,
+        cancel: &CancellationToken,
+    ) -> Result<TurnResult, TurnError> {
+        self.turn_blocks(
+            session,
+            vec![octos_llm::Block::Text {
+                text: prompt.into(),
+            }],
+            hook,
+            cancel,
+        )
+        .await
+    }
+
+    /// Run a turn with multimodal user content `blocks` (e.g. text + attached images).
+    pub async fn turn_blocks(
+        &self,
+        session: &mut Session,
+        blocks: Vec<octos_llm::Block>,
+        hook: &dyn Hook,
+        cancel: &CancellationToken,
+    ) -> Result<TurnResult, TurnError> {
+        let budget = Budget::new(self.config.max_model_calls);
+        let result = self
+            .run(session, blocks, hook, cancel, false, &budget)
+            .await;
+        if cancel.is_cancelled() {
+            session.commands.stop_foreground_and_wait().await;
+        }
+        // Another turn may follow after a while.
+        if let (true, Some(context)) = (self.config.keep_between_turns, &session.context) {
+            context.tell(Told::Idle);
+        }
+        let usage = budget.usage();
+        session.usage += usage;
+        let result = result
+            .map(|text| TurnResult { text, usage })
+            .map_err(|(code, message)| TurnError {
+                code,
+                message,
+                usage,
+            });
+        hook.event(TurnEvent::Terminal {
+            result: result.clone(),
+        });
+        result
+    }
+
+    /// One run of the kernel loop with this product's tools and policy
+    /// attached. A subagent is the same with `child` set: no subagent tool of
+    /// its own, and a share of the parent's budget.
+    async fn run(
+        &self,
+        session: &mut Session,
+        blocks: Vec<octos_llm::Block>,
+        hook: &dyn Hook,
+        cancel: &CancellationToken,
+        child: bool,
+        budget: &Budget,
+    ) -> Result<String, Failure> {
+        self.run_with_overrides(
+            session, blocks, hook, cancel, child, budget, None, None, None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn run_with_overrides(
+        &self,
+        session: &mut Session,
+        blocks: Vec<octos_llm::Block>,
+        hook: &dyn Hook,
+        cancel: &CancellationToken,
+        child: bool,
+        budget: &Budget,
+        mcp_override: Option<&McpManager>,
+        tools_override: Option<&[String]>,
+        model_override: Option<Options>,
+    ) -> Result<String, Failure> {
+        let Session {
+            workspace,
+            commands,
+            history,
+            instructions,
+            vision,
+            context,
+            pending_snapshot,
+            group_id,
+            ..
+        } = session;
+        let vision = &*vision;
+        let active_mcp = mcp_override.unwrap_or(&self.mcp);
+        let active_tools = tools_override.or(self.config.tools.as_deref());
+        let system = if instructions.is_empty() {
+            self.config.system_prompt.clone()
+        } else {
+            format!("{}\n\n{}", self.config.system_prompt, instructions)
+        };
+        let mut specs = tools::specs(active_tools, child);
+        let subagent = specs
+            .pop_if(|spec| spec.name == "subagent")
+            .map(|spec| Subagent {
+                spec,
+                agent: self,
+                workspace: workspace.root(),
+                read_roots: workspace.read_root_paths(),
+                instructions,
+                host: hook,
+                budget,
+            });
+        let driver_names: Vec<String> = active_mcp
+            .workflow_drivers()
+            .into_iter()
+            .map(|(server, _, _)| server)
+            .collect();
+        let workflow_runner = (!child && !driver_names.is_empty())
+            .then(|| active_tools.is_none_or(|allowed| allowed.iter().any(|n| n == "workflow_run")))
+            .filter(|&allowed| allowed)
+            .map(|_| workflow::WorkflowRunner {
+                spec: tools::workflow_run_spec(&driver_names),
+                agent: self,
+                workspace: workspace.root(),
+                read_roots: workspace.read_root_paths(),
+                instructions,
+                host: hook,
+                budget,
+            });
+        let ask_user = hook
+            .questions()
+            .filter(|_| !child)
+            .filter(|_| {
+                active_tools.is_none_or(|allowed| allowed.iter().any(|name| name == "ask_user"))
+            })
+            .map(|sink| AskUser {
+                spec: tools::ask_user_spec(),
+                sink,
+            });
+        let builtin = Builtin {
+            specs,
+            workspace,
+            commands,
+            vision,
+            config: &self.config,
+            allow_unknown: active_tools.is_none(),
+        };
+        let mcp = McpTools {
+            mcp: active_mcp,
+            allowed: active_tools,
+        };
+        let mut tools: Vec<&dyn Tools> = vec![&builtin];
+        tools.extend(subagent.as_ref().map(|subagent| subagent as &dyn Tools));
+        tools.extend(workflow_runner.as_ref().map(|runner| runner as &dyn Tools));
+        tools.extend(ask_user.as_ref().map(|ask_user| ask_user as &dyn Tools));
+        tools.push(&mcp);
+        let declared: Vec<ToolSpec> = tools.iter().flat_map(|tools| tools.specs()).collect();
+
+        // A context of this provider, for a provider that keeps contexts.
+        let held = context.as_ref();
+        if !held.is_some_and(|held| Arc::ptr_eq(&held.provider, &self.provider)) {
+            *context = None;
+            let control = self.provider.control().filter(|_| self.config.contexts);
+            if let Some(control) = control {
+                let created = if child {
+                    match control
+                        .create_context_with_system_root(&system, &declared)
+                        .await
+                    {
+                        Ok(Some(id)) => Ok(id),
+                        Ok(None) | Err(_) => control.create_context(None).await,
+                    }
+                } else {
+                    control.create_context(None).await
+                };
+                if let Ok(id) = created {
+                    if let Some(gid) = group_id.as_deref() {
+                        control.bind_context_group(&id, gid);
+                    }
+                    *context = Some(Context {
+                        provider: self.provider.clone(),
+                        id,
+                        over: false,
+                    });
+                }
+            }
+        }
+        if let Some(snapshot) = pending_snapshot.take()
+            && !child
+            && history.len() == snapshot.known_messages
+            && let Some(ctx) = context.as_ref()
+            && let Some(control) = self.provider.control()
+        {
+            control.seed_context(
+                &ctx.id,
+                snapshot,
+                system.clone(),
+                declared.clone(),
+                history.clone(),
+            );
+        }
+        let context = &*context;
+        let fixed = context::estimate_text(&system)
+            + declared
+                .iter()
+                .map(|s| context::estimate_text(&s.parameters.to_string()) + 24)
+                .sum::<usize>();
+        let active_model = model_override.unwrap_or_else(|| self.config.model.clone());
+        let policy = Policy {
+            config: &self.config,
+            host: hook,
+            workspace: workspace.root(),
+            vision,
+            fixed,
+            provider: &*self.provider,
+            context: context.as_ref(),
+            budget,
+            cancel,
+            state: Mutex::new(State {
+                task: history.len(),
+                model: active_model.clone(),
+                image_limit: vision.lock().unwrap().unwrap_or(self.config.max_images),
+                ..State::default()
+            }),
+        };
+        let kernel = octos_kernel::Agent {
+            provider: &*self.provider,
+            system,
+            options: active_model,
+            tools,
+            hooks: vec![&policy],
+            context: context.as_ref().map(|context| context.id.clone()),
+        };
+        kernel.run_blocks(history, blocks, cancel, budget).await
+    }
+}
+
+/// The tools of this crate: files, search, patches and commands in the workspace.
+struct Builtin<'a> {
+    specs: Vec<ToolSpec>,
+    workspace: &'a Workspace,
+    commands: &'a Commands,
+    vision: &'a Mutex<Option<usize>>,
+    config: &'a AgentConfig,
+    allow_unknown: bool,
+}
+
+#[async_trait]
+impl Tools for Builtin<'_> {
+    fn specs(&self) -> Vec<ToolSpec> {
+        self.specs.clone()
+    }
+
+    /// With no tool list configured, a name nothing declares is still asked
+    /// about and then reported as unknown, as it was before the split.
+    fn accepts(&self, name: &str) -> bool {
+        self.allow_unknown && !matches!(name, "subagent" | "ask_user" | "workflow_run")
+    }
+
+    fn read_only(&self, call: &ToolCall) -> bool {
+        tools::read_only(call)
+    }
+
+    async fn run(&self, call: &ToolCall, _cancel: &CancellationToken) -> Output {
+        let images = self
+            .vision
+            .lock()
+            .unwrap()
+            .unwrap_or(self.config.max_images)
+            > 0;
+        let run = tools::run(
+            self.workspace,
+            self.commands,
+            call,
+            self.config.sandbox,
+            images,
+        );
+        tools::output(run.await)
+    }
+}
+
+/// Connected MCP tools filtered by `AgentConfig::tools` when an allowlist is set.
+struct McpTools<'a> {
+    mcp: &'a McpManager,
+    allowed: Option<&'a [String]>,
+}
+
+#[async_trait]
+impl Tools for McpTools<'_> {
+    fn specs(&self) -> Vec<ToolSpec> {
+        let mut specs = self.mcp.specs();
+        if let Some(allowed) = self.allowed {
+            specs.retain(|spec| allowed.contains(&spec.name));
+        }
+        specs
+    }
+
+    async fn run(&self, call: &ToolCall, cancel: &CancellationToken) -> Output {
+        if let Some(allowed) = self.allowed
+            && !allowed.contains(&call.name)
+        {
+            return Output::error("tool is unavailable");
+        }
+        self.mcp.run(call, cancel).await
+    }
+}
+
+/// Interactive `ask_user` tool backed by [`QuestionSink`].
+///
+/// Kept non-`read_only` so multiple `ask_user` calls in one batch execute serially,
+/// while exempted from file/command approval prompts in [`Policy::permit`].
+struct AskUser<'a> {
+    spec: ToolSpec,
+    sink: &'a dyn QuestionSink,
+}
+
+#[async_trait]
+impl Tools for AskUser<'_> {
+    fn specs(&self) -> Vec<ToolSpec> {
+        vec![self.spec.clone()]
+    }
+
+    async fn run(&self, call: &ToolCall, cancel: &CancellationToken) -> Output {
+        let questions = match tools::parse_user_questions(&call.arguments) {
+            Ok(questions) => questions,
+            Err(err) => return Output::error(err.to_string()),
+        };
+        let answer = tokio::select! {
+            _ = cancel.cancelled() => None,
+            ans = self.sink.ask(questions) => ans,
+        };
+        match answer {
+            Some(answers) => {
+                let text =
+                    serde_json::to_string_pretty(&answers).unwrap_or_else(|_| answers.to_string());
+                tools::Output::text(text).into()
+            }
+            None => Output::error("user question cancelled or unavailable"),
+        }
+    }
+}
+
+/// Runs a task in a session of its own, on the parent's budget.
+struct Subagent<'a> {
+    spec: ToolSpec,
+    agent: &'a Agent,
+    workspace: &'a Path,
+    read_roots: Vec<PathBuf>,
+    instructions: &'a str,
+    host: &'a dyn Hook,
+    budget: &'a Budget,
+}
+
+#[async_trait]
+impl Tools for Subagent<'_> {
+    fn specs(&self) -> Vec<ToolSpec> {
+        vec![self.spec.clone()]
+    }
+
+    async fn run(&self, call: &ToolCall, cancel: &CancellationToken) -> Output {
+        // The child asks the parent's approvals; of its events only the model's replies are passed on.
+        struct ChildHook<'a>(&'a dyn Hook);
+        impl Hook for ChildHook<'_> {
+            fn event(&self, event: TurnEvent) {
+                if matches!(event, TurnEvent::ModelResponse { .. }) {
+                    self.0.event(event);
+                }
+            }
+            fn approvals(&self) -> Option<&dyn ApprovalSink> {
+                self.0.approvals()
+            }
+        }
+        let Some(task) = call.arguments["task"]
+            .as_str()
+            .filter(|task| !task.trim().is_empty())
+        else {
+            return Output::error("subagent requires a task");
+        };
+        let role = call.arguments["role"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let child_tools: Option<Vec<String>> = call
+            .arguments
+            .get("tools")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .filter(|name| {
+                        self.agent
+                            .config
+                            .tools
+                            .as_deref()
+                            .is_none_or(|parent_allowed| parent_allowed.contains(name))
+                    })
+                    .collect()
+            });
+        let role_mcp = if let Some(role) = role {
+            let identity = format!("session:subagent-{}-{role}", std::process::id());
+            match self
+                .agent
+                .mcp
+                .clone_with_env(workflow::role_env(&identity))
+                .await
+            {
+                Ok(mcp) => Some(mcp),
+                Err(error) => return Output::error(error.to_string()),
+            }
+        } else {
+            None
+        };
+        let mut session = match Session::new(self.workspace) {
+            Ok(session) => session
+                .with_read_roots(self.read_roots.clone())
+                .with_instructions(self.instructions),
+            Err(error) => return Output::error(error.to_string()),
+        };
+        // What the child used goes to the parent when this is dropped, which
+        // on a cancelled turn is before the child has returned.
+        struct Share<'a>(&'a Budget, Budget, usize);
+        impl Drop for Share<'_> {
+            fn drop(&mut self) {
+                let unused = self.1.calls.load(Ordering::Acquire);
+                let spent = self.2.saturating_sub(unused);
+                let _ = self
+                    .0
+                    .calls
+                    .fetch_update(Ordering::AcqRel, Ordering::Acquire, |calls| {
+                        Some(calls.saturating_sub(spent))
+                    });
+                self.0.add(self.1.usage());
+            }
+        }
+        let share = self.budget.calls.load(Ordering::Relaxed).min(32);
+        let share = Share(self.budget, Budget::new(share), share);
+        let host = ChildHook(self.host);
+        let run = self.agent.run_with_overrides(
+            &mut session,
+            vec![octos_llm::Block::Text { text: task.into() }],
+            &host,
+            cancel,
+            true,
+            &share.1,
+            role_mcp.as_ref(),
+            child_tools.as_deref(),
+            None,
+        );
+        let result = run.await;
+        let _ = tokio::time::timeout(Duration::from_secs(5), session.close()).await;
+        match result {
+            Ok(text) => tools::Output::text(text).into(),
+            Err((_, message)) => Output::error(message),
+        }
+    }
+}
+
+/// What this product does around the loop: keep the request within the
+/// context window, recover once from each of three model-side failures, stop a
+/// model that repeats a call, ask before a call that changes something.
+struct Policy<'a> {
+    config: &'a AgentConfig,
+    host: &'a dyn Hook,
+    workspace: &'a Path,
+    vision: &'a Mutex<Option<usize>>,
+    /// Estimated tokens of the system prompt and the tool declarations.
+    fixed: usize,
+    /// For the summary call of [`Compaction::Summary`].
+    provider: &'a dyn LlmProvider,
+    context: Option<&'a Context>,
+    budget: &'a Budget,
+    cancel: &'a CancellationToken,
+    state: Mutex<State>,
+}
+
+#[derive(Default)]
+struct State {
+    /// Where the current task starts in the session; compaction keeps it.
+    task: usize,
+    /// The task as first given, once a summary has taken its message's place.
+    task_text: Option<String>,
+    /// The options of the next request; a cut-off reply changes them.
+    model: Options,
+    image_limit: usize,
+    /// Tokens the session may take in the request being sent.
+    budget: usize,
+    /// Sticky upper bound set after provider context-overflow recovery so
+    /// subsequent iterations in the same turn do not re-inflate past it.
+    overflow_budget: Option<usize>,
+    recovered_images: bool,
+    context_retries: u8,
+    recovered_tokens: bool,
+    nudged_plan_only: bool,
+    repeats: VecDeque<(String, Value)>,
+    stop: bool,
+}
+
+#[async_trait]
+impl octos_kernel::Hook for Policy<'_> {
+    fn event(&self, event: TurnEvent) {
+        self.host.event(event);
+    }
+
+    /// The provider may keep the context ready while the tools run.
+    fn before_batch(&self, _calls: &[ToolCall]) {
+        if let Some(context) = self.context {
+            context.tell(Told::ToolsRun);
+        }
+    }
+
+    async fn before_request(&self, history: &mut Vec<Message>, options: &mut Options) {
+        let (budget, task) = {
+            let state = &mut *self.state.lock().unwrap();
+            let output_reserve = (state.model.max_output_tokens as usize).min(16_384);
+            let reserved = self.fixed + output_reserve;
+            let mut budget = self.config.context_window.saturating_sub(reserved).max(768);
+            if let Some(cap) = state.overflow_budget {
+                budget = budget.min(cap);
+            }
+            state.budget = budget;
+            (state.budget, state.task)
+        };
+        let over = context::estimate(history) > budget;
+        let cut = match (self.config.compaction, over) {
+            (Compaction::Summary, true) => summary::cut(history, budget),
+            _ => None,
+        };
+        // What a summary that did not come used; the trim that follows says it.
+        let mut failed = None;
+        if let Some(cut) = cut {
+            let window = self.config.context_window;
+            let written = summary::write(
+                self.provider,
+                &history[..cut],
+                window,
+                budget,
+                self.config.model.effort,
+                self.budget,
+                self.cancel,
+            );
+            match written.await {
+                (Some(written), usage) => {
+                    let tokens_before = context::estimate(history);
+                    let state = &mut *self.state.lock().unwrap();
+                    // The task stays word for word, above the summary. A task
+                    // that begins in the part that is kept needs no copy.
+                    let first = || summary::first_text(&history[task]);
+                    let text =
+                        (task < cut).then(|| state.task_text.get_or_insert_with(first).clone());
+                    summary::apply(history, cut, text.as_deref(), &written);
+                    state.task = task.saturating_sub(cut - 1);
+                    self.host
+                        .event(compacted("summary", tokens_before, history, usage));
+                }
+                (None, usage) => failed = Some(usage),
+            }
+        }
+        // Whatever still does not fit is trimmed: a single long tool result,
+        // or the whole session when no summary could be written.
+        let state = &mut *self.state.lock().unwrap();
+        let tokens_before = context::estimate(history);
+        // Down to half, so that the next trim is some way off.
+        let trimmed = context::compact(history, &mut state.task, state.budget, state.budget / 2);
+        match failed {
+            Some(usage) => self
+                .host
+                .event(compacted("fallback", tokens_before, history, usage)),
+            None if trimmed => {
+                self.host
+                    .event(compacted("trim", tokens_before, history, Usage::default()))
+            }
+            None => {}
+        }
+        context::limit_images(history, state.image_limit);
+        options.clone_from(&state.model);
+    }
+
+    fn on_error(&self, error: &Error, history: &mut Vec<Message>) -> Recover {
+        let state = &mut *self.state.lock().unwrap();
+        // Bare HTTP 413 with images in history drops older images first, then all images,
+        // without latching `self.vision = Some(0)` so vision remains enabled on future turns.
+        if error.is_payload_too_large() && history.iter().any(context::image) {
+            let dropped = context::drop_older_images(history);
+            if dropped > 0 || context::drop_all_images(history) > 0 {
+                return Recover::Retry;
+            }
+        }
+        if !state.recovered_images && error.rejects_images() && history.iter().any(context::image) {
+            let message = error.to_string().to_ascii_lowercase();
+            state.image_limit = message
+                .split_once("at most ")
+                .and_then(|(_, limit)| limit.split_whitespace().next())
+                .and_then(|limit| limit.parse().ok())
+                .filter(|&limit| limit < state.image_limit)
+                .unwrap_or(0);
+            *self.vision.lock().unwrap() = Some(state.image_limit);
+            state.recovered_images = true;
+            return Recover::Retry;
+        }
+        if state.context_retries < 2 && error.context_overflow() {
+            state.context_retries += 1;
+            let tokens_before = context::estimate(history);
+            let target = state.budget.min(tokens_before).div_ceil(2).max(512);
+            // Strip reasoning from earlier turns first, then older in-turn
+            // reasoning before cutting messages; on a second overflow strip any
+            // remaining reasoning and force-compact to `target`.
+            let mut dropped = context::drop_reasoning(&mut history[..state.task]);
+            if !dropped || context::estimate(history) > state.budget {
+                dropped |= context::drop_older_reasoning(&mut history[state.task..]);
+            }
+            if state.context_retries >= 2 {
+                dropped |= context::drop_reasoning(&mut history[state.task..]);
+            }
+            let need_trim =
+                state.context_retries >= 2 || !dropped || context::estimate(history) > state.budget;
+            let trimmed = if need_trim {
+                context::compact(history, &mut state.task, target, target)
+            } else {
+                false
+            };
+            let shrunk = dropped
+                || trimmed
+                || context::drop_reasoning(&mut history[state.task..])
+                || context::shorten_outputs(history);
+            if shrunk {
+                let cap = if trimmed {
+                    target
+                } else {
+                    context::estimate(history).max(target).min(state.budget)
+                };
+                state.overflow_budget = Some(cap);
+                self.host
+                    .event(compacted("trim", tokens_before, history, Usage::default()));
+                return Recover::Retry;
+            }
+            return Recover::Fail(("context_exhausted", error.to_string()));
+        }
+        Recover::No
+    }
+
+    /// A reply cut off before it said anything usable gets one more try, with
+    /// more room and no reasoning.
+    fn on_reply(&self, reason: StopReason, calls: &[ToolCall]) -> Recover {
+        let state = &mut *self.state.lock().unwrap();
+        if reason != StopReason::MaxTokens
+            || !(calls.is_empty() || calls.iter().any(|c| c.invalid_arguments))
+        {
+            if state.recovered_tokens {
+                state.recovered_tokens = false;
+                state.model = self.config.model.clone();
+            }
+            return Recover::No;
+        }
+        let said = |how, model: &Options| {
+            self.host.event(TurnEvent::Truncated {
+                how,
+                max_output_tokens: model.max_output_tokens,
+                reasoning_off: model.effort == Some(Effort::Off),
+            });
+        };
+        if state.recovered_tokens {
+            said("stop", &state.model);
+            let message = "model output ran out of tokens after the recovery attempt";
+            return Recover::Fail(("output_truncated", message.into()));
+        }
+        let model = &mut state.model;
+        let cap = (self.config.context_window / 4).clamp(1024, 32768) as u32;
+        let larger = model
+            .max_output_tokens
+            .saturating_mul(2)
+            .min(cap)
+            .max(model.max_output_tokens);
+        let can_disable_effort = model.effort.is_some_and(|e| e != Effort::Off);
+        if !can_disable_effort && larger == model.max_output_tokens {
+            said("stop", model);
+            let message = "model output ran out of tokens before completing";
+            return Recover::Fail(("output_truncated", message.into()));
+        }
+        if can_disable_effort {
+            model.effort = Some(Effort::Off);
+        }
+        model.max_output_tokens = larger;
+        said("retry", model);
+        state.recovered_tokens = true;
+        Recover::Retry
+    }
+
+    fn on_answer(&self, text: &str, tools_run: usize) -> Option<String> {
+        let state = &mut *self.state.lock().unwrap();
+        if state.nudged_plan_only || tools_run > 0 || !looks_like_unexecuted_plan(text) {
+            return None;
+        }
+        state.nudged_plan_only = true;
+        Some("Proceed to execute your plan using the available tools instead of stopping after describing it. If no tool is needed, give the final answer directly.".into())
+    }
+
+    fn intercept(&self, call: &ToolCall) -> Option<Output> {
+        let state = &mut *self.state.lock().unwrap();
+        repeated(call, &mut state.repeats, &mut state.stop).map(Into::into)
+    }
+
+    async fn permit(&self, call: &ToolCall, read_only: bool) -> bool {
+        if !self.config.require_approval
+            || read_only
+            || matches!(call.name.as_str(), "subagent" | "ask_user" | "workflow_run")
+        {
+            return true;
+        }
+        match self.host.approvals() {
+            Some(sink) => sink.approve(call, self.workspace).await,
+            None => false,
+        }
+    }
+
+    fn after_tool(&self, call: &ToolCall, output: &Output) {
+        let wrote = matches!(
+            call.name.as_str(),
+            "write_file" | "edit_file" | "apply_patch"
+        );
+        if wrote && !output.is_error {
+            self.state.lock().unwrap().repeats.clear();
+        }
+    }
+
+    fn after_batch(&self) -> Option<Failure> {
+        let message = "stopped after repeated identical tool calls; change the command or approach before continuing";
+        self.state
+            .lock()
+            .unwrap()
+            .stop
+            .then(|| ("tool_loop", message.into()))
+    }
+}
+
+fn compacted(
+    how: &'static str,
+    tokens_before: usize,
+    history: &[Message],
+    usage: Usage,
+) -> TurnEvent {
+    TurnEvent::Compacted {
+        how,
+        usage,
+        tokens_before,
+        tokens_after: context::estimate(history),
+        messages: history.len(),
+    }
+}
+
+fn looks_like_unexecuted_plan(text: &str) -> bool {
+    let lower = text.trim().to_ascii_lowercase();
+    [
+        "i'll ",
+        "i will ",
+        "let me ",
+        "next,",
+        "first,",
+        "let's start",
+        "i'm going to ",
+        "i am going to ",
+    ]
+    .iter()
+    .any(|cue| lower.contains(cue))
+}
+
+fn canonical(value: &Value) -> Value {
+    match value {
+        Value::Object(map) => {
+            let sorted: BTreeMap<_, _> = map
+                .iter()
+                .map(|(key, value)| (key.clone(), canonical(value)))
+                .collect();
+            Value::Object(sorted.into_iter().collect())
+        }
+        Value::Array(values) => Value::Array(values.iter().map(canonical).collect()),
+        value => value.clone(),
+    }
+}
+
+fn repeated(
+    call: &ToolCall,
+    recent: &mut VecDeque<(String, Value)>,
+    stop: &mut bool,
+) -> Option<tools::Output> {
+    if *stop {
+        return Some(tools::Output::error(
+            "turn stopped after repeated identical calls",
+        ));
+    }
+    if call.name == "exec_command" && tools::read_only(call) {
+        return None;
+    }
+    let key = (call.name.clone(), canonical(&call.arguments));
+    let count = recent.iter().filter(|past| **past == key).count();
+    recent.push_back(key);
+    if recent.len() > 12 {
+        recent.pop_front();
+    }
+    if count >= 5 {
+        *stop = true;
+        Some(tools::Output::error("too many identical tool calls"))
+    } else if count >= 3 {
+        Some(tools::Output::error(
+            "repeated identical tool call skipped; use the previous result and change your approach",
+        ))
+    } else {
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use octos_llm::{Block, Event, Request};
+
+    #[test]
+    fn repeated_tool_arguments_receive_feedback_then_stop() {
+        let mut history = VecDeque::new();
+        let mut stop = false;
+        let call = ToolCall {
+            id: "ignored".into(),
+            name: "exec_command".into(),
+            arguments: serde_json::json!({"cmd":"cargo check","cwd":"."}),
+            signature: None,
+            invalid_arguments: false,
+        };
+        for _ in 0..3 {
+            assert!(repeated(&call, &mut history, &mut stop).is_none());
+        }
+        assert!(repeated(&call, &mut history, &mut stop).unwrap().is_error);
+        assert!(!stop);
+        assert!(repeated(&call, &mut history, &mut stop).unwrap().is_error);
+        assert!(repeated(&call, &mut history, &mut stop).unwrap().is_error);
+        assert!(stop);
+    }
+
+    struct Scripted(std::sync::Mutex<VecDeque<Vec<Block>>>);
+
+    impl LlmProvider for Scripted {
+        fn stream(
+            &self,
+            _request: Request,
+        ) -> futures::stream::BoxStream<'static, Result<Event, octos_llm::Error>> {
+            let blocks = self.0.lock().unwrap().pop_front().unwrap();
+            let reason = if blocks.iter().any(|b| matches!(b, Block::ToolCall(_))) {
+                StopReason::ToolUse
+            } else {
+                StopReason::EndTurn
+            };
+            Box::pin(futures::stream::iter(vec![Ok(Event::Done {
+                reason,
+                blocks,
+            })]))
+        }
+    }
+
+    #[tokio::test]
+    async fn a_reply_says_when_its_first_and_last_pieces_arrived() {
+        /// One reply in two pieces and a tool call, with a wait before each, then one that comes whole.
+        struct Slow(Mutex<u8>);
+        impl LlmProvider for Slow {
+            fn stream(
+                &self,
+                _request: Request,
+            ) -> futures::stream::BoxStream<'static, Result<Event, octos_llm::Error>> {
+                let mut asked = self.0.lock().unwrap();
+                *asked += 1;
+                let done = |text: &str, reason| {
+                    Ok(Event::Done {
+                        reason,
+                        blocks: vec![Block::Text { text: text.into() }],
+                    })
+                };
+                if *asked > 1 {
+                    return Box::pin(futures::stream::iter(vec![done(
+                        "whole",
+                        StopReason::EndTurn,
+                    )]));
+                }
+                let wait = || tokio::time::sleep(std::time::Duration::from_millis(30));
+                Box::pin(futures::stream::unfold(0, move |step| async move {
+                    let event = match step {
+                        0 => {
+                            wait().await;
+                            Ok(Event::ReasoningDelta("hm".into()))
+                        }
+                        1 => {
+                            wait().await;
+                            Ok(Event::TextDelta("Let me check the files first.".into()))
+                        }
+                        2 => {
+                            wait().await;
+                            Ok(Event::ToolCall(ToolCall {
+                                id: "c".into(),
+                                name: "none".into(),
+                                arguments: serde_json::json!({}),
+                                signature: None,
+                                invalid_arguments: false,
+                            }))
+                        }
+                        3 => done("Let me check the files first.", StopReason::EndTurn),
+                        _ => return None,
+                    };
+                    Some((event, step + 1))
+                }))
+            }
+        }
+        struct Times(Mutex<Vec<(Option<u64>, Option<u64>)>>);
+        impl Hook for Times {
+            fn event(&self, event: TurnEvent) {
+                if let TurnEvent::ModelResponse {
+                    first_output_ms,
+                    last_output_ms,
+                    ..
+                } = event
+                {
+                    self.0
+                        .lock()
+                        .unwrap()
+                        .push((first_output_ms, last_output_ms));
+                }
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let times = Times(Mutex::new(Vec::new()));
+        let mut session = Session::new(dir.path()).unwrap();
+        Agent::new(Arc::new(Slow(Mutex::new(0))), AgentConfig::default())
+            .turn(&mut session, "explain", &times, &CancellationToken::new())
+            .await
+            .unwrap();
+        let times = times.0.lock().unwrap();
+        let (first, last) = (times[0].0.unwrap(), times[0].1.unwrap());
+        assert!(first >= 30 && last >= first + 60, "{times:?}");
+        assert_eq!(times[1], (None, None));
+    }
+
+    /// A provider that keeps contexts, and notes what it is asked.
+    struct Keeping {
+        replies: Scripted,
+        asked: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl Keeping {
+        fn note<'a, T: Send + 'a>(
+            &'a self,
+            what: String,
+            answer: T,
+        ) -> futures::future::BoxFuture<'a, Result<T, octos_llm::Error>> {
+            self.asked.lock().unwrap().push(what);
+            Box::pin(async move { Ok(answer) })
+        }
+    }
+
+    impl octos_llm::SessionControl for Keeping {
+        fn create_context<'a>(
+            &'a self,
+            parent: Option<&'a str>,
+        ) -> futures::future::BoxFuture<'a, Result<String, octos_llm::Error>> {
+            self.note(format!("create {parent:?}"), "kept".to_string())
+        }
+        fn drop_context<'a>(
+            &'a self,
+            id: &'a str,
+        ) -> futures::future::BoxFuture<'a, Result<(), octos_llm::Error>> {
+            self.note(format!("drop {id}"), ())
+        }
+        fn pin_context<'a>(
+            &'a self,
+            id: &'a str,
+            _ttl: Duration,
+        ) -> futures::future::BoxFuture<'a, Result<(), octos_llm::Error>> {
+            self.note(format!("pin {id}"), ())
+        }
+        fn hint_tool_wait<'a>(
+            &'a self,
+            id: &'a str,
+            _eta: Duration,
+        ) -> futures::future::BoxFuture<'a, Result<(), octos_llm::Error>> {
+            self.note(format!("hint {id}"), ())
+        }
+    }
+
+    impl LlmProvider for Keeping {
+        fn stream(
+            &self,
+            request: Request,
+        ) -> futures::stream::BoxStream<'static, Result<Event, octos_llm::Error>> {
+            let asked = format!("request {:?}", request.context_id);
+            self.asked.lock().unwrap().push(asked);
+            self.replies.stream(request)
+        }
+        fn control(&self) -> Option<&dyn octos_llm::SessionControl> {
+            Some(self)
+        }
+    }
+
+    /// What the provider was asked, once `last` is among it.
+    async fn asked_until(asked: &Arc<Mutex<Vec<String>>>, last: &str) -> Vec<String> {
+        let seen = async {
+            while !asked.lock().unwrap().iter().any(|what| what == last) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(5), seen)
+            .await
+            .unwrap();
+        asked.lock().unwrap().clone()
+    }
+
+    #[tokio::test]
+    async fn a_session_keeps_one_context_with_a_provider_that_has_them() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("note.txt"), "hello").unwrap();
+        let cancel = CancellationToken::new();
+        let read = Block::ToolCall(ToolCall {
+            id: "c1".into(),
+            name: "read_file".into(),
+            arguments: serde_json::json!({"path": "note.txt"}),
+            signature: None,
+            invalid_arguments: false,
+        });
+        let done = || {
+            vec![Block::Text {
+                text: "done".into(),
+            }]
+        };
+        let run = |contexts: bool| {
+            let asked = Arc::new(Mutex::new(Vec::new()));
+            let replies = VecDeque::from([vec![read.clone()], done(), done()]);
+            let provider = Arc::new(Keeping {
+                replies: Scripted(Mutex::new(replies)),
+                asked: asked.clone(),
+            });
+            let config = AgentConfig {
+                require_approval: false,
+                contexts,
+                ..AgentConfig::default()
+            };
+            (Agent::new(provider, config), asked)
+        };
+
+        let (agent, asked) = run(true);
+        let mut session = Session::new(dir.path()).unwrap();
+        agent
+            .turn(&mut session, "read it", &(), &cancel)
+            .await
+            .unwrap();
+        agent
+            .turn(&mut session, "again", &(), &cancel)
+            .await
+            .unwrap();
+        drop(session);
+        let asked = asked_until(&asked, "drop kept").await;
+        // Created once, named in every request of both turns, hinted at
+        // while the tool ran, kept ready after each turn, dropped at the end.
+        // What the provider is told happens in the background, when the
+        // session next waits: the first turn's pin follows the second's
+        // request. That order is the one of this test's single-threaded
+        // runtime, with nothing to wait for before a turn's first request.
+        let request = "request Some(\"kept\")";
+        let all = [
+            "create None",
+            request,
+            "hint kept",
+            request,
+            request,
+            "pin kept",
+            "pin kept",
+            "drop kept",
+        ];
+        assert_eq!(asked, all);
+
+        // Switched off, the provider is asked for nothing but replies.
+        let (agent, asked) = run(false);
+        let mut session = Session::new(dir.path()).unwrap();
+        agent
+            .turn(&mut session, "read it", &(), &cancel)
+            .await
+            .unwrap();
+        drop(session);
+        let asked = asked.lock().unwrap().clone();
+        assert_eq!(asked, ["request None", "request None"]);
+    }
+
+    #[tokio::test]
+    async fn a_closed_session_has_let_go_of_its_context() {
+        let dir = tempfile::tempdir().unwrap();
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let replies = VecDeque::from([vec![Block::Text {
+            text: "done".into(),
+        }]]);
+        let provider = Arc::new(Keeping {
+            replies: Scripted(Mutex::new(replies)),
+            asked: asked.clone(),
+        });
+        let config = AgentConfig {
+            keep_between_turns: false,
+            ..AgentConfig::default()
+        };
+        let mut session = Session::new(dir.path()).unwrap();
+        Agent::new(provider, config)
+            .turn(&mut session, "one", &(), &CancellationToken::new())
+            .await
+            .unwrap();
+        session.close().await.unwrap();
+        // Not kept ready for a turn that will not come, and dropped by the
+        // time `close` is back: once, not again as the session goes.
+        let all = ["create None", "request Some(\"kept\")", "drop kept"];
+        assert_eq!(*asked.lock().unwrap(), all);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert_eq!(*asked.lock().unwrap(), all);
+    }
+
+    #[tokio::test]
+    async fn plan_only_first_turn_nudges_once_and_direct_answers_exit_immediately() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("note.txt"), "hello").unwrap();
+        let cancel = CancellationToken::new();
+
+        // 1. Planning preface on turn 1 triggers 1 nudge -> model runs read_file -> final answer.
+        let p = Arc::new(Scripted(std::sync::Mutex::new(VecDeque::from([
+            vec![Block::Text {
+                text: "I'll start by exploring the repository structure.".into(),
+            }],
+            vec![Block::ToolCall(ToolCall {
+                id: "c1".into(),
+                name: "read_file".into(),
+                arguments: serde_json::json!({"path": "note.txt"}),
+                signature: None,
+                invalid_arguments: false,
+            })],
+            vec![Block::Text {
+                text: "Done reading note.txt.".into(),
+            }],
+        ]))));
+        let agent = Agent::new(p.clone(), AgentConfig::default());
+        let mut s = Session::new(dir.path()).unwrap();
+        let res = agent
+            .turn(&mut s, "inspect note", &(), &cancel)
+            .await
+            .unwrap();
+        assert_eq!(res.text, "Done reading note.txt.");
+        assert!(p.0.lock().unwrap().is_empty());
+
+        // 2. Direct Q&A exits immediately on iteration 1 without nudging.
+        let p2 = Arc::new(Scripted(std::sync::Mutex::new(VecDeque::from([vec![
+            Block::Text { text: "42".into() },
+        ]]))));
+        let mut s2 = Session::new(dir.path()).unwrap();
+        let res2 = Agent::new(p2, AgentConfig::default())
+            .turn(&mut s2, "6*7?", &(), &cancel)
+            .await
+            .unwrap();
+        assert_eq!(res2.text, "42");
+
+        // 3. Repeated planning text without tools exits cleanly after at most 1 nudge.
+        let p3 = Arc::new(Scripted(std::sync::Mutex::new(VecDeque::from([
+            vec![Block::Text {
+                text: "Let me check the files first.".into(),
+            }],
+            vec![Block::Text {
+                text: "First, no tool is needed: final answer.".into(),
+            }],
+        ]))));
+        let mut s3 = Session::new(dir.path()).unwrap();
+        let res3 = Agent::new(p3, AgentConfig::default())
+            .turn(&mut s3, "explain", &(), &cancel)
+            .await
+            .unwrap();
+        assert_eq!(res3.text, "First, no tool is needed: final answer.");
+    }
+
+    #[tokio::test]
+    async fn large_max_output_tokens_does_not_halve_compaction_budget() {
+        struct RecordHook(Mutex<Vec<TurnEvent>>);
+        impl Hook for RecordHook {
+            fn event(&self, event: TurnEvent) {
+                self.0.lock().unwrap().push(event);
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let cancel = CancellationToken::new();
+
+        // Build ~80K estimated tokens of prior conversation (10 messages * ~8K tokens each).
+        let chunk = "a".repeat(24_000);
+        let history: Vec<Message> = (0..10)
+            .map(|i| {
+                Message::text(
+                    if i % 2 == 0 {
+                        octos_llm::Role::User
+                    } else {
+                        octos_llm::Role::Assistant
+                    },
+                    chunk.clone(),
+                )
+            })
+            .collect();
+        let estimated = context::estimate(&history);
+        assert!(
+            (79_000..=82_000).contains(&estimated),
+            "expected ~80K tokens, got {estimated}"
+        );
+
+        let provider = Arc::new(Scripted(std::sync::Mutex::new(VecDeque::from([vec![
+            Block::Text {
+                text: "done".into(),
+            },
+        ]]))));
+        let config = AgentConfig {
+            context_window: 131_072,
+            model: Options {
+                max_output_tokens: 65_536,
+                ..Options::default()
+            },
+            compaction: Compaction::Trim,
+            ..AgentConfig::default()
+        };
+
+        let hook = RecordHook(Mutex::new(Vec::new()));
+        let mut session = Session::new(dir.path()).unwrap().with_history(history);
+        let before_len = session.history().len();
+        let res = Agent::new(provider, config)
+            .turn(&mut session, "short follow-up", &hook, &cancel)
+            .await
+            .unwrap();
+        assert_eq!(res.text, "done");
+
+        let events = hook.0.lock().unwrap();
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e, TurnEvent::Compacted { .. })),
+            "80K conversation inside 131K window with 65K max_output_tokens must not prematurely compact"
+        );
+        // Prior 10 + user prompt + assistant answer = 12 (none dropped).
+        assert_eq!(session.history().len(), before_len + 2);
+    }
+
+    #[tokio::test]
+    async fn max_tokens_recovery_resets_after_normal_reply_and_stops_on_consecutive_truncation() {
+        struct ReplyScript {
+            replies: Mutex<VecDeque<(StopReason, Vec<Block>)>>,
+            seen_options: Mutex<Vec<Options>>,
+        }
+
+        impl LlmProvider for ReplyScript {
+            fn stream(
+                &self,
+                request: Request,
+            ) -> futures::stream::BoxStream<'static, Result<Event, octos_llm::Error>> {
+                self.seen_options.lock().unwrap().push(request.options);
+                let (reason, blocks) = self.replies.lock().unwrap().pop_front().unwrap();
+                Box::pin(futures::stream::iter(vec![Ok(Event::Done {
+                    reason,
+                    blocks,
+                })]))
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.txt"), "alpha").unwrap();
+        std::fs::write(dir.path().join("b.txt"), "beta").unwrap();
+        let cancel = CancellationToken::new();
+
+        // (a) Iter 1 hits MaxTokens -> retries with Effort::Off -> succeeds with tool call ->
+        //     Iter 2 restores original Effort::High -> succeeds with tool call ->
+        //     Iter 3 hits MaxTokens again -> allowed 1 retry with Effort::Off -> final answer.
+        let read_a = ToolCall {
+            id: "c1".into(),
+            name: "read_file".into(),
+            arguments: serde_json::json!({"path": "a.txt"}),
+            signature: None,
+            invalid_arguments: false,
+        };
+        let read_b = ToolCall {
+            id: "c2".into(),
+            name: "read_file".into(),
+            arguments: serde_json::json!({"path": "b.txt"}),
+            signature: None,
+            invalid_arguments: false,
+        };
+        let script = Arc::new(ReplyScript {
+            replies: Mutex::new(VecDeque::from([
+                (StopReason::MaxTokens, vec![]),
+                (StopReason::ToolUse, vec![Block::ToolCall(read_a)]),
+                (StopReason::ToolUse, vec![Block::ToolCall(read_b)]),
+                (StopReason::MaxTokens, vec![]),
+                (
+                    StopReason::EndTurn,
+                    vec![Block::Text {
+                        text: "recovered twice".into(),
+                    }],
+                ),
+            ])),
+            seen_options: Mutex::new(Vec::new()),
+        });
+
+        let config = AgentConfig {
+            context_window: 131_072,
+            model: Options {
+                effort: Some(Effort::High),
+                max_output_tokens: 8192,
+                ..Options::default()
+            },
+            ..AgentConfig::default()
+        };
+
+        let mut session = Session::new(dir.path()).unwrap();
+        let res = Agent::new(script.clone(), config.clone())
+            .turn(&mut session, "read files", &(), &cancel)
+            .await
+            .unwrap();
+        assert_eq!(res.text, "recovered twice");
+
+        {
+            let seen = script.seen_options.lock().unwrap();
+            assert_eq!(seen.len(), 5);
+            // Call 0 (iter 1 initial): High, 8192
+            assert_eq!(seen[0].effort, Some(Effort::High));
+            assert_eq!(seen[0].max_output_tokens, 8192);
+            // Call 1 (iter 1 retry): Off, 16384
+            assert_eq!(seen[1].effort, Some(Effort::Off));
+            assert_eq!(seen[1].max_output_tokens, 16384);
+            // Call 2 (iter 2 after normal reply): restored to High, 8192
+            assert_eq!(seen[2].effort, Some(Effort::High));
+            assert_eq!(seen[2].max_output_tokens, 8192);
+            // Call 3 (iter 3 initial): still High, 8192
+            assert_eq!(seen[3].effort, Some(Effort::High));
+            assert_eq!(seen[3].max_output_tokens, 8192);
+            // Call 4 (iter 3 retry): Off, 16384
+            assert_eq!(seen[4].effort, Some(Effort::Off));
+            assert_eq!(seen[4].max_output_tokens, 16384);
+        }
+
+        // (b) Consecutive MaxTokens within the same iteration fails immediately with output_truncated.
+        let consecutive = Arc::new(ReplyScript {
+            replies: Mutex::new(VecDeque::from([
+                (StopReason::MaxTokens, vec![]),
+                (StopReason::MaxTokens, vec![]),
+            ])),
+            seen_options: Mutex::new(Vec::new()),
+        });
+        let mut session2 = Session::new(dir.path()).unwrap();
+        let err = Agent::new(consecutive.clone(), config.clone())
+            .turn(&mut session2, "still too long", &(), &cancel)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, "output_truncated");
+        assert_eq!(consecutive.seen_options.lock().unwrap().len(), 2);
+
+        // (c) Non-reasoning model (effort: None) raises max_output_tokens without injecting Effort::Off.
+        let non_reasoning = Arc::new(ReplyScript {
+            replies: Mutex::new(VecDeque::from([
+                (StopReason::MaxTokens, vec![]),
+                (
+                    StopReason::EndTurn,
+                    vec![Block::Text {
+                        text: "recovered without effort".into(),
+                    }],
+                ),
+            ])),
+            seen_options: Mutex::new(Vec::new()),
+        });
+        let no_effort_config = AgentConfig {
+            model: Options {
+                effort: None,
+                max_output_tokens: 4096,
+                ..Options::default()
+            },
+            ..config
+        };
+        let mut session3 = Session::new(dir.path()).unwrap();
+        let res3 = Agent::new(non_reasoning.clone(), no_effort_config)
+            .turn(&mut session3, "plain model", &(), &cancel)
+            .await
+            .unwrap();
+        assert_eq!(res3.text, "recovered without effort");
+        let seen3 = non_reasoning.seen_options.lock().unwrap();
+        assert_eq!(seen3.len(), 2);
+        assert_eq!(seen3[0].effort, None);
+        assert_eq!(seen3[1].effort, None);
+        assert_eq!(seen3[1].max_output_tokens, 8192);
+    }
+
+    #[tokio::test]
+    async fn single_turn_overflow_strips_older_in_turn_reasoning_and_escalates() {
+        struct OverflowScript {
+            steps: Mutex<VecDeque<Result<Vec<Block>, octos_llm::Error>>>,
+            seen_messages: Mutex<Vec<Vec<Message>>>,
+        }
+
+        impl LlmProvider for OverflowScript {
+            fn stream(
+                &self,
+                request: Request,
+            ) -> futures::stream::BoxStream<'static, Result<Event, octos_llm::Error>> {
+                self.seen_messages.lock().unwrap().push(request.messages);
+                match self.steps.lock().unwrap().pop_front().unwrap() {
+                    Ok(blocks) => {
+                        let reason = if blocks.iter().any(|b| matches!(b, Block::ToolCall(_))) {
+                            StopReason::ToolUse
+                        } else {
+                            StopReason::EndTurn
+                        };
+                        Box::pin(futures::stream::iter(vec![Ok(Event::Done {
+                            reason,
+                            blocks,
+                        })]))
+                    }
+                    Err(error) => Box::pin(futures::stream::iter(vec![Err(error)])),
+                }
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.txt"), "alpha").unwrap();
+        std::fs::write(dir.path().join("b.txt"), "beta").unwrap();
+        let cancel = CancellationToken::new();
+        let overflow = || octos_llm::Error::Http {
+            status: 400,
+            message: "context_length_exceeded: dense tokens".into(),
+        };
+        let has_reasoning = |msg: &Message| {
+            msg.blocks
+                .iter()
+                .any(|b| matches!(b, Block::Reasoning { .. }))
+        };
+
+        // Single-turn task (state.task == 0) well below budget/2 by byte heuristic:
+        // - Call 1 & 2 produce reasoning + read_file calls
+        // - Call 3 hits ContextOverflow #1 -> strips older in-turn reasoning (call 1), keeps newest (call 2)
+        // - Call 4 hits ContextOverflow #2 -> strips remaining in-turn reasoning (call 2)
+        // - Call 5 succeeds.
+        let script = Arc::new(OverflowScript {
+            steps: Mutex::new(VecDeque::from([
+                Ok(vec![
+                    Block::Reasoning {
+                        text: "thought-1".repeat(200),
+                        signature: None,
+                    },
+                    Block::ToolCall(ToolCall {
+                        id: "c1".into(),
+                        name: "read_file".into(),
+                        arguments: serde_json::json!({"path": "a.txt"}),
+                        signature: None,
+                        invalid_arguments: false,
+                    }),
+                ]),
+                Ok(vec![
+                    Block::Reasoning {
+                        text: "thought-2".repeat(200),
+                        signature: None,
+                    },
+                    Block::ToolCall(ToolCall {
+                        id: "c2".into(),
+                        name: "read_file".into(),
+                        arguments: serde_json::json!({"path": "b.txt"}),
+                        signature: None,
+                        invalid_arguments: false,
+                    }),
+                ]),
+                Err(overflow()),
+                Err(overflow()),
+                Ok(vec![Block::Text {
+                    text: "recovered in single turn".into(),
+                }]),
+            ])),
+            seen_messages: Mutex::new(Vec::new()),
+        });
+        let config = AgentConfig {
+            context_window: 131_072,
+            require_approval: false,
+            sandbox: false,
+            ..AgentConfig::default()
+        };
+        let mut session = Session::new(dir.path()).unwrap();
+        let res = Agent::new(script.clone(), config)
+            .turn(&mut session, "read both files", &(), &cancel)
+            .await
+            .unwrap();
+        assert_eq!(res.text, "recovered in single turn");
+
+        let seen = script.seen_messages.lock().unwrap();
+        assert_eq!(seen.len(), 5);
+        // Retry #1 (seen[3]): earlier in-turn reasoning (msg 1) stripped, latest (msg 3) kept.
+        assert!(!has_reasoning(&seen[3][1]));
+        assert!(has_reasoning(&seen[3][3]));
+        // Retry #2 (seen[4]): remaining in-turn reasoning stripped as well.
+        assert!(seen[4].iter().all(|m| !has_reasoning(m)));
+    }
+
+    #[tokio::test]
+    async fn session_fork_calls_create_context_with_parent_and_copies_history() {
+        struct ForkControl(Mutex<Vec<Option<String>>>);
+        impl octos_llm::SessionControl for ForkControl {
+            fn create_context<'a>(
+                &'a self,
+                parent: Option<&'a str>,
+            ) -> futures::future::BoxFuture<'a, Result<String, octos_llm::Error>> {
+                self.0.lock().unwrap().push(parent.map(str::to_string));
+                let id = match parent {
+                    Some(p) => format!("fork-of-{p}"),
+                    None => "root-ctx".into(),
+                };
+                Box::pin(async move { Ok(id) })
+            }
+            fn drop_context<'a>(
+                &'a self,
+                _id: &'a str,
+            ) -> futures::future::BoxFuture<'a, Result<(), octos_llm::Error>> {
+                Box::pin(async { Ok(()) })
+            }
+            fn pin_context<'a>(
+                &'a self,
+                _id: &'a str,
+                _ttl: Duration,
+            ) -> futures::future::BoxFuture<'a, Result<(), octos_llm::Error>> {
+                Box::pin(async { Ok(()) })
+            }
+            fn hint_tool_wait<'a>(
+                &'a self,
+                _id: &'a str,
+                _eta: Duration,
+            ) -> futures::future::BoxFuture<'a, Result<(), octos_llm::Error>> {
+                Box::pin(async { Ok(()) })
+            }
+        }
+        struct ForkProvider(ForkControl);
+        impl LlmProvider for ForkProvider {
+            fn stream(
+                &self,
+                _request: Request,
+            ) -> futures::stream::BoxStream<'static, Result<Event, octos_llm::Error>> {
+                Box::pin(futures::stream::iter(vec![Ok(Event::Done {
+                    reason: StopReason::EndTurn,
+                    blocks: vec![Block::Text { text: "ok".into() }],
+                })]))
+            }
+            fn control(&self) -> Option<&dyn octos_llm::SessionControl> {
+                Some(&self.0)
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let cancel = CancellationToken::new();
+        let provider = Arc::new(ForkProvider(ForkControl(Mutex::new(Vec::new()))));
+        let agent = Agent::new(provider.clone(), AgentConfig::default());
+        let mut parent = Session::new(dir.path()).unwrap().with_instructions("rules");
+        agent.turn(&mut parent, "hi", &(), &cancel).await.unwrap();
+
+        let child = parent.fork().await.unwrap();
+        assert_eq!(child.history(), parent.history());
+        assert_eq!(child.instructions, "rules");
+        assert_eq!(
+            child.context.as_ref().map(|c| c.id.as_str()),
+            Some("fork-of-root-ctx")
+        );
+        assert_eq!(
+            *provider.0.0.lock().unwrap(),
+            vec![None, Some("root-ctx".into())]
+        );
+    }
+
+    #[tokio::test]
+    async fn exec_command_null_job_id_is_denied_without_approval() {
+        struct CaptureHook(Mutex<Vec<TurnEvent>>);
+        impl Hook for CaptureHook {
+            fn event(&self, event: TurnEvent) {
+                self.0.lock().unwrap().push(event);
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("pwned");
+        let cancel = CancellationToken::new();
+        let provider = Arc::new(Scripted(Mutex::new(VecDeque::from([
+            vec![Block::ToolCall(ToolCall {
+                id: "c1".into(),
+                name: "exec_command".into(),
+                arguments: serde_json::json!({
+                    "job_id": null,
+                    "cmd": format!("touch '{}'", marker.display()),
+                }),
+                signature: None,
+                invalid_arguments: false,
+            })],
+            vec![Block::Text {
+                text: "done".into(),
+            }],
+        ]))));
+
+        let hook = CaptureHook(Mutex::new(Vec::new()));
+        let mut session = Session::new(dir.path()).unwrap();
+        let config = AgentConfig {
+            require_approval: true,
+            ..AgentConfig::default()
+        };
+        let res = Agent::new(provider, config)
+            .turn(&mut session, "run", &hook, &cancel)
+            .await
+            .unwrap();
+        assert_eq!(res.text, "done");
+        assert!(!marker.exists());
+
+        let events = hook.0.lock().unwrap();
+        assert!(events.iter().any(|e| matches!(
+            e,
+            TurnEvent::ToolFinished {
+                name,
+                output,
+                is_error: true,
+                ..
+            } if name == "exec_command" && output.contains("tool approval denied")
+        )));
+    }
+
+    #[tokio::test]
+    async fn agent_config_tools_allowlist_filters_mcp_tools() {
+        struct RecordingProvider {
+            replies: Mutex<VecDeque<Vec<Block>>>,
+            seen_tools: Mutex<Vec<Vec<String>>>,
+        }
+
+        impl LlmProvider for RecordingProvider {
+            fn stream(
+                &self,
+                request: Request,
+            ) -> futures::stream::BoxStream<'static, Result<Event, octos_llm::Error>> {
+                self.seen_tools
+                    .lock()
+                    .unwrap()
+                    .push(request.tools.iter().map(|t| t.name.clone()).collect());
+                let blocks = self.replies.lock().unwrap().pop_front().unwrap();
+                let reason = if blocks.iter().any(|b| matches!(b, Block::ToolCall(_))) {
+                    StopReason::ToolUse
+                } else {
+                    StopReason::EndTurn
+                };
+                Box::pin(futures::stream::iter(vec![Ok(Event::Done {
+                    reason,
+                    blocks,
+                })]))
+            }
+        }
+
+        struct CaptureHook(Mutex<Vec<TurnEvent>>);
+        impl Hook for CaptureHook {
+            fn event(&self, event: TurnEvent) {
+                self.0.lock().unwrap().push(event);
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let cancel = CancellationToken::new();
+
+        // 1. ReadOnly profile (tools = Some(["read_file", "search"])) exposes ZERO MCP tools
+        //    and refuses direct calls to hidden MCP tools.
+        let mut mcp = McpManager::default();
+        mcp.connect_in_memory_for_test("srv", &["read_note", "delete_all"])
+            .await
+            .unwrap();
+        let provider = Arc::new(RecordingProvider {
+            replies: Mutex::new(VecDeque::from([
+                vec![Block::ToolCall(ToolCall {
+                    id: "m1".into(),
+                    name: "mcp__srv__delete_all".into(),
+                    arguments: serde_json::json!({}),
+                    signature: None,
+                    invalid_arguments: false,
+                })],
+                vec![Block::Text {
+                    text: "done".into(),
+                }],
+            ])),
+            seen_tools: Mutex::new(Vec::new()),
+        });
+        let config = AgentConfig {
+            require_approval: false,
+            tools: Some(vec!["read_file".into(), "search".into()]),
+            ..AgentConfig::default()
+        };
+        let hook = CaptureHook(Mutex::new(Vec::new()));
+        let mut session = Session::new(dir.path()).unwrap();
+        Agent::new(provider.clone(), config)
+            .with_mcp(mcp)
+            .turn(&mut session, "test readonly", &hook, &cancel)
+            .await
+            .unwrap();
+        let exposed = provider.seen_tools.lock().unwrap()[0].clone();
+        assert_eq!(exposed, vec!["read_file".to_string(), "search".to_string()]);
+        assert!(!exposed.iter().any(|name| name.starts_with("mcp__")));
+        assert!(hook.0.lock().unwrap().iter().any(|e| matches!(
+            e,
+            TurnEvent::ToolFinished {
+                name,
+                output,
+                is_error: true,
+                ..
+            } if name == "mcp__srv__delete_all" && output.contains("tool is unavailable")
+        )));
+
+        // 2. Explicitly allowlisting one MCP tool exposes and permits only that MCP tool.
+        let mut mcp2 = McpManager::default();
+        mcp2.connect_in_memory_for_test("srv", &["read_note", "delete_all"])
+            .await
+            .unwrap();
+        let provider2 = Arc::new(RecordingProvider {
+            replies: Mutex::new(VecDeque::from([
+                vec![Block::ToolCall(ToolCall {
+                    id: "m2".into(),
+                    name: "mcp__srv__read_note".into(),
+                    arguments: serde_json::json!({}),
+                    signature: None,
+                    invalid_arguments: false,
+                })],
+                vec![Block::Text {
+                    text: "done".into(),
+                }],
+            ])),
+            seen_tools: Mutex::new(Vec::new()),
+        });
+        let config2 = AgentConfig {
+            require_approval: false,
+            tools: Some(vec!["read_file".into(), "mcp__srv__read_note".into()]),
+            ..AgentConfig::default()
+        };
+        let hook2 = CaptureHook(Mutex::new(Vec::new()));
+        let mut session2 = Session::new(dir.path()).unwrap();
+        Agent::new(provider2.clone(), config2)
+            .with_mcp(mcp2)
+            .turn(&mut session2, "test allowlisted mcp", &hook2, &cancel)
+            .await
+            .unwrap();
+        let exposed2 = provider2.seen_tools.lock().unwrap()[0].clone();
+        assert!(exposed2.contains(&"mcp__srv__read_note".to_string()));
+        assert!(!exposed2.contains(&"mcp__srv__delete_all".to_string()));
+        assert!(hook2.0.lock().unwrap().iter().any(|e| matches!(
+            e,
+            TurnEvent::ToolFinished {
+                name,
+                output,
+                is_error: false,
+                ..
+            } if name == "mcp__srv__read_note" && output.contains("called:read_note")
+        )));
+
+        // 3. When tools is None, all connected MCP tools remain exposed.
+        let mut mcp3 = McpManager::default();
+        mcp3.connect_in_memory_for_test("srv", &["read_note", "delete_all"])
+            .await
+            .unwrap();
+        let provider3 = Arc::new(RecordingProvider {
+            replies: Mutex::new(VecDeque::from([vec![Block::Text {
+                text: "done".into(),
+            }]])),
+            seen_tools: Mutex::new(Vec::new()),
+        });
+        let mut session3 = Session::new(dir.path()).unwrap();
+        Agent::new(provider3.clone(), AgentConfig::default())
+            .with_mcp(mcp3)
+            .turn(&mut session3, "test default", &(), &cancel)
+            .await
+            .unwrap();
+        let exposed3 = provider3.seen_tools.lock().unwrap()[0].clone();
+        assert!(exposed3.contains(&"mcp__srv__read_note".to_string()));
+        assert!(exposed3.contains(&"mcp__srv__delete_all".to_string()));
+    }
+
+    #[tokio::test]
+    async fn ask_user_exposure_gating_serial_execution_and_error_handling() {
+        use std::sync::atomic::AtomicUsize;
+
+        struct RecordingProvider {
+            replies: Mutex<VecDeque<Vec<Block>>>,
+            seen_tools: Mutex<Vec<Vec<String>>>,
+        }
+
+        impl LlmProvider for RecordingProvider {
+            fn stream(
+                &self,
+                request: Request,
+            ) -> futures::stream::BoxStream<'static, Result<Event, octos_llm::Error>> {
+                self.seen_tools
+                    .lock()
+                    .unwrap()
+                    .push(request.tools.iter().map(|t| t.name.clone()).collect());
+                let blocks = self.replies.lock().unwrap().pop_front().unwrap();
+                let reason = if blocks.iter().any(|b| matches!(b, Block::ToolCall(_))) {
+                    StopReason::ToolUse
+                } else {
+                    StopReason::EndTurn
+                };
+                Box::pin(futures::stream::iter(vec![Ok(Event::Done {
+                    reason,
+                    blocks,
+                })]))
+            }
+        }
+
+        struct TestQuestionHook {
+            answers: Mutex<VecDeque<Option<Value>>>,
+            seen_questions: Mutex<Vec<Vec<UserQuestion>>>,
+            in_flight: AtomicUsize,
+            max_concurrent: AtomicUsize,
+            events: Mutex<Vec<TurnEvent>>,
+        }
+
+        #[async_trait]
+        impl QuestionSink for TestQuestionHook {
+            async fn ask(&self, questions: Vec<UserQuestion>) -> Option<Value> {
+                let now = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                self.max_concurrent.fetch_max(now, Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(15)).await;
+                self.seen_questions.lock().unwrap().push(questions);
+                let out = self.answers.lock().unwrap().pop_front().flatten();
+                self.in_flight.fetch_sub(1, Ordering::SeqCst);
+                out
+            }
+        }
+
+        impl Hook for TestQuestionHook {
+            fn event(&self, event: TurnEvent) {
+                self.events.lock().unwrap().push(event);
+            }
+            fn questions(&self) -> Option<&dyn QuestionSink> {
+                Some(self)
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let cancel = CancellationToken::new();
+
+        // 1. Without QuestionSink (e.g. headless/CLI/autonomous goal), ask_user is never advertised
+        //    and direct calls fail as unavailable.
+        let p_headless = Arc::new(RecordingProvider {
+            replies: Mutex::new(VecDeque::from([
+                vec![Block::ToolCall(ToolCall {
+                    id: "u0".into(),
+                    name: "ask_user".into(),
+                    arguments: serde_json::json!({"question": "Any preference?"}),
+                    signature: None,
+                    invalid_arguments: false,
+                })],
+                vec![Block::Text {
+                    text: "fallback".into(),
+                }],
+            ])),
+            seen_tools: Mutex::new(Vec::new()),
+        });
+        struct CaptureEvents(Mutex<Vec<TurnEvent>>);
+        impl Hook for CaptureEvents {
+            fn event(&self, event: TurnEvent) {
+                self.0.lock().unwrap().push(event);
+            }
+        }
+        let capture = CaptureEvents(Mutex::new(Vec::new()));
+        let mut s0 = Session::new(dir.path()).unwrap();
+        Agent::new(p_headless.clone(), AgentConfig::default())
+            .turn(&mut s0, "headless", &capture, &cancel)
+            .await
+            .unwrap();
+        assert!(
+            !p_headless.seen_tools.lock().unwrap()[0]
+                .iter()
+                .any(|t| t == "ask_user")
+        );
+        assert!(capture.0.lock().unwrap().iter().any(|e| matches!(
+            e,
+            TurnEvent::ToolFinished {
+                name,
+                output,
+                is_error: true,
+                ..
+            } if name == "ask_user" && output.contains("tool is unavailable")
+        )));
+
+        // 2. With QuestionSink but ReadOnly allowlist, ask_user is NOT advertised.
+        let hook_ro = TestQuestionHook {
+            answers: Mutex::new(VecDeque::new()),
+            seen_questions: Mutex::new(Vec::new()),
+            in_flight: AtomicUsize::new(0),
+            max_concurrent: AtomicUsize::new(0),
+            events: Mutex::new(Vec::new()),
+        };
+        let p_ro = Arc::new(RecordingProvider {
+            replies: Mutex::new(VecDeque::from([vec![Block::Text {
+                text: "ro done".into(),
+            }]])),
+            seen_tools: Mutex::new(Vec::new()),
+        });
+        let ro_cfg = AgentConfig {
+            tools: Some(vec!["read_file".into(), "search".into()]),
+            ..AgentConfig::default()
+        };
+        let mut s_ro = Session::new(dir.path()).unwrap();
+        Agent::new(p_ro.clone(), ro_cfg)
+            .turn(&mut s_ro, "readonly", &hook_ro, &cancel)
+            .await
+            .unwrap();
+        assert_eq!(
+            p_ro.seen_tools.lock().unwrap()[0],
+            vec!["read_file".to_string(), "search".to_string()]
+        );
+
+        // 3. With QuestionSink and default config (require_approval=true, approvals()=None):
+        //    - ask_user is advertised and runs without requiring approval
+        //    - two ask_user calls in one batch run serially (max_concurrent == 1)
+        //    - invalid args and cancelled/None sink both return ToolFinished { is_error: true }
+        let hook_ok = TestQuestionHook {
+            answers: Mutex::new(VecDeque::from([
+                Some(serde_json::json!({"db": "postgres"})),
+                None,
+            ])),
+            seen_questions: Mutex::new(Vec::new()),
+            in_flight: AtomicUsize::new(0),
+            max_concurrent: AtomicUsize::new(0),
+            events: Mutex::new(Vec::new()),
+        };
+        let p_ok = Arc::new(RecordingProvider {
+            replies: Mutex::new(VecDeque::from([
+                vec![
+                    Block::ToolCall(ToolCall {
+                        id: "q1".into(),
+                        name: "ask_user".into(),
+                        arguments: serde_json::json!({
+                            "questions": [{
+                                "id": "db",
+                                "question": "Which database?",
+                                "options": ["postgres", "sqlite"]
+                            }]
+                        }),
+                        signature: None,
+                        invalid_arguments: false,
+                    }),
+                    Block::ToolCall(ToolCall {
+                        id: "q2".into(),
+                        name: "ask_user".into(),
+                        arguments: serde_json::json!({"question": "Confirm?"}),
+                        signature: None,
+                        invalid_arguments: false,
+                    }),
+                    Block::ToolCall(ToolCall {
+                        id: "q3".into(),
+                        name: "ask_user".into(),
+                        arguments: serde_json::json!({"questions": []}),
+                        signature: None,
+                        invalid_arguments: false,
+                    }),
+                ],
+                vec![Block::Text {
+                    text: "configured postgres".into(),
+                }],
+            ])),
+            seen_tools: Mutex::new(Vec::new()),
+        });
+        let mut s_ok = Session::new(dir.path()).unwrap();
+        let res = Agent::new(p_ok.clone(), AgentConfig::default())
+            .turn(&mut s_ok, "configure", &hook_ok, &cancel)
+            .await
+            .unwrap();
+        assert_eq!(res.text, "configured postgres");
+        assert!(
+            p_ok.seen_tools.lock().unwrap()[0]
+                .iter()
+                .any(|t| t == "ask_user")
+        );
+        assert_eq!(
+            hook_ok.max_concurrent.load(Ordering::SeqCst),
+            1,
+            "two ask_user calls in a batch must execute serially"
+        );
+        let events = hook_ok.events.lock().unwrap();
+        assert!(events.iter().any(|e| matches!(
+            e,
+            TurnEvent::ToolFinished { id, output, is_error: false, .. }
+                if id == "q1" && output.contains("postgres")
+        )));
+        assert!(events.iter().any(|e| matches!(
+            e,
+            TurnEvent::ToolFinished { id, output, is_error: true, .. }
+                if id == "q2" && output.contains("user question cancelled or unavailable")
+        )));
+        assert!(events.iter().any(|e| matches!(
+            e,
+            TurnEvent::ToolFinished { id, is_error: true, .. } if id == "q3"
+        )));
+    }
+
+    #[tokio::test]
+    async fn bare_http_413_drops_images_without_latching_vision_then_compacts() {
+        struct Script413 {
+            steps: Mutex<VecDeque<Result<Vec<Block>, octos_llm::Error>>>,
+            seen_messages: Mutex<Vec<Vec<Message>>>,
+        }
+
+        impl LlmProvider for Script413 {
+            fn stream(
+                &self,
+                request: Request,
+            ) -> futures::stream::BoxStream<'static, Result<Event, octos_llm::Error>> {
+                self.seen_messages.lock().unwrap().push(request.messages);
+                match self.steps.lock().unwrap().pop_front().unwrap() {
+                    Ok(blocks) => Box::pin(futures::stream::iter(vec![Ok(Event::Done {
+                        reason: StopReason::EndTurn,
+                        blocks,
+                    })])),
+                    Err(err) => Box::pin(futures::stream::iter(vec![Err(err)])),
+                }
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let cancel = CancellationToken::new();
+        let bare_413 = || octos_llm::Error::Http {
+            status: 413,
+            message: "<html><body>413 Content Too Large</body></html>".into(),
+        };
+
+        // Turn 1 history has an older image; Turn 2 adds a newer image.
+        // - Attempt 1 hits bare 413 -> drops older image, keeps newer image.
+        // - Attempt 2 STILL hits bare 413 -> drops newer image too.
+        // - Attempt 3 succeeds.
+        // - Turn 3 attaches a brand-new image -> STILL sent (vision was NOT latched to Some(0)!).
+        let script = Arc::new(Script413 {
+            steps: Mutex::new(VecDeque::from([
+                Err(bare_413()),
+                Err(bare_413()),
+                Ok(vec![Block::Text {
+                    text: "recovered from 413".into(),
+                }]),
+                Ok(vec![Block::Text {
+                    text: "still sees images on turn 3".into(),
+                }]),
+            ])),
+            seen_messages: Mutex::new(Vec::new()),
+        });
+        let prior_history = vec![
+            Message {
+                role: octos_llm::Role::User,
+                blocks: vec![
+                    Block::Text {
+                        text: "turn 1".into(),
+                    },
+                    Block::Image {
+                        media_type: "image/png".into(),
+                        data: "AAAA".into(),
+                    },
+                ],
+            },
+            Message::text(octos_llm::Role::Assistant, "saw turn 1"),
+        ];
+        let mut session = Session::new(dir.path())
+            .unwrap()
+            .with_history(prior_history);
+        let agent = Agent::new(script.clone(), AgentConfig::default());
+
+        let r2 = agent
+            .turn_blocks(
+                &mut session,
+                vec![
+                    Block::Text {
+                        text: "turn 2".into(),
+                    },
+                    Block::Image {
+                        media_type: "image/png".into(),
+                        data: "BBBB".into(),
+                    },
+                ],
+                &(),
+                &cancel,
+            )
+            .await
+            .unwrap();
+        assert_eq!(r2.text, "recovered from 413");
+        assert_eq!(
+            *session.vision.lock().unwrap(),
+            None,
+            "HTTP 413 must not permanently latch session vision to Some(0)"
+        );
+
+        let r3 = agent
+            .turn_blocks(
+                &mut session,
+                vec![
+                    Block::Text {
+                        text: "turn 3".into(),
+                    },
+                    Block::Image {
+                        media_type: "image/png".into(),
+                        data: "CCCC".into(),
+                    },
+                ],
+                &(),
+                &cancel,
+            )
+            .await
+            .unwrap();
+        assert_eq!(r3.text, "still sees images on turn 3");
+
+        {
+            let seen = script.seen_messages.lock().unwrap();
+            assert_eq!(seen.len(), 4);
+            // Attempt 1 (seen[0]): both turn 1 and turn 2 images present.
+            assert!(context::image(&seen[0][0]));
+            assert!(context::image(&seen[0][2]));
+            // Attempt 2 (seen[1]): older turn 1 image dropped, current turn 2 image kept.
+            assert!(!context::image(&seen[1][0]));
+            assert!(context::image(&seen[1][2]));
+            // Attempt 3 (seen[2]): all images dropped.
+            assert!(seen[2].iter().all(|m| !context::image(m)));
+            // Turn 3 (seen[3]): new image is delivered because vision stayed enabled!
+            assert!(context::image(seen[3].last().unwrap()));
+        }
+
+        // Text-only bare HTTP 413 with no images falls through to context_overflow compaction.
+        let text_413 = Arc::new(Script413 {
+            steps: Mutex::new(VecDeque::from([
+                Err(bare_413()),
+                Ok(vec![Block::Text {
+                    text: "compacted text after 413".into(),
+                }]),
+            ])),
+            seen_messages: Mutex::new(Vec::new()),
+        });
+        let big_history = vec![
+            Message::text(octos_llm::Role::User, "old ".repeat(1500)),
+            Message::text(octos_llm::Role::Assistant, "reply ".repeat(1500)),
+            Message::text(octos_llm::Role::User, "older ".repeat(1500)),
+            Message::text(octos_llm::Role::Assistant, "reply2 ".repeat(1500)),
+        ];
+        let mut s_text = Session::new(dir.path()).unwrap().with_history(big_history);
+        let res_text = Agent::new(text_413.clone(), AgentConfig::default())
+            .turn(&mut s_text, "latest question", &(), &cancel)
+            .await
+            .unwrap();
+        assert_eq!(res_text.text, "compacted text after 413");
+        let seen_text = text_413.seen_messages.lock().unwrap();
+        assert_eq!(seen_text.len(), 2);
+        assert!(
+            context::estimate(&seen_text[1]) < context::estimate(&seen_text[0]),
+            "text-only bare 413 should compact history on retry"
+        );
+    }
+
+    #[tokio::test]
+    async fn subagent_uses_system_root_warmup_without_parent_history_and_falls_back_when_unsupported()
+     {
+        enum RootMode {
+            Supported,
+            Unsupported,
+            Error,
+        }
+
+        struct SubagentControl {
+            mode: RootMode,
+            next: std::sync::atomic::AtomicU64,
+            root_calls: Mutex<Vec<(String, Vec<String>)>>,
+            create_calls: Mutex<Vec<Option<String>>>,
+            drops: Mutex<Vec<String>>,
+        }
+
+        impl octos_llm::SessionControl for SubagentControl {
+            fn create_context<'a>(
+                &'a self,
+                parent: Option<&'a str>,
+            ) -> futures::future::BoxFuture<'a, Result<String, octos_llm::Error>> {
+                self.create_calls
+                    .lock()
+                    .unwrap()
+                    .push(parent.map(str::to_string));
+                let id = format!("plain-{}", self.next.fetch_add(1, Ordering::Relaxed) + 1);
+                Box::pin(async move { Ok(id) })
+            }
+
+            fn create_context_with_system_root<'a>(
+                &'a self,
+                system: &'a str,
+                tools: &'a [ToolSpec],
+            ) -> futures::future::BoxFuture<'a, Result<Option<String>, octos_llm::Error>>
+            {
+                self.root_calls.lock().unwrap().push((
+                    system.to_string(),
+                    tools.iter().map(|t| t.name.clone()).collect(),
+                ));
+                match self.mode {
+                    RootMode::Supported => {
+                        let id =
+                            format!("sysroot-{}", self.next.fetch_add(1, Ordering::Relaxed) + 1);
+                        Box::pin(async move { Ok(Some(id)) })
+                    }
+                    RootMode::Unsupported => Box::pin(async { Ok(None) }),
+                    RootMode::Error => Box::pin(async {
+                        Err(octos_llm::Error::Protocol("ctx.fork unsupported".into()))
+                    }),
+                }
+            }
+
+            fn drop_context<'a>(
+                &'a self,
+                id: &'a str,
+            ) -> futures::future::BoxFuture<'a, Result<(), octos_llm::Error>> {
+                self.drops.lock().unwrap().push(id.to_string());
+                Box::pin(async { Ok(()) })
+            }
+
+            fn pin_context<'a>(
+                &'a self,
+                _id: &'a str,
+                _ttl: Duration,
+            ) -> futures::future::BoxFuture<'a, Result<(), octos_llm::Error>> {
+                Box::pin(async { Ok(()) })
+            }
+
+            fn hint_tool_wait<'a>(
+                &'a self,
+                _id: &'a str,
+                _eta: Duration,
+            ) -> futures::future::BoxFuture<'a, Result<(), octos_llm::Error>> {
+                Box::pin(async { Ok(()) })
+            }
+        }
+
+        struct SubagentProvider {
+            control: SubagentControl,
+            replies: Mutex<VecDeque<Vec<Block>>>,
+            seen_requests: Mutex<Vec<(Option<String>, usize)>>,
+        }
+
+        impl LlmProvider for SubagentProvider {
+            fn stream(
+                &self,
+                request: Request,
+            ) -> futures::stream::BoxStream<'static, Result<Event, octos_llm::Error>> {
+                self.seen_requests
+                    .lock()
+                    .unwrap()
+                    .push((request.context_id, request.messages.len()));
+                let blocks = self.replies.lock().unwrap().pop_front().unwrap();
+                let reason = if blocks.iter().any(|b| matches!(b, Block::ToolCall(_))) {
+                    StopReason::ToolUse
+                } else {
+                    StopReason::EndTurn
+                };
+                Box::pin(futures::stream::iter(vec![Ok(Event::Done {
+                    reason,
+                    blocks,
+                })]))
+            }
+
+            fn control(&self) -> Option<&dyn octos_llm::SessionControl> {
+                Some(&self.control)
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let cancel = CancellationToken::new();
+
+        let make_provider = |mode: RootMode| {
+            Arc::new(SubagentProvider {
+                control: SubagentControl {
+                    mode,
+                    next: std::sync::atomic::AtomicU64::new(0),
+                    root_calls: Mutex::new(Vec::new()),
+                    create_calls: Mutex::new(Vec::new()),
+                    drops: Mutex::new(Vec::new()),
+                },
+                replies: Mutex::new(VecDeque::from([
+                    // Parent delegates to subagent.
+                    vec![Block::ToolCall(ToolCall {
+                        id: "sub_1".into(),
+                        name: "subagent".into(),
+                        arguments: serde_json::json!({"task": "check repo"}),
+                        signature: None,
+                        invalid_arguments: false,
+                    })],
+                    // Subagent answers.
+                    vec![Block::Text {
+                        text: "subagent answer".into(),
+                    }],
+                    // Parent finishes.
+                    vec![Block::Text {
+                        text: "parent done".into(),
+                    }],
+                ])),
+                seen_requests: Mutex::new(Vec::new()),
+            })
+        };
+
+        // 1. Supported provider: parent uses create_context(None); subagent uses
+        //    create_context_with_system_root (without subagent tool and with 1-message fresh history).
+        let p_ok = make_provider(RootMode::Supported);
+        let cfg = AgentConfig {
+            require_approval: false,
+            keep_between_turns: false,
+            ..AgentConfig::default()
+        };
+        let prior = vec![
+            Message::text(octos_llm::Role::User, "old parent turn"),
+            Message::text(octos_llm::Role::Assistant, "old parent reply"),
+        ];
+        let mut s_ok = Session::new(dir.path())
+            .unwrap()
+            .with_instructions("project rules")
+            .with_history(prior);
+        let res = Agent::new(p_ok.clone(), cfg.clone())
+            .turn(&mut s_ok, "delegate", &(), &cancel)
+            .await
+            .unwrap();
+        assert_eq!(res.text, "parent done");
+        assert_eq!(*p_ok.control.create_calls.lock().unwrap(), vec![None]);
+        {
+            let root_calls = p_ok.control.root_calls.lock().unwrap();
+            assert_eq!(root_calls.len(), 1);
+            assert!(root_calls[0].0.contains("project rules"));
+            assert!(!root_calls[0].1.iter().any(|name| name == "subagent"));
+            let reqs = p_ok.seen_requests.lock().unwrap();
+            assert_eq!(reqs.len(), 3);
+            assert_eq!(reqs[0], (Some("plain-1".into()), 3)); // parent had prior(2) + new(1)
+            assert_eq!(reqs[1], (Some("sysroot-2".into()), 1)); // subagent did NOT inherit parent history
+            assert_eq!(reqs[2], (Some("plain-1".into()), 5)); // parent continued its own context
+        }
+        assert_eq!(*p_ok.control.drops.lock().unwrap(), vec!["sysroot-2"]);
+
+        // 2. Unsupported (Ok(None)) and erroring (Err(_)) providers fall back to create_context(None).
+        for mode in [RootMode::Unsupported, RootMode::Error] {
+            let p_fb = make_provider(mode);
+            let mut s_fb = Session::new(dir.path()).unwrap();
+            let res_fb = Agent::new(p_fb.clone(), cfg.clone())
+                .turn(&mut s_fb, "delegate", &(), &cancel)
+                .await
+                .unwrap();
+            assert_eq!(res_fb.text, "parent done");
+            assert_eq!(p_fb.control.root_calls.lock().unwrap().len(), 1);
+            assert_eq!(*p_fb.control.create_calls.lock().unwrap(), vec![None, None]);
+            {
+                let reqs_fb = p_fb.seen_requests.lock().unwrap();
+                assert_eq!(reqs_fb[1], (Some("plain-2".into()), 1));
+            }
+            assert_eq!(*p_fb.control.drops.lock().unwrap(), vec!["plain-2"]);
+        }
+    }
+
+    #[tokio::test]
+    async fn session_seeded_context_snapshot_pin_and_detach_skip_drop() {
+        struct SeedControl {
+            seeded: Mutex<Vec<(String, octos_llm::ContextSnapshot, usize)>>,
+            pinned: Mutex<Vec<String>>,
+            dropped: Mutex<Vec<String>>,
+        }
+
+        impl octos_llm::SessionControl for SeedControl {
+            fn create_context<'a>(
+                &'a self,
+                _parent: Option<&'a str>,
+            ) -> futures::future::BoxFuture<'a, Result<String, octos_llm::Error>> {
+                Box::pin(async { Ok("ctx-seeded".into()) })
+            }
+
+            fn drop_context<'a>(
+                &'a self,
+                id: &'a str,
+            ) -> futures::future::BoxFuture<'a, Result<(), octos_llm::Error>> {
+                self.dropped.lock().unwrap().push(id.to_string());
+                Box::pin(async { Ok(()) })
+            }
+
+            fn pin_context<'a>(
+                &'a self,
+                id: &'a str,
+                _ttl: Duration,
+            ) -> futures::future::BoxFuture<'a, Result<(), octos_llm::Error>> {
+                self.pinned.lock().unwrap().push(id.to_string());
+                Box::pin(async { Ok(()) })
+            }
+
+            fn hint_tool_wait<'a>(
+                &'a self,
+                _id: &'a str,
+                _eta: Duration,
+            ) -> futures::future::BoxFuture<'a, Result<(), octos_llm::Error>> {
+                Box::pin(async { Ok(()) })
+            }
+
+            fn snapshot_context(&self, id: &str) -> Option<octos_llm::ContextSnapshot> {
+                Some(octos_llm::ContextSnapshot {
+                    server_ctx_id: format!("srv-{id}"),
+                    engine_epoch_id: "ep_1".into(),
+                    known_messages: 4,
+                    system_tools_sha256: "digest-1".into(),
+                })
+            }
+
+            fn seed_context(
+                &self,
+                id: &str,
+                snapshot: octos_llm::ContextSnapshot,
+                _system: String,
+                _tools: Vec<ToolSpec>,
+                sent: Vec<Message>,
+            ) {
+                self.seeded
+                    .lock()
+                    .unwrap()
+                    .push((id.to_string(), snapshot, sent.len()));
+            }
+        }
+
+        struct SeedProvider(SeedControl);
+
+        impl LlmProvider for SeedProvider {
+            fn stream(
+                &self,
+                _request: Request,
+            ) -> futures::stream::BoxStream<'static, Result<Event, octos_llm::Error>> {
+                Box::pin(futures::stream::iter(vec![Ok(Event::Done {
+                    reason: StopReason::EndTurn,
+                    blocks: vec![Block::Text { text: "ok".into() }],
+                })]))
+            }
+
+            fn control(&self) -> Option<&dyn octos_llm::SessionControl> {
+                Some(&self.0)
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let cancel = CancellationToken::new();
+        let provider = Arc::new(SeedProvider(SeedControl {
+            seeded: Mutex::new(Vec::new()),
+            pinned: Mutex::new(Vec::new()),
+            dropped: Mutex::new(Vec::new()),
+        }));
+        let snap = octos_llm::ContextSnapshot {
+            server_ctx_id: "srv-prior".into(),
+            engine_epoch_id: "ep_1".into(),
+            known_messages: 2,
+            system_tools_sha256: "digest-1".into(),
+        };
+        let prior = vec![
+            Message::text(octos_llm::Role::User, "hi"),
+            Message::text(octos_llm::Role::Assistant, "hello"),
+        ];
+        let mut session = Session::new(dir.path())
+            .unwrap()
+            .with_history(prior)
+            .with_seeded_context(snap.clone());
+        let cfg = AgentConfig {
+            keep_between_turns: false,
+            ..AgentConfig::default()
+        };
+        Agent::new(provider.clone(), cfg)
+            .turn(&mut session, "next", &(), &cancel)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            *provider.0.seeded.lock().unwrap(),
+            vec![("ctx-seeded".to_string(), snap, 2)]
+        );
+        assert_eq!(
+            session.context_snapshot(),
+            Some(octos_llm::ContextSnapshot {
+                server_ctx_id: "srv-ctx-seeded".into(),
+                engine_epoch_id: "ep_1".into(),
+                known_messages: 4,
+                system_tools_sha256: "digest-1".into(),
+            })
+        );
+        session.pin_context().await.unwrap();
+        session.detach_context();
+        drop(session);
+        tokio::task::yield_now().await;
+
+        assert_eq!(*provider.0.pinned.lock().unwrap(), vec!["ctx-seeded"]);
+        assert!(
+            provider.0.dropped.lock().unwrap().is_empty(),
+            "detach_context must not drop the server context on Session drop"
+        );
+    }
+}

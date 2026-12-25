@@ -1,8 +1,29 @@
-# Octos UI Protocol v1 Spec — 2026-04-24
+# Octos UI Protocol Spec — 2026-04-24
 
-Status: current shipped `octos-ui/v1alpha1` contract, audited 2026-10-07.
-The historical filename is retained for links; §14 describes canonical v2
-projection payloads within this protocol version.
+Status: Octos 3.0 ships **`octos-ui/v2`** (`schema_version = 2`) for
+the slim wire surface; the historical `octos-ui/v1alpha1` (`schema_version = 1`)
+contract (audited 2026-10-07) is preserved below for 2.x reference and
+migration. The historical filename is retained for links; §14 describes
+canonical v2 projection payloads within the legacy `octos-ui/v1alpha1` protocol.
+
+> **Octos 3.0 (`octos-ui/v2`) wire contract notice:**
+> Octos 3.0 replaces the 2.x wire surface with the slim OUP v2 surface defined
+> in [crates/octos-ui-protocol/src/lib.rs](../crates/octos-ui-protocol/src/lib.rs)
+> and [crates/octos-ui-protocol/src/types.rs](../crates/octos-ui-protocol/src/types.rs).
+> Servers advertise `UI_PROTOCOL_V2 = "octos-ui/v2"` and
+> `UI_PROTOCOL_V2_SCHEMA_VERSION = 2` in `config/capabilities/list` (both
+> top-level `protocol`/`schema_version` and nested
+> `version.{protocol, schema_version, jsonrpc}` together with
+> `capabilities_schema_version = 2` and `supported_notifications`) and in
+> `server/instance.get` (`protocol`). Legacy 2.x clients expecting
+> `octos-ui/v1alpha1` fail fast on capability negotiation with a clear protocol
+> mismatch instead of experiencing silent schema breakage.
+
+In Octos 3.0, `session/hydrate` and `session/messages_page` can return an
+attachment with the exact handle `v2-ref:` and a display filename. Its original
+path stays in local history. Clients display the unavailable name as plain
+text and exclude it from downloads, previews and resubmission. Only authorized
+`up/…` handles can be used in `turn/start`.
 
 Sprint: `coding-green`
 
@@ -15,7 +36,7 @@ For how the browser negotiates capabilities and recovers sessions, see the
 
 Protocol types:
 
-- Rust types live in [crates/octos-ui-protocol/src/ui_protocol.rs](../crates/octos-ui-protocol/src/ui_protocol.rs)
+- Octos 3.0 OUP v2 Rust types live in [crates/octos-ui-protocol/src/lib.rs](../crates/octos-ui-protocol/src/lib.rs) and [crates/octos-ui-protocol/src/types.rs](../crates/octos-ui-protocol/src/types.rs) (server dispatcher in [crates/octos-server/src/rpc.rs](../crates/octos-server/src/rpc.rs))
 
 Related planning (historical documents, not present in this repository):
 
@@ -193,9 +214,16 @@ Document edition:
   UPCR documents under `docs/` (see §4.1 Change Control), not by bumping
   this date. Purely editorial fixes keep the edition date.
 
-Protocol identifier:
+Protocol identifiers:
 
-- `octos-ui/v1alpha1`
+- `octos-ui/v2` (`schema_version = 2`, `capabilities_schema_version = 2`):
+  Octos 3.0 slim wire surface (`UI_PROTOCOL_V2` / `UI_PROTOCOL_V2_SCHEMA_VERSION`
+  in [crates/octos-ui-protocol/src/lib.rs](../crates/octos-ui-protocol/src/lib.rs)).
+  Incompatible with 2.x payloads; bumping the protocol identifier guarantees
+  legacy 2.x clients fail fast with an explicit protocol mismatch instead of
+  silently misparsing responses or events.
+- `octos-ui/v1alpha1` (`schema_version = 1`): legacy Octos 2.x wire surface
+  (deprecated `UI_PROTOCOL_V1`).
 
 Rules:
 

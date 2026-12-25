@@ -22,7 +22,7 @@ param(
     [string]$Prefix = "",
 
     [Parameter(ParameterSetName = 'Install')]
-    [string]$AuthToken = "",
+    [Alias("AdminToken")][string]$AuthToken = "",
 
     [Parameter(ParameterSetName = 'Doctor', Mandatory)]
     [switch]$Doctor,
@@ -81,7 +81,7 @@ OPTIONS
   -Version <tag>       Release version (default: latest)
   -Prefix <path>       Install prefix (default: ~\.octos\bin)
   -Port <port>         octos serve port (default: 8080)
-  -AuthToken <token>   Auth token for octos serve (default: auto-generated)
+  -AdminToken <token>  Admin token (prefer OCTOS_ADMIN_TOKEN, generated if absent)
   -Doctor              Diagnose installation and service health
   -Uninstall           Remove octos binaries, services, and PATH entry
   -Help                Show this help message
@@ -103,8 +103,8 @@ OPTIONAL TUNNEL (frpc)
 ENVIRONMENT VARIABLES
   OCTOS_VERSION      Release version override
   OCTOS_PREFIX       Install prefix override
-  OCTOS_HOME         Data directory override (default: ~\.octos)
-  OCTOS_AUTH_TOKEN   Auth token override
+  OCTOS_DATA_DIR     Data directory override (default: ~\.octos)
+  OCTOS_ADMIN_TOKEN   Auth token override
   OCTOS_DOWNLOAD_URL Local/self-hosted download directory
   FRPS_SERVER        Tunnel relay (frps) server address (no default)
 "@
@@ -117,7 +117,8 @@ $GithubRepo = "octos-org/octos"
 if (-not $Version)   { $Version = if ($env:OCTOS_VERSION) { $env:OCTOS_VERSION } else { "latest" } }
 if (-not $Prefix)    { $Prefix  = if ($env:OCTOS_PREFIX)  { $env:OCTOS_PREFIX }  else { Join-Path $HOME ".octos\bin" } }
 
-$DataDir = if ($env:OCTOS_HOME) { $env:OCTOS_HOME } else { Join-Path $HOME ".octos" }
+if (-not $AuthToken) { $AuthToken = $env:OCTOS_ADMIN_TOKEN }
+$DataDir = if ($env:OCTOS_DATA_DIR) { $env:OCTOS_DATA_DIR } elseif ($env:OCTOS_HOME) { $env:OCTOS_HOME } else { Join-Path $HOME ".octos" }
 
 # -- Tunnel defaults --------------------------------------------------
 $FrpcVersion = "0.65.0"
@@ -209,7 +210,7 @@ function Test-BundleChecksum([string]$ZipPath, [string]$SidecarPath) {
 # Validate a value against a regex pattern; exit on mismatch.
 function Validate($name, $value, $pattern) {
     if ($value -and $value -notmatch "^${pattern}$") {
-        Write-Host "    ERROR: invalid ${name}: '${value}'" -ForegroundColor Red
+        Write-Host "    ERROR: invalid ${name}" -ForegroundColor Red
         Write-Host "           Must match: ${pattern}"
         exit 1
     }
@@ -397,7 +398,7 @@ function Invoke-TunnelPrompts {
     if ($script:TokenPlaceholder) {
         Write-Host "      tunnel token: CHANGE_ME (placeholder)"
     } else {
-        Write-Host "      tunnel token: $($script:FrpsToken.Substring(0, [Math]::Min(8, $script:FrpsToken.Length)))..."
+        Write-Host "      tunnel token configured"
     }
     Write-Host "      SSH port:     $SshPort"
     Write-Host "      Local port:   $Port"
@@ -558,16 +559,16 @@ if ($Doctor) {
 
     if (Test-Path $DataDir) {
         Ok "found: $DataDir"
-        $configPath = Join-Path $DataDir "config.json"
+        $configPath = Join-Path $DataDir "octos.db"
         if (Test-Path $configPath) {
-            Ok "config.json exists"
+            Ok "octos.db exists"
         } else {
-            Warn "config.json missing"
+            Warn "octos.db missing"
             Hint "Run: octos init"
         }
     } else {
         Err "$DataDir does not exist"
-        Hint "Run: octos init --defaults"
+        Hint "Run: octos --data-dir `"$DataDir`" init"
     }
 
     # -- octos serve process ------------------------------------------
@@ -606,13 +607,13 @@ if ($Doctor) {
         }
     }
 
-    # -- Admin portal -------------------------------------------------
-    Section "Admin portal"
+    # -- Server health -------------------------------------------------
+    Section "Server health"
 
     try {
-        $resp = Invoke-WebRequest -Uri "http://localhost:${Port}/admin/" -UseBasicParsing -TimeoutSec 3 -ErrorAction Stop
+        $resp = Invoke-WebRequest -Uri "http://localhost:${Port}/healthz" -UseBasicParsing -TimeoutSec 3 -ErrorAction Stop
         if ($resp.StatusCode -eq 200) {
-            Ok "http://localhost:${Port}/admin/ responds 200"
+            Ok "http://localhost:${Port}/healthz responds 200"
         }
     } catch {
         $status = 0
@@ -622,7 +623,7 @@ if ($Doctor) {
         switch ($status) {
             401 { Warn "responds 401 (auth required)"; Hint "Pass auth token in request header" }
             403 { Warn "responds 403 (forbidden)"; Hint "Check auth configuration" }
-            404 { Err "responds 404 (admin route not found)"; Hint "Binary may be built without 'api' feature. Rebuild with: cargo build --features api" }
+            404 { Err "missing /healthz"; Hint "Check the port and the installed Octos version" }
             default { Err "connection failed (server not reachable on localhost:${Port})"; Hint "Check 'octos serve' section above" }
         }
     }
@@ -799,32 +800,32 @@ if ($Doctor) {
         # -- Remote access -------------------------------------------
         Section "Remote access"
 
-        $adminOk = $false
+        $healthOk = $false
         try {
-            $resp = Invoke-WebRequest -Uri "http://localhost:${Port}/admin/" -UseBasicParsing -TimeoutSec 3 -ErrorAction Stop
-            if ($resp.StatusCode -eq 200) { $adminOk = $true }
+            $resp = Invoke-WebRequest -Uri "http://localhost:${Port}/healthz" -UseBasicParsing -TimeoutSec 3 -ErrorAction Stop
+            if ($resp.StatusCode -eq 200) { $healthOk = $true }
         } catch {}
 
         $frpcOk = ($frpcSvc -and $frpcSvc.Status -eq "Running")
 
-        if ($adminOk -and $frpcOk) {
-            Ok "admin portal works locally and frpc tunnel is running"
+        if ($healthOk -and $frpcOk) {
+            Ok "server works locally and frpc tunnel is running"
             if ($TenantDoc) {
                 Write-Host "    Remote URL: https://$TenantDoc"
             }
-        } elseif ($adminOk -and -not $frpcOk) {
+        } elseif ($healthOk -and -not $frpcOk) {
             if (-not (Test-Path $FrpcBinDoc)) {
-                Err "admin portal works locally but frpc binary is missing"
+                Err "server works locally but frpc binary is missing"
                 Hint "Re-run: .\install.ps1 -Tunnel -TenantName <name> -FrpsToken <token>"
             } elseif (-not $frpcSvc) {
-                Err "admin portal works locally but frpc service is NOT registered"
+                Err "server works locally but frpc service is NOT registered"
                 Hint "Re-run: .\install.ps1 -Tunnel -TenantName <name> -FrpsToken <token>"
             } else {
-                Err "admin portal works locally but frpc is NOT running - remote access is down"
+                Err "server works locally but frpc is NOT running - remote access is down"
                 Hint "Start-Service frpc"
             }
-        } elseif (-not $adminOk) {
-            Err "admin portal is not responding locally - fix octos serve first (see above)"
+        } elseif (-not $healthOk) {
+            Err "server is not responding locally - fix octos serve first (see above)"
             Hint "Remote access depends on the local server working first"
         }
     }
@@ -1145,6 +1146,11 @@ try {
     $extractDir = Join-Path $installTmp "extracted"
     Expand-Archive -Path $zipPath -DestinationPath $extractDir -Force
 
+    $candidate = Get-ChildItem -Path $extractDir -Recurse -Filter "octos.exe" | Select-Object -First 1
+    if (-not $candidate -or (& $candidate.FullName --version) -notmatch '^octos 3\.') {
+        Err "This installer needs an Octos 3.x bundle. Use the matching installer for 2.x."
+    }
+
     # Install binaries
     if (-not (Test-Path $Prefix)) {
         New-Item -ItemType Directory -Path $Prefix -Force | Out-Null
@@ -1203,111 +1209,34 @@ if (-not ($userPath -split ";" | Where-Object { $_ -eq $Prefix })) {
 # -- Initialize octos workspace ----------------------------------------
 Section "Initializing octos"
 
-$env:OCTOS_HOME = $DataDir
+$env:OCTOS_DATA_DIR = $DataDir
 $octosBin = Join-Path $Prefix "octos.exe"
-
-if (-not (Test-Path $DataDir)) {
-    if ($DataDir -eq (Join-Path $HOME ".octos")) {
-        try {
-            & $octosBin init --cwd $HOME --defaults 2>&1 | Out-Null
-            Ok "workspace initialized via octos init"
-        } catch {
-            try {
-                & $octosBin init --cwd $HOME 2>&1 | Out-Null
-                Ok "workspace initialized via octos init"
-            } catch {
-                New-Item -ItemType Directory -Path $DataDir -Force | Out-Null
-                Ok "created data directory: $DataDir"
-            }
-        }
-    } else {
-        New-Item -ItemType Directory -Path $DataDir -Force | Out-Null
-        Ok "created custom data directory: $DataDir"
-    }
-} else {
-    Ok "$DataDir already exists (skipping init)"
-}
-
-# Ensure required subdirectories exist
-$subdirs = @("profiles", "memory", "sessions", "skills", "logs", "research", "history")
-foreach ($d in $subdirs) {
-    $dirPath = Join-Path $DataDir $d
-    if (-not (Test-Path $dirPath)) {
-        New-Item -ItemType Directory -Path $dirPath -Force | Out-Null
-    }
-}
-
-# Bootstrap config.json - auto-detect provider from available API keys
-$configPath = Join-Path $DataDir "config.json"
-if (-not (Test-Path $configPath)) {
-    if ($env:OPENAI_API_KEY)     { $_prov = "openai";    $_model = "gpt-4.1-mini";            $_env = "OPENAI_API_KEY" }
-    elseif ($env:ANTHROPIC_API_KEY) { $_prov = "anthropic"; $_model = "claude-sonnet-4-20250514"; $_env = "ANTHROPIC_API_KEY" }
-    elseif ($env:GEMINI_API_KEY) { $_prov = "gemini";    $_model = "gemini-2.5-flash";         $_env = "GEMINI_API_KEY" }
-    elseif ($env:DEEPSEEK_API_KEY) { $_prov = "deepseek"; $_model = "deepseek-chat";            $_env = "DEEPSEEK_API_KEY" }
-    elseif ($env:KIMI_API_KEY)   { $_prov = "moonshot";  $_model = "kimi-k2.5";                $_env = "KIMI_API_KEY" }
-    elseif ($env:DASHSCOPE_API_KEY) { $_prov = "dashscope"; $_model = "qwen3.5-plus";           $_env = "DASHSCOPE_API_KEY" }
-    else                         { $_prov = "openai";    $_model = "gpt-4.1-mini";            $_env = "OPENAI_API_KEY" }
-
-    $_mode = "local"
-    $_extraConfig = ""
-    if ($TenantName -or $Tunnel) { $_mode = "tenant" }
-    if ($Tunnel) {
-        $_extraConfig = @"
-,
-  "tunnel_domain": "$TunnelDomain",
-  "frps_server": "$FrpsServer"
-"@
-    }
-    $configJson = @"
-{
-  "provider": "$_prov",
-  "model": "$_model",
-  "api_key_env": "$_env",
-  "mode": "$_mode"$_extraConfig
-}
-"@
-    # WriteAllText avoids UTF-8 BOM that PowerShell 5.1 -Encoding UTF8 adds
-    [System.IO.File]::WriteAllText($configPath, $configJson, [System.Text.UTF8Encoding]::new($false))
-    Ok "auto-detected provider: $_prov ($_env)"
-} else {
-    # Read api_key_env from existing config so the summary hint is correct
+$storePath = Join-Path $DataDir "octos.db"
+if (-not (Test-Path -LiteralPath $storePath)) {
+    Push-Location $HOME
     try {
-        $existingCfg = Get-Content $configPath -Raw -ErrorAction SilentlyContinue | ConvertFrom-Json
-        $_env = $existingCfg.api_key_env
-    } catch {}
+        & $octosBin --data-dir $DataDir init
+        if ($LASTEXITCODE -ne 0) { Err "Could not initialize the Octos 3.0 store" }
+    } finally {
+        Pop-Location
+    }
+} else {
+    Ok "preserving existing store at $storePath"
 }
-if (-not $_env) { $_env = "OPENAI_API_KEY" }
-
-# Bootstrap other files
+if ((Test-Path (Join-Path $DataDir "config.json")) -or
+    (Test-Path (Join-Path $DataDir "profiles")) -or
+    (Test-Path (Join-Path $DataDir "users")) -or
+    (Test-Path (Join-Path $DataDir "sessions/*.jsonl"))) {
+    Hint "Preview the 2.x import with: octos --data-dir `"$DataDir`" migrate --dry-run"
+}
+New-Item -ItemType Directory -Path (Join-Path $DataDir "logs") -Force | Out-Null
 $gitignorePath = Join-Path $DataDir ".gitignore"
 if (-not (Test-Path $gitignorePath)) {
-    @"
-# Ignore task state and database files
-tasks/
-sessions/
-*.redb
-"@ | Set-Content -Path $gitignorePath -Encoding UTF8
+    @('octos.db*', 'master.key', 'backup-v2-*', 'serve-token*', 'logs/', 'uploads/', 'sessions/') |
+        Set-Content -Path $gitignorePath -Encoding UTF8
 }
-
-$agentsPath = Join-Path $DataDir "AGENTS.md"
-if (-not (Test-Path $agentsPath)) {
-    "# Agent Instructions`n`nCustomize agent behavior and guidelines here.`n" | Set-Content -Path $agentsPath -Encoding UTF8
-}
-
-$soulPath = Join-Path $DataDir "SOUL.md"
-if (-not (Test-Path $soulPath)) {
-    "# Personality`n`nDefine the agent's personality and values.`n" | Set-Content -Path $soulPath -Encoding UTF8
-}
-
-$userPath2 = Join-Path $DataDir "USER.md"
-if (-not (Test-Path $userPath2)) {
-    "# User Info`n`nAdd your information and preferences here.`n" | Set-Content -Path $userPath2 -Encoding UTF8
-}
-
-Ok "data directory: $DataDir"
 
 # -- Generate auth token ----------------------------------------------
-if (-not $AuthToken) { $AuthToken = if ($env:OCTOS_AUTH_TOKEN) { $env:OCTOS_AUTH_TOKEN } else { "" } }
 if (-not $AuthToken) {
     # Generate 32-byte hex token
     $bytes = New-Object byte[] 32
@@ -1343,8 +1272,8 @@ $settings = New-ScheduledTaskSettingsSet `
     -ExecutionTimeLimit ([TimeSpan]::Zero)
 
 # The bearer token must not be embedded in the wrapper (#2388): the
-# launcher lives in OCTOS_HOME, which keeps profile ACLs when left at its
-# default but is world-readable the moment an operator points OCTOS_HOME
+# launcher lives in OCTOS_DATA_DIR, which keeps profile ACLs when left at its
+# default but is world-readable the moment an operator points OCTOS_DATA_DIR
 # elsewhere. Keep the token in a sibling file restricted to the invoking
 # user + SYSTEM/Administrators (SIDs, not localized group names): lock
 # down the empty file FIRST, then write into it, so no world-readable
@@ -1371,10 +1300,10 @@ try {
 $wrapperPath = Join-Path $DataDir "serve-launcher.cmd"
 $wrapperContent = @"
 @echo off
-set "OCTOS_HOME=$DataDir"
 set "OCTOS_DATA_DIR=$DataDir"
-set /p OCTOS_AUTH_TOKEN=<"$DataDir\serve-token"
-if not defined OCTOS_AUTH_TOKEN (
+set "OCTOS_ADMIN_TOKEN="
+set /p OCTOS_ADMIN_TOKEN=<"$DataDir\serve-token"
+if not defined OCTOS_ADMIN_TOKEN (
     echo [octos] serve-token file missing or empty; re-run install.ps1 >> "$serveLog"
     exit /b 1
 )
@@ -1392,7 +1321,7 @@ Register-ScheduledTask `
     -Action $action `
     -Trigger $trigger `
     -Settings $settings `
-    -Description "octos serve (dashboard + gateway)" `
+    -Description "Octos 3.0 server" `
     -RunLevel Limited `
     -Force | Out-Null
 
@@ -1408,7 +1337,7 @@ Section "Verifying octos serve"
 $retries = 10
 while ($retries -gt 0) {
     try {
-        $resp = Invoke-WebRequest -Uri "http://localhost:${Port}/admin/" -UseBasicParsing -TimeoutSec 2 -ErrorAction Stop
+        $resp = Invoke-WebRequest -Uri "http://localhost:${Port}/healthz" -UseBasicParsing -TimeoutSec 2 -ErrorAction Stop
         if ($resp.StatusCode -eq 200) {
             Ok "octos serve is running on http://localhost:${Port}"
             break
@@ -1476,9 +1405,6 @@ $Domain {
     handle /api/* {
         reverse_proxy $caddyUpstream
     }
-    handle /admin* {
-        reverse_proxy $caddyUpstream
-    }
     handle /auth/* {
         reverse_proxy $caddyUpstream
     }
@@ -1505,13 +1431,9 @@ https:// {
 
     handle @sub {
         @api path /api/*
-        @admin path /admin*
         @auth path /auth/*
 
         handle @api {
-            reverse_proxy $caddyUpstream
-        }
-        handle @admin {
             reverse_proxy $caddyUpstream
         }
         handle @auth {
@@ -1583,10 +1505,10 @@ if ($Tunnel) {
         Write-Host "    Check logs: Get-Content '$FrpcLog' -Tail 20"
     }
 
-    # `/api/status` was retired in M12 Phase D-5 - probe the public `/health`
+    # `/api/status` was retired in M12 Phase D-5 - probe the public `/healthz`
     # endpoint as a daemon liveness check instead.
     try {
-        $resp = Invoke-WebRequest -Uri "http://localhost:${Port}/health" -UseBasicParsing -TimeoutSec 3 -ErrorAction Stop
+        $resp = Invoke-WebRequest -Uri "http://localhost:${Port}/healthz" -UseBasicParsing -TimeoutSec 3 -ErrorAction Stop
         Ok "octos serve is running on port ${Port}"
     } catch {
         Warn "octos serve is not responding on port ${Port} (tunnel will retry once it starts)"
@@ -1598,15 +1520,16 @@ Section "Installation complete!"
 Write-Host ""
 Write-Host "    Binary:     $octosBin"
 Write-Host "    Data dir:   $DataDir"
-Write-Host "    Config:     $configPath"
-Write-Host "    Auth token: $AuthToken"
+Write-Host "    Store:      $storePath"
+Write-Host "    Admin token file: $tokenPath (restricted ACL)"
 Write-Host "    Serve log:  $serveLog"
 Write-Host ""
 Write-Host "  Next steps:"
-Write-Host "    1. Setup LLM models:  octos init"
-Write-Host "    2. Install skills:    octos skills install --all"
+Write-Host "    1. Configure a model: octos init --provider openai --model gpt-5"
+Write-Host "    2. List extensions:   octos ext list"
 Write-Host "    3. Start chatting:    octos chat"
-Write-Host "    4. Open local dashboard: http://localhost:${Port}/admin/"
+Write-Host "    4. Server health:     http://localhost:${Port}/healthz"
+Write-Host "    Web client: https://github.com/octos-org/octoscode-web"
 Write-Host ""
 Write-Host "  Manage service:"
 Write-Host "    Status:  Get-ScheduledTask -TaskName OctosServe"
@@ -1615,7 +1538,7 @@ Write-Host "    Start:   Start-ScheduledTask -TaskName OctosServe"
 Write-Host ""
 if ($Tunnel -and $TenantName) {
     Write-Host "  Public tunnel:"
-    Write-Host "    Dashboard:   https://${TenantName}.${TunnelDomain}"
+    Write-Host "    Server:      https://${TenantName}.${TunnelDomain}"
     Write-Host "    frpc config: $FrpcConfig"
     Write-Host ""
     Write-Host "  Manage tunnel:"

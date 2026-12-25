@@ -1,0 +1,1817 @@
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+
+use futures::{StreamExt, stream::BoxStream};
+use reqwest::{
+    Client, Url,
+    header::{HeaderMap, RETRY_AFTER},
+    redirect,
+};
+use serde_json::Value;
+use tokio::{sync::mpsc, time::sleep};
+use tokio_stream::wrappers::ReceiverStream;
+
+use crate::{Error, Event, LlmProvider, Protocol, Request, wire};
+
+const MAX_RETRY_AFTER_SECS: f64 = 30.0;
+const MAX_RETRY_AFTER: Duration = Duration::from_secs(30);
+const OVERLOAD_MAX_RETRIES: usize = 7;
+const TRANSIENT_MAX_RETRIES: usize = 3;
+const OVERLOAD_MAX_BACKOFF_FACTOR: u32 = 20;
+const STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
+const MAX_SSE_LINE_BYTES: usize = 1024 * 1024;
+const MAX_SSE_EVENT_BYTES: usize = 4 * 1024 * 1024;
+
+static JITTER_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+struct AttemptError {
+    error: Error,
+    retry_after: Option<Duration>,
+    retry_vertex_auth: bool,
+}
+
+impl From<Error> for AttemptError {
+    fn from(error: Error) -> Self {
+        Self {
+            error,
+            retry_after: None,
+            retry_vertex_auth: false,
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct HttpProvider {
+    client: Client,
+    protocol: Protocol,
+    endpoint: Url,
+    model: Arc<str>,
+    api_key: Option<Arc<str>>,
+    official: bool,
+    overload_retries: usize,
+    retry_base_delay: Duration,
+    stream_idle_timeout: Duration,
+    /// The long-lived connection of `Protocol::Oasp`.
+    oasp: Option<Arc<crate::oasp::OaspProvider>>,
+    /// Async OAuth2 token cache for Vertex AI (`VertexGemini` / `VertexAnthropic`).
+    vertex_auth: Option<Arc<crate::vertex::VertexAuth>>,
+}
+
+impl HttpProvider {
+    pub fn new(
+        protocol: Protocol,
+        base_url: &str,
+        api_key: Option<String>,
+        model: impl Into<String>,
+    ) -> Result<Self, Error> {
+        Self::with(protocol, base_url, api_key, model.into(), None)
+    }
+
+    /// `set` stands in for what the process sets for every OASP task.
+    pub(crate) fn with(
+        protocol: Protocol,
+        base_url: &str,
+        api_key: Option<String>,
+        model: String,
+        set: Option<crate::oasp::Overrides>,
+    ) -> Result<Self, Error> {
+        if protocol == Protocol::Oasp {
+            let (oasp_endpoint, redaction_url) =
+                crate::oasp::parse_endpoint(base_url, api_key.clone())?;
+            let client = Client::builder()
+                .connect_timeout(Duration::from_secs(20))
+                .read_timeout(Duration::from_secs(300))
+                .redirect(redirect::Policy::none())
+                .build()
+                .map_err(http_error)?;
+            let model: Arc<str> = model.into();
+            let api_key: Option<Arc<str>> = api_key.map(Into::into);
+            // What the process sets for every OASP task is read once, here.
+            let set = set.unwrap_or_else(crate::oasp::Overrides::from_env);
+            let oasp = crate::oasp::OaspProvider::new(
+                oasp_endpoint,
+                redaction_url.clone(),
+                api_key.clone(),
+                model.clone(),
+                set,
+            );
+            return Ok(Self {
+                client,
+                protocol,
+                endpoint: redaction_url,
+                model,
+                api_key,
+                official: false,
+                overload_retries: OVERLOAD_MAX_RETRIES,
+                retry_base_delay: Duration::from_secs(1),
+                stream_idle_timeout: STREAM_IDLE_TIMEOUT,
+                oasp: Some(Arc::new(oasp)),
+                vertex_auth: None,
+            });
+        }
+        if matches!(protocol, Protocol::VertexGemini | Protocol::VertexAnthropic) {
+            let raw_sa = api_key
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    Error::Protocol(
+                        "Vertex AI requires service account JSON (VERTEX_SA_JSON or GOOGLE_APPLICATION_CREDENTIALS)".into(),
+                    )
+                })?;
+            let sa = crate::vertex::ServiceAccount::from_json(raw_sa).map_err(|err| match err {
+                Error::Protocol(msg) => Error::Protocol(format!(
+                    "Vertex AI requires service account JSON (VERTEX_SA_JSON or GOOGLE_APPLICATION_CREDENTIALS): {msg}"
+                )),
+                other => other,
+            })?;
+            return Self::from_vertex_sa(protocol, base_url, raw_sa, sa, model);
+        }
+        let mut endpoint = Url::parse(base_url).map_err(|err| Error::Protocol(err.to_string()))?;
+        if !matches!(endpoint.scheme(), "http" | "https") {
+            return Err(Error::Protocol(
+                "provider URL must use HTTP or HTTPS".into(),
+            ));
+        }
+        let official = matches!(
+            endpoint.host_str(),
+            Some("api.openai.com" | "api.anthropic.com" | "generativelanguage.googleapis.com")
+        );
+        let path = endpoint.path().trim_end_matches('/');
+        let target = match protocol {
+            Protocol::OpenAi if !path.ends_with("/chat/completions") => {
+                if path.is_empty() {
+                    "/v1/chat/completions".into()
+                } else {
+                    format!("{path}/chat/completions")
+                }
+            }
+            Protocol::OpenAiResponses if !path.ends_with("/responses") => {
+                if path.is_empty() {
+                    "/v1/responses".into()
+                } else {
+                    format!("{path}/responses")
+                }
+            }
+            Protocol::Anthropic if !path.ends_with("/messages") => {
+                if path.ends_with("/v1") {
+                    format!("{path}/messages")
+                } else {
+                    format!("{path}/v1/messages")
+                }
+            }
+            Protocol::Gemini if !path.ends_with(":streamGenerateContent") => {
+                let model = model.strip_prefix("models/").unwrap_or(&model);
+                let is_legacy_openai_suffix = (path.len() >= "/v1beta/openai".len()
+                    && path[path.len() - "/v1beta/openai".len()..]
+                        .eq_ignore_ascii_case("/v1beta/openai"))
+                    || (path.len() >= "/v1/openai".len()
+                        && path[path.len() - "/v1/openai".len()..]
+                            .eq_ignore_ascii_case("/v1/openai"));
+                let normalized = if is_legacy_openai_suffix {
+                    &path[..path.len() - "/openai".len()]
+                } else {
+                    path
+                };
+                let base = if normalized.is_empty() {
+                    "/v1beta"
+                } else {
+                    normalized
+                };
+                format!("{base}/models/{model}:streamGenerateContent")
+            }
+            _ => path.to_owned(),
+        };
+        endpoint.set_path(&target);
+        if protocol == Protocol::Gemini && !endpoint.query_pairs().any(|(k, _)| k == "alt") {
+            endpoint.query_pairs_mut().append_pair("alt", "sse");
+        }
+        let client = Client::builder()
+            .connect_timeout(Duration::from_secs(20))
+            .read_timeout(Duration::from_secs(300))
+            .redirect(redirect::Policy::none())
+            .build()
+            .map_err(http_error)?;
+        Ok(Self {
+            client,
+            protocol,
+            endpoint,
+            model: model.into(),
+            api_key: api_key.map(Into::into),
+            official,
+            overload_retries: OVERLOAD_MAX_RETRIES,
+            retry_base_delay: Duration::from_secs(1),
+            stream_idle_timeout: STREAM_IDLE_TIMEOUT,
+            oasp: None,
+            vertex_auth: None,
+        })
+    }
+
+    fn from_vertex_sa(
+        protocol: Protocol,
+        base_url: &str,
+        raw_sa: &str,
+        sa: crate::vertex::ServiceAccount,
+        model: String,
+    ) -> Result<Self, Error> {
+        let endpoint = crate::vertex::vertex_endpoint(protocol, base_url, &sa.project_id, &model)?;
+        let official = endpoint
+            .host_str()
+            .is_some_and(crate::vertex::is_vertex_host);
+        let client = Client::builder()
+            .connect_timeout(Duration::from_secs(20))
+            .read_timeout(Duration::from_secs(300))
+            .redirect(redirect::Policy::none())
+            .build()
+            .map_err(http_error)?;
+        let vertex_auth = Arc::new(crate::vertex::VertexAuth::new(client.clone(), sa));
+        Ok(Self {
+            client,
+            protocol,
+            endpoint,
+            model: model.into(),
+            api_key: Some(Arc::from(raw_sa)),
+            official,
+            overload_retries: OVERLOAD_MAX_RETRIES,
+            retry_base_delay: Duration::from_secs(1),
+            stream_idle_timeout: STREAM_IDLE_TIMEOUT,
+            oasp: None,
+            vertex_auth: Some(vertex_auth),
+        })
+    }
+
+    #[cfg(test)]
+    fn new_vertex_for_test(
+        protocol: Protocol,
+        base_url: &str,
+        raw_sa: &str,
+        model: impl Into<String>,
+    ) -> Result<Self, Error> {
+        let sa = crate::vertex::ServiceAccount::from_json_allow_custom_token_uri(raw_sa)?;
+        Self::from_vertex_sa(protocol, base_url, raw_sa, sa, model.into())
+    }
+
+    /// Override the maximum number of retries on HTTP 429/529 overload responses (default: 7).
+    pub fn with_overload_retries(mut self, retries: usize) -> Self {
+        self.overload_retries = retries;
+        self
+    }
+
+    /// Set a pre-warmed OASP root context ID for Turn 1 (takes precedence over
+    /// `OASP_SHARED_CTX_ID`). No-op for non-OASP providers or empty IDs.
+    pub fn with_oasp_shared_ctx(mut self, ctx_id: impl Into<String>) -> Self {
+        if let Some(oasp) = &self.oasp {
+            self.oasp = Some(Arc::new(oasp.with_shared_ctx(ctx_id.into())));
+        }
+        self
+    }
+
+    #[cfg(test)]
+    fn with_retry_base_delay(mut self, delay: Duration) -> Self {
+        self.retry_base_delay = delay;
+        self
+    }
+
+    #[cfg(test)]
+    fn with_stream_idle_timeout(mut self, timeout: Duration) -> Self {
+        self.stream_idle_timeout = timeout;
+        self
+    }
+
+    async fn attempt(
+        &self,
+        body: &Value,
+        tx: &mpsc::Sender<Result<Event, Error>>,
+    ) -> Result<(), AttemptError> {
+        let (vertex_token, vertex_from_cache) = if let Some(auth) = &self.vertex_auth {
+            let (token, from_cache) = auth
+                .bearer_token()
+                .await
+                .map_err(|e| self.redact_error(e))?;
+            (Some(token), from_cache)
+        } else {
+            (None, false)
+        };
+        let mut request = self.client.post(self.endpoint.clone()).json(body);
+        request = match self.protocol {
+            Protocol::OpenAi | Protocol::OpenAiResponses => {
+                if let Some(key) = &self.api_key {
+                    request.bearer_auth(key.as_ref())
+                } else {
+                    request
+                }
+            }
+            Protocol::Anthropic => {
+                request = request.header("anthropic-version", "2023-06-01");
+                if let Some(key) = &self.api_key {
+                    request.header("x-api-key", key.as_ref())
+                } else {
+                    request
+                }
+            }
+            Protocol::Gemini => {
+                if let Some(key) = &self.api_key {
+                    request.header("x-goog-api-key", key.as_ref())
+                } else {
+                    request
+                }
+            }
+            Protocol::VertexGemini | Protocol::VertexAnthropic => {
+                if let Some(token) = &vertex_token {
+                    request.bearer_auth(token)
+                } else {
+                    request
+                }
+            }
+            Protocol::Oasp => unreachable!("OASP uses WebSocket transport in run()"),
+        };
+        let mut response = request
+            .send()
+            .await
+            .map_err(|e| self.redact_error_with_token(http_error(e), vertex_token.as_deref()))?;
+        let status = response.status();
+        if !status.is_success() {
+            let mut retry_vertex_auth = false;
+            if status == reqwest::StatusCode::UNAUTHORIZED
+                && let Some(auth) = &self.vertex_auth
+            {
+                auth.invalidate().await;
+                retry_vertex_auth = vertex_from_cache;
+            }
+            let retry_after = parse_retry_after(response.headers());
+            let mut body = Vec::new();
+            while body.len() < 8192 {
+                let Some(chunk) = response.chunk().await.map_err(|e| {
+                    self.redact_error_with_token(http_error(e), vertex_token.as_deref())
+                })?
+                else {
+                    break;
+                };
+                body.extend_from_slice(&chunk[..chunk.len().min(8192 - body.len())]);
+            }
+            let message = String::from_utf8_lossy(&body);
+            return Err(AttemptError {
+                error: Error::Http {
+                    status: status.as_u16(),
+                    message: self.redact_with_token(&message, vertex_token.as_deref()),
+                },
+                retry_after,
+                retry_vertex_auth,
+            });
+        }
+
+        // How much was sent for the reply now arriving: the JSON of the
+        // request body. An attempt the server turned away is not counted.
+        let sent = serde_json::json!({"request_bytes": body.to_string().len()});
+        if tx.send(Ok(Event::Telemetry(sent))).await.is_err() {
+            return Ok(());
+        }
+        let mut bytes_stream = response.bytes_stream();
+        let mut sse = SseParser::default();
+        let mut decoder = wire::Decoder::default();
+        let mut frames = Vec::new();
+        let mut deadline = tokio::time::Instant::now() + self.stream_idle_timeout;
+        let mut done = false;
+        while !done {
+            let next = tokio::time::timeout_at(deadline, bytes_stream.next()).await;
+            let chunk = match next {
+                Err(_) => {
+                    return Err(Error::Interrupted("provider SSE stream timed out".into()).into());
+                }
+                Ok(Some(Ok(chunk))) => Some(chunk),
+                Ok(Some(Err(err))) => {
+                    return Err(self
+                        .redact_error_with_token(
+                            Error::Interrupted(err.without_url().to_string()),
+                            vertex_token.as_deref(),
+                        )
+                        .into());
+                }
+                Ok(None) => None,
+            };
+            let eof = match chunk {
+                Some(chunk) => {
+                    sse.push(&chunk, &mut frames)?;
+                    false
+                }
+                None => {
+                    sse.finish(&mut frames)?;
+                    true
+                }
+            };
+            for frame in frames.drain(..) {
+                if frame.data.trim() == "[DONE]" {
+                    done = true;
+                    break;
+                }
+                let value: Value = serde_json::from_str(&frame.data).map_err(|e| {
+                    self.redact_error_with_token(
+                        Error::Interrupted(format!("incomplete SSE data: {e}")),
+                        vertex_token.as_deref(),
+                    )
+                })?;
+                let event_type = value
+                    .get("type")
+                    .and_then(Value::as_str)
+                    .filter(|t| !t.is_empty())
+                    .or(frame.event.as_deref());
+                if event_type != Some("ping") {
+                    deadline = tokio::time::Instant::now() + self.stream_idle_timeout;
+                }
+                let stream_stop = match self.protocol {
+                    Protocol::Anthropic | Protocol::VertexAnthropic => {
+                        event_type == Some("message_stop")
+                    }
+                    Protocol::OpenAiResponses => {
+                        matches!(
+                            event_type,
+                            Some("response.completed" | "response.incomplete")
+                        )
+                    }
+                    _ => false,
+                };
+                for event in decoder
+                    .push_with_event(self.protocol, frame.event.as_deref(), &value)
+                    .map_err(|error| self.redact_error_with_token(error, vertex_token.as_deref()))?
+                {
+                    if tx.send(Ok(event)).await.is_err() {
+                        return Ok(());
+                    }
+                }
+                if stream_stop {
+                    done = true;
+                    break;
+                }
+            }
+            if eof {
+                break;
+            }
+        }
+        for event in decoder
+            .finish()
+            .map_err(|error| self.redact_error_with_token(error, vertex_token.as_deref()))?
+        {
+            if tx.send(Ok(event)).await.is_err() {
+                return Ok(());
+            }
+        }
+        Ok(())
+    }
+
+    /// Return the underlying [`crate::oasp::OaspProvider`] when this provider
+    /// speaks `Protocol::Oasp` (for L1 group orchestration or epoch inspection).
+    pub fn oasp(&self) -> Option<&Arc<crate::oasp::OaspProvider>> {
+        self.oasp.as_ref()
+    }
+
+    fn redact_with_token(&self, message: &str, token: Option<&str>) -> String {
+        let mut out = crate::redact_secrets(&self.endpoint, self.api_key.as_deref(), message);
+        if let Some(auth) = &self.vertex_auth {
+            out = auth.redact(&out);
+        }
+        if let Some(token) = token.filter(|t| !t.is_empty()) {
+            out = out.replace(token, "[redacted]");
+        }
+        out
+    }
+
+    fn redact_error(&self, error: Error) -> Error {
+        self.redact_error_with_token(error, None)
+    }
+
+    fn redact_error_with_token(&self, error: Error, token: Option<&str>) -> Error {
+        match error {
+            Error::Http { status, message } => Error::Http {
+                status,
+                message: self.redact_with_token(&message, token),
+            },
+            Error::Interrupted(message) => {
+                Error::Interrupted(self.redact_with_token(&message, token))
+            }
+            Error::Protocol(message) => Error::Protocol(self.redact_with_token(&message, token)),
+        }
+    }
+
+    async fn run(&self, request: Request, tx: &mpsc::Sender<Result<Event, Error>>) {
+        if let Some(oasp) = &self.oasp {
+            let mut n = 0usize;
+            loop {
+                let result = oasp.attempt(&request, tx).await;
+                let (error, retry_after) = match result {
+                    Ok(()) => return,
+                    Err((error, retry_after)) => (self.redact_error(error), retry_after),
+                };
+                if !error.is_retryable() || n >= max_retries_for(&error, self.overload_retries) {
+                    let _ = tx.send(Err(error)).await;
+                    return;
+                }
+                if tx.send(Ok(Event::Reset)).await.is_err() {
+                    return;
+                }
+                let delay = retry_delay(&error, n, retry_after, self.retry_base_delay);
+                tokio::select! {
+                    _ = tx.closed() => return,
+                    _ = sleep(delay) => {}
+                }
+                n += 1;
+            }
+        }
+        let mut body = wire::request(self.protocol, &self.model, &request, self.official);
+        let mut n = 0usize;
+        let mut vertex_auth_retried = false;
+        loop {
+            let mut result = self.attempt(&body, tx).await;
+            // If a cached Vertex OAuth token was revoked/expired early, `attempt`
+            // already invalidated the cache: retry once immediately with a fresh token.
+            if !vertex_auth_retried
+                && matches!(
+                    result,
+                    Err(AttemptError {
+                        retry_vertex_auth: true,
+                        ..
+                    })
+                )
+            {
+                vertex_auth_retried = true;
+                result = self.attempt(&body, tx).await;
+            }
+            let has_medium_effort =
+                body["reasoning_effort"] == "medium" || body["reasoning"]["effort"] == "medium";
+            if has_medium_effort
+                && let Err(AttemptError {
+                    error:
+                        Error::Http {
+                            status: 400 | 422,
+                            message,
+                        },
+                    ..
+                }) = &result
+                && {
+                    let lower = message.to_ascii_lowercase();
+                    (lower.contains("reasoning effort")
+                        || lower.contains("reasoning_effort")
+                        || lower.contains("reasoning.effort"))
+                        && lower.contains("xhigh")
+                        && lower.contains("medium")
+                }
+            {
+                // Some compatible endpoints only offer off, low, high and xhigh.
+                if body["reasoning_effort"] == "medium" {
+                    body["reasoning_effort"] = Value::from("high");
+                } else {
+                    body["reasoning"]["effort"] = Value::from("high");
+                }
+                result = self.attempt(&body, tx).await;
+            }
+            let AttemptError {
+                error, retry_after, ..
+            } = match result {
+                Ok(()) => return,
+                Err(attempt_err) => attempt_err,
+            };
+            if !error.is_retryable() || n >= max_retries_for(&error, self.overload_retries) {
+                let _ = tx.send(Err(error)).await;
+                return;
+            }
+            if tx.send(Ok(Event::Reset)).await.is_err() {
+                return;
+            }
+            let delay = retry_delay(&error, n, retry_after, self.retry_base_delay);
+            tokio::select! {
+                _ = tx.closed() => return,
+                _ = sleep(delay) => {}
+            }
+            n += 1;
+        }
+    }
+}
+
+impl LlmProvider for HttpProvider {
+    fn stream(&self, request: Request) -> BoxStream<'static, Result<Event, Error>> {
+        let provider = self.clone();
+        let (send, receive) = mpsc::channel(64);
+        tokio::spawn(async move {
+            tokio::select! {
+                _ = send.closed() => {}
+                _ = provider.run(request, &send) => {}
+            }
+        });
+        ReceiverStream::new(receive).boxed()
+    }
+
+    fn control(&self) -> Option<&dyn crate::SessionControl> {
+        let oasp = self.oasp.as_deref()?;
+        Some(oasp)
+    }
+}
+
+struct SseFrame {
+    event: Option<String>,
+    data: String,
+}
+
+/// Bounded WHATWG-compliant SSE frame parser over raw HTTP response chunks.
+#[derive(Default)]
+struct SseParser {
+    started: bool,
+    line_buf: Vec<u8>,
+    event_name: Option<String>,
+    data_buf: String,
+    has_data: bool,
+}
+
+impl SseParser {
+    fn push(&mut self, chunk: &[u8], out: &mut Vec<SseFrame>) -> Result<(), Error> {
+        let mut rest = chunk;
+        while !rest.is_empty() {
+            if let Some(nl) = rest.iter().position(|&b| b == b'\n') {
+                let segment = &rest[..nl];
+                let added = segment.strip_suffix(b"\r").unwrap_or(segment).len();
+                if self.line_buf.len().saturating_add(added) > MAX_SSE_LINE_BYTES {
+                    return Err(Error::Protocol(format!(
+                        "SSE line exceeded {MAX_SSE_LINE_BYTES} byte limit"
+                    )));
+                }
+                self.line_buf.extend_from_slice(segment);
+                rest = &rest[nl + 1..];
+                self.process_line(out)?;
+                self.line_buf.clear();
+            } else {
+                if self.line_buf.len().saturating_add(rest.len()) > MAX_SSE_LINE_BYTES {
+                    return Err(Error::Protocol(format!(
+                        "SSE line exceeded {MAX_SSE_LINE_BYTES} byte limit"
+                    )));
+                }
+                self.line_buf.extend_from_slice(rest);
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    fn finish(&mut self, out: &mut Vec<SseFrame>) -> Result<(), Error> {
+        if !self.line_buf.is_empty() {
+            self.process_line(out)?;
+            self.line_buf.clear();
+        }
+        self.flush_event(out);
+        Ok(())
+    }
+
+    fn process_line(&mut self, out: &mut Vec<SseFrame>) -> Result<(), Error> {
+        let raw = self.line_buf.strip_suffix(b"\r").unwrap_or(&self.line_buf);
+        let mut line = std::str::from_utf8(raw)
+            .map_err(|_| Error::Interrupted("invalid UTF-8 in SSE stream".into()))?;
+        if !self.started {
+            self.started = true;
+            line = line.strip_prefix('\u{feff}').unwrap_or(line);
+        }
+        if line.is_empty() {
+            self.flush_event(out);
+            return Ok(());
+        }
+        if line.starts_with(':') {
+            return Ok(());
+        }
+        let (field, value) = match line.split_once(':') {
+            Some((f, v)) => (f, v.strip_prefix(' ').unwrap_or(v)),
+            None => (line, ""),
+        };
+        if field == "event" {
+            self.event_name = (!value.is_empty()).then(|| value.to_owned());
+        } else if field == "data" {
+            let extra = usize::from(self.has_data) + value.len();
+            if self.data_buf.len().saturating_add(extra) > MAX_SSE_EVENT_BYTES {
+                return Err(Error::Protocol(format!(
+                    "SSE event exceeded {MAX_SSE_EVENT_BYTES} byte limit"
+                )));
+            }
+            if self.has_data {
+                self.data_buf.push('\n');
+            }
+            self.data_buf.push_str(value);
+            self.has_data = true;
+        }
+        Ok(())
+    }
+
+    fn flush_event(&mut self, out: &mut Vec<SseFrame>) {
+        let event = self.event_name.take();
+        if !self.has_data {
+            return;
+        }
+        self.has_data = false;
+        let data = std::mem::take(&mut self.data_buf);
+        if !data.trim().is_empty() {
+            out.push(SseFrame { event, data });
+        }
+    }
+}
+
+fn http_error(error: reqwest::Error) -> Error {
+    if error.is_builder() {
+        Error::Protocol(error.without_url().to_string())
+    } else {
+        Error::Interrupted(error.without_url().to_string())
+    }
+}
+
+fn is_overload(error: &Error) -> bool {
+    matches!(
+        error,
+        Error::Http {
+            status: 429 | 529,
+            ..
+        }
+    )
+}
+
+fn max_retries_for(error: &Error, overload_retries: usize) -> usize {
+    if is_overload(error) {
+        overload_retries
+    } else {
+        TRANSIENT_MAX_RETRIES
+    }
+}
+
+fn parse_retry_after(headers: &HeaderMap) -> Option<Duration> {
+    parse_retry_after_at(headers, SystemTime::now())
+}
+
+fn parse_retry_after_at(headers: &HeaderMap, now: SystemTime) -> Option<Duration> {
+    if let Some(raw) = headers.get("retry-after-ms").and_then(|v| v.to_str().ok())
+        && let Ok(ms) = raw.trim().parse::<f64>()
+        && ms.is_finite()
+        && ms >= 0.0
+    {
+        return Some(Duration::from_secs_f64(
+            (ms / 1000.0).min(MAX_RETRY_AFTER_SECS),
+        ));
+    }
+    let raw = headers.get(RETRY_AFTER)?.to_str().ok()?.trim();
+    if let Ok(secs) = raw.parse::<f64>() {
+        if !secs.is_finite() || secs < 0.0 {
+            return None;
+        }
+        return Some(Duration::from_secs_f64(secs.min(MAX_RETRY_AFTER_SECS)));
+    }
+    let target = parse_http_date_unix_secs(raw)?;
+    let now_secs = now.duration_since(UNIX_EPOCH).ok()?.as_secs();
+    let delta = target.saturating_sub(now_secs);
+    Some(Duration::from_secs(delta).min(MAX_RETRY_AFTER))
+}
+
+/// Parse an RFC 7231 IMF-fixdate (`Sun, 06 Nov 1994 08:49:37 GMT`) into Unix epoch seconds.
+fn parse_http_date_unix_secs(raw: &str) -> Option<u64> {
+    let parts: Vec<&str> = raw.split_whitespace().collect();
+    if parts.len() != 6 || !parts[0].ends_with(',') || !parts[5].eq_ignore_ascii_case("GMT") {
+        return None;
+    }
+    let day: u32 = parts[1].parse().ok()?;
+    let month: u32 = match parts[2] {
+        "Jan" => 1,
+        "Feb" => 2,
+        "Mar" => 3,
+        "Apr" => 4,
+        "May" => 5,
+        "Jun" => 6,
+        "Jul" => 7,
+        "Aug" => 8,
+        "Sep" => 9,
+        "Oct" => 10,
+        "Nov" => 11,
+        "Dec" => 12,
+        _ => return None,
+    };
+    let year: i64 = parts[3].parse().ok()?;
+    let leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
+    let max_day = match month {
+        2 => {
+            if leap {
+                29
+            } else {
+                28
+            }
+        }
+        4 | 6 | 9 | 11 => 30,
+        _ => 31,
+    };
+    if !(1970..=9999).contains(&year) || !(1..=max_day).contains(&day) {
+        return None;
+    }
+    let mut hms = parts[4].split(':');
+    let hour: u64 = hms.next()?.parse().ok()?;
+    let min: u64 = hms.next()?.parse().ok()?;
+    let sec: u64 = hms.next()?.parse().ok()?;
+    if hms.next().is_some() || hour > 23 || min > 59 || sec > 60 {
+        return None;
+    }
+    // Howard Hinnant's civil-from-days inverse (UTC days since 1970-01-01).
+    let y = year - i64::from(month <= 2);
+    let era = y.div_euclid(400);
+    let yoe = (y - era * 400) as u64;
+    let m = month as u64;
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + u64::from(day) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe as i64 - 719_468;
+    let days = u64::try_from(days).ok()?;
+    Some(days * 86_400 + hour * 3_600 + min * 60 + sec)
+}
+
+fn jitter_permille() -> u64 {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.subsec_nanos() as u64)
+        .unwrap_or(0);
+    let step = JITTER_COUNTER.fetch_add(1, Ordering::Relaxed);
+    // +0..=25% jitter (0..=250 permille) without external RNG dependencies.
+    nanos.wrapping_add(step.wrapping_mul(131)) % 251
+}
+
+fn retry_delay(
+    error: &Error,
+    attempt: usize,
+    retry_after: Option<Duration>,
+    base_delay: Duration,
+) -> Duration {
+    let factor = if is_overload(error) {
+        (1u32 << attempt.min(5)).min(OVERLOAD_MAX_BACKOFF_FACTOR)
+    } else {
+        1u32 << attempt.min(2)
+    };
+    let base = base_delay.saturating_mul(factor);
+    let jitter_ns = (base.as_nanos() * u128::from(jitter_permille())) / 1000;
+    let jittered = base + Duration::from_nanos(jitter_ns as u64);
+    jittered
+        .max(retry_after.unwrap_or(Duration::ZERO))
+        .min(MAX_RETRY_AFTER)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::AtomicUsize;
+
+    use reqwest::header::{HeaderName, HeaderValue};
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::TcpListener,
+    };
+
+    use super::*;
+    use crate::{Message, Options, Role, StopReason};
+
+    #[test]
+    fn parse_retry_after_and_max_retries_policy() {
+        let mut h = HeaderMap::new();
+        assert_eq!(parse_retry_after(&h), None);
+
+        h.insert(RETRY_AFTER, HeaderValue::from_static("5"));
+        assert_eq!(parse_retry_after(&h), Some(Duration::from_secs(5)));
+
+        h.insert(RETRY_AFTER, HeaderValue::from_static("1.5"));
+        assert_eq!(parse_retry_after(&h), Some(Duration::from_millis(1500)));
+
+        h.insert(RETRY_AFTER, HeaderValue::from_static("120"));
+        assert_eq!(parse_retry_after(&h), Some(Duration::from_secs(30)));
+
+        h.insert(RETRY_AFTER, HeaderValue::from_static("not-a-number"));
+        assert_eq!(parse_retry_after(&h), None);
+
+        h.insert(RETRY_AFTER, HeaderValue::from_static("-3"));
+        assert_eq!(parse_retry_after(&h), None);
+
+        let ms_header = HeaderName::from_static("retry-after-ms");
+        h.insert(ms_header.clone(), HeaderValue::from_static("250"));
+        assert_eq!(parse_retry_after(&h), Some(Duration::from_millis(250)));
+
+        h.insert(ms_header, HeaderValue::from_static("99999"));
+        assert_eq!(parse_retry_after(&h), Some(Duration::from_secs(30)));
+
+        // RFC 7231 IMF-fixdate Retry-After parsing (delta + clamping + past dates + invalid dates)
+        let mut date_hdr = HeaderMap::new();
+        let base = UNIX_EPOCH + Duration::from_secs(1_760_000_000); // Thu, 09 Oct 2025 08:53:20 GMT
+        date_hdr.insert(
+            RETRY_AFTER,
+            HeaderValue::from_static("Thu, 09 Oct 2025 08:53:32 GMT"),
+        );
+        assert_eq!(
+            parse_retry_after_at(&date_hdr, base),
+            Some(Duration::from_secs(12))
+        );
+        date_hdr.insert(
+            RETRY_AFTER,
+            HeaderValue::from_static("Thu, 09 Oct 2025 08:55:00 GMT"),
+        );
+        assert_eq!(
+            parse_retry_after_at(&date_hdr, base),
+            Some(Duration::from_secs(30))
+        );
+        date_hdr.insert(
+            RETRY_AFTER,
+            HeaderValue::from_static("Wed, 21 Oct 2015 07:28:00 GMT"),
+        );
+        assert_eq!(parse_retry_after_at(&date_hdr, base), Some(Duration::ZERO));
+        date_hdr.insert(
+            RETRY_AFTER,
+            HeaderValue::from_static("Sun, 31 Feb 2025 08:00:00 GMT"),
+        );
+        assert_eq!(parse_retry_after_at(&date_hdr, base), None);
+
+        // Gemini endpoint must not duplicate ?alt=sse when already present.
+        let gemini = HttpProvider::new(
+            Protocol::Gemini,
+            "https://generativelanguage.googleapis.com/v1beta/models/gemini-3-pro:streamGenerateContent?alt=sse",
+            Some("k".into()),
+            "models/gemini-3-pro",
+        )
+        .unwrap();
+        let alt_count = gemini
+            .endpoint
+            .query_pairs()
+            .filter(|(k, _)| k == "alt")
+            .count();
+        assert_eq!(alt_count, 1);
+
+        // Legacy Gemini /v1beta/openai URLs normalize cleanly to native /v1beta.
+        let legacy_gemini = HttpProvider::new(
+            Protocol::Gemini,
+            "https://generativelanguage.googleapis.com/v1beta/openai",
+            Some("k".into()),
+            "gemini-2.5-pro",
+        )
+        .unwrap();
+        assert_eq!(
+            legacy_gemini.endpoint.as_str(),
+            "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-pro:streamGenerateContent?alt=sse"
+        );
+
+        assert_eq!(
+            max_retries_for(
+                &Error::Http {
+                    status: 429,
+                    message: "rate limited".into()
+                },
+                OVERLOAD_MAX_RETRIES,
+            ),
+            7
+        );
+        assert_eq!(
+            max_retries_for(
+                &Error::Http {
+                    status: 529,
+                    message: "overloaded".into()
+                },
+                2,
+            ),
+            2
+        );
+        assert_eq!(
+            max_retries_for(
+                &Error::Http {
+                    status: 500,
+                    message: "internal".into()
+                },
+                OVERLOAD_MAX_RETRIES,
+            ),
+            3
+        );
+        assert_eq!(
+            max_retries_for(
+                &Error::Http {
+                    status: 499,
+                    message: "closed".into()
+                },
+                OVERLOAD_MAX_RETRIES,
+            ),
+            3
+        );
+        assert_eq!(
+            max_retries_for(&Error::Interrupted("eof".into()), OVERLOAD_MAX_RETRIES),
+            3
+        );
+    }
+
+    async fn spawn_mock_http_server(
+        responses: Vec<String>,
+    ) -> (String, Arc<AtomicUsize>, tokio::task::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_cl = hits.clone();
+        let server = tokio::spawn(async move {
+            for resp in responses {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                hits_cl.fetch_add(1, Ordering::SeqCst);
+                let mut buf = vec![0u8; 4096];
+                let _ = socket.read(&mut buf).await;
+                let _ = socket.write_all(resp.as_bytes()).await;
+                let _ = socket.shutdown().await;
+            }
+        });
+        (format!("http://{addr}"), hits, server)
+    }
+
+    fn sample_request() -> Request {
+        Request {
+            system: "sys".into(),
+            messages: vec![Message::text(Role::User, "hi")],
+            tools: Vec::new(),
+            options: Options {
+                max_output_tokens: 128,
+                ..Options::default()
+            },
+            context_id: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn http_provider_survives_five_consecutive_529_and_fails_fast_on_403() {
+        let overload_body = r#"{"type":"error","error":{"type":"overloaded"}}"#;
+        let overload = format!(
+            "HTTP/1.1 529 Overloaded\r\nRetry-After: 0\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            overload_body.len(),
+            overload_body
+        );
+        let sse_body = concat!(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"survived\"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: [DONE]\n\n"
+        );
+        let ok_resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            sse_body.len(),
+            sse_body
+        );
+
+        let mut responses = vec![overload.to_owned(); 5];
+        responses.push(ok_resp);
+        let (base_url, hits, server) = spawn_mock_http_server(responses).await;
+
+        let provider = HttpProvider::new(Protocol::OpenAi, &base_url, None, "test-model")
+            .unwrap()
+            .with_retry_base_delay(Duration::from_millis(1));
+        let events: Vec<_> = provider.stream(sample_request()).collect().await;
+        server.await.unwrap();
+
+        assert_eq!(hits.load(Ordering::SeqCst), 6);
+        let resets = events
+            .iter()
+            .filter(|e| matches!(e, Ok(Event::Reset)))
+            .count();
+        assert_eq!(resets, 5);
+        // Only the attempt that was answered says how much it sent.
+        let sent: Vec<_> = events
+            .iter()
+            .filter_map(|e| match e {
+                Ok(Event::Telemetry(telemetry)) => telemetry["request_bytes"].as_u64(),
+                _ => None,
+            })
+            .collect();
+        assert!(sent.len() == 1 && sent[0] > 0, "{sent:?}");
+        assert!(events.iter().any(|e| matches!(
+            e,
+            Ok(Event::Done {
+                reason: StopReason::EndTurn,
+                ..
+            })
+        )));
+
+        // Non-retryable 403 must fail immediately on the first attempt.
+        let forbidden = concat!(
+            "HTTP/1.1 403 Forbidden\r\n",
+            "Content-Length: 9\r\n",
+            "Connection: close\r\n\r\n",
+            "forbidden"
+        );
+        let (base_url_403, hits_403, server_403) =
+            spawn_mock_http_server(vec![forbidden.to_owned()]).await;
+        let provider_403 = HttpProvider::new(Protocol::OpenAi, &base_url_403, None, "test-model")
+            .unwrap()
+            .with_retry_base_delay(Duration::from_millis(1));
+        let events_403: Vec<_> = provider_403.stream(sample_request()).collect().await;
+        server_403.await.unwrap();
+
+        assert_eq!(hits_403.load(Ordering::SeqCst), 1);
+        assert!(matches!(
+            events_403.last(),
+            Some(Err(Error::Http { status: 403, .. }))
+        ));
+    }
+
+    #[tokio::test]
+    async fn with_overload_retries_fails_over_primary_fast_into_backup() {
+        let overload_body = r#"{"type":"error","error":{"type":"overloaded"}}"#;
+        let overload = format!(
+            "HTTP/1.1 529 Overloaded\r\nRetry-After: 0\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            overload_body.len(),
+            overload_body
+        );
+        let sse_body = concat!(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"from-backup\"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: [DONE]\n\n"
+        );
+        let ok_resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            sse_body.len(),
+            sse_body
+        );
+
+        // Primary returns 529 on all 3 attempts (1 initial + 2 retries), then FallbackProvider switches.
+        let (primary_url, primary_hits, primary_srv) =
+            spawn_mock_http_server(vec![overload; 3]).await;
+        let (backup_url, backup_hits, backup_srv) = spawn_mock_http_server(vec![ok_resp]).await;
+
+        let primary = HttpProvider::new(Protocol::OpenAi, &primary_url, None, "primary-model")
+            .unwrap()
+            .with_overload_retries(2)
+            .with_retry_base_delay(Duration::from_millis(1));
+        let backup = HttpProvider::new(Protocol::OpenAi, &backup_url, None, "backup-model")
+            .unwrap()
+            .with_retry_base_delay(Duration::from_millis(1));
+
+        let fallback = crate::FallbackProvider::new(
+            crate::NamedProvider::new("primary", Arc::new(primary)),
+            vec![crate::NamedProvider::new("backup", Arc::new(backup))],
+        );
+
+        let events: Vec<_> = fallback.stream(sample_request()).collect().await;
+        primary_srv.await.unwrap();
+        backup_srv.await.unwrap();
+
+        assert_eq!(primary_hits.load(Ordering::SeqCst), 3);
+        assert_eq!(backup_hits.load(Ordering::SeqCst), 1);
+        assert!(events.iter().any(|e| matches!(
+            e,
+            Ok(Event::TextDelta(text)) if text == "from-backup"
+        )));
+    }
+
+    #[tokio::test]
+    async fn sse_ignores_empty_data_keepalive_and_comments_and_flushes_eof() {
+        let sse_body = concat!(
+            "\u{feff}: keepalive comment\r\n\r\n",
+            "data:\r\n\r\n",
+            "data:    \n\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"hello\"}}]}\r\n\r\n",
+            "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}"
+        );
+        let ok_resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            sse_body.len(),
+            sse_body
+        );
+        let (base_url, hits, server) = spawn_mock_http_server(vec![ok_resp]).await;
+        let provider = HttpProvider::new(Protocol::OpenAi, &base_url, None, "test-model").unwrap();
+        let events: Vec<_> = provider.stream(sample_request()).collect().await;
+        server.await.unwrap();
+
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        assert!(events.iter().all(Result::is_ok), "{events:?}");
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, Ok(Event::TextDelta(t)) if t == "hello"))
+        );
+        assert!(events.iter().any(|e| matches!(
+            e,
+            Ok(Event::Done {
+                reason: StopReason::EndTurn,
+                ..
+            })
+        )));
+    }
+
+    #[tokio::test]
+    async fn sse_rejects_oversized_line_without_oom() {
+        let oversized = format!("data: {}", "a".repeat(MAX_SSE_LINE_BYTES + 128));
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            oversized.len(),
+            oversized
+        );
+        let (base_url, hits, server) = spawn_mock_http_server(vec![resp]).await;
+        let provider = HttpProvider::new(Protocol::OpenAi, &base_url, None, "test-model").unwrap();
+        let events: Vec<_> = provider.stream(sample_request()).collect().await;
+        server.await.unwrap();
+
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        assert!(
+            matches!(
+                events.last(),
+                Some(Err(Error::Protocol(msg))) if msg.contains("byte limit")
+            ),
+            "{events:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn sse_semantic_idle_timeout_ignores_keepalives_and_anthropic_pings() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                return;
+            };
+            let mut buf = vec![0u8; 4096];
+            let _ = socket.read(&mut buf).await;
+            let header = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n";
+            if socket.write_all(header.as_bytes()).await.is_err() {
+                return;
+            }
+            for frame in [
+                ": keepalive\n\n",
+                "data:\n\n",
+                "event: ping\ndata: {\"type\":\"ping\"}\n\n",
+            ]
+            .into_iter()
+            .cycle()
+            .take(40)
+            {
+                let chunk = format!("{:x}\r\n{}\r\n", frame.len(), frame);
+                if socket.write_all(chunk.as_bytes()).await.is_err() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        });
+
+        let provider =
+            HttpProvider::new(Protocol::Anthropic, &format!("http://{addr}"), None, "test")
+                .unwrap()
+                .with_stream_idle_timeout(Duration::from_millis(90));
+        let body = wire::request(provider.protocol, &provider.model, &sample_request(), false);
+        let (tx, _rx) = mpsc::channel(16);
+        let err = tokio::time::timeout(Duration::from_secs(2), provider.attempt(&body, &tx))
+            .await
+            .expect("semantic idle timeout must fire promptly")
+            .expect_err("keepalive-only stream must time out");
+        assert!(
+            matches!(err.error, Error::Interrupted(ref msg) if msg.contains("timed out")),
+            "{:?}",
+            err.error
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn mid_stream_error_redacts_url_query_and_api_key() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                return;
+            };
+            let mut buf = vec![0u8; 4096];
+            let _ = socket.read(&mut buf).await;
+            // Claim Content-Length: 500, send only partial body, then close socket.
+            let resp = concat!(
+                "HTTP/1.1 200 OK\r\n",
+                "Content-Type: text/event-stream\r\n",
+                "Content-Length: 500\r\n",
+                "Connection: close\r\n\r\n",
+                "data: {\"choices\":[{\"delta\":{\"content\":\"part\"}}]}\n\n"
+            );
+            let _ = socket.write_all(resp.as_bytes()).await;
+            let _ = socket.shutdown().await;
+        });
+
+        let url = format!("http://{addr}/v1?api_key=url-query-secret-xyz");
+        let provider = HttpProvider::new(
+            Protocol::OpenAi,
+            &url,
+            Some("sk-header-secret-xyz".into()),
+            "test-model",
+        )
+        .unwrap();
+        let body = wire::request(provider.protocol, &provider.model, &sample_request(), false);
+        let (tx, _rx) = mpsc::channel(16);
+        let err = provider
+            .attempt(&body, &tx)
+            .await
+            .expect_err("truncated body must error mid-stream");
+        server.await.unwrap();
+
+        let msg = err.error.to_string();
+        assert!(!msg.contains("url-query-secret-xyz"), "leaked query: {msg}");
+        assert!(!msg.contains("sk-header-secret-xyz"), "leaked key: {msg}");
+    }
+
+    #[test]
+    fn openai_responses_endpoint_normalization_and_official_flag() {
+        for (input, expected, official) in [
+            (
+                "https://api.openai.com",
+                "https://api.openai.com/v1/responses",
+                true,
+            ),
+            (
+                "https://api.openai.com/",
+                "https://api.openai.com/v1/responses",
+                true,
+            ),
+            (
+                "https://api.openai.com/v1",
+                "https://api.openai.com/v1/responses",
+                true,
+            ),
+            (
+                "https://api.openai.com/v1/",
+                "https://api.openai.com/v1/responses",
+                true,
+            ),
+            (
+                "https://api.openai.com/v1/responses",
+                "https://api.openai.com/v1/responses",
+                true,
+            ),
+            (
+                "https://proxy.example.com/custom/v1",
+                "https://proxy.example.com/custom/v1/responses",
+                false,
+            ),
+            (
+                "https://proxy.example.com/custom/responses",
+                "https://proxy.example.com/custom/responses",
+                false,
+            ),
+        ] {
+            let p = HttpProvider::new(
+                Protocol::OpenAiResponses,
+                input,
+                Some("sk-k".into()),
+                "gpt-5",
+            )
+            .unwrap();
+            assert_eq!(p.endpoint.as_str(), expected, "input={input}");
+            assert_eq!(p.official, official, "input={input}");
+        }
+    }
+
+    #[tokio::test]
+    async fn openai_responses_end_to_end_sse_and_reasoning_effort_retry() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let captured = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let captured_cl = captured.clone();
+
+        let err_body = r#"{"error":{"message":"invalid reasoning.effort medium; supported: off, low, high, xhigh"}}"#;
+        let bad_effort = format!(
+            "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            err_body.len(),
+            err_body
+        );
+        let sse_body = concat!(
+            "event: response.created\n",
+            "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_1\",\"status\":\"in_progress\"}}\n\n",
+            "event: response.reasoning_summary_text.delta\n",
+            "data: {\"type\":\"response.reasoning_summary_text.delta\",\"item_id\":\"rs_1\",\"delta\":\"Thinking...\"}\n\n",
+            "event: response.output_text.delta\n",
+            "data: {\"item_id\":\"msg_1\",\"delta\":\"Checking file.\"}\n\n",
+            "event: response.output_item.added\n",
+            "data: {\"type\":\"response.output_item.added\",\"item\":{\"id\":\"fc_1\",\"call_id\":\"call_42\",\"type\":\"function_call\",\"name\":\"read_file\",\"arguments\":\"\"}}\n\n",
+            "event: response.function_call_arguments.delta\n",
+            "data: {\"type\":\"response.function_call_arguments.delta\",\"item_id\":\"fc_1\",\"delta\":\"{\\\"path\\\":\\\"README.md\\\"}\"}\n\n",
+            "event: response.completed\n",
+            "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\",\"status\":\"completed\",\"usage\":{\"input_tokens\":100,\"input_tokens_details\":{\"cached_tokens\":40},\"output_tokens\":25}}}\n\n",
+        );
+        let ok_resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            sse_body.len(),
+            sse_body
+        );
+
+        let server = tokio::spawn(async move {
+            for resp in [bad_effort, ok_resp] {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = vec![0u8; 8192];
+                let n = socket.read(&mut buf).await.unwrap_or(0);
+                captured_cl
+                    .lock()
+                    .unwrap()
+                    .push(String::from_utf8_lossy(&buf[..n]).into_owned());
+                let _ = socket.write_all(resp.as_bytes()).await;
+                let _ = socket.shutdown().await;
+            }
+        });
+
+        let mut req = sample_request();
+        req.options.effort = Some(crate::Effort::Medium);
+        req.tools = vec![crate::ToolSpec {
+            name: "read_file".into(),
+            description: "read a file".into(),
+            parameters: serde_json::json!({"type": "object"}),
+        }];
+
+        let provider = HttpProvider::new(
+            Protocol::OpenAiResponses,
+            &format!("http://{addr}"),
+            Some("sk-resp-token".into()),
+            "gpt-5",
+        )
+        .unwrap()
+        .with_retry_base_delay(Duration::from_millis(1));
+        let events: Vec<_> = provider.stream(req).collect().await;
+        server.await.unwrap();
+
+        let requests = captured.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert!(
+            requests[0].starts_with("POST /v1/responses HTTP/1.1\r\n"),
+            "{}",
+            requests[0]
+        );
+        assert!(
+            requests[0]
+                .to_ascii_lowercase()
+                .contains("authorization: bearer sk-resp-token"),
+            "{}",
+            requests[0]
+        );
+        assert!(requests[0].contains("\"strict\":false"), "{}", requests[0]);
+        assert!(
+            requests[0].contains("\"effort\":\"medium\""),
+            "{}",
+            requests[0]
+        );
+        assert!(
+            requests[1].contains("\"effort\":\"high\""),
+            "{}",
+            requests[1]
+        );
+
+        assert!(events.iter().all(Result::is_ok), "{events:?}");
+        assert!(events.iter().any(|e| matches!(
+            e,
+            Ok(Event::ReasoningDelta(r)) if r == "Thinking..."
+        )));
+        assert!(events.iter().any(|e| matches!(
+            e,
+            Ok(Event::TextDelta(t)) if t == "Checking file."
+        )));
+        assert!(events.iter().any(|e| matches!(
+            e,
+            Ok(Event::Usage(u)) if u.input_tokens == 60 && u.cache_read_tokens == 40 && u.output_tokens == 25
+        )));
+        assert!(events.iter().any(|e| matches!(
+            e,
+            Ok(Event::ToolCall(c)) if c.id == "call_42" && c.name == "read_file" && c.arguments["path"] == "README.md" && !c.invalid_arguments
+        )));
+        assert!(events.iter().any(|e| matches!(
+            e,
+            Ok(Event::Done {
+                reason: StopReason::ToolUse,
+                ..
+            })
+        )));
+    }
+
+    async fn read_full_http_request(socket: &mut tokio::net::TcpStream) -> String {
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 4096];
+        loop {
+            let n = socket.read(&mut tmp).await.unwrap_or(0);
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&tmp[..n]);
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                let header_end = pos + 4;
+                let headers = String::from_utf8_lossy(&buf[..header_end]);
+                let content_len = headers
+                    .lines()
+                    .find_map(|line| {
+                        let (k, v) = line.split_once(':')?;
+                        k.eq_ignore_ascii_case("content-length")
+                            .then(|| v.trim().parse::<usize>().ok())
+                            .flatten()
+                    })
+                    .unwrap_or(0);
+                if buf.len() >= header_end + content_len {
+                    break;
+                }
+            }
+        }
+        String::from_utf8_lossy(&buf).into_owned()
+    }
+
+    async fn spawn_mock_oauth_server(token: &'static str) -> (String, tokio::task::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                return;
+            };
+            let _ = read_full_http_request(&mut socket).await;
+            let body =
+                format!(r#"{{"access_token":"{token}","expires_in":3600,"token_type":"Bearer"}}"#);
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = socket.write_all(resp.as_bytes()).await;
+            let _ = socket.shutdown().await;
+        });
+        (format!("http://{addr}/token"), server)
+    }
+
+    #[tokio::test]
+    async fn vertex_gemini_and_anthropic_end_to_end_streaming_and_redaction() {
+        // Missing credential produces clear error.
+        let missing = HttpProvider::new(
+            Protocol::VertexGemini,
+            "https://aiplatform.googleapis.com",
+            None,
+            "gemini-2.5-pro",
+        )
+        .err()
+        .expect("VertexGemini without SA JSON must fail");
+        assert!(missing.to_string().contains("VERTEX_SA_JSON"), "{missing}");
+
+        // Security: production `HttpProvider::new` MUST refuse filesystem paths and
+        // attacker-controlled `token_uri` values (SSRF / arbitrary host file read prevention).
+        let dir = tempfile::tempdir().unwrap();
+        let sa_path = dir.path().join("host-sa.json");
+        let sa_official = crate::vertex::test_support::test_service_account_json(
+            "https://oauth2.googleapis.com/token",
+        );
+        std::fs::write(&sa_path, &sa_official).unwrap();
+        assert!(
+            HttpProvider::new(
+                Protocol::VertexGemini,
+                "https://aiplatform.googleapis.com",
+                Some(sa_path.to_string_lossy().into_owned()),
+                "gemini-2.5-pro",
+            )
+            .is_err(),
+            "HttpProvider::new must never read local SA file paths"
+        );
+        let bad_token_uri_sa = crate::vertex::test_support::test_service_account_json(
+            "http://169.254.169.254/computeMetadata/v1/",
+        );
+        assert!(
+            HttpProvider::new(
+                Protocol::VertexGemini,
+                "https://aiplatform.googleapis.com",
+                Some(bad_token_uri_sa),
+                "gemini-2.5-pro",
+            )
+            .is_err(),
+            "HttpProvider::new must reject non-Google token_uri"
+        );
+
+        // Official flag is true on global and regional Vertex hosts.
+        let official_provider = HttpProvider::new(
+            Protocol::VertexAnthropic,
+            "https://us-east5-aiplatform.googleapis.com",
+            Some(sa_official),
+            "claude-opus-4-6",
+        )
+        .unwrap();
+        assert!(official_provider.official);
+
+        // 1. End-to-end VertexGemini mock OAuth -> Bearer token -> Vertex SSE stream.
+        let (oauth_url_g, oauth_srv_g) = spawn_mock_oauth_server("ya29.vertex-gemini-tok").await;
+        let vertex_listener_g = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let vertex_addr_g = vertex_listener_g.local_addr().unwrap();
+        let captured_g = Arc::new(std::sync::Mutex::new(String::new()));
+        let captured_g_srv = captured_g.clone();
+        let vertex_srv_g = tokio::spawn(async move {
+            let (mut socket, _) = vertex_listener_g.accept().await.unwrap();
+            let req = read_full_http_request(&mut socket).await;
+            *captured_g_srv.lock().unwrap() = req;
+            let sse = concat!(
+                "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"from vertex gemini\"}]}}]}\n\n",
+                "data: {\"candidates\":[{\"content\":{\"parts\":[]},\"finishReason\":\"STOP\"}]}\n\n"
+            );
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                sse.len(),
+                sse
+            );
+            let _ = socket.write_all(resp.as_bytes()).await;
+            let _ = socket.shutdown().await;
+        });
+
+        let sa_g = crate::vertex::test_support::test_service_account_json(&oauth_url_g);
+        let provider_g = HttpProvider::new_vertex_for_test(
+            Protocol::VertexGemini,
+            &format!("http://{vertex_addr_g}"),
+            &sa_g,
+            "models/gemini-2.5-pro",
+        )
+        .unwrap();
+        assert!(!provider_g.official);
+        let events_g: Vec<_> = provider_g.stream(sample_request()).collect().await;
+        oauth_srv_g.await.unwrap();
+        vertex_srv_g.await.unwrap();
+
+        assert!(
+            events_g
+                .iter()
+                .any(|e| matches!(e, Ok(Event::TextDelta(t)) if t == "from vertex gemini")),
+            "{events_g:?}"
+        );
+        assert!(
+            events_g.iter().any(|e| matches!(
+                e,
+                Ok(Event::Done {
+                    reason: StopReason::EndTurn,
+                    ..
+                })
+            )),
+            "{events_g:?}"
+        );
+        let req_g = captured_g.lock().unwrap().clone();
+        let (headers_g, _) = req_g.split_once("\r\n\r\n").unwrap();
+        let first_line_g = headers_g.lines().next().unwrap();
+        assert!(
+            first_line_g.starts_with(
+                "POST /v1/projects/test-gcp-project/locations/global/publishers/google/models/gemini-2.5-pro:streamGenerateContent?alt=sse "
+            ),
+            "unexpected VertexGemini request line: {first_line_g}"
+        );
+        let lower_headers_g = headers_g.to_ascii_lowercase();
+        assert!(
+            lower_headers_g.contains("authorization: bearer ya29.vertex-gemini-tok"),
+            "{headers_g}"
+        );
+        assert!(!lower_headers_g.contains("x-goog-api-key"), "{headers_g}");
+        assert!(!first_line_g.contains("key="), "{first_line_g}");
+
+        // 2. End-to-end VertexAnthropic mock OAuth -> Bearer token -> Vertex SSE stream.
+        let (oauth_url_a, oauth_srv_a) = spawn_mock_oauth_server("ya29.vertex-claude-tok").await;
+        let vertex_listener_a = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let vertex_addr_a = vertex_listener_a.local_addr().unwrap();
+        let captured_a = Arc::new(std::sync::Mutex::new(String::new()));
+        let captured_a_srv = captured_a.clone();
+        let vertex_srv_a = tokio::spawn(async move {
+            let (mut socket, _) = vertex_listener_a.accept().await.unwrap();
+            let req = read_full_http_request(&mut socket).await;
+            *captured_a_srv.lock().unwrap() = req;
+            let sse = concat!(
+                "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":5}}}\n\n",
+                "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+                "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"from vertex claude\"}}\n\n",
+                "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":4}}\n\n",
+                "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"
+            );
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                sse.len(),
+                sse
+            );
+            let _ = socket.write_all(resp.as_bytes()).await;
+            let _ = socket.shutdown().await;
+        });
+
+        let sa_a = crate::vertex::test_support::test_service_account_json(&oauth_url_a);
+        let provider_a = HttpProvider::new_vertex_for_test(
+            Protocol::VertexAnthropic,
+            &format!("http://{vertex_addr_a}/v1/locations/us-east5"),
+            &sa_a,
+            "claude-sonnet-4-5@20250929",
+        )
+        .unwrap();
+        let events_a: Vec<_> = provider_a.stream(sample_request()).collect().await;
+        oauth_srv_a.await.unwrap();
+        vertex_srv_a.await.unwrap();
+
+        assert!(
+            events_a
+                .iter()
+                .any(|e| matches!(e, Ok(Event::TextDelta(t)) if t == "from vertex claude")),
+            "{events_a:?}"
+        );
+        assert!(
+            events_a.iter().any(|e| matches!(
+                e,
+                Ok(Event::Done {
+                    reason: StopReason::EndTurn,
+                    ..
+                })
+            )),
+            "{events_a:?}"
+        );
+        let req_a = captured_a.lock().unwrap().clone();
+        let (headers_a, body_a) = req_a.split_once("\r\n\r\n").unwrap();
+        let first_line_a = headers_a.lines().next().unwrap();
+        assert!(
+            first_line_a.starts_with(
+                "POST /v1/projects/test-gcp-project/locations/us-east5/publishers/anthropic/models/claude-sonnet-4-5@20250929:streamRawPredict "
+            ),
+            "unexpected VertexAnthropic request line: {first_line_a}"
+        );
+        let lower_headers_a = headers_a.to_ascii_lowercase();
+        assert!(
+            lower_headers_a.contains("authorization: bearer ya29.vertex-claude-tok"),
+            "{headers_a}"
+        );
+        assert!(!lower_headers_a.contains("x-api-key"), "{headers_a}");
+        assert!(
+            !lower_headers_a.contains("anthropic-version"),
+            "{headers_a}"
+        );
+        let parsed_body_a: Value = serde_json::from_str(body_a).unwrap();
+        assert_eq!(parsed_body_a["anthropic_version"], "vertex-2023-10-16");
+        assert!(parsed_body_a.get("model").is_none());
+
+        // 3. Vertex error body echoing Bearer token must be redacted.
+        let (oauth_url_e, oauth_srv_e) = spawn_mock_oauth_server("ya29.secret-leak-check").await;
+        let err_body = "denied for token ya29.secret-leak-check";
+        let err_resp = format!(
+            "HTTP/1.1 403 Forbidden\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            err_body.len(),
+            err_body
+        );
+        let (err_base_url, _hits, err_srv) = spawn_mock_http_server(vec![err_resp]).await;
+        let sa_e = crate::vertex::test_support::test_service_account_json(&oauth_url_e);
+        let provider_e = HttpProvider::new_vertex_for_test(
+            Protocol::VertexGemini,
+            &err_base_url,
+            &sa_e,
+            "gemini-2.5-pro",
+        )
+        .unwrap();
+        let events_e: Vec<_> = provider_e.stream(sample_request()).collect().await;
+        oauth_srv_e.await.unwrap();
+        err_srv.await.unwrap();
+        let err_msg = events_e.last().unwrap().as_ref().unwrap_err().to_string();
+        assert!(
+            !err_msg.contains("ya29.secret-leak-check"),
+            "bearer token leaked: {err_msg}"
+        );
+        assert!(err_msg.contains("[redacted]"), "{err_msg}");
+
+        // 4. Cached Vertex token hitting HTTP 401 automatically invalidates, refreshes,
+        //    and retries once seamlessly on the same turn.
+        let oauth_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let oauth_addr = oauth_listener.local_addr().unwrap();
+        let oauth_url = format!("http://{oauth_addr}/token");
+        let oauth_srv = tokio::spawn(async move {
+            for tok in ["ya29.cached-old", "ya29.fresh-new"] {
+                let (mut socket, _) = oauth_listener.accept().await.unwrap();
+                let _ = read_full_http_request(&mut socket).await;
+                let body = format!(
+                    r#"{{"access_token":"{tok}","expires_in":3600,"token_type":"Bearer"}}"#
+                );
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = socket.write_all(resp.as_bytes()).await;
+                let _ = socket.shutdown().await;
+            }
+        });
+        let ok_sse = concat!(
+            "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"ok-after-refresh\"}]}}]}\n\n",
+            "data: {\"candidates\":[{\"content\":{\"parts\":[]},\"finishReason\":\"STOP\"}]}\n\n"
+        );
+        let ok_resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            ok_sse.len(),
+            ok_sse
+        );
+        let unauth_resp =
+            "HTTP/1.1 401 Unauthorized\r\nContent-Length: 7\r\nConnection: close\r\n\r\nrevoked"
+                .to_string();
+        let (refresh_url, refresh_hits, refresh_srv) =
+            spawn_mock_http_server(vec![ok_resp.clone(), unauth_resp, ok_resp]).await;
+        let sa_r = crate::vertex::test_support::test_service_account_json(&oauth_url);
+        let provider_r = HttpProvider::new_vertex_for_test(
+            Protocol::VertexGemini,
+            &refresh_url,
+            &sa_r,
+            "gemini-2.5-pro",
+        )
+        .unwrap();
+        // Turn 1 populates the cache with `ya29.cached-old`.
+        let ev1: Vec<_> = provider_r.stream(sample_request()).collect().await;
+        assert!(
+            ev1.iter()
+                .any(|e| matches!(e, Ok(Event::TextDelta(t)) if t == "ok-after-refresh")),
+            "{ev1:?}"
+        );
+        // Turn 2 sends cached token -> 401 -> auto-refreshes to `ya29.fresh-new` -> retries once -> 200 OK.
+        let ev2: Vec<_> = provider_r.stream(sample_request()).collect().await;
+        oauth_srv.await.unwrap();
+        refresh_srv.await.unwrap();
+        assert_eq!(refresh_hits.load(Ordering::SeqCst), 3);
+        assert!(
+            ev2.iter()
+                .any(|e| matches!(e, Ok(Event::TextDelta(t)) if t == "ok-after-refresh")),
+            "{ev2:?}"
+        );
+    }
+}

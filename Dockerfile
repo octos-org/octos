@@ -1,77 +1,61 @@
 # ============================================================
-# Stage 1: Build the octos binary
+# Stage 1: Build the octos 3.0.0 binary (7-crate workspace)
 # ============================================================
-FROM rust:1.88-alpine AS builder
+FROM rust:1.97-slim-bookworm AS builder
 
-RUN apk add --no-cache musl-dev git pkgconfig
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        build-essential \
+        cmake \
+        pkg-config \
+    && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /src
 
-# Cache dependencies
+# Cache workspace dependency compilation
 COPY Cargo.toml Cargo.lock ./
-COPY crates/octos-core/Cargo.toml crates/octos-core/Cargo.toml
 COPY crates/octos-llm/Cargo.toml crates/octos-llm/Cargo.toml
-COPY crates/octos-memory/Cargo.toml crates/octos-memory/Cargo.toml
-COPY crates/octos-agent/Cargo.toml crates/octos-agent/Cargo.toml
-COPY crates/octos-bus/Cargo.toml crates/octos-bus/Cargo.toml
+COPY crates/octos-kernel/Cargo.toml crates/octos-kernel/Cargo.toml
+COPY crates/octos-harness/Cargo.toml crates/octos-harness/Cargo.toml
+COPY crates/octos-ui-protocol/Cargo.toml crates/octos-ui-protocol/Cargo.toml
+COPY crates/octos-store/Cargo.toml crates/octos-store/Cargo.toml
+COPY crates/octos-server/Cargo.toml crates/octos-server/Cargo.toml
 COPY crates/octos-cli/Cargo.toml crates/octos-cli/Cargo.toml
-COPY crates/octos-plugin/Cargo.toml crates/octos-plugin/Cargo.toml
-COPY crates/app-skills/deep-search/Cargo.toml crates/app-skills/deep-search/Cargo.toml
-COPY crates/app-skills/deep-crawl/Cargo.toml crates/app-skills/deep-crawl/Cargo.toml
-COPY crates/app-skills/weather/Cargo.toml crates/app-skills/weather/Cargo.toml
-COPY crates/platform-skills/voice/Cargo.toml crates/platform-skills/voice/Cargo.toml
 
-# Create stub source files for dependency caching
-# Library crates get lib.rs, binary crates get main.rs
-RUN mkdir -p crates/octos-core/src && echo "" > crates/octos-core/src/lib.rs && \
-    mkdir -p crates/octos-llm/src && echo "" > crates/octos-llm/src/lib.rs && \
-    mkdir -p crates/octos-memory/src && echo "" > crates/octos-memory/src/lib.rs && \
-    mkdir -p crates/octos-agent/src && echo "" > crates/octos-agent/src/lib.rs && \
-    mkdir -p crates/octos-bus/src && echo "" > crates/octos-bus/src/lib.rs && \
-    mkdir -p crates/octos-cli/src && echo "fn main() {}" > crates/octos-cli/src/main.rs && \
-    mkdir -p crates/octos-plugin/src && echo "" > crates/octos-plugin/src/lib.rs && \
-    mkdir -p crates/app-skills/deep-search/src && echo "fn main() {}" > crates/app-skills/deep-search/src/main.rs && \
-    mkdir -p crates/app-skills/deep-crawl/src && echo "fn main() {}" > crates/app-skills/deep-crawl/src/main.rs && \
-    mkdir -p crates/app-skills/weather/src && echo "fn main() {}" > crates/app-skills/weather/src/main.rs && \
-    mkdir -p crates/platform-skills/voice/src && echo "fn main() {}" > crates/platform-skills/voice/src/main.rs
+RUN mkdir -p crates/octos-llm/src && touch crates/octos-llm/src/lib.rs && \
+    mkdir -p crates/octos-kernel/src && touch crates/octos-kernel/src/lib.rs && \
+    mkdir -p crates/octos-harness/src && touch crates/octos-harness/src/lib.rs && \
+    printf 'fn main() {}\n' > crates/octos-harness/src/main.rs && \
+    mkdir -p crates/octos-ui-protocol/src && touch crates/octos-ui-protocol/src/lib.rs && \
+    mkdir -p crates/octos-store/src && touch crates/octos-store/src/lib.rs && \
+    mkdir -p crates/octos-server/src && touch crates/octos-server/src/lib.rs && \
+    mkdir -p crates/octos-cli/src && printf 'fn main() {}\n' > crates/octos-cli/src/main.rs
 
-RUN cargo build --release --bin octos \
-      -p octos-cli \
-      --features api,telegram,discord,feishu,email,audio_mp3 \
-      2>/dev/null || true
+RUN cargo build --release --locked --bin octos 2>/dev/null || true
 
-# Copy full source and build
-COPY . .
+# Copy workspace sources and build final release binary
+COPY model_catalog.json ./
+COPY crates crates
 RUN find crates -name '*.rs' -exec touch {} + && \
-    cargo build --release --bin octos \
-      -p octos-cli \
-      --features api,telegram,discord,feishu,email,matrix,audio_mp3
+    cargo build --release --locked --bin octos
 
 # ============================================================
 # Stage 2: Minimal runtime image
 # ============================================================
-FROM alpine:3.21
+FROM debian:bookworm-slim
 
-RUN apk add --no-cache ca-certificates tzdata \
-    # Runtime deps for skills (pptx, mofa-pptx, browser)
-    nodejs npm ffmpeg chromium \
-    # LibreOffice + Poppler for office document conversion and visual QA
-    libreoffice poppler-utils \
-    # GCC for soffice sandbox shim (compiled on first use if needed)
-    gcc musl-dev
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        ca-certificates \
+        git \
+        ripgrep \
+        bubblewrap \
+    && rm -rf /var/lib/apt/lists/*
 
-# Install Node.js skill dependencies
-RUN npm install -g pptxgenjs react-icons react react-dom sharp
-
-# Copy binary
 COPY --from=builder /src/target/release/octos /usr/local/bin/octos
 
-# Copy builtin skills
-COPY --from=builder /src/crates/octos-agent/skills /opt/octos/skills
+RUN mkdir -p /root/.octos /workspace
+WORKDIR /workspace
 
-# Create workspace
-RUN mkdir -p /root/.octos/skills && \
-    cp -r /opt/octos/skills/* /root/.octos/skills/ 2>/dev/null || true
+EXPOSE 8080
 
 ENTRYPOINT ["octos"]
-CMD ["gateway"]
+CMD ["serve", "--host", "0.0.0.0", "--port", "8080"]

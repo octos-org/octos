@@ -4,13 +4,12 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "Octos UI Protocol (OUP) wire types, codecs, notifications, and autonomy RPC contracts"
+description = "Minimal Octos UI Protocol (OUP) JSON-RPC 2.0 wire types and frame codec"
 
 [dependencies]
-octos-core = { workspace = true }
+chrono = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
-chrono = { workspace = true }
 uuid = { workspace = true }
 
 [lints]
