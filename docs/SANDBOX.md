@@ -22,7 +22,7 @@ To explicitly opt out when running inside an already-isolated external environme
 
 ## Single-Binary Self-Reexec Dispatch
 
-Both `octos` (`crates/octos-cli/src/main.rs`) and `octos-chat` (`crates/octos-harness/src/main.rs`) call `octos_harness::sandbox::maybe_run_sandbox_helper()` as the **very first statement in `main()`**, before Tokio runtime startup or CLI parsing, so Landlock `restrict_self` and seccomp filters execute in a clean single-threaded process.
+`octos` (`crates/octos-cli/src/main.rs`) calls `octos_harness::sandbox::maybe_run_sandbox_helper()` as the **very first statement in `main()`**, before Tokio runtime startup or CLI parsing, so Landlock `restrict_self` and seccomp filters execute in a clean single-threaded process.
 
 ## Environment Hygiene
 

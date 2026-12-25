@@ -688,6 +688,33 @@ impl Tools for AskUser<'_> {
     }
 }
 
+/// Parse a reasoning effort level string (`off`/`none`/`low`/`medium`/`med`/`high`/`max`).
+pub fn parse_effort(raw: Option<&str>) -> Option<Effort> {
+    match raw?.trim().to_ascii_lowercase().as_str() {
+        "off" | "none" => Some(Effort::Off),
+        "low" => Some(Effort::Low),
+        "medium" | "med" => Some(Effort::Medium),
+        "high" => Some(Effort::High),
+        "max" => Some(Effort::Max),
+        _ => None,
+    }
+}
+
+/// Hook wrapper for child/worker sessions: forwards approvals and model telemetry to the parent.
+pub(crate) struct ChildHook<'a>(pub(crate) &'a dyn Hook);
+
+impl Hook for ChildHook<'_> {
+    fn event(&self, event: TurnEvent) {
+        if matches!(event, TurnEvent::ModelResponse { .. }) {
+            self.0.event(event);
+        }
+    }
+
+    fn approvals(&self) -> Option<&dyn ApprovalSink> {
+        self.0.approvals()
+    }
+}
+
 /// Runs a task in a session of its own, on the parent's budget.
 struct Subagent<'a> {
     spec: ToolSpec,
@@ -706,18 +733,6 @@ impl Tools for Subagent<'_> {
     }
 
     async fn run(&self, call: &ToolCall, cancel: &CancellationToken) -> Output {
-        // The child asks the parent's approvals; of its events only the model's replies are passed on.
-        struct ChildHook<'a>(&'a dyn Hook);
-        impl Hook for ChildHook<'_> {
-            fn event(&self, event: TurnEvent) {
-                if matches!(event, TurnEvent::ModelResponse { .. }) {
-                    self.0.event(event);
-                }
-            }
-            fn approvals(&self) -> Option<&dyn ApprovalSink> {
-                self.0.approvals()
-            }
-        }
         let Some(task) = call.arguments["task"]
             .as_str()
             .filter(|task| !task.trim().is_empty())

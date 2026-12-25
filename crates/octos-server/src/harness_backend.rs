@@ -440,14 +440,7 @@ pub fn parse_protocol(provider: &str) -> (Protocol, &'static str, &'static [&'st
 }
 
 pub fn parse_effort(raw: Option<&str>) -> Option<Effort> {
-    match raw?.trim().to_ascii_lowercase().as_str() {
-        "off" | "none" => Some(Effort::Off),
-        "low" => Some(Effort::Low),
-        "medium" | "med" => Some(Effort::Medium),
-        "high" => Some(Effort::High),
-        "max" => Some(Effort::Max),
-        _ => None,
-    }
+    octos_harness::parse_effort(raw)
 }
 
 fn is_provider_default_url(provider: &str, base_url: &str) -> bool {

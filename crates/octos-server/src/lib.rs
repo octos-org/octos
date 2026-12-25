@@ -9,6 +9,7 @@ pub mod harness_backend;
 pub mod hub;
 pub mod mcp;
 pub mod rpc;
+pub mod skills;
 pub mod stdio;
 pub mod ws;
 
@@ -31,7 +32,7 @@ use tower_http::trace::TraceLayer;
 use uuid::Uuid;
 
 pub use auth::AuthIdentity;
-pub use backend::{DefaultTurnBackend, TurnBackend, TurnEvent, TurnHandle, TurnRequest};
+pub use backend::{TurnBackend, TurnEvent, TurnHandle, TurnRequest};
 pub use harness_backend::HarnessTurnBackend;
 pub use stdio::serve_stdio;
 
@@ -292,7 +293,7 @@ mod tests {
         let mut cfg = ServerConfig::new("127.0.0.1:0".parse().unwrap(), solo, ws);
         cfg.admin_token = admin_token.map(ToOwned::to_owned);
         cfg.allow_missing_connect_info_for_tests = true;
-        let state = AppState::new(cfg, store, Arc::new(DefaultTurnBackend::new()));
+        let state = AppState::new(cfg, store, Arc::new(backend::StubTurnBackend::new()));
         (dir, state)
     }
 

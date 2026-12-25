@@ -432,7 +432,7 @@ mod tests {
     use serde_json::Value;
 
     use crate::ServerConfig;
-    use crate::backend::{DefaultTurnBackend, TurnBackend, TurnEvent, TurnHandle, TurnRequest};
+    use crate::backend::{StubTurnBackend, TurnBackend, TurnEvent, TurnHandle, TurnRequest};
 
     fn make_solo_state(backend: Arc<dyn TurnBackend>) -> (tempfile::TempDir, Arc<AppState>) {
         let dir = tempfile::tempdir().unwrap();
@@ -591,7 +591,7 @@ mod tests {
 
     #[tokio::test]
     async fn stdio_full_ndjson_roundtrip_streaming_turn_and_unsubscribe() {
-        let (_dir, state) = make_solo_state(Arc::new(DefaultTurnBackend::new()));
+        let (_dir, state) = make_solo_state(Arc::new(StubTurnBackend::new()));
         let (srv_in, mut cli_out) = std::io::pipe().unwrap();
         let (cli_in, srv_out) = std::io::pipe().unwrap();
         let cli_in = Arc::new(std::sync::Mutex::new(BufReader::new(cli_in)));
@@ -737,7 +737,7 @@ mod tests {
 
     #[tokio::test]
     async fn stdio_rejects_oversized_and_invalid_json_and_continues() {
-        let (_dir, state) = make_solo_state(Arc::new(DefaultTurnBackend::new()));
+        let (_dir, state) = make_solo_state(Arc::new(StubTurnBackend::new()));
         let (srv_in, mut cli_out_writer) = std::io::pipe().unwrap();
         let (cli_in, srv_out) = std::io::pipe().unwrap();
         let cli_in = Arc::new(std::sync::Mutex::new(BufReader::new(cli_in)));

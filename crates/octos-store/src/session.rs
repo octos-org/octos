@@ -414,6 +414,7 @@ impl Store {
         &self,
         source_session_id: &str,
         owner_user_id: &str,
+        profile_id: &str,
         up_to_seq: Option<i64>,
         title: Option<&str>,
     ) -> Result<SessionSummary> {
@@ -428,7 +429,7 @@ impl Store {
         let (forked, _) = self.open_or_create_session(
             None,
             owner_user_id,
-            &src.profile_id,
+            profile_id,
             &src.workspace_root,
             src.team_workspace_id.as_deref(),
             Some(&fork_title),
