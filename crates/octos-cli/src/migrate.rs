@@ -9,6 +9,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::io::{self, BufRead, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 
+use cap_fs_ext::OpenOptionsFollowExt;
 use cap_primitives::{ambient_authority, fs as cap};
 use eyre::{Result, WrapErr, bail, eyre};
 use octos_server::auth::SOLO_USER_ID;
@@ -868,9 +869,9 @@ fn media_file(root: &Path, transcript: &Path, reference: &str) -> Option<std::fs
         return None;
     }
     let mut options = cap::OpenOptions::new();
-    options.read(true);
+    options.read(true).follow(cap::FollowSymlinks::No);
     #[cfg(unix)]
-    cap::OpenOptionsExt::custom_flags(&mut options, libc::O_NONBLOCK | libc::O_NOFOLLOW);
+    cap::OpenOptionsExt::custom_flags(&mut options, libc::O_NONBLOCK);
     let file = cap::open(&dir, name, &options).ok()?;
     file.metadata().ok()?.is_file().then_some(file)
 }

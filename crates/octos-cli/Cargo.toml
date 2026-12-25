@@ -12,6 +12,7 @@ path = "src/main.rs"
 
 [dependencies]
 async-trait = { workspace = true }
+cap-fs-ext = { version = "4.0.3", default-features = false }
 cap-primitives = "4.0.3"
 clap = { workspace = true }
 dirs = { workspace = true }
