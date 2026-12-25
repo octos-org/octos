@@ -311,6 +311,30 @@ impl Store {
         Ok(record)
     }
 
+    /// Fill attachment lists omitted by earlier v2 imports. Leave all other
+    /// message fields and any subsequent 3.0 attachments untouched.
+    pub fn restore_message_media(
+        &self,
+        session_id: &str,
+        updates: &[(&str, Vec<MediaAttachment>)],
+    ) -> Result<()> {
+        let mut conn = self.lock_conn();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        for (id, media) in updates {
+            let changed = tx.execute(
+                "UPDATE messages SET media_json = ?1 WHERE session_id = ?2 AND id = ?3 AND media_json = '[]'",
+                params![serde_json::to_string(media)?, session_id, id],
+            )?;
+            if changed != 1 {
+                return Err(eyre!("message {id} changed during migration"));
+            }
+        }
+        tx.commit()?;
+        drop(conn);
+        self.rewrite_jsonl(session_id, &self.list_messages_after(session_id, 0)?);
+        Ok(())
+    }
+
     pub fn list_messages_after(
         &self,
         session_id: &str,

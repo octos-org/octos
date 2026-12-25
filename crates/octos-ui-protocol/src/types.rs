@@ -188,6 +188,8 @@ impl PermissionProfile {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MediaAttachment {
+    /// Downloadable uploads use `up/...`. A `v2-ref:` returned by session
+    /// history is display-only and cannot be submitted to `turn/start`.
     pub handle: String,
     pub filename: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -1,6 +1,6 @@
 # Octos UI Protocol Wire Inventory
 
-Status: Octos 3.0 (`next`) ships **`octos-ui/v2`** (`schema_version = 2`) for
+Status: Octos 3.0 ships **`octos-ui/v2`** (`schema_version = 2`) for
 the slim wire surface; the table below preserves the historical Octos 2.x
 `octos-ui/v1alpha1` wire inventory for reference and migration.
 (Historical `scripts/lint-ui-protocol-inventory.py` was retired in #3514.)

@@ -1417,10 +1417,12 @@ name = "octos-cli"
 version = "3.0.0"
 dependencies = [
  "async-trait",
+ "cap-primitives",
  "clap",
  "dirs",
  "eyre",
  "futures",
+ "libc",
  "octos-harness",
  "octos-llm",
  "octos-server",
