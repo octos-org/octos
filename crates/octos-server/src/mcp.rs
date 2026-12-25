@@ -131,6 +131,17 @@ pub fn validate_http_url_static(raw_url: &str, allow_private: bool) -> Result<ur
     Ok(parsed)
 }
 
+fn is_allowed_oasp_wss_host(domain: &str) -> bool {
+    let Ok(raw) = std::env::var("OCTOS_OASP_ALLOWED_HOSTS") else {
+        return false;
+    };
+    let needle = domain.trim().trim_end_matches('.').to_ascii_lowercase();
+    raw.split(',').any(|entry| {
+        let candidate = entry.trim().trim_end_matches('.').to_ascii_lowercase();
+        !candidate.is_empty() && candidate == needle
+    })
+}
+
 /// Synchronously validate an LLM provider `base_url` against disallowed schemes (including
 /// `unix://` / raw socket paths when `!allow_private`) and private/local literal hosts.
 pub fn validate_llm_base_url_static(
@@ -151,6 +162,15 @@ pub fn validate_llm_base_url_static(
                 .to_string()
         })?;
         validate_url_host_static(&ws_url, false)?;
+        if ws_url.scheme() == "wss"
+            && let Some(url::Host::Domain(domain)) = ws_url.host()
+            && !is_allowed_oasp_wss_host(domain)
+        {
+            return Err(
+                "OASP wss:// domain endpoints require solo mode, OCTOS_ALLOW_PRIVATE_URLS=1, or OCTOS_OASP_ALLOWED_HOSTS"
+                    .into(),
+            );
+        }
         return Ok(());
     }
     let _ = validate_http_url_static(trimmed, allow_private)?;
@@ -158,10 +178,11 @@ pub fn validate_llm_base_url_static(
 }
 
 /// Validate an OASP endpoint at connection time (rejecting `unix://` and private DNS resolutions
-/// when `!allow_private`). Returns the safe URL to dial: for plaintext `ws://` domains when
-/// `!allow_private`, rewrites the host to the validated public IP literal so `oasp-sdk` cannot
-/// perform a second rebinding DNS lookup (for `wss://`, TLS certificate validation constrains the
-/// endpoint to the verified hostname).
+/// when `!allow_private`). Returns the safe URL to dial:
+/// - Plaintext `ws://` domains are resolved once, verified public, and IP-pinned so `oasp-sdk`
+///   cannot perform a second rebinding DNS lookup.
+/// - `wss://` domain endpoints fail closed when `!allow_private` unless explicitly listed in
+///   `OCTOS_OASP_ALLOWED_HOSTS` (because `oasp-sdk` does not yet expose a DNS-pinned TLS dialer).
 pub async fn validate_oasp_endpoint(raw_url: &str, allow_private: bool) -> Result<String, String> {
     if allow_private {
         return Ok(raw_url.trim().to_string());
@@ -172,6 +193,12 @@ pub async fn validate_oasp_endpoint(raw_url: &str, allow_private: bool) -> Resul
     })?;
     validate_url_host_static(&ws_url, false)?;
     if let Some(url::Host::Domain(domain)) = ws_url.host().map(|h| h.to_owned()) {
+        if ws_url.scheme() == "wss" && !is_allowed_oasp_wss_host(&domain) {
+            return Err(
+                "OASP wss:// domain endpoints require solo mode, OCTOS_ALLOW_PRIVATE_URLS=1, or OCTOS_OASP_ALLOWED_HOSTS"
+                    .into(),
+            );
+        }
         let port = ws_url.port_or_known_default().unwrap_or(80);
         let addrs: Vec<SocketAddr> = tokio::net::lookup_host((domain.as_str(), port))
             .await
@@ -373,6 +400,7 @@ impl McpManager {
         store: &Store,
         profile_id: &str,
         allow_private_urls: bool,
+        allow_stdio: bool,
     ) -> eyre::Result<Vec<McpConnectorStatus>> {
         let connectors = store.list_mcp_connectors(profile_id)?;
         let mut out = Vec::with_capacity(connectors.len());
@@ -383,6 +411,15 @@ impl McpManager {
                     state: "disabled".into(),
                     tools: Vec::new(),
                     error: None,
+                });
+                continue;
+            }
+            if !allow_stdio && matches!(c.transport, McpTransport::Stdio { .. }) {
+                out.push(McpConnectorStatus {
+                    connector: redact_connector_secrets(&c),
+                    state: "disabled".into(),
+                    tools: Vec::new(),
+                    error: Some("stdio MCP connectors require solo mode or admin authority".into()),
                 });
                 continue;
             }
@@ -479,9 +516,27 @@ impl McpManager {
                 "clientInfo": { "name": "octos", "version": env!("CARGO_PKG_VERSION") }
             }
         });
+        let is_reserved_probe_header = |name: &str| {
+            matches!(
+                name.trim().to_ascii_lowercase().as_str(),
+                "host"
+                    | "content-length"
+                    | "transfer-encoding"
+                    | "connection"
+                    | "upgrade"
+                    | "te"
+                    | "trailer"
+                    | "keep-alive"
+                    | "proxy-connection"
+                    | "mcp-session-id"
+                    | "x-bearer-token-env"
+            )
+        };
         let mut req = http.post(url).json(&init_body);
         for (k, v) in headers {
-            req = req.header(k, v);
+            if !is_reserved_probe_header(k) {
+                req = req.header(k, v);
+            }
         }
         let resp = req.send().await?;
         if !resp.status().is_success() {
@@ -501,7 +556,9 @@ impl McpManager {
         });
         let mut list_req = http.post(url).json(&list_body);
         for (k, v) in headers {
-            list_req = list_req.header(k, v);
+            if !is_reserved_probe_header(k) {
+                list_req = list_req.header(k, v);
+            }
         }
         if let Some(sid) = session_hdr {
             list_req = list_req.header("mcp-session-id", sid);
@@ -1148,25 +1205,123 @@ fn validate_git_clone_source_and_rev(source: &str, rev: Option<&str>) -> eyre::R
     Ok(())
 }
 
+fn hardened_skill_git_command() -> Command {
+    let mut cmd = Command::new("git");
+    cmd.env_clear();
+    if let Some(path) = std::env::var_os("PATH") {
+        cmd.env("PATH", path);
+    } else {
+        #[cfg(not(windows))]
+        cmd.env("PATH", "/usr/local/bin:/usr/bin:/bin");
+    }
+    #[cfg(windows)]
+    for key in ["SYSTEMROOT", "WINDIR"] {
+        if let Some(val) = std::env::var_os(key) {
+            cmd.env(key, val);
+        }
+    }
+    let null_dev = if cfg!(windows) { "NUL" } else { "/dev/null" };
+    cmd.env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", null_dev)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env(
+            "GIT_SSH_COMMAND",
+            "ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o IdentitiesOnly=yes -o IdentityAgent=none",
+        )
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+    cmd
+}
+
 async fn clone_skill_repo(source: &str, rev: Option<&str>, tmp_dir: &Path) -> eyre::Result<()> {
+    const GIT_CLONE_TIMEOUT: Duration = Duration::from_secs(30);
+
     validate_git_clone_source_and_rev(source, rev)?;
+    let allow_private = allow_private_urls(false);
     if source.starts_with("http://") || source.starts_with("https://") {
         // Resolve & validate DNS against private/loopback IPs before invoking git.
-        let _ = build_safe_http_client(source, allow_private_urls(false), Duration::from_secs(10))
+        let _ = build_safe_http_client(source, allow_private, Duration::from_secs(10))
             .await
             .map_err(|msg| eyre::eyre!("{msg}"))?;
+    } else if !allow_private && let Some(rest) = source.trim().strip_prefix("git@") {
+        let host = rest.split(':').next().unwrap_or("").trim();
+        let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host, 22))
+            .await
+            .map_err(|e| eyre::eyre!("failed to resolve git host `{host}`: {e}"))?
+            .collect();
+        if addrs.is_empty() || addrs.iter().any(|a| is_disallowed_ip(a.ip())) {
+            eyre::bail!("git skill host `{host}` resolves to a disallowed address");
+        }
     }
     if let Some(rev) = rev {
         std::fs::create_dir_all(tmp_dir)?;
-        let init = Command::new("git")
-            .args(["init", "-q"])
-            .current_dir(tmp_dir)
-            .output()
-            .await?;
+        let init = tokio::time::timeout(
+            GIT_CLONE_TIMEOUT,
+            hardened_skill_git_command()
+                .args(["init", "-q"])
+                .current_dir(tmp_dir)
+                .output(),
+        )
+        .await
+        .map_err(|_| eyre::eyre!("git init timed out for `{source}`"))??;
         if !init.status.success() {
             eyre::bail!("git init failed for `{source}`");
         }
-        let fetch = Command::new("git")
+        let fetch = tokio::time::timeout(
+            GIT_CLONE_TIMEOUT,
+            hardened_skill_git_command()
+                .args([
+                    "-c",
+                    "protocol.ext.allow=never",
+                    "-c",
+                    "core.symlinks=false",
+                    "-c",
+                    "http.followRedirects=false",
+                    "fetch",
+                    "-q",
+                    "--depth",
+                    "1",
+                    "--",
+                    source,
+                    rev,
+                ])
+                .current_dir(tmp_dir)
+                .output(),
+        )
+        .await
+        .map_err(|_| eyre::eyre!("git fetch timed out for `{source}` @ `{rev}`"))??;
+        if !fetch.status.success() {
+            eyre::bail!(
+                "git fetch `{source}` @ `{rev}` failed: {}",
+                String::from_utf8_lossy(&fetch.stderr).trim()
+            );
+        }
+        let checkout = tokio::time::timeout(
+            GIT_CLONE_TIMEOUT,
+            hardened_skill_git_command()
+                .args([
+                    "-c",
+                    "core.symlinks=false",
+                    "checkout",
+                    "-q",
+                    "--detach",
+                    "FETCH_HEAD",
+                ])
+                .current_dir(tmp_dir)
+                .output(),
+        )
+        .await
+        .map_err(|_| eyre::eyre!("git checkout timed out for `{source}` @ `{rev}`"))??;
+        if !checkout.status.success() {
+            eyre::bail!("git checkout failed for `{source}` @ `{rev}`");
+        }
+        return Ok(());
+    }
+    let out = tokio::time::timeout(
+        GIT_CLONE_TIMEOUT,
+        hardened_skill_git_command()
             .args([
                 "-c",
                 "protocol.ext.allow=never",
@@ -1174,59 +1329,17 @@ async fn clone_skill_repo(source: &str, rev: Option<&str>, tmp_dir: &Path) -> ey
                 "core.symlinks=false",
                 "-c",
                 "http.followRedirects=false",
-                "fetch",
-                "-q",
+                "clone",
                 "--depth",
                 "1",
                 "--",
                 source,
-                rev,
             ])
-            .current_dir(tmp_dir)
-            .output()
-            .await?;
-        if !fetch.status.success() {
-            eyre::bail!(
-                "git fetch `{source}` @ `{rev}` failed: {}",
-                String::from_utf8_lossy(&fetch.stderr).trim()
-            );
-        }
-        let checkout = Command::new("git")
-            .args([
-                "-c",
-                "core.symlinks=false",
-                "checkout",
-                "-q",
-                "--detach",
-                "FETCH_HEAD",
-            ])
-            .current_dir(tmp_dir)
-            .output()
-            .await?;
-        if !checkout.status.success() {
-            eyre::bail!("git checkout failed for `{source}` @ `{rev}`");
-        }
-        return Ok(());
-    }
-    let out = Command::new("git")
-        .args([
-            "-c",
-            "protocol.ext.allow=never",
-            "-c",
-            "core.symlinks=false",
-            "-c",
-            "http.followRedirects=false",
-            "clone",
-            "--depth",
-            "1",
-            "--",
-            source,
-        ])
-        .arg(tmp_dir)
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::piped())
-        .output()
-        .await?;
+            .arg(tmp_dir)
+            .output(),
+    )
+    .await
+    .map_err(|_| eyre::eyre!("git clone timed out for `{source}`"))??;
     if !out.status.success() {
         eyre::bail!(
             "git clone failed for `{source}`: {}",

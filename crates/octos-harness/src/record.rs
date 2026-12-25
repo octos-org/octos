@@ -45,7 +45,7 @@ impl Record {
 
     pub fn event(&self, event: &TurnEvent) {
         let Some(open) = &self.file else { return };
-        let open = &mut *open.lock().unwrap();
+        let open = &mut *open.lock().unwrap_or_else(|e| e.into_inner());
         match event {
             TurnEvent::Text { text } => open.text.push_str(text),
             TurnEvent::Reasoning { text } => open.reasoning.push_str(text),

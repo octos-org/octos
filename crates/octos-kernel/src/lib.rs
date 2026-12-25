@@ -225,11 +225,11 @@ impl Budget {
     }
 
     pub fn add(&self, usage: Usage) {
-        *self.usage.lock().unwrap() += usage;
+        *self.usage.lock().unwrap_or_else(|e| e.into_inner()) += usage;
     }
 
     pub fn usage(&self) -> Usage {
-        *self.usage.lock().unwrap()
+        *self.usage.lock().unwrap_or_else(|e| e.into_inner())
     }
 }
 

@@ -1276,7 +1276,7 @@ fn probe_landlock_usable() -> bool {
 fn probe_linux_self() -> Result<()> {
     let cwd = std::env::current_dir()?;
     apply_linux_landlock(&cwd, None)?;
-    apply_linux_seccomp(false, None)?;
+    apply_linux_seccomp(false, None, None, None)?;
     Ok(())
 }
 
@@ -1324,11 +1324,20 @@ fn exec_linux_landlock(req: &HelperExecRequest) -> Result<()> {
         .clone()
         .unwrap_or_else(|| PathBuf::from(preferred_shell()));
 
+    let self_pid = std::process::id();
     let parent_pid = std::os::unix::process::parent_id();
+    let parent_pgid = rustix::process::Pid::from_raw(parent_pid as i32)
+        .and_then(|p| rustix::process::getpgid(Some(p)).ok())
+        .map(|pg| pg.as_raw_nonzero().get() as u32);
     apply_linux_landlock(&canon_ws, verified_scratch.as_deref())
         .wrap_err("failed to apply Linux Landlock ruleset")?;
-    apply_linux_seccomp(req.allow_network, Some(parent_pid))
-        .wrap_err("failed to apply Linux seccomp filter")?;
+    apply_linux_seccomp(
+        req.allow_network,
+        Some(self_pid),
+        Some(parent_pid),
+        parent_pgid,
+    )
+    .wrap_err("failed to apply Linux seccomp filter")?;
 
     std::env::set_current_dir(&canon_cwd)
         .wrap_err_with(|| format!("failed to chdir to {}", canon_cwd.display()))?;
@@ -1414,7 +1423,10 @@ fn blocked_syscalls() -> Vec<i64> {
         libc::SYS_ptrace,
         libc::SYS_reboot,
         libc::SYS_request_key,
+        libc::SYS_rt_sigqueueinfo,
+        libc::SYS_rt_tgsigqueueinfo,
         libc::SYS_setns,
+        libc::SYS_tkill,
         libc::SYS_umount2,
         libc::SYS_unshare,
         libc::SYS_userfaultfd,
@@ -1422,19 +1434,22 @@ fn blocked_syscalls() -> Vec<i64> {
 }
 
 #[cfg(target_os = "linux")]
-fn disallowed_socket_families() -> [i32; 4] {
+fn disallowed_socket_families() -> [i32; 5] {
     [
         libc::AF_INET,
         libc::AF_INET6,
         libc::AF_PACKET,
         libc::AF_VSOCK,
+        libc::AF_NETLINK,
     ]
 }
 
 #[cfg(target_os = "linux")]
 fn build_linux_seccomp_filter(
     allow_network: bool,
+    self_pid: Option<u32>,
     blocked_parent_pid: Option<u32>,
+    blocked_parent_pgid: Option<u32>,
 ) -> Result<seccompiler::BpfProgram> {
     use seccompiler::{
         BpfProgram, SeccompAction, SeccompCmpArgLen, SeccompCmpOp, SeccompCondition, SeccompFilter,
@@ -1447,9 +1462,22 @@ fn build_linux_seccomp_filter(
         .map(|syscall| (syscall, Vec::new()))
         .collect();
 
-    // Always block broadcast kill(-1, sig) and (when known) direct kill($PPID, sig) /
-    // kill(-$PPID, sig) across ALL Linux kernel versions (defense-in-depth on kernels < 6.12
-    // where Landlock ABI::V6 Scope::Signal is not supported).
+    // Restrict `SYS_tgkill` to the sandboxed process's own thread group when `self_pid` is known,
+    // blocking cross-process `tgkill($PPID, ...)` on Linux kernels < 6.12 without breaking `raise()`/`abort()`.
+    if let Some(pid) = self_pid.filter(|&p| p > 1) {
+        rules.insert(
+            libc::SYS_tgkill,
+            vec![SeccompRule::new(vec![SeccompCondition::new(
+                0,
+                SeccompCmpArgLen::Dword,
+                SeccompCmpOp::Ne,
+                pid as u64,
+            )?])?],
+        );
+    }
+
+    // Always block broadcast kill(-1, sig) and (when known) direct kill($PPID, sig),
+    // kill(-$PPID, sig), and kill(-$PARENT_PGID, sig) across ALL Linux kernel versions.
     let mut kill_rules = vec![SeccompRule::new(vec![SeccompCondition::new(
         0,
         SeccompCmpArgLen::Dword,
@@ -1469,6 +1497,15 @@ fn build_linux_seccomp_filter(
             SeccompCmpArgLen::Dword,
             SeccompCmpOp::Eq,
             neg_ppid as u64,
+        )?])?);
+    }
+    if let Some(pgid) = blocked_parent_pgid.filter(|&pg| pg > 1 && Some(pg) != blocked_parent_pid) {
+        let neg_pgid = (-(pgid as i32)) as u32;
+        kill_rules.push(SeccompRule::new(vec![SeccompCondition::new(
+            0,
+            SeccompCmpArgLen::Dword,
+            SeccompCmpOp::Eq,
+            neg_pgid as u64,
         )?])?);
     }
     rules.insert(libc::SYS_kill, kill_rules);
@@ -1497,10 +1534,20 @@ fn build_linux_seccomp_filter(
 }
 
 #[cfg(target_os = "linux")]
-fn apply_linux_seccomp(allow_network: bool, blocked_parent_pid: Option<u32>) -> Result<()> {
+fn apply_linux_seccomp(
+    allow_network: bool,
+    self_pid: Option<u32>,
+    blocked_parent_pid: Option<u32>,
+    blocked_parent_pgid: Option<u32>,
+) -> Result<()> {
     use eyre::WrapErr;
 
-    let filter = build_linux_seccomp_filter(allow_network, blocked_parent_pid)?;
+    let filter = build_linux_seccomp_filter(
+        allow_network,
+        self_pid,
+        blocked_parent_pid,
+        blocked_parent_pgid,
+    )?;
     seccompiler::apply_filter(&filter).wrap_err("seccomp filter installation failed")?;
     Ok(())
 }
@@ -2534,7 +2581,10 @@ mod tests {
             libc::SYS_ptrace,
             libc::SYS_reboot,
             libc::SYS_request_key,
+            libc::SYS_rt_sigqueueinfo,
+            libc::SYS_rt_tgsigqueueinfo,
             libc::SYS_setns,
+            libc::SYS_tkill,
             libc::SYS_umount2,
             libc::SYS_unshare,
             libc::SYS_userfaultfd,
@@ -2550,13 +2600,14 @@ mod tests {
             libc::AF_INET6,
             libc::AF_PACKET,
             libc::AF_VSOCK,
+            libc::AF_NETLINK,
         ] {
             assert!(families.contains(&fam));
         }
-        let no_net =
-            build_linux_seccomp_filter(false, Some(1234)).expect("seccomp BPF must compile");
-        let with_net =
-            build_linux_seccomp_filter(true, Some(1234)).expect("seccomp BPF must compile");
+        let no_net = build_linux_seccomp_filter(false, Some(5678), Some(1234), Some(1000))
+            .expect("seccomp BPF must compile");
+        let with_net = build_linux_seccomp_filter(true, Some(5678), Some(1234), Some(1000))
+            .expect("seccomp BPF must compile");
         assert!(!no_net.is_empty());
         assert!(!with_net.is_empty());
         assert!(no_net.len() > with_net.len());

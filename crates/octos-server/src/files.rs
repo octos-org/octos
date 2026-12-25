@@ -190,18 +190,72 @@ pub fn read_text_file(
 const MAX_GIT_DIFF_BYTES: usize = 2 * 1024 * 1024;
 const GIT_DIFF_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
 
-struct SterileGitDir(PathBuf);
+struct SterileGitDir {
+    path: PathBuf,
+    #[cfg(not(unix))]
+    object_dir: Option<PathBuf>,
+}
 
 impl Drop for SterileGitDir {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
+fn copy_confined_git_file(
+    canon_git: &Path,
+    src: &Path,
+    dst: &Path,
+    max_bytes: u64,
+) -> eyre::Result<bool> {
+    let Ok(meta) = std::fs::symlink_metadata(src) else {
+        return Ok(false);
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > max_bytes {
+        return Ok(false);
+    }
+    let Ok(canon) = src.canonicalize() else {
+        return Ok(false);
+    };
+    if !canon.starts_with(canon_git) {
+        return Ok(false);
+    }
+    std::fs::copy(&canon, dst)?;
+    Ok(true)
+}
+
+#[cfg(not(unix))]
+fn copy_confined_refs_dir(canon_git: &Path, src: &Path, dst: &Path, depth: usize) {
+    if depth == 0 {
+        return;
+    }
+    let Ok(rd) = std::fs::read_dir(src) else {
+        return;
+    };
+    let _ = std::fs::create_dir_all(dst);
+    for entry in rd.flatten() {
+        let p = entry.path();
+        let Ok(meta) = std::fs::symlink_metadata(&p) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        let target = dst.join(entry.file_name());
+        if meta.is_dir() {
+            if p.canonicalize().is_ok_and(|c| c.starts_with(canon_git)) {
+                copy_confined_refs_dir(canon_git, &p, &target, depth - 1);
+            }
+        } else if meta.is_file() {
+            let _ = copy_confined_git_file(canon_git, &p, &target, 4096);
+        }
     }
 }
 
 /// Prepare a sterile temporary `--git-dir` pointing only to read-only Git object/ref/index
 /// data inside `<canon_root>/.git` and using a clean 5-line `config` (no `filter.*.clean`,
 /// `filter.*.process`, `diff.external`, `diff.*.textconv`, `core.worktree`, `core.fsmonitor`,
-/// `core.hooksPath`, `include`, or `.git/info/attributes`).
+/// `core.hooksPath`, `include`, `.git/info/attributes`, or `objects/info/alternates`).
 ///
 /// Returns `Ok(None)` if `<canon_root>/.git` does not exist. Rejects symlinked `.git` or
 /// `.git` gitdir pointer files escaping `<canon_root>`.
@@ -230,7 +284,15 @@ fn prepare_sterile_git_dir(canon_root: &Path) -> eyre::Result<Option<SterileGitD
     {
         std::fs::create_dir(&tmp_path)?;
     }
-    let guard = SterileGitDir(tmp_path.clone());
+    #[cfg(unix)]
+    let guard = SterileGitDir {
+        path: tmp_path.clone(),
+    };
+    #[cfg(not(unix))]
+    let mut guard = SterileGitDir {
+        path: tmp_path.clone(),
+        object_dir: None,
+    };
 
     // Write a minimal sterile config so repo-local `.git/config` is NEVER parsed by git.
     std::fs::write(
@@ -238,52 +300,102 @@ fn prepare_sterile_git_dir(canon_root: &Path) -> eyre::Result<Option<SterileGitD
         "[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n\tsymlinks = true\n",
     )?;
 
-    // Copy `HEAD` as a regular file (capped at 4 KiB) because Git's `validate_headref`
-    // requires `HEAD` to be a regular file rather than a symlink.
-    let head_src = canon_git.join("HEAD");
-    if let Ok(head_meta) = std::fs::symlink_metadata(&head_src)
-        && !head_meta.file_type().is_symlink()
-        && head_meta.is_file()
-        && head_meta.len() <= 4096
-        && head_src
-            .canonicalize()
-            .is_ok_and(|c| c.starts_with(&canon_git))
-    {
-        std::fs::copy(&head_src, tmp_path.join("HEAD"))?;
-    }
+    // Copy small metadata files by value (bounded, non-symlink) so concurrent sandbox writes
+    // cannot TOCTOU-swap `HEAD`, `index`, or `packed-refs` between check and git open.
+    let _ = copy_confined_git_file(
+        &canon_git,
+        &canon_git.join("HEAD"),
+        &tmp_path.join("HEAD"),
+        4096,
+    )?;
+    let _ = copy_confined_git_file(
+        &canon_git,
+        &canon_git.join("index"),
+        &tmp_path.join("index"),
+        32 * 1024 * 1024,
+    )?;
+    let _ = copy_confined_git_file(
+        &canon_git,
+        &canon_git.join("packed-refs"),
+        &tmp_path.join("packed-refs"),
+        4 * 1024 * 1024,
+    )?;
 
-    // Expose only safe read-only repository metadata entries strictly confined inside `.git`.
-    for entry_name in ["index", "objects", "refs", "packed-refs"] {
-        let src = canon_git.join(entry_name);
-        let Ok(entry_meta) = std::fs::symlink_metadata(&src) else {
-            continue;
-        };
-        if entry_meta.file_type().is_symlink() {
-            continue;
-        }
-        let Ok(canon_entry) = src.canonicalize() else {
-            continue;
-        };
-        if !canon_entry.starts_with(&canon_git) {
-            continue;
-        }
-        let dst = tmp_path.join(entry_name);
+    // Expose `objects/` strictly WITHOUT `objects/info/alternates` (prevents cross-tenant object probing).
+    let real_objects = canon_git.join("objects");
+    let sterile_objects = tmp_path.join("objects");
+    std::fs::create_dir_all(&sterile_objects)?;
+    if let Ok(obj_meta) = std::fs::symlink_metadata(&real_objects)
+        && !obj_meta.file_type().is_symlink()
+        && obj_meta.is_dir()
+        && let Ok(canon_objects) = real_objects.canonicalize()
+        && canon_objects.starts_with(&canon_git)
+    {
         #[cfg(unix)]
         {
-            std::os::unix::fs::symlink(&canon_entry, &dst)?;
+            if let Ok(rd) = std::fs::read_dir(&canon_objects) {
+                for entry in rd.flatten() {
+                    let fname = entry.file_name();
+                    let Some(name_str) = fname.to_str() else {
+                        continue;
+                    };
+                    let allowed = name_str == "pack"
+                        || (name_str.len() == 2 && name_str.bytes().all(|b| b.is_ascii_hexdigit()));
+                    if !allowed {
+                        continue;
+                    }
+                    let src = entry.path();
+                    let Ok(em) = std::fs::symlink_metadata(&src) else {
+                        continue;
+                    };
+                    if em.file_type().is_symlink() || !em.is_dir() {
+                        continue;
+                    }
+                    let Ok(canon_sub) = src.canonicalize() else {
+                        continue;
+                    };
+                    if canon_sub.starts_with(&canon_objects) {
+                        let _ =
+                            std::os::unix::fs::symlink(&canon_sub, sterile_objects.join(name_str));
+                    }
+                }
+            }
         }
         #[cfg(not(unix))]
         {
-            if entry_meta.is_file() {
-                std::fs::copy(&canon_entry, &dst)?;
+            // On Windows, point GIT_OBJECT_DIRECTORY at real objects ONLY if `info/alternates` is absent.
+            let alternates = canon_objects.join("info").join("alternates");
+            if std::fs::symlink_metadata(&alternates).is_err() {
+                guard.object_dir = Some(canon_objects);
             }
         }
+    }
+
+    // Expose `refs/` safely on both Unix and Windows.
+    let real_refs = canon_git.join("refs");
+    let sterile_refs = tmp_path.join("refs");
+    if let Ok(refs_meta) = std::fs::symlink_metadata(&real_refs)
+        && !refs_meta.file_type().is_symlink()
+        && refs_meta.is_dir()
+        && let Ok(canon_refs) = real_refs.canonicalize()
+        && canon_refs.starts_with(&canon_git)
+    {
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&canon_refs, &sterile_refs)?;
+        }
+        #[cfg(not(unix))]
+        {
+            copy_confined_refs_dir(&canon_git, &canon_refs, &sterile_refs, 6);
+        }
+    } else {
+        std::fs::create_dir_all(&sterile_refs)?;
     }
 
     Ok(Some(guard))
 }
 
-fn safe_git_command(sterile_git_dir: &Path, canon_root: &Path) -> tokio::process::Command {
+fn safe_git_command(sterile: &SterileGitDir, canon_root: &Path) -> tokio::process::Command {
     let mut cmd = tokio::process::Command::new("git");
     cmd.env_clear();
     if let Some(path) = std::env::var_os("PATH") {
@@ -302,13 +414,18 @@ fn safe_git_command(sterile_git_dir: &Path, canon_root: &Path) -> tokio::process
     cmd.env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_CONFIG_GLOBAL", null_dev)
         .env("GIT_ATTR_NOSYSTEM", "1")
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .stdin(std::process::Stdio::null())
+        .env("GIT_TERMINAL_PROMPT", "0");
+    #[cfg(not(unix))]
+    if let Some(ref obj_dir) = sterile.object_dir {
+        cmd.env("GIT_OBJECT_DIRECTORY", obj_dir);
+    }
+    let hooks_cfg = format!("core.hooksPath={null_dev}");
+    cmd.stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
         .kill_on_drop(true)
         .arg("--git-dir")
-        .arg(sterile_git_dir)
+        .arg(&sterile.path)
         .arg("--work-tree")
         .arg(canon_root)
         .current_dir(canon_root)
@@ -316,7 +433,7 @@ fn safe_git_command(sterile_git_dir: &Path, canon_root: &Path) -> tokio::process
             "-c",
             "core.fsmonitor=false",
             "-c",
-            "core.hooksPath=/dev/null",
+            &hooks_cfg,
             "-c",
             "diff.external=",
             "-c",
@@ -378,14 +495,14 @@ pub async fn git_diff_workspace(root: &Path, file_path: Option<&str>) -> eyre::R
         });
     };
 
-    let mut cmd = safe_git_command(&sterile_git.0, &canon_root);
+    let mut cmd = safe_git_command(&sterile_git, &canon_root);
     cmd.args(["diff", "--no-color", "--no-ext-diff", "--no-textconv"]);
     if let Some(p) = validated_file {
         cmd.arg("--").arg(p);
     }
     let diff = run_bounded_git_stdout(cmd, MAX_GIT_DIFF_BYTES).await?;
 
-    let mut name_cmd = safe_git_command(&sterile_git.0, &canon_root);
+    let mut name_cmd = safe_git_command(&sterile_git, &canon_root);
     name_cmd.args(["diff", "--name-only", "--no-ext-diff", "--no-textconv"]);
     if let Some(p) = validated_file {
         name_cmd.arg("--").arg(p);
@@ -847,6 +964,30 @@ mod tests {
         assert!(!marker_fsmon.exists(), "core.fsmonitor executed!");
         assert!(!marker_tc.exists(), "diff.*.textconv executed!");
         assert!(!marker_filter.exists(), "filter.*.clean executed!");
+
+        // `objects/info/alternates` must NEVER be exposed inside the sterile git dir.
+        let alt_dir = repo.join(".git/objects/info");
+        std::fs::create_dir_all(&alt_dir).unwrap();
+        std::fs::write(
+            alt_dir.join("alternates"),
+            "/nonexistent/victim/.git/objects\n",
+        )
+        .unwrap();
+        let sterile = prepare_sterile_git_dir(&repo.canonicalize().unwrap())
+            .unwrap()
+            .unwrap();
+        assert!(
+            !sterile.path.join("objects/info/alternates").exists(),
+            "sterile git dir must exclude objects/info/alternates"
+        );
+        assert!(
+            !std::fs::symlink_metadata(sterile.path.join("index"))
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "sterile git dir must copy index by value rather than symlinking"
+        );
+        drop(sterile);
 
         // Large diff (> MAX_GIT_DIFF_BYTES) truncates cleanly without pipe deadlock or timeout.
         std::fs::write(
