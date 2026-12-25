@@ -48,12 +48,12 @@ pub const OFFICIAL_EXTENSIONS: &[OfficialExtension] = &[
         package: "octos-office",
         binary: "octos-office",
         repo: "https://github.com/octos-org/octos-office",
-        rev: "db5ebf90fb60a70ab5009f8f04cf9365a5b47df0",
-        description: "DOCX / XLSX / Native DeckCraft PPTX, OCR, vtracer & restyle workflow driver (CLI + MCP)",
+        rev: "01142eaf615b27a297f21f1d247a175cc7e832e4",
+        description: "DOCX / XLSX / Native DeckCraft PPTX & DesignCraft Editorial (PDF/X-4, IDML), OCR, vtracer & restyle workflow driver (CLI + MCP)",
         mcp_args: &["mcp"],
         register_mcp: true,
         has_skill: true,
-        extra_skills: &["pptx"],
+        extra_skills: &["pptx", "designcraft-editorial"],
         font_bundle: Some((CRAFT_FONTS_REPO, CRAFT_FONTS_REV)),
     },
     OfficialExtension {
@@ -593,6 +593,16 @@ mod tests {
             ext.package.into(),
         ];
         assert_eq!(args, expected);
+    }
+
+    #[test]
+    fn office_extension_registers_pptx_and_designcraft_editorial_skills() {
+        let ext = find_extension("office").unwrap();
+        assert_eq!(ext.package, "octos-office");
+        assert_eq!(ext.binary, "octos-office");
+        assert!(ext.has_skill);
+        assert_eq!(ext.extra_skills, &["pptx", "designcraft-editorial"]);
+        assert!(ext.font_bundle.is_some());
     }
 
     #[test]
