@@ -521,11 +521,13 @@ fn validate_git_clone_source_and_rev(source: &str, rev: Option<&str>) -> eyre::R
 /// eliminating DNS rebinding TOCTOU when spawning `git` against an `https://` URL.
 struct PinnedGitConnectProxy {
     addr: SocketAddr,
+    cancel: tokio_util::sync::CancellationToken,
     task: tokio::task::JoinHandle<()>,
 }
 
 impl Drop for PinnedGitConnectProxy {
     fn drop(&mut self) {
+        self.cancel.cancel();
         self.task.abort();
     }
 }
@@ -538,16 +540,27 @@ impl PinnedGitConnectProxy {
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let addr = listener.local_addr()?;
         let expected = expected_authority.to_ascii_lowercase();
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let cancel_cl = cancel.clone();
         let task = tokio::spawn(async move {
-            while let Ok((mut client, _)) = listener.accept().await {
+            loop {
+                let accepted = tokio::select! {
+                    _ = cancel_cl.cancelled() => break,
+                    res = listener.accept() => res,
+                };
+                let Ok((mut client, _)) = accepted else {
+                    break;
+                };
                 let expected = expected.clone();
                 let addrs = pinned_addrs.clone();
+                let conn_cancel = cancel_cl.clone();
                 tokio::spawn(async move {
-                    let _ = handle_pinned_connect(&mut client, &expected, &addrs).await;
+                    let _ =
+                        handle_pinned_connect(&mut client, &expected, &addrs, conn_cancel).await;
                 });
             }
         });
-        Ok(Self { addr, task })
+        Ok(Self { addr, cancel, task })
     }
 
     fn proxy_url(&self) -> String {
@@ -559,6 +572,7 @@ async fn handle_pinned_connect(
     client: &mut TcpStream,
     expected_authority: &str,
     pinned_addrs: &[SocketAddr],
+    cancel: tokio_util::sync::CancellationToken,
 ) -> eyre::Result<()> {
     let mut buf = Vec::with_capacity(512);
     let mut chunk = [0u8; 512];
@@ -616,7 +630,10 @@ async fn handle_pinned_connect(
     if header_end < buf.len() {
         upstream.write_all(&buf[header_end..]).await?;
     }
-    let _ = tokio::io::copy_bidirectional(client, &mut upstream).await;
+    tokio::select! {
+        _ = cancel.cancelled() => {},
+        _ = tokio::time::timeout(Duration::from_secs(30), tokio::io::copy_bidirectional(client, &mut upstream)) => {},
+    }
     Ok(())
 }
 
@@ -638,10 +655,10 @@ fn hardened_skill_git_command(ssh_pin: Option<(&str, IpAddr)>) -> Command {
     let null_dev = if cfg!(windows) { "NUL" } else { "/dev/null" };
     let ssh_cmd = match ssh_pin {
         Some((host, ip)) => format!(
-            "ssh -F {null_dev} -o UserKnownHostsFile={null_dev} -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o IdentitiesOnly=yes -o IdentityAgent=none -o HostName={ip} -o HostKeyAlias={host}"
+            "ssh -F {null_dev} -o UserKnownHostsFile={null_dev} -o IdentityFile=none -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o IdentitiesOnly=yes -o IdentityAgent=none -o HostName={ip} -o HostKeyAlias={host}"
         ),
         None => format!(
-            "ssh -F {null_dev} -o UserKnownHostsFile={null_dev} -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o IdentitiesOnly=yes -o IdentityAgent=none"
+            "ssh -F {null_dev} -o UserKnownHostsFile={null_dev} -o IdentityFile=none -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o IdentitiesOnly=yes -o IdentityAgent=none"
         ),
     };
     cmd.env("GIT_CONFIG_NOSYSTEM", "1")

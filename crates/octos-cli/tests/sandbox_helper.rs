@@ -270,13 +270,47 @@ fn linux_landlock_helper_confines_filesystem_env_and_network() {
             "seccomp/Landlock must block tgkill($PPID, $PPID, 0)"
         );
 
-        // Abstract Unix socket escape must be blocked on all Linux kernels.
+        // `setpgid(0, $PPID)` + `kill(0, 0)` and direct `kill(0, 0)` must be blocked.
+        let setpgid_bypass = Command::new(bin)
+            .env("HOME", fake_home.path())
+            .args([
+                SANDBOX_HELPER_ARG,
+                "--workspace",
+                ws.path().to_str().unwrap(),
+                "--cwd",
+                ws.path().to_str().unwrap(),
+                "--scratch",
+                scratch.path().to_str().unwrap(),
+                "--",
+                &format!(
+                    "/usr/bin/python3 -c \"import os, sys; ok=False\ntry:\n os.setpgid(0, {})\n os.kill(0, 0)\n ok=True\nexcept OSError:\n pass\ntry:\n os.kill(0, 0)\n ok=True\nexcept OSError:\n pass\nsys.exit(0 if ok else 1)\"",
+                    std::process::id()
+                ),
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            !setpgid_bypass.status.success(),
+            "seccomp/Landlock must block setpgid+kill(0) and direct kill(0)"
+        );
+
+        // Abstract Unix socket escape (both STREAM socket() and DGRAM socketpair() -> sendto()) must be blocked.
         let abstract_name = format!("octos-test-abstract-{}", std::process::id());
         let mut abstract_server = Command::new("/usr/bin/python3")
             .args([
                 "-c",
                 &format!(
                     "import socket, time; s=socket.socket(socket.AF_UNIX, socket.SOCK_STREAM); s.bind('\\0{abstract_name}'); s.listen(1); time.sleep(5)"
+                ),
+            ])
+            .spawn()
+            .unwrap();
+        let abstract_dgram_name = format!("octos-test-dgram-{}", std::process::id());
+        let mut abstract_dgram_server = Command::new("/usr/bin/python3")
+            .args([
+                "-c",
+                &format!(
+                    "import socket, time; s=socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM); s.bind('\\0{abstract_dgram_name}'); time.sleep(5)"
                 ),
             ])
             .spawn()
@@ -299,11 +333,56 @@ fn linux_landlock_helper_confines_filesystem_env_and_network() {
             ])
             .output()
             .unwrap();
+        let abstract_dgram_client = Command::new(bin)
+            .env("HOME", fake_home.path())
+            .args([
+                SANDBOX_HELPER_ARG,
+                "--workspace",
+                ws.path().to_str().unwrap(),
+                "--cwd",
+                ws.path().to_str().unwrap(),
+                "--scratch",
+                scratch.path().to_str().unwrap(),
+                "--",
+                &format!(
+                    "/usr/bin/python3 -c \"import socket; a,b=socket.socketpair(socket.AF_UNIX, socket.SOCK_DGRAM); a.sendto(b'hi', '\\0{abstract_dgram_name}')\""
+                ),
+            ])
+            .output()
+            .unwrap();
         let _ = abstract_server.kill();
         let _ = abstract_server.wait();
+        let _ = abstract_dgram_server.kill();
+        let _ = abstract_dgram_server.wait();
         assert!(
             !abstract_client.status.success(),
-            "seccomp/Landlock must block connecting to host abstract Unix sockets"
+            "seccomp/Landlock must block connecting to host abstract STREAM Unix sockets"
+        );
+        assert!(
+            !abstract_dgram_client.status.success(),
+            "seccomp/Landlock must block socketpair(AF_UNIX, SOCK_DGRAM) -> abstract Unix socket sendto"
+        );
+
+        // Anonymous SOCK_STREAM socketpair intra-process IPC still works cleanly.
+        let stream_pair_ok = Command::new(bin)
+            .env("HOME", fake_home.path())
+            .args([
+                SANDBOX_HELPER_ARG,
+                "--workspace",
+                ws.path().to_str().unwrap(),
+                "--cwd",
+                ws.path().to_str().unwrap(),
+                "--scratch",
+                scratch.path().to_str().unwrap(),
+                "--",
+                "/usr/bin/python3 -c \"import socket; a,b=socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM); a.sendall(b'ok'); assert b.recv(2)==b'ok'\"",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            stream_pair_ok.status.success(),
+            "anonymous SOCK_STREAM socketpair should remain usable: {}",
+            String::from_utf8_lossy(&stream_pair_ok.stderr)
         );
     }
 
