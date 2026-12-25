@@ -736,6 +736,34 @@ impl ApprovalSink for HarnessHook {
             .unwrap_or_else(|e| e.into_inner())
             .insert(request_id.clone(), (self.session_id.clone(), tx));
 
+        struct PendingApprovalCleanup {
+            pending_approvals: PendingApprovalMap,
+            events: mpsc::UnboundedSender<TurnEvent>,
+            request_id: String,
+            resolved: bool,
+        }
+
+        impl Drop for PendingApprovalCleanup {
+            fn drop(&mut self) {
+                self.pending_approvals
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&self.request_id);
+                if !self.resolved {
+                    let _ = self.events.send(TurnEvent::ApprovalCancelled {
+                        request_id: self.request_id.clone(),
+                    });
+                }
+            }
+        }
+
+        let mut cleanup = PendingApprovalCleanup {
+            pending_approvals: self.pending_approvals.clone(),
+            events: self.events.clone(),
+            request_id: request_id.clone(),
+            resolved: false,
+        };
+
         let approval = PendingApproval {
             request_id: request_id.clone(),
             session_id: self.session_id.clone(),
@@ -748,22 +776,14 @@ impl ApprovalSink for HarnessHook {
         let _ = self.events.send(TurnEvent::ApprovalRequested(approval));
 
         let decision = tokio::select! {
-            _ = self.cancel.cancelled() => {
-                self.pending_approvals
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .remove(&request_id);
-                let _ = self.events.send(TurnEvent::ApprovalCancelled { request_id });
-                return false;
-            }
+            _ = self.cancel.cancelled() => return false,
             res = rx => match res {
                 Ok(d) => d,
-                Err(_) => {
-                    let _ = self.events.send(TurnEvent::ApprovalCancelled { request_id });
-                    return false;
-                }
+                Err(_) => return false,
             }
         };
+
+        cleanup.resolved = true;
 
         if self.allow_saved_approval_scopes && matches!(decision, ApprovalDecision::AllowSession) {
             self.session_allowed_tools
@@ -3573,5 +3593,135 @@ mod tests {
                 .is_err(),
             "server must reject non-Google token_uri in Vertex service account JSON"
         );
+    }
+
+    #[tokio::test]
+    async fn interrupt_during_pending_approval_cancels_matching_turn_and_clears_pending() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("workspace");
+        std::fs::create_dir_all(&ws).unwrap();
+        let store = Arc::new(octos_store::Store::open(dir.path()).unwrap());
+        let owner = store
+            .ensure_user_with_id(
+                "usr_owner",
+                "owner@example.com",
+                "Owner",
+                octos_ui_protocol::UserRole::User,
+            )
+            .unwrap();
+        let intruder = store
+            .ensure_user_with_id(
+                "usr_intruder",
+                "intruder@example.com",
+                "Intruder",
+                octos_ui_protocol::UserRole::User,
+            )
+            .unwrap();
+        let owner_id = crate::auth::AuthIdentity {
+            user: owner.clone(),
+            is_admin_token: false,
+            raw_token: None,
+        };
+        let intruder_id = crate::auth::AuthIdentity {
+            user: intruder.clone(),
+            is_admin_token: false,
+            raw_token: None,
+        };
+        let (sess, _) = store
+            .open_or_create_session(
+                None,
+                &owner.id,
+                &owner.id,
+                &ws.to_string_lossy(),
+                None,
+                Some("approval cancel"),
+            )
+            .unwrap();
+        let backend = Arc::new(HarnessTurnBackend::with_provider(Arc::new(
+            ScriptedProvider {
+                step: AtomicUsize::new(0),
+            },
+        )));
+        let mut cfg = crate::ServerConfig::new("127.0.0.1:0".parse().unwrap(), false, ws.clone());
+        cfg.allow_missing_connect_info_for_tests = true;
+        let state = crate::AppState::new(cfg, store, backend.clone());
+        let mut rx = state.hub.subscribe_events();
+
+        let started = crate::rpc::dispatch(
+            &state,
+            &owner_id,
+            octos_ui_protocol::methods::TURN_START,
+            json!({
+                "session_id": sess.session_id,
+                "input": "create hello.txt",
+                "permission_profile": "sandbox"
+            }),
+        )
+        .await
+        .unwrap();
+        let turn_id = started["turn_id"].as_str().unwrap().to_string();
+
+        let mut saw_cancelled = false;
+        let mut saw_turn_error = false;
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        while tokio::time::Instant::now() < deadline {
+            let ev = tokio::time::timeout(std::time::Duration::from_secs(2), rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            if ev.session_id != sess.session_id {
+                continue;
+            }
+            if ev.notification.method == octos_ui_protocol::events::APPROVAL_REQUESTED {
+                // Intruder must not interrupt owner's turn.
+                let denied = crate::rpc::dispatch(
+                    &state,
+                    &intruder_id,
+                    octos_ui_protocol::methods::TURN_INTERRUPT,
+                    json!({ "session_id": sess.session_id, "turn_id": turn_id }),
+                )
+                .await;
+                assert!(denied.is_err());
+
+                // Stale turn_id must not interrupt the active turn.
+                let stale = crate::rpc::dispatch(
+                    &state,
+                    &owner_id,
+                    octos_ui_protocol::methods::TURN_INTERRUPT,
+                    json!({ "session_id": sess.session_id, "turn_id": "trn_stale" }),
+                )
+                .await
+                .unwrap();
+                assert_eq!(stale["interrupted"], json!(false));
+                assert_eq!(backend.pending_approvals.lock().unwrap().len(), 1);
+
+                // Matching turn_id cancels the turn and its pending approval.
+                let active = crate::rpc::dispatch(
+                    &state,
+                    &owner_id,
+                    octos_ui_protocol::methods::TURN_INTERRUPT,
+                    json!({ "session_id": sess.session_id, "turn_id": turn_id }),
+                )
+                .await
+                .unwrap();
+                assert_eq!(active["interrupted"], json!(true));
+            } else if ev.notification.method == octos_ui_protocol::events::APPROVAL_CANCELLED {
+                assert!(
+                    !saw_turn_error,
+                    "approval/cancelled must arrive before turn/error"
+                );
+                saw_cancelled = true;
+            } else if ev.notification.method == octos_ui_protocol::events::TURN_ERROR {
+                saw_turn_error = true;
+                break;
+            }
+        }
+        assert!(saw_cancelled, "expected approval/cancelled event");
+        assert!(saw_turn_error, "expected turn/error event");
+        assert!(
+            backend.pending_approvals.lock().unwrap().is_empty(),
+            "pending_approvals must be empty after interrupt"
+        );
+        assert!(!ws.join("hello.txt").exists());
     }
 }

@@ -124,10 +124,11 @@ impl SessionHub {
         }
     }
 
-    pub async fn interrupt_turn(&self, session_id: &str) -> bool {
+    pub async fn interrupt_turn(&self, session_id: &str, turn_id: Option<&str>) -> bool {
         let map = self.sessions.read().await;
         if let Some(st) = map.get(session_id)
             && let Some(handle) = &st.active_turn
+            && turn_id.is_none_or(|id| id == handle.turn_id)
         {
             handle.cancel();
             return true;
@@ -255,6 +256,21 @@ pub fn new_shared_hub() -> Arc<SessionHub> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn late_interrupt_does_not_cancel_the_next_turn() {
+        let hub = SessionHub::new();
+        let active = TurnHandle::new("new");
+        hub.register_turn("session", "owner", None, active.clone())
+            .await
+            .unwrap();
+
+        assert!(!hub.interrupt_turn("session", Some("old")).await);
+        assert!(!hub.interrupt_turn("other", Some("new")).await);
+        assert!(!active.is_cancelled());
+        assert!(hub.interrupt_turn("session", Some("new")).await);
+        assert!(active.is_cancelled());
+    }
 
     #[tokio::test]
     async fn finish_turn_prunes_idle_session_state_from_hub() {

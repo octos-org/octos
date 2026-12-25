@@ -430,6 +430,7 @@ pub struct TurnStartResult {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TurnInterruptParams {
     pub session_id: String,
+    /// When supplied, only cancel this turn. Omission targets the session's current turn.
     #[serde(default)]
     pub turn_id: Option<String>,
 }

@@ -411,7 +411,7 @@ pub async fn dispatch(
         methods::SESSION_DELETE => {
             let p: SessionIdParams = parse_params(params)?;
             let _ = load_session_for_write(state, identity, &p.session_id)?;
-            state.hub.interrupt_turn(&p.session_id).await;
+            state.hub.interrupt_turn(&p.session_id, None).await;
             state.backend.close_session(&p.session_id).await;
             state
                 .store
@@ -499,7 +499,10 @@ pub async fn dispatch(
         methods::TURN_INTERRUPT => {
             let p: TurnInterruptParams = parse_params(params)?;
             let _ = load_session_for_write(state, identity, &p.session_id)?;
-            let interrupted = state.hub.interrupt_turn(&p.session_id).await;
+            let interrupted = state
+                .hub
+                .interrupt_turn(&p.session_id, p.turn_id.as_deref())
+                .await;
             Ok(json!({ "ok": true, "interrupted": interrupted }))
         }
 
