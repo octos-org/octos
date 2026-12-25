@@ -5,46 +5,41 @@ Owner: repo maintainers. See also
 
 ## What CI runs
 
-`.github/workflows/ci.yml` runs on every PR, in the merge queue, on `main` and nightly:
+`.github/workflows/ci.yml` runs for PRs targeting `main` and `next`, in the merge queue, on pushes to both branches and nightly.
 
 | job | what it checks |
 | --- | --- |
-| `check` | `cargo fmt --all -- --check`; the workspace compiles on Linux (`cargo check --workspace --all-targets --locked`) |
-| `check-features` | octos-cli compiles with the release feature set on Linux (`cargo check -p octos-cli --all-targets --features $FEATURES --locked`) |
-| `check-windows` | the same compile on Windows; on `main` after merge and nightly only |
-| `check-darwin` | the same compile on macOS; on `main` after merge and nightly only |
-| `check-no-default` | octos-cli compiles with `--no-default-features` on Linux; on `main` after merge and nightly only |
-| `kept-tests` | the kept Rust tests, run by exact name. The run must pass exactly the listed count, so a deleted or renamed kept test fails the job |
-| `CI required` | succeeds only when `check`, `check-features` and `kept-tests` succeeded; also runs `scripts/ci-budget-check.py` |
+| `check` | Rust formatting, locked workspace compilation and Clippy for all targets, then all workspace tests on Linux |
+| `check-windows` | Locked workspace compilation on Windows after merges to `main`, nightly and on manual runs |
+| `check-darwin` | The same compilation on macOS |
+| `CI required` | Requires `check` to succeed and runs `scripts/ci-budget-check.py` |
 
 A PR waits on Linux only. A red `check-windows` or `check-darwin` on `main`
 is fixed at once, or the commit that broke it is reverted.
 
-There are no other test jobs and no ratchet or lint gates. Beyond these
-checks, behaviour is guarded by the compiler and by a daily real-model run.
+The 3.0 CLI ships with the workspace defaults. The full suite replaces the
+short list of 2.x tests. See [the 2.x policy](https://github.com/octos-org/octos/blob/release/v2/docs/CI_POLICY.md)
+for its release features and test selection.
 
 ### Duration budget
 
 A PR and its merge-queue run must finish within 10 minutes. `CI required`
 runs `scripts/ci-budget-check.py`, which fails when:
 
-- a job other than `check`, `check-features` and `kept-tests` runs for
-  PRs or the merge queue, or `CI required` needs a different set;
+- `ci.yml` runs PR jobs beyond `check` and `CI required`, or `CI required`
+  does not depend on `check`
 - any job that runs for PRs (in any workflow) has no `timeout-minutes` or one
-  above 10;
-- `kept-tests` lists more than 30 tests.
+  above 10
 
-The same script keeps `crates/octos-kernel` (the agent loop) small and clean. It fails when:
+The same script checks the kernel. It fails when:
 
-- the kernel depends on an octos crate other than `octos-core` and `octos-llm`;
-- its sources exceed 3,500 non-blank lines;
+- the kernel depends on an Octos crate other than `octos-llm`
+- the kernel has default features or `octos-llm` depends on it
+- its sources exceed 3,500 non-blank lines
 - a kernel source line names a product concept (team, pptx, browser, voice,
-  autonomy, OUP, or an IM channel).
+  autonomy, OUP, or an IM channel)
 
-Product features reach the loop through its `Tool`, `Hook` and `Extension` traits from the crates above it.
-The kernel's optional `tools` feature holds only a shell tool, three file tools and a few general extensions; it is off by default and adds no dependency.
-
-`ci.yml` itself caps the jobs (`check`, `check-features` and `kept-tests` 10 minutes) and the kept tests' own run time at 180 seconds.
+Product policy enters the loop through the `Tools` and `Hook` traits.
 
 A PR that changes `.github/workflows/` or the budget check must be authored by @BH3GEI or carry an APPROVED review
 from @BH3GEI; after the approval, re-run the failed `CI required` job. This
@@ -108,12 +103,6 @@ Rules 8–10 skip net-deletion PRs. See also the hard rules at the top of
 After editing the body, labels or reviews, re-run the failed `CI required`
 job.
 
-### Changing the kept tests
-
-The kept test list is the `Run the kept tests` step of `kept-tests`. To add
-or drop a test, edit that step: the filter names, the expected count and, for
-a new crate, its `-p` target. Tests outside that list are not run in CI and should not be added.
-
 ## Rules
 
 ### 1. Required checks
@@ -138,7 +127,7 @@ match `<type>/<description>` (lower-case). Valid types: `feat`, `feature`,
 
 - it is an ancestor of `main`, **or** every patch on it is already in `main`
   (squash/rebase-merged — checked with `git cherry`),
-- it does not match a protected pattern (`main`, `develop`, `master`,
+- it does not match a protected pattern (`main`, `next`, `develop`, `master`,
   `release/*`, `hotfix*`, `chore/release*`, `appcard/*`), and
 - it has no open PR.
 

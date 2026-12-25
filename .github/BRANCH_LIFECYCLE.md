@@ -59,7 +59,7 @@ gone.
 | no commit in 30 days, unmerged, no open PR | **not** automatic — appears in the audit for human review |
 | ancestor of `main` / patch-equivalent | automatically by the weekly sweep |
 | `backup/`, `archive/` snapshots | treated as stale; swept once idle |
-| `main`, `develop`, `master`, `release/*`, `hotfix*`, `chore/release*`, `appcard/*` | never |
+| `main`, `next`, `develop`, `master`, `release/*`, `hotfix*`, `chore/release*`, `appcard/*` | never |
 | any branch with an open PR | never |
 
 Every sweep is reversible: the workflow uploads a SHA manifest and a git bundle
@@ -82,4 +82,5 @@ for the baseline audit that started this policy.
 deletion of `main` are blocked. Since 2026-12-01 no approving review is required
 (the required approving review count was lowered from 1 to 0), so that small
 cleanups and fixes do not wait on reviewer availability. Reviews are still
-welcome and can be requested on any PR.
+welcome and can be requested on any PR. Changes to workflows or the CI budget
+check still require review under the [CI policy](../docs/CI_POLICY.md).
