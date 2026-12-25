@@ -52,7 +52,17 @@ pub fn is_disallowed_ip(ip: IpAddr) -> bool {
             {
                 return is_disallowed_ip(IpAddr::V4(v4));
             }
-            let seg0 = v6.segments()[0];
+            let seg = v6.segments();
+            if seg[0] == 0x0064 && seg[1] == 0xff9b && seg[2..6] == [0, 0, 0, 0] {
+                let embedded = std::net::Ipv4Addr::new(
+                    (seg[6] >> 8) as u8,
+                    seg[6] as u8,
+                    (seg[7] >> 8) as u8,
+                    seg[7] as u8,
+                );
+                return is_disallowed_ip(IpAddr::V4(embedded));
+            }
+            let seg0 = seg[0];
             v6.is_loopback()
                 || v6.is_unspecified()
                 || v6.is_multicast()
@@ -72,6 +82,7 @@ fn is_disallowed_hostname(host: &str) -> bool {
         || lower.ends_with(".internal")
         || lower == "metadata"
         || lower == "metadata.google.internal"
+        || lower == "metadata.goog"
 }
 
 /// Synchronously validate a parsed URL's host against private literal IPs and local hostnames.
@@ -120,18 +131,69 @@ pub fn validate_http_url_static(raw_url: &str, allow_private: bool) -> Result<ur
     Ok(parsed)
 }
 
-/// Validate an outbound HTTP(S) URL (including DNS resolution when `!allow_private`) and return a
-/// `reqwest::Client` with redirects disabled and resolved addresses pinned.
-pub async fn build_safe_http_client(
+/// Synchronously validate an LLM provider `base_url` against disallowed schemes (including
+/// `unix://` / raw socket paths when `!allow_private`) and private/local literal hosts.
+pub fn validate_llm_base_url_static(
+    provider: &str,
     raw_url: &str,
     allow_private: bool,
-    timeout: Duration,
-) -> Result<reqwest::Client, String> {
-    let parsed = validate_http_url_static(raw_url, allow_private)?;
-    let mut builder = reqwest::Client::builder()
-        .timeout(timeout)
-        .redirect(reqwest::redirect::Policy::none());
+) -> Result<(), String> {
+    let trimmed = raw_url.trim();
+    if provider.trim().eq_ignore_ascii_case("oasp") {
+        if allow_private {
+            if trimmed.is_empty() {
+                return Err("OASP base_url must not be empty".into());
+            }
+            return Ok(());
+        }
+        let ws_url = octos_llm::oasp::normalize_ws_url(trimmed).map_err(|_| {
+            "OASP unix sockets and non-HTTP/WS URLs require solo mode or OCTOS_ALLOW_PRIVATE_URLS=1"
+                .to_string()
+        })?;
+        validate_url_host_static(&ws_url, false)?;
+        return Ok(());
+    }
+    let _ = validate_http_url_static(trimmed, allow_private)?;
+    Ok(())
+}
 
+/// Validate an OASP endpoint at connection time (rejecting `unix://` and private DNS resolutions
+/// when `!allow_private`).
+pub async fn validate_oasp_endpoint(raw_url: &str, allow_private: bool) -> Result<(), String> {
+    if allow_private {
+        return Ok(());
+    }
+    let ws_url = octos_llm::oasp::normalize_ws_url(raw_url.trim()).map_err(|_| {
+        "OASP unix sockets and non-HTTP/WS URLs require solo mode or OCTOS_ALLOW_PRIVATE_URLS=1"
+            .to_string()
+    })?;
+    validate_url_host_static(&ws_url, false)?;
+    if let Some(url::Host::Domain(domain)) = ws_url.host() {
+        let port = ws_url.port_or_known_default().unwrap_or(80);
+        let addrs: Vec<SocketAddr> = tokio::net::lookup_host((domain, port))
+            .await
+            .map_err(|e| format!("failed to resolve host `{domain}`: {e}"))?
+            .collect();
+        if addrs.is_empty() {
+            return Err(format!("host `{domain}` resolved to no addresses"));
+        }
+        for addr in &addrs {
+            if is_disallowed_ip(addr.ip()) {
+                return Err(
+                    "outbound requests to loopback, private, or link-local IP addresses are not allowed"
+                        .into(),
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn resolve_and_pin_http_client(
+    mut builder: reqwest::ClientBuilder,
+    parsed: &url::Url,
+    allow_private: bool,
+) -> Result<reqwest::Client, String> {
     if !allow_private && let Some(url::Host::Domain(domain)) = parsed.host() {
         let port = parsed.port_or_known_default().unwrap_or(80);
         let addrs: Vec<SocketAddr> = tokio::net::lookup_host((domain, port))
@@ -155,6 +217,34 @@ pub async fn build_safe_http_client(
     builder
         .build()
         .map_err(|e| format!("failed to build HTTP client: {e}"))
+}
+
+/// Validate an outbound LLM HTTP(S) URL (including DNS resolution when `!allow_private`) and
+/// return a streaming-capable `reqwest::Client` with redirects disabled and resolved IPs pinned.
+pub async fn build_safe_llm_http_client(
+    raw_url: &str,
+    allow_private: bool,
+) -> Result<reqwest::Client, String> {
+    let parsed = validate_http_url_static(raw_url, allow_private)?;
+    let builder = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(20))
+        .read_timeout(Duration::from_secs(300))
+        .redirect(reqwest::redirect::Policy::none());
+    resolve_and_pin_http_client(builder, &parsed, allow_private).await
+}
+
+/// Validate an outbound HTTP(S) URL (including DNS resolution when `!allow_private`) and return a
+/// `reqwest::Client` with redirects disabled and resolved addresses pinned.
+pub async fn build_safe_http_client(
+    raw_url: &str,
+    allow_private: bool,
+    timeout: Duration,
+) -> Result<reqwest::Client, String> {
+    let parsed = validate_http_url_static(raw_url, allow_private)?;
+    let builder = reqwest::Client::builder()
+        .timeout(timeout)
+        .redirect(reqwest::redirect::Policy::none());
+    resolve_and_pin_http_client(builder, &parsed, allow_private).await
 }
 
 fn is_sensitive_header_name(name: &str) -> bool {
@@ -466,6 +556,62 @@ pub fn list_local_skills(roots: &[&Path]) -> Vec<SkillSummary> {
     list_local_skills_with_bundled(roots, bundled.as_deref())
 }
 
+/// Verify that `candidate` is a regular non-symlink file with no symlink components under `root`
+/// and whose canonical path stays strictly inside `root.canonicalize()`.
+pub(crate) fn confined_skill_file(root: &Path, candidate: &Path) -> Option<std::path::PathBuf> {
+    let canon_root = root.canonicalize().ok()?;
+    let rel = candidate.strip_prefix(root).ok()?;
+    let mut cur = root.to_path_buf();
+    let mut comps = rel.components().peekable();
+    while let Some(comp) = comps.next() {
+        let std::path::Component::Normal(part) = comp else {
+            return None;
+        };
+        cur.push(part);
+        let meta = std::fs::symlink_metadata(&cur).ok()?;
+        if meta.file_type().is_symlink() {
+            return None;
+        }
+        if comps.peek().is_some() {
+            if !meta.is_dir() {
+                return None;
+            }
+        } else if !meta.is_file() {
+            return None;
+        }
+    }
+    let canon = cur.canonicalize().ok()?;
+    if !canon.starts_with(&canon_root) {
+        return None;
+    }
+    Some(canon)
+}
+
+/// Read a bounded UTF-8 text file after verifying it is a non-symlink regular file under `root`.
+pub(crate) fn read_confined_skill_file(roots: &[&Path], raw_path: &str) -> eyre::Result<String> {
+    use std::io::Read as _;
+
+    let candidate = Path::new(raw_path);
+    let mut matched: Option<std::path::PathBuf> = None;
+    for root in roots {
+        if let Some(canon) = confined_skill_file(root, candidate) {
+            matched = Some(canon);
+            break;
+        }
+    }
+    let Some(canon) = matched else {
+        eyre::bail!("skill path is not a regular file inside allowed roots");
+    };
+    let file = std::fs::File::open(&canon)?;
+    let mut buf = Vec::new();
+    file.take((MAX_SKILL_BYTES as u64).saturating_add(1))
+        .read_to_end(&mut buf)?;
+    if buf.len() > MAX_SKILL_BYTES {
+        eyre::bail!("skill file exceeds maximum size of {MAX_SKILL_BYTES} bytes");
+    }
+    Ok(String::from_utf8_lossy(&buf).to_string())
+}
+
 fn list_local_skills_with_bundled(
     roots: &[&Path],
     bundled_dir: Option<&Path>,
@@ -478,46 +624,63 @@ fn list_local_skills_with_bundled(
         }
         for filename in ["AGENTS.md", "SKILL.md"] {
             let candidate = root.join(filename);
-            if candidate.is_file() {
+            if let Some(canon) = confined_skill_file(root, &candidate) {
                 out.push(SkillSummary {
                     name: filename.to_string(),
                     path: candidate.to_string_lossy().to_string(),
-                    description: first_non_empty_line(&candidate),
+                    description: first_non_empty_line(&canon),
                 });
             }
         }
         let skills_dir = root.join("skills");
-        if let Ok(rd) = std::fs::read_dir(&skills_dir) {
+        if std::fs::symlink_metadata(&skills_dir)
+            .is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir())
+            && let Ok(rd) = std::fs::read_dir(&skills_dir)
+        {
             let mut entries: Vec<_> = rd.flatten().collect();
             entries.sort_by_key(|e| e.file_name());
             for entry in entries {
+                if !entry
+                    .file_type()
+                    .is_ok_and(|ft| !ft.is_symlink() && ft.is_dir())
+                {
+                    continue;
+                }
                 let p = entry.path().join("SKILL.md");
-                if p.is_file() {
+                if let Some(canon) = confined_skill_file(root, &p) {
                     let name = entry.file_name().to_string_lossy().to_string();
                     seen_named.insert(name.clone());
                     out.push(SkillSummary {
                         name,
                         path: p.to_string_lossy().to_string(),
-                        description: first_non_empty_line(&p),
+                        description: first_non_empty_line(&canon),
                     });
                 }
             }
         }
     }
     if let Some(bundled) = bundled_dir
+        && std::fs::symlink_metadata(bundled)
+            .is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir())
         && let Ok(rd) = std::fs::read_dir(bundled)
     {
         let mut entries: Vec<_> = rd.flatten().collect();
         entries.sort_by_key(|e| e.file_name());
         for entry in entries {
+            if !entry
+                .file_type()
+                .is_ok_and(|ft| !ft.is_symlink() && ft.is_dir())
+            {
+                continue;
+            }
             let p = entry.path().join("SKILL.md");
-            if p.is_file() {
+            if let Some(canon) = confined_skill_file(bundled, &p) {
                 let name = entry.file_name().to_string_lossy().to_string();
                 if seen_named.insert(name.clone()) {
                     out.push(SkillSummary {
                         name,
                         path: p.to_string_lossy().to_string(),
-                        description: first_non_empty_line(&p),
+                        description: first_non_empty_line(&canon),
                     });
                 }
             }
@@ -527,7 +690,12 @@ fn list_local_skills_with_bundled(
 }
 
 fn first_non_empty_line(path: &Path) -> Option<String> {
-    let text = std::fs::read_to_string(path).ok()?;
+    use std::io::Read as _;
+
+    let file = std::fs::File::open(path).ok()?;
+    let mut buf = Vec::new();
+    file.take(64 * 1024).read_to_end(&mut buf).ok()?;
+    let text = String::from_utf8_lossy(&buf);
     let mut lines = text.lines().map(str::trim);
     if lines.next() == Some("---") {
         let mut frontmatter_desc = None;
@@ -1015,5 +1183,48 @@ mod tests {
             listed[1].description.as_deref(),
             Some("DesignCraft Editorial")
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn list_and_read_local_skills_skip_and_reject_symlinks() {
+        use std::os::unix::fs::symlink;
+
+        let outside = tempfile::tempdir().unwrap();
+        let secret = outside.path().join("secret.txt");
+        std::fs::write(&secret, "TOP_SECRET_CREDENTIAL").unwrap();
+
+        let ws = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(ws.path().join("skills/good")).unwrap();
+        std::fs::create_dir_all(ws.path().join("skills/evil")).unwrap();
+        let good_skill = ws.path().join("skills/good/SKILL.md");
+        std::fs::write(&good_skill, "# Good Skill\nSafe content").unwrap();
+
+        let evil_agents = ws.path().join("AGENTS.md");
+        let evil_root_skill = ws.path().join("SKILL.md");
+        let evil_nested_skill = ws.path().join("skills/evil/SKILL.md");
+        symlink(&secret, &evil_agents).unwrap();
+        symlink(&secret, &evil_root_skill).unwrap();
+        symlink(&secret, &evil_nested_skill).unwrap();
+
+        let listed = list_local_skills_with_bundled(&[ws.path()], None);
+        let names: Vec<_> = listed.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names, vec!["good"]);
+        assert!(!listed.iter().any(|s| {
+            s.description
+                .as_deref()
+                .unwrap_or_default()
+                .contains("TOP_SECRET")
+        }));
+
+        let ok = read_confined_skill_file(&[ws.path()], good_skill.to_str().unwrap()).unwrap();
+        assert!(ok.contains("Safe content"));
+        for bad in [&evil_agents, &evil_root_skill, &evil_nested_skill, &secret] {
+            assert!(
+                read_confined_skill_file(&[ws.path()], bad.to_str().unwrap()).is_err(),
+                "must reject symlink or out-of-root skill read: {}",
+                bad.display()
+            );
+        }
     }
 }

@@ -107,8 +107,8 @@ impl HarnessTurnBackend {
             session_allowed_tools: Arc::new(StdMutex::new(HashMap::new())),
             data_dir: None,
             provider_override: None,
-            allow_full_permission: true,
-            allow_private_mcp_urls: true,
+            allow_full_permission: false,
+            allow_private_mcp_urls: false,
         }
     }
 
@@ -249,7 +249,7 @@ impl HarnessTurnBackend {
 
     /// The provider of this turn, where its failover warnings go (when the
     /// session keeps it), and the resolved model name for limit lookup.
-    fn resolve_provider(&self, req: &TurnRequest) -> Result<ResolvedProvider> {
+    async fn resolve_provider(&self, req: &TurnRequest) -> Result<ResolvedProvider> {
         if let Some(ref p) = self.provider_override {
             let model = req
                 .model
@@ -276,26 +276,37 @@ impl HarnessTurnBackend {
                 }
             })
             .collect();
-        let mut pool = self.providers.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(kept) = pool
-            .get(&req.session_id)
-            .filter(|kept| kept.primary == primary && kept.backups == backups)
         {
-            return Ok(ResolvedProvider {
-                provider: kept.provider.clone(),
-                warnings: Some(kept.warnings.clone()),
-                model: Some(resolved_model),
-            });
+            let pool = self.providers.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(kept) = pool
+                .get(&req.session_id)
+                .filter(|kept| kept.primary == primary && kept.backups == backups)
+            {
+                return Ok(ResolvedProvider {
+                    provider: kept.provider.clone(),
+                    warnings: Some(kept.warnings.clone()),
+                    model: Some(resolved_model),
+                });
+            }
         }
         let warnings = Warnings::default();
-        let provider = build_provider(&primary, &backups, warnings.clone())?;
+        let provider = build_provider(
+            &primary,
+            &backups,
+            warnings.clone(),
+            self.allow_private_mcp_urls,
+        )
+        .await?;
         let kept = Kept {
             primary,
             backups,
             provider: provider.clone(),
             warnings: warnings.clone(),
         };
-        pool.insert(req.session_id.clone(), kept);
+        self.providers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(req.session_id.clone(), kept);
         Ok(ResolvedProvider {
             provider,
             warnings: Some(warnings),
@@ -310,20 +321,40 @@ struct ResolvedProvider {
     model: Option<String>,
 }
 
-fn build_provider(
-    primary: &Route,
-    backups: &[Route],
-    warnings: Warnings,
-) -> Result<Arc<dyn LlmProvider>> {
-    let http = |route: &Route| {
-        HttpProvider::new(
+async fn build_single_http_provider(
+    route: &Route,
+    allow_private_urls: bool,
+) -> Result<HttpProvider> {
+    if route.protocol == Protocol::Oasp {
+        crate::mcp::validate_oasp_endpoint(&route.base_url, allow_private_urls)
+            .await
+            .map_err(|msg| eyre::eyre!("{msg}"))?;
+        return Ok(HttpProvider::new(
             route.protocol,
             &route.base_url,
             route.api_key.clone(),
             route.model.clone(),
-        )
-    };
-    let primary_http = http(primary)?;
+        )?);
+    }
+    let provider = HttpProvider::new(
+        route.protocol,
+        &route.base_url,
+        route.api_key.clone(),
+        route.model.clone(),
+    )?;
+    let client = crate::mcp::build_safe_llm_http_client(&route.base_url, allow_private_urls)
+        .await
+        .map_err(|msg| eyre::eyre!("{msg}"))?;
+    Ok(provider.with_http_client(client))
+}
+
+async fn build_provider(
+    primary: &Route,
+    backups: &[Route],
+    warnings: Warnings,
+    allow_private_urls: bool,
+) -> Result<Arc<dyn LlmProvider>> {
+    let primary_http = build_single_http_provider(primary, allow_private_urls).await?;
     if backups.is_empty() {
         return Ok(Arc::new(primary_http));
     }
@@ -334,7 +365,7 @@ fn build_provider(
     );
     let mut named = Vec::with_capacity(backups.len());
     for (idx, route) in backups.iter().enumerate() {
-        let provider = http(route)?;
+        let provider = build_single_http_provider(route, allow_private_urls).await?;
         let provider = if idx + 1 == backups.len() {
             provider
         } else {
@@ -659,28 +690,16 @@ async fn connect_mcp_connectors(
                 env: env.clone(),
                 cwd: Some(workspace.to_path_buf()),
             },
-            McpTransport::Http { url, headers } => {
-                if !allow_private_mcp_urls
-                    && let Err(msg) = crate::mcp::build_safe_http_client(
-                        url,
-                        false,
-                        std::time::Duration::from_secs(5),
-                    )
-                    .await
-                {
-                    let _ = events.send(TurnEvent::Warning {
-                        message: format!("MCP connector `{}` blocked: {msg}", conn.name),
-                    });
-                    continue;
-                }
-                McpConfig::Http {
-                    url: url.clone(),
-                    bearer_token_env: None,
-                    headers: headers.clone(),
-                }
-            }
+            McpTransport::Http { url, headers } => McpConfig::Http {
+                url: url.clone(),
+                bearer_token_env: None,
+                headers: headers.clone(),
+            },
         };
-        if let Err(err) = manager.connect(&conn.name, cfg).await {
+        if let Err(err) = manager
+            .connect_with_policy(&conn.name, cfg, allow_private_mcp_urls)
+            .await
+        {
             let _ = events.send(TurnEvent::Warning {
                 message: format!("MCP connector `{}` failed to connect: {err}", conn.name),
             });
@@ -1039,7 +1058,10 @@ impl TurnBackend for HarnessTurnBackend {
         req: TurnRequest,
         events: mpsc::Sender<TurnEvent>,
     ) -> Result<TurnHandle> {
-        if req.permission_profile == PermissionProfile::Full && !self.allow_full_permission {
+        if req.permission_profile == PermissionProfile::Full
+            && !self.allow_full_permission
+            && !req.actor_is_admin
+        {
             eyre::bail!("full permission profile requires solo mode or admin authority");
         }
         let handle = TurnHandle::new(req.turn_id.clone());
@@ -1063,7 +1085,7 @@ impl TurnBackend for HarnessTurnBackend {
             }
         });
 
-        let provider_res = self.resolve_provider(&req);
+        let provider_res = self.resolve_provider(&req).await;
         let session_res =
             self.get_or_open_session(&req.session_id, &req.workspace_root, &req.history);
         let pending_approvals = self.pending_approvals.clone();
@@ -1672,6 +1694,7 @@ mod tests {
         );
 
         let backend = HarnessTurnBackend::with_provider(Arc::new(fp))
+            .with_allow_full_permission(true)
             .with_data_dir(data.path().to_path_buf());
         let (tx, mut rx) = mpsc::channel(32);
         let req = TurnRequest {
@@ -1710,7 +1733,8 @@ mod tests {
 
     #[tokio::test]
     async fn a_session_keeps_its_provider_while_its_routes_stay_the_same() {
-        let backend = HarnessTurnBackend::new();
+        let strict_backend = HarnessTurnBackend::new();
+        let backend = HarnessTurnBackend::new().with_allow_private_mcp_urls(true);
         let ask = |session: &str, model: &str| TurnRequest {
             session_id: session.into(),
             turn_id: "trn".into(),
@@ -1743,20 +1767,78 @@ mod tests {
             fallback_routes: Vec::new(),
             mcp_connectors: Vec::new(),
         };
-        let provider = |request: &TurnRequest| backend.resolve_provider(request).unwrap().provider;
 
-        let first = provider(&ask("a", "one"));
+        // Fail-closed default must block loopback OASP, unix:// sockets, and cloud metadata SSRF.
+        assert!(
+            strict_backend
+                .resolve_provider(&ask("a", "one"))
+                .await
+                .is_err(),
+            "default fail-closed backend must reject loopback OASP route"
+        );
+        let mut unix_req = ask("a", "one");
+        unix_req.llm_route.as_mut().unwrap().config.base_url = "unix:///var/run/docker.sock".into();
+        assert!(
+            strict_backend.resolve_provider(&unix_req).await.is_err(),
+            "default fail-closed backend must reject unix:// OASP socket route"
+        );
+        let mut meta_req = ask("a", "one");
+        meta_req.llm_route.as_mut().unwrap().config.provider = "openai".into();
+        meta_req.llm_route.as_mut().unwrap().config.base_url =
+            "http://169.254.169.254/latest/meta-data".into();
+        assert!(
+            strict_backend.resolve_provider(&meta_req).await.is_err(),
+            "default fail-closed backend must reject metadata SSRF HTTP route"
+        );
+
+        let first = backend
+            .resolve_provider(&ask("a", "one"))
+            .await
+            .unwrap()
+            .provider;
         // An `oasp` route is one whose provider has contexts to keep.
         assert!(first.control().is_some());
-        assert!(Arc::ptr_eq(&first, &provider(&ask("a", "one"))));
+        assert!(Arc::ptr_eq(
+            &first,
+            &backend
+                .resolve_provider(&ask("a", "one"))
+                .await
+                .unwrap()
+                .provider
+        ));
         // Another session has its own, and so has a turn on another model.
-        assert!(!Arc::ptr_eq(&first, &provider(&ask("b", "one"))));
-        let other = provider(&ask("a", "two"));
+        assert!(!Arc::ptr_eq(
+            &first,
+            &backend
+                .resolve_provider(&ask("b", "one"))
+                .await
+                .unwrap()
+                .provider
+        ));
+        let other = backend
+            .resolve_provider(&ask("a", "two"))
+            .await
+            .unwrap()
+            .provider;
         assert!(!Arc::ptr_eq(&first, &other));
-        assert!(Arc::ptr_eq(&other, &provider(&ask("a", "two"))));
+        assert!(Arc::ptr_eq(
+            &other,
+            &backend
+                .resolve_provider(&ask("a", "two"))
+                .await
+                .unwrap()
+                .provider
+        ));
         // A closed session keeps nothing.
         backend.close_session("a").await;
-        assert!(!Arc::ptr_eq(&other, &provider(&ask("a", "two"))));
+        assert!(!Arc::ptr_eq(
+            &other,
+            &backend
+                .resolve_provider(&ask("a", "two"))
+                .await
+                .unwrap()
+                .provider
+        ));
     }
 
     struct FailingPrimary;
@@ -1927,7 +2009,8 @@ mod tests {
                 bg_b_shell.display()
             ),
         });
-        let backend = Arc::new(HarnessTurnBackend::with_provider(provider));
+        let backend =
+            Arc::new(HarnessTurnBackend::with_provider(provider).with_allow_full_permission(true));
 
         let make_req = |sid: &str, tid: &str, input: &str| TurnRequest {
             session_id: sid.into(),
@@ -3367,8 +3450,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn parse_protocol_and_default_url_support_vertex_providers() {
+    #[tokio::test]
+    async fn parse_protocol_and_default_url_support_vertex_providers() {
         for name in [
             "vertex",
             "vertex-ai",
@@ -3464,7 +3547,9 @@ mod tests {
         )
         .unwrap();
         assert!(
-            build_provider(&path_route, &[], Warnings::default()).is_err(),
+            build_provider(&path_route, &[], Warnings::default(), false)
+                .await
+                .is_err(),
             "server must never read host SA file paths from user-stored route.api_key"
         );
 
@@ -3494,7 +3579,9 @@ mod tests {
         )
         .unwrap();
         assert!(
-            build_provider(&ssrf_route, &[], Warnings::default()).is_err(),
+            build_provider(&ssrf_route, &[], Warnings::default(), false)
+                .await
+                .is_err(),
             "server must reject non-Google token_uri in Vertex service account JSON"
         );
     }

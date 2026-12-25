@@ -773,6 +773,12 @@ pub async fn dispatch(
                 .as_deref()
                 .filter(|s| !s.trim().is_empty())
                 .unwrap_or_else(|| default_base_url_for_provider(&p.provider));
+            crate::mcp::validate_llm_base_url_static(
+                &p.provider,
+                base_url,
+                allow_private_urls(state.config.solo_mode),
+            )
+            .map_err(RpcError::permission_denied)?;
             let route = state
                 .store
                 .upsert_llm_route(
@@ -1086,8 +1092,13 @@ pub async fn dispatch(
                     "skill path is not in allowed roots",
                 ));
             }
-            let content = std::fs::read_to_string(raw_path)
-                .map_err(|e| RpcError::not_found(e.to_string()))?;
+            let mut read_roots = roots;
+            if let Some(bundled) = octos_harness::bundled_skills_dir() {
+                read_roots.push(bundled);
+            }
+            let read_root_refs: Vec<&Path> = read_roots.iter().map(PathBuf::as_path).collect();
+            let content = crate::mcp::read_confined_skill_file(&read_root_refs, raw_path)
+                .map_err(|e| RpcError::permission_denied(e.to_string()))?;
             Ok(json!({ "path": raw_path, "content": content }))
         }
         methods::SKILL_INSTALL => {
@@ -1800,7 +1811,7 @@ fn authorize_mcp_transport(
     Ok(())
 }
 
-fn resolve_non_admin_workspace_root(
+pub(crate) fn resolve_non_admin_workspace_root(
     state: &AppState,
     identity: &AuthIdentity,
     requested: Option<&str>,
@@ -3495,5 +3506,66 @@ mod tests {
             }
             other => panic!("unexpected transport: {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn profile_llm_upsert_blocks_ssrf_and_unix_oasp_when_not_solo() {
+        let (_dir, state, _solo) = make_test_state(false);
+        let alice = state
+            .store
+            .create_user("alice@example.com", "Alice", UserRole::User)
+            .unwrap();
+        let alice_id = AuthIdentity {
+            user: alice,
+            is_admin_token: false,
+            raw_token: None,
+        };
+
+        for (provider, bad_url) in [
+            ("openai", "http://169.254.169.254/latest/meta-data"),
+            ("openai", "http://127.0.0.1:8080/v1"),
+            ("openai", "http://[64:ff9b::169.254.169.254]/v1"),
+            ("anthropic", "http://metadata.goog/computeMetadata/v1"),
+            ("oasp", "unix:///var/run/docker.sock"),
+            ("oasp", "ws://127.0.0.1:8000/v1/oasp/ws"),
+            ("oasp", "ws://[::ffff:169.254.169.254]/v1/oasp/ws"),
+        ] {
+            let err = dispatch(
+                &state,
+                &alice_id,
+                methods::PROFILE_LLM_UPSERT,
+                json!({
+                    "provider": provider,
+                    "base_url": bad_url,
+                    "models": ["test-model"],
+                    "is_default": true
+                }),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(
+                err.code, -32003,
+                "expected permission denied for {provider} {bad_url}, got {err:?}"
+            );
+        }
+
+        // Solo mode still permits local OASP unix sockets.
+        let (_dir_solo, solo_state, solo_id) = make_test_state(true);
+        let ok = dispatch(
+            &solo_state,
+            &solo_id,
+            methods::PROFILE_LLM_UPSERT,
+            json!({
+                "provider": "oasp",
+                "base_url": "unix:///tmp/octos-oasp-test.sock",
+                "models": ["local-oasp"],
+                "is_default": true
+            }),
+        )
+        .await;
+        assert!(
+            ok.is_ok(),
+            "solo mode should allow local OASP unix socket: {ok:?}"
+        );
     }
 }

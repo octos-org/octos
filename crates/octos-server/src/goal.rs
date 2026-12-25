@@ -711,12 +711,35 @@ pub async fn handle_goal_create(
                 }
                 None => return Err(RpcError::permission_denied("no access to team workspace")),
             }
-        } else {
+        } else if state.config.solo_mode || identity.is_admin() {
             let ws = p
                 .workspace_root
                 .filter(|s| !s.trim().is_empty())
                 .unwrap_or_else(|| state.config.default_workspace.to_string_lossy().to_string());
             (ws, None)
+        } else {
+            let (ws, resolved_tws) = crate::rpc::resolve_non_admin_workspace_root(
+                state,
+                identity,
+                p.workspace_root.as_deref(),
+                true,
+            )?;
+            if let Some(ref tws) = resolved_tws {
+                match state
+                    .store
+                    .effective_grant_for_user(identity.team_actor(), tws)
+                    .map_err(map_team_err)?
+                {
+                    Some(g) if g.seat.can_write() => {}
+                    Some(_) => {
+                        return Err(RpcError::permission_denied(
+                            "reviewer seat is read-only; editor or owner seat required",
+                        ));
+                    }
+                    None => return Err(RpcError::permission_denied("no access to team workspace")),
+                }
+            }
+            (ws, resolved_tws)
         };
         let (sess, _) = state
             .store
@@ -1551,5 +1574,95 @@ mod tests {
         tokio::task::yield_now().await;
         let recovered = run_goal_once(&st, &goal.id, None).await.unwrap();
         assert_eq!(recovered.status, GoalStatus::Completed);
+    }
+
+    #[tokio::test]
+    async fn non_admin_goal_create_confines_workspace_and_rejects_arbitrary_host_paths() {
+        let (dir, st) = mk_state();
+        let admin = st
+            .store
+            .create_user("admin@example.com", "Admin", UserRole::Admin)
+            .unwrap();
+        let alice = st
+            .store
+            .create_user("alice@example.com", "Alice", UserRole::User)
+            .unwrap();
+        let alice_id = mk_id(alice.clone());
+
+        // 1. Arbitrary host path rejected.
+        let err = dispatch(
+            &st,
+            &alice_id,
+            methods::GOAL_CREATE,
+            json!({
+                "title": "Escape",
+                "prompt": "Read secrets",
+                "workspace_root": dir.path().to_string_lossy()
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code, -32003);
+
+        // 2. Omitting workspace_root binds to Alice's personal workspace, NOT default_workspace.
+        let created = dispatch(
+            &st,
+            &alice_id,
+            methods::GOAL_CREATE,
+            json!({ "title": "Personal", "prompt": "Work" }),
+        )
+        .await
+        .unwrap();
+        let goal: GoalRecord = serde_json::from_value(created["goal"].clone()).unwrap();
+        let expected_personal = dir
+            .path()
+            .join("workspaces")
+            .join(&alice.id)
+            .canonicalize()
+            .unwrap();
+        assert_eq!(
+            std::path::Path::new(&goal.workspace_root)
+                .canonicalize()
+                .unwrap(),
+            expected_personal
+        );
+        assert_ne!(
+            std::path::Path::new(&goal.workspace_root)
+                .canonicalize()
+                .unwrap(),
+            st.config.default_workspace.canonicalize().unwrap()
+        );
+
+        // 3. Team reviewer cannot create a goal targeting a team workspace via raw workspace_root.
+        st.store.set_team_owner(&admin.id).unwrap();
+        let tws = st
+            .store
+            .create_team_workspace(&admin.id, "shared", None)
+            .unwrap();
+        let (_, tok) = st
+            .store
+            .create_invitation(
+                &admin.id,
+                &alice.email,
+                &tws.workspace_id,
+                TeamSeat::Reviewer,
+            )
+            .unwrap();
+        st.store
+            .accept_invitation(&tok, alice_id.team_actor(), &alice.email)
+            .unwrap();
+        let err = dispatch(
+            &st,
+            &alice_id,
+            methods::GOAL_CREATE,
+            json!({
+                "title": "Reviewer Goal",
+                "prompt": "Mutate team files",
+                "workspace_root": tws.root
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code, -32003);
     }
 }
