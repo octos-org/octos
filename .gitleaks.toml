@@ -3,10 +3,53 @@ title = "octos gitleaks config"
 [extend]
 useDefault = true
 
-[allowlist]
+[[allowlists]]
 description = "Synthetic fake-secret fixtures inside secret redactor unit tests"
 paths = [
   "crates/octos-core/src/secret_redaction\\.rs$",
   "crates/octos-services/src/memory_refresh/redact\\.rs$",
   "crates/octos-cli/src/memory_refresh/redact\\.rs$",
 ]
+
+[[allowlists]]
+description = "RFC 6455 sample handshake nonce"
+condition = "AND"
+paths = ['^crates/octos-server/src/lib\.rs$']
+regexTarget = "line"
+regexes = ['^\s*\.header\("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ=="\)\s*$']
+
+[[allowlists]]
+description = "Literal value used by the storage encryption test"
+condition = "AND"
+paths = ['^crates/octos-store/src/lib\.rs$']
+regexTarget = "line"
+regexes = ['^\s*let secret_key = "sk-live-secret-api-key-99887766";\s*$']
+
+[[allowlists]]
+description = "Short-lived OAuth response in the Vertex refresh test"
+condition = "AND"
+paths = ['^crates/octos-llm/src/vertex\.rs$']
+regexTarget = "line"
+regexes = ['^\s*r#"\{"access_token":"ya29\.tok-short","expires_in":30,"token_type":"Bearer"\}"#,\s*$']
+
+[[allowlists]]
+description = "Dummy service account in the route validation test"
+condition = "AND"
+paths = ['^crates/octos-server/src/harness_backend\.rs$']
+# The scanner spans the end of the first dummy key and the next BEGIN header.
+regexTarget = "line"
+regexes = ['^\s*"private_key": "-----BEGIN PRIVATE KEY-----\\ndummy\\n-----END PRIVATE KEY-----\\n",\n(?:[^\n]*\n){30}\s*"private_key": "-----BEGIN PRIVATE KEY-----\\ndummy\\n-----END PRIVATE KEY-----\\n",\s*$']
+
+[[allowlists]]
+description = "Dummy service account in the Vertex parser test"
+condition = "AND"
+paths = ['^crates/octos-llm/src/vertex\.rs$']
+regexTarget = "line"
+regexes = ['^\s*"private_key": "-----BEGIN PRIVATE KEY-----\\ndummy\\n-----END PRIVATE KEY-----\\n",\s*$']
+
+[[allowlists]]
+description = "Incomplete service account sample in the RPC validation test"
+condition = "AND"
+paths = ['^crates/octos-server/src/rpc\.rs$']
+regexTarget = "line"
+regexes = ['^\s*"private_key": "-----BEGIN PRIVATE KEY-----\\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC\\n-----END PRIVATE KEY-----\\n",\s*$']
