@@ -208,6 +208,12 @@ fn hopscotch_default_hints(model: &str) -> ModelHints {
     ModelHints::detect(model.rsplit('/').next().unwrap_or(model))
 }
 
+fn martllm_default_hints(model: &str) -> ModelHints {
+    // MartLLM ids carry the maker (`z-ai/glm-5.3`, `anthropic/claude-sonnet-5.5`);
+    // hints are detected from the part after the last `/`, the model's own name.
+    ModelHints::detect(model.rsplit('/').next().unwrap_or(model))
+}
+
 fn zai_coding_default_hints(model: &str) -> ModelHints {
     // GLM Coding Plan rejects non-text content parts with code 1210.
     // Preserve the tool result's metadata and attachment path instead of
@@ -381,6 +387,20 @@ static ALL: &[ProviderEntry] = &[
         detect_patterns: &[],
         missing_key: "HOPSCOTCH_API_KEY not set",
         default_hints: hopscotch_default_hints,
+    },
+    // MartLLM: OpenAI-compatible API for chat models plus image, video, music
+    // and speech models under one key. Docs: <https://martllm.com/docs>.
+    // `GET /v1/models` answers the standard OpenAI list (no key needed), so
+    // discovery reuses OPENAI_MODELS. Only chat completions are wired here.
+    openai_compat_entry! {
+        name: "martllm",
+        aliases: &[],
+        api_key_env: "MARTLLM_API_KEY",
+        key_env_aliases: &[],
+        default_base_url: "https://api.martllm.com/v1",
+        detect_patterns: &[],
+        missing_key: "MARTLLM_API_KEY not set",
+        default_hints: martllm_default_hints,
     },
     openai_compat_entry! {
         name: "deepseek",
