@@ -17,7 +17,7 @@ param(
     [string]$RemoteRoot = "C:\octos",
     [string]$ServiceName = "OctosServe",
     [int]$ServePort = 8080,
-    [string]$AuthToken = "",
+    [Alias("AdminToken")][string]$AuthToken = "",
     [string]$DownloadBase = "",
     [string]$LocalBundle = "",
     [switch]$InstallDeps,
@@ -246,26 +246,25 @@ if (-not $restartOnly) {
     if (-not $octosSource) {
         throw "octos.exe not found in $bundleZip"
     }
+    if ((& $octosSource.FullName --version) -notmatch '^octos 3\.') {
+        throw "Use a matching Octos 3.x bundle for this deployment"
+    }
     Copy-Item $octosSource.FullName -Destination $octosExe -Force
     Ok "installed $octosExe"
 }
 
-$configPath = Join-Path $dataDir "config.json"
-if (-not (Test-Path -LiteralPath $configPath)) {
-    # #2496: no auth_token here — config.json is created with inherited
-    # world-readable ACLs. The token lives in the ACL-restricted
-    # serve-token file and reaches serve through the launcher's
-    # OCTOS_AUTH_TOKEN env var.
-    $config = [ordered]@{
-        provider = "openai"
-        model = "gpt-4.1-mini"
-        api_key_env = "OPENAI_API_KEY"
-        mode = "local"
+$storePath = Join-Path $dataDir "octos.db"
+if (-not (Test-Path -LiteralPath $storePath)) {
+    Push-Location $remoteRoot
+    try {
+        & $octosExe --data-dir $dataDir init
+        if ($LASTEXITCODE -ne 0) { throw "Could not initialize the Octos 3.0 store" }
+    } finally {
+        Pop-Location
     }
-    Write-Utf8NoBom $configPath ($config | ConvertTo-Json -Depth 8)
-    Ok "created $configPath"
-} else {
-    Ok "preserving existing $configPath"
+}
+if (Test-Path -LiteralPath (Join-Path $dataDir "config.json")) {
+    Write-Host "    Review legacy credentials and preview the 2.x import with octos --data-dir `"$dataDir`" migrate --dry-run"
 }
 
 if (-not (Test-Path -LiteralPath $nssmExe)) {
@@ -313,25 +312,6 @@ try {
     Remove-Item $tokenTmp -ErrorAction SilentlyContinue
 }
 
-# #2496: deploys before this change stored auth_token in config.json
-# (inherited world-readable ACLs). The restricted serve-token file
-# written above is now the only on-disk copy, so strip the stale one —
-# only after that file exists, so a failed deploy never leaves the
-# operator without any record. A config that is not valid JSON is left
-# untouched rather than failing the deploy.
-if (Test-Path -LiteralPath $configPath) {
-    try {
-        $config = Get-Content -LiteralPath $configPath -Raw | ConvertFrom-Json
-        if ($config.PSObject.Properties['auth_token']) {
-            $config.PSObject.Remove('auth_token')
-            Write-Utf8NoBom $configPath ($config | ConvertTo-Json -Depth 8)
-            Ok "removed stale auth_token from $configPath"
-        }
-    } catch {
-        Write-Host "    WARN: could not sanitize $configPath ($_)"
-    }
-}
-
 # The service runs a wrapper that reads the token from the restricted
 # file at start, never inline; a missing file refuses to start rather
 # than run with an empty token. NSSM captures stdout/stderr itself, so
@@ -340,8 +320,9 @@ if (Test-Path -LiteralPath $configPath) {
 $wrapperPath = Join-Path $dataDir "serve-launcher.cmd"
 Write-Utf8NoBom $wrapperPath @"
 @echo off
-set /p OCTOS_AUTH_TOKEN=<"$dataDir\serve-token"
-if not defined OCTOS_AUTH_TOKEN (
+set "OCTOS_ADMIN_TOKEN="
+set /p OCTOS_ADMIN_TOKEN=<"$dataDir\serve-token"
+if not defined OCTOS_ADMIN_TOKEN (
     echo [octos] serve-token file missing or empty; re-run deploy.ps1
     exit /b 1
 )
@@ -359,7 +340,7 @@ if ($LASTEXITCODE -ne 0) {
 & $nssmExe set $serviceName AppRotateFiles 1 | Out-Null
 & $nssmExe set $serviceName Start SERVICE_AUTO_START | Out-Null
 # Non-secret env only — the token arrives through the wrapper (#2496).
-& $nssmExe set $serviceName AppEnvironmentExtra "OCTOS_HOME=$dataDir" "OCTOS_DATA_DIR=$dataDir" | Out-Null
+& $nssmExe set $serviceName AppEnvironmentExtra "OCTOS_DATA_DIR=$dataDir" | Out-Null
 if ($LASTEXITCODE -ne 0) {
     throw "nssm.exe failed to set the service environment"
 }
@@ -375,7 +356,8 @@ Write-Host "    Remote root: $remoteRoot"
 Write-Host "    Binary:      $octosExe"
 Write-Host "    Data dir:    $dataDir"
 Write-Host "    Logs:        $logDir"
-Write-Host "    Dashboard:   http://$env:COMPUTERNAME`:$servePort/admin/"
+Write-Host "    Health:      http://$env:COMPUTERNAME`:$servePort/healthz"
+Write-Host "    Admin token file: $tokenPath (restricted ACL)"
 '@
 
     $scriptText = $template

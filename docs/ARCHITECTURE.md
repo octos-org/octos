@@ -1,6 +1,8 @@
-# Architecture Document: octos
+# Octos architecture
 
-## Overview
+Octos 3.0 uses the [seven-crate architecture](../README.md#architecture-7-crates) and [opt-in extensions](EXTENSIONS.md). The following document describes the [2.x codebase](https://github.com/octos-org/octos/tree/release/v2).
+
+## 2.x overview
 
 octos is a Rust workspace (Edition 2024, rust-version 1.85.0) providing an embeddable agent kernel, a coding-agent CLI, and a multi-channel messaging gateway. Pure Rust TLS via rustls (no OpenSSL). Error handling via `eyre`/`color-eyre`. The authoritative membership list is the workspace `members` array in [the root manifest](../Cargo.toml).
 
