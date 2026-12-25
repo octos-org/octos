@@ -281,7 +281,7 @@ Full walkthrough (including a minimal Python client): `docs/OCTOS_WORK_SECRET_SE
 
 ## 3. Setting Up LLM Providers
 
-Octos supports 22 LLM provider families out of the box. Cloud providers require an API key set as an environment variable; local servers (see [3.6](#36-local-models-llamacpp-ollama-vllm-lm-studio)) need none.
+Octos supports 23 LLM provider families out of the box. Cloud providers require an API key set as an environment variable; local servers (see [3.6](#36-local-models-llamacpp-ollama-vllm-lm-studio)) need none.
 
 ### 3.1 Supported Providers
 
@@ -296,6 +296,7 @@ Octos supports 22 LLM provider families out of the box. Cloud providers require 
 | `hopscotch` | `HOPSCOTCH_API_KEY` | z-ai/glm-5.3 | OpenAI-compatible (`https://api.hopscotchlabs.ai/v1`, [docs](https://docs.hopscotchlabs.ai/integrations/overview)) | - |
 | `martllm` | `MARTLLM_API_KEY` | z-ai/glm-5.3 | OpenAI-compatible (`https://api.martllm.com/v1`, [docs](https://martllm.com/docs)) | - |
 | `trustedrouter` | `TRUSTEDROUTER_API_KEY` | deepseek/deepseek-v4-flash | OpenAI-compatible (`https://api.trustedrouter.com/v1`, [docs](https://trustedrouter.com/docs?utm_source=octos)) | - |
+| `scrokroad` | `SCROKROAD_API_KEY` | deepseek-v4.1-flash-uncensored | OpenAI-compatible (`https://api.scrokroad.com/v1`, [docs](https://scrokroad.com/docs)) | - |
 | `r9s` | `R9S_API_KEY` | claude-sonnet-4-6 | Anthropic / OpenAI auto-detected | `r9s.ai` |
 | `deepseek` | `DEEPSEEK_API_KEY` | deepseek-chat | OpenAI-compatible | — |
 | `groq` | `GROQ_API_KEY` | llama-3.3-70b-versatile | OpenAI-compatible | — |
@@ -424,6 +425,12 @@ Octos supports 22 LLM provider families out of the box. Cloud providers require 
 2. Set it: `export TRUSTEDROUTER_API_KEY="your-key"`
 3. Default model: `deepseek/deepseek-v4-flash` (OpenAI-compatible at `https://api.trustedrouter.com/v1`)
 4. Note: model names are `vendor/model`, such as `anthropic/claude-sonnet-5.6` or `openai/gpt-6.2-sol`; any chat model listed by `GET https://api.trustedrouter.com/v1/models` (no key needed) works. This entry covers chat only
+
+**Scrokroad:**
+1. Create an API key on [Scrokroad](https://scrokroad.com/dashboard/keys)
+2. Set it: `export SCROKROAD_API_KEY="your-key"`
+3. Default model: `deepseek-v4.1-flash-uncensored` (OpenAI-compatible at `https://api.scrokroad.com/v1`)
+4. Note: model names have no prefix, such as `glm-5.4-uncensored` or `kimi-k3.1-pro`; the list is at <https://scrokroad.com/models>
 
 ### 3.2 Configuration Methods
 
@@ -2101,6 +2108,7 @@ Bot: [uses translate tool with text="Hello world", target_lang="JA"]
 | `HOPSCOTCH_API_KEY` | Hopscotch API key |
 | `MARTLLM_API_KEY` | MartLLM API key |
 | `TRUSTEDROUTER_API_KEY` | TrustedRouter API key |
+| `SCROKROAD_API_KEY` | Scrokroad API key |
 | `DEEPSEEK_API_KEY` | DeepSeek API key |
 | `GROQ_API_KEY` | Groq API key |
 | `MOONSHOT_API_KEY` | Moonshot/Kimi API key |
