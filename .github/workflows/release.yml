@@ -80,14 +80,38 @@ jobs:
           echo "RUSTFLAGS=${RUSTFLAGS:+$RUSTFLAGS }--remap-path-prefix=${home_dir}=~ --remap-path-prefix=${cargo_dir}=/cargo --remap-path-prefix=${ws_dir}=." >> "$GITHUB_ENV"
 
       - name: Build
-        run: cargo build --release --locked --bin octos
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --release --locked --bin octos
+          OFFICE_REV=$(awk '
+            /name: *"office"/ { in_office = 1; next }
+            in_office && /rev:/ { sub(/.*rev: *"/, ""); sub(/".*/, ""); print; exit }
+          ' crates/octos-cli/src/ext.rs)
+          [ "${#OFFICE_REV}" -eq 40 ] || { echo "::error::failed to parse office rev from ext.rs"; exit 1; }
+          OFFICE_SRC="$RUNNER_TEMP/octos-office"
+          rm -rf "$OFFICE_SRC" && mkdir -p "$OFFICE_SRC"
+          git -C "$OFFICE_SRC" init -q
+          git -C "$OFFICE_SRC" fetch -q --depth=1 https://github.com/octos-org/octos-office.git "$OFFICE_REV"
+          git -C "$OFFICE_SRC" checkout -q --detach FETCH_HEAD
+          source "$OFFICE_SRC/scripts/prepare-pptx-fonts.sh"
+          RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }--remap-path-prefix=${OFFICE_SRC}=./octos-office" \
+            cargo build --release --locked --manifest-path "$OFFICE_SRC/Cargo.toml" --bin octos-office
+          echo "OFFICE_SRC=$OFFICE_SRC" >> "$GITHUB_ENV"
 
       - name: Bundle
         shell: bash
         run: |
           set -euo pipefail
-          mkdir dist && cp target/release/octos dist/
-          tar -czf octos-bundle-aarch64-apple-darwin.tar.gz -C dist octos
+          mkdir -p dist/bundled-skills/office
+          cp target/release/octos dist/
+          cp "$OFFICE_SRC/target/release/octos-office" dist/
+          cp "$OFFICE_SRC/SKILL.md" dist/bundled-skills/office/SKILL.md
+          for sub in "$OFFICE_SRC"/skills/*; do
+            [ -f "$sub/SKILL.md" ] || continue
+            cp -R "$sub" "dist/bundled-skills/$(basename "$sub")"
+          done
+          tar -czf octos-bundle-aarch64-apple-darwin.tar.gz -C dist octos octos-office bundled-skills
           shasum -a 256 octos-bundle-aarch64-apple-darwin.tar.gz > octos-bundle-aarch64-apple-darwin.tar.gz.sha256
 
       # Attest build provenance for the bundle and its sidecar (pinned full SHA).
@@ -137,17 +161,43 @@ jobs:
           echo "RUSTFLAGS=${RUSTFLAGS:+$RUSTFLAGS }--remap-path-prefix=${home_dir}=~ --remap-path-prefix=${cargo_dir}=/cargo --remap-path-prefix=${ws_dir}=." >> "$GITHUB_ENV"
 
       - name: Build
-        run: cargo build --release --locked --bin octos
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --release --locked --bin octos
+          OFFICE_REV=$(awk '
+            /name: *"office"/ { in_office = 1; next }
+            in_office && /rev:/ { sub(/.*rev: *"/, ""); sub(/".*/, ""); print; exit }
+          ' crates/octos-cli/src/ext.rs)
+          [ "${#OFFICE_REV}" -eq 40 ] || { echo "::error::failed to parse office rev from ext.rs"; exit 1; }
+          OFFICE_SRC="$RUNNER_TEMP/octos-office"
+          rm -rf "$OFFICE_SRC" && mkdir -p "$OFFICE_SRC"
+          git -C "$OFFICE_SRC" init -q
+          git -C "$OFFICE_SRC" fetch -q --depth=1 https://github.com/octos-org/octos-office.git "$OFFICE_REV"
+          git -C "$OFFICE_SRC" checkout -q --detach FETCH_HEAD
+          source "$OFFICE_SRC/scripts/prepare-pptx-fonts.sh"
+          RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }--remap-path-prefix=${OFFICE_SRC}=./octos-office" \
+            cargo build --release --locked --manifest-path "$OFFICE_SRC/Cargo.toml" --bin octos-office
+          echo "OFFICE_SRC=$OFFICE_SRC" >> "$GITHUB_ENV"
 
       - name: Bundle
         shell: bash
         run: |
           set -euo pipefail
-          mkdir dist && cp target/release/octos dist/
+          mkdir -p dist/bundled-skills/office
+          cp target/release/octos dist/
+          cp "$OFFICE_SRC/target/release/octos-office" dist/
+          cp "$OFFICE_SRC/SKILL.md" dist/bundled-skills/office/SKILL.md
+          for sub in "$OFFICE_SRC"/skills/*; do
+            [ -f "$sub/SKILL.md" ] || continue
+            cp -R "$sub" "dist/bundled-skills/$(basename "$sub")"
+          done
           # glibc 2.35 (Ubuntu 22.04) is the oldest system the bundle runs on.
-          need=$(objdump -T dist/octos | grep -o 'GLIBC_[0-9.]*' | sed 's/GLIBC_//' | sort -Vu | tail -1)
-          [ "$(printf '%s\n2.35\n' "$need" | sort -V | tail -1)" = 2.35 ] || { echo "::error::octos needs GLIBC_$need"; exit 1; }
-          tar -czf octos-bundle-x86_64-unknown-linux-gnu.tar.gz -C dist octos
+          for bin in dist/octos dist/octos-office; do
+            need=$(objdump -T "$bin" | grep -o 'GLIBC_[0-9.]*' | sed 's/GLIBC_//' | sort -Vu | tail -1)
+            [ "$(printf '%s\n2.35\n' "$need" | sort -V | tail -1)" = 2.35 ] || { echo "::error::$bin needs GLIBC_$need"; exit 1; }
+          done
+          tar -czf octos-bundle-x86_64-unknown-linux-gnu.tar.gz -C dist octos octos-office bundled-skills
           sha256sum octos-bundle-x86_64-unknown-linux-gnu.tar.gz > octos-bundle-x86_64-unknown-linux-gnu.tar.gz.sha256
 
       # Attest build provenance for the bundle and its sidecar (pinned full SHA).
@@ -197,17 +247,43 @@ jobs:
           echo "RUSTFLAGS=${RUSTFLAGS:+$RUSTFLAGS }--remap-path-prefix=${home_dir}=~ --remap-path-prefix=${cargo_dir}=/cargo --remap-path-prefix=${ws_dir}=." >> "$GITHUB_ENV"
 
       - name: Build
-        run: cargo build --release --locked --bin octos
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --release --locked --bin octos
+          OFFICE_REV=$(awk '
+            /name: *"office"/ { in_office = 1; next }
+            in_office && /rev:/ { sub(/.*rev: *"/, ""); sub(/".*/, ""); print; exit }
+          ' crates/octos-cli/src/ext.rs)
+          [ "${#OFFICE_REV}" -eq 40 ] || { echo "::error::failed to parse office rev from ext.rs"; exit 1; }
+          OFFICE_SRC="$RUNNER_TEMP/octos-office"
+          rm -rf "$OFFICE_SRC" && mkdir -p "$OFFICE_SRC"
+          git -C "$OFFICE_SRC" init -q
+          git -C "$OFFICE_SRC" fetch -q --depth=1 https://github.com/octos-org/octos-office.git "$OFFICE_REV"
+          git -C "$OFFICE_SRC" checkout -q --detach FETCH_HEAD
+          source "$OFFICE_SRC/scripts/prepare-pptx-fonts.sh"
+          RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }--remap-path-prefix=${OFFICE_SRC}=./octos-office" \
+            cargo build --release --locked --manifest-path "$OFFICE_SRC/Cargo.toml" --bin octos-office
+          echo "OFFICE_SRC=$OFFICE_SRC" >> "$GITHUB_ENV"
 
       - name: Bundle
         shell: bash
         run: |
           set -euo pipefail
-          mkdir dist && cp target/release/octos dist/
+          mkdir -p dist/bundled-skills/office
+          cp target/release/octos dist/
+          cp "$OFFICE_SRC/target/release/octos-office" dist/
+          cp "$OFFICE_SRC/SKILL.md" dist/bundled-skills/office/SKILL.md
+          for sub in "$OFFICE_SRC"/skills/*; do
+            [ -f "$sub/SKILL.md" ] || continue
+            cp -R "$sub" "dist/bundled-skills/$(basename "$sub")"
+          done
           # glibc 2.35 (Ubuntu 22.04) is the oldest system the bundle runs on.
-          need=$(objdump -T dist/octos | grep -o 'GLIBC_[0-9.]*' | sed 's/GLIBC_//' | sort -Vu | tail -1)
-          [ "$(printf '%s\n2.35\n' "$need" | sort -V | tail -1)" = 2.35 ] || { echo "::error::octos needs GLIBC_$need"; exit 1; }
-          tar -czf octos-bundle-aarch64-unknown-linux-gnu.tar.gz -C dist octos
+          for bin in dist/octos dist/octos-office; do
+            need=$(objdump -T "$bin" | grep -o 'GLIBC_[0-9.]*' | sed 's/GLIBC_//' | sort -Vu | tail -1)
+            [ "$(printf '%s\n2.35\n' "$need" | sort -V | tail -1)" = 2.35 ] || { echo "::error::$bin needs GLIBC_$need"; exit 1; }
+          done
+          tar -czf octos-bundle-aarch64-unknown-linux-gnu.tar.gz -C dist octos octos-office bundled-skills
           sha256sum octos-bundle-aarch64-unknown-linux-gnu.tar.gz > octos-bundle-aarch64-unknown-linux-gnu.tar.gz.sha256
 
       # Attest build provenance for the bundle and its sidecar (pinned full SHA).
@@ -258,14 +334,48 @@ jobs:
           echo "RUSTFLAGS=${RUSTFLAGS:+$RUSTFLAGS }--remap-path-prefix=${home_dir}=~ --remap-path-prefix=${cargo_dir}=/cargo --remap-path-prefix=${ws_dir}=." >> "$GITHUB_ENV"
 
       - name: Build
-        run: cargo build --release --locked --bin octos
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --release --locked --bin octos
+          OFFICE_REV=$(awk '
+            /name: *"office"/ { in_office = 1; next }
+            in_office && /rev:/ { sub(/.*rev: *"/, ""); sub(/".*/, ""); print; exit }
+          ' crates/octos-cli/src/ext.rs)
+          [ "${#OFFICE_REV}" -eq 40 ] || { echo "::error::failed to parse office rev from ext.rs"; exit 1; }
+          runner_tmp="$RUNNER_TEMP"
+          if command -v cygpath >/dev/null 2>&1; then
+            runner_tmp="$(cygpath -u "$runner_tmp")"
+          fi
+          OFFICE_SRC="$runner_tmp/octos-office"
+          rm -rf "$OFFICE_SRC" && mkdir -p "$OFFICE_SRC"
+          git -C "$OFFICE_SRC" init -q
+          git -C "$OFFICE_SRC" fetch -q --depth=1 https://github.com/octos-org/octos-office.git "$OFFICE_REV"
+          git -C "$OFFICE_SRC" checkout -q --detach FETCH_HEAD
+          source "$OFFICE_SRC/scripts/prepare-pptx-fonts.sh"
+          office_remap="$OFFICE_SRC"
+          office_manifest="$OFFICE_SRC/Cargo.toml"
+          if command -v cygpath >/dev/null 2>&1; then
+            office_remap="$(cygpath -w "$office_remap")"
+            office_manifest="$(cygpath -m "$office_manifest")"
+          fi
+          RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }--remap-path-prefix=${office_remap}=./octos-office" \
+            cargo build --release --locked --manifest-path "$office_manifest" --bin octos-office
+          echo "OFFICE_SRC=$OFFICE_SRC" >> "$GITHUB_ENV"
 
       - name: Bundle
         shell: bash
         run: |
           set -euo pipefail
-          mkdir dist && cp target/release/octos.exe dist/
-          (cd dist && 7z a "../octos-bundle-x86_64-pc-windows-msvc.zip" octos.exe)
+          mkdir -p dist/bundled-skills/office
+          cp target/release/octos.exe dist/
+          cp "$OFFICE_SRC/target/release/octos-office.exe" dist/
+          cp "$OFFICE_SRC/SKILL.md" dist/bundled-skills/office/SKILL.md
+          for sub in "$OFFICE_SRC"/skills/*; do
+            [ -f "$sub/SKILL.md" ] || continue
+            cp -R "$sub" "dist/bundled-skills/$(basename "$sub")"
+          done
+          (cd dist && 7z a "../octos-bundle-x86_64-pc-windows-msvc.zip" octos.exe octos-office.exe bundled-skills)
           sha256sum octos-bundle-x86_64-pc-windows-msvc.zip > octos-bundle-x86_64-pc-windows-msvc.zip.sha256
 
       # Attest build provenance for the bundle and its sidecar (pinned full SHA).
@@ -453,7 +563,11 @@ jobs:
           # Darwin sidecars are produced by shasum, the rest by sha256sum, so
           # checking all four covers both producer paths.
           (cd verify && sha256sum -c ./*.sha256)
-          tar -tzf verify/octos-bundle-x86_64-unknown-linux-gnu.tar.gz >/dev/null
+          listing=$(tar -tzf verify/octos-bundle-x86_64-unknown-linux-gnu.tar.gz)
+          for required in octos octos-office bundled-skills/office/SKILL.md bundled-skills/pptx/SKILL.md bundled-skills/designcraft-editorial/SKILL.md; do
+            echo "$listing" | grep -Fx "$required" >/dev/null \
+              || { echo "::error::linux bundle is missing $required"; exit 1; }
+          done
 
   package-publishers:
     name: Publish Homebrew package

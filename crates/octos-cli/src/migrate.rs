@@ -133,13 +133,21 @@ struct Row {
     media: Vec<String>,
 }
 
+#[derive(Debug)]
+struct ProfileDefault {
+    profile: String,
+    route: String,
+    model: String,
+    effort: Option<String>,
+}
+
 /// Everything still to do. Built against the current store, so a finished
 /// migration plans nothing.
 #[derive(Debug, Default)]
 struct Plan {
     users: Vec<(String, String, String, bool)>,
-    routes: Vec<(String, Route, bool)>,
-    defaults: Vec<(String, String, Option<String>)>,
+    routes: Vec<(String, Route)>,
+    defaults: Vec<ProfileDefault>,
     mcp: Vec<(String, String, McpTransport, bool)>,
     sessions: BTreeMap<String, Session>,
     copies: Vec<(PathBuf, PathBuf)>,
@@ -353,7 +361,9 @@ fn read_sources(from: &Path) -> Result<Vec<Source>> {
             email: text(&value, "email").unwrap_or_else(|| format!("{id}@octos.local")),
             name: text(&value, "name").unwrap_or_else(|| id.clone()),
             admin: is_default || config.get("admin_mode").and_then(Value::as_bool) == Some(true),
-            default: is_default,
+            // Each named profile brings its own primary. The global pointer
+            // only decides which profile shares the local user's ID.
+            default: true,
             routes: routes.into_iter().flatten().collect::<Result<_>>()?,
             mcp: mcp_servers(&config),
             effort,
@@ -994,18 +1004,13 @@ fn plan(store: &Store, from: &Path, data_dir: &Path, sources: Vec<Source>) -> Re
             &source.name,
             source.admin,
         )?;
-        // Routes and the default model are only created: a re-run keeps
-        // whatever was changed in 3.0 since.
-        let has_default = store
-            .list_llm_routes(id)?
-            .iter()
-            .any(|r| r.config.is_default);
-        for (i, route) in source.routes.iter().enumerate() {
-            if store.get_llm_route(&route.id)?.is_some() {
+        let stored = store.list_llm_routes(id)?;
+        let selected = stored.iter().find(|r| r.config.is_default);
+        for route in &source.routes {
+            if stored.iter().any(|r| r.config.id == route.id) {
                 continue;
             }
-            let default = source.default && i == 0 && !has_default;
-            plan.routes.push((id.clone(), route.clone(), default));
+            plan.routes.push((id.clone(), route.clone()));
             if let Some(ref kc) = route.keychain_ref {
                 plan.notes.push(format!(
                     "Route `{}` ({}) references a v2 keychain secret (`{kc}`), which was skipped; re-enter the API key in 3.0 settings or export OCTOS_API_KEY before `octos chat`.",
@@ -1018,12 +1023,29 @@ fn plan(store: &Store, from: &Path, data_dir: &Path, sources: Vec<Source>) -> Re
                 ));
             }
         }
-        if let Some(primary) = source.routes.first().filter(|_| source.default) {
-            let profile = store.get_profile(id)?;
-            if profile.and_then(|p| p.default_model).is_none() {
-                plan.defaults
-                    .push((id.clone(), primary.model.clone(), source.effort.clone()));
-            }
+        // Old imports left non-local profiles with no default. Select the
+        // original primary only when the user hasn't changed the route or model.
+        if let Some(primary) = source.routes.first().filter(|_| source.default)
+            && selected.is_none_or(|s| s.config.id == primary.id)
+            && !plan.defaults.iter().any(|d| d.profile == *id)
+            && store
+                .get_profile(id)?
+                .is_none_or(|p| p.default_model.is_none())
+            && stored
+                .iter()
+                .find(|r| r.config.id == primary.id)
+                .is_none_or(|r| {
+                    r.config.provider == primary.provider
+                        && r.config.base_url == primary.base_url
+                        && r.config.models == std::slice::from_ref(&primary.model)
+                })
+        {
+            plan.defaults.push(ProfileDefault {
+                profile: id.clone(),
+                route: primary.id.clone(),
+                model: primary.model.clone(),
+                effort: source.effort.clone(),
+            });
         }
         for (name, transport, enabled) in &source.mcp {
             if store.find_mcp_connector_by_id_or_name(id, name)?.is_none()
@@ -1139,15 +1161,11 @@ fn print_plan(plan: &Plan) {
     for (id, email, ..) in &plan.users {
         println!("  user/profile  {id} <{email}>");
     }
-    for (profile, route, default) in &plan.routes {
-        let marker = if *default { " (default)" } else { "" };
-        println!(
-            "  model route   {profile}: {} {}{marker}",
-            route.label, route.model
-        );
+    for (profile, route) in &plan.routes {
+        println!("  model route   {profile}: {} {}", route.label, route.model);
     }
-    for (profile, model, _) in &plan.defaults {
-        println!("  default model {profile}: {model}");
+    for d in &plan.defaults {
+        println!("  default model {}: {} ({})", d.profile, d.model, d.route);
     }
     for (profile, name, ..) in &plan.mcp {
         println!("  mcp server    {profile}: {name}");
@@ -1263,7 +1281,7 @@ fn apply(store: &Store, plan: Plan) -> Result<()> {
         store.ensure_user_with_id(id, email, name, role)?;
         store.upsert_profile(id, name, None)?;
     }
-    for (profile, route, default) in &plan.routes {
+    for (profile, route) in &plan.routes {
         store.upsert_llm_route(
             Some(&route.id),
             profile,
@@ -1272,11 +1290,14 @@ fn apply(store: &Store, plan: Plan) -> Result<()> {
             &route.base_url,
             route.api_key.as_deref(),
             std::slice::from_ref(&route.model),
-            *default,
+            false,
         )?;
     }
-    for (profile, model, effort) in &plan.defaults {
-        store.set_profile_default_model(profile, model, effort.as_deref())?;
+    for d in &plan.defaults {
+        if !store.select_llm_route(&d.route, &d.profile)? {
+            bail!("missing primary route {}", d.route);
+        }
+        store.set_profile_default_model(&d.profile, &d.model, d.effort.as_deref())?;
     }
     for (profile, name, transport, enabled) in &plan.mcp {
         store.create_mcp_connector(profile, name, transport, *enabled)?;
@@ -1508,7 +1529,13 @@ mod tests {
         assert_eq!(oasp.config.provider, "oasp");
         let profile = store.get_profile(SOLO_USER_ID).unwrap().unwrap();
         assert_eq!(profile.default_model.as_deref(), Some("k2"));
-        assert_eq!(store.list_llm_routes("ops").unwrap().len(), 2);
+        let ops_routes = store.list_llm_routes("ops").unwrap();
+        assert_eq!(ops_routes.len(), 2);
+        assert_eq!(ops_routes[0].config.id, "v2-ops-0");
+        assert!(ops_routes[0].config.is_default);
+        let ops = store.get_profile("ops").unwrap().unwrap();
+        assert_eq!(ops.default_model.as_deref(), Some("k3"));
+        assert_eq!(ops.default_effort.as_deref(), Some("high"));
         assert!(store.get_user("ops").unwrap().is_some());
 
         let mcp = store.list_mcp_connectors(SOLO_USER_ID).unwrap();
@@ -1592,6 +1619,52 @@ mod tests {
         let profile = store.get_profile(SOLO_USER_ID).unwrap().unwrap();
         assert_eq!(profile.default_model.as_deref(), Some("k9"));
         assert_eq!(store.list_mcp_connectors(SOLO_USER_ID).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn repairs_an_unselected_profile_without_replacing_a_new_choice() {
+        let v2 = tempfile::tempdir().unwrap();
+        let target = tempfile::tempdir().unwrap();
+        v2_fixture(v2.path());
+        std::fs::remove_file(v2.path().join("default-profile")).unwrap();
+        std::fs::remove_file(v2.path().join("config.json")).unwrap();
+        let store = Store::open(target.path()).unwrap();
+        let mut old = read_sources(v2.path()).unwrap();
+        for source in &mut old {
+            source.default = false;
+        }
+        let initial = plan(&store, v2.path(), target.path(), old).unwrap();
+        apply(&store, initial).unwrap();
+        assert!(store.select_llm_route("v2-ops-1", "ops").unwrap());
+        drop(store);
+
+        run(target.path(), args(v2.path(), false)).unwrap();
+        let store = Store::open(target.path()).unwrap();
+        let routes = store.list_llm_routes("coding").unwrap();
+        assert_eq!(routes[0].config.id, "v2-coding-0");
+        assert!(routes[0].config.is_default);
+        let profile = store.get_profile("coding").unwrap().unwrap();
+        assert_eq!(profile.default_model.as_deref(), Some("k2"));
+        assert_eq!(
+            store.list_llm_routes("ops").unwrap()[0].config.id,
+            "v2-ops-1"
+        );
+        assert!(
+            store
+                .get_profile("ops")
+                .unwrap()
+                .unwrap()
+                .default_model
+                .is_none()
+        );
+        let repeat = plan(
+            &store,
+            v2.path(),
+            target.path(),
+            read_sources(v2.path()).unwrap(),
+        )
+        .unwrap();
+        assert!(repeat.is_empty());
     }
 
     #[test]

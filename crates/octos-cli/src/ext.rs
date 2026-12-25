@@ -140,6 +140,96 @@ fn extension_bin_path(data_dir: &Path, ext: &OfficialExtension) -> PathBuf {
         .join(format!("{}{}", ext.binary, std::env::consts::EXE_SUFFIX))
 }
 
+fn bundled_extension_bin_for_exe(exe: &Path, ext: &OfficialExtension) -> Option<PathBuf> {
+    let bin_name = format!("{}{}", ext.binary, std::env::consts::EXE_SUFFIX);
+    if let Some(parent) = exe.parent() {
+        let sibling = parent.join(&bin_name);
+        if sibling.is_file() {
+            return Some(sibling);
+        }
+    }
+    if let Ok(canon) = exe.canonicalize()
+        && canon != exe
+        && let Some(parent) = canon.parent()
+    {
+        let sibling = parent.join(&bin_name);
+        if sibling.is_file() {
+            return Some(sibling);
+        }
+    }
+    None
+}
+
+fn bundled_extension_bin(ext: &OfficialExtension) -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    bundled_extension_bin_for_exe(&exe, ext)
+}
+
+fn bundled_seed_meta_key(profile: &str, ext_name: &str) -> String {
+    format!("bundled_ext_seeded:{profile}:{ext_name}")
+}
+
+/// Auto-register pre-bundled extension binaries co-located next to the running `octos`
+/// executable so release bundles work out of the box without `octos ext install`.
+///
+/// Seeds each extension at most once per profile (tracked in `kv_meta`), so explicit
+/// `octos mcp disable`, `octos mcp remove`, or `octos ext remove` choices are preserved.
+/// If an existing registration points to a missing absolute path after a bundle upgrade,
+/// updates its binary path while preserving `enabled` and encrypted `env`.
+pub fn sync_bundled_extensions(store: &Store, profile: &str) -> Result<()> {
+    let exe = std::env::current_exe().ok();
+    sync_bundled_extensions_for_exe(store, profile, exe.as_deref())
+}
+
+fn sync_bundled_extensions_for_exe(store: &Store, profile: &str, exe: Option<&Path>) -> Result<()> {
+    let Some(exe) = exe else {
+        return Ok(());
+    };
+    for ext in OFFICIAL_EXTENSIONS {
+        if !ext.register_mcp {
+            continue;
+        }
+        let Some(bundled_bin) = bundled_extension_bin_for_exe(exe, ext) else {
+            continue;
+        };
+        let meta_key = bundled_seed_meta_key(profile, ext.name);
+        let existing = store
+            .find_mcp_connector_by_id_or_name(profile, ext.name)?
+            .or(store.find_mcp_connector_by_id_or_name(profile, ext.package)?);
+
+        if let Some(conn) = existing {
+            if let McpTransport::Stdio { command, args, env } = conn.transport
+                && Path::new(&command).is_absolute()
+                && !Path::new(&command).is_file()
+            {
+                let repaired = McpTransport::Stdio {
+                    command: bundled_bin.to_string_lossy().to_string(),
+                    args,
+                    env,
+                };
+                store.update_mcp_connector(&conn.id, None, Some(&repaired), Some(conn.enabled))?;
+            }
+            if store.get_meta(&meta_key)?.is_none() {
+                store.set_meta(&meta_key, "1")?;
+            }
+            continue;
+        }
+
+        if store.get_meta(&meta_key)?.is_some() {
+            continue;
+        }
+
+        let transport = McpTransport::Stdio {
+            command: bundled_bin.to_string_lossy().to_string(),
+            args: ext.mcp_args.iter().map(|s| (*s).to_string()).collect(),
+            env: BTreeMap::new(),
+        };
+        store.create_mcp_connector(profile, ext.name, &transport, true)?;
+        store.set_meta(&meta_key, "1")?;
+    }
+    Ok(())
+}
+
 fn extension_skill_path(data_dir: &Path, ext: &OfficialExtension) -> PathBuf {
     data_dir.join("skills").join(ext.name).join("SKILL.md")
 }
@@ -200,20 +290,30 @@ pub async fn run_ext(
 ) -> Result<()> {
     match action {
         ExtCommands::List => {
+            let bundled_skills = octos_harness::bundled_skills_dir();
             println!(
-                "{:<11} {:<10} {:<11} {:<7} {:<9} {:<44} PURPOSE",
+                "{:<11} {:<10} {:<11} {:<8} {:<9} {:<44} PURPOSE",
                 "NAME", "BINARY", "MCP", "SKILL", "REV", "REPOSITORY"
             );
             for ext in OFFICIAL_EXTENSIONS {
-                let bin_ok = extension_bin_path(data_dir, ext).is_file();
+                let bin_state = if extension_bin_path(data_dir, ext).is_file() {
+                    "installed"
+                } else if bundled_extension_bin(ext).is_some() {
+                    "bundled"
+                } else {
+                    "no"
+                };
                 let mcp_state = if !ext.register_mcp {
                     "n/a (oup)"
-                } else if store
+                } else if let Some(conn) = store
                     .find_mcp_connector_by_id_or_name(profile, ext.name)?
                     .or(store.find_mcp_connector_by_id_or_name(profile, ext.package)?)
-                    .is_some()
                 {
-                    "registered"
+                    if conn.enabled {
+                        "registered"
+                    } else {
+                        "disabled"
+                    }
                 } else {
                     "no"
                 };
@@ -221,13 +321,18 @@ pub async fn run_ext(
                     "n/a"
                 } else if extension_skill_path(data_dir, ext).is_file() {
                     "yes"
+                } else if bundled_skills
+                    .as_ref()
+                    .is_some_and(|d| d.join(ext.name).join("SKILL.md").is_file())
+                {
+                    "bundled"
                 } else {
                     "no"
                 };
                 println!(
-                    "{:<11} {:<10} {:<11} {:<7} {:<9} {:<44} {}",
+                    "{:<11} {:<10} {:<11} {:<8} {:<9} {:<44} {}",
                     ext.name,
-                    if bin_ok { "installed" } else { "no" },
+                    bin_state,
                     mcp_state,
                     skill_state,
                     short_rev(ext.rev),
@@ -491,6 +596,8 @@ async fn remove_one_extension(
                 removed_any = true;
             }
         }
+        // Keep bundled auto-registration from re-adding an explicitly removed extension.
+        let _ = store.set_meta(&bundled_seed_meta_key(profile, ext.name), "1");
     }
 
     if ext.has_skill {
@@ -705,5 +812,117 @@ mod tests {
             }
             other => panic!("expected stdio transport, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn sync_bundled_extensions_seeds_once_and_respects_disable_and_remove() {
+        let dir = tempfile::tempdir().unwrap();
+        let bundle = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+
+        let octos_exe = bundle
+            .path()
+            .join(format!("octos{}", std::env::consts::EXE_SUFFIX));
+        let office_bin = bundle
+            .path()
+            .join(format!("octos-office{}", std::env::consts::EXE_SUFFIX));
+        std::fs::write(&octos_exe, b"").unwrap();
+        std::fs::write(&office_bin, b"").unwrap();
+
+        // First startup seeds `office` pointing at the co-located binary.
+        sync_bundled_extensions_for_exe(&store, "local", Some(&octos_exe)).unwrap();
+        let conn = store
+            .find_mcp_connector_by_id_or_name("local", "office")
+            .unwrap()
+            .expect("bundled office connector should be registered");
+        assert!(conn.enabled);
+        match &conn.transport {
+            McpTransport::Stdio { command, args, .. } => {
+                assert_eq!(command, &office_bin.to_string_lossy());
+                assert_eq!(args, &vec!["mcp".to_string()]);
+            }
+            other => panic!("expected stdio transport, got {other:?}"),
+        }
+
+        // Disabling `office` is preserved across subsequent startups.
+        store.set_mcp_connector_enabled(&conn.id, false).unwrap();
+        sync_bundled_extensions_for_exe(&store, "local", Some(&octos_exe)).unwrap();
+        let still_disabled = store
+            .find_mcp_connector_by_id_or_name("local", "office")
+            .unwrap()
+            .unwrap();
+        assert!(!still_disabled.enabled);
+
+        // Removing `office` is preserved across subsequent startups (no resurrection).
+        store.delete_mcp_connector(&conn.id).unwrap();
+        sync_bundled_extensions_for_exe(&store, "local", Some(&octos_exe)).unwrap();
+        assert!(
+            store
+                .find_mcp_connector_by_id_or_name("local", "office")
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn sync_bundled_extensions_repairs_stale_absolute_path_preserving_env_and_enabled() {
+        let dir = tempfile::tempdir().unwrap();
+        let old_bundle = tempfile::tempdir().unwrap();
+        let new_bundle = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+
+        let old_bin = old_bundle.path().join("octos-office");
+        let new_exe = new_bundle
+            .path()
+            .join(format!("octos{}", std::env::consts::EXE_SUFFIX));
+        let new_bin = new_bundle
+            .path()
+            .join(format!("octos-office{}", std::env::consts::EXE_SUFFIX));
+        std::fs::write(&new_exe, b"").unwrap();
+        std::fs::write(&new_bin, b"").unwrap();
+
+        let mut env = BTreeMap::new();
+        env.insert("OCTOS_IMAGE_BACKEND".into(), "custom".into());
+        let conn = store
+            .create_mcp_connector(
+                "local",
+                "office",
+                &McpTransport::Stdio {
+                    command: old_bin.to_string_lossy().to_string(),
+                    args: vec!["mcp".into()],
+                    env: env.clone(),
+                },
+                false,
+            )
+            .unwrap();
+
+        // old_bin does not exist on disk -> path updates to new_bin, while env & disabled state stay.
+        sync_bundled_extensions_for_exe(&store, "local", Some(&new_exe)).unwrap();
+        let after = store.get_mcp_connector(&conn.id).unwrap().unwrap();
+        assert!(!after.enabled);
+        match after.transport {
+            McpTransport::Stdio {
+                command,
+                args,
+                env: after_env,
+            } => {
+                assert_eq!(command, new_bin.to_string_lossy());
+                assert_eq!(args, vec!["mcp".to_string()]);
+                assert_eq!(after_env, env);
+            }
+            other => panic!("expected stdio transport, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn sync_bundled_extensions_is_noop_without_sibling_binary() {
+        let dir = tempfile::tempdir().unwrap();
+        let bundle = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let octos_exe = bundle.path().join("octos");
+        std::fs::write(&octos_exe, b"").unwrap();
+
+        sync_bundled_extensions_for_exe(&store, "local", Some(&octos_exe)).unwrap();
+        assert!(store.list_mcp_connectors("local").unwrap().is_empty());
     }
 }

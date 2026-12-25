@@ -34,7 +34,7 @@ use serde_json::json;
 use tracing_subscriber::EnvFilter;
 use uuid::Uuid;
 
-use crate::ext::{ExtCommands, SkillCommands, run_ext, run_skill};
+use crate::ext::{ExtCommands, SkillCommands, run_ext, run_skill, sync_bundled_extensions};
 
 #[derive(Debug, Parser)]
 #[command(name = "octos", version, about = "Minimal Octos AI coding assistant")]
@@ -666,6 +666,9 @@ async fn dispatch(command: Commands, data_dir: PathBuf) -> Result<()> {
             if let Some(m) = model {
                 store.set_profile_default_model(&profile.id, &m, None)?;
             }
+            if let Err(err) = sync_bundled_extensions(&store, &profile.id) {
+                eprintln!("warning: failed to register bundled extensions: {err}");
+            }
             println!(
                 "Initialized octos at {} (profile: {})",
                 data_dir.display(),
@@ -709,6 +712,9 @@ async fn dispatch(command: Commands, data_dir: PathBuf) -> Result<()> {
 
 async fn run_serve(data_dir: PathBuf, args: ServeArgs) -> Result<()> {
     let store = Arc::new(Store::open(&data_dir)?);
+    if let Err(err) = sync_bundled_extensions(&store, SOLO_USER_ID) {
+        tracing::warn!("failed to register bundled extensions: {err}");
+    }
     let default_ws = args
         .workspace
         .or_else(|| std::env::current_dir().ok())
@@ -1051,25 +1057,28 @@ async fn run_chat(data_dir: PathBuf, args: ChatArgs) -> Result<()> {
             .await
             .map_err(|error| eyre!("MCP server {name}: {error}"))?;
     }
-    if let Some(ref s) = store
-        && let Ok(connectors) = s.list_mcp_connectors(SOLO_USER_ID)
-    {
-        for conn in connectors.into_iter().filter(|c| c.enabled) {
-            let cfg = match conn.transport {
-                McpTransport::Stdio { command, args, env } => McpConfig::Stdio {
-                    command,
-                    args,
-                    env,
-                    cwd: Some(cwd.clone()),
-                },
-                McpTransport::Http { url, headers } => McpConfig::Http {
-                    url,
-                    bearer_token_env: None,
-                    headers,
-                },
-            };
-            if let Err(err) = mcp.connect(&conn.name, cfg).await {
-                eprintln!("warning: MCP connector `{}` skipped: {err}", conn.name);
+    if let Some(ref s) = store {
+        if let Err(err) = sync_bundled_extensions(s, SOLO_USER_ID) {
+            eprintln!("warning: failed to register bundled extensions: {err}");
+        }
+        if let Ok(connectors) = s.list_mcp_connectors(SOLO_USER_ID) {
+            for conn in connectors.into_iter().filter(|c| c.enabled) {
+                let cfg = match conn.transport {
+                    McpTransport::Stdio { command, args, env } => McpConfig::Stdio {
+                        command,
+                        args,
+                        env,
+                        cwd: Some(cwd.clone()),
+                    },
+                    McpTransport::Http { url, headers } => McpConfig::Http {
+                        url,
+                        bearer_token_env: None,
+                        headers,
+                    },
+                };
+                if let Err(err) = mcp.connect(&conn.name, cfg).await {
+                    eprintln!("warning: MCP connector `{}` skipped: {err}", conn.name);
+                }
             }
         }
     }
@@ -1636,7 +1645,7 @@ fn run_user(store: &Store, action: UserCommands) -> Result<()> {
         UserCommands::Delete { id_or_email } => {
             let uid = resolve_user_id(store, &id_or_email)?;
             store.delete_user(&uid)?;
-            println!("Deleted user {uid}");
+            println!("User deleted.");
         }
         UserCommands::CreateLoginLink {
             id_or_email,
@@ -1657,7 +1666,7 @@ fn run_user(store: &Store, action: UserCommands) -> Result<()> {
         UserCommands::SetOwner { id_or_email } => {
             let uid = resolve_user_id(store, &id_or_email)?;
             store.set_team_owner(&uid)?;
-            println!("Team owner set to {uid}");
+            println!("Team owner updated.");
         }
         UserCommands::RotateAdminToken => {
             let token = store.rotate_admin_token()?;

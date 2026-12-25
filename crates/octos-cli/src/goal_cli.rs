@@ -89,13 +89,12 @@ fn print_row(g: &GoalRecord) {
 
 fn print_detail(g: &GoalRecord) {
     println!(
-        "id:        {}\ntitle:     {}\nstatus:    {}\nturns:     {}/{}\nsession:   {}\nworkspace: {}",
+        "id:        {}\ntitle:     {}\nstatus:    {}\nturns:     {}/{}\nworkspace: {}",
         g.id,
         g.title,
         g.status.as_str(),
         g.turns_run,
         g.max_turns,
-        g.session_id,
         g.workspace_root
     );
     if let Some(ref c) = g.cron_expr {

@@ -1,4 +1,4 @@
-# install.ps1 - Install octos from pre-built binaries on Windows.
+﻿# install.ps1 - Install octos from pre-built binaries on Windows.
 # Self-contained: no repo clone, Rust, or Node.js needed.
 #
 # Usage:
@@ -1171,6 +1171,16 @@ try {
         }
     }
     Ok "$binCount binaries installed to $Prefix"
+
+    $bundledSkillsSrc = Join-Path $extractDir "bundled-skills"
+    if (Test-Path -LiteralPath $bundledSkillsSrc) {
+        $bundledSkillsDst = Join-Path $Prefix "bundled-skills"
+        if (Test-Path -LiteralPath $bundledSkillsDst) {
+            Remove-Item -Recurse -Force $bundledSkillsDst
+        }
+        Copy-Item -Path $bundledSkillsSrc -Destination $bundledSkillsDst -Recurse -Force
+        Ok "bundled skills installed to $bundledSkillsDst"
+    }
 
     # Save install script for later use.
     # Try copying the running script; fall back to downloading from release.

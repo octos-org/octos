@@ -1,4 +1,4 @@
-# deploy.ps1 - Deploy Octos to a remote Windows server over OpenSSH.
+﻿# deploy.ps1 - Deploy Octos to a remote Windows server over OpenSSH.
 #
 # This is the Windows counterpart to the shell deploy flows. It runs from an
 # operator machine with PowerShell and OpenSSH, connects to a Windows target via
@@ -251,6 +251,22 @@ if (-not $restartOnly) {
     }
     Copy-Item $octosSource.FullName -Destination $octosExe -Force
     Ok "installed $octosExe"
+
+    $officeSource = Get-ChildItem -Path $extractDir -Recurse -Filter "octos-office.exe" | Select-Object -First 1
+    if ($officeSource) {
+        $officeExe = Join-Path (Split-Path -Parent $octosExe) "octos-office.exe"
+        Copy-Item $officeSource.FullName -Destination $officeExe -Force
+        Ok "installed $officeExe"
+    }
+    $bundledSkillsSrc = Join-Path $extractDir "bundled-skills"
+    if (Test-Path -LiteralPath $bundledSkillsSrc) {
+        $bundledSkillsDst = Join-Path (Split-Path -Parent $octosExe) "bundled-skills"
+        if (Test-Path -LiteralPath $bundledSkillsDst) {
+            Remove-Item -Recurse -Force $bundledSkillsDst
+        }
+        Copy-Item -Path $bundledSkillsSrc -Destination $bundledSkillsDst -Recurse -Force
+        Ok "installed bundled skills to $bundledSkillsDst"
+    }
 }
 
 $storePath = Join-Path $dataDir "octos.db"

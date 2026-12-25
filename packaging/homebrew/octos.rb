@@ -27,9 +27,12 @@ class Octos < Formula
 
   def install
     bin.install "octos"
+    bin.install "octos-office" if File.exist?("octos-office")
+    pkgshare.install "bundled-skills" if Dir.exist?("bundled-skills")
   end
 
   test do
     assert_match "octos", shell_output("#{bin}/octos --version")
+    assert_match "octos-office", shell_output("#{bin}/octos-office --version") if (bin/"octos-office").exist?
   end
 end
