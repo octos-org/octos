@@ -2438,14 +2438,24 @@ mod tests {
     #[tokio::test]
     async fn sandboxed_command_runs_inside_workspace_on_current_host() {
         let dir = tempfile::tempdir().unwrap();
-        let mut cmd = build_command("echo hello-sandbox", dir.path(), dir.path(), true).unwrap();
-        let out = cmd.output().await.unwrap();
-        assert!(
-            out.status.success(),
-            "stderr: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "hello-sandbox");
+        match active_mode(true) {
+            SandboxMode::Unavailable => {
+                let err = build_command("echo hello-sandbox", dir.path(), dir.path(), true)
+                    .expect_err("strict sandbox must fail closed when no backend is available");
+                assert!(err.to_string().contains("OCTOS_SANDBOX_STRICT=0"), "{err}");
+            }
+            _ => {
+                let mut cmd =
+                    build_command("echo hello-sandbox", dir.path(), dir.path(), true).unwrap();
+                let out = cmd.output().await.unwrap();
+                assert!(
+                    out.status.success(),
+                    "stderr: {}",
+                    String::from_utf8_lossy(&out.stderr)
+                );
+                assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "hello-sandbox");
+            }
+        }
     }
 
     #[cfg(target_os = "macos")]

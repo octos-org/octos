@@ -667,17 +667,30 @@ mod tests {
             }
         }
 
-        // Valid subdirectory inside workspace succeeds.
+        // Valid subdirectory inside workspace succeeds (always with sandbox=false, and with
+        // sandbox=true when an OS sandbox backend is available for this test binary).
         let out = run(
             &workspace,
             &commands,
             &exec_call(json!({"cmd": "pwd", "cwd": "sub"})),
-            true,
+            false,
             false,
         )
         .await
         .unwrap();
         assert!(!out.is_error);
+        if crate::sandbox::active_mode(true) != crate::sandbox::SandboxMode::Unavailable {
+            let out_sandboxed = run(
+                &workspace,
+                &commands,
+                &exec_call(json!({"cmd": "pwd", "cwd": "sub"})),
+                true,
+                false,
+            )
+            .await
+            .unwrap();
+            assert!(!out_sandboxed.is_error);
+        }
     }
 
     #[test]
