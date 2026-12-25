@@ -364,25 +364,9 @@ impl McpManager {
                 "clientInfo": { "name": "octos", "version": env!("CARGO_PKG_VERSION") }
             }
         });
-        let is_reserved_probe_header = |name: &str| {
-            matches!(
-                name.trim().to_ascii_lowercase().as_str(),
-                "host"
-                    | "content-length"
-                    | "transfer-encoding"
-                    | "connection"
-                    | "upgrade"
-                    | "te"
-                    | "trailer"
-                    | "keep-alive"
-                    | "proxy-connection"
-                    | "mcp-session-id"
-                    | "x-bearer-token-env"
-            )
-        };
         let mut req = http.post(&canonical_url).json(&init_body);
         for (k, v) in headers {
-            if !is_reserved_probe_header(k) {
+            if !octos_harness::net_guard::is_reserved_mcp_http_header(k) {
                 req = req.header(k, v);
             }
         }
@@ -404,7 +388,7 @@ impl McpManager {
         });
         let mut list_req = http.post(&canonical_url).json(&list_body);
         for (k, v) in headers {
-            if !is_reserved_probe_header(k) {
+            if !octos_harness::net_guard::is_reserved_mcp_http_header(k) {
                 list_req = list_req.header(k, v);
             }
         }

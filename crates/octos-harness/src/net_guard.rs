@@ -206,6 +206,28 @@ pub async fn build_pinned_http_client(
     Ok((client, parsed.into()))
 }
 
+/// Return `true` when `name` is a hop-by-hop, transport-framing, or MCP protocol-reserved HTTP
+/// header that user-supplied connector configs must never override.
+pub fn is_reserved_mcp_http_header(name: &str) -> bool {
+    matches!(
+        name.trim().to_ascii_lowercase().as_str(),
+        "accept"
+            | "host"
+            | "content-length"
+            | "content-type"
+            | "transfer-encoding"
+            | "connection"
+            | "upgrade"
+            | "te"
+            | "trailer"
+            | "keep-alive"
+            | "proxy-connection"
+            | "mcp-session-id"
+            | "last-event-id"
+            | "x-bearer-token-env"
+    )
+}
+
 /// Stream at most `max_bytes` from a `reqwest::Response`, rejecting oversized bodies before OOM.
 pub async fn read_bounded_response_bytes(
     mut resp: reqwest::Response,

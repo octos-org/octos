@@ -406,15 +406,7 @@ fn build_http_custom_headers(
         if has_bearer_env && trimmed.eq_ignore_ascii_case("authorization") {
             continue;
         }
-        if matches!(
-            trimmed.to_ascii_lowercase().as_str(),
-            "accept"
-                | "host"
-                | "content-length"
-                | "transfer-encoding"
-                | "mcp-session-id"
-                | "last-event-id"
-        ) {
+        if net_guard::is_reserved_mcp_http_header(trimmed) {
             bail!("reserved MCP HTTP header `{trimmed}` is not allowed");
         }
         let name = HeaderName::from_bytes(trimmed.as_bytes())

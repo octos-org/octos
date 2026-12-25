@@ -1276,8 +1276,8 @@ fn probe_landlock_usable() -> bool {
 #[cfg(target_os = "linux")]
 fn probe_linux_self() -> Result<()> {
     let cwd = std::env::current_dir()?;
-    apply_linux_landlock(&cwd, None)?;
-    apply_linux_seccomp(false, None, None, None)?;
+    let v6_scoped = apply_linux_landlock(&cwd, None)?;
+    apply_linux_seccomp(false, v6_scoped, None, None, None)?;
     Ok(())
 }
 
@@ -1330,10 +1330,11 @@ fn exec_linux_landlock(req: &HelperExecRequest) -> Result<()> {
     let parent_pgid = rustix::process::Pid::from_raw(parent_pid as i32)
         .and_then(|p| rustix::process::getpgid(Some(p)).ok())
         .map(|pg| pg.as_raw_nonzero().get() as u32);
-    apply_linux_landlock(&canon_ws, verified_scratch.as_deref())
+    let v6_scoped = apply_linux_landlock(&canon_ws, verified_scratch.as_deref())
         .wrap_err("failed to apply Linux Landlock ruleset")?;
     apply_linux_seccomp(
         req.allow_network,
+        v6_scoped,
         Some(self_pid),
         Some(parent_pid),
         parent_pgid,
@@ -1354,8 +1355,13 @@ fn exec_linux_landlock(req: &HelperExecRequest) -> Result<()> {
     Err(eyre::eyre!("failed to exec {}: {err}", shell.display()))
 }
 
+/// Apply Landlock filesystem & ABI::V6 scope rules.
+///
+/// Returns `Ok(true)` when the kernel fully enforced `ABI::V6` (including `Scope::Signal` and
+/// `Scope::AbstractUnixSocket`, Linux >= 6.12), or `Ok(false)` on older kernels where Landlock
+/// filesystem rules are active but V6 scopes were silently dropped by best-effort compatibility.
 #[cfg(target_os = "linux")]
-fn apply_linux_landlock(workspace: &Path, scratch: Option<&Path>) -> Result<()> {
+fn apply_linux_landlock(workspace: &Path, scratch: Option<&Path>) -> Result<bool> {
     use landlock::{
         ABI, Access, AccessFs, CompatLevel, Compatible, PathBeneath, PathFd, Ruleset, RulesetAttr,
         RulesetCreatedAttr, RulesetStatus, Scope, path_beneath_rules,
@@ -1399,7 +1405,7 @@ fn apply_linux_landlock(workspace: &Path, scratch: Option<&Path>) -> Result<()> 
     if status.ruleset == RulesetStatus::NotEnforced {
         bail!("Landlock ruleset was not enforced: {:?}", status.ruleset);
     }
-    Ok(())
+    Ok(status.ruleset == RulesetStatus::FullyEnforced)
 }
 
 #[cfg(target_os = "linux")]
@@ -1448,6 +1454,7 @@ fn disallowed_socket_families() -> [i32; 5] {
 #[cfg(target_os = "linux")]
 fn build_linux_seccomp_filter(
     allow_network: bool,
+    landlock_v6_scoped: bool,
     self_pid: Option<u32>,
     blocked_parent_pid: Option<u32>,
     blocked_parent_pgid: Option<u32>,
@@ -1463,56 +1470,98 @@ fn build_linux_seccomp_filter(
         .map(|syscall| (syscall, Vec::new()))
         .collect();
 
-    // Restrict `SYS_tgkill` to the sandboxed process's own thread group when `self_pid` is known,
-    // blocking cross-process `tgkill($PPID, ...)` on Linux kernels < 6.12 without breaking `raise()`/`abort()`.
-    if let Some(pid) = self_pid.filter(|&p| p > 1) {
-        rules.insert(
-            libc::SYS_tgkill,
-            vec![SeccompRule::new(vec![SeccompCondition::new(
+    if landlock_v6_scoped {
+        // Linux >= 6.12: Landlock ABI::V6 `Scope::Signal` natively isolates ALL cross-domain
+        // signals (including `tgkill`, `kill` to PID 1 / $PPID / sibling same-UID processes)
+        // while allowing child processes inside the sandbox to call `raise()` / `abort()`.
+        // Keep defense-in-depth `SYS_kill` rules blocking `-1`, PID `1` (Docker `octos serve`),
+        // `$PPID`, `-$PPID`, and `-$PARENT_PGID`.
+        let mut kill_rules = vec![
+            SeccompRule::new(vec![SeccompCondition::new(
                 0,
                 SeccompCmpArgLen::Dword,
-                SeccompCmpOp::Ne,
-                pid as u64,
-            )?])?],
-        );
+                SeccompCmpOp::Eq,
+                u32::MAX as u64,
+            )?])?,
+            SeccompRule::new(vec![SeccompCondition::new(
+                0,
+                SeccompCmpArgLen::Dword,
+                SeccompCmpOp::Eq,
+                1,
+            )?])?,
+        ];
+        if let Some(ppid) = blocked_parent_pid.filter(|&p| p >= 1) {
+            if ppid > 1 {
+                kill_rules.push(SeccompRule::new(vec![SeccompCondition::new(
+                    0,
+                    SeccompCmpArgLen::Dword,
+                    SeccompCmpOp::Eq,
+                    ppid as u64,
+                )?])?);
+            }
+            let neg_ppid = (-(ppid as i32)) as u32;
+            kill_rules.push(SeccompRule::new(vec![SeccompCondition::new(
+                0,
+                SeccompCmpArgLen::Dword,
+                SeccompCmpOp::Eq,
+                neg_ppid as u64,
+            )?])?);
+        }
+        if let Some(pgid) =
+            blocked_parent_pgid.filter(|&pg| pg >= 1 && Some(pg) != blocked_parent_pid)
+        {
+            let neg_pgid = (-(pgid as i32)) as u32;
+            kill_rules.push(SeccompRule::new(vec![SeccompCondition::new(
+                0,
+                SeccompCmpArgLen::Dword,
+                SeccompCmpOp::Eq,
+                neg_pgid as u64,
+            )?])?);
+        }
+        rules.insert(libc::SYS_kill, kill_rules);
+    } else {
+        // Linux < 6.12 (no Landlock `Scope::Signal` / `Scope::AbstractUnixSocket`):
+        // Enforce a strict `SYS_kill` allowlist permitting ONLY own process group (`0`, `-self_pid`)
+        // or self (`self_pid`), blocking PID 1 (Docker `octos serve`), `-1`, `$PPID`, and all
+        // sibling same-UID processes (MCP servers, other tenant sandboxes, local daemons).
+        if let Some(pid) = self_pid.filter(|&p| p > 1) {
+            let neg_self = (-(pid as i32)) as u32;
+            rules.insert(
+                libc::SYS_kill,
+                vec![SeccompRule::new(vec![
+                    SeccompCondition::new(0, SeccompCmpArgLen::Dword, SeccompCmpOp::Ne, 0)?,
+                    SeccompCondition::new(
+                        0,
+                        SeccompCmpArgLen::Dword,
+                        SeccompCmpOp::Ne,
+                        pid as u64,
+                    )?,
+                    SeccompCondition::new(
+                        0,
+                        SeccompCmpArgLen::Dword,
+                        SeccompCmpOp::Ne,
+                        neg_self as u64,
+                    )?,
+                ])?],
+            );
+            // Block cross-process `tgkill` against PID 1, `$PPID`, and sibling same-UID processes.
+            rules.insert(
+                libc::SYS_tgkill,
+                vec![SeccompRule::new(vec![SeccompCondition::new(
+                    0,
+                    SeccompCmpArgLen::Dword,
+                    SeccompCmpOp::Ne,
+                    pid as u64,
+                )?])?],
+            );
+        } else {
+            rules.insert(libc::SYS_kill, Vec::new());
+            rules.insert(libc::SYS_tgkill, Vec::new());
+        }
     }
 
-    // Always block broadcast kill(-1, sig) and (when known) direct kill($PPID, sig),
-    // kill(-$PPID, sig), and kill(-$PARENT_PGID, sig) across ALL Linux kernel versions.
-    let mut kill_rules = vec![SeccompRule::new(vec![SeccompCondition::new(
-        0,
-        SeccompCmpArgLen::Dword,
-        SeccompCmpOp::Eq,
-        u32::MAX as u64,
-    )?])?];
-    if let Some(ppid) = blocked_parent_pid.filter(|&p| p > 1) {
-        kill_rules.push(SeccompRule::new(vec![SeccompCondition::new(
-            0,
-            SeccompCmpArgLen::Dword,
-            SeccompCmpOp::Eq,
-            ppid as u64,
-        )?])?);
-        let neg_ppid = (-(ppid as i32)) as u32;
-        kill_rules.push(SeccompRule::new(vec![SeccompCondition::new(
-            0,
-            SeccompCmpArgLen::Dword,
-            SeccompCmpOp::Eq,
-            neg_ppid as u64,
-        )?])?);
-    }
-    if let Some(pgid) = blocked_parent_pgid.filter(|&pg| pg > 1 && Some(pg) != blocked_parent_pid) {
-        let neg_pgid = (-(pgid as i32)) as u32;
-        kill_rules.push(SeccompRule::new(vec![SeccompCondition::new(
-            0,
-            SeccompCmpArgLen::Dword,
-            SeccompCmpOp::Eq,
-            neg_pgid as u64,
-        )?])?);
-    }
-    rules.insert(libc::SYS_kill, kill_rules);
-
+    let mut socket_rules = Vec::new();
     if !allow_network {
-        let mut socket_rules = Vec::new();
         for family in disallowed_socket_families() {
             socket_rules.push(SeccompRule::new(vec![SeccompCondition::new(
                 0,
@@ -1521,6 +1570,19 @@ fn build_linux_seccomp_filter(
                 family as u64,
             )?])?);
         }
+    }
+    // On Linux < 6.12 without `Scope::AbstractUnixSocket`, block `socket(AF_UNIX, ...)` so the
+    // sandbox cannot connect to host abstract Unix sockets (`\0...`) or external Unix sockets
+    // (`SYS_socketpair` remains allowed for anonymous intra-process IPC).
+    if !landlock_v6_scoped {
+        socket_rules.push(SeccompRule::new(vec![SeccompCondition::new(
+            0,
+            SeccompCmpArgLen::Dword,
+            SeccompCmpOp::Eq,
+            libc::AF_UNIX as u64,
+        )?])?);
+    }
+    if !socket_rules.is_empty() {
         rules.insert(libc::SYS_socket, socket_rules);
     }
 
@@ -1537,6 +1599,7 @@ fn build_linux_seccomp_filter(
 #[cfg(target_os = "linux")]
 fn apply_linux_seccomp(
     allow_network: bool,
+    landlock_v6_scoped: bool,
     self_pid: Option<u32>,
     blocked_parent_pid: Option<u32>,
     blocked_parent_pgid: Option<u32>,
@@ -1545,6 +1608,7 @@ fn apply_linux_seccomp(
 
     let filter = build_linux_seccomp_filter(
         allow_network,
+        landlock_v6_scoped,
         self_pid,
         blocked_parent_pid,
         blocked_parent_pgid,
@@ -2605,13 +2669,16 @@ mod tests {
         ] {
             assert!(families.contains(&fam));
         }
-        let no_net = build_linux_seccomp_filter(false, Some(5678), Some(1234), Some(1000))
-            .expect("seccomp BPF must compile");
-        let with_net = build_linux_seccomp_filter(true, Some(5678), Some(1234), Some(1000))
-            .expect("seccomp BPF must compile");
-        assert!(!no_net.is_empty());
-        assert!(!with_net.is_empty());
-        assert!(no_net.len() > with_net.len());
+        let no_net_pre612 = build_linux_seccomp_filter(false, false, Some(5678), Some(1), Some(1))
+            .expect("seccomp BPF (<6.12 no-net) must compile");
+        let with_net_pre612 = build_linux_seccomp_filter(true, false, Some(5678), Some(1), Some(1))
+            .expect("seccomp BPF (<6.12 net) must compile");
+        let no_net_v6 = build_linux_seccomp_filter(false, true, Some(5678), Some(1), Some(1))
+            .expect("seccomp BPF (>=6.12 no-net) must compile");
+        assert!(!no_net_pre612.is_empty());
+        assert!(!with_net_pre612.is_empty());
+        assert!(!no_net_v6.is_empty());
+        assert!(no_net_pre612.len() > with_net_pre612.len());
     }
 
     #[tokio::test]

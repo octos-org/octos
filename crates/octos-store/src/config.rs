@@ -401,19 +401,45 @@ impl Store {
         transport: &McpTransport,
         enabled: bool,
     ) -> Result<McpConnectorConfig> {
+        self.create_mcp_connector_with_limit(profile_id, name, transport, enabled, usize::MAX)?
+            .ok_or_else(|| eyre!("mcp connector limit exceeded"))
+    }
+
+    /// Atomically enforce `max_per_profile` under the write lock before inserting a connector.
+    /// Returns `Ok(None)` when the profile is already at or above `max_per_profile`.
+    pub fn create_mcp_connector_with_limit(
+        &self,
+        profile_id: &str,
+        name: &str,
+        transport: &McpTransport,
+        enabled: bool,
+        max_per_profile: usize,
+    ) -> Result<Option<McpConnectorConfig>> {
         let id = format!("mcp_{}", Uuid::now_v7().simple());
         let transport_json = serde_json::to_string(transport)?;
         let stored_transport = self.master_key.encrypt(&transport_json)?;
         let now = now_ms();
         let conn = self.lock_conn();
+        if max_per_profile < usize::MAX {
+            let count: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM mcp_connectors WHERE profile_id = ?1",
+                params![profile_id],
+                |r| r.get(0),
+            )?;
+            if count >= max_per_profile as i64 {
+                return Ok(None);
+            }
+        }
         conn.execute(
             "INSERT INTO mcp_connectors (id, profile_id, name, transport_json, enabled, created_at_ms, updated_at_ms)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6)",
             params![id, profile_id, name.trim(), stored_transport, i32::from(enabled), now],
         )?;
         drop(conn);
-        self.get_mcp_connector(&id)?
-            .ok_or_else(|| eyre!("mcp connector missing after insert"))
+        let created = self
+            .get_mcp_connector(&id)?
+            .ok_or_else(|| eyre!("mcp connector missing after insert"))?;
+        Ok(Some(created))
     }
 
     pub fn get_mcp_connector(&self, id: &str) -> Result<Option<McpConnectorConfig>> {

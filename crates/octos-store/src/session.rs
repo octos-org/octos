@@ -450,7 +450,7 @@ impl Store {
                 msg.reasoning.as_deref(),
                 &msg.tool_calls,
                 &msg.media,
-                msg.usage.as_ref(),
+                None,
             )?;
         }
         self.get_session(&forked.session_id)?
