@@ -1,6 +1,6 @@
 # Octos UI Protocol Spec — 2026-04-24
 
-Status: Octos 3.0 (`next`) ships **`octos-ui/v2`** (`schema_version = 2`) for
+Status: Octos 3.0 ships **`octos-ui/v2`** (`schema_version = 2`) for
 the slim wire surface; the historical `octos-ui/v1alpha1` (`schema_version = 1`)
 contract (audited 2026-10-07) is preserved below for 2.x reference and
 migration. The historical filename is retained for links; §14 describes
@@ -18,6 +18,12 @@ canonical v2 projection payloads within the legacy `octos-ui/v1alpha1` protocol.
 > `server/instance.get` (`protocol`). Legacy 2.x clients expecting
 > `octos-ui/v1alpha1` fail fast on capability negotiation with a clear protocol
 > mismatch instead of experiencing silent schema breakage.
+
+In Octos 3.0, `session/hydrate` and `session/messages_page` can return an
+attachment with the exact handle `v2-ref:` and a display filename. Its original
+path stays in local history. Clients display the unavailable name as plain
+text and exclude it from downloads, previews and resubmission. Only authorized
+`up/…` handles can be used in `turn/start`.
 
 Sprint: `coding-green`
 

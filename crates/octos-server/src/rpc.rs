@@ -129,6 +129,16 @@ pub fn authorize_session_write(
     ))
 }
 
+/// Preserve original v2 paths in the local store only. A client needs
+/// just the filename and a non-resolvable marker for a missing attachment.
+fn redact_legacy_paths(messages: &mut [octos_ui_protocol::MessageRecord]) {
+    for attachment in messages.iter_mut().flat_map(|msg| &mut msg.media) {
+        if attachment.handle.starts_with("v2-ref:") {
+            attachment.handle.truncate("v2-ref:".len());
+        }
+    }
+}
+
 fn load_session_for_read(
     state: &AppState,
     identity: &AuthIdentity,
@@ -346,10 +356,11 @@ pub async fn dispatch(
                 identity,
                 load_session_for_read(state, identity, &p.session_id)?,
             )?;
-            let messages = state
+            let mut messages = state
                 .store
                 .list_messages_after(&p.session_id, p.after_seq.unwrap_or(0))
                 .map_err(map_store_err)?;
+            redact_legacy_paths(&mut messages);
             let turn_state = state.hub.turn_state(&p.session_id).await;
             let approval_scopes = state
                 .store
@@ -366,10 +377,11 @@ pub async fn dispatch(
         methods::SESSION_MESSAGES_PAGE => {
             let p: SessionMessagesPageParams = parse_params(params)?;
             let _ = load_session_for_read(state, identity, &p.session_id)?;
-            let (messages, has_more, next_before_seq) = state
+            let (mut messages, has_more, next_before_seq) = state
                 .store
                 .list_messages_page(&p.session_id, p.before_seq, p.limit.unwrap_or(50))
                 .map_err(map_store_err)?;
+            redact_legacy_paths(&mut messages);
             let res = SessionMessagesPageResult {
                 session_id: p.session_id,
                 messages,
@@ -1051,7 +1063,10 @@ pub async fn dispatch(
                 ]
             } else {
                 let mut r = vec![
-                    user_personal_workspace_dir(state, identity)?,
+                    state
+                        .store
+                        .personal_workspace_dir(&identity.user.id)
+                        .map_err(map_store_err)?,
                     state.store.data_dir().to_path_buf(),
                 ];
                 if let Ok(tws_list) = state
@@ -1785,36 +1800,16 @@ fn authorize_mcp_transport(
     Ok(())
 }
 
-fn user_personal_workspace_dir(
-    state: &AppState,
-    identity: &AuthIdentity,
-) -> Result<PathBuf, RpcError> {
-    if let Some(profile) = state
-        .store
-        .get_profile(&identity.user.id)
-        .map_err(map_store_err)?
-        && let Some(ws) = profile
-            .workspace_root
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-    {
-        return Ok(PathBuf::from(ws));
-    }
-    Ok(state
-        .store
-        .data_dir()
-        .join("workspaces")
-        .join(&identity.user.id))
-}
-
 fn resolve_non_admin_workspace_root(
     state: &AppState,
     identity: &AuthIdentity,
     requested: Option<&str>,
     create_personal_if_default: bool,
 ) -> Result<(String, Option<String>), RpcError> {
-    let personal_dir = user_personal_workspace_dir(state, identity)?;
+    let personal_dir = state
+        .store
+        .personal_workspace_dir(&identity.user.id)
+        .map_err(map_store_err)?;
     let Some(req_raw) = requested.map(str::trim).filter(|s| !s.is_empty()) else {
         if create_personal_if_default {
             octos_store::ensure_private_dir(&personal_dir).map_err(map_store_err)?;
@@ -3276,6 +3271,25 @@ mod tests {
             .unwrap()
             .to_string();
         assert_eq!(opened["session"]["seat"], "owner");
+        let attachment = octos_ui_protocol::MediaAttachment {
+            handle: "v2-ref:/private/old/report.pdf".into(),
+            filename: "report.pdf".into(),
+            mime_type: None,
+            size_bytes: None,
+        };
+        state
+            .store
+            .append_message(
+                &team_sid,
+                None,
+                "user",
+                "report",
+                None,
+                &[],
+                &[attachment],
+                None,
+            )
+            .unwrap();
 
         for (caller, expected_seat) in [
             (&owner_id, "owner"),
@@ -3301,6 +3315,22 @@ mod tests {
             .await
             .unwrap();
             assert_eq!(hydrated["session"]["seat"], expected_seat);
+            let page = dispatch(
+                &state,
+                caller,
+                methods::SESSION_MESSAGES_PAGE,
+                json!({"session_id": team_sid}),
+            )
+            .await
+            .unwrap();
+            for history in [hydrated, page] {
+                assert_eq!(
+                    history["messages"][0]["media"][0],
+                    json!({
+                        "handle":"v2-ref:", "filename":"report.pdf"
+                    })
+                );
+            }
 
             let listed = dispatch(
                 &state,

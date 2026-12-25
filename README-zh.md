@@ -3,11 +3,11 @@
 [English](README.md)
 
 > **在找旧版外围模块（`octos-bus`、`browser`、`research`、`office`、`voice`）？**
-> 它们已拆分为独立的按需安装扩展仓库或精简重构。详见 **[`docs/EXTENSIONS.md`](docs/EXTENSIONS.md)** 获取完整迁移清单与一行 `octos ext install` 安装方式。拆分前的旧代码完整保留在 `main` 分支。
+> 它们已拆分为独立的按需安装扩展仓库或精简重构。详见 **[`docs/EXTENSIONS.md`](docs/EXTENSIONS.md)** 获取完整迁移清单与一行 `octos ext install` 安装方式。旧版服务端保留在 [`release/v2`](https://github.com/octos-org/octos/tree/release/v2) 分支。
 
 极简、高速的 Rust 编码 Agent Harness、轻量 WebSocket/HTTP 服务端与 CLI。
 
-`next` 分支（3.0.0）将 Octos 收敛为 **7 个核心 crate（约 20K 行代码）**，具备无策略的 L1 内核循环、清晰的 L0/L1/L2 分层、极简多用户认证，以及通过 MCP / OUP 挂载的按需外部扩展。
+Octos 3.0 由 **7 个核心 crate** 组成，具备无策略的 L1 内核循环、清晰的 L0/L1/L2 分层、极简多用户认证，以及通过 MCP / OUP 挂载的按需外部扩展。
 
 ## 架构（7 个 Crate）
 
@@ -19,13 +19,28 @@
 | `crates/octos-ui-protocol` | 极简 Octos UI 协议（OUP）JSON-RPC 2.0 线缆类型与帧编解码器。 |
 | `crates/octos-store` | 统一的 SQLite + JSONL 持久化层，管理会话、消息、用量统计、用户、一次性登录链接、团队工作区授权、Goal/Cron、LLM 线路与 MCP 连接器。 |
 | `crates/octos-server` | 轻量 Axum HTTP + `/api/ui-protocol/ws` 服务端，通过 `HarnessTurnBackend` 驱动 `octos-harness`，支持本机 Solo 模式与极简多用户 / 团队工作区。 |
-| `crates/octos-cli` | 轻量 `octos` 命令行工具：`chat`、`serve`、`init`、`ext`、`skill`、`mcp`、`goal`、`cron`、`user`。 |
+| `crates/octos-cli` | 轻量 `octos` 命令行工具：`chat`、`serve`、`init`、`ext`、`skill`、`mcp`、`goal`、`cron`、`user`、`migrate`。 |
+
+## 从 2.x 升级
+
+先升级 [Web](https://github.com/octos-org/octoscode-web)。当前 Web 同时支持 `octos-ui/v1alpha1` 和 `octos-ui/v2`，Octos 3.0 提供后者。首次导入建议保留原目录，另建目标目录。正式导入前先停止对相关数据目录的写入。
+
+```bash
+cargo build --locked -p octos-cli
+export OCTOS_DATA_DIR="$HOME/.octos-v3"
+./target/debug/octos migrate --from "$HOME/.octos" --dry-run
+# 核对计划后，在终端确认导入
+./target/debug/octos migrate --from "$HOME/.octos"
+```
+
+迁移工具读取用户配置、模型线路、MCP 连接器和会话，也会读取缺少 `config.json` 的根目录会话。写入前会备份配置和目标目录中已有的数据库。请按提示重新填写原先由系统钥匙串管理的密钥。每个来源的 `media/` 下不超过 50 MiB 的普通文件可以复制，缺失、外部或通过符号链接引用的文件只保留引用。回滚时配套使用[旧版服务端](https://github.com/octos-org/octos/tree/release/v2)、[旧版 Web](https://github.com/octos-org/octoscode-web/tree/release/v2) 和原始数据目录。3.0 新增的会话留在新目录中。
 
 ## 快速开始
 
 ```bash
 # 构建并运行工作区测试
 cargo test --workspace --locked
+cargo install --locked --path crates/octos-cli
 
 # 初始化本机配置与默认 LLM 线路
 octos init --provider openai --base-url https://api.openai.com/v1 --model gpt-5
@@ -53,9 +68,11 @@ docker compose up -d
 docker compose --profile chat run --rm octos-chat --prompt "Inspect this repo"
 ```
 
+服务端使用 `OCTOS_ADMIN_TOKEN` 配置静态管理员令牌，使用 `GET /healthz` 检查服务状态。安装脚本应与二进制文件来自同一发布版本。
+
 ## 官方按需扩展（原外围功能迁移）
 
-| 扩展 | 替代原 `main` 模块 | 独立仓库 | 安装命令 |
+| 扩展 | 替代原 2.x 模块 | 独立仓库 | 安装命令 |
 |---|---|---|---|
 | `web-tools` | `tools/browser`、`octos-research`、`deep-search`、`deep-crawl` | [`octos-org/octos-web-tools`](https://github.com/octos-org/octos-web-tools) | `octos ext install web-tools` |
 | `office` | `app-skills/office`、`pptx-runtime` | [`octos-org/octos-office`](https://github.com/octos-org/octos-office) | `octos ext install office` |

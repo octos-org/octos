@@ -73,6 +73,20 @@ fn row_to_raw_mcp(row: &rusqlite::Row<'_>) -> rusqlite::Result<RawMcpRow> {
 }
 
 impl Store {
+    /// The same personal workspace for imported and newly opened sessions.
+    pub fn personal_workspace_dir(&self, user_id: &str) -> Result<std::path::PathBuf> {
+        if let Some(profile) = self.get_profile(user_id)?
+            && let Some(root) = profile
+                .workspace_root
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        {
+            return Ok(root.into());
+        }
+        Ok(self.data_dir().join("workspaces").join(user_id))
+    }
+
     // -----------------------------------------------------------------------
     // Profiles
     // -----------------------------------------------------------------------

@@ -1,4 +1,4 @@
-//! `octos migrate`: move a v2 (`main`) data directory into the 3.0 store.
+//! `octos migrate`: move a v2 data directory into the 3.0 store.
 //!
 //! Reads the v2 `config.json`, `profiles/<id>.json` and the per-profile JSONL
 //! session files; writes LLM routes, MCP servers and sessions into
@@ -6,13 +6,16 @@
 //! stable id, so a second run finds nothing left to do.
 
 use std::collections::{BTreeMap, HashMap};
-use std::io::{self, BufRead, IsTerminal, Write};
+use std::io::{self, BufRead, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 
+use cap_fs_ext::OpenOptionsFollowExt;
+use cap_primitives::{ambient_authority, fs as cap};
 use eyre::{Result, WrapErr, bail, eyre};
 use octos_server::auth::SOLO_USER_ID;
+use octos_server::files::{MAX_UPLOAD_BYTES, store_upload};
 use octos_store::Store;
-use octos_ui_protocol::{McpTransport, ToolCallRecord, UserRole};
+use octos_ui_protocol::{McpTransport, MediaAttachment, ToolCallRecord, UserRole};
 use serde_json::Value;
 
 /// Base URLs of the v2 provider names that speak the OpenAI wire protocol.
@@ -47,6 +50,7 @@ const PROVIDER_URLS: &[(&str, &str)] = &[
     ("orcarouter", "https://api.orcarouter.ai/v1"),
     ("nodecode", "https://api.nodecode.ai/v1"),
     ("hopscotch", "https://api.hopscotchlabs.ai/v1"),
+    ("martllm", "https://api.martllm.com/v1"),
     ("r9s", "https://api.r9s.ai/v1"),
 ];
 
@@ -110,11 +114,13 @@ struct Session {
     id: String,
     profile_id: String,
     title: String,
+    root: PathBuf,
     file: PathBuf,
     rows: Vec<Row>,
     /// Rows already in the store from an earlier, interrupted run.
     stored: usize,
-    media: usize,
+    /// Older 3.0 imports wrote the text but omitted the attachments.
+    missing_media: Vec<(usize, String)>,
 }
 
 #[derive(Debug, Clone)]
@@ -124,7 +130,7 @@ struct Row {
     reasoning: Option<String>,
     tool_calls: Vec<ToolCallRecord>,
     roots_user_turn: bool,
-    media: usize,
+    media: Vec<String>,
 }
 
 /// Everything still to do. Built against the current store, so a finished
@@ -135,7 +141,7 @@ struct Plan {
     routes: Vec<(String, Route, bool)>,
     defaults: Vec<(String, String, Option<String>)>,
     mcp: Vec<(String, String, McpTransport, bool)>,
-    sessions: Vec<Session>,
+    sessions: BTreeMap<String, Session>,
     copies: Vec<(PathBuf, PathBuf)>,
     notes: Vec<String>,
 }
@@ -176,12 +182,6 @@ fn run_with(
         bail!("v2 data directory not found: {}", from.display());
     }
     let sources = read_sources(&from)?;
-    if sources.is_empty() {
-        bail!(
-            "{} has no v2 config.json or profiles/*.json to migrate",
-            from.display()
-        );
-    }
 
     // Plan against a copy, so nothing touches octos.db before the person
     // confirms and the backup is taken.
@@ -306,6 +306,9 @@ fn read_sources(from: &Path) -> Result<Vec<Source>> {
         let id = text(&value, "id")
             .or_else(|| file.file_stem().map(|s| s.to_string_lossy().into_owned()))
             .ok_or_else(|| eyre!("{} has no profile id", file.display()))?;
+        if id.contains(['/', '\\']) || Path::new(&id).file_name() != Some(id.as_ref()) {
+            bail!("{} has an invalid profile id", file.display());
+        }
         let is_default = default_profile.as_deref() == Some(id.as_str());
         let config = value.get("config").cloned().unwrap_or(Value::Null);
         let env = env_vars(&config);
@@ -545,15 +548,20 @@ fn is_visible_jsonl_file(path: &Path) -> bool {
 /// per-user `users/<base>/sessions/*.jsonl`.
 fn session_files(root: &Path) -> Vec<PathBuf> {
     let mut dirs = vec![root.join("sessions")];
-    if let Ok(users) = std::fs::read_dir(root.join("users")) {
+    let users = root.join("users");
+    if !users.is_symlink()
+        && let Ok(users) = std::fs::read_dir(users)
+    {
         dirs.extend(
             users
                 .filter_map(|e| e.ok())
+                .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
                 .map(|e| e.path().join("sessions")),
         );
     }
     let mut files: Vec<PathBuf> = dirs
         .iter()
+        .filter(|dir| !dir.is_symlink())
         .filter_map(|dir| std::fs::read_dir(dir).ok())
         .flatten()
         .filter_map(|e| e.ok().map(|e| e.path()))
@@ -572,23 +580,38 @@ fn read_session(
     source_key: &str,
     profile_id: &str,
     root: &Path,
+    profiles: &[Source],
 ) -> Result<Option<Session>> {
     let first = io::BufReader::new(
         std::fs::File::open(file).wrap_err_with(|| format!("cannot read {}", file.display()))?,
     )
     .lines()
-    .map_while(|line| line.ok())
-    .find(|line| !line.trim().is_empty());
+    .find(|line| !line.as_ref().is_ok_and(|line| line.trim().is_empty()))
+    .transpose()?;
     let header = first
         .map(|line| serde_json::from_str::<Value>(&line))
         .transpose()
         .wrap_err_with(|| format!("{} line 1 is not valid JSON", file.display()))?;
-    if !header.is_some_and(|h| h.get("session_key").is_some()) {
+    let Some(session_key) = header
+        .as_ref()
+        .and_then(|h| h.get("session_key"))
+        .and_then(Value::as_str)
+    else {
         return Ok(None);
-    }
+    };
+    // v2 root keys have the form <profile>:<channel>:<session>. Only
+    // profiles from the trusted configuration can own this history. Inside
+    // a profile directory the directory itself determines the owner.
+    let profile_id = session_key
+        .split_once(':')
+        .filter(|(_, rest)| rest.contains(':'))
+        .and_then(|(prefix, _)| profiles.iter().find(|p| p.key == prefix))
+        .map_or(profile_id, |p| p.profile_id.as_str());
     let mut parts = Vec::new();
     let segments = file.with_extension("segments");
-    if let Ok(entries) = std::fs::read_dir(&segments) {
+    if !segments.is_symlink()
+        && let Ok(entries) = std::fs::read_dir(&segments)
+    {
         let mut sealed: Vec<PathBuf> = entries
             .filter_map(|e| e.ok().map(|e| e.path()))
             .filter(|p| is_visible_jsonl_file(p))
@@ -646,7 +669,6 @@ fn read_session(
     if rows.is_empty() {
         return Ok(None);
     }
-    let media: usize = rows.iter().map(|r| r.media).sum();
     let relative = file.strip_prefix(root).unwrap_or(file).with_extension("");
     let key: String = relative
         .to_string_lossy()
@@ -670,10 +692,11 @@ fn read_session(
         id: format!("v2-{source_key}-{key}"),
         profile_id: profile_id.to_owned(),
         title,
+        root: root.to_path_buf(),
         file: file.to_path_buf(),
         rows,
         stored: 0,
-        media,
+        missing_media: Vec::new(),
     }))
 }
 
@@ -710,7 +733,12 @@ fn push_row(rows: &mut Vec<Row>, value: &Value) {
             .map(ToOwned::to_owned)
     };
     let content = raw("content").unwrap_or_default();
-    let media = array(value, "media").len();
+    let media: Vec<_> = array(value, "media")
+        .iter()
+        .filter_map(Value::as_str)
+        .filter(|path| !path.is_empty())
+        .map(str::to_owned)
+        .collect();
     match value
         .get("role")
         .and_then(Value::as_str)
@@ -753,37 +781,219 @@ fn push_row(rows: &mut Vec<Row>, value: &Value) {
                 .get("is_error")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
-            if let Some(assistant) = rows.iter_mut().rev().find(|r| r.role == "assistant") {
-                assistant.media += media;
+            for assistant in rows.iter_mut().rev().take_while(|r| !r.roots_user_turn) {
                 if let Some(call) = assistant
                     .tool_calls
                     .iter_mut()
                     .find(|c| c.tool_call_id == id)
                 {
+                    assistant.media.extend(media);
                     call.output = Some(content);
                     call.is_error = is_error;
+                    return;
                 }
+            }
+            // An older segment may be missing. Keep orphaned attachments
+            // in history without attributing them to an unrelated call.
+            if !media.is_empty() {
+                rows.push(Row {
+                    role: "tool",
+                    content,
+                    reasoning: None,
+                    tool_calls: Vec::new(),
+                    roots_user_turn: false,
+                    media,
+                });
             }
         }
         _ => {}
     }
 }
 
+fn plan_user(
+    plan: &mut Plan,
+    store: &Store,
+    id: &str,
+    email: &str,
+    name: &str,
+    admin: bool,
+) -> Result<()> {
+    if !plan.users.iter().any(|(u, ..)| u == id)
+        && (store.get_user(id)?.is_none() || store.get_profile(id)?.is_none())
+    {
+        let email = if store
+            .get_user_by_email(email)?
+            .is_some_and(|other| other.id != id)
+            || plan
+                .users
+                .iter()
+                .any(|(_, e, ..)| e.eq_ignore_ascii_case(email))
+        {
+            format!("{id}@octos.local")
+        } else {
+            email.to_owned()
+        };
+        plan.users
+            .push((id.to_owned(), email, name.to_owned(), admin));
+    }
+    Ok(())
+}
+
+/// A transcript is not authority to read arbitrary paths. Only regular files
+/// below its own v2 media directory may become downloadable 3.0 uploads.
+fn media_file(root: &Path, transcript: &Path, reference: &str) -> Option<std::fs::File> {
+    let base = transcript.parent()?.parent()?;
+    let path = Path::new(reference);
+    let relative = if path.is_absolute() {
+        path.strip_prefix(base.join("media")).ok()?
+    } else {
+        path.strip_prefix("media").ok()?
+    };
+    // Keep each lookup relative to an open directory. A path swapped
+    // between discovery and import cannot redirect the read outside it.
+    let mut dir = cap::open_ambient_dir(root, ambient_authority()).ok()?;
+    let subdir = base
+        .strip_prefix(root)
+        .ok()?
+        .join("media")
+        .join(relative.parent()?);
+    for part in subdir.components() {
+        let std::path::Component::Normal(name) = part else {
+            return None;
+        };
+        dir = cap::open_dir_nofollow(&dir, Path::new(name)).ok()?;
+    }
+    let name = Path::new(relative.file_name()?);
+    let meta = cap::stat(&dir, name, cap::FollowSymlinks::No).ok()?;
+    if !meta.is_file() || meta.len() > MAX_UPLOAD_BYTES as u64 {
+        return None;
+    }
+    let mut options = cap::OpenOptions::new();
+    options.read(true).follow(cap::FollowSymlinks::No);
+    #[cfg(unix)]
+    cap::OpenOptionsExt::custom_flags(&mut options, libc::O_NONBLOCK);
+    let file = cap::open(&dir, name, &options).ok()?;
+    file.metadata().ok()?.is_file().then_some(file)
+}
+
+fn import_media(store: &Store, session: &Session, row: &Row) -> Result<Vec<MediaAttachment>> {
+    row.media
+        .iter()
+        .map(|reference| {
+            let name = reference.rsplit(['/', '\\']).next().unwrap_or(reference);
+            let Some(file) = media_file(&session.root, &session.file, reference) else {
+                return Ok(MediaAttachment {
+                    handle: format!("v2-ref:{reference}"),
+                    filename: name.to_owned(),
+                    mime_type: None,
+                    size_bytes: None,
+                });
+            };
+            let mut bytes = Vec::new();
+            file.take(MAX_UPLOAD_BYTES as u64 + 1)
+                .read_to_end(&mut bytes)?;
+            if bytes.len() > MAX_UPLOAD_BYTES {
+                bail!("attachment grew beyond the upload limit during migration");
+            }
+            store_upload(
+                &store.uploads_dir(),
+                &session.profile_id,
+                name,
+                None,
+                &bytes,
+            )
+        })
+        .collect()
+}
+
+/// Return whether this directory has v2 history for its default owner.
+fn plan_sessions(
+    store: &Store,
+    plan: &mut Plan,
+    root: &Path,
+    key: &str,
+    id: &str,
+    profiles: &[Source],
+) -> Result<bool> {
+    let mut needs_owner = false;
+    for file in session_files(root) {
+        let Some(mut session) = read_session(&file, key, id, root, profiles)? else {
+            continue;
+        };
+        needs_owner |= session.profile_id == id;
+        if let Some(other) = plan.sessions.get(&session.id) {
+            bail!(
+                "{} and {} map to the same session id {}",
+                other.file.display(),
+                file.display(),
+                session.id
+            );
+        }
+        if let Some(existing) = store.get_session(&session.id)? {
+            if existing.owner_user_id != session.profile_id
+                || existing.profile_id != session.profile_id
+            {
+                bail!("{} belongs to a different profile", session.id);
+            }
+            // A later 3.0 continuation is never part of the import.
+            session.stored = existing.message_count.min(session.rows.len());
+            if session.rows[..session.stored]
+                .iter()
+                .any(|r| !r.media.is_empty())
+            {
+                let messages = store.list_messages_after(&session.id, 0)?;
+                for (index, (row, msg)) in session.rows.iter().zip(messages).enumerate() {
+                    if !row.media.is_empty()
+                        && msg.media.is_empty()
+                        && msg.role == row.role
+                        && msg.content == row.content
+                    {
+                        session.missing_media.push((index, msg.id));
+                    }
+                }
+            }
+        }
+        if session.stored == session.rows.len() && session.missing_media.is_empty() {
+            continue;
+        }
+        let mut copies = 0;
+        let mut references = 0;
+        for row in session.rows[session.stored..]
+            .iter()
+            .chain(session.missing_media.iter().map(|(i, _)| &session.rows[*i]))
+        {
+            for reference in &row.media {
+                if media_file(root, &file, reference).is_some() {
+                    copies += 1;
+                } else {
+                    references += 1;
+                }
+            }
+        }
+        if copies + references > 0 {
+            plan.notes.push(format!(
+                "{}: {copies} media file(s) to copy, {references} reference(s) only (external, missing, unreadable, linked or over 50 MiB).",
+                file.display()
+            ));
+        }
+        plan.sessions.insert(session.id.clone(), session);
+    }
+    Ok(needs_owner)
+}
+
 fn plan(store: &Store, from: &Path, data_dir: &Path, sources: Vec<Source>) -> Result<Plan> {
     let mut plan = Plan::default();
-    let mut seen_sessions = std::collections::HashSet::new();
+    let mut seen_roots = std::collections::HashSet::new();
     for source in &sources {
         let id = &source.profile_id;
-        if (store.get_user(id)?.is_none() || store.get_profile(id)?.is_none())
-            && !plan.users.iter().any(|(u, ..)| u == id)
-        {
-            let email = match store.get_user_by_email(&source.email)? {
-                Some(other) if other.id != *id => format!("{id}@octos.local"),
-                _ => source.email.clone(),
-            };
-            plan.users
-                .push((id.clone(), email, source.name.clone(), source.admin));
-        }
+        plan_user(
+            &mut plan,
+            store,
+            id,
+            &source.email,
+            &source.name,
+            source.admin,
+        )?;
         // Routes and the default model are only created: a re-run keeps
         // whatever was changed in 3.0 since.
         let has_default = store
@@ -823,29 +1033,21 @@ fn plan(store: &Store, from: &Path, data_dir: &Path, sources: Vec<Source>) -> Re
                     .push((id.clone(), name.clone(), transport.clone(), *enabled));
             }
         }
-        for file in session_files(&source.sessions_root) {
-            if !seen_sessions.insert(file.clone()) {
-                continue;
-            }
-            let Some(mut session) = read_session(&file, &source.key, id, &source.sessions_root)?
-            else {
-                continue;
+        if source.sessions_root.is_dir() && seen_roots.insert(source.sessions_root.canonicalize()?)
+        {
+            let profiles = if source.file == from.join("config.json") {
+                sources.as_slice()
+            } else {
+                &[]
             };
-            // A session continued in 3.0 has more rows than v2 and is done;
-            // one with fewer was interrupted and gets only its missing rows.
-            session.stored = store
-                .get_session(&session.id)?
-                .map_or(0, |s| s.message_count);
-            if session.stored < session.rows.len() {
-                if session.media > 0 {
-                    plan.notes.push(format!(
-                        "{} has {} media attachment(s); they are not imported.",
-                        session.file.display(),
-                        session.media
-                    ));
-                }
-                plan.sessions.push(session);
-            }
+            plan_sessions(
+                store,
+                &mut plan,
+                &source.sessions_root,
+                &source.key,
+                id,
+                profiles,
+            )?;
         }
         let config = read_json(&source.file)?;
         let config = config.get("config").unwrap_or(&config);
@@ -870,6 +1072,26 @@ fn plan(store: &Store, from: &Path, data_dir: &Path, sources: Vec<Source>) -> Re
                     plan.notes.push(note);
                 }
             }
+        }
+    }
+
+    // The CLI could write root transcripts without ever creating config.json.
+    // An explicit profile data_dir takes precedence over the implicit owner.
+    if !seen_roots.contains(&from.canonicalize()?) {
+        if plan_sessions(store, &mut plan, from, "config", SOLO_USER_ID, &sources)? {
+            plan_user(
+                &mut plan,
+                store,
+                SOLO_USER_ID,
+                "local@octos.local",
+                "Local Owner",
+                true,
+            )?;
+        } else if sources.is_empty() {
+            bail!(
+                "{} has no v2 configuration or sessions to migrate",
+                from.display()
+            );
         }
     }
 
@@ -930,7 +1152,7 @@ fn print_plan(plan: &Plan) {
     for (profile, name, ..) in &plan.mcp {
         println!("  mcp server    {profile}: {name}");
     }
-    for session in &plan.sessions {
+    for session in plan.sessions.values() {
         println!(
             "  session       {}: {} ({} messages, {})",
             session.profile_id,
@@ -1059,20 +1281,29 @@ fn apply(store: &Store, plan: Plan) -> Result<()> {
     for (profile, name, transport, enabled) in &plan.mcp {
         store.create_mcp_connector(profile, name, transport, *enabled)?;
     }
-    let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
-    for session in plan.sessions {
-        let workspace = store
-            .get_profile(&session.profile_id)?
-            .and_then(|p| p.workspace_root)
-            .unwrap_or_else(|| home.to_string_lossy().into_owned());
+    for session in plan.sessions.into_values() {
+        let workspace = store.personal_workspace_dir(&session.profile_id)?;
+        if !workspace.exists() {
+            octos_store::ensure_private_dir(&workspace)?;
+        }
         store.open_or_create_session(
             Some(&session.id),
             &session.profile_id,
             &session.profile_id,
-            &workspace,
+            &workspace.to_string_lossy(),
             None,
             Some(&session.title),
         )?;
+        if !session.missing_media.is_empty() {
+            let mut updates = Vec::new();
+            for (index, id) in &session.missing_media {
+                updates.push((
+                    id.as_str(),
+                    import_media(store, &session, &session.rows[*index])?,
+                ));
+            }
+            store.restore_message_media(&session.id, &updates)?;
+        }
         for row in &session.rows[session.stored..] {
             store.append_message(
                 &session.id,
@@ -1081,7 +1312,7 @@ fn apply(store: &Store, plan: Plan) -> Result<()> {
                 &row.content,
                 row.reasoning.as_deref(),
                 &row.tool_calls,
-                &[],
+                &import_media(store, &session, row)?,
                 None,
             )?;
         }
@@ -1397,6 +1628,121 @@ mod tests {
     }
 
     #[test]
+    fn root_history_without_config_respects_profiles_and_media_ownership() {
+        let v2 = tempfile::tempdir().unwrap();
+        let dest = tempfile::tempdir().unwrap();
+        let root = v2.path();
+        write(&root.join("profiles/alice.json"), r#"{"id":"alice"}"#);
+        write(&root.join("users/a/media/chart.txt"), "chart");
+        write(
+            &root.join("users/a/sessions/report.jsonl"),
+            concat!(
+                "{\"session_key\":\"alice:cli:report\"}\n",
+                "{\"role\":\"user\",\"content\":\"read\",\"media\":[\"media/chart.txt\"]}\n",
+                "{\"role\":\"assistant\",\"tool_calls\":[{\"id\":\"t\",\"name\":\"read\"}]}\n",
+                "{\"role\":\"tool\",\"tool_call_id\":\"t\",\"media\":[\"media/../secret.txt\",\"media/gone.txt\"]}\n",
+            ),
+        );
+        write(&root.join("users/a/secret.txt"), "do not upload");
+        write(
+            &root.join("sessions/mirror.jsonl"),
+            r#"{"role":"user","content":"3.0"}"#,
+        );
+        run(dest.path(), args(root, false)).unwrap();
+        run(dest.path(), args(root, false)).unwrap();
+        let store = Store::open(dest.path()).unwrap();
+        assert!(store.get_user(SOLO_USER_ID).unwrap().is_none());
+        let sessions = store
+            .list_sessions(Some("alice"), None, None, 10, 0)
+            .unwrap();
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(
+            Path::new(&sessions[0].workspace_root),
+            dest.path().join("workspaces/alice")
+        );
+        let messages = store
+            .list_messages_after(&sessions[0].session_id, 0)
+            .unwrap();
+        assert_eq!(messages.len(), 2);
+        let handle = &messages[0].media[0].handle;
+        let resolve = |owner, handle| {
+            octos_server::files::resolve_upload_handle(&store.uploads_dir(), owner, false, handle)
+        };
+        assert_eq!(
+            std::fs::read_to_string(resolve("alice", handle).unwrap()).unwrap(),
+            "chart"
+        );
+        assert!(resolve("bob", handle).is_err());
+        assert_eq!(messages[1].media.len(), 2);
+        for file in &messages[1].media {
+            assert!(file.handle.starts_with("v2-ref:"));
+            assert!(resolve("alice", &file.handle).is_err());
+        }
+    }
+
+    #[test]
+    fn restores_omitted_media_without_replaying_text_or_overwriting_a_continuation() {
+        let v2 = tempfile::tempdir().unwrap();
+        let dest = tempfile::tempdir().unwrap();
+        let file = v2.path().join("sessions/only.jsonl");
+        let rows = |media: &[&str]| {
+            format!(
+                "{}\n{}",
+                json!({"session_key":"cli:only"}),
+                json!({"role":"user","content":"question","media":media})
+            )
+        };
+        write(&file, &rows(&[]));
+        run(dest.path(), args(v2.path(), false)).unwrap();
+        let id = "v2-config-sessions_only";
+        let store = Store::open(dest.path()).unwrap();
+        store
+            .append_message(id, None, "assistant", "new", None, &[], &[], None)
+            .unwrap();
+        drop(store);
+        write(&file, &rows(&["/unavailable/a.pdf"]));
+        run(dest.path(), args(v2.path(), false)).unwrap();
+        run(dest.path(), args(v2.path(), false)).unwrap();
+        let store = Store::open(dest.path()).unwrap();
+        let messages = store.list_messages_after(id, 0).unwrap();
+        assert_eq!(messages.len(), 2);
+        assert_eq!(messages[0].media[0].handle, "v2-ref:/unavailable/a.pdf");
+        assert_eq!(messages[1].content, "new");
+        let mirror =
+            std::fs::read_to_string(dest.path().join("sessions").join(format!("{id}.jsonl")))
+                .unwrap();
+        assert_eq!(mirror.lines().count(), 2);
+        assert!(mirror.contains("v2-ref:/unavailable/a.pdf"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn legacy_media_cannot_escape_through_a_link_or_profile_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        write(&root.join("secret"), "private");
+        std::fs::create_dir(root.join("media")).unwrap();
+        std::os::unix::fs::symlink(root, root.join("media/subdir")).unwrap();
+        assert!(media_file(root, &root.join("sessions/a.jsonl"), "media/subdir/secret").is_none());
+        let media = root.join("media/report.txt");
+        write(&media, "original");
+        let mut opened = media_file(
+            root,
+            &root.join("sessions/a.jsonl"),
+            media.to_str().unwrap(),
+        )
+        .unwrap();
+        std::fs::remove_file(&media).unwrap();
+        std::os::unix::fs::symlink(root.join("secret"), &media).unwrap();
+        let mut text = String::new();
+        opened.read_to_string(&mut text).unwrap();
+        assert_eq!(text, "original");
+        assert!(media_file(root, &root.join("sessions/a.jsonl"), "media/report.txt").is_none());
+        write(&root.join("profiles/unsafe.json"), r#"{"id":"../outside"}"#);
+        assert!(read_sources(root).is_err());
+    }
+
+    #[test]
     fn missing_or_broken_input_fails_before_writing() {
         let target = tempfile::tempdir().unwrap();
         let missing = target.path().join("nope");
@@ -1422,7 +1768,9 @@ mod tests {
         let target = tempfile::tempdir().unwrap();
         write(
             &v2.path().join("config.json"),
-            &json!({"provider": "hopscotch", "model": "z-ai/glm-5.3"}).to_string(),
+            &json!({"provider": "hopscotch", "model": "z-ai/glm-5.3",
+                "fallback_models": [{"provider":"martllm", "model":"z-ai/glm-5.3"}]})
+            .to_string(),
         );
         let ts = "2026-12-01T00:00:00Z";
         write(
@@ -1461,6 +1809,8 @@ mod tests {
         let store = Store::open(target.path()).unwrap();
         let route = store.get_llm_route("v2-config-0").unwrap().unwrap();
         assert_eq!(route.config.base_url, "https://api.hopscotchlabs.ai/v1");
+        let backup = store.get_llm_route("v2-config-1").unwrap().unwrap();
+        assert_eq!(backup.config.base_url, "https://api.martllm.com/v1");
 
         let msgs = store
             .list_messages_after("v2-config-sessions_rb", 0)
