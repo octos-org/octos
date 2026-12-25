@@ -17,7 +17,7 @@ use eyre::{Result, WrapErr, bail, eyre};
 use octos_harness::{
     Agent, AgentConfig, ApprovalSink, CancellationToken, Effort, Hook, McpConfig, McpManager,
     Session, ToolCall, TurnEvent as HarnessEvent, instructions, instructions_without_memory_hint,
-    skill_read_roots,
+    parse_effort, skill_read_roots,
 };
 use octos_llm::{HttpProvider, Protocol};
 use octos_server::{
@@ -25,7 +25,7 @@ use octos_server::{
     auth::{LOGIN_LINK_TTL_SECS, SOLO_USER_ID},
     backend::TurnBackend,
     goal::GoalRunner,
-    harness_backend::{convert_history, parse_effort, parse_protocol},
+    harness_backend::{convert_history, parse_protocol},
 };
 use octos_store::Store;
 use octos_ui_protocol::{McpTransport, TurnUsage, UserRole};

@@ -208,6 +208,8 @@ fn copy_confined_git_file(
     dst: &Path,
     max_bytes: u64,
 ) -> eyre::Result<bool> {
+    use std::io::Read as _;
+
     let Ok(meta) = std::fs::symlink_metadata(src) else {
         return Ok(false);
     };
@@ -220,13 +222,26 @@ fn copy_confined_git_file(
     if !canon.starts_with(canon_git) {
         return Ok(false);
     }
-    std::fs::copy(&canon, dst)?;
+    let mut reader = std::fs::File::open(&canon)?.take(max_bytes.saturating_add(1));
+    let mut dst_file = std::fs::File::create(dst)?;
+    let copied = std::io::copy(&mut reader, &mut dst_file)?;
+    if copied > max_bytes {
+        drop(dst_file);
+        let _ = std::fs::remove_file(dst);
+        return Ok(false);
+    }
     Ok(true)
 }
 
 #[cfg(not(unix))]
-fn copy_confined_refs_dir(canon_git: &Path, src: &Path, dst: &Path, depth: usize) {
-    if depth == 0 {
+fn copy_confined_refs_dir(
+    canon_git: &Path,
+    src: &Path,
+    dst: &Path,
+    depth: usize,
+    remaining_files: &mut usize,
+) {
+    if depth == 0 || *remaining_files == 0 {
         return;
     }
     let Ok(rd) = std::fs::read_dir(src) else {
@@ -234,6 +249,9 @@ fn copy_confined_refs_dir(canon_git: &Path, src: &Path, dst: &Path, depth: usize
     };
     let _ = std::fs::create_dir_all(dst);
     for entry in rd.flatten() {
+        if *remaining_files == 0 {
+            break;
+        }
         let p = entry.path();
         let Ok(meta) = std::fs::symlink_metadata(&p) else {
             continue;
@@ -244,9 +262,10 @@ fn copy_confined_refs_dir(canon_git: &Path, src: &Path, dst: &Path, depth: usize
         let target = dst.join(entry.file_name());
         if meta.is_dir() {
             if p.canonicalize().is_ok_and(|c| c.starts_with(canon_git)) {
-                copy_confined_refs_dir(canon_git, &p, &target, depth - 1);
+                copy_confined_refs_dir(canon_git, &p, &target, depth - 1, remaining_files);
             }
         } else if meta.is_file() {
+            *remaining_files = remaining_files.saturating_sub(1);
             let _ = copy_confined_git_file(canon_git, &p, &target, 4096);
         }
     }
@@ -386,7 +405,8 @@ fn prepare_sterile_git_dir(canon_root: &Path) -> eyre::Result<Option<SterileGitD
         }
         #[cfg(not(unix))]
         {
-            copy_confined_refs_dir(&canon_git, &canon_refs, &sterile_refs, 6);
+            let mut remaining = 1024usize;
+            copy_confined_refs_dir(&canon_git, &canon_refs, &sterile_refs, 6, &mut remaining);
         }
     } else {
         std::fs::create_dir_all(&sterile_refs)?;
@@ -488,7 +508,10 @@ pub async fn git_diff_workspace(root: &Path, file_path: Option<&str>) -> eyre::R
         None => None,
     };
 
-    let Some(sterile_git) = prepare_sterile_git_dir(&canon_root)? else {
+    let canon_for_prep = canon_root.clone();
+    let Some(sterile_git) =
+        tokio::task::spawn_blocking(move || prepare_sterile_git_dir(&canon_for_prep)).await??
+    else {
         return Ok(DiffResult {
             diff: String::new(),
             files_changed: Vec::new(),

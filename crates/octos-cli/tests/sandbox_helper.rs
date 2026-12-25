@@ -163,7 +163,8 @@ fn linux_landlock_helper_confines_filesystem_env_and_network() {
         "Landlock must block reading parent /proc/<pid>/environ"
     );
 
-    // 3c. Signaling parent PID, broadcast kill(-1), or tgkill($PPID) is blocked by seccomp across all kernels.
+    // 3c. Signaling parent PID, PID 1 (Docker octos serve), broadcast kill(-1), sibling
+    // same-UID processes, or abstract Unix sockets is blocked across all Linux kernels.
     let kill_parent = Command::new(bin)
         .env("HOME", fake_home.path())
         .args([
@@ -183,6 +184,25 @@ fn linux_landlock_helper_confines_filesystem_env_and_network() {
         !kill_parent.status.success(),
         "seccomp must block signaling parent PID"
     );
+    let kill_pid1 = Command::new(bin)
+        .env("HOME", fake_home.path())
+        .args([
+            SANDBOX_HELPER_ARG,
+            "--workspace",
+            ws.path().to_str().unwrap(),
+            "--cwd",
+            ws.path().to_str().unwrap(),
+            "--scratch",
+            scratch.path().to_str().unwrap(),
+            "--",
+            "kill -0 1",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !kill_pid1.status.success(),
+        "seccomp must block signaling PID 1"
+    );
     let kill_broadcast = Command::new(bin)
         .env("HOME", fake_home.path())
         .args([
@@ -201,6 +221,29 @@ fn linux_landlock_helper_confines_filesystem_env_and_network() {
     assert!(
         !kill_broadcast.status.success(),
         "seccomp must block broadcast kill(-1)"
+    );
+    let mut sibling = Command::new("sleep").arg("30").spawn().unwrap();
+    let sibling_pid = sibling.id();
+    let kill_sibling = Command::new(bin)
+        .env("HOME", fake_home.path())
+        .args([
+            SANDBOX_HELPER_ARG,
+            "--workspace",
+            ws.path().to_str().unwrap(),
+            "--cwd",
+            ws.path().to_str().unwrap(),
+            "--scratch",
+            scratch.path().to_str().unwrap(),
+            "--",
+            &format!("kill -0 {sibling_pid}"),
+        ])
+        .output()
+        .unwrap();
+    let _ = sibling.kill();
+    let _ = sibling.wait();
+    assert!(
+        !kill_sibling.status.success(),
+        "seccomp/Landlock must block signaling sibling same-UID process"
     );
     if std::path::Path::new("/usr/bin/python3").is_file() {
         let tgkill_parent = Command::new(bin)
@@ -224,7 +267,43 @@ fn linux_landlock_helper_confines_filesystem_env_and_network() {
             .unwrap();
         assert!(
             !tgkill_parent.status.success(),
-            "seccomp must block tgkill($PPID, $PPID, 0)"
+            "seccomp/Landlock must block tgkill($PPID, $PPID, 0)"
+        );
+
+        // Abstract Unix socket escape must be blocked on all Linux kernels.
+        let abstract_name = format!("octos-test-abstract-{}", std::process::id());
+        let mut abstract_server = Command::new("/usr/bin/python3")
+            .args([
+                "-c",
+                &format!(
+                    "import socket, time; s=socket.socket(socket.AF_UNIX, socket.SOCK_STREAM); s.bind('\\0{abstract_name}'); s.listen(1); time.sleep(5)"
+                ),
+            ])
+            .spawn()
+            .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(120));
+        let abstract_client = Command::new(bin)
+            .env("HOME", fake_home.path())
+            .args([
+                SANDBOX_HELPER_ARG,
+                "--workspace",
+                ws.path().to_str().unwrap(),
+                "--cwd",
+                ws.path().to_str().unwrap(),
+                "--scratch",
+                scratch.path().to_str().unwrap(),
+                "--",
+                &format!(
+                    "/usr/bin/python3 -c \"import socket; s=socket.socket(socket.AF_UNIX, socket.SOCK_STREAM); s.connect('\\0{abstract_name}')\""
+                ),
+            ])
+            .output()
+            .unwrap();
+        let _ = abstract_server.kill();
+        let _ = abstract_server.wait();
+        assert!(
+            !abstract_client.status.success(),
+            "seccomp/Landlock must block connecting to host abstract Unix sockets"
         );
     }
 

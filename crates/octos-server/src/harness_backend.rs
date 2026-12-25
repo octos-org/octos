@@ -14,10 +14,10 @@ use base64::Engine as _;
 use chrono::Utc;
 use eyre::{Result, eyre};
 use octos_harness::{
-    Agent, AgentConfig, ApprovalSink, Block as HarnessBlock, CancellationToken, Effort, Hook,
-    McpConfig, McpManager, Message as HarnessMessage, QuestionSink, Role as HarnessRole,
+    Agent, AgentConfig, ApprovalSink, Block as HarnessBlock, CancellationToken, Hook, McpConfig,
+    McpManager, Message as HarnessMessage, QuestionSink, Role as HarnessRole,
     Session as HarnessSession, ToolCall as HarnessToolCall, TurnEvent as HarnessEvent,
-    UserQuestion as HarnessUserQuestion, instructions, skill_read_roots,
+    UserQuestion as HarnessUserQuestion, instructions, parse_effort, skill_read_roots,
 };
 use octos_llm::{FallbackProvider, HttpProvider, LlmProvider, NamedProvider, Protocol};
 use octos_store::LlmRouteSecret;
@@ -437,10 +437,6 @@ pub fn parse_protocol(provider: &str) -> (Protocol, &'static str, &'static [&'st
             &["OPENAI_API_KEY"],
         ),
     }
-}
-
-pub fn parse_effort(raw: Option<&str>) -> Option<Effort> {
-    octos_harness::parse_effort(raw)
 }
 
 fn is_provider_default_url(provider: &str, base_url: &str) -> bool {

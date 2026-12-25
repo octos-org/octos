@@ -421,7 +421,7 @@ pub async fn dispatch(
         }
         methods::SESSION_FORK => {
             let p: SessionForkParams = parse_params(params)?;
-            let _ = load_session_for_read(state, identity, &p.session_id)?;
+            let _ = load_session_for_write(state, identity, &p.session_id)?;
             let caller_profile_id = resolve_scoped_profile_id(identity, None)?;
             let forked = state
                 .store
@@ -868,20 +868,21 @@ pub async fn dispatch(
             let p: McpConnectorCreateParams = parse_params(params)?;
             let profile_id = resolve_scoped_profile_id(identity, p.profile_id.as_deref())?;
             authorize_mcp_transport(state, identity, &p.transport)?;
-            let existing_count = state
+            let Some(connector) = state
                 .store
-                .list_mcp_connectors(profile_id)
+                .create_mcp_connector_with_limit(
+                    profile_id,
+                    &p.name,
+                    &p.transport,
+                    p.enabled,
+                    MAX_MCP_CONNECTORS_PER_PROFILE,
+                )
                 .map_err(map_store_err)?
-                .len();
-            if existing_count >= MAX_MCP_CONNECTORS_PER_PROFILE {
+            else {
                 return Err(RpcError::invalid_params(format!(
                     "MCP connector limit reached ({MAX_MCP_CONNECTORS_PER_PROFILE})"
                 )));
-            }
-            let connector = state
-                .store
-                .create_mcp_connector(profile_id, &p.name, &p.transport, p.enabled)
-                .map_err(map_store_err)?;
+            };
             Ok(json!({ "connector": redact_connector_secrets(&connector) }))
         }
         methods::MCP_CONNECTOR_UPDATE => {
@@ -2235,6 +2236,8 @@ async fn test_oasp_llm_route(
     api_key: Option<&str>,
     allow_private: bool,
 ) -> Result<ProfileLlmTestResult, RpcError> {
+    crate::mcp::validate_llm_base_url_static("oasp", base_url, allow_private)
+        .map_err(RpcError::permission_denied)?;
     let ws_url = octos_llm::oasp::normalize_ws_url(base_url)
         .map_err(|err| RpcError::permission_denied(err.to_string()))?;
     validate_url_host_static(&ws_url, allow_private).map_err(RpcError::permission_denied)?;

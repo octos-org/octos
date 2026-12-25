@@ -1,16 +1,17 @@
 //! Local `SKILL.md` discovery, confined reads, and SSRF/symlink-hardened skill installation.
 
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use octos_ui_protocol::SkillSummary;
-use tokio::process::Command;
-
-use crate::mcp::{
-    allow_private_urls, build_safe_http_client, is_disallowed_ip, read_bounded_response_bytes,
-    validate_http_url_static,
+use octos_harness::net_guard::{
+    allow_private_urls, build_pinned_http_client, read_bounded_response_bytes,
+    validate_http_url_static, validate_resolved_ips,
 };
+use octos_ui_protocol::SkillSummary;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::process::Command;
 
 const MAX_SKILL_BYTES: usize = 512 * 1024;
 const MAX_SKILL_TREE_FILES: usize = 256;
@@ -308,18 +309,31 @@ pub async fn install_skill_bundle(
     let result = match cloned {
         Ok(()) => install_bundle_from_dir(data_dir, &tmp_dir, &primary_name),
         Err(err) => {
-            // Fall back to single SKILL.md fetch if git clone is unavailable.
-            match fetch_skill_markdown(source).await {
-                Ok(content) => {
+            // Fall back ONLY to single-file HTTP/GitHub raw markdown fetch (never re-clone twice).
+            match fetch_skill_markdown_http_only(source).await {
+                Ok(Some(content)) => {
                     write_single_skill_markdown(data_dir, &primary_name, &content, source)
                         .map(|s| vec![s])
                 }
-                Err(_) => Err(err),
+                _ => Err(err),
             }
         }
     };
     let _ = std::fs::remove_dir_all(&tmp_dir);
     result
+}
+
+fn read_bounded_skill_file(path: &Path) -> eyre::Result<String> {
+    use std::io::Read as _;
+
+    let file = std::fs::File::open(path)?;
+    let mut buf = Vec::new();
+    file.take((MAX_SKILL_BYTES as u64).saturating_add(1))
+        .read_to_end(&mut buf)?;
+    if buf.len() > MAX_SKILL_BYTES {
+        eyre::bail!("SKILL.md exceeds maximum allowed size ({MAX_SKILL_BYTES} bytes)");
+    }
+    Ok(String::from_utf8(buf)?)
 }
 
 fn write_single_skill_markdown(
@@ -400,7 +414,7 @@ fn install_skill_dir(data_dir: &Path, src_dir: &Path, name: &str) -> eyre::Resul
             skill_md.display()
         );
     }
-    let content = std::fs::read_to_string(&skill_md)?;
+    let content = read_bounded_skill_file(&skill_md)?;
     let summary =
         write_single_skill_markdown(data_dir, name, &content, &skill_md.to_string_lossy())?;
     let dest_dir = data_dir.join("skills").join(name);
@@ -467,6 +481,14 @@ fn copy_skill_subtree(
     Ok(())
 }
 
+fn is_safe_ssh_host_token(host: &str) -> bool {
+    !host.is_empty()
+        && !host.starts_with('-')
+        && host
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | ':' | '[' | ']'))
+}
+
 fn validate_git_clone_source_and_rev(source: &str, rev: Option<&str>) -> eyre::Result<()> {
     let trimmed = source.trim();
     if trimmed.is_empty() || trimmed.starts_with('-') {
@@ -485,6 +507,9 @@ fn validate_git_clone_source_and_rev(source: &str, rev: Option<&str>) -> eyre::R
             validate_http_url_static(trimmed, allow_private).map_err(|msg| eyre::eyre!("{msg}"))?;
     } else if let Some(rest) = trimmed.strip_prefix("git@") {
         let host = rest.split(':').next().unwrap_or("").trim();
+        if !is_safe_ssh_host_token(host) {
+            eyre::bail!("invalid git SSH host `{host}`");
+        }
         let synthetic = format!("https://{host}/");
         let _ = validate_http_url_static(&synthetic, allow_private)
             .map_err(|msg| eyre::eyre!("{msg}"))?;
@@ -492,7 +517,110 @@ fn validate_git_clone_source_and_rev(source: &str, rev: Option<&str>) -> eyre::R
     Ok(())
 }
 
-fn hardened_skill_git_command() -> Command {
+/// Ephemeral loopback HTTP CONNECT tunnel that only dials pre-verified public `SocketAddr`s,
+/// eliminating DNS rebinding TOCTOU when spawning `git` against an `https://` URL.
+struct PinnedGitConnectProxy {
+    addr: SocketAddr,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for PinnedGitConnectProxy {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+impl PinnedGitConnectProxy {
+    async fn start(
+        expected_authority: String,
+        pinned_addrs: Vec<SocketAddr>,
+    ) -> eyre::Result<Self> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let expected = expected_authority.to_ascii_lowercase();
+        let task = tokio::spawn(async move {
+            while let Ok((mut client, _)) = listener.accept().await {
+                let expected = expected.clone();
+                let addrs = pinned_addrs.clone();
+                tokio::spawn(async move {
+                    let _ = handle_pinned_connect(&mut client, &expected, &addrs).await;
+                });
+            }
+        });
+        Ok(Self { addr, task })
+    }
+
+    fn proxy_url(&self) -> String {
+        format!("http://{}", self.addr)
+    }
+}
+
+async fn handle_pinned_connect(
+    client: &mut TcpStream,
+    expected_authority: &str,
+    pinned_addrs: &[SocketAddr],
+) -> eyre::Result<()> {
+    let mut buf = Vec::with_capacity(512);
+    let mut chunk = [0u8; 512];
+    let read_res = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let n = client.read(&mut chunk).await?;
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&chunk[..n]);
+            if buf.windows(4).any(|w| w == b"\r\n\r\n") || buf.len() >= 8192 {
+                break;
+            }
+        }
+        Ok::<(), std::io::Error>(())
+    })
+    .await;
+    if read_res.is_err() {
+        return Ok(());
+    }
+    let header_end = match buf.windows(4).position(|w| w == b"\r\n\r\n") {
+        Some(pos) => pos + 4,
+        None => {
+            let _ = client
+                .write_all(b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n")
+                .await;
+            return Ok(());
+        }
+    };
+    let head = std::str::from_utf8(&buf[..header_end]).unwrap_or("");
+    let first_line = head.lines().next().unwrap_or("");
+    let mut parts = first_line.split_whitespace();
+    let method = parts.next().unwrap_or("");
+    let target = parts.next().unwrap_or("");
+    if !method.eq_ignore_ascii_case("CONNECT") || !target.eq_ignore_ascii_case(expected_authority) {
+        let _ = client
+            .write_all(b"HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n")
+            .await;
+        return Ok(());
+    }
+    let mut upstream =
+        match tokio::time::timeout(Duration::from_secs(10), TcpStream::connect(pinned_addrs)).await
+        {
+            Ok(Ok(stream)) => stream,
+            _ => {
+                let _ = client
+                    .write_all(b"HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n")
+                    .await;
+                return Ok(());
+            }
+        };
+    client
+        .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+        .await?;
+    if header_end < buf.len() {
+        upstream.write_all(&buf[header_end..]).await?;
+    }
+    let _ = tokio::io::copy_bidirectional(client, &mut upstream).await;
+    Ok(())
+}
+
+fn hardened_skill_git_command(ssh_pin: Option<(&str, IpAddr)>) -> Command {
     let mut cmd = Command::new("git");
     cmd.env_clear();
     if let Some(path) = std::env::var_os("PATH") {
@@ -508,13 +636,18 @@ fn hardened_skill_git_command() -> Command {
         }
     }
     let null_dev = if cfg!(windows) { "NUL" } else { "/dev/null" };
+    let ssh_cmd = match ssh_pin {
+        Some((host, ip)) => format!(
+            "ssh -F {null_dev} -o UserKnownHostsFile={null_dev} -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o IdentitiesOnly=yes -o IdentityAgent=none -o HostName={ip} -o HostKeyAlias={host}"
+        ),
+        None => format!(
+            "ssh -F {null_dev} -o UserKnownHostsFile={null_dev} -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o IdentitiesOnly=yes -o IdentityAgent=none"
+        ),
+    };
     cmd.env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_CONFIG_GLOBAL", null_dev)
         .env("GIT_TERMINAL_PROMPT", "0")
-        .env(
-            "GIT_SSH_COMMAND",
-            "ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o IdentitiesOnly=yes -o IdentityAgent=none",
-        )
+        .env("GIT_SSH_COMMAND", ssh_cmd)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::piped())
@@ -527,26 +660,71 @@ async fn clone_skill_repo(source: &str, rev: Option<&str>, tmp_dir: &Path) -> ey
 
     validate_git_clone_source_and_rev(source, rev)?;
     let allow_private = allow_private_urls(false);
-    if source.starts_with("http://") || source.starts_with("https://") {
-        // Resolve & validate DNS against private/loopback IPs before invoking git.
-        let _ = build_safe_http_client(source, allow_private, Duration::from_secs(10))
-            .await
+    let mut effective_source = source.trim().to_string();
+    let mut extra_git_configs: Vec<String> = Vec::new();
+    let mut _connect_proxy: Option<PinnedGitConnectProxy> = None;
+    let mut ssh_pin: Option<(String, IpAddr)> = None;
+
+    if !allow_private
+        && (effective_source.starts_with("http://") || effective_source.starts_with("https://"))
+    {
+        let mut parsed = validate_http_url_static(&effective_source, false)
             .map_err(|msg| eyre::eyre!("{msg}"))?;
-    } else if !allow_private && let Some(rest) = source.trim().strip_prefix("git@") {
-        let host = rest.split(':').next().unwrap_or("").trim();
-        let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host, 22))
+        let host = parsed
+            .host_str()
+            .ok_or_else(|| eyre::eyre!("git skill URL missing host"))?
+            .to_string();
+        let port = parsed.port_or_known_default().unwrap_or(443);
+        let ip_candidate = host.trim_start_matches('[').trim_end_matches(']');
+        let addrs: Vec<SocketAddr> = if let Ok(ip) = ip_candidate.parse::<IpAddr>() {
+            vec![SocketAddr::new(ip, port)]
+        } else {
+            tokio::net::lookup_host((host.as_str(), port))
+                .await
+                .map_err(|e| eyre::eyre!("failed to resolve git host `{host}`: {e}"))?
+                .collect()
+        };
+        let ips: Vec<IpAddr> = addrs.iter().map(SocketAddr::ip).collect();
+        validate_resolved_ips(&host, &ips).map_err(|msg| eyre::eyre!("{msg}"))?;
+
+        if parsed.scheme() == "https" {
+            let expected_authority = format!("{host}:{port}");
+            let proxy = PinnedGitConnectProxy::start(expected_authority, addrs).await?;
+            extra_git_configs.push(format!("http.proxy={}", proxy.proxy_url()));
+            effective_source = parsed.into();
+            _connect_proxy = Some(proxy);
+        } else {
+            let host_header = match parsed.port() {
+                Some(p) => format!("{host}:{p}"),
+                None => host.clone(),
+            };
+            let ip_lit = match addrs[0].ip() {
+                IpAddr::V4(v4) => v4.to_string(),
+                IpAddr::V6(v6) => format!("[{v6}]"),
+            };
+            parsed
+                .set_host(Some(&ip_lit))
+                .map_err(|e| eyre::eyre!("failed to pin git HTTP host `{host}`: {e}"))?;
+            extra_git_configs.push(format!("http.extraHeader=Host: {host_header}"));
+            effective_source = parsed.into();
+        }
+    } else if !allow_private && let Some(rest) = effective_source.strip_prefix("git@") {
+        let host = rest.split(':').next().unwrap_or("").trim().to_string();
+        let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host.as_str(), 22))
             .await
             .map_err(|e| eyre::eyre!("failed to resolve git host `{host}`: {e}"))?
             .collect();
-        if addrs.is_empty() || addrs.iter().any(|a| is_disallowed_ip(a.ip())) {
-            eyre::bail!("git skill host `{host}` resolves to a disallowed address");
-        }
+        let ips: Vec<IpAddr> = addrs.iter().map(SocketAddr::ip).collect();
+        validate_resolved_ips(&host, &ips).map_err(|msg| eyre::eyre!("{msg}"))?;
+        ssh_pin = Some((host, addrs[0].ip()));
     }
+
+    let ssh_pin_ref = ssh_pin.as_ref().map(|(h, ip)| (h.as_str(), *ip));
     if let Some(rev) = rev {
         std::fs::create_dir_all(tmp_dir)?;
         let init = tokio::time::timeout(
             GIT_CLONE_TIMEOUT,
-            hardened_skill_git_command()
+            hardened_skill_git_command(ssh_pin_ref)
                 .args(["init", "-q"])
                 .current_dir(tmp_dir)
                 .output(),
@@ -556,29 +734,24 @@ async fn clone_skill_repo(source: &str, rev: Option<&str>, tmp_dir: &Path) -> ey
         if !init.status.success() {
             eyre::bail!("git init failed for `{source}`");
         }
-        let fetch = tokio::time::timeout(
-            GIT_CLONE_TIMEOUT,
-            hardened_skill_git_command()
-                .args([
-                    "-c",
-                    "protocol.ext.allow=never",
-                    "-c",
-                    "core.symlinks=false",
-                    "-c",
-                    "http.followRedirects=false",
-                    "fetch",
-                    "-q",
-                    "--depth",
-                    "1",
-                    "--",
-                    source,
-                    rev,
-                ])
-                .current_dir(tmp_dir)
-                .output(),
-        )
-        .await
-        .map_err(|_| eyre::eyre!("git fetch timed out for `{source}` @ `{rev}`"))??;
+        let mut fetch_cmd = hardened_skill_git_command(ssh_pin_ref);
+        fetch_cmd.args([
+            "-c",
+            "protocol.ext.allow=never",
+            "-c",
+            "core.symlinks=false",
+            "-c",
+            "http.followRedirects=false",
+        ]);
+        for cfg in &extra_git_configs {
+            fetch_cmd.args(["-c", cfg]);
+        }
+        fetch_cmd
+            .args(["fetch", "-q", "--depth", "1", "--", &effective_source, rev])
+            .current_dir(tmp_dir);
+        let fetch = tokio::time::timeout(GIT_CLONE_TIMEOUT, fetch_cmd.output())
+            .await
+            .map_err(|_| eyre::eyre!("git fetch timed out for `{source}` @ `{rev}`"))??;
         if !fetch.status.success() {
             eyre::bail!(
                 "git fetch `{source}` @ `{rev}` failed: {}",
@@ -587,7 +760,7 @@ async fn clone_skill_repo(source: &str, rev: Option<&str>, tmp_dir: &Path) -> ey
         }
         let checkout = tokio::time::timeout(
             GIT_CLONE_TIMEOUT,
-            hardened_skill_git_command()
+            hardened_skill_git_command(ssh_pin_ref)
                 .args([
                     "-c",
                     "core.symlinks=false",
@@ -606,27 +779,24 @@ async fn clone_skill_repo(source: &str, rev: Option<&str>, tmp_dir: &Path) -> ey
         }
         return Ok(());
     }
-    let out = tokio::time::timeout(
-        GIT_CLONE_TIMEOUT,
-        hardened_skill_git_command()
-            .args([
-                "-c",
-                "protocol.ext.allow=never",
-                "-c",
-                "core.symlinks=false",
-                "-c",
-                "http.followRedirects=false",
-                "clone",
-                "--depth",
-                "1",
-                "--",
-                source,
-            ])
-            .arg(tmp_dir)
-            .output(),
-    )
-    .await
-    .map_err(|_| eyre::eyre!("git clone timed out for `{source}`"))??;
+    let mut clone_cmd = hardened_skill_git_command(ssh_pin_ref);
+    clone_cmd.args([
+        "-c",
+        "protocol.ext.allow=never",
+        "-c",
+        "core.symlinks=false",
+        "-c",
+        "http.followRedirects=false",
+    ]);
+    for cfg in &extra_git_configs {
+        clone_cmd.args(["-c", cfg]);
+    }
+    clone_cmd
+        .args(["clone", "--depth", "1", "--", &effective_source])
+        .arg(tmp_dir);
+    let out = tokio::time::timeout(GIT_CLONE_TIMEOUT, clone_cmd.output())
+        .await
+        .map_err(|_| eyre::eyre!("git clone timed out for `{source}`"))??;
     if !out.status.success() {
         eyre::bail!(
             "git clone failed for `{source}`: {}",
@@ -653,6 +823,59 @@ pub fn remove_skill(data_dir: &Path, name: &str) -> eyre::Result<bool> {
     Ok(true)
 }
 
+/// Try direct `.md` HTTP download or GitHub raw `SKILL.md` fetch without invoking `git`.
+async fn fetch_skill_markdown_http_only(source: &str) -> eyre::Result<Option<String>> {
+    let allow_private = allow_private_urls(false);
+    validate_git_clone_source_and_rev(source, None)?;
+
+    // Fast path 1: direct markdown URL (SSRF-validated + DNS-pinned, redirects disabled, bounded read).
+    if (source.starts_with("http://") || source.starts_with("https://"))
+        && (source.ends_with(".md") || source.contains("raw.githubusercontent.com"))
+    {
+        let (http, canonical_url) = build_pinned_http_client(
+            source,
+            allow_private,
+            Duration::from_secs(20),
+            None,
+            Some(Duration::from_secs(20)),
+        )
+        .await
+        .map_err(|msg| eyre::eyre!("{msg}"))?;
+        let resp = http.get(&canonical_url).send().await?;
+        if resp.status().is_success() {
+            let bytes = read_bounded_response_bytes(resp, MAX_SKILL_BYTES).await?;
+            return Ok(Some(String::from_utf8(bytes)?));
+        }
+        eyre::bail!("failed to download `{source}`: HTTP {}", resp.status());
+    }
+
+    // Fast path 2: GitHub repository -> raw SKILL.md on main/master.
+    if let Some((owner, repo)) = parse_github_owner_repo(source) {
+        for branch in ["main", "master"] {
+            let raw_url =
+                format!("https://raw.githubusercontent.com/{owner}/{repo}/{branch}/SKILL.md");
+            if let Ok((http, canonical_url)) = build_pinned_http_client(
+                &raw_url,
+                allow_private,
+                Duration::from_secs(20),
+                None,
+                Some(Duration::from_secs(20)),
+            )
+            .await
+                && let Ok(resp) = http.get(&canonical_url).send().await
+                && resp.status().is_success()
+                && let Ok(bytes) = read_bounded_response_bytes(resp, MAX_SKILL_BYTES).await
+                && let Ok(text) = String::from_utf8(bytes)
+                && !text.trim().is_empty()
+            {
+                return Ok(Some(text));
+            }
+        }
+    }
+
+    Ok(None)
+}
+
 async fn fetch_skill_markdown(source: &str) -> eyre::Result<String> {
     let is_remote = source.starts_with("https://")
         || source.starts_with("http://")
@@ -667,43 +890,11 @@ async fn fetch_skill_markdown(source: &str) -> eyre::Result<String> {
         if !file.is_file() {
             eyre::bail!("no SKILL.md found at {}", file.display());
         }
-        return Ok(std::fs::read_to_string(&file)?);
+        return read_bounded_skill_file(&file);
     }
 
-    let allow_private = allow_private_urls(false);
-    validate_git_clone_source_and_rev(source, None)?;
-
-    // Fast path 1: direct markdown URL (SSRF-validated + DNS-pinned, redirects disabled, bounded read).
-    if (source.starts_with("http://") || source.starts_with("https://"))
-        && (source.ends_with(".md") || source.contains("raw.githubusercontent.com"))
-    {
-        let http = build_safe_http_client(source, allow_private, Duration::from_secs(20))
-            .await
-            .map_err(|msg| eyre::eyre!("{msg}"))?;
-        let resp = http.get(source).send().await?;
-        if resp.status().is_success() {
-            let bytes = read_bounded_response_bytes(resp, MAX_SKILL_BYTES).await?;
-            return Ok(String::from_utf8(bytes)?);
-        }
-        eyre::bail!("failed to download `{source}`: HTTP {}", resp.status());
-    }
-
-    // Fast path 2: GitHub repository -> raw SKILL.md on main/master.
-    if let Some((owner, repo)) = parse_github_owner_repo(source) {
-        for branch in ["main", "master"] {
-            let raw_url =
-                format!("https://raw.githubusercontent.com/{owner}/{repo}/{branch}/SKILL.md");
-            if let Ok(http) =
-                build_safe_http_client(&raw_url, allow_private, Duration::from_secs(20)).await
-                && let Ok(resp) = http.get(&raw_url).send().await
-                && resp.status().is_success()
-                && let Ok(bytes) = read_bounded_response_bytes(resp, MAX_SKILL_BYTES).await
-                && let Ok(text) = String::from_utf8(bytes)
-                && !text.trim().is_empty()
-            {
-                return Ok(text);
-            }
-        }
+    if let Some(text) = fetch_skill_markdown_http_only(source).await? {
+        return Ok(text);
     }
 
     // Fallback: shallow git clone into a temporary directory and read SKILL.md.
@@ -714,7 +905,7 @@ async fn fetch_skill_markdown(source: &str) -> eyre::Result<String> {
             let candidate = tmp_dir.join("SKILL.md");
             match std::fs::symlink_metadata(&candidate) {
                 Ok(meta) if !meta.file_type().is_symlink() && meta.is_file() => {
-                    std::fs::read_to_string(&candidate).map_err(eyre::Report::from)
+                    read_bounded_skill_file(&candidate)
                 }
                 _ => Err(eyre::eyre!(
                     "repository `{source}` does not contain a regular SKILL.md"
@@ -883,5 +1074,53 @@ mod tests {
             validate_git_clone_source_and_rev("https://github.com/a/b", Some("--upload-pack=id"))
                 .is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn pinned_git_connect_proxy_enforces_authority_and_bounded_skill_read_caps_size() {
+        let dir = tempfile::tempdir().unwrap();
+        let big = dir.path().join("SKILL.md");
+        std::fs::write(&big, vec![b'a'; MAX_SKILL_BYTES + 16]).unwrap();
+        assert!(read_bounded_skill_file(&big).is_err());
+
+        let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_addr = upstream.local_addr().unwrap();
+        let echo_task = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = upstream.accept().await {
+                let mut buf = [0u8; 4];
+                if sock.read_exact(&mut buf).await.is_ok() {
+                    let _ = sock.write_all(&buf).await;
+                }
+            }
+        });
+
+        let proxy = PinnedGitConnectProxy::start("allowed.example:443".into(), vec![upstream_addr])
+            .await
+            .unwrap();
+
+        // Mismatched target host must be rejected with 403.
+        let mut bad = TcpStream::connect(proxy.addr).await.unwrap();
+        bad.write_all(b"CONNECT evil.example:443 HTTP/1.1\r\nHost: evil.example:443\r\n\r\n")
+            .await
+            .unwrap();
+        let mut bad_resp = Vec::new();
+        bad.read_to_end(&mut bad_resp).await.unwrap();
+        assert!(String::from_utf8_lossy(&bad_resp).starts_with("HTTP/1.1 403"));
+
+        // Matching target tunnels directly to the pre-resolved SocketAddr without DNS.
+        let mut ok = TcpStream::connect(proxy.addr).await.unwrap();
+        ok.write_all(b"CONNECT allowed.example:443 HTTP/1.1\r\nHost: allowed.example:443\r\n\r\n")
+            .await
+            .unwrap();
+        let mut hdr = [0u8; 39];
+        ok.read_exact(&mut hdr).await.unwrap();
+        assert_eq!(&hdr, b"HTTP/1.1 200 Connection Established\r\n\r\n");
+        ok.write_all(b"PING").await.unwrap();
+        let mut pong = [0u8; 4];
+        ok.read_exact(&mut pong).await.unwrap();
+        assert_eq!(&pong, b"PING");
+
+        drop(proxy);
+        let _ = echo_task.await;
     }
 }

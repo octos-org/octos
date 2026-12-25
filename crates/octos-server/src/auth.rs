@@ -717,6 +717,10 @@ pub async fn logout(
     if let Some(tok) = identity.raw_token.as_deref() {
         let _ = state.store.revoke_auth_session(tok);
     }
+    state
+        .hub
+        .revoke_user(&identity.user.id, None, "session_logged_out")
+        .await;
     Ok(Json(serde_json::json!({ "ok": true })))
 }
 

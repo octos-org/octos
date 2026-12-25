@@ -41,7 +41,7 @@ proxy.
 | Wire | `crates/octos-ui-protocol` | Minimal Octos UI Protocol (OUP) JSON-RPC 2.0 wire types, event constants, and frame codec. |
 | Store | `crates/octos-store` | Unified SQLite + JSONL persistence for sessions, messages, usage, users, one-time login links, team workspace grants, goals/cron, LLM routes, and MCP connectors. |
 | Server | `crates/octos-server` | Thin Axum HTTP + `/api/ui-protocol/ws` server driving `octos-harness` via `HarnessTurnBackend`, with solo loopback mode, minimal multi-user / team workspace auth, and unified `GoalRunner` (goals + cron). |
-| CLI | `crates/octos-cli` | Thin `octos` binary (`chat`, `serve`, `init`, `ext`, `skill`, `mcp`, `goal`, `cron`, `user`). |
+| CLI | `crates/octos-cli` | Thin `octos` binary (`chat`, `serve`, `init`, `ext`, `skill`, `mcp`, `goal`, `cron`, `user`, `migrate`). |
 
 ## Conventions
 

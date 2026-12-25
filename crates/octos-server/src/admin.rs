@@ -222,5 +222,9 @@ pub async fn admin_token_rotate(
         .store
         .rotate_admin_token()
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    state
+        .hub
+        .revoke_user(crate::auth::ADMIN_USER_ID, None, "admin_token_rotated")
+        .await;
     Ok(Json(AdminTokenRotateResponse { token }))
 }
