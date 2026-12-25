@@ -844,7 +844,7 @@ pub async fn handle_goal_update(
         .map_err(|e| RpcError::invalid_params(e.to_string()))?
         .ok_or_else(|| RpcError::not_found(format!("goal not found: {}", p.goal_id)))?;
     if matches!(updated.status, GoalStatus::Paused | GoalStatus::Cancelled) {
-        let _ = state.hub.interrupt_turn(&updated.session_id).await;
+        let _ = state.hub.interrupt_turn(&updated.session_id, None).await;
     } else if updated.status == GoalStatus::Active {
         state.goals.notify();
     }
@@ -868,7 +868,7 @@ pub async fn handle_goal_delete(
     p: GoalIdParams,
 ) -> Result<Value, RpcError> {
     let existing = load_goal(state, identity, &p.goal_id, true)?;
-    let _ = state.hub.interrupt_turn(&existing.session_id).await;
+    let _ = state.hub.interrupt_turn(&existing.session_id, None).await;
     let deleted = state.store.delete_goal(&p.goal_id).map_err(store_err)?;
     Ok(json!({ "deleted": deleted, "goal_id": p.goal_id }))
 }

@@ -19,6 +19,11 @@ canonical v2 projection payloads within the legacy `octos-ui/v1alpha1` protocol.
 > `octos-ui/v1alpha1` fail fast on capability negotiation with a clear protocol
 > mismatch instead of experiencing silent schema breakage.
 
+In Octos 3.0, `turn/interrupt` accepts a session ID and an optional `turn_id`.
+When a client supplies `turn_id`, the server cancels only the matching active
+turn. A stale ID returns `interrupted: false` and leaves the current turn
+running. Omitting the ID targets the session's current turn.
+
 In Octos 3.0, `session/hydrate` and `session/messages_page` can return an
 attachment with the exact handle `v2-ref:` and a display filename. Its original
 path stays in local history. Clients display the unavailable name as plain
