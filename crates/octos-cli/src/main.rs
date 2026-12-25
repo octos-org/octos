@@ -1645,7 +1645,7 @@ fn run_user(store: &Store, action: UserCommands) -> Result<()> {
         UserCommands::Delete { id_or_email } => {
             let uid = resolve_user_id(store, &id_or_email)?;
             store.delete_user(&uid)?;
-            println!("Deleted user {uid}");
+            println!("User deleted.");
         }
         UserCommands::CreateLoginLink {
             id_or_email,
@@ -1666,7 +1666,7 @@ fn run_user(store: &Store, action: UserCommands) -> Result<()> {
         UserCommands::SetOwner { id_or_email } => {
             let uid = resolve_user_id(store, &id_or_email)?;
             store.set_team_owner(&uid)?;
-            println!("Team owner set to {uid}");
+            println!("Team owner updated.");
         }
         UserCommands::RotateAdminToken => {
             let token = store.rotate_admin_token()?;
