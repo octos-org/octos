@@ -83,6 +83,16 @@ fn sanitize_tool_name(raw: &str) -> String {
 
 impl McpManager {
     pub async fn connect(&mut self, name: &str, config: McpConfig) -> Result<usize> {
+        self.connect_with_policy(name, config, allow_local_mcp())
+            .await
+    }
+
+    pub async fn connect_with_policy(
+        &mut self,
+        name: &str,
+        config: McpConfig,
+        allow_private: bool,
+    ) -> Result<usize> {
         let saved_config = config.clone();
         let client = tokio::time::timeout(Duration::from_secs(25), async {
             let client = match config {
@@ -128,7 +138,7 @@ impl McpManager {
                     bearer_token_env,
                     headers,
                 } => {
-                    validate_http_url(&url).await?;
+                    let http_client = build_pinned_http_client(&url, allow_private).await?;
                     let mut config = StreamableHttpClientTransportConfig::with_uri(url);
                     let has_bearer_env = bearer_token_env.is_some();
                     if let Some(key) = bearer_token_env {
@@ -141,8 +151,11 @@ impl McpManager {
                     if !custom_headers.is_empty() {
                         config = config.custom_headers(custom_headers);
                     }
-                    ().serve(StreamableHttpClientTransport::from_config(config))
-                        .await?
+                    ().serve(StreamableHttpClientTransport::with_client(
+                        http_client,
+                        config,
+                    ))
+                    .await?
                 }
             };
             Ok::<_, eyre::Report>(client)
@@ -397,17 +410,30 @@ fn build_http_custom_headers(
 }
 
 fn allow_local_mcp() -> bool {
-    std::env::var("OCTOS_MCP_ALLOW_LOCAL").as_deref() == Ok("1")
+    let truthy = |key: &str| {
+        std::env::var(key)
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+    };
+    truthy("OCTOS_MCP_ALLOW_LOCAL") || truthy("OCTOS_ALLOW_PRIVATE_URLS")
 }
 
-async fn validate_http_url(url: &str) -> Result<()> {
-    validate_http_url_with_policy(url, allow_local_mcp()).await
-}
-
+#[cfg(test)]
 async fn validate_http_url_with_policy(url: &str, allow_local: bool) -> Result<()> {
+    let _ = build_pinned_http_client(url, allow_local).await?;
+    Ok(())
+}
+
+async fn build_pinned_http_client(url: &str, allow_local: bool) -> Result<reqwest::Client> {
     let (host, port) = parse_http_host_port(url)?;
+    let mut builder = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(20))
+        .redirect(reqwest::redirect::Policy::none());
+
     if allow_local {
-        return Ok(());
+        return builder
+            .build()
+            .map_err(|e| eyre!("failed to build MCP HTTP client: {e}"));
     }
 
     let normalized = host.trim_end_matches('.').to_ascii_lowercase();
@@ -416,38 +442,49 @@ async fn validate_http_url_with_policy(url: &str, allow_local: bool) -> Result<(
     }
     if normalized == "localhost"
         || normalized.ends_with(".localhost")
+        || normalized.ends_with(".local")
+        || normalized.ends_with(".internal")
+        || normalized == "metadata"
         || normalized == "metadata.google.internal"
         || normalized == "metadata.goog"
     {
         bail!(
-            "MCP URL host {host} targets a local or metadata endpoint (set OCTOS_MCP_ALLOW_LOCAL=1 to allow)"
+            "MCP URL host {host} targets a local or metadata endpoint (set OCTOS_ALLOW_PRIVATE_URLS=1 to allow)"
         );
     }
 
     if let Ok(ip) = normalized.parse::<IpAddr>() {
         if is_blocked_ip(ip) {
             bail!(
-                "MCP URL targets disallowed IP address {ip} (set OCTOS_MCP_ALLOW_LOCAL=1 to allow)"
+                "MCP URL targets disallowed IP address {ip} (set OCTOS_ALLOW_PRIVATE_URLS=1 to allow)"
             );
         }
-        return Ok(());
+        return builder
+            .build()
+            .map_err(|e| eyre!("failed to build MCP HTTP client: {e}"));
     }
     if let Some(v4) = parse_ipv4_literal(&normalized) {
         let ip = IpAddr::V4(v4);
         if is_blocked_ip(ip) {
             bail!(
-                "MCP URL targets disallowed IP address {ip} (set OCTOS_MCP_ALLOW_LOCAL=1 to allow)"
+                "MCP URL targets disallowed IP address {ip} (set OCTOS_ALLOW_PRIVATE_URLS=1 to allow)"
             );
         }
-        return Ok(());
+        return builder
+            .build()
+            .map_err(|e| eyre!("failed to build MCP HTTP client: {e}"));
     }
 
-    let ips: Vec<IpAddr> = tokio::net::lookup_host((normalized.as_str(), port))
+    let addrs: Vec<std::net::SocketAddr> = tokio::net::lookup_host((normalized.as_str(), port))
         .await
         .map_err(|error| eyre!("failed to resolve MCP host {host}: {error}"))?
-        .map(|addr| addr.ip())
         .collect();
-    validate_resolved_ips(&host, &ips)
+    let ips: Vec<IpAddr> = addrs.iter().map(std::net::SocketAddr::ip).collect();
+    validate_resolved_ips(&host, &ips)?;
+    builder = builder.resolve_to_addrs(&normalized, &addrs);
+    builder
+        .build()
+        .map_err(|e| eyre!("failed to build MCP HTTP client: {e}"))
 }
 
 fn validate_resolved_ips(host: &str, ips: &[IpAddr]) -> Result<()> {
@@ -586,8 +623,11 @@ fn is_blocked_ip(ip: IpAddr) -> bool {
                 || v4.is_unspecified()
                 || v4.is_broadcast()
                 || v4.is_multicast()
+                || v4.is_documentation()
                 || a == 0 // 0.0.0.0/8 ("this network")
                 || (a == 100 && (b & 0b1100_0000) == 64) // 100.64.0.0/10 (CGNAT)
+                || (a == 198 && (b == 18 || b == 19)) // 198.18.0.0/15 benchmark
+                || a >= 240 // 240.0.0.0/4 reserved
         }
         IpAddr::V6(v6) => {
             if v6.is_loopback() || v6.is_unspecified() || v6.is_multicast() {
@@ -612,6 +652,7 @@ fn is_blocked_ip(ip: IpAddr) -> bool {
             }
             (seg[0] & 0xfe00) == 0xfc00 // fc00::/7 (unique local)
                 || (seg[0] & 0xffc0) == 0xfe80 // fe80::/10 (link-local)
+                || (seg[0] & 0xffc0) == 0xfec0 // fec0::/10 (site-local)
         }
     }
 }

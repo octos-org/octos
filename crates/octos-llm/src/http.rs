@@ -256,6 +256,12 @@ impl HttpProvider {
         Self::from_vertex_sa(protocol, base_url, raw_sa, sa, model.into())
     }
 
+    /// Replace the underlying `reqwest::Client` (e.g., with a DNS-pinned, redirect-disabled client).
+    pub fn with_http_client(mut self, client: Client) -> Self {
+        self.client = client;
+        self
+    }
+
     /// Override the maximum number of retries on HTTP 429/529 overload responses (default: 7).
     pub fn with_overload_retries(mut self, retries: usize) -> Self {
         self.overload_retries = retries;

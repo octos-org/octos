@@ -1469,6 +1469,7 @@ dependencies = [
  "octos-llm",
  "rappct",
  "regex",
+ "reqwest",
  "rmcp",
  "rustix",
  "seccompiler",

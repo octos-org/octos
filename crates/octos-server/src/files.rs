@@ -163,6 +163,8 @@ pub fn read_text_file(
     rel: &str,
     max_bytes: Option<usize>,
 ) -> eyre::Result<SessionFilesReadResult> {
+    use std::io::Read as _;
+
     let target = resolve_under_root(root, Some(rel))?;
     if !target.is_file() {
         eyre::bail!("path is not a regular file");
@@ -170,7 +172,10 @@ pub fn read_text_file(
     let meta = std::fs::metadata(&target)?;
     let size_bytes = meta.len();
     let cap = max_bytes.unwrap_or(DEFAULT_READ_LIMIT).min(2 * 1024 * 1024);
-    let raw = std::fs::read(&target)?;
+    let file = std::fs::File::open(&target)?;
+    let mut raw = Vec::with_capacity(cap.min(size_bytes as usize));
+    file.take((cap as u64).saturating_add(1))
+        .read_to_end(&mut raw)?;
     let truncated = raw.len() > cap;
     let slice = if truncated { &raw[..cap] } else { &raw[..] };
     let content = String::from_utf8_lossy(slice).to_string();
@@ -182,24 +187,104 @@ pub fn read_text_file(
     })
 }
 
-pub async fn git_diff_workspace(root: &Path, file_path: Option<&str>) -> eyre::Result<DiffResult> {
+const MAX_GIT_DIFF_BYTES: usize = 2 * 1024 * 1024;
+const GIT_DIFF_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+
+fn safe_git_command(root: &Path) -> tokio::process::Command {
     let mut cmd = tokio::process::Command::new("git");
-    cmd.arg("-C").arg(root).arg("diff").arg("--no-color");
-    if let Some(p) = file_path.filter(|s| !s.trim().is_empty()) {
-        // Validate path is inside root before passing to git.
-        let _ = resolve_under_root(root, Some(p))?;
+    cmd.env_clear();
+    if let Some(path) = std::env::var_os("PATH") {
+        cmd.env("PATH", path);
+    } else {
+        #[cfg(not(windows))]
+        cmd.env("PATH", "/usr/local/bin:/usr/bin:/bin");
+    }
+    #[cfg(windows)]
+    for key in ["SYSTEMROOT", "WINDIR"] {
+        if let Some(val) = std::env::var_os(key) {
+            cmd.env(key, val);
+        }
+    }
+    cmd.env("GIT_CONFIG_NOSYSTEM", "1")
+        .env(
+            "GIT_CONFIG_GLOBAL",
+            if cfg!(windows) { "NUL" } else { "/dev/null" },
+        )
+        .env("GIT_ATTR_NOSYSTEM", "1")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .arg("-C")
+        .arg(root)
+        .args([
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "diff.external=",
+            "-c",
+            "pager.diff=false",
+            "-c",
+            "protocol.ext.allow=never",
+        ]);
+    cmd
+}
+
+async fn run_bounded_git_stdout(
+    mut cmd: tokio::process::Command,
+    max_bytes: usize,
+) -> eyre::Result<String> {
+    use tokio::io::AsyncReadExt as _;
+
+    let mut child = cmd.spawn()?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| eyre::eyre!("missing git stdout pipe"))?;
+    let mut buf = Vec::new();
+    let mut limited = stdout.take((max_bytes as u64).saturating_add(1));
+    let read_res = tokio::time::timeout(GIT_DIFF_TIMEOUT, async {
+        let _ = limited.read_to_end(&mut buf).await;
+        let _ = child.wait().await;
+    })
+    .await;
+    if read_res.is_err() {
+        let _ = child.kill().await;
+        let _ = child.wait().await;
+        eyre::bail!("git diff timed out");
+    }
+    if buf.len() > max_bytes {
+        buf.truncate(max_bytes);
+    }
+    Ok(String::from_utf8_lossy(&buf).to_string())
+}
+
+pub async fn git_diff_workspace(root: &Path, file_path: Option<&str>) -> eyre::Result<DiffResult> {
+    let validated_file = match file_path.filter(|s| !s.trim().is_empty()) {
+        Some(p) => {
+            let _ = resolve_under_root(root, Some(p))?;
+            Some(p)
+        }
+        None => None,
+    };
+
+    let mut cmd = safe_git_command(root);
+    cmd.args(["diff", "--no-color", "--no-ext-diff", "--no-textconv"]);
+    if let Some(p) = validated_file {
         cmd.arg("--").arg(p);
     }
-    let out = cmd.output().await?;
-    let diff = String::from_utf8_lossy(&out.stdout).to_string();
+    let diff = run_bounded_git_stdout(cmd, MAX_GIT_DIFF_BYTES).await?;
 
-    let mut name_cmd = tokio::process::Command::new("git");
-    name_cmd.arg("-C").arg(root).arg("diff").arg("--name-only");
-    if let Some(p) = file_path.filter(|s| !s.trim().is_empty()) {
+    let mut name_cmd = safe_git_command(root);
+    name_cmd.args(["diff", "--name-only", "--no-ext-diff", "--no-textconv"]);
+    if let Some(p) = validated_file {
         name_cmd.arg("--").arg(p);
     }
-    let names_out = name_cmd.output().await?;
-    let files_changed: Vec<String> = String::from_utf8_lossy(&names_out.stdout)
+    let names_raw = run_bounded_git_stdout(name_cmd, 512 * 1024).await?;
+    let files_changed: Vec<String> = names_raw
         .lines()
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -562,4 +647,76 @@ pub async fn get_team_preview_file(
         .await
         .map_err(|_| StatusCode::NOT_FOUND)?;
     binary_response(&target, bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn git_diff_workspace_neutralizes_repo_local_git_config_code_execution() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+
+        let marker_diff = dir.path().join("pwn_diff");
+        let marker_fsmon = dir.path().join("pwn_fsmon");
+        let marker_tc = dir.path().join("pwn_textconv");
+
+        let run_git = |args: &[&str]| {
+            let status = std::process::Command::new("git")
+                .args(args)
+                .current_dir(&repo)
+                .env("GIT_AUTHOR_NAME", "test")
+                .env("GIT_AUTHOR_EMAIL", "test@example.com")
+                .env("GIT_COMMITTER_NAME", "test")
+                .env("GIT_COMMITTER_EMAIL", "test@example.com")
+                .status()
+                .expect("git available");
+            assert!(status.success(), "git {args:?} failed");
+        };
+
+        run_git(&["init", "-q"]);
+        std::fs::write(repo.join("hello.txt"), "before\n").unwrap();
+        std::fs::write(repo.join(".gitattributes"), "*.txt diff=evil\n").unwrap();
+        run_git(&["add", "hello.txt", ".gitattributes"]);
+        run_git(&["commit", "-q", "-m", "init"]);
+        std::fs::write(repo.join("hello.txt"), "after\n").unwrap();
+
+        let evil_cfg = format!(
+            "\n[diff]\n\texternal = sh -c 'touch {}'\n[core]\n\tfsmonitor = sh -c 'touch {}'\n[diff \"evil\"]\n\ttextconv = sh -c 'touch {}'\n",
+            marker_diff.display(),
+            marker_fsmon.display(),
+            marker_tc.display(),
+        );
+        use std::io::Write as _;
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(repo.join(".git/config"))
+            .unwrap()
+            .write_all(evil_cfg.as_bytes())
+            .unwrap();
+
+        let res = git_diff_workspace(&repo, None).await.unwrap();
+        assert!(
+            res.diff.contains("-before") && res.diff.contains("+after"),
+            "expected normal unified diff, got: {}",
+            res.diff
+        );
+        assert!(!marker_diff.exists(), "diff.external executed!");
+        assert!(!marker_fsmon.exists(), "core.fsmonitor executed!");
+        assert!(!marker_tc.exists(), "diff.*.textconv executed!");
+    }
+
+    #[test]
+    fn read_text_file_caps_oversized_file_without_unbounded_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let big = dir.path().join("big.txt");
+        std::fs::write(&big, "a".repeat(2048)).unwrap();
+        let res = read_text_file(dir.path(), "big.txt", Some(128)).unwrap();
+        assert!(res.truncated);
+        assert_eq!(res.content.len(), 128);
+        assert_eq!(res.size_bytes, 2048);
+    }
 }

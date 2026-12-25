@@ -21,6 +21,7 @@ http = "1"
 ignore.workspace = true
 globset.workspace = true
 regex.workspace = true
+reqwest.workspace = true
 rmcp = { version = "2.1.0", default-features = false, features = ["client", "transport-child-process", "transport-streamable-http-client-reqwest", "reqwest"] }
 serde.workspace = true
 serde_json.workspace = true
