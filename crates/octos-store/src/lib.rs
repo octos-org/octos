@@ -21,7 +21,7 @@ use base64::Engine as _;
 use chrono::{DateTime, Utc};
 use eyre::{Result, WrapErr};
 use rand::RngCore;
-use rusqlite::{Connection, OpenFlags};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 
@@ -109,6 +109,28 @@ impl Store {
 
     pub fn team_workspaces_dir(&self) -> PathBuf {
         self.data_dir.join("team-workspaces")
+    }
+
+    pub fn get_meta(&self, key: &str) -> Result<Option<String>> {
+        let conn = self.read_conn();
+        let val = conn
+            .query_row(
+                "SELECT value FROM kv_meta WHERE key = ?1",
+                params![key],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(val)
+    }
+
+    pub fn set_meta(&self, key: &str, value: &str) -> Result<()> {
+        let conn = self.lock_conn();
+        conn.execute(
+            "INSERT INTO kv_meta (key, value, updated_at_ms) VALUES (?1, ?2, ?3)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at_ms = excluded.updated_at_ms",
+            params![key, value, now_ms()],
+        )?;
+        Ok(())
     }
 
     pub(crate) fn lock_conn(&self) -> std::sync::MutexGuard<'_, Connection> {

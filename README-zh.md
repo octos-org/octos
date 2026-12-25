@@ -70,12 +70,14 @@ docker compose --profile chat run --rm octos-chat --prompt "Inspect this repo"
 
 服务端使用 `OCTOS_ADMIN_TOKEN` 配置静态管理员令牌，使用 `GET /healthz` 检查服务状态。安装脚本应与二进制文件来自同一发布版本。
 
-## 官方按需扩展（原外围功能迁移）
+## 官方扩展（原外围功能迁移）
 
-| 扩展 | 替代原 2.x 模块 | 独立仓库 | 安装命令 |
+官方发行包（`install.sh`、`install.ps1`、Homebrew、Docker）已**随包预装 `office`**（包含 `octos-office` 二进制与 `office`、`pptx`、`designcraft-editorial` skills，首次启动自动注册、开箱即用）；其余扩展通过 `octos ext install` 按需安装：
+
+| 扩展 | 替代原 2.x 模块 | 独立仓库 | 安装 / 升级 |
 |---|---|---|---|
 | `web-tools` | `tools/browser`、`octos-research`、`deep-search`、`deep-crawl` | [`octos-org/octos-web-tools`](https://github.com/octos-org/octos-web-tools) | `octos ext install web-tools` |
-| `office` | `app-skills/office`、`pptx-runtime` | [`octos-org/octos-office`](https://github.com/octos-org/octos-office) | `octos ext install office` |
+| `office` | `app-skills/office`、`pptx-runtime` | [`octos-org/octos-office`](https://github.com/octos-org/octos-office) | 发行包已预装（源码升级：`octos ext install office`） |
 | `voice` | `octos-ext-voice`、`platform-skills/voice` | [`octos-org/octos-voice`](https://github.com/octos-org/octos-voice) | `octos ext install voice` |
 | `channels` | `octos-bus`（Telegram、Discord、Feishu、WeCom、Matrix） | [`octos-org/octos-channels`](https://github.com/octos-org/octos-channels) | `octos ext install channels` |
 

@@ -1486,6 +1486,12 @@ for bin in "$INSTALL_TMP"/*; do
 done
 ok "binaries installed to $PREFIX"
 
+if [ -d "$INSTALL_TMP/bundled-skills" ]; then
+    rm -rf "$PREFIX/bundled-skills"
+    cp -R "$INSTALL_TMP/bundled-skills" "$PREFIX/bundled-skills"
+    ok "bundled skills installed to $PREFIX/bundled-skills"
+fi
+
 # Save install and doctor scripts for later use.
 # Try copying the running script first; fall back to downloading from the release.
 SCRIPT_SELF="${BASH_SOURCE[0]:-$0}"
@@ -1511,6 +1517,7 @@ fi
 # Clear quarantine and sign on macOS
 if [ "$OS" = "Darwin" ]; then
     for bin in "$PREFIX"/*; do
+        [ -f "$bin" ] || continue
         xattr -d com.apple.quarantine "$bin" 2>/dev/null || true
         codesign -s - "$bin" 2>/dev/null || true
     done
