@@ -57,35 +57,54 @@ fn row_to_message(row: &rusqlite::Row<'_>) -> rusqlite::Result<MessageRecord> {
     })
 }
 
-/// Validate that a session ID contains only `[A-Za-z0-9_-]` and has length `1..=128`.
+/// Encode a session ID into a collision-free, cross-platform-safe filename stem.
 ///
-/// Strict validation makes the mapping from `session_id` to `<sessions_dir>/<id>.jsonl`
-/// strictly injective, preventing filename collisions or path traversal.
+/// `[A-Za-z0-9_-]` bytes are kept verbatim; any other byte (such as `:` or `#` from
+/// scoped OUP session keys) is escaped as `~<hex>`. Because `validate_session_id`
+/// forbids `~`, the mapping is strictly injective across all valid session IDs.
+fn encode_session_filename_stem(session_id: &str) -> String {
+    let mut safe = String::with_capacity(session_id.len());
+    for b in session_id.bytes() {
+        if b.is_ascii_alphanumeric() || b == b'-' || b == b'_' {
+            safe.push(b as char);
+        } else {
+            use std::fmt::Write as _;
+            let _ = write!(safe, "~{b:02x}");
+        }
+    }
+    safe
+}
+
+/// Validate that a session ID contains only `[A-Za-z0-9_:#-]`, has length `1..=128`,
+/// and encodes to a filename stem within filesystem component limits (`<= 240` bytes).
+///
+/// Clients (OctosCode TUI/headless/ACP and Web) use scoped keys such as
+/// `local:headless-<uuid>`, `local:review#topic`, and `<profile>:api:web-<uuid>`.
+/// Combined with [`encode_session_filename_stem`], this keeps `<sessions_dir>/<stem>.jsonl`
+/// strictly injective and free of path traversal or Windows-reserved filename characters.
 pub fn validate_session_id(session_id: &str) -> Result<()> {
     if session_id.is_empty() || session_id.len() > 128 {
         eyre::bail!("session_id must be 1..=128 characters long");
     }
-    if !session_id
-        .bytes()
-        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-    {
-        eyre::bail!("session_id may contain only ASCII letters, digits, '-' and '_'");
+    let mut encoded_len = 0usize;
+    for b in session_id.bytes() {
+        if b.is_ascii_alphanumeric() || b == b'-' || b == b'_' {
+            encoded_len += 1;
+        } else if b == b':' || b == b'#' {
+            encoded_len += 3;
+        } else {
+            eyre::bail!("session_id may contain only ASCII letters, digits, '-', '_', ':' and '#'");
+        }
+    }
+    if encoded_len > 240 {
+        eyre::bail!("session_id encoded filename exceeds maximum length");
     }
     Ok(())
 }
 
 impl Store {
     fn jsonl_path(&self, session_id: &str) -> PathBuf {
-        let safe: String = session_id
-            .chars()
-            .map(|c| {
-                if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
-                    c
-                } else {
-                    '_'
-                }
-            })
-            .collect();
+        let safe = encode_session_filename_stem(session_id);
         self.sessions_dir().join(format!("{safe}.jsonl"))
     }
 
@@ -725,19 +744,44 @@ mod tests {
 
     #[test]
     fn validate_session_id_prevents_jsonl_filename_collisions() {
-        assert!(validate_session_id("ses_0196abc-123_XYZ").is_ok());
+        for good in [
+            "ses_0196abc-123_XYZ",
+            "local:headless-0196abc",
+            "local:api:web-0196abc",
+            "local:review#guide",
+        ] {
+            assert!(
+                validate_session_id(good).is_ok(),
+                "expected valid session_id `{good}` to be accepted"
+            );
+        }
         for bad in [
             "",
             "ses/evil",
             "ses..evil",
-            "ses:victim",
+            r"ses\evil",
+            "ses~3avictim",
+            "ses%3avictim",
             "ses victim",
             &"a".repeat(129),
+            &":".repeat(81),
         ] {
             assert!(
                 validate_session_id(bad).is_err(),
                 "expected invalid session_id `{bad}` to be rejected"
             );
         }
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let plain = store.jsonl_path("ses_victim");
+        let colon = store.jsonl_path("ses:victim");
+        let hash = store.jsonl_path("ses#victim");
+        assert_ne!(plain, colon);
+        assert_ne!(plain, hash);
+        assert_ne!(colon, hash);
+        assert_eq!(plain.file_name().unwrap(), "ses_victim.jsonl");
+        assert_eq!(colon.file_name().unwrap(), "ses~3avictim.jsonl");
+        assert_eq!(hash.file_name().unwrap(), "ses~23victim.jsonl");
     }
 }
