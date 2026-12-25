@@ -202,7 +202,7 @@ Octos 开箱即用支持 22 个 LLM 提供商家族。云端提供商需要设�
 | `nodecode` | `NODECODE_API_KEY` | nodecode-cyber-v1 | OpenAI 兼容（`https://api.nodecode.ai/v1`，[文档](https://nodecode.ai/docs/cyber)） | - |
 | `hopscotch` | `HOPSCOTCH_API_KEY` | z-ai/glm-5.3 | OpenAI 兼容（`https://api.hopscotchlabs.ai/v1`，[文档](https://docs.hopscotchlabs.ai/integrations/overview)） | - |
 | `martllm` | `MARTLLM_API_KEY` | z-ai/glm-5.3 | OpenAI 兼容（`https://api.martllm.com/v1`，[文档](https://martllm.com/docs)） | - |
-| `trustedrouter` | `TRUSTEDROUTER_API_KEY` | deepseek/deepseek-v4-flash | OpenAI 兼容（`https://api.trustedrouter.com/v1`，[文档](https://trustedrouter.com/docs)） | - |
+| `trustedrouter` | `TRUSTEDROUTER_API_KEY` | deepseek/deepseek-v4-flash | OpenAI 兼容（`https://api.trustedrouter.com/v1`，[文档](https://trustedrouter.com/docs?utm_source=octos)） | - |
 | `r9s` | `R9S_API_KEY` | claude-sonnet-4-6 | Anthropic / OpenAI 自动判定 | `r9s.ai` |
 | `deepseek` | `DEEPSEEK_API_KEY` | deepseek-chat | OpenAI 兼容 | — |
 | `groq` | `GROQ_API_KEY` | llama-3.3-70b-versatile | OpenAI 兼容 | — |
@@ -324,7 +324,7 @@ Octos 开箱即用支持 22 个 LLM 提供商家族。云端提供商需要设�
 4. 注意：模型名称采用 `maker/model` 形式，例如 `z-ai/glm-5.3`、`anthropic/claude-sonnet-5.5`；`GET https://api.martllm.com/v1/models` 无需密钥即可列出全部模型。此条目仅用于对话
 
 **TrustedRouter：**
-1. 在 [TrustedRouter](https://trustedrouter.com/console/api-keys) 创建 API 密钥
+1. 在 [TrustedRouter](https://trustedrouter.com/console/api-keys?utm_source=octos) 创建 API 密钥
 2. 设置环境变量：`export TRUSTEDROUTER_API_KEY="your-key"`
 3. 默认模型：`deepseek/deepseek-v4-flash`（OpenAI 兼容端点 `https://api.trustedrouter.com/v1`）
 4. 注意：模型名称采用 `vendor/model` 形式，例如 `anthropic/claude-sonnet-5.6`、`openai/gpt-6.2-sol`；`GET https://api.trustedrouter.com/v1/models`（无需密钥）列出的任何对话模型均可使用。此条目仅用于对话

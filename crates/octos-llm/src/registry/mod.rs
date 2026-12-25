@@ -125,6 +125,7 @@ fn create_openai_compat(
     default_url: &str,
     missing_key_msg: &str,
     default_hints: Option<fn(&str) -> ModelHints>,
+    app_headers: &'static [(&'static str, &'static str)],
     p: CreateParams,
 ) -> Result<Arc<dyn LlmProvider>> {
     let http_timeout = p.http_timeout();
@@ -134,14 +135,8 @@ fn create_openai_compat(
     let hints = p
         .model_hints
         .or_else(|| default_hints.map(|detect| detect(&model)));
-    Ok(Arc::new(build_openai_provider(
-        Some(name),
-        &key,
-        &model,
-        Some(&url),
-        hints,
-        http_timeout,
-    )))
+    let provider = build_openai_provider(Some(name), &key, &model, Some(&url), hints, http_timeout);
+    Ok(Arc::new(provider.with_app_headers(app_headers)))
 }
 
 macro_rules! openai_compat_entry {
@@ -153,7 +148,8 @@ macro_rules! openai_compat_entry {
         default_base_url: $url:expr,
         detect_patterns: $detect:expr,
         missing_key: $missing:expr
-        $(, default_hints: $hints_fn:expr)? $(,)?
+        $(, default_hints: $hints_fn:expr)?
+        $(, app_headers: $app_headers:expr)? $(,)?
     ) => {
         ProviderEntry {
             name: $name,
@@ -169,7 +165,16 @@ macro_rules! openai_compat_entry {
             model_discovery_for_model: None,
             create: |p| {
                 let default_hints: Option<fn(&str) -> ModelHints> = None $(.or(Some($hints_fn)))?;
-                create_openai_compat($name, $url, $missing, default_hints, p)
+                let app_headers: Option<&'static [(&'static str, &'static str)]> =
+                    None $(.or(Some($app_headers)))?;
+                create_openai_compat(
+                    $name,
+                    $url,
+                    $missing,
+                    default_hints,
+                    app_headers.unwrap_or_default(),
+                    p,
+                )
             },
         }
     };
@@ -409,7 +414,7 @@ static ALL: &[ProviderEntry] = &[
         default_hints: martllm_default_hints,
     },
     // TrustedRouter: OpenAI-compatible LLM router. Docs:
-    // <https://trustedrouter.com/docs>. Model ids are `vendor/model`, so hints
+    // <https://trustedrouter.com/docs?utm_source=octos>. Model ids are `vendor/model`, so hints
     // come from the upstream id. `GET /v1/models` is the standard OpenAI list
     // (no key needed) and carries context and output limits, so discovery
     // reuses OPENAI_MODELS. Only chat completions are wired here.
@@ -422,6 +427,10 @@ static ALL: &[ProviderEntry] = &[
         detect_patterns: &[],
         missing_key: "TRUSTEDROUTER_API_KEY not set",
         default_hints: trustedrouter_default_hints,
+        app_headers: &[
+            ("HTTP-Referer", "https://github.com/heyong4725/octos"),
+            ("X-Title", "octos"),
+        ],
     },
     openai_compat_entry! {
         name: "deepseek",

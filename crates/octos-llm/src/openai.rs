@@ -318,6 +318,8 @@ pub struct OpenAIProvider {
     /// Whether a builder call explicitly selected the affinity mode. An
     /// explicit opt-in/out must survive either builder-call order.
     prompt_cache_affinity_override: Option<bool>,
+    /// Fixed headers naming the app, for routers that show them.
+    app_headers: &'static [(&'static str, &'static str)],
 }
 
 const OFFICIAL_OPENAI_BASE_URL: &str = "https://api.openai.com/v1";
@@ -349,6 +351,7 @@ impl OpenAIProvider {
             provider_label: "openai".to_string(),
             prompt_cache_affinity: true,
             prompt_cache_affinity_override: None,
+            app_headers: &[],
         }
     }
 
@@ -446,6 +449,12 @@ impl OpenAIProvider {
         self
     }
 
+    /// Send fixed app-identification headers with every chat request.
+    pub fn with_app_headers(mut self, headers: &'static [(&'static str, &'static str)]) -> Self {
+        self.app_headers = headers;
+        self
+    }
+
     /// Replace the HTTP client with one using custom timeouts (in seconds).
     ///
     /// `timeout_secs` is the **total** request timeout for non-streaming
@@ -509,6 +518,10 @@ impl OpenAIProvider {
                 ))
                 .json(request)
         };
+        let builder = self
+            .app_headers
+            .iter()
+            .fold(builder, |b, (name, value)| b.header(*name, *value));
         self.send_chat(builder, streaming).await
     }
 

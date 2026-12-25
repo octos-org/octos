@@ -295,7 +295,7 @@ Octos supports 22 LLM provider families out of the box. Cloud providers require 
 | `nodecode` | `NODECODE_API_KEY` | nodecode-cyber-v1 | OpenAI-compatible (`https://api.nodecode.ai/v1`, [docs](https://nodecode.ai/docs/cyber)) | - |
 | `hopscotch` | `HOPSCOTCH_API_KEY` | z-ai/glm-5.3 | OpenAI-compatible (`https://api.hopscotchlabs.ai/v1`, [docs](https://docs.hopscotchlabs.ai/integrations/overview)) | - |
 | `martllm` | `MARTLLM_API_KEY` | z-ai/glm-5.3 | OpenAI-compatible (`https://api.martllm.com/v1`, [docs](https://martllm.com/docs)) | - |
-| `trustedrouter` | `TRUSTEDROUTER_API_KEY` | deepseek/deepseek-v4-flash | OpenAI-compatible (`https://api.trustedrouter.com/v1`, [docs](https://trustedrouter.com/docs)) | - |
+| `trustedrouter` | `TRUSTEDROUTER_API_KEY` | deepseek/deepseek-v4-flash | OpenAI-compatible (`https://api.trustedrouter.com/v1`, [docs](https://trustedrouter.com/docs?utm_source=octos)) | - |
 | `r9s` | `R9S_API_KEY` | claude-sonnet-4-6 | Anthropic / OpenAI auto-detected | `r9s.ai` |
 | `deepseek` | `DEEPSEEK_API_KEY` | deepseek-chat | OpenAI-compatible | — |
 | `groq` | `GROQ_API_KEY` | llama-3.3-70b-versatile | OpenAI-compatible | — |
@@ -420,7 +420,7 @@ Octos supports 22 LLM provider families out of the box. Cloud providers require 
 4. Note: model names are `maker/model`, such as `z-ai/glm-5.3` or `anthropic/claude-sonnet-5.5`; `GET https://api.martllm.com/v1/models` lists them with no key. This entry covers chat only
 
 **TrustedRouter:**
-1. Create an API key on [TrustedRouter](https://trustedrouter.com/console/api-keys)
+1. Create an API key on [TrustedRouter](https://trustedrouter.com/console/api-keys?utm_source=octos)
 2. Set it: `export TRUSTEDROUTER_API_KEY="your-key"`
 3. Default model: `deepseek/deepseek-v4-flash` (OpenAI-compatible at `https://api.trustedrouter.com/v1`)
 4. Note: model names are `vendor/model`, such as `anthropic/claude-sonnet-5.6` or `openai/gpt-6.2-sol`; any chat model listed by `GET https://api.trustedrouter.com/v1/models` (no key needed) works. This entry covers chat only
