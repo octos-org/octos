@@ -326,12 +326,12 @@ async fn build_single_http_provider(
     allow_private_urls: bool,
 ) -> Result<HttpProvider> {
     if route.protocol == Protocol::Oasp {
-        crate::mcp::validate_oasp_endpoint(&route.base_url, allow_private_urls)
+        let safe_url = crate::mcp::validate_oasp_endpoint(&route.base_url, allow_private_urls)
             .await
             .map_err(|msg| eyre::eyre!("{msg}"))?;
         return Ok(HttpProvider::new(
             route.protocol,
-            &route.base_url,
+            &safe_url,
             route.api_key.clone(),
             route.model.clone(),
         )?);

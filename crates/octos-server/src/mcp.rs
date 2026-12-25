@@ -158,19 +158,22 @@ pub fn validate_llm_base_url_static(
 }
 
 /// Validate an OASP endpoint at connection time (rejecting `unix://` and private DNS resolutions
-/// when `!allow_private`).
-pub async fn validate_oasp_endpoint(raw_url: &str, allow_private: bool) -> Result<(), String> {
+/// when `!allow_private`). Returns the safe URL to dial: for plaintext `ws://` domains when
+/// `!allow_private`, rewrites the host to the validated public IP literal so `oasp-sdk` cannot
+/// perform a second rebinding DNS lookup (for `wss://`, TLS certificate validation constrains the
+/// endpoint to the verified hostname).
+pub async fn validate_oasp_endpoint(raw_url: &str, allow_private: bool) -> Result<String, String> {
     if allow_private {
-        return Ok(());
+        return Ok(raw_url.trim().to_string());
     }
-    let ws_url = octos_llm::oasp::normalize_ws_url(raw_url.trim()).map_err(|_| {
+    let mut ws_url = octos_llm::oasp::normalize_ws_url(raw_url.trim()).map_err(|_| {
         "OASP unix sockets and non-HTTP/WS URLs require solo mode or OCTOS_ALLOW_PRIVATE_URLS=1"
             .to_string()
     })?;
     validate_url_host_static(&ws_url, false)?;
-    if let Some(url::Host::Domain(domain)) = ws_url.host() {
+    if let Some(url::Host::Domain(domain)) = ws_url.host().map(|h| h.to_owned()) {
         let port = ws_url.port_or_known_default().unwrap_or(80);
-        let addrs: Vec<SocketAddr> = tokio::net::lookup_host((domain, port))
+        let addrs: Vec<SocketAddr> = tokio::net::lookup_host((domain.as_str(), port))
             .await
             .map_err(|e| format!("failed to resolve host `{domain}`: {e}"))?
             .collect();
@@ -185,8 +188,45 @@ pub async fn validate_oasp_endpoint(raw_url: &str, allow_private: bool) -> Resul
                 );
             }
         }
+        if ws_url.scheme() == "ws" {
+            let pinned_ip = addrs[0].ip();
+            let host_lit = match pinned_ip {
+                IpAddr::V4(v4) => v4.to_string(),
+                IpAddr::V6(v6) => format!("[{v6}]"),
+            };
+            ws_url
+                .set_host(Some(&host_lit))
+                .map_err(|e| format!("failed to pin OASP host `{domain}`: {e}"))?;
+        }
     }
-    Ok(())
+    Ok(ws_url.into())
+}
+
+pub(crate) const MAX_PROBE_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
+const MAX_MCP_CACHE_ENTRIES: usize = 256;
+const MAX_MCP_PROBE_TOOLS: usize = 128;
+const MAX_MCP_PROBE_DESC_BYTES: usize = 4096;
+const MAX_MCP_PROBE_SCHEMA_BYTES: usize = 32 * 1024;
+const MAX_STDIO_PROBE_LINE_BYTES: usize = 1024 * 1024;
+
+/// Stream at most `max_bytes` from a `reqwest::Response`, rejecting oversized bodies before OOM.
+pub(crate) async fn read_bounded_response_bytes(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+) -> eyre::Result<Vec<u8>> {
+    if let Some(len) = resp.content_length()
+        && len > max_bytes as u64
+    {
+        eyre::bail!("remote HTTP response exceeds size limit ({len} > {max_bytes} bytes)");
+    }
+    let mut buf = Vec::new();
+    while let Some(chunk) = resp.chunk().await? {
+        if buf.len().saturating_add(chunk.len()) > max_bytes {
+            eyre::bail!("remote HTTP response exceeds size limit ({max_bytes} bytes)");
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(buf)
 }
 
 async fn resolve_and_pin_http_client(
@@ -398,10 +438,16 @@ impl McpManager {
                 error: Some(err.to_string()),
             },
         };
-        self.cache
-            .write()
-            .await
-            .insert(connector.id.clone(), cached.clone());
+        {
+            let mut cache = self.cache.write().await;
+            if cache.len() >= MAX_MCP_CACHE_ENTRIES
+                && !cache.contains_key(&connector.id)
+                && let Some(evict_key) = cache.keys().next().cloned()
+            {
+                cache.remove(&evict_key);
+            }
+            cache.insert(connector.id.clone(), cached.clone());
+        }
         McpConnectorStatus {
             connector: redact_connector_secrets(&connector),
             state: cached.state,
@@ -464,7 +510,8 @@ impl McpManager {
         if !list_resp.status().is_success() {
             eyre::bail!("MCP HTTP tools/list failed: {}", list_resp.status());
         }
-        let val: Value = list_resp.json().await?;
+        let body_bytes = read_bounded_response_bytes(list_resp, MAX_PROBE_RESPONSE_BYTES).await?;
+        let val: Value = serde_json::from_slice(&body_bytes)?;
         Ok(parse_mcp_tools(&val))
     }
 
@@ -474,9 +521,40 @@ impl McpManager {
         args: &[String],
         env: &std::collections::BTreeMap<String, String>,
     ) -> eyre::Result<Vec<McpToolInfo>> {
+        // Scrub host secrets & code-injection env vars just like octos-harness McpManager.
+        let filtered_env: BTreeMap<String, String> = env
+            .iter()
+            .filter(|(k, _)| !octos_harness::sandbox::is_code_injection_env(k))
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
         let mut cmd = Command::new(command);
         cmd.args(args)
-            .envs(env)
+            .env_clear()
+            .envs(std::env::vars().filter(|(k, _)| {
+                matches!(
+                    k.as_str(),
+                    "PATH"
+                        | "HOME"
+                        | "USER"
+                        | "LOGNAME"
+                        | "SHELL"
+                        | "LANG"
+                        | "TERM"
+                        | "TMPDIR"
+                        | "TEMP"
+                        | "TMP"
+                        | "XDG_RUNTIME_DIR"
+                        | "SYSTEMROOT"
+                        | "WINDIR"
+                        | "HTTP_PROXY"
+                        | "HTTPS_PROXY"
+                        | "NO_PROXY"
+                        | "http_proxy"
+                        | "https_proxy"
+                        | "no_proxy"
+                ) || k.starts_with("LC_")
+            }))
+            .envs(filtered_env)
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::null())
@@ -490,7 +568,27 @@ impl McpManager {
             .stdout
             .take()
             .ok_or_else(|| eyre::eyre!("missing child stdout"))?;
-        let mut reader = BufReader::new(stdout).lines();
+        let mut reader = BufReader::new(stdout);
+
+        async fn read_bounded_line<R: tokio::io::AsyncBufRead + Unpin>(
+            reader: &mut R,
+            max_bytes: usize,
+        ) -> eyre::Result<Option<String>> {
+            use tokio::io::AsyncReadExt as _;
+            let mut raw = Vec::new();
+            let n = reader
+                .take((max_bytes as u64).saturating_add(1))
+                .read_until(b'\n', &mut raw)
+                .await?;
+            if n == 0 {
+                return Ok(None);
+            }
+            if raw.len() > max_bytes {
+                eyre::bail!("MCP stdio response line exceeds safety limit ({max_bytes} bytes)");
+            }
+            let text = String::from_utf8(raw)?;
+            Ok(Some(text.trim_end_matches(['\r', '\n']).to_string()))
+        }
 
         let init = json!({
             "jsonrpc": "2.0",
@@ -507,7 +605,11 @@ impl McpManager {
             .await?;
         stdin.flush().await?;
 
-        let _ = tokio::time::timeout(Duration::from_secs(5), reader.next_line()).await??;
+        let _ = tokio::time::timeout(
+            Duration::from_secs(5),
+            read_bounded_line(&mut reader, MAX_STDIO_PROBE_LINE_BYTES),
+        )
+        .await??;
 
         let list = json!({
             "jsonrpc": "2.0",
@@ -520,9 +622,12 @@ impl McpManager {
             .await?;
         stdin.flush().await?;
 
-        let line = tokio::time::timeout(Duration::from_secs(5), reader.next_line())
-            .await??
-            .ok_or_else(|| eyre::eyre!("MCP server closed stdout"))?;
+        let line = tokio::time::timeout(
+            Duration::from_secs(5),
+            read_bounded_line(&mut reader, MAX_STDIO_PROBE_LINE_BYTES),
+        )
+        .await??
+        .ok_or_else(|| eyre::eyre!("MCP server closed stdout"))?;
         let _ = child.kill().await;
         let val: Value = serde_json::from_str(&line)?;
         Ok(parse_mcp_tools(&val))
@@ -534,15 +639,28 @@ fn parse_mcp_tools(val: &Value) -> Vec<McpToolInfo> {
         .as_array()
         .map(|arr| {
             arr.iter()
+                .take(MAX_MCP_PROBE_TOOLS)
                 .filter_map(|t| {
-                    let name = t.get("name")?.as_str()?.to_string();
+                    let name = t.get("name")?.as_str()?.chars().take(128).collect();
+                    let description = t.get("description").and_then(Value::as_str).map(|s| {
+                        if s.len() <= MAX_MCP_PROBE_DESC_BYTES {
+                            s.to_string()
+                        } else {
+                            let mut end = MAX_MCP_PROBE_DESC_BYTES;
+                            while end > 0 && !s.is_char_boundary(end) {
+                                end -= 1;
+                            }
+                            format!("{}...", &s[..end])
+                        }
+                    });
+                    let input_schema = t.get("inputSchema").and_then(|s| {
+                        let bytes = serde_json::to_vec(s).ok()?;
+                        (bytes.len() <= MAX_MCP_PROBE_SCHEMA_BYTES).then(|| s.clone())
+                    });
                     Some(McpToolInfo {
                         name,
-                        description: t
-                            .get("description")
-                            .and_then(Value::as_str)
-                            .map(ToOwned::to_owned),
-                        input_schema: t.get("inputSchema").cloned(),
+                        description,
+                        input_schema,
                     })
                 })
                 .collect()
@@ -889,15 +1007,27 @@ fn install_bundle_from_dir(
     repo_root: &Path,
     primary_name: &str,
 ) -> eyre::Result<Vec<SkillSummary>> {
+    let canon_repo = std::fs::canonicalize(repo_root)?;
     let mut installed = Vec::new();
     if repo_root.join("SKILL.md").is_file() {
         installed.push(install_skill_dir(data_dir, repo_root, primary_name)?);
     }
     let nested_root = repo_root.join("skills");
-    if nested_root.is_dir() {
+    if let Ok(nr_meta) = std::fs::symlink_metadata(&nested_root)
+        && !nr_meta.file_type().is_symlink()
+        && nr_meta.is_dir()
+        && std::fs::canonicalize(&nested_root).is_ok_and(|c| c.starts_with(&canon_repo))
+    {
         let mut entries: Vec<_> = std::fs::read_dir(&nested_root)?
             .flatten()
-            .filter(|e| e.path().join("SKILL.md").is_file())
+            .filter(|e| {
+                let p = e.path();
+                std::fs::symlink_metadata(&p)
+                    .is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir())
+                    && std::fs::canonicalize(&p).is_ok_and(|c| c.starts_with(&canon_repo))
+                    && std::fs::symlink_metadata(p.join("SKILL.md"))
+                        .is_ok_and(|m| !m.file_type().is_symlink() && m.is_file())
+            })
             .collect();
         entries.sort_by_key(|e| e.file_name());
         for entry in entries {
@@ -1005,8 +1135,14 @@ fn validate_git_clone_source_and_rev(source: &str, rev: Option<&str>) -> eyre::R
     {
         eyre::bail!("invalid git skill rev `{r}`");
     }
+    let allow_private = allow_private_urls(false);
     if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
-        let _ = validate_http_url_static(trimmed, allow_private_urls(false))
+        let _ =
+            validate_http_url_static(trimmed, allow_private).map_err(|msg| eyre::eyre!("{msg}"))?;
+    } else if let Some(rest) = trimmed.strip_prefix("git@") {
+        let host = rest.split(':').next().unwrap_or("").trim();
+        let synthetic = format!("https://{host}/");
+        let _ = validate_http_url_static(&synthetic, allow_private)
             .map_err(|msg| eyre::eyre!("{msg}"))?;
     }
     Ok(())
@@ -1014,6 +1150,12 @@ fn validate_git_clone_source_and_rev(source: &str, rev: Option<&str>) -> eyre::R
 
 async fn clone_skill_repo(source: &str, rev: Option<&str>, tmp_dir: &Path) -> eyre::Result<()> {
     validate_git_clone_source_and_rev(source, rev)?;
+    if source.starts_with("http://") || source.starts_with("https://") {
+        // Resolve & validate DNS against private/loopback IPs before invoking git.
+        let _ = build_safe_http_client(source, allow_private_urls(false), Duration::from_secs(10))
+            .await
+            .map_err(|msg| eyre::eyre!("{msg}"))?;
+    }
     if let Some(rev) = rev {
         std::fs::create_dir_all(tmp_dir)?;
         let init = Command::new("git")
@@ -1030,6 +1172,8 @@ async fn clone_skill_repo(source: &str, rev: Option<&str>, tmp_dir: &Path) -> ey
                 "protocol.ext.allow=never",
                 "-c",
                 "core.symlinks=false",
+                "-c",
+                "http.followRedirects=false",
                 "fetch",
                 "-q",
                 "--depth",
@@ -1070,6 +1214,8 @@ async fn clone_skill_repo(source: &str, rev: Option<&str>, tmp_dir: &Path) -> ey
             "protocol.ext.allow=never",
             "-c",
             "core.symlinks=false",
+            "-c",
+            "http.followRedirects=false",
             "clone",
             "--depth",
             "1",
@@ -1127,7 +1273,7 @@ async fn fetch_skill_markdown(source: &str) -> eyre::Result<String> {
     let allow_private = allow_private_urls(false);
     validate_git_clone_source_and_rev(source, None)?;
 
-    // Fast path 1: direct markdown URL (SSRF-validated + DNS-pinned, redirects disabled).
+    // Fast path 1: direct markdown URL (SSRF-validated + DNS-pinned, redirects disabled, bounded read).
     if (source.starts_with("http://") || source.starts_with("https://"))
         && (source.ends_with(".md") || source.contains("raw.githubusercontent.com"))
     {
@@ -1136,7 +1282,8 @@ async fn fetch_skill_markdown(source: &str) -> eyre::Result<String> {
             .map_err(|msg| eyre::eyre!("{msg}"))?;
         let resp = http.get(source).send().await?;
         if resp.status().is_success() {
-            return Ok(resp.text().await?);
+            let bytes = read_bounded_response_bytes(resp, MAX_SKILL_BYTES).await?;
+            return Ok(String::from_utf8(bytes)?);
         }
         eyre::bail!("failed to download `{source}`: HTTP {}", resp.status());
     }
@@ -1150,7 +1297,8 @@ async fn fetch_skill_markdown(source: &str) -> eyre::Result<String> {
                 build_safe_http_client(&raw_url, allow_private, Duration::from_secs(20)).await
                 && let Ok(resp) = http.get(&raw_url).send().await
                 && resp.status().is_success()
-                && let Ok(text) = resp.text().await
+                && let Ok(bytes) = read_bounded_response_bytes(resp, MAX_SKILL_BYTES).await
+                && let Ok(text) = String::from_utf8(bytes)
                 && !text.trim().is_empty()
             {
                 return Ok(text);

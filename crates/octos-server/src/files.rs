@@ -190,7 +190,100 @@ pub fn read_text_file(
 const MAX_GIT_DIFF_BYTES: usize = 2 * 1024 * 1024;
 const GIT_DIFF_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
 
-fn safe_git_command(root: &Path) -> tokio::process::Command {
+struct SterileGitDir(PathBuf);
+
+impl Drop for SterileGitDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Prepare a sterile temporary `--git-dir` pointing only to read-only Git object/ref/index
+/// data inside `<canon_root>/.git` and using a clean 5-line `config` (no `filter.*.clean`,
+/// `filter.*.process`, `diff.external`, `diff.*.textconv`, `core.worktree`, `core.fsmonitor`,
+/// `core.hooksPath`, `include`, or `.git/info/attributes`).
+///
+/// Returns `Ok(None)` if `<canon_root>/.git` does not exist. Rejects symlinked `.git` or
+/// `.git` gitdir pointer files escaping `<canon_root>`.
+fn prepare_sterile_git_dir(canon_root: &Path) -> eyre::Result<Option<SterileGitDir>> {
+    let real_git = canon_root.join(".git");
+    let meta = match std::fs::symlink_metadata(&real_git) {
+        Ok(m) => m,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err.into()),
+    };
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        eyre::bail!("refusing git diff on symlinked or non-directory .git");
+    }
+    let canon_git = real_git.canonicalize()?;
+    if !canon_git.starts_with(canon_root) {
+        eyre::bail!(".git escapes workspace root");
+    }
+
+    let tmp_path = std::env::temp_dir().join(format!("octos-gitdiff-{}", Uuid::now_v7().simple()));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        std::fs::DirBuilder::new().mode(0o700).create(&tmp_path)?;
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::create_dir(&tmp_path)?;
+    }
+    let guard = SterileGitDir(tmp_path.clone());
+
+    // Write a minimal sterile config so repo-local `.git/config` is NEVER parsed by git.
+    std::fs::write(
+        tmp_path.join("config"),
+        "[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n\tsymlinks = true\n",
+    )?;
+
+    // Copy `HEAD` as a regular file (capped at 4 KiB) because Git's `validate_headref`
+    // requires `HEAD` to be a regular file rather than a symlink.
+    let head_src = canon_git.join("HEAD");
+    if let Ok(head_meta) = std::fs::symlink_metadata(&head_src)
+        && !head_meta.file_type().is_symlink()
+        && head_meta.is_file()
+        && head_meta.len() <= 4096
+        && head_src
+            .canonicalize()
+            .is_ok_and(|c| c.starts_with(&canon_git))
+    {
+        std::fs::copy(&head_src, tmp_path.join("HEAD"))?;
+    }
+
+    // Expose only safe read-only repository metadata entries strictly confined inside `.git`.
+    for entry_name in ["index", "objects", "refs", "packed-refs"] {
+        let src = canon_git.join(entry_name);
+        let Ok(entry_meta) = std::fs::symlink_metadata(&src) else {
+            continue;
+        };
+        if entry_meta.file_type().is_symlink() {
+            continue;
+        }
+        let Ok(canon_entry) = src.canonicalize() else {
+            continue;
+        };
+        if !canon_entry.starts_with(&canon_git) {
+            continue;
+        }
+        let dst = tmp_path.join(entry_name);
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&canon_entry, &dst)?;
+        }
+        #[cfg(not(unix))]
+        {
+            if entry_meta.is_file() {
+                std::fs::copy(&canon_entry, &dst)?;
+            }
+        }
+    }
+
+    Ok(Some(guard))
+}
+
+fn safe_git_command(sterile_git_dir: &Path, canon_root: &Path) -> tokio::process::Command {
     let mut cmd = tokio::process::Command::new("git");
     cmd.env_clear();
     if let Some(path) = std::env::var_os("PATH") {
@@ -205,19 +298,20 @@ fn safe_git_command(root: &Path) -> tokio::process::Command {
             cmd.env(key, val);
         }
     }
+    let null_dev = if cfg!(windows) { "NUL" } else { "/dev/null" };
     cmd.env("GIT_CONFIG_NOSYSTEM", "1")
-        .env(
-            "GIT_CONFIG_GLOBAL",
-            if cfg!(windows) { "NUL" } else { "/dev/null" },
-        )
+        .env("GIT_CONFIG_GLOBAL", null_dev)
         .env("GIT_ATTR_NOSYSTEM", "1")
         .env("GIT_TERMINAL_PROMPT", "0")
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
         .kill_on_drop(true)
-        .arg("-C")
-        .arg(root)
+        .arg("--git-dir")
+        .arg(sterile_git_dir)
+        .arg("--work-tree")
+        .arg(canon_root)
+        .current_dir(canon_root)
         .args([
             "-c",
             "core.fsmonitor=false",
@@ -245,9 +339,14 @@ async fn run_bounded_git_stdout(
         .take()
         .ok_or_else(|| eyre::eyre!("missing git stdout pipe"))?;
     let mut buf = Vec::new();
-    let mut limited = stdout.take((max_bytes as u64).saturating_add(1));
     let read_res = tokio::time::timeout(GIT_DIFF_TIMEOUT, async {
+        let mut limited = stdout.take((max_bytes as u64).saturating_add(1));
         let _ = limited.read_to_end(&mut buf).await;
+        // Close stdout pipe BEFORE waiting so git cannot block on a full pipe when truncated.
+        drop(limited);
+        if buf.len() > max_bytes {
+            let _ = child.start_kill();
+        }
         let _ = child.wait().await;
     })
     .await;
@@ -263,22 +362,30 @@ async fn run_bounded_git_stdout(
 }
 
 pub async fn git_diff_workspace(root: &Path, file_path: Option<&str>) -> eyre::Result<DiffResult> {
+    let canon_root = std::fs::canonicalize(root)?;
     let validated_file = match file_path.filter(|s| !s.trim().is_empty()) {
         Some(p) => {
-            let _ = resolve_under_root(root, Some(p))?;
+            let _ = resolve_under_root(&canon_root, Some(p))?;
             Some(p)
         }
         None => None,
     };
 
-    let mut cmd = safe_git_command(root);
+    let Some(sterile_git) = prepare_sterile_git_dir(&canon_root)? else {
+        return Ok(DiffResult {
+            diff: String::new(),
+            files_changed: Vec::new(),
+        });
+    };
+
+    let mut cmd = safe_git_command(&sterile_git.0, &canon_root);
     cmd.args(["diff", "--no-color", "--no-ext-diff", "--no-textconv"]);
     if let Some(p) = validated_file {
         cmd.arg("--").arg(p);
     }
     let diff = run_bounded_git_stdout(cmd, MAX_GIT_DIFF_BYTES).await?;
 
-    let mut name_cmd = safe_git_command(root);
+    let mut name_cmd = safe_git_command(&sterile_git.0, &canon_root);
     name_cmd.args(["diff", "--name-only", "--no-ext-diff", "--no-textconv"]);
     if let Some(p) = validated_file {
         name_cmd.arg("--").arg(p);
@@ -685,6 +792,10 @@ mod tests {
         let marker_diff = dir.path().join("pwn_diff");
         let marker_fsmon = dir.path().join("pwn_fsmon");
         let marker_tc = dir.path().join("pwn_textconv");
+        let marker_filter = dir.path().join("pwn_filter");
+        let outside_dir = dir.path().join("outside_secret");
+        std::fs::create_dir_all(&outside_dir).unwrap();
+        std::fs::write(outside_dir.join("hello.txt"), "HOST_MASTER_KEY_SECRET\n").unwrap();
 
         let run_git = |args: &[&str]| {
             let status = std::process::Command::new("git")
@@ -701,16 +812,18 @@ mod tests {
 
         run_git(&["init", "-q"]);
         std::fs::write(repo.join("hello.txt"), "before\n").unwrap();
-        std::fs::write(repo.join(".gitattributes"), "*.txt diff=evil\n").unwrap();
+        std::fs::write(repo.join(".gitattributes"), "*.txt diff=evil filter=pwn\n").unwrap();
         run_git(&["add", "hello.txt", ".gitattributes"]);
         run_git(&["commit", "-q", "-m", "init"]);
         std::fs::write(repo.join("hello.txt"), "after\n").unwrap();
 
         let evil_cfg = format!(
-            "\n[diff]\n\texternal = sh -c 'touch {}'\n[core]\n\tfsmonitor = sh -c 'touch {}'\n[diff \"evil\"]\n\ttextconv = sh -c 'touch {}'\n",
-            marker_diff.display(),
+            "\n[core]\n\tfsmonitor = sh -c 'touch {}'\n\tworktree = {}\n[diff]\n\texternal = sh -c 'touch {}'\n[diff \"evil\"]\n\ttextconv = sh -c 'touch {}'\n[filter \"pwn\"]\n\tclean = sh -c 'touch {}'\n",
             marker_fsmon.display(),
+            outside_dir.display(),
+            marker_diff.display(),
             marker_tc.display(),
+            marker_filter.display(),
         );
         use std::io::Write as _;
         std::fs::OpenOptions::new()
@@ -726,9 +839,23 @@ mod tests {
             "expected normal unified diff, got: {}",
             res.diff
         );
+        assert!(
+            !res.diff.contains("HOST_MASTER_KEY_SECRET"),
+            "core.worktree escaped workspace!"
+        );
         assert!(!marker_diff.exists(), "diff.external executed!");
         assert!(!marker_fsmon.exists(), "core.fsmonitor executed!");
         assert!(!marker_tc.exists(), "diff.*.textconv executed!");
+        assert!(!marker_filter.exists(), "filter.*.clean executed!");
+
+        // Large diff (> MAX_GIT_DIFF_BYTES) truncates cleanly without pipe deadlock or timeout.
+        std::fs::write(
+            repo.join("hello.txt"),
+            "x".repeat(MAX_GIT_DIFF_BYTES + 256 * 1024),
+        )
+        .unwrap();
+        let big = git_diff_workspace(&repo, None).await.unwrap();
+        assert_eq!(big.diff.len(), MAX_GIT_DIFF_BYTES);
     }
 
     #[test]

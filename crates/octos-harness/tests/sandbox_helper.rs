@@ -163,6 +163,46 @@ fn linux_landlock_helper_confines_filesystem_env_and_network() {
         "Landlock must block reading parent /proc/<pid>/environ"
     );
 
+    // 3c. Signaling parent PID or broadcast kill(-1) is blocked by seccomp across all kernels.
+    let kill_parent = Command::new(bin)
+        .env("HOME", fake_home.path())
+        .args([
+            SANDBOX_HELPER_ARG,
+            "--workspace",
+            ws.path().to_str().unwrap(),
+            "--cwd",
+            ws.path().to_str().unwrap(),
+            "--scratch",
+            scratch.path().to_str().unwrap(),
+            "--",
+            &format!("kill -0 {}", std::process::id()),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !kill_parent.status.success(),
+        "seccomp must block signaling parent PID"
+    );
+    let kill_broadcast = Command::new(bin)
+        .env("HOME", fake_home.path())
+        .args([
+            SANDBOX_HELPER_ARG,
+            "--workspace",
+            ws.path().to_str().unwrap(),
+            "--cwd",
+            ws.path().to_str().unwrap(),
+            "--scratch",
+            scratch.path().to_str().unwrap(),
+            "--",
+            "kill -0 -1",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !kill_broadcast.status.success(),
+        "seccomp must block broadcast kill(-1)"
+    );
+
     // 4. Rejects cwd outside workspace before exec.
     let bad_cwd = Command::new(bin)
         .args([

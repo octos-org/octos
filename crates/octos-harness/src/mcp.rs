@@ -1,6 +1,6 @@
 use std::{
     collections::{BTreeMap, HashMap},
-    net::{IpAddr, Ipv4Addr, Ipv6Addr},
+    net::{IpAddr, Ipv4Addr},
     path::PathBuf,
     sync::Arc,
     time::Duration,
@@ -47,7 +47,7 @@ pub enum McpConfig {
 #[derive(Default)]
 pub struct McpManager {
     tools: BTreeMap<String, RemoteTool>,
-    configs: BTreeMap<String, McpConfig>,
+    configs: BTreeMap<String, (McpConfig, bool)>,
 }
 
 struct RemoteTool {
@@ -138,8 +138,9 @@ impl McpManager {
                     bearer_token_env,
                     headers,
                 } => {
-                    let http_client = build_pinned_http_client(&url, allow_private).await?;
-                    let mut config = StreamableHttpClientTransportConfig::with_uri(url);
+                    let (http_client, canonical_url) =
+                        build_pinned_http_client(&url, allow_private).await?;
+                    let mut config = StreamableHttpClientTransportConfig::with_uri(canonical_url);
                     let has_bearer_env = bearer_token_env.is_some();
                     if let Some(key) = bearer_token_env {
                         config = config.auth_header(
@@ -203,7 +204,8 @@ impl McpManager {
         }
         let count = pending.len();
         self.tools.extend(pending);
-        self.configs.insert(name.to_string(), saved_config);
+        self.configs
+            .insert(name.to_string(), (saved_config, allow_private));
         Ok(count)
     }
 
@@ -211,9 +213,9 @@ impl McpManager {
     /// merged into every stdio server's environment (used for role-isolated child sessions).
     pub async fn clone_with_env(&self, extra_env: BTreeMap<String, String>) -> Result<Self> {
         let mut cloned = Self::default();
-        for (name, cfg) in &self.configs {
+        for (name, (cfg, allow_private)) in &self.configs {
             cloned
-                .connect(name, apply_extra_env(cfg, &extra_env))
+                .connect_with_policy(name, apply_extra_env(cfg, &extra_env), *allow_private)
                 .await?;
         }
         Ok(cloned)
@@ -225,13 +227,17 @@ impl McpManager {
         server_name: &str,
         extra_env: BTreeMap<String, String>,
     ) -> Result<Self> {
-        let cfg = self
+        let (cfg, allow_private) = self
             .configs
             .get(server_name)
             .ok_or_else(|| eyre!("unknown MCP server `{server_name}`"))?;
         let mut cloned = Self::default();
         cloned
-            .connect(server_name, apply_extra_env(cfg, &extra_env))
+            .connect_with_policy(
+                server_name,
+                apply_extra_env(cfg, &extra_env),
+                *allow_private,
+            )
             .await?;
         Ok(cloned)
     }
@@ -436,19 +442,44 @@ async fn validate_http_url_with_policy(url: &str, allow_local: bool) -> Result<(
     Ok(())
 }
 
-async fn build_pinned_http_client(url: &str, allow_local: bool) -> Result<reqwest::Client> {
-    let (host, port) = parse_http_host_port(url)?;
+async fn build_pinned_http_client(
+    url: &str,
+    allow_local: bool,
+) -> Result<(reqwest::Client, String)> {
+    if url
+        .chars()
+        .any(|c| c.is_control() || c.is_ascii_whitespace() || c == '\\')
+    {
+        bail!("MCP URL contains invalid characters");
+    }
+    let mut parsed = reqwest::Url::parse(url).map_err(|e| eyre!("invalid MCP URL `{url}`: {e}"))?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        bail!("MCP URL must use HTTP or HTTPS");
+    }
+    if parsed.port() == Some(0) {
+        bail!("MCP URL port must be non-zero");
+    }
+    let Some(host_str) = parsed.host_str().map(ToOwned::to_owned) else {
+        bail!("MCP URL is missing a host");
+    };
+    if host_str.is_empty() || host_str.contains('%') {
+        bail!("MCP URL has an invalid host");
+    }
+
     let mut builder = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(20))
         .redirect(reqwest::redirect::Policy::none());
 
     if allow_local {
-        return builder
+        let client = builder
             .build()
-            .map_err(|e| eyre!("failed to build MCP HTTP client: {e}"));
+            .map_err(|e| eyre!("failed to build MCP HTTP client: {e}"))?;
+        return Ok((client, parsed.into()));
     }
 
-    let normalized = host.trim_end_matches('.').to_ascii_lowercase();
+    // Strip any trailing DNS root dot from BOTH the lookup name AND the URI passed to
+    // reqwest/rmcp so `resolve_to_addrs` keys ALWAYS match the exact authority reqwest dials.
+    let normalized = host_str.trim_end_matches('.').to_ascii_lowercase();
     if normalized.is_empty() {
         bail!("MCP URL is missing a host");
     }
@@ -461,42 +492,41 @@ async fn build_pinned_http_client(url: &str, allow_local: bool) -> Result<reqwes
         || normalized == "metadata.goog"
     {
         bail!(
-            "MCP URL host {host} targets a local or metadata endpoint (set OCTOS_ALLOW_PRIVATE_URLS=1 to allow)"
+            "MCP URL host {host_str} targets a local or metadata endpoint (set OCTOS_ALLOW_PRIVATE_URLS=1 to allow)"
         );
     }
 
-    if let Ok(ip) = normalized.parse::<IpAddr>() {
+    let ip_candidate = normalized.trim_start_matches('[').trim_end_matches(']');
+    if let Ok(ip) = ip_candidate.parse::<IpAddr>() {
         if is_blocked_ip(ip) {
             bail!(
                 "MCP URL targets disallowed IP address {ip} (set OCTOS_ALLOW_PRIVATE_URLS=1 to allow)"
             );
         }
-        return builder
+        let client = builder
             .build()
-            .map_err(|e| eyre!("failed to build MCP HTTP client: {e}"));
-    }
-    if let Some(v4) = parse_ipv4_literal(&normalized) {
-        let ip = IpAddr::V4(v4);
-        if is_blocked_ip(ip) {
-            bail!(
-                "MCP URL targets disallowed IP address {ip} (set OCTOS_ALLOW_PRIVATE_URLS=1 to allow)"
-            );
-        }
-        return builder
-            .build()
-            .map_err(|e| eyre!("failed to build MCP HTTP client: {e}"));
+            .map_err(|e| eyre!("failed to build MCP HTTP client: {e}"))?;
+        return Ok((client, parsed.into()));
     }
 
+    if host_str != normalized {
+        parsed
+            .set_host(Some(&normalized))
+            .map_err(|e| eyre!("failed to canonicalize MCP host `{host_str}`: {e}"))?;
+    }
+
+    let port = parsed.port_or_known_default().unwrap_or(80);
     let addrs: Vec<std::net::SocketAddr> = tokio::net::lookup_host((normalized.as_str(), port))
         .await
-        .map_err(|error| eyre!("failed to resolve MCP host {host}: {error}"))?
+        .map_err(|error| eyre!("failed to resolve MCP host {normalized}: {error}"))?
         .collect();
     let ips: Vec<IpAddr> = addrs.iter().map(std::net::SocketAddr::ip).collect();
-    validate_resolved_ips(&host, &ips)?;
+    validate_resolved_ips(&normalized, &ips)?;
     builder = builder.resolve_to_addrs(&normalized, &addrs);
-    builder
+    let client = builder
         .build()
-        .map_err(|e| eyre!("failed to build MCP HTTP client: {e}"))
+        .map_err(|e| eyre!("failed to build MCP HTTP client: {e}"))?;
+    Ok((client, parsed.into()))
 }
 
 fn validate_resolved_ips(host: &str, ips: &[IpAddr]) -> Result<()> {
@@ -506,123 +536,11 @@ fn validate_resolved_ips(host: &str, ips: &[IpAddr]) -> Result<()> {
     for &ip in ips {
         if is_blocked_ip(ip) {
             bail!(
-                "MCP URL host {host} resolves to disallowed address {ip} (set OCTOS_MCP_ALLOW_LOCAL=1 to allow)"
+                "MCP URL host {host} resolves to disallowed address {ip} (set OCTOS_ALLOW_PRIVATE_URLS=1 to allow)"
             );
         }
     }
     Ok(())
-}
-
-fn parse_http_host_port(url: &str) -> Result<(String, u16)> {
-    if url
-        .chars()
-        .any(|c| c.is_control() || c.is_ascii_whitespace() || c == '\\')
-    {
-        bail!("MCP URL contains invalid characters");
-    }
-    let Some((scheme, rest)) = url.split_once("://") else {
-        bail!("MCP URL must use HTTP or HTTPS");
-    };
-    let default_port = if scheme.eq_ignore_ascii_case("https") {
-        443
-    } else if scheme.eq_ignore_ascii_case("http") {
-        80
-    } else {
-        bail!("MCP URL must use HTTP or HTTPS");
-    };
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
-    if authority.is_empty() {
-        bail!("MCP URL is missing a host");
-    }
-    let host_port = match authority.rsplit_once('@') {
-        Some((_, hp)) => hp,
-        None => authority,
-    };
-    if host_port.is_empty() {
-        bail!("MCP URL is missing a host");
-    }
-
-    let (host, port) = if let Some(after_open) = host_port.strip_prefix('[') {
-        let Some((v6_raw, tail)) = after_open.split_once(']') else {
-            bail!("MCP URL has an unclosed IPv6 literal");
-        };
-        if v6_raw.parse::<Ipv6Addr>().is_err() {
-            bail!("MCP URL has an invalid IPv6 host");
-        }
-        let port = parse_optional_port(tail, default_port)?;
-        (v6_raw.to_string(), port)
-    } else if let Some((h, port_tail)) = host_port.split_once(':') {
-        if port_tail.contains(':') {
-            bail!("MCP URL has an invalid host");
-        }
-        let port = parse_optional_port(&format!(":{port_tail}"), default_port)?;
-        (h.to_string(), port)
-    } else {
-        (host_port.to_string(), default_port)
-    };
-
-    if host.is_empty() || host.contains('%') {
-        bail!("MCP URL has an invalid host");
-    }
-    Ok((host, port))
-}
-
-fn parse_optional_port(tail: &str, default_port: u16) -> Result<u16> {
-    if tail.is_empty() {
-        return Ok(default_port);
-    }
-    let Some(port_str) = tail.strip_prefix(':') else {
-        bail!("MCP URL has an invalid port");
-    };
-    if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
-        bail!("MCP URL has an invalid port");
-    }
-    let port: u16 = port_str
-        .parse()
-        .map_err(|_| eyre!("MCP URL has an invalid port"))?;
-    if port == 0 {
-        bail!("MCP URL port must be non-zero");
-    }
-    Ok(port)
-}
-
-/// Parse standard and non-standard numeric IPv4 forms (`127.1`, `0x7f000001`,
-/// `2130706433`, `0177.0.0.1`) that WHATWG URL parsers accept as IPv4 literals.
-fn parse_ipv4_literal(host: &str) -> Option<Ipv4Addr> {
-    let parts: Vec<&str> = host.split('.').collect();
-    if parts.is_empty() || parts.len() > 4 || parts.iter().any(|p| p.is_empty()) {
-        return None;
-    }
-    let mut nums = Vec::with_capacity(parts.len());
-    for part in parts {
-        let val = if let Some(hex) = part.strip_prefix("0x").or_else(|| part.strip_prefix("0X")) {
-            if hex.is_empty() {
-                return None;
-            }
-            u64::from_str_radix(hex, 16).ok()?
-        } else if part.len() > 1 && part.starts_with('0') {
-            u64::from_str_radix(part, 8).ok()?
-        } else {
-            part.parse::<u64>().ok()?
-        };
-        nums.push(val);
-    }
-    let last = *nums.last()?;
-    for &n in &nums[..nums.len() - 1] {
-        if n > 0xff {
-            return None;
-        }
-    }
-    let addr: u32 = match nums.as_slice() {
-        [a] if last <= u32::MAX as u64 => *a as u32,
-        [a, b] if last <= 0x00ff_ffff => ((*a as u32) << 24) | (*b as u32),
-        [a, b, c] if last <= 0xffff => ((*a as u32) << 24) | ((*b as u32) << 16) | (*c as u32),
-        [a, b, c, d] if last <= 0xff => {
-            ((*a as u32) << 24) | ((*b as u32) << 16) | ((*c as u32) << 8) | (*d as u32)
-        }
-        _ => return None,
-    };
-    Some(Ipv4Addr::from(addr))
 }
 
 const MAX_TOOLS_PER_SERVER: usize = 128;

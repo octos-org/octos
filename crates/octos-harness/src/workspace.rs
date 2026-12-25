@@ -587,8 +587,10 @@ fn add_skills(
                         (TOTAL_SKILL_BUDGET - text.len()).min(PER_SKILL_BUDGET)
                     )
                 ));
-                let refs_dir = workspace.root().join(&skill_dir).join("references");
-                if refs_dir.is_dir() {
+                let refs_rel = skill_dir.join("references");
+                if let Some(refs_str) = refs_rel.to_str()
+                    && let Some(refs_dir) = confined_subdir(workspace.root(), refs_str)
+                {
                     let mut ref_files = Vec::new();
                     collect_reference_files(&refs_dir, &refs_dir, &mut ref_files, 2);
                     ref_files.sort();
@@ -847,12 +849,18 @@ mod tests {
         std::fs::create_dir_all(ws.path().join(".agents")).unwrap();
         symlink(outside.path(), ws.path().join(".agents/skills")).unwrap();
 
-        // Also place a symlinked reference file inside a real workspace skill directory.
+        // Also place a symlinked reference file inside a real workspace skill directory,
+        // AND a skill whose entire `references` directory is a symlink outside workspace.
         let good_refs = ws.path().join(".octos/skills/demo/references");
         std::fs::create_dir_all(&good_refs).unwrap();
         std::fs::write(ws.path().join(".octos/skills/demo/SKILL.md"), "# Demo").unwrap();
         std::fs::write(good_refs.join("safe.md"), "safe").unwrap();
         symlink(&leak_md, good_refs.join("evil.md")).unwrap();
+
+        let symref_skill = ws.path().join(".octos/skills/symref");
+        std::fs::create_dir_all(&symref_skill).unwrap();
+        std::fs::write(symref_skill.join("SKILL.md"), "# Symref").unwrap();
+        symlink(outside.path(), symref_skill.join("references")).unwrap();
 
         let roots = skill_read_roots_with_bundled(ws.path(), None, None);
         let canon_outside = outside.path().canonicalize().unwrap();

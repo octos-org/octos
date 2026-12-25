@@ -821,7 +821,7 @@ pub fn generate_macos_sbpl(
 }
 
 /// Whether `name` is a known code-injection environment variable.
-pub(crate) fn is_code_injection_env(name: &str) -> bool {
+pub fn is_code_injection_env(name: &str) -> bool {
     let upper = name.to_ascii_uppercase();
     BLOCKED_ENV_VARS.contains(&upper.as_str())
         || upper.starts_with("GIT_CONFIG_KEY_")
@@ -1276,7 +1276,7 @@ fn probe_landlock_usable() -> bool {
 fn probe_linux_self() -> Result<()> {
     let cwd = std::env::current_dir()?;
     apply_linux_landlock(&cwd, None)?;
-    apply_linux_seccomp(false)?;
+    apply_linux_seccomp(false, None)?;
     Ok(())
 }
 
@@ -1324,9 +1324,11 @@ fn exec_linux_landlock(req: &HelperExecRequest) -> Result<()> {
         .clone()
         .unwrap_or_else(|| PathBuf::from(preferred_shell()));
 
+    let parent_pid = std::os::unix::process::parent_id();
     apply_linux_landlock(&canon_ws, verified_scratch.as_deref())
         .wrap_err("failed to apply Linux Landlock ruleset")?;
-    apply_linux_seccomp(req.allow_network).wrap_err("failed to apply Linux seccomp filter")?;
+    apply_linux_seccomp(req.allow_network, Some(parent_pid))
+        .wrap_err("failed to apply Linux seccomp filter")?;
 
     std::env::set_current_dir(&canon_cwd)
         .wrap_err_with(|| format!("failed to chdir to {}", canon_cwd.display()))?;
@@ -1404,6 +1406,8 @@ fn blocked_syscalls() -> Vec<i64> {
         libc::SYS_mount,
         libc::SYS_open_by_handle_at,
         libc::SYS_perf_event_open,
+        libc::SYS_pidfd_open,
+        libc::SYS_pidfd_send_signal,
         libc::SYS_pivot_root,
         libc::SYS_process_vm_readv,
         libc::SYS_process_vm_writev,
@@ -1428,7 +1432,10 @@ fn disallowed_socket_families() -> [i32; 4] {
 }
 
 #[cfg(target_os = "linux")]
-fn build_linux_seccomp_filter(allow_network: bool) -> Result<seccompiler::BpfProgram> {
+fn build_linux_seccomp_filter(
+    allow_network: bool,
+    blocked_parent_pid: Option<u32>,
+) -> Result<seccompiler::BpfProgram> {
     use seccompiler::{
         BpfProgram, SeccompAction, SeccompCmpArgLen, SeccompCmpOp, SeccompCondition, SeccompFilter,
         SeccompRule,
@@ -1439,6 +1446,32 @@ fn build_linux_seccomp_filter(allow_network: bool) -> Result<seccompiler::BpfPro
         .into_iter()
         .map(|syscall| (syscall, Vec::new()))
         .collect();
+
+    // Always block broadcast kill(-1, sig) and (when known) direct kill($PPID, sig) /
+    // kill(-$PPID, sig) across ALL Linux kernel versions (defense-in-depth on kernels < 6.12
+    // where Landlock ABI::V6 Scope::Signal is not supported).
+    let mut kill_rules = vec![SeccompRule::new(vec![SeccompCondition::new(
+        0,
+        SeccompCmpArgLen::Dword,
+        SeccompCmpOp::Eq,
+        u32::MAX as u64,
+    )?])?];
+    if let Some(ppid) = blocked_parent_pid.filter(|&p| p > 1) {
+        kill_rules.push(SeccompRule::new(vec![SeccompCondition::new(
+            0,
+            SeccompCmpArgLen::Dword,
+            SeccompCmpOp::Eq,
+            ppid as u64,
+        )?])?);
+        let neg_ppid = (-(ppid as i32)) as u32;
+        kill_rules.push(SeccompRule::new(vec![SeccompCondition::new(
+            0,
+            SeccompCmpArgLen::Dword,
+            SeccompCmpOp::Eq,
+            neg_ppid as u64,
+        )?])?);
+    }
+    rules.insert(libc::SYS_kill, kill_rules);
 
     if !allow_network {
         let mut socket_rules = Vec::new();
@@ -1464,10 +1497,10 @@ fn build_linux_seccomp_filter(allow_network: bool) -> Result<seccompiler::BpfPro
 }
 
 #[cfg(target_os = "linux")]
-fn apply_linux_seccomp(allow_network: bool) -> Result<()> {
+fn apply_linux_seccomp(allow_network: bool, blocked_parent_pid: Option<u32>) -> Result<()> {
     use eyre::WrapErr;
 
-    let filter = build_linux_seccomp_filter(allow_network)?;
+    let filter = build_linux_seccomp_filter(allow_network, blocked_parent_pid)?;
     seccompiler::apply_filter(&filter).wrap_err("seccomp filter installation failed")?;
     Ok(())
 }
@@ -2493,6 +2526,8 @@ mod tests {
             libc::SYS_mount,
             libc::SYS_open_by_handle_at,
             libc::SYS_perf_event_open,
+            libc::SYS_pidfd_open,
+            libc::SYS_pidfd_send_signal,
             libc::SYS_pivot_root,
             libc::SYS_process_vm_readv,
             libc::SYS_process_vm_writev,
@@ -2518,8 +2553,10 @@ mod tests {
         ] {
             assert!(families.contains(&fam));
         }
-        let no_net = build_linux_seccomp_filter(false).expect("seccomp BPF must compile");
-        let with_net = build_linux_seccomp_filter(true).expect("seccomp BPF must compile");
+        let no_net =
+            build_linux_seccomp_filter(false, Some(1234)).expect("seccomp BPF must compile");
+        let with_net =
+            build_linux_seccomp_filter(true, Some(1234)).expect("seccomp BPF must compile");
         assert!(!no_net.is_empty());
         assert!(!with_net.is_empty());
         assert!(no_net.len() > with_net.len());

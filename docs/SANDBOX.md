@@ -15,7 +15,7 @@ To explicitly opt out when running inside an already-isolated external environme
 
 | Platform | Selection Order | Enforcement |
 |---|---|---|
-| **Linux** | 1. `bwrap` (bubblewrap)<br>2. Self-reexec Landlock (`ABI::V5`, best-effort) + seccomp-bpf (`__octos-sandbox-exec`) | Mount/PID/network namespaces (`--unshare-all`, RO system mounts, RW workspace, tmpfs `/tmp`); or kernel Landlock FS rules + seccomp syscall/socket filter. |
+| **Linux** | 1. `bwrap` (bubblewrap)<br>2. Self-reexec Landlock (`ABI::V6`, best-effort) + seccomp-bpf (`__octos-sandbox-exec`) | Mount/PID/network namespaces (`--unshare-all`, RO system mounts, RW workspace, tmpfs `/tmp`); or kernel Landlock FS rules (omitting `$HOME` and `/proc`, per-invocation `0o700` scratch dir, best-effort `Scope::Signal | Scope::AbstractUnixSocket`) + seccomp syscall/socket/`kill($PPID)`/`kill(-1)`/`pidfd_*` filter. |
 | **macOS** | `/usr/bin/sandbox-exec` (Seatbelt SBPL) | `(deny default)` profile allowing RW only inside workspace + validated scoped temp dir, blocking outbound network and reads/writes to sensitive dirs (`~/.octos`, `~/.ssh`, `~/.aws`, `~/.gnupg`, etc.). |
 | **Windows** | Self-reexec AppContainer (`rappct`, `__octos-sandbox-exec`) | Restricted AppContainer token with RWX ACLs scoped to workspace + dedicated scratch dir, outbound network blocked by default, kill-on-close Job Object. |
 | **Other / Unavailable** | Fails closed (`SandboxMode::Unavailable`) | Errors unless `OCTOS_SANDBOX_STRICT=0` or `sandbox = false`. |
