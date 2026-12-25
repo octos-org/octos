@@ -79,6 +79,7 @@ pub struct FallbackProvider {
     cooldown: Duration,
     cooldown_until: Arc<Mutex<Vec<Option<Instant>>>>,
     contexts: Arc<Mutex<HashMap<String, FallbackContext>>>,
+    work_groups: Arc<Mutex<HashMap<String, usize>>>,
     context_tick: Arc<AtomicU64>,
     eviction_drop_failures: Arc<AtomicU64>,
 }
@@ -95,6 +96,7 @@ impl FallbackProvider {
             cooldown: DEFAULT_ROUTE_COOLDOWN,
             cooldown_until: Arc::new(Mutex::new(vec![None; len])),
             contexts: Arc::new(Mutex::new(HashMap::new())),
+            work_groups: Arc::new(Mutex::new(HashMap::new())),
             context_tick: Arc::new(AtomicU64::new(1)),
             eviction_drop_failures: Arc::new(AtomicU64::new(0)),
         }
@@ -641,9 +643,19 @@ impl SessionControl for FallbackProvider {
             let Some(control) = self.providers.get(idx).and_then(|p| p.provider.control()) else {
                 return Ok(None);
             };
-            control
+            let group_id = control
                 .create_work_group(expected_members, straggler_boost)
-                .await
+                .await?;
+            if let Some(ref gid) = group_id {
+                let mut groups = self.work_groups.lock().unwrap_or_else(|e| e.into_inner());
+                if groups.len() >= 256
+                    && let Some(stale) = groups.keys().next().cloned()
+                {
+                    groups.remove(&stale);
+                }
+                groups.insert(gid.clone(), idx);
+            }
+            Ok(group_id)
         })
     }
 
@@ -662,7 +674,13 @@ impl SessionControl for FallbackProvider {
 
     fn seal_work_group<'a>(&'a self, group_id: &'a str) -> BoxFuture<'a, Result<(), Error>> {
         Box::pin(async move {
-            let Some(&idx) = self.candidate_order().first() else {
+            let route_idx = self
+                .work_groups
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(group_id)
+                .or_else(|| self.candidate_order().first().copied());
+            let Some(idx) = route_idx else {
                 return Ok(());
             };
             let Some(control) = self.providers.get(idx).and_then(|p| p.provider.control()) else {

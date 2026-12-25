@@ -8,10 +8,11 @@ use chrono::Utc;
 use octos_store::{GoalPatch, TeamActor};
 use octos_ui_protocol::{
     ApprovalDecision, GoalCreateParams, GoalIdParams, GoalListParams, GoalListResult, GoalRecord,
-    GoalStatus, GoalUpdateParams, RpcError, SessionSummary, events,
+    GoalStatus, GoalUpdateParams, McpTransport, PermissionProfile, RpcError, SessionSummary,
+    UserRole, events,
 };
 use serde_json::{Value, json};
-use tokio::sync::{Notify, mpsc, watch};
+use tokio::sync::{Notify, Semaphore, mpsc, watch};
 use uuid::Uuid;
 
 use crate::AppState;
@@ -20,11 +21,14 @@ use crate::backend::{TurnEvent, TurnHandle, TurnRequest};
 use crate::rpc::{authorize_session_read, authorize_session_write, map_team_err};
 
 const POLL_INTERVAL: Duration = Duration::from_secs(2);
+const MAX_GOALS_PER_PROFILE: usize = 64;
+const MAX_CONCURRENT_GOALS: usize = 8;
 
 /// Single lightweight background scheduler shared by both interval goals and cron expressions.
 pub struct GoalRunner {
     wake: Notify,
     in_flight: Mutex<HashSet<String>>,
+    concurrency: Arc<Semaphore>,
 }
 
 impl Default for GoalRunner {
@@ -38,6 +42,7 @@ impl GoalRunner {
         Self {
             wake: Notify::new(),
             in_flight: Mutex::new(HashSet::new()),
+            concurrency: Arc::new(Semaphore::new(MAX_CONCURRENT_GOALS)),
         }
     }
 
@@ -86,8 +91,12 @@ impl GoalRunner {
                     if *shutdown_rx.borrow() {
                         break;
                     }
+                    let Ok(permit) = state.goals.concurrency.clone().try_acquire_owned() else {
+                        break;
+                    };
                     let (st, gid, mut sd) = (state.clone(), goal.id.clone(), shutdown_rx.clone());
                     tokio::spawn(async move {
+                        let _permit = permit;
                         let _ = run_goal_once(&st, &gid, Some(&mut sd)).await;
                     });
                 }
@@ -384,6 +393,27 @@ async fn run_registered_goal_turn(
     } else {
         Some(routes.remove(0))
     };
+    // Re-check the owner's LIVE role on every scheduled goal turn so a demoted admin
+    // cannot retain Full (unsandboxed) permission or Stdio MCP connectors.
+    let owner_is_admin = state
+        .store
+        .get_user(&sess.owner_user_id)
+        .map_err(store_err)?
+        .is_some_and(|u| u.role == UserRole::Admin);
+    let can_use_privileged = state.config.solo_mode || owner_is_admin;
+    if sess.permission_profile == PermissionProfile::Full && !can_use_privileged {
+        return Err(RpcError::permission_denied(
+            "goal owner no longer holds admin authority for full permission profile",
+        ));
+    }
+    let mcp_connectors = state
+        .store
+        .list_mcp_connectors(&sess.profile_id)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|c| can_use_privileged || !matches!(c.transport, McpTransport::Stdio { .. }))
+        .collect();
+
     let (ev_tx, mut ev_rx) = mpsc::channel::<TurnEvent>(128);
     let req = TurnRequest {
         session_id: sess.session_id.clone(),
@@ -392,7 +422,7 @@ async fn run_registered_goal_turn(
         input: prompt_input,
         media: Vec::new(),
         actor_user_id: Some(sess.owner_user_id.clone()),
-        actor_is_admin: false,
+        actor_is_admin: owner_is_admin,
         history,
         permission_profile: sess.permission_profile,
         approval_scopes: Vec::new(),
@@ -408,10 +438,7 @@ async fn run_registered_goal_turn(
             .or_else(|| profile.as_ref().and_then(|p| p.default_effort.clone())),
         llm_route,
         fallback_routes: routes,
-        mcp_connectors: state
-            .store
-            .list_mcp_connectors(&sess.profile_id)
-            .unwrap_or_default(),
+        mcp_connectors,
     };
 
     let backend_handle = state
@@ -754,6 +781,15 @@ pub async fn handle_goal_create(
             .map_err(store_err)?;
         (ws, sess.session_id)
     };
+    let existing_goals = state
+        .store
+        .list_goals(Some(&profile_id), None)
+        .map_err(store_err)?;
+    if existing_goals.len() >= MAX_GOALS_PER_PROFILE {
+        return Err(RpcError::invalid_params(format!(
+            "profile goal limit reached ({MAX_GOALS_PER_PROFILE}); delete old goals before creating more"
+        )));
+    }
     let goal = state
         .store
         .create_goal(
@@ -1663,6 +1699,138 @@ mod tests {
         )
         .await
         .unwrap_err();
+        assert_eq!(err.code, -32003);
+    }
+
+    #[tokio::test]
+    async fn demoted_admin_goal_strips_stdio_mcp_and_blocks_full_permission() {
+        struct RecordingBackend {
+            seen_mcp_names: Mutex<Vec<Vec<String>>>,
+        }
+
+        #[async_trait]
+        impl TurnBackend for RecordingBackend {
+            async fn start_turn(
+                &self,
+                req: TurnRequest,
+                events: mpsc::Sender<TurnEvent>,
+            ) -> eyre::Result<TurnHandle> {
+                self.seen_mcp_names
+                    .lock()
+                    .unwrap()
+                    .push(req.mcp_connectors.iter().map(|c| c.name.clone()).collect());
+                let handle = TurnHandle::new(req.turn_id);
+                tokio::spawn(async move {
+                    let _ = events.send(TurnEvent::Started).await;
+                    let _ = events
+                        .send(TurnEvent::Completed {
+                            content: "Done\nGOAL_COMPLETE".into(),
+                            reasoning: None,
+                            tool_calls: Vec::new(),
+                            usage: None,
+                        })
+                        .await;
+                });
+                Ok(handle)
+            }
+            async fn respond_approval(
+                &self,
+                _: &str,
+                _: &str,
+                _: ApprovalDecision,
+            ) -> eyre::Result<()> {
+                Ok(())
+            }
+            async fn respond_user_question(&self, _: &str, _: &str, _: Value) -> eyre::Result<()> {
+                Ok(())
+            }
+            async fn list_builtin_tools(&self) -> Vec<ToolStatusItem> {
+                Vec::new()
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("workspace");
+        std::fs::create_dir_all(&ws).unwrap();
+        let store = Arc::new(Store::open(dir.path()).unwrap());
+        let backend = Arc::new(RecordingBackend {
+            seen_mcp_names: Mutex::new(Vec::new()),
+        });
+        let cfg = ServerConfig::new("127.0.0.1:0".parse().unwrap(), false, ws);
+        let st = AppState::new(cfg, store, backend.clone());
+
+        let admin = st
+            .store
+            .create_user("boss@example.com", "Boss", UserRole::Admin)
+            .unwrap();
+        let admin_id = mk_id(admin.clone());
+        st.store
+            .create_mcp_connector(
+                &admin.id,
+                "host-stdio",
+                &McpTransport::Stdio {
+                    command: "echo".into(),
+                    args: vec![],
+                    env: Default::default(),
+                },
+                true,
+            )
+            .unwrap();
+        st.store
+            .create_mcp_connector(
+                &admin.id,
+                "remote-http",
+                &McpTransport::Http {
+                    url: "https://mcp.example.com/rpc".into(),
+                    headers: Default::default(),
+                },
+                true,
+            )
+            .unwrap();
+
+        let goal: GoalRecord = serde_json::from_value(
+            dispatch(
+                &st,
+                &admin_id,
+                methods::GOAL_CREATE,
+                json!({ "title": "Scheduled", "prompt": "Run" }),
+            )
+            .await
+            .unwrap()["goal"]
+                .clone(),
+        )
+        .unwrap();
+
+        // Demote admin to regular User BEFORE scheduled goal fires.
+        st.store
+            .update_user_role(&admin.id, UserRole::User)
+            .unwrap();
+
+        // 1. Sandbox goal still runs, but Stdio MCP connector is stripped.
+        let ran = run_goal_once(&st, &goal.id, None).await.unwrap();
+        assert_eq!(ran.status, GoalStatus::Completed);
+        assert_eq!(
+            *backend.seen_mcp_names.lock().unwrap(),
+            vec![vec!["remote-http".to_string()]]
+        );
+
+        // 2. Full-permission goal owned by demoted admin is refused with permission_denied.
+        let full_goal: GoalRecord = serde_json::from_value(
+            dispatch(
+                &st,
+                &admin_id,
+                methods::GOAL_CREATE,
+                json!({ "title": "Full", "prompt": "Run full" }),
+            )
+            .await
+            .unwrap()["goal"]
+                .clone(),
+        )
+        .unwrap();
+        st.store
+            .update_session_permission(&full_goal.session_id, PermissionProfile::Full)
+            .unwrap();
+        let err = run_goal_once(&st, &full_goal.id, None).await.unwrap_err();
         assert_eq!(err.code, -32003);
     }
 }

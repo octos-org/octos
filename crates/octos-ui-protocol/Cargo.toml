@@ -10,7 +10,6 @@ description = "Minimal Octos UI Protocol (OUP) JSON-RPC 2.0 wire types and frame
 chrono = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
-uuid = { workspace = true }
 
 [lints]
 workspace = true

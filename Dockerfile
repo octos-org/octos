@@ -70,7 +70,13 @@ COPY --from=builder /src/target/release/octos /usr/local/bin/octos
 COPY --from=builder /src/target/release/octos-office /usr/local/bin/octos-office
 COPY --from=builder /src/bundled-skills /usr/local/share/octos/bundled-skills
 
-RUN mkdir -p /root/.octos /workspace
+RUN groupadd --gid 1000 octos && \
+    useradd --uid 1000 --gid 1000 --create-home --home-dir /home/octos --shell /bin/bash octos && \
+    mkdir -p /home/octos/.octos /workspace && \
+    chown -R octos:octos /home/octos /workspace
+
+USER octos
+ENV HOME=/home/octos
 WORKDIR /workspace
 
 EXPOSE 8080

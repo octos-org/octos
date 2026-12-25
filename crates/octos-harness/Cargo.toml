@@ -25,9 +25,11 @@ reqwest.workspace = true
 rmcp = { version = "2.1.0", default-features = false, features = ["client", "transport-child-process", "transport-streamable-http-client-reqwest", "reqwest"] }
 serde.workspace = true
 serde_json.workspace = true
-tempfile = "3"
 tokio.workspace = true
 tokio-util = "0.7"
+
+[dev-dependencies]
+tempfile.workspace = true
 
 [lints]
 workspace = true

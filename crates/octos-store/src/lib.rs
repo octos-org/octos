@@ -25,10 +25,11 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 
-pub use auth::{AuthSessionRecord, StoreError};
+pub use auth::AuthSessionRecord;
 pub use config::LlmRouteSecret;
 pub use crypto::MasterKey;
 pub use goal::{DEFAULT_GOAL_MAX_TURNS, GoalPatch, cron_is_due, validate_cron_expr};
+pub use session::validate_session_id;
 pub use team::{EffectiveGrant, TeamActor, TeamError};
 
 const READ_POOL_SIZE: usize = 4;

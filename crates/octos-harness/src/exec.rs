@@ -139,7 +139,8 @@ impl Commands {
                 bail!("too many background commands");
             }
         }
-        let mut command = crate::sandbox::build_command(script, root, cwd, sandbox)?;
+        let (mut command, scratch_guard) =
+            crate::sandbox::build_command_with_guard(script, root, cwd, sandbox)?;
         command
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -172,6 +173,7 @@ impl Commands {
         });
         self.jobs.lock().unwrap().insert(id, job);
         tokio::spawn(async move {
+            let _scratch_guard = scratch_guard;
             let mut out = tokio::spawn(capture(stdout, output.clone()));
             let mut err = tokio::spawn(capture(stderr, output));
             let (status, reaped_now) = tokio::select! {

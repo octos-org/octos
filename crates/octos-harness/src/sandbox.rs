@@ -1,8 +1,8 @@
 //! Cross-platform command sandbox for `exec_command`:
 //! - Linux: prefers `bwrap` (bubblewrap) mount/namespace isolation (RO system dirs, RW workspace
 //!   root, tmpfs `/tmp`). When `bwrap` is unavailable (e.g., restricted user namespaces), falls
-//!   back to a single-binary self-reexec Landlock (`ABI::V5`, best-effort) + seccomp-bpf helper
-//!   invoked through [`maybe_run_sandbox_helper`]. Fails closed by default if both are unavailable;
+//!   back to a single-binary self-reexec Landlock (`ABI::V6` with best-effort signal/abstract-socket
+//!   scoping) + seccomp-bpf helper invoked through [`maybe_run_sandbox_helper`]. Fails closed by default if both are unavailable;
 //!   degrades to an unsandboxed host shell only when `OCTOS_SANDBOX_STRICT=0` is explicitly set.
 //! - macOS: `/usr/bin/sandbox-exec` (Seatbelt SBPL, `(deny default)`) confining writes to workspace + a
 //!   validated scoped temp dir, blocking network and cross-process signals, and denying read/write access
@@ -17,9 +17,29 @@ use std::process::Command as StdCommand;
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 use std::sync::OnceLock;
 use std::{
+    collections::hash_map::RandomState,
     ffi::OsString,
+    hash::{BuildHasher, Hasher},
     path::{Component, Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
 };
+
+/// Removes a per-invocation sandbox scratch directory when the owning child process exits.
+pub(crate) struct ScratchDirGuard(PathBuf);
+
+impl Drop for ScratchDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+static SCRATCH_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn unique_scratch_dirname(pid: u32) -> String {
+    let seq = SCRATCH_SEQ.fetch_add(1, Ordering::Relaxed);
+    let rand_bits = RandomState::new().build_hasher().finish();
+    format!("octos-sb-{pid}-{seq}-{rand_bits:016x}")
+}
 
 use eyre::{Result, bail, ensure};
 use tokio::process::Command;
@@ -150,11 +170,11 @@ const LINUX_RO_BINDS: &[&str] = &[
 ];
 
 /// Read-only system trees granted Read+Execute under Linux Landlock when present.
-/// `$HOME` is intentionally omitted so `~/.ssh`, `~/.aws`, `~/.octos`, and `~/.gnupg`
-/// remain inaccessible.
+/// `$HOME` and `/proc` are intentionally omitted so `~/.ssh`, `~/.aws`, `~/.octos`,
+/// `~/.gnupg`, and `/proc/$PPID/environ` remain inaccessible.
 #[cfg(any(target_os = "linux", test))]
 const LINUX_LANDLOCK_RO_PATHS: &[&str] = &[
-    "/usr", "/bin", "/sbin", "/lib", "/lib64", "/lib32", "/etc", "/proc", "/dev", "/opt", "/nix",
+    "/usr", "/bin", "/sbin", "/lib", "/lib64", "/lib32", "/etc", "/dev", "/opt", "/nix",
 ];
 
 /// Character device files granted read/write access under Linux Landlock when present.
@@ -456,8 +476,30 @@ fn run_helper_request(request: HelperRequest) -> i32 {
 
 /// Build a `tokio::process::Command` for `script` under `root`/`cwd`.
 pub fn build_command(script: &str, root: &Path, cwd: &Path, sandbox: bool) -> Result<Command> {
+    let (cmd, _scratch) = build_command_inner(script, root, cwd, sandbox)?;
+    Ok(cmd)
+}
+
+/// Build a `tokio::process::Command` together with a drop guard that cleans up the
+/// per-invocation sandbox scratch directory after the spawned process exits.
+pub(crate) fn build_command_with_guard(
+    script: &str,
+    root: &Path,
+    cwd: &Path,
+    sandbox: bool,
+) -> Result<(Command, Option<ScratchDirGuard>)> {
+    let (cmd, scratch) = build_command_inner(script, root, cwd, sandbox)?;
+    Ok((cmd, scratch.map(ScratchDirGuard)))
+}
+
+fn build_command_inner(
+    script: &str,
+    root: &Path,
+    cwd: &Path,
+    sandbox: bool,
+) -> Result<(Command, Option<PathBuf>)> {
     if !sandbox {
-        return Ok(direct_shell(script, cwd, false));
+        return Ok((direct_shell(script, cwd, false), None));
     }
 
     let canon_root = root.canonicalize()?;
@@ -476,7 +518,7 @@ pub fn build_command(script: &str, root: &Path, cwd: &Path, sandbox: bool) -> Re
             cmd.env_clear()
                 .env("PATH", "/usr/local/bin:/usr/bin:/bin")
                 .args(args);
-            return Ok(cmd);
+            return Ok((cmd, None));
         }
         if probe_landlock_usable()
             && let Ok(exe) = std::env::current_exe()
@@ -497,13 +539,13 @@ pub fn build_command(script: &str, root: &Path, cwd: &Path, sandbox: bool) -> Re
             if let Some(ref tmp) = scratch {
                 cmd.env("TMPDIR", tmp).env("TEMP", tmp).env("TMP", tmp);
             }
-            return Ok(cmd);
+            return Ok((cmd, scratch));
         }
         ensure_sandbox_fallback_allowed(
             strict,
             "working bubblewrap (`bwrap`) or Linux Landlock+seccomp helper",
         )?;
-        Ok(direct_shell(script, &canon_cwd, true))
+        Ok((direct_shell(script, &canon_cwd, true), None))
     }
 
     #[cfg(target_os = "macos")]
@@ -519,10 +561,10 @@ pub fn build_command(script: &str, root: &Path, cwd: &Path, sandbox: bool) -> Re
             if let Some(ref tmp) = scratch {
                 cmd.env("TMPDIR", tmp).env("TEMP", tmp).env("TMP", tmp);
             }
-            return Ok(cmd);
+            return Ok((cmd, scratch));
         }
         ensure_sandbox_fallback_allowed(strict, "/usr/bin/sandbox-exec on macOS")?;
-        Ok(direct_shell(script, &canon_cwd, true))
+        Ok((direct_shell(script, &canon_cwd, true), None))
     }
 
     #[cfg(target_os = "windows")]
@@ -541,16 +583,16 @@ pub fn build_command(script: &str, root: &Path, cwd: &Path, sandbox: bool) -> Re
             if let Some(ref tmp) = scratch {
                 cmd.env("TMPDIR", tmp).env("TEMP", tmp).env("TMP", tmp);
             }
-            return Ok(cmd);
+            return Ok((cmd, scratch));
         }
         ensure_sandbox_fallback_allowed(strict, "Windows AppContainer sandbox helper")?;
-        Ok(direct_shell(script, &cwd_dir, true))
+        Ok((direct_shell(script, &cwd_dir, true), None))
     }
 
     #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
     {
         ensure_sandbox_fallback_allowed(strict, "a supported OS sandbox backend on this platform")?;
-        Ok(direct_shell(script, &canon_cwd, true))
+        Ok((direct_shell(script, &canon_cwd, true), None))
     }
 }
 
@@ -680,11 +722,15 @@ pub fn generate_macos_sbpl(
          (deny default)\n\
          (allow process-exec)\n\
          (allow process-fork)\n\
-         (allow process-info*)\n\
+         (allow process-info* (target same-sandbox))\n\
          (allow sysctl-read)\n\
-         (allow mach-lookup)\n\
-         (allow mach-register)\n\
-         (allow ipc-posix*)\n\
+         (allow mach-lookup\n\
+           (global-name \"com.apple.system.logger\")\n\
+           (global-name \"com.apple.system.opendirectoryd.libinfo\")\n\
+           (global-name \"com.apple.bsd.dirhelper\")\n\
+           (global-name \"com.apple.diagnosticd\")\n\
+           (global-name \"com.apple.cfprefsd.daemon\")\n\
+           (global-name \"com.apple.cfprefsd.agent\"))\n\
          (allow signal (target self))\n\
          (allow file-ioctl)\n\
          (deny network*)\n\
@@ -988,22 +1034,31 @@ fn macos_scratch_dir(canon_ws: &Path, home_dir: Option<&Path>) -> Option<PathBuf
         .and_then(|tmp| validated_extra_temp(&tmp, canon_ws, home_dir))
         .filter(|resolved| !resolved.starts_with(canon_ws))
         .unwrap_or_else(|| PathBuf::from("/private/tmp"));
-    let dir = base.join(format!("octos-sandbox-{}", std::process::id()));
-    if canonicalize_lexical(&dir).starts_with(canon_ws) {
-        return None;
+    for _ in 0..8 {
+        let dir = base.join(unique_scratch_dirname(std::process::id()));
+        if canonicalize_lexical(&dir).starts_with(canon_ws) {
+            return None;
+        }
+        let mut builder = std::fs::DirBuilder::new();
+        builder.mode(0o700);
+        match builder.create(&dir) {
+            Ok(()) => {
+                let meta = std::fs::symlink_metadata(&dir).ok()?;
+                if meta.file_type().is_symlink() || !meta.is_dir() {
+                    return None;
+                }
+                let canon = dir.canonicalize().ok()?;
+                if canon.starts_with(canon_ws) {
+                    let _ = std::fs::remove_dir_all(&dir);
+                    return None;
+                }
+                return validated_extra_temp(&canon, canon_ws, home_dir);
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(_) => return None,
+        }
     }
-    let mut builder = std::fs::DirBuilder::new();
-    builder.recursive(true).mode(0o700);
-    builder.create(&dir).ok()?;
-    let meta = std::fs::symlink_metadata(&dir).ok()?;
-    if meta.file_type().is_symlink() || !meta.is_dir() {
-        return None;
-    }
-    let canon = dir.canonicalize().ok()?;
-    if canon.starts_with(canon_ws) {
-        return None;
-    }
-    validated_extra_temp(&canon, canon_ws, home_dir)
+    None
 }
 
 #[cfg(target_os = "windows")]
@@ -1100,8 +1155,8 @@ fn validate_linux_scratch_path(
     }
 }
 
-/// Choose a dedicated Linux scratch directory candidate outside `workspace` and `$HOME`,
-/// handling `/tmp` and `/var/tmp` symlink overlap in canonical space.
+/// Choose a dedicated per-invocation Linux scratch directory candidate outside `workspace`
+/// and `$HOME`, handling `/tmp` and `/var/tmp` symlink overlap in canonical space.
 #[cfg(any(target_os = "linux", test))]
 fn plan_linux_scratch_candidate(
     workspace: &Path,
@@ -1109,7 +1164,7 @@ fn plan_linux_scratch_candidate(
     home_dir: Option<&Path>,
     pid: u32,
 ) -> Option<PathBuf> {
-    let unique = format!("octos-sandbox-{pid}");
+    let unique = unique_scratch_dirname(pid);
     let mut bases: Vec<PathBuf> = Vec::with_capacity(LINUX_SCRATCH_ROOTS.len() + 1);
     if let Some(tmp) = env_tmpdir
         && tmp.is_absolute()
@@ -1155,17 +1210,29 @@ fn linux_scratch_dir(canon_ws: &Path, home_dir: Option<&Path>) -> Option<PathBuf
     use std::os::unix::fs::DirBuilderExt;
 
     let env_tmp = std::env::var_os("TMPDIR").map(PathBuf::from);
-    let candidate =
-        plan_linux_scratch_candidate(canon_ws, env_tmp.as_deref(), home_dir, std::process::id())?;
-    let mut builder = std::fs::DirBuilder::new();
-    builder.recursive(true).mode(0o700);
-    builder.create(&candidate).ok()?;
-    let meta = std::fs::symlink_metadata(&candidate).ok()?;
-    if meta.file_type().is_symlink() || !meta.is_dir() {
-        return None;
+    for _ in 0..8 {
+        let candidate = plan_linux_scratch_candidate(
+            canon_ws,
+            env_tmp.as_deref(),
+            home_dir,
+            std::process::id(),
+        )?;
+        let mut builder = std::fs::DirBuilder::new();
+        builder.mode(0o700);
+        match builder.create(&candidate) {
+            Ok(()) => {
+                let meta = std::fs::symlink_metadata(&candidate).ok()?;
+                if meta.file_type().is_symlink() || !meta.is_dir() {
+                    return None;
+                }
+                let canon = candidate.canonicalize().ok()?;
+                return validate_linux_scratch_path(&canon, canon_ws, home_dir);
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(_) => return None,
+        }
     }
-    let canon = candidate.canonicalize().ok()?;
-    validate_linux_scratch_path(&canon, canon_ws, home_dir)
+    None
 }
 
 #[cfg(target_os = "linux")]
@@ -1279,13 +1346,13 @@ fn exec_linux_landlock(req: &HelperExecRequest) -> Result<()> {
 fn apply_linux_landlock(workspace: &Path, scratch: Option<&Path>) -> Result<()> {
     use landlock::{
         ABI, Access, AccessFs, CompatLevel, Compatible, PathBeneath, PathFd, Ruleset, RulesetAttr,
-        RulesetCreatedAttr, RulesetStatus, path_beneath_rules,
+        RulesetCreatedAttr, RulesetStatus, Scope, path_beneath_rules,
     };
 
     let home = std::env::var_os("HOME").map(PathBuf::from);
     let plan = plan_landlock_paths(workspace, scratch, home.as_deref());
 
-    let abi = ABI::V5;
+    let abi = ABI::V6;
     let ro_exec_access = AccessFs::from_read(abi);
     let rw_exec_access = AccessFs::from_all(abi);
     let rw_device_access = rw_exec_access & !AccessFs::Execute;
@@ -1293,6 +1360,7 @@ fn apply_linux_landlock(workspace: &Path, scratch: Option<&Path>) -> Result<()> 
     let mut created = Ruleset::default()
         .set_compatibility(CompatLevel::BestEffort)
         .handle_access(AccessFs::from_all(abi))?
+        .scope(Scope::AbstractUnixSocket | Scope::Signal)?
         .create()?
         .add_rules(path_beneath_rules(
             plan.ro_paths.iter().map(PathBuf::as_path),
@@ -1551,14 +1619,22 @@ fn validate_windows_scratch_path(
 #[cfg(target_os = "windows")]
 fn windows_scratch_dir(ws_dir: &Path) -> Option<PathBuf> {
     let base = std::env::temp_dir();
-    let dir = base.join(format!("octos-sandbox-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).ok()?;
-    let meta = std::fs::symlink_metadata(&dir).ok()?;
-    if meta.file_type().is_symlink() || !meta.is_dir() {
-        return None;
+    for _ in 0..8 {
+        let dir = base.join(unique_scratch_dirname(std::process::id()));
+        match std::fs::create_dir(&dir) {
+            Ok(()) => {
+                let meta = std::fs::symlink_metadata(&dir).ok()?;
+                if meta.file_type().is_symlink() || !meta.is_dir() {
+                    return None;
+                }
+                let canon = strip_windows_verbatim_prefix(&dir.canonicalize().ok()?);
+                return validate_windows_scratch_path(&canon, ws_dir, &base);
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(_) => return None,
+        }
     }
-    let canon = strip_windows_verbatim_prefix(&dir.canonicalize().ok()?);
-    validate_windows_scratch_path(&canon, ws_dir, &base)
+    None
 }
 
 #[cfg(target_os = "windows")]
@@ -1773,6 +1849,11 @@ mod tests {
         assert!(!sbpl.contains("(allow default)"));
         assert!(sbpl.contains("(deny network*)"));
         assert!(sbpl.contains("(allow signal (target self))"));
+        assert!(!sbpl.contains("(allow mach-register)"));
+        assert!(!sbpl.contains("(allow ipc-posix*)"));
+        assert!(!sbpl.contains("(allow mach-lookup)\n"));
+        assert!(sbpl.contains("(global-name \"com.apple.system.logger\")"));
+        assert!(!sbpl.contains("pasteboard"));
         assert!(!sbpl.contains("(subpath \"/tmp\")"));
         assert!(!sbpl.contains("(subpath \"/private/tmp\")"));
         assert!(!sbpl.contains("(subpath \"/var/folders\")"));
@@ -2152,7 +2233,7 @@ mod tests {
         assert!(plan.ro_paths.contains(&PathBuf::from("/usr")));
         assert!(plan.ro_paths.contains(&PathBuf::from("/bin")));
         assert!(plan.ro_paths.contains(&PathBuf::from("/etc")));
-        assert!(plan.ro_paths.contains(&PathBuf::from("/proc")));
+        assert!(!plan.ro_paths.contains(&PathBuf::from("/proc")));
         assert!(plan.ro_paths.contains(&PathBuf::from("/dev")));
         assert!(plan.ro_paths.contains(&PathBuf::from("/opt")));
         assert!(plan.ro_paths.contains(&PathBuf::from("/nix")));
@@ -2201,12 +2282,21 @@ mod tests {
             );
         }
 
-        // TMPDIR inside $HOME is ignored in favor of /tmp/octos-sandbox-<pid>.
-        let chosen =
+        // TMPDIR inside $HOME is ignored in favor of a randomized per-invocation scratch dir under /tmp.
+        let chosen_a =
             plan_linux_scratch_candidate(ws, Some(Path::new("/home/dev/tmp")), Some(home), 77)
                 .unwrap();
-        assert!(!chosen.starts_with(home));
-        assert!(chosen.ends_with("octos-sandbox-77"));
+        let chosen_b =
+            plan_linux_scratch_candidate(ws, Some(Path::new("/home/dev/tmp")), Some(home), 77)
+                .unwrap();
+        assert!(!chosen_a.starts_with(home));
+        assert!(
+            chosen_a
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with("octos-sb-77-"))
+        );
+        assert_ne!(chosen_a, chosen_b);
 
         // When workspace IS /tmp, candidate under /tmp is rejected because it overlaps workspace.
         let ws_is_tmp = Path::new("/tmp");

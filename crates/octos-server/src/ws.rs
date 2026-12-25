@@ -10,15 +10,17 @@ use axum::http::header::SEC_WEBSOCKET_PROTOCOL;
 use axum::response::{IntoResponse, Response};
 use futures::{SinkExt, StreamExt};
 use octos_ui_protocol::{
-    AppUiFrame, RpcError, RpcErrorResponse, RpcNotification, RpcResponse, events, methods,
-    parse_text_frame, to_compact_json,
+    AppUiFrame, MAX_TEXT_FRAME_BYTES, RpcError, RpcErrorResponse, RpcNotification, RpcResponse,
+    events, methods, parse_text_frame, to_compact_json,
 };
 use serde_json::json;
-use tokio::sync::{RwLock, broadcast, mpsc};
+use tokio::sync::{RwLock, Semaphore, broadcast, mpsc};
 
 use crate::AppState;
 use crate::auth::{AuthIdentity, require_allowed_origin_if_present};
 use crate::hub::SessionHub;
+
+const MAX_INFLIGHT_WS_RPCS: usize = 32;
 
 /// `GET /api/ui-protocol/ws` — upgrade to bidirectional JSON-RPC 2.0 channel.
 pub async fn ws_upgrade(
@@ -36,6 +38,9 @@ pub async fn ws_upgrade(
         .and_then(|v| v.to_str().ok())
         .is_some_and(|raw| raw.split(',').any(|p| p.trim() == "octos.bearer"));
 
+    let ws = ws
+        .max_message_size(MAX_TEXT_FRAME_BYTES)
+        .max_frame_size(MAX_TEXT_FRAME_BYTES);
     let ws = if wants_bearer_proto {
         ws.protocols(["octos.bearer"])
     } else {
@@ -231,6 +236,7 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>, identity: AuthId
     });
 
     // Reader loop: handle incoming JSON-RPC 2.0 requests (exit cleanly on server shutdown).
+    let inflight_sem = Arc::new(Semaphore::new(MAX_INFLIGHT_WS_RPCS));
     let mut shutdown_rx = state.shutdown_tx.as_ref().map(|tx| tx.subscribe());
     loop {
         let next_msg = if let Some(ref mut rx) = shutdown_rx {
@@ -284,8 +290,19 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>, identity: AuthId
         let id_cl = identity.clone();
         let out_cl = out_tx.clone();
         let subs_cl = subscribed_sessions.clone();
+        let Ok(permit) = inflight_sem.clone().try_acquire_owned() else {
+            let err = RpcError::new(
+                octos_ui_protocol::rpc_error_codes::UNAVAILABLE,
+                "too many concurrent in-flight WebSocket RPC requests",
+            );
+            if let Ok(raw) = to_compact_json(&RpcErrorResponse::new(Some(req_id), err)) {
+                let _ = out_tx.send(raw).await;
+            }
+            continue;
+        };
 
         tokio::spawn(async move {
+            let _permit = permit;
             let fresh_identity = match revalidate_ws_identity(&state_cl, &id_cl) {
                 Ok(id) => id,
                 Err(err) => {

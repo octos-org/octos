@@ -916,9 +916,15 @@ fn install_bundle_from_dir(
 }
 
 fn install_skill_dir(data_dir: &Path, src_dir: &Path, name: &str) -> eyre::Result<SkillSummary> {
+    let canon_src = std::fs::canonicalize(src_dir)?;
     let skill_md = src_dir.join("SKILL.md");
-    if !skill_md.is_file() {
-        eyre::bail!("no SKILL.md found at {}", skill_md.display());
+    let skill_meta = std::fs::symlink_metadata(&skill_md)
+        .map_err(|_| eyre::eyre!("no SKILL.md found at {}", skill_md.display()))?;
+    if skill_meta.file_type().is_symlink() || !skill_meta.is_file() {
+        eyre::bail!(
+            "refusing to install symlinked or non-regular SKILL.md at {}",
+            skill_md.display()
+        );
     }
     let content = std::fs::read_to_string(&skill_md)?;
     let summary =
@@ -928,46 +934,86 @@ fn install_skill_dir(data_dir: &Path, src_dir: &Path, name: &str) -> eyre::Resul
     let mut bytes = content.len() as u64;
     for sub in SKILL_COMPANION_DIRS {
         let src_sub = src_dir.join(sub);
-        if src_sub.is_dir() {
-            let dest_sub = dest_dir.join(sub);
-            if dest_sub.exists() {
-                std::fs::remove_dir_all(&dest_sub)?;
-            }
-            copy_skill_subtree(&src_sub, &dest_sub, &mut files, &mut bytes)?;
+        let Ok(sub_meta) = std::fs::symlink_metadata(&src_sub) else {
+            continue;
+        };
+        if sub_meta.file_type().is_symlink() || !sub_meta.is_dir() {
+            continue;
         }
+        let dest_sub = dest_dir.join(sub);
+        if dest_sub.exists() {
+            std::fs::remove_dir_all(&dest_sub)?;
+        }
+        copy_skill_subtree(&canon_src, &src_sub, &dest_sub, &mut files, &mut bytes)?;
     }
     Ok(summary)
 }
 
 fn copy_skill_subtree(
+    canon_root: &Path,
     src: &Path,
     dst: &Path,
     files: &mut usize,
     bytes: &mut u64,
 ) -> eyre::Result<()> {
+    let src_meta = std::fs::symlink_metadata(src)?;
+    if src_meta.file_type().is_symlink() || !src_meta.is_dir() {
+        return Ok(());
+    }
+    let canon_src = std::fs::canonicalize(src)?;
+    if !canon_src.starts_with(canon_root) {
+        eyre::bail!("refusing to copy skill directory outside source root");
+    }
     std::fs::create_dir_all(dst)?;
     for entry in std::fs::read_dir(src)? {
         let entry = entry?;
-        let meta = entry.metadata()?;
+        let path = entry.path();
+        // Use symlink_metadata (not entry.metadata(), which follows symlinks!) so symlinks
+        // inside downloaded skill repositories are never dereferenced or copied.
+        let meta = std::fs::symlink_metadata(&path)?;
         if meta.file_type().is_symlink() {
             continue;
         }
         let target = dst.join(entry.file_name());
         if meta.is_dir() {
-            copy_skill_subtree(&entry.path(), &target, files, bytes)?;
+            copy_skill_subtree(canon_root, &path, &target, files, bytes)?;
         } else if meta.is_file() {
+            let canon_file = std::fs::canonicalize(&path)?;
+            if !canon_file.starts_with(canon_root) {
+                continue;
+            }
             *files += 1;
             *bytes += meta.len();
             if *files > MAX_SKILL_TREE_FILES || *bytes > MAX_SKILL_TREE_BYTES {
                 eyre::bail!("skill directory exceeds file/size safety limit");
             }
-            std::fs::copy(entry.path(), target)?;
+            std::fs::copy(&path, target)?;
         }
     }
     Ok(())
 }
 
+fn validate_git_clone_source_and_rev(source: &str, rev: Option<&str>) -> eyre::Result<()> {
+    let trimmed = source.trim();
+    if trimmed.is_empty() || trimmed.starts_with('-') {
+        eyre::bail!("invalid git skill source `{source}`");
+    }
+    if let Some(r) = rev
+        && (r.trim().is_empty()
+            || r.starts_with('-')
+            || r.chars().any(|c| c.is_control() || c.is_ascii_whitespace()))
+    {
+        eyre::bail!("invalid git skill rev `{r}`");
+    }
+    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        let _ = validate_http_url_static(trimmed, allow_private_urls(false))
+            .map_err(|msg| eyre::eyre!("{msg}"))?;
+    }
+    Ok(())
+}
+
 async fn clone_skill_repo(source: &str, rev: Option<&str>, tmp_dir: &Path) -> eyre::Result<()> {
+    validate_git_clone_source_and_rev(source, rev)?;
     if let Some(rev) = rev {
         std::fs::create_dir_all(tmp_dir)?;
         let init = Command::new("git")
@@ -979,7 +1025,19 @@ async fn clone_skill_repo(source: &str, rev: Option<&str>, tmp_dir: &Path) -> ey
             eyre::bail!("git init failed for `{source}`");
         }
         let fetch = Command::new("git")
-            .args(["fetch", "-q", "--depth", "1", source, rev])
+            .args([
+                "-c",
+                "protocol.ext.allow=never",
+                "-c",
+                "core.symlinks=false",
+                "fetch",
+                "-q",
+                "--depth",
+                "1",
+                "--",
+                source,
+                rev,
+            ])
             .current_dir(tmp_dir)
             .output()
             .await?;
@@ -990,7 +1048,14 @@ async fn clone_skill_repo(source: &str, rev: Option<&str>, tmp_dir: &Path) -> ey
             );
         }
         let checkout = Command::new("git")
-            .args(["checkout", "-q", "--detach", "FETCH_HEAD"])
+            .args([
+                "-c",
+                "core.symlinks=false",
+                "checkout",
+                "-q",
+                "--detach",
+                "FETCH_HEAD",
+            ])
             .current_dir(tmp_dir)
             .output()
             .await?;
@@ -1000,7 +1065,17 @@ async fn clone_skill_repo(source: &str, rev: Option<&str>, tmp_dir: &Path) -> ey
         return Ok(());
     }
     let out = Command::new("git")
-        .args(["clone", "--depth", "1", source])
+        .args([
+            "-c",
+            "protocol.ext.allow=never",
+            "-c",
+            "core.symlinks=false",
+            "clone",
+            "--depth",
+            "1",
+            "--",
+            source,
+        ])
         .arg(tmp_dir)
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::piped())
@@ -1049,12 +1124,16 @@ async fn fetch_skill_markdown(source: &str) -> eyre::Result<String> {
         return Ok(std::fs::read_to_string(&file)?);
     }
 
-    let http = reqwest::Client::builder()
-        .timeout(Duration::from_secs(20))
-        .build()?;
+    let allow_private = allow_private_urls(false);
+    validate_git_clone_source_and_rev(source, None)?;
 
-    // Fast path 1: direct markdown URL.
-    if source.ends_with(".md") || source.contains("raw.githubusercontent.com") {
+    // Fast path 1: direct markdown URL (SSRF-validated + DNS-pinned, redirects disabled).
+    if (source.starts_with("http://") || source.starts_with("https://"))
+        && (source.ends_with(".md") || source.contains("raw.githubusercontent.com"))
+    {
+        let http = build_safe_http_client(source, allow_private, Duration::from_secs(20))
+            .await
+            .map_err(|msg| eyre::eyre!("{msg}"))?;
         let resp = http.get(source).send().await?;
         if resp.status().is_success() {
             return Ok(resp.text().await?);
@@ -1067,7 +1146,9 @@ async fn fetch_skill_markdown(source: &str) -> eyre::Result<String> {
         for branch in ["main", "master"] {
             let raw_url =
                 format!("https://raw.githubusercontent.com/{owner}/{repo}/{branch}/SKILL.md");
-            if let Ok(resp) = http.get(&raw_url).send().await
+            if let Ok(http) =
+                build_safe_http_client(&raw_url, allow_private, Duration::from_secs(20)).await
+                && let Ok(resp) = http.get(&raw_url).send().await
                 && resp.status().is_success()
                 && let Ok(text) = resp.text().await
                 && !text.trim().is_empty()
@@ -1080,32 +1161,19 @@ async fn fetch_skill_markdown(source: &str) -> eyre::Result<String> {
     // Fallback: shallow git clone into a temporary directory and read SKILL.md.
     let tmp_dir =
         std::env::temp_dir().join(format!("octos-skill-{}", uuid::Uuid::now_v7().simple()));
-    let status = Command::new("git")
-        .args(["clone", "--depth", "1", source])
-        .arg(&tmp_dir)
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::piped())
-        .output()
-        .await;
-    let result = match status {
-        Ok(out) if out.status.success() => {
+    let result = match clone_skill_repo(source, None, &tmp_dir).await {
+        Ok(()) => {
             let candidate = tmp_dir.join("SKILL.md");
-            if candidate.is_file() {
-                std::fs::read_to_string(&candidate).map_err(eyre::Report::from)
-            } else {
-                Err(eyre::eyre!(
-                    "repository `{source}` does not contain SKILL.md"
-                ))
+            match std::fs::symlink_metadata(&candidate) {
+                Ok(meta) if !meta.file_type().is_symlink() && meta.is_file() => {
+                    std::fs::read_to_string(&candidate).map_err(eyre::Report::from)
+                }
+                _ => Err(eyre::eyre!(
+                    "repository `{source}` does not contain a regular SKILL.md"
+                )),
             }
         }
-        Ok(out) => {
-            let err = String::from_utf8_lossy(&out.stderr);
-            Err(eyre::eyre!(
-                "git clone failed for `{source}`: {}",
-                err.trim()
-            ))
-        }
-        Err(e) => Err(eyre::eyre!("failed to invoke git: {e}")),
+        Err(err) => Err(err),
     };
     let _ = std::fs::remove_dir_all(&tmp_dir);
     result
@@ -1226,5 +1294,50 @@ mod tests {
                 bad.display()
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn install_skill_bundle_skips_symlinks_and_blocks_ssrf_and_option_injection() {
+        use std::os::unix::fs::symlink;
+
+        let outside = tempfile::tempdir().unwrap();
+        let secret = outside.path().join("secret.txt");
+        std::fs::write(&secret, "HOST_SECRET_EXFIL").unwrap();
+
+        let src = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        std::fs::write(src.path().join("SKILL.md"), "# Safe Skill\nBody").unwrap();
+        let refs = src.path().join("references");
+        std::fs::create_dir_all(&refs).unwrap();
+        std::fs::write(refs.join("ok.md"), "ok").unwrap();
+        symlink(&secret, refs.join("evil.md")).unwrap();
+        symlink(outside.path(), src.path().join("scripts")).unwrap();
+
+        let installed =
+            install_skill_bundle(data.path(), src.path().to_str().unwrap(), None, "safe")
+                .await
+                .unwrap();
+        assert_eq!(installed.len(), 1);
+        assert!(data.path().join("skills/safe/references/ok.md").is_file());
+        assert!(
+            !data.path().join("skills/safe/references/evil.md").exists(),
+            "symlinked companion file must never be copied into skills dir"
+        );
+        assert!(
+            !data.path().join("skills/safe/scripts").exists(),
+            "symlinked companion dir must never be copied into skills dir"
+        );
+
+        assert!(
+            fetch_skill_markdown("http://169.254.169.254/latest/meta-data/SKILL.md")
+                .await
+                .is_err()
+        );
+        assert!(validate_git_clone_source_and_rev("--upload-pack=touch /tmp/pwn", None).is_err());
+        assert!(
+            validate_git_clone_source_and_rev("https://github.com/a/b", Some("--upload-pack=id"))
+                .is_err()
+        );
     }
 }

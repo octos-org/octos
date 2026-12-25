@@ -142,6 +142,27 @@ fn linux_landlock_helper_confines_filesystem_env_and_network() {
     assert!(!read_secret.status.success());
     assert!(!String::from_utf8_lossy(&read_secret.stdout).contains("top-secret-key"));
 
+    // 3b. Reading /proc/$PPID/environ (or /proc/self/environ) is denied by Landlock (/proc omitted).
+    let read_proc_env = Command::new(bin)
+        .env("HOME", fake_home.path())
+        .args([
+            SANDBOX_HELPER_ARG,
+            "--workspace",
+            ws.path().to_str().unwrap(),
+            "--cwd",
+            ws.path().to_str().unwrap(),
+            "--scratch",
+            scratch.path().to_str().unwrap(),
+            "--",
+            &format!("cat /proc/{}/environ", std::process::id()),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !read_proc_env.status.success(),
+        "Landlock must block reading parent /proc/<pid>/environ"
+    );
+
     // 4. Rejects cwd outside workspace before exec.
     let bad_cwd = Command::new(bin)
         .args([

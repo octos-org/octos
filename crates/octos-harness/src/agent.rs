@@ -416,7 +416,9 @@ impl Agent {
         } = session;
         let vision = &*vision;
         let active_mcp = mcp_override.unwrap_or(&self.mcp);
-        let active_tools = tools_override.or(self.config.tools.as_deref());
+        let intersected_tools =
+            intersect_tool_allowlist(self.config.tools.as_deref(), tools_override);
+        let active_tools = intersected_tools.as_deref();
         let system = if instructions.is_empty() {
             self.config.system_prompt.clone()
         } else {
@@ -556,6 +558,25 @@ impl Agent {
             context: context.as_ref().map(|context| context.id.clone()),
         };
         kernel.run_blocks(history, blocks, cancel, budget).await
+    }
+}
+
+/// Intersect an optional per-worker tool allowlist override with the parent agent's
+/// configured tool allowlist so overrides can only narrow (never widen) capabilities.
+pub(crate) fn intersect_tool_allowlist(
+    parent: Option<&[String]>,
+    override_tools: Option<&[String]>,
+) -> Option<Vec<String>> {
+    match (parent, override_tools) {
+        (None, None) => None,
+        (Some(p), None) => Some(p.to_vec()),
+        (None, Some(o)) => Some(o.to_vec()),
+        (Some(p), Some(o)) => Some(
+            o.iter()
+                .filter(|tool| p.iter().any(|allowed| allowed == *tool))
+                .cloned()
+                .collect(),
+        ),
     }
 }
 
@@ -2801,6 +2822,27 @@ mod tests {
         assert!(
             provider.0.dropped.lock().unwrap().is_empty(),
             "detach_context must not drop the server context on Session drop"
+        );
+    }
+
+    #[test]
+    fn intersect_tool_allowlist_only_narrows_parent_capabilities() {
+        let ro = vec!["read_file".to_string(), "search".to_string()];
+        let hostile = vec!["read_file".to_string(), "exec_command".to_string()];
+
+        assert_eq!(intersect_tool_allowlist(None, None), None);
+        assert_eq!(intersect_tool_allowlist(Some(&ro), None), Some(ro.clone()));
+        assert_eq!(
+            intersect_tool_allowlist(None, Some(&hostile)),
+            Some(hostile.clone())
+        );
+        assert_eq!(
+            intersect_tool_allowlist(Some(&ro), Some(&hostile)),
+            Some(vec!["read_file".to_string()])
+        );
+        assert_eq!(
+            intersect_tool_allowlist(Some(&ro), Some(&[])),
+            Some(Vec::new())
         );
     }
 }
