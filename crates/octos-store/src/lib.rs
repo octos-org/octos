@@ -494,7 +494,13 @@ mod tests {
         assert_eq!(jsonl.lines().count(), 2);
 
         let forked = store
-            .fork_session(&sess.session_id, &alice.id, Some(1), Some("Fork"))
+            .fork_session(
+                &sess.session_id,
+                &alice.id,
+                &alice.id,
+                Some(1),
+                Some("Fork"),
+            )
             .unwrap();
         assert_eq!(
             store

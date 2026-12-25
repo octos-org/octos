@@ -4,10 +4,6 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
-[[bin]]
-name = "octos-chat"
-path = "src/main.rs"
-
 [dependencies]
 octos-llm.workspace = true
 octos-kernel.workspace = true
@@ -15,7 +11,6 @@ eyre.workspace = true
 async-trait.workspace = true
 base64.workspace = true
 cap-primitives = "4.0.3"
-clap.workspace = true
 futures.workspace = true
 http = "1"
 ignore.workspace = true

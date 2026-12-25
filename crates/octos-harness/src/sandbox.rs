@@ -474,8 +474,9 @@ fn run_helper_request(request: HelperRequest) -> i32 {
     }
 }
 
-/// Build a `tokio::process::Command` for `script` under `root`/`cwd`.
-pub fn build_command(script: &str, root: &Path, cwd: &Path, sandbox: bool) -> Result<Command> {
+/// Build a `tokio::process::Command` for `script` under `root`/`cwd` (test helper).
+#[cfg(test)]
+fn build_command(script: &str, root: &Path, cwd: &Path, sandbox: bool) -> Result<Command> {
     let (cmd, _scratch) = build_command_inner(script, root, cwd, sandbox)?;
     Ok(cmd)
 }
@@ -1253,7 +1254,7 @@ fn probe_bwrap_usable() -> bool {
 /// self-reexec and the running Linux kernel enforces both.
 ///
 /// Note: during `cargo test`, `current_exe()` is the Rust test runner binary rather
-/// than `octos` / `octos-chat`, so it does not dispatch `SANDBOX_HELPER_ARG` and
+/// than `octos`, so it does not dispatch `SANDBOX_HELPER_ARG` and
 /// this probe returns `false` cleanly (letting unit tests fall back without error).
 #[cfg(target_os = "linux")]
 fn probe_landlock_usable() -> bool {

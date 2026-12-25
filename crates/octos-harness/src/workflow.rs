@@ -25,7 +25,11 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
-use crate::{Agent, ApprovalSink, Hook, McpManager, Session, TurnEvent, tools};
+use crate::{
+    Agent, Hook, McpManager, Session,
+    agent::{ChildHook, parse_effort},
+    tools,
+};
 
 static RUN_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -91,20 +95,6 @@ pub(crate) struct WorkflowRunner<'a> {
     pub(crate) instructions: &'a str,
     pub(crate) host: &'a dyn Hook,
     pub(crate) budget: &'a Budget,
-}
-
-struct ChildHook<'a>(&'a dyn Hook);
-
-impl Hook for ChildHook<'_> {
-    fn event(&self, event: TurnEvent) {
-        if matches!(event, TurnEvent::ModelResponse { .. }) {
-            self.0.event(event);
-        }
-    }
-
-    fn approvals(&self) -> Option<&dyn ApprovalSink> {
-        self.0.approvals()
-    }
 }
 
 pub(crate) fn role_env(identity: &str) -> BTreeMap<String, String> {
@@ -546,7 +536,7 @@ impl WorkflowRunner<'_> {
             if job.effort.is_some() || job.max_output_tokens.is_some() || job.temperature.is_some()
             {
                 let mut m = self.agent.config.model.clone();
-                if let Some(eff) = job.effort.as_deref().and_then(parse_effort) {
+                if let Some(eff) = parse_effort(job.effort.as_deref()) {
                     m.effort = Some(eff);
                 }
                 if let Some(tok) = job.max_output_tokens.filter(|&n| n > 0) {
@@ -713,17 +703,6 @@ impl WorkflowRunner<'_> {
                 "error": msg
             }),
         }
-    }
-}
-
-fn parse_effort(raw: &str) -> Option<octos_llm::Effort> {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "off" | "none" => Some(octos_llm::Effort::Off),
-        "low" => Some(octos_llm::Effort::Low),
-        "medium" => Some(octos_llm::Effort::Medium),
-        "high" => Some(octos_llm::Effort::High),
-        "max" => Some(octos_llm::Effort::Max),
-        _ => None,
     }
 }
 

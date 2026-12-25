@@ -1,6 +1,5 @@
 use std::{
     collections::{BTreeMap, HashMap},
-    net::{IpAddr, Ipv4Addr},
     path::PathBuf,
     sync::Arc,
     time::Duration,
@@ -21,7 +20,7 @@ use rmcp::{
 use serde::Deserialize;
 use tokio::process::Command;
 
-use crate::{context, sandbox, tools, tools::Output};
+use crate::{context, net_guard, sandbox, tools, tools::Output};
 
 #[derive(Clone, Deserialize)]
 #[serde(tag = "transport", rename_all = "snake_case")]
@@ -428,12 +427,10 @@ fn build_http_custom_headers(
 }
 
 fn allow_local_mcp() -> bool {
-    let truthy = |key: &str| {
-        std::env::var(key)
+    net_guard::allow_private_urls(false)
+        || std::env::var("OCTOS_MCP_ALLOW_LOCAL")
             .ok()
             .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
-    };
-    truthy("OCTOS_MCP_ALLOW_LOCAL") || truthy("OCTOS_ALLOW_PRIVATE_URLS")
 }
 
 #[cfg(test)]
@@ -446,101 +443,9 @@ async fn build_pinned_http_client(
     url: &str,
     allow_local: bool,
 ) -> Result<(reqwest::Client, String)> {
-    if url
-        .chars()
-        .any(|c| c.is_control() || c.is_ascii_whitespace() || c == '\\')
-    {
-        bail!("MCP URL contains invalid characters");
-    }
-    let mut parsed = reqwest::Url::parse(url).map_err(|e| eyre!("invalid MCP URL `{url}`: {e}"))?;
-    if !matches!(parsed.scheme(), "http" | "https") {
-        bail!("MCP URL must use HTTP or HTTPS");
-    }
-    if parsed.port() == Some(0) {
-        bail!("MCP URL port must be non-zero");
-    }
-    let Some(host_str) = parsed.host_str().map(ToOwned::to_owned) else {
-        bail!("MCP URL is missing a host");
-    };
-    if host_str.is_empty() || host_str.contains('%') {
-        bail!("MCP URL has an invalid host");
-    }
-
-    let mut builder = reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(20))
-        .redirect(reqwest::redirect::Policy::none());
-
-    if allow_local {
-        let client = builder
-            .build()
-            .map_err(|e| eyre!("failed to build MCP HTTP client: {e}"))?;
-        return Ok((client, parsed.into()));
-    }
-
-    // Strip any trailing DNS root dot from BOTH the lookup name AND the URI passed to
-    // reqwest/rmcp so `resolve_to_addrs` keys ALWAYS match the exact authority reqwest dials.
-    let normalized = host_str.trim_end_matches('.').to_ascii_lowercase();
-    if normalized.is_empty() {
-        bail!("MCP URL is missing a host");
-    }
-    if normalized == "localhost"
-        || normalized.ends_with(".localhost")
-        || normalized.ends_with(".local")
-        || normalized.ends_with(".internal")
-        || normalized == "metadata"
-        || normalized == "metadata.google.internal"
-        || normalized == "metadata.goog"
-    {
-        bail!(
-            "MCP URL host {host_str} targets a local or metadata endpoint (set OCTOS_ALLOW_PRIVATE_URLS=1 to allow)"
-        );
-    }
-
-    let ip_candidate = normalized.trim_start_matches('[').trim_end_matches(']');
-    if let Ok(ip) = ip_candidate.parse::<IpAddr>() {
-        if is_blocked_ip(ip) {
-            bail!(
-                "MCP URL targets disallowed IP address {ip} (set OCTOS_ALLOW_PRIVATE_URLS=1 to allow)"
-            );
-        }
-        let client = builder
-            .build()
-            .map_err(|e| eyre!("failed to build MCP HTTP client: {e}"))?;
-        return Ok((client, parsed.into()));
-    }
-
-    if host_str != normalized {
-        parsed
-            .set_host(Some(&normalized))
-            .map_err(|e| eyre!("failed to canonicalize MCP host `{host_str}`: {e}"))?;
-    }
-
-    let port = parsed.port_or_known_default().unwrap_or(80);
-    let addrs: Vec<std::net::SocketAddr> = tokio::net::lookup_host((normalized.as_str(), port))
+    net_guard::build_pinned_http_client(url, allow_local, Duration::from_secs(20), None, None)
         .await
-        .map_err(|error| eyre!("failed to resolve MCP host {normalized}: {error}"))?
-        .collect();
-    let ips: Vec<IpAddr> = addrs.iter().map(std::net::SocketAddr::ip).collect();
-    validate_resolved_ips(&normalized, &ips)?;
-    builder = builder.resolve_to_addrs(&normalized, &addrs);
-    let client = builder
-        .build()
-        .map_err(|e| eyre!("failed to build MCP HTTP client: {e}"))?;
-    Ok((client, parsed.into()))
-}
-
-fn validate_resolved_ips(host: &str, ips: &[IpAddr]) -> Result<()> {
-    if ips.is_empty() {
-        bail!("MCP host {host} resolved to no addresses");
-    }
-    for &ip in ips {
-        if is_blocked_ip(ip) {
-            bail!(
-                "MCP URL host {host} resolves to disallowed address {ip} (set OCTOS_ALLOW_PRIVATE_URLS=1 to allow)"
-            );
-        }
-    }
-    Ok(())
+        .map_err(|msg| eyre!("{msg}"))
 }
 
 const MAX_TOOLS_PER_SERVER: usize = 128;
@@ -567,50 +472,6 @@ fn validate_tool_schema_size(name: &str, schema: &serde_json::Value) -> Result<(
         );
     }
     Ok(())
-}
-
-fn is_blocked_ip(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(v4) => {
-            let [a, b, ..] = v4.octets();
-            v4.is_loopback()
-                || v4.is_private()
-                || v4.is_link_local()
-                || v4.is_unspecified()
-                || v4.is_broadcast()
-                || v4.is_multicast()
-                || v4.is_documentation()
-                || a == 0 // 0.0.0.0/8 ("this network")
-                || (a == 100 && (b & 0b1100_0000) == 64) // 100.64.0.0/10 (CGNAT)
-                || (a == 198 && (b == 18 || b == 19)) // 198.18.0.0/15 benchmark
-                || a >= 240 // 240.0.0.0/4 reserved
-        }
-        IpAddr::V6(v6) => {
-            if v6.is_loopback() || v6.is_unspecified() || v6.is_multicast() {
-                return true;
-            }
-            if let Some(v4) = v6.to_ipv4_mapped() {
-                return is_blocked_ip(IpAddr::V4(v4));
-            }
-            if let Some(v4) = v6.to_ipv4() {
-                return is_blocked_ip(IpAddr::V4(v4));
-            }
-            let seg = v6.segments();
-            // NAT64 well-known prefix 64:ff9b::/96
-            if seg[0] == 0x0064 && seg[1] == 0xff9b && seg[2..6] == [0, 0, 0, 0] {
-                let embedded = Ipv4Addr::new(
-                    (seg[6] >> 8) as u8,
-                    seg[6] as u8,
-                    (seg[7] >> 8) as u8,
-                    seg[7] as u8,
-                );
-                return is_blocked_ip(IpAddr::V4(embedded));
-            }
-            (seg[0] & 0xfe00) == 0xfc00 // fc00::/7 (unique local)
-                || (seg[0] & 0xffc0) == 0xfe80 // fe80::/10 (link-local)
-                || (seg[0] & 0xffc0) == 0xfec0 // fec0::/10 (site-local)
-        }
-    }
 }
 
 #[cfg(test)]
@@ -714,6 +575,7 @@ impl McpManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::net::{IpAddr, Ipv4Addr};
 
     #[test]
     fn stdio_env_filter_strips_code_injection_vars_and_keeps_normal_vars() {
@@ -816,9 +678,9 @@ mod tests {
         assert!(err.to_string().contains("disallowed IP address"), "{err}");
 
         // DNS resolution check rejects empty results or any private/loopback IP in the result set.
-        assert!(validate_resolved_ips("empty.test", &[]).is_err());
+        assert!(net_guard::validate_resolved_ips("empty.test", &[]).is_err());
         assert!(
-            validate_resolved_ips(
+            net_guard::validate_resolved_ips(
                 "rebind.test",
                 &[
                     IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)),
@@ -828,7 +690,11 @@ mod tests {
             .is_err()
         );
         assert!(
-            validate_resolved_ips("public.test", &[IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1))]).is_ok()
+            net_guard::validate_resolved_ips(
+                "public.test",
+                &[IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1))]
+            )
+            .is_ok()
         );
     }
 

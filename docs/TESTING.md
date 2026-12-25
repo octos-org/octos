@@ -41,5 +41,5 @@ cargo +1.97.1 test -p octos-cli --locked
 
 ## Sandbox Integration Tests
 
-- `crates/octos-harness/tests/sandbox_helper.rs` and `crates/octos-cli/tests/sandbox_helper.rs` test single-binary self-reexec sandboxing (`__octos-sandbox-exec` for Linux Landlock+seccomp and Windows AppContainer).
-- In restricted containers where `bwrap` cannot create user namespaces and `cargo test --lib` runs the `libtest` binary rather than `octos`/`octos-chat`, unit tests verify fail-closed rejection while the integration tests verify real Landlock+seccomp confinement against the compiled `octos-chat` and `octos` binaries.
+- `crates/octos-cli/tests/sandbox_helper.rs` tests single-binary self-reexec sandboxing (`__octos-sandbox-exec` for Linux Landlock+seccomp and Windows AppContainer) against the compiled `octos` binary.
+- In restricted containers where `bwrap` cannot create user namespaces and `cargo test --lib` runs the `libtest` binary rather than `octos`, unit tests verify fail-closed rejection while the integration tests verify real Landlock+seccomp confinement against the compiled `octos` binary.

@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use clap::Subcommand;
 use eyre::{Result, WrapErr, bail, eyre};
-use octos_server::mcp::{install_skill, install_skill_bundle, list_local_skills, remove_skill};
+use octos_server::skills::{install_skill, install_skill_bundle, list_local_skills, remove_skill};
 use octos_store::Store;
 use octos_ui_protocol::McpTransport;
 use tokio::process::Command;

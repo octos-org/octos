@@ -1457,7 +1457,6 @@ dependencies = [
  "async-trait",
  "base64",
  "cap-primitives",
- "clap",
  "eyre",
  "futures",
  "globset",

@@ -26,7 +26,6 @@ COPY crates/octos-cli/Cargo.toml crates/octos-cli/Cargo.toml
 RUN mkdir -p crates/octos-llm/src && touch crates/octos-llm/src/lib.rs && \
     mkdir -p crates/octos-kernel/src && touch crates/octos-kernel/src/lib.rs && \
     mkdir -p crates/octos-harness/src && touch crates/octos-harness/src/lib.rs && \
-    printf 'fn main() {}\n' > crates/octos-harness/src/main.rs && \
     mkdir -p crates/octos-ui-protocol/src && touch crates/octos-ui-protocol/src/lib.rs && \
     mkdir -p crates/octos-store/src && touch crates/octos-store/src/lib.rs && \
     mkdir -p crates/octos-server/src && touch crates/octos-server/src/lib.rs && \

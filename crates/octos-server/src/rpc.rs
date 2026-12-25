@@ -44,9 +44,10 @@ use crate::goal::{
     handle_goal_update,
 };
 use crate::mcp::{
-    allow_private_urls, build_safe_http_client, install_skill, is_disallowed_ip, list_local_skills,
-    redact_connector_secrets, remove_skill, validate_http_url_static, validate_url_host_static,
+    allow_private_urls, build_safe_http_client, is_disallowed_ip, redact_connector_secrets,
+    validate_http_url_static, validate_url_host_static,
 };
+use crate::skills::{install_skill, list_local_skills, read_confined_skill_file, remove_skill};
 
 fn parse_params<T: DeserializeOwned>(params: Value) -> Result<T, RpcError> {
     serde_json::from_value(params).map_err(|e| RpcError::invalid_params(e.to_string()))
@@ -420,55 +421,18 @@ pub async fn dispatch(
         }
         methods::SESSION_FORK => {
             let p: SessionForkParams = parse_params(params)?;
-            let src = load_session_for_read(state, identity, &p.session_id)?;
-            let fork_title = p
-                .title
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(ToOwned::to_owned)
-                .unwrap_or_else(|| format!("{} (fork)", src.title));
+            let _ = load_session_for_read(state, identity, &p.session_id)?;
             let caller_profile_id = resolve_scoped_profile_id(identity, None)?;
-            let (forked, _) = state
-                .store
-                .open_or_create_session(
-                    None,
-                    &identity.user.id,
-                    caller_profile_id,
-                    &src.workspace_root,
-                    src.team_workspace_id.as_deref(),
-                    Some(&fork_title),
-                )
-                .map_err(map_store_err)?;
-            let msgs = state
-                .store
-                .list_messages_after(&p.session_id, 0)
-                .map_err(map_store_err)?;
-            for msg in msgs {
-                if let Some(max_seq) = p.up_to_seq
-                    && msg.seq > max_seq
-                {
-                    break;
-                }
-                state
-                    .store
-                    .append_message(
-                        &forked.session_id,
-                        msg.turn_id.as_deref(),
-                        &msg.role,
-                        &msg.content,
-                        msg.reasoning.as_deref(),
-                        &msg.tool_calls,
-                        &msg.media,
-                        msg.usage.as_ref(),
-                    )
-                    .map_err(map_store_err)?;
-            }
             let forked = state
                 .store
-                .get_session(&forked.session_id)
-                .map_err(map_store_err)?
-                .ok_or_else(|| RpcError::internal("forked session missing"))?;
+                .fork_session(
+                    &p.session_id,
+                    &identity.user.id,
+                    caller_profile_id,
+                    p.up_to_seq,
+                    p.title.as_deref(),
+                )
+                .map_err(map_store_err)?;
             let forked = attach_session_seat(state, identity, forked)?;
             Ok(json!({ "session": forked }))
         }
@@ -1114,7 +1078,7 @@ pub async fn dispatch(
                 read_roots.push(bundled);
             }
             let read_root_refs: Vec<&Path> = read_roots.iter().map(PathBuf::as_path).collect();
-            let content = crate::mcp::read_confined_skill_file(&read_root_refs, raw_path)
+            let content = read_confined_skill_file(&read_root_refs, raw_path)
                 .map_err(|e| RpcError::permission_denied(e.to_string()))?;
             Ok(json!({ "path": raw_path, "content": content }))
         }
@@ -2644,7 +2608,7 @@ mod tests {
         std::fs::create_dir_all(&ws).unwrap();
         let store = Arc::new(octos_store::Store::open(dir.path()).unwrap());
         let cfg = crate::ServerConfig::new("127.0.0.1:0".parse().unwrap(), solo_mode, ws);
-        let state = AppState::new(cfg, store, Arc::new(crate::DefaultTurnBackend::new()));
+        let state = AppState::new(cfg, store, Arc::new(crate::backend::StubTurnBackend::new()));
         let user = ensure_solo_user(&state, None, None).unwrap().user;
         let identity = AuthIdentity {
             user,
@@ -3400,7 +3364,7 @@ mod tests {
             std::fs::create_dir_all(&ws).unwrap();
             let store = Arc::new(octos_store::Store::open(dir.path()).unwrap());
             let cfg = crate::ServerConfig::new("127.0.0.1:0".parse().unwrap(), solo_mode, ws);
-            let state = AppState::new(cfg, store, Arc::new(crate::DefaultTurnBackend::new()));
+            let state = AppState::new(cfg, store, Arc::new(crate::backend::StubTurnBackend::new()));
             let user = ensure_solo_user(&state, None, None).unwrap().user;
             let identity = AuthIdentity {
                 user,

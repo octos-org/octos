@@ -13,9 +13,9 @@ Octos 3.0 consists of **7 crates** with a policy-free L1 kernel loop, L0/L1/L2 s
 
 | Crate | Role |
 |---|---|
-| `crates/octos-llm` | L0 streaming client for OpenAI, OpenAI-compatible, Anthropic, Gemini, and OASP with retry, failover, prompt caching (`cache_read_tokens`), and `effort` passthrough. |
+| `crates/octos-llm` | L0 streaming client for OpenAI, OpenAI Responses, Anthropic, Gemini, Vertex AI, and OASP with retry, failover, prompt caching (`cache_read_tokens`), and `effort` passthrough. |
 | `crates/octos-kernel` | L1 policy-free agent loop (`Agent::run`), `Tools` trait, `Hook` policy/telemetry interface, and `Budget`. |
-| `crates/octos-harness` | L2 harness policy hooks, context compaction, core coding tools (`exec_command`, `read_file`, `write_file`, `edit_file`, `apply_patch`, `search`, `subagent`, `workflow_run`), cross-platform sandbox (Linux `bwrap` / macOS Seatbelt), and MCP client (`stdio` + Streamable HTTP). |
+| `crates/octos-harness` | L2 harness policy hooks, context compaction, core coding tools (`exec_command`, `read_file`, `write_file`, `edit_file`, `apply_patch`, `search`, `subagent`, `workflow_run`), cross-platform sandbox (Linux `bwrap` / Landlock+seccomp, macOS Seatbelt, Windows AppContainer), and MCP client (`stdio` + Streamable HTTP). |
 | `crates/octos-ui-protocol` | Minimal Octos UI Protocol (OUP) JSON-RPC 2.0 wire types and frame codec. |
 | `crates/octos-store` | Unified SQLite + JSONL persistence for sessions, messages, users, one-time login links, team workspace grants, goals/cron, LLM routes, and MCP connectors. |
 | `crates/octos-server` | Thin Axum HTTP + `/api/ui-protocol/ws` server driving `octos-harness` via `HarnessTurnBackend`, supporting solo loopback mode and minimal multi-user / team workspaces. |
@@ -72,7 +72,7 @@ The server uses `OCTOS_ADMIN_TOKEN` for a static administrator token and `GET /h
 
 ## Official Extensions (Migrated Peripheral Features)
 
-Release bundles (`install.sh`, `install.ps1`, Homebrew, Docker) ship **`office`** (`octos-office` + `office`, `pptx`, and `designcraft-editorial` skills) pre-bundled and auto-registered out of the box; all other extensions install on demand via `octos ext install`:
+3.0 release bundles (`install.sh`, `install.ps1`, Docker, and Homebrew once `3.0.0` is tagged — `Formula/octos.rb` tracks the latest published stable release tag) ship **`office`** (`octos-office` + `office`, `pptx`, and `designcraft-editorial` skills) pre-bundled and auto-registered out of the box; all other extensions install on demand via `octos ext install`:
 
 | Extension | Replaces (2.x) | Standalone Repo | Install / Upgrade |
 |---|---|---|---|
