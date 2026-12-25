@@ -214,6 +214,12 @@ fn martllm_default_hints(model: &str) -> ModelHints {
     ModelHints::detect(model.rsplit('/').next().unwrap_or(model))
 }
 
+fn trustedrouter_default_hints(model: &str) -> ModelHints {
+    // Ids are `vendor/model` (`deepseek/deepseek-v4-flash`); detect from the
+    // upstream id, since ModelHints::detect matches at the string start.
+    ModelHints::detect(model.rsplit('/').next().unwrap_or(model))
+}
+
 fn zai_coding_default_hints(model: &str) -> ModelHints {
     // GLM Coding Plan rejects non-text content parts with code 1210.
     // Preserve the tool result's metadata and attachment path instead of
@@ -401,6 +407,21 @@ static ALL: &[ProviderEntry] = &[
         detect_patterns: &[],
         missing_key: "MARTLLM_API_KEY not set",
         default_hints: martllm_default_hints,
+    },
+    // TrustedRouter: OpenAI-compatible LLM router. Docs:
+    // <https://trustedrouter.com/docs>. Model ids are `vendor/model`, so hints
+    // come from the upstream id. `GET /v1/models` is the standard OpenAI list
+    // (no key needed) and carries context and output limits, so discovery
+    // reuses OPENAI_MODELS. Only chat completions are wired here.
+    openai_compat_entry! {
+        name: "trustedrouter",
+        aliases: &[],
+        api_key_env: "TRUSTEDROUTER_API_KEY",
+        key_env_aliases: &[],
+        default_base_url: "https://api.trustedrouter.com/v1",
+        detect_patterns: &[],
+        missing_key: "TRUSTEDROUTER_API_KEY not set",
+        default_hints: trustedrouter_default_hints,
     },
     openai_compat_entry! {
         name: "deepseek",

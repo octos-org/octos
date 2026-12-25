@@ -281,7 +281,7 @@ Full walkthrough (including a minimal Python client): `docs/OCTOS_WORK_SECRET_SE
 
 ## 3. Setting Up LLM Providers
 
-Octos supports 21 LLM provider families out of the box. Cloud providers require an API key set as an environment variable; local servers (see [3.6](#36-local-models-llamacpp-ollama-vllm-lm-studio)) need none.
+Octos supports 22 LLM provider families out of the box. Cloud providers require an API key set as an environment variable; local servers (see [3.6](#36-local-models-llamacpp-ollama-vllm-lm-studio)) need none.
 
 ### 3.1 Supported Providers
 
@@ -295,6 +295,7 @@ Octos supports 21 LLM provider families out of the box. Cloud providers require 
 | `nodecode` | `NODECODE_API_KEY` | nodecode-cyber-v1 | OpenAI-compatible (`https://api.nodecode.ai/v1`, [docs](https://nodecode.ai/docs/cyber)) | - |
 | `hopscotch` | `HOPSCOTCH_API_KEY` | z-ai/glm-5.3 | OpenAI-compatible (`https://api.hopscotchlabs.ai/v1`, [docs](https://docs.hopscotchlabs.ai/integrations/overview)) | - |
 | `martllm` | `MARTLLM_API_KEY` | z-ai/glm-5.3 | OpenAI-compatible (`https://api.martllm.com/v1`, [docs](https://martllm.com/docs)) | - |
+| `trustedrouter` | `TRUSTEDROUTER_API_KEY` | deepseek/deepseek-v4-flash | OpenAI-compatible (`https://api.trustedrouter.com/v1`, [docs](https://trustedrouter.com/docs)) | - |
 | `r9s` | `R9S_API_KEY` | claude-sonnet-4-6 | Anthropic / OpenAI auto-detected | `r9s.ai` |
 | `deepseek` | `DEEPSEEK_API_KEY` | deepseek-chat | OpenAI-compatible | — |
 | `groq` | `GROQ_API_KEY` | llama-3.3-70b-versatile | OpenAI-compatible | — |
@@ -417,6 +418,12 @@ Octos supports 21 LLM provider families out of the box. Cloud providers require 
 2. Set it: `export MARTLLM_API_KEY="your-key"`
 3. Default model: `z-ai/glm-5.3` (OpenAI-compatible at `https://api.martllm.com/v1`)
 4. Note: model names are `maker/model`, such as `z-ai/glm-5.3` or `anthropic/claude-sonnet-5.5`; `GET https://api.martllm.com/v1/models` lists them with no key. This entry covers chat only
+
+**TrustedRouter:**
+1. Create an API key on [TrustedRouter](https://trustedrouter.com/console/api-keys)
+2. Set it: `export TRUSTEDROUTER_API_KEY="your-key"`
+3. Default model: `deepseek/deepseek-v4-flash` (OpenAI-compatible at `https://api.trustedrouter.com/v1`)
+4. Note: model names are `vendor/model`, such as `anthropic/claude-sonnet-5.6` or `openai/gpt-6.2-sol`; any chat model listed by `GET https://api.trustedrouter.com/v1/models` (no key needed) works. This entry covers chat only
 
 ### 3.2 Configuration Methods
 
@@ -2093,6 +2100,7 @@ Bot: [uses translate tool with text="Hello world", target_lang="JA"]
 | `NODECODE_API_KEY` | Nodecode API key (`sk-nc-...`) |
 | `HOPSCOTCH_API_KEY` | Hopscotch API key |
 | `MARTLLM_API_KEY` | MartLLM API key |
+| `TRUSTEDROUTER_API_KEY` | TrustedRouter API key |
 | `DEEPSEEK_API_KEY` | DeepSeek API key |
 | `GROQ_API_KEY` | Groq API key |
 | `MOONSHOT_API_KEY` | Moonshot/Kimi API key |
