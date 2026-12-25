@@ -235,6 +235,8 @@ pub struct MessageRecord {
     pub tool_calls: Vec<ToolCallRecord>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub media: Vec<MediaAttachment>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub citations: Vec<crate::CitationRef>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage: Option<TurnUsage>,
     pub created_at: DateTime<Utc>,
@@ -251,6 +253,8 @@ pub struct SessionSummary {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seat: Option<TeamSeat>,
     pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub work_mode: Option<crate::WorkMode>,
     pub permission_profile: PermissionProfile,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
@@ -273,6 +277,8 @@ pub struct SessionOpenParams {
     pub team_workspace_id: Option<String>,
     #[serde(default)]
     pub title: Option<String>,
+    #[serde(default)]
+    pub work_mode: Option<crate::WorkMode>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -419,6 +425,10 @@ pub struct TurnStartParams {
     pub model: Option<String>,
     #[serde(default)]
     pub effort: Option<String>,
+    #[serde(default)]
+    pub grounding_mode: Option<crate::GroundingMode>,
+    #[serde(default)]
+    pub source_ids: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

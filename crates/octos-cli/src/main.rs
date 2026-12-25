@@ -728,6 +728,7 @@ async fn run_serve(data_dir: PathBuf, args: ServeArgs) -> Result<()> {
     let backend = Arc::new(
         HarnessTurnBackend::new()
             .with_data_dir(data_dir)
+            .with_store(store.clone())
             .with_allow_full_permission(solo)
             .with_allow_private_mcp_urls(octos_server::mcp::allow_private_urls(solo)),
     );

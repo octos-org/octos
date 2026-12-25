@@ -2,9 +2,11 @@
 //!
 //! Aligned with the `v3-slim` minimal API surface for `octos` <-> `octoscode-web`.
 
+pub mod notebook;
 pub mod rpc;
 pub mod types;
 
+pub use notebook::*;
 pub use rpc::*;
 pub use types::*;
 
@@ -43,6 +45,7 @@ pub mod features {
     pub const ONBOARDING_WORKSPACE_BROWSE_V1: &str = "onboarding.workspace_browse.v1";
     pub const MCP_CONNECTOR_MANAGE_V1: &str = "mcp.connector.manage.v1";
     pub const GOALS_V1: &str = "goals.v1";
+    pub const NOTEBOOK_V1: &str = "notebook.v1";
     pub const TEAM_WORKSPACES_V1: &str = "team.workspaces.v1";
     pub const TEAM_CONDITIONAL_WRITES_V1: &str = "team.conditional-writes.v1";
 
@@ -58,6 +61,7 @@ pub mod features {
         ONBOARDING_WORKSPACE_BROWSE_V1,
         MCP_CONNECTOR_MANAGE_V1,
         GOALS_V1,
+        NOTEBOOK_V1,
     ];
 }
 
@@ -131,6 +135,17 @@ pub mod methods {
     pub const GOAL_RUN_NOW: &str = "goal/run_now";
     pub const GOAL_DELETE: &str = "goal/delete";
 
+    // Notebook sources & notes (notebook.v1)
+    pub const NOTEBOOK_SOURCE_LIST: &str = "notebook/source/list";
+    pub const NOTEBOOK_SOURCE_ADD: &str = "notebook/source/add";
+    pub const NOTEBOOK_SOURCE_UPDATE: &str = "notebook/source/update";
+    pub const NOTEBOOK_SOURCE_REMOVE: &str = "notebook/source/remove";
+    pub const NOTEBOOK_SOURCE_SEARCH: &str = "notebook/source/search";
+    pub const NOTEBOOK_NOTE_LIST: &str = "notebook/note/list";
+    pub const NOTEBOOK_NOTE_UPSERT: &str = "notebook/note/upsert";
+    pub const NOTEBOOK_NOTE_DELETE: &str = "notebook/note/delete";
+    pub const NOTEBOOK_NOTE_PROMOTE_TO_SOURCE: &str = "notebook/note/promote_to_source";
+
     // Team workspaces
     pub const TEAM_OWNER_SET: &str = "team/owner/set";
     pub const TEAM_WORKSPACE_CREATE: &str = "team/workspace/create";
@@ -201,6 +216,15 @@ pub mod methods {
         GOAL_UPDATE,
         GOAL_RUN_NOW,
         GOAL_DELETE,
+        NOTEBOOK_SOURCE_LIST,
+        NOTEBOOK_SOURCE_ADD,
+        NOTEBOOK_SOURCE_UPDATE,
+        NOTEBOOK_SOURCE_REMOVE,
+        NOTEBOOK_SOURCE_SEARCH,
+        NOTEBOOK_NOTE_LIST,
+        NOTEBOOK_NOTE_UPSERT,
+        NOTEBOOK_NOTE_DELETE,
+        NOTEBOOK_NOTE_PROMOTE_TO_SOURCE,
     ];
 
     pub const TEAM_METHODS: &[&str] = &[
@@ -246,6 +270,8 @@ pub mod events {
     pub const PROTOCOL_REPLAY_LOSSY: &str = "protocol/replay_lossy";
     pub const TEAM_GRANT_REVOKED: &str = "team/grant/revoked";
     pub const GOAL_UPDATED: &str = "goal/updated";
+    pub const NOTEBOOK_SOURCE_UPDATED: &str = "notebook/source/updated";
+    pub const NOTEBOOK_NOTE_UPDATED: &str = "notebook/note/updated";
 
     pub const ALL_BASE_EVENTS: &[&str] = &[
         TURN_STARTED,
@@ -270,6 +296,8 @@ pub mod events {
         WARNING,
         PROTOCOL_REPLAY_LOSSY,
         GOAL_UPDATED,
+        NOTEBOOK_SOURCE_UPDATED,
+        NOTEBOOK_NOTE_UPDATED,
     ];
 
     pub const TEAM_EVENTS: &[&str] = &[TEAM_GRANT_REVOKED];

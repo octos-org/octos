@@ -10,6 +10,8 @@ pub mod auth;
 pub mod config;
 pub mod crypto;
 pub mod goal;
+pub mod notebook;
+pub mod notebook_notes;
 pub mod session;
 pub mod team;
 
@@ -29,6 +31,7 @@ pub use auth::AuthSessionRecord;
 pub use config::LlmRouteSecret;
 pub use crypto::MasterKey;
 pub use goal::{DEFAULT_GOAL_MAX_TURNS, GoalPatch, cron_is_due, validate_cron_expr};
+pub use notebook::{NewNotebookChunk, NewNotebookSource};
 pub use session::validate_session_id;
 pub use team::{EffectiveGrant, TeamActor, TeamError};
 
@@ -335,8 +338,100 @@ fn run_migrations(conn: &Connection) -> Result<()> {
         );
         CREATE INDEX IF NOT EXISTS idx_goals_profile ON goals(profile_id, updated_at_ms DESC);
         CREATE INDEX IF NOT EXISTS idx_goals_status ON goals(status, updated_at_ms ASC);
+
+        CREATE TABLE IF NOT EXISTS notebook_sources (
+            id TEXT PRIMARY KEY,
+            session_id TEXT NOT NULL,
+            title TEXT NOT NULL,
+            kind TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT 'ready',
+            selected INTEGER NOT NULL DEFAULT 1,
+            mime_type TEXT,
+            file_handle TEXT,
+            workspace_path TEXT,
+            source_url TEXT,
+            sensitivity_label TEXT,
+            page_count INTEGER,
+            chunk_count INTEGER NOT NULL DEFAULT 0,
+            word_count INTEGER NOT NULL DEFAULT 0,
+            error_message TEXT,
+            created_at_ms INTEGER NOT NULL,
+            updated_at_ms INTEGER NOT NULL,
+            FOREIGN KEY (session_id) REFERENCES sessions(id) ON DELETE CASCADE
+        );
+        CREATE INDEX IF NOT EXISTS idx_notebook_sources_session
+            ON notebook_sources(session_id, updated_at_ms DESC);
+
+        CREATE TABLE IF NOT EXISTS notebook_chunks (
+            id TEXT PRIMARY KEY,
+            source_id TEXT NOT NULL,
+            session_id TEXT NOT NULL,
+            chunk_index INTEGER NOT NULL,
+            page INTEGER,
+            line_start INTEGER,
+            line_end INTEGER,
+            section_heading TEXT,
+            text TEXT NOT NULL,
+            FOREIGN KEY (source_id) REFERENCES notebook_sources(id) ON DELETE CASCADE,
+            FOREIGN KEY (session_id) REFERENCES sessions(id) ON DELETE CASCADE
+        );
+        CREATE INDEX IF NOT EXISTS idx_notebook_chunks_source
+            ON notebook_chunks(source_id, chunk_index ASC);
+        CREATE INDEX IF NOT EXISTS idx_notebook_chunks_session
+            ON notebook_chunks(session_id);
+
+        CREATE VIRTUAL TABLE IF NOT EXISTS notebook_chunks_fts USING fts5(
+            chunk_id UNINDEXED,
+            source_id UNINDEXED,
+            session_id UNINDEXED,
+            title,
+            section_heading,
+            text,
+            tokenize = 'unicode61'
+        );
+
+        CREATE TRIGGER IF NOT EXISTS trg_notebook_chunks_ad
+        AFTER DELETE ON notebook_chunks
+        BEGIN
+            DELETE FROM notebook_chunks_fts WHERE chunk_id = old.id;
+        END;
+
+        CREATE TABLE IF NOT EXISTS notebook_notes (
+            id TEXT PRIMARY KEY,
+            session_id TEXT NOT NULL,
+            title TEXT NOT NULL,
+            content_markdown TEXT NOT NULL,
+            citations_json TEXT NOT NULL DEFAULT '[]',
+            promoted_source_id TEXT,
+            created_at_ms INTEGER NOT NULL,
+            updated_at_ms INTEGER NOT NULL,
+            FOREIGN KEY (session_id) REFERENCES sessions(id) ON DELETE CASCADE
+        );
+        CREATE INDEX IF NOT EXISTS idx_notebook_notes_session
+            ON notebook_notes(session_id, updated_at_ms DESC);
         ",
     )?;
+    ensure_column(conn, "sessions", "work_mode", "TEXT")?;
+    ensure_column(
+        conn,
+        "messages",
+        "citations_json",
+        "TEXT NOT NULL DEFAULT '[]'",
+    )?;
+    Ok(())
+}
+
+fn ensure_column(conn: &Connection, table: &str, column: &str, col_def: &str) -> Result<()> {
+    let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+    let exists = stmt
+        .query_map([], |row| row.get::<_, String>(1))?
+        .filter_map(std::result::Result::ok)
+        .any(|name| name == column);
+    if !exists {
+        conn.execute_batch(&format!(
+            "ALTER TABLE {table} ADD COLUMN {column} {col_def};"
+        ))?;
+    }
     Ok(())
 }
 

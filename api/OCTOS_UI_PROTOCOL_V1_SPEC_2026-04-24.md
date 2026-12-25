@@ -30,6 +30,16 @@ path stays in local history. Clients display the unavailable name as plain
 text and exclude it from downloads, previews and resubmission. Only authorized
 `up/…` handles can be used in `turn/start`.
 
+In Octos 3.0, servers advertising feature `notebook.v1` support Notebook work
+mode (`work_mode: "code" | "chat" | "notebook"` on `session/open` and
+`SessionSummary`), source/note management methods (`notebook/source/{list,add,update,remove,search}`
+and `notebook/note/{list,upsert,delete,promote_to_source}`), push notifications
+(`notebook/source/updated`, `notebook/note/updated`), turn grounding controls
+(`grounding_mode: "strict_sources" | "hybrid" | "open"` and `source_ids[]` on
+`turn/start`), and verified inline `citations[]` on `turn/completed` and
+`MessageRecord`. In `strict_sources` mode, turns are restricted exclusively to
+the read-only `notebook_retrieve` tool over the session's selected sources.
+
 Sprint: `coding-green`
 
 This document describes the shared client/runtime boundary used by Octos

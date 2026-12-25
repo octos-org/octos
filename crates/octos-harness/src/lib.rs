@@ -16,7 +16,10 @@ pub use agent::{
     TurnEvent, TurnResult, UserQuestion, parse_effort,
 };
 pub use mcp::{McpConfig, McpManager};
-pub use octos_llm::{Block, ContextSnapshot, Effort, Message, Options, Role, ToolCall, Usage};
+pub use octos_kernel::{Output, Tools};
+pub use octos_llm::{
+    Block, ContextSnapshot, Effort, Message, Options, Role, ToolCall, ToolSpec, Usage,
+};
 pub use record::Record;
 pub use tokio_util::sync::CancellationToken;
 pub use workspace::{

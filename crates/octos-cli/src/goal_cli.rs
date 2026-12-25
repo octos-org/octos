@@ -173,10 +173,11 @@ async fn call_goal_rpc(
     let _ = store.upsert_profile(&user.id, &user.name, Some(&cwd.to_string_lossy()));
     let state = AppState::new(
         ServerConfig::new("127.0.0.1:0".parse()?, true, cwd),
-        store,
+        store.clone(),
         Arc::new(
             HarnessTurnBackend::new()
                 .with_data_dir(data_dir.to_path_buf())
+                .with_store(store)
                 .with_allow_full_permission(true)
                 .with_allow_private_mcp_urls(true),
         ),

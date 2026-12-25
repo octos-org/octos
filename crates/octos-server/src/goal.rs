@@ -444,6 +444,7 @@ async fn run_registered_goal_turn(
         llm_route,
         fallback_routes: routes,
         mcp_connectors,
+        notebook: None,
     };
 
     let backend_handle = state
@@ -591,6 +592,7 @@ async fn run_registered_goal_turn(
                 reasoning,
                 tool_calls,
                 usage,
+                ..
             } => {
                 let text = if content.is_empty() { acc.clone() } else { content };
                 let _ = state.store.append_message(
@@ -908,6 +910,7 @@ mod tests {
                         content: reply,
                         reasoning: None,
                         tool_calls: Vec::new(),
+                        citations: Vec::new(),
                         usage: None,
                     })
                     .await;
@@ -1204,6 +1207,7 @@ mod tests {
                             content: content.into(),
                             reasoning: None,
                             tool_calls: Vec::new(),
+                            citations: Vec::new(),
                             usage: None,
                         })
                         .await;
@@ -1558,6 +1562,7 @@ mod tests {
                             content: "Recovered\nGOAL_COMPLETE".into(),
                             reasoning: None,
                             tool_calls: Vec::new(),
+                            citations: Vec::new(),
                             usage: None,
                         })
                         .await;
@@ -1732,6 +1737,7 @@ mod tests {
                             content: "Done\nGOAL_COMPLETE".into(),
                             reasoning: None,
                             tool_calls: Vec::new(),
+                            citations: Vec::new(),
                             usage: None,
                         })
                         .await;

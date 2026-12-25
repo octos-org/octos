@@ -14,7 +14,7 @@ use base64::Engine as _;
 use chrono::Utc;
 use eyre::{Result, eyre};
 use octos_harness::{
-    Agent, AgentConfig, ApprovalSink, Block as HarnessBlock, CancellationToken, Hook, McpConfig,
+    AgentConfig, ApprovalSink, Block as HarnessBlock, CancellationToken, Hook, McpConfig,
     McpManager, Message as HarnessMessage, QuestionSink, Role as HarnessRole,
     Session as HarnessSession, ToolCall as HarnessToolCall, TurnEvent as HarnessEvent,
     UserQuestion as HarnessUserQuestion, instructions, parse_effort, skill_read_roots,
@@ -83,6 +83,7 @@ pub struct HarnessTurnBackend {
     pending_questions: PendingQuestionMap,
     session_allowed_tools: SessionAllowedMap,
     data_dir: Option<PathBuf>,
+    store: Option<Arc<octos_store::Store>>,
     provider_override: Option<Arc<dyn LlmProvider>>,
     allow_full_permission: bool,
     allow_private_mcp_urls: bool,
@@ -106,6 +107,7 @@ impl HarnessTurnBackend {
             pending_questions: Arc::new(StdMutex::new(HashMap::new())),
             session_allowed_tools: Arc::new(StdMutex::new(HashMap::new())),
             data_dir: None,
+            store: None,
             provider_override: None,
             allow_full_permission: false,
             allow_private_mcp_urls: false,
@@ -125,6 +127,12 @@ impl HarnessTurnBackend {
     /// Configure the global data directory so `<data_dir>/MEMORY.md` and skills are loaded.
     pub fn with_data_dir(mut self, data_dir: PathBuf) -> Self {
         self.data_dir = Some(data_dir);
+        self
+    }
+
+    /// Attach persistent store for notebook source retrieval (`notebook.v1`).
+    pub fn with_store(mut self, store: Arc<octos_store::Store>) -> Self {
+        self.store = Some(store);
         self
     }
 
@@ -709,6 +717,7 @@ struct HarnessHook {
     cancel: CancellationToken,
     reasoning: StdMutex<String>,
     tool_calls: StdMutex<Vec<ToolCallRecord>>,
+    recorded_citations: Option<crate::notebook::RecordedCitations>,
 }
 
 #[async_trait]
@@ -1025,10 +1034,15 @@ impl Hook for HarnessHook {
                         .ok()
                         .map(|v| v.clone())
                         .unwrap_or_default();
+                    let citations = crate::notebook::finalize_turn_citations(
+                        &res.text,
+                        self.recorded_citations.as_ref(),
+                    );
                     let _ = self.events.send(TurnEvent::Completed {
                         content: res.text,
                         reasoning,
                         tool_calls,
+                        citations,
                         usage: Some(TurnUsage {
                             input_tokens: res.usage.input_tokens,
                             output_tokens: res.usage.output_tokens,
@@ -1115,6 +1129,7 @@ impl TurnBackend for HarnessTurnBackend {
         let active_cancels = self.active_cancels.clone();
         let allow_private_mcp_urls = self.allow_private_mcp_urls;
         let data_dir = self.data_dir.clone();
+        let store = self.store.clone();
         active_cancels
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -1185,14 +1200,19 @@ impl TurnBackend for HarnessTurnBackend {
             }
 
             let ws_path = PathBuf::from(&req.workspace_root);
-            let mcp = connect_mcp_connectors(
-                &req.mcp_connectors,
-                &ws_path,
-                &raw_tx,
-                allow_private_mcp_urls,
-            )
-            .await;
-            let agent = Agent::new(provider, config).with_mcp(mcp);
+            let mcp = if crate::notebook::is_strict_notebook_turn(&req) {
+                McpManager::default()
+            } else {
+                connect_mcp_connectors(
+                    &req.mcp_connectors,
+                    &ws_path,
+                    &raw_tx,
+                    allow_private_mcp_urls,
+                )
+                .await
+            };
+            let (agent, recorded_citations) =
+                crate::notebook::build_turn_agent(store.as_ref(), &req, provider, config, mcp);
 
             let hook = HarnessHook {
                 session_id: req.session_id.clone(),
@@ -1206,6 +1226,7 @@ impl TurnBackend for HarnessTurnBackend {
                 cancel: cancel.clone(),
                 reasoning: StdMutex::new(String::new()),
                 tool_calls: StdMutex::new(Vec::new()),
+                recorded_citations,
             };
 
             let prompt_blocks = build_prompt_blocks(
@@ -1604,6 +1625,7 @@ mod tests {
             llm_route: None,
             fallback_routes: Vec::new(),
             mcp_connectors: Vec::new(),
+            notebook: None,
         };
 
         let _handle = backend.start_turn(req, tx).await.unwrap();
@@ -1724,6 +1746,7 @@ mod tests {
             llm_route: None,
             fallback_routes: Vec::new(),
             mcp_connectors: Vec::new(),
+            notebook: None,
         };
         let _handle = backend.start_turn(req, tx).await.unwrap();
         while let Some(ev) = rx.recv().await {
@@ -1775,6 +1798,7 @@ mod tests {
             }),
             fallback_routes: Vec::new(),
             mcp_connectors: Vec::new(),
+            notebook: None,
         };
 
         // Fail-closed default must block loopback OASP, unix:// sockets, and cloud metadata SSRF.
@@ -2039,6 +2063,7 @@ mod tests {
             llm_route: None,
             fallback_routes: Vec::new(),
             mcp_connectors: Vec::new(),
+            notebook: None,
         };
 
         // Start persistent background process group in session A (Turn 1)
@@ -2494,6 +2519,7 @@ mod tests {
             llm_route: None,
             fallback_routes: Vec::new(),
             mcp_connectors: Vec::new(),
+            notebook: None,
         };
         assert!(gated_backend.start_turn(full_req, tx).await.is_err());
 

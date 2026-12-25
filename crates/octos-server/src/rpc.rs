@@ -49,7 +49,7 @@ use crate::mcp::{
 };
 use crate::skills::{install_skill, list_local_skills, read_confined_skill_file, remove_skill};
 
-fn parse_params<T: DeserializeOwned>(params: Value) -> Result<T, RpcError> {
+pub(crate) fn parse_params<T: DeserializeOwned>(params: Value) -> Result<T, RpcError> {
     serde_json::from_value(params).map_err(|e| RpcError::invalid_params(e.to_string()))
 }
 
@@ -68,7 +68,7 @@ pub(crate) fn map_team_err(err: TeamError) -> RpcError {
     }
 }
 
-fn map_store_err(err: eyre::Report) -> RpcError {
+pub(crate) fn map_store_err(err: eyre::Report) -> RpcError {
     RpcError::internal(err.to_string())
 }
 
@@ -140,7 +140,7 @@ fn redact_legacy_paths(messages: &mut [octos_ui_protocol::MessageRecord]) {
     }
 }
 
-fn load_session_for_read(
+pub(crate) fn load_session_for_read(
     state: &AppState,
     identity: &AuthIdentity,
     session_id: &str,
@@ -154,7 +154,7 @@ fn load_session_for_read(
     Ok(sess)
 }
 
-fn load_session_for_write(
+pub(crate) fn load_session_for_write(
     state: &AppState,
     identity: &AuthIdentity,
     session_id: &str,
@@ -301,7 +301,7 @@ pub async fn dispatch(
                 )?
             };
 
-            let (session, created) = state
+            let (mut session, created) = state
                 .store
                 .open_or_create_session(
                     p.session_id.as_deref(),
@@ -312,6 +312,12 @@ pub async fn dispatch(
                     p.title.as_deref(),
                 )
                 .map_err(map_store_err)?;
+            if created && let Some(wm) = p.work_mode {
+                let _ = state
+                    .store
+                    .update_session_work_mode(&session.session_id, wm);
+                session.work_mode = Some(wm);
+            }
             let session = attach_session_seat(state, identity, session)?;
             Ok(serde_json::to_value(SessionOpenResult { session, created }).unwrap_or(json!({})))
         }
@@ -1311,6 +1317,10 @@ pub async fn dispatch(
             Ok(serde_json::to_value(LoginLinkResponse { token, expires_at }).unwrap_or(json!({})))
         }
 
+        m if m.starts_with("notebook/") => {
+            crate::notebook_rpc::dispatch(state, identity, m, params).await
+        }
+
         _ => Err(RpcError::method_not_found(method)),
     }
 }
@@ -1426,6 +1436,9 @@ async fn handle_turn_start(
         .map(|s| s.scope)
         .collect();
 
+    let notebook =
+        crate::notebook::build_turn_context(state, &sess, p.grounding_mode, &p.source_ids)?;
+
     let (ev_tx, mut ev_rx) = mpsc::channel::<TurnEvent>(128);
     let req = TurnRequest {
         session_id: sess.session_id.clone(),
@@ -1445,6 +1458,7 @@ async fn handle_turn_start(
         llm_route,
         fallback_routes,
         mcp_connectors,
+        notebook,
     };
 
     let handle = state
@@ -1669,6 +1683,7 @@ async fn handle_turn_start(
                     content,
                     reasoning,
                     tool_calls,
+                    citations,
                     usage,
                 } => {
                     completed = true;
@@ -1684,7 +1699,7 @@ async fn handle_turn_start(
                             Some(streamed_reasoning.clone())
                         }
                     });
-                    let _ = st.store.append_message(
+                    if let Ok(saved) = st.store.append_message(
                         &sid,
                         Some(&tid),
                         "assistant",
@@ -1693,12 +1708,15 @@ async fn handle_turn_start(
                         &tool_calls,
                         &[],
                         usage.as_ref(),
-                    );
+                    ) && !citations.is_empty()
+                    {
+                        let _ = st.store.set_message_citations(&sid, &saved.id, &citations);
+                    }
                     st.hub.emit_session_event(
                         &sid,
                         Some(&tid),
                         events::TURN_COMPLETED,
-                        json!({ "usage": usage }),
+                        json!({ "usage": usage, "citations": citations }),
                     );
                     break;
                 }

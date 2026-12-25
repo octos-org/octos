@@ -304,6 +304,7 @@ pub struct Agent {
     pub(crate) provider: Arc<dyn LlmProvider>,
     pub(crate) config: AgentConfig,
     pub(crate) mcp: McpManager,
+    pub(crate) extra_tools: Vec<Arc<dyn Tools>>,
 }
 
 impl Agent {
@@ -312,11 +313,17 @@ impl Agent {
             provider,
             config,
             mcp: McpManager::default(),
+            extra_tools: Vec::new(),
         }
     }
 
     pub fn with_mcp(mut self, mcp: McpManager) -> Self {
         self.mcp = mcp;
+        self
+    }
+
+    pub fn with_tools(mut self, tools: Arc<dyn Tools>) -> Self {
+        self.extra_tools.push(tools);
         self
     }
 
@@ -480,6 +487,16 @@ impl Agent {
         tools.extend(workflow_runner.as_ref().map(|runner| runner as &dyn Tools));
         tools.extend(ask_user.as_ref().map(|ask_user| ask_user as &dyn Tools));
         tools.push(&mcp);
+        for extra in &self.extra_tools {
+            if active_tools.is_none_or(|allowed| {
+                extra
+                    .specs()
+                    .iter()
+                    .any(|spec| allowed.iter().any(|name| name == &spec.name))
+            }) {
+                tools.push(extra.as_ref());
+            }
+        }
         let declared: Vec<ToolSpec> = tools.iter().flat_map(|tools| tools.specs()).collect();
 
         // A context of this provider, for a provider that keeps contexts.

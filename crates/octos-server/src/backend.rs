@@ -7,8 +7,9 @@ use async_trait::async_trait;
 use eyre::Result;
 use octos_store::LlmRouteSecret;
 use octos_ui_protocol::{
-    ApprovalDecision, McpConnectorConfig, MediaAttachment, MessageRecord, PendingApproval,
-    PendingUserQuestion, PermissionProfile, PlanStep, ToolCallRecord, ToolStatusItem, TurnUsage,
+    ApprovalDecision, CitationRef, McpConnectorConfig, MediaAttachment, MessageRecord,
+    PendingApproval, PendingUserQuestion, PermissionProfile, PlanStep, ToolCallRecord,
+    ToolStatusItem, TurnUsage,
 };
 use serde_json::Value;
 use tokio::sync::mpsc;
@@ -62,6 +63,7 @@ pub struct TurnRequest {
     pub llm_route: Option<LlmRouteSecret>,
     pub fallback_routes: Vec<LlmRouteSecret>,
     pub mcp_connectors: Vec<McpConnectorConfig>,
+    pub notebook: Option<crate::notebook::NotebookTurnConfig>,
 }
 
 /// Streaming events produced by a [`TurnBackend`] during a turn.
@@ -134,6 +136,7 @@ pub enum TurnEvent {
         content: String,
         reasoning: Option<String>,
         tool_calls: Vec<ToolCallRecord>,
+        citations: Vec<CitationRef>,
         usage: Option<TurnUsage>,
     },
     Error {
@@ -225,6 +228,7 @@ impl TurnBackend for StubTurnBackend {
                     content: reply,
                     reasoning: None,
                     tool_calls: Vec::new(),
+                    citations: Vec::new(),
                     usage: Some(TurnUsage {
                         input_tokens: req.input.len() as u64,
                         output_tokens: 16,

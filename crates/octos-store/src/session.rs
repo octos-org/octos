@@ -7,8 +7,9 @@ use std::path::PathBuf;
 
 use eyre::{Result, eyre};
 use octos_ui_protocol::{
-    ApprovalScope, DailyUsage, MediaAttachment, MessageRecord, PermissionProfile, SessionSearchHit,
-    SessionSummary, ToolCallRecord, TurnUsage, UsageSummaryResult, UsageTotals,
+    ApprovalScope, CitationRef, DailyUsage, MediaAttachment, MessageRecord, PermissionProfile,
+    SessionSearchHit, SessionSummary, ToolCallRecord, TurnUsage, UsageSummaryResult, UsageTotals,
+    WorkMode,
 };
 use rusqlite::{OptionalExtension, TransactionBehavior, params};
 use uuid::Uuid;
@@ -19,7 +20,8 @@ fn row_to_session(row: &rusqlite::Row<'_>) -> rusqlite::Result<SessionSummary> {
     let perm_str: String = row.get(6)?;
     let created_ms: i64 = row.get(9)?;
     let updated_ms: i64 = row.get(10)?;
-    let msg_count: i64 = row.get(11)?;
+    let work_mode_str: Option<String> = row.get(11)?;
+    let msg_count: i64 = row.get(12)?;
     Ok(SessionSummary {
         session_id: row.get(0)?,
         owner_user_id: row.get(1)?,
@@ -28,6 +30,7 @@ fn row_to_session(row: &rusqlite::Row<'_>) -> rusqlite::Result<SessionSummary> {
         team_workspace_id: row.get(4)?,
         seat: None,
         title: row.get(5)?,
+        work_mode: work_mode_str.as_deref().and_then(WorkMode::parse),
         permission_profile: PermissionProfile::parse(&perm_str).unwrap_or_default(),
         model: row.get(7)?,
         effort: row.get(8)?,
@@ -42,6 +45,7 @@ fn row_to_message(row: &rusqlite::Row<'_>) -> rusqlite::Result<MessageRecord> {
     let media_json: String = row.get(8)?;
     let usage_json: Option<String> = row.get(9)?;
     let created_ms: i64 = row.get(10)?;
+    let citations_json: String = row.get(11)?;
     Ok(MessageRecord {
         id: row.get(0)?,
         session_id: row.get(1)?,
@@ -52,6 +56,7 @@ fn row_to_message(row: &rusqlite::Row<'_>) -> rusqlite::Result<MessageRecord> {
         reasoning: row.get(6)?,
         tool_calls: serde_json::from_str(&tool_calls_json).unwrap_or_default(),
         media: serde_json::from_str(&media_json).unwrap_or_default(),
+        citations: serde_json::from_str(&citations_json).unwrap_or_default(),
         usage: usage_json.and_then(|s| serde_json::from_str(&s).ok()),
         created_at: ms_to_utc(created_ms),
     })
@@ -191,6 +196,7 @@ impl Store {
             .query_row(
                 "SELECT s.id, s.owner_user_id, s.profile_id, s.workspace_root, s.team_workspace_id,
                         s.title, s.permission_profile, s.model, s.effort, s.created_at_ms, s.updated_at_ms,
+                        s.work_mode,
                         (SELECT COUNT(*) FROM messages m WHERE m.session_id = s.id)
                  FROM sessions s WHERE s.id = ?1",
                 params![session_id],
@@ -212,6 +218,7 @@ impl Store {
         let mut sql = String::from(
             "SELECT s.id, s.owner_user_id, s.profile_id, s.workspace_root, s.team_workspace_id,
                     s.title, s.permission_profile, s.model, s.effort, s.created_at_ms, s.updated_at_ms,
+                    s.work_mode,
                     (SELECT COUNT(*) FROM messages m WHERE m.session_id = s.id)
              FROM sessions s WHERE 1=1",
         );
@@ -244,6 +251,15 @@ impl Store {
         let changed = conn.execute(
             "UPDATE sessions SET title = ?2, updated_at_ms = ?3 WHERE id = ?1",
             params![session_id, title.trim(), now_ms()],
+        )?;
+        Ok(changed > 0)
+    }
+
+    pub fn update_session_work_mode(&self, session_id: &str, work_mode: WorkMode) -> Result<bool> {
+        let conn = self.lock_conn();
+        let changed = conn.execute(
+            "UPDATE sessions SET work_mode = ?2, updated_at_ms = ?3 WHERE id = ?1",
+            params![session_id, work_mode.as_str(), now_ms()],
         )?;
         Ok(changed > 0)
     }
@@ -344,11 +360,33 @@ impl Store {
             reasoning: reasoning.map(ToOwned::to_owned),
             tool_calls: tool_calls.to_vec(),
             media: media.to_vec(),
+            citations: Vec::new(),
             usage: usage.cloned(),
             created_at: ms_to_utc(now),
         };
         self.append_jsonl(&record);
         Ok(record)
+    }
+
+    /// Persist grounded inline citations onto an existing assistant message and refresh its JSONL mirror.
+    pub fn set_message_citations(
+        &self,
+        session_id: &str,
+        message_id: &str,
+        citations: &[CitationRef],
+    ) -> Result<()> {
+        if citations.is_empty() {
+            return Ok(());
+        }
+        let citations_json = serde_json::to_string(citations)?;
+        let conn = self.lock_conn();
+        conn.execute(
+            "UPDATE messages SET citations_json = ?3 WHERE session_id = ?1 AND id = ?2",
+            params![session_id, message_id, citations_json],
+        )?;
+        drop(conn);
+        self.rewrite_jsonl(session_id, &self.list_messages_after(session_id, 0)?);
+        Ok(())
     }
 
     /// Fill attachment lists omitted by earlier v2 imports. Leave all other
@@ -382,7 +420,7 @@ impl Store {
     ) -> Result<Vec<MessageRecord>> {
         let conn = self.read_conn();
         let mut stmt = conn.prepare(
-            "SELECT id, session_id, seq, turn_id, role, content, reasoning, tool_calls_json, media_json, usage_json, created_at_ms
+            "SELECT id, session_id, seq, turn_id, role, content, reasoning, tool_calls_json, media_json, usage_json, created_at_ms, citations_json
              FROM messages WHERE session_id = ?1 AND seq > ?2 ORDER BY seq ASC",
         )?;
         let rows = stmt
@@ -402,14 +440,14 @@ impl Store {
         let conn = self.read_conn();
         let mut rows = if let Some(before) = before_seq {
             let mut stmt = conn.prepare(
-                "SELECT id, session_id, seq, turn_id, role, content, reasoning, tool_calls_json, media_json, usage_json, created_at_ms
+                "SELECT id, session_id, seq, turn_id, role, content, reasoning, tool_calls_json, media_json, usage_json, created_at_ms, citations_json
                  FROM messages WHERE session_id = ?1 AND seq < ?2 ORDER BY seq DESC LIMIT ?3",
             )?;
             stmt.query_map(params![session_id, before, fetch], row_to_message)?
                 .collect::<std::result::Result<Vec<_>, _>>()?
         } else {
             let mut stmt = conn.prepare(
-                "SELECT id, session_id, seq, turn_id, role, content, reasoning, tool_calls_json, media_json, usage_json, created_at_ms
+                "SELECT id, session_id, seq, turn_id, role, content, reasoning, tool_calls_json, media_json, usage_json, created_at_ms, citations_json
                  FROM messages WHERE session_id = ?1 ORDER BY seq DESC LIMIT ?2",
             )?;
             stmt.query_map(params![session_id, fetch], row_to_message)?
@@ -453,6 +491,9 @@ impl Store {
             src.team_workspace_id.as_deref(),
             Some(&fork_title),
         )?;
+        if let Some(work_mode) = src.work_mode {
+            self.update_session_work_mode(&forked.session_id, work_mode)?;
+        }
 
         let msgs = self.list_messages_after(source_session_id, 0)?;
         for msg in msgs {
@@ -461,7 +502,7 @@ impl Store {
             {
                 break;
             }
-            self.append_message(
+            let created = self.append_message(
                 &forked.session_id,
                 msg.turn_id.as_deref(),
                 &msg.role,
@@ -471,6 +512,9 @@ impl Store {
                 &msg.media,
                 None,
             )?;
+            if !msg.citations.is_empty() {
+                self.set_message_citations(&forked.session_id, &created.id, &msg.citations)?;
+            }
         }
         self.get_session(&forked.session_id)?
             .ok_or_else(|| eyre!("forked session missing"))
