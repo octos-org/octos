@@ -35,9 +35,9 @@ proxy.
 
 | Layer | Crate | Responsibility |
 |---|---|---|
-| L0 | `crates/octos-llm` | Streaming LLM wire clients (OpenAI, OpenAI-compatible, Anthropic, Gemini, OASP), overload/transient retry backoff, `FallbackProvider`, prompt cache breakpoints, and `Effort` encoding. No agent loop or tool knowledge. |
+| L0 | `crates/octos-llm` | Streaming LLM wire clients (OpenAI, OpenAI Responses, Anthropic, Gemini, Vertex AI, OASP), overload/transient retry backoff, `FallbackProvider`, prompt cache breakpoints, and `Effort` encoding. No agent loop or tool knowledge. |
 | L1 | `crates/octos-kernel` | Policy-free agent loop (`Agent::run`), `Tools` trait, `Hook` policy/telemetry interface, and `Budget`. Zero product policy and zero filesystem/shell/store coupling. |
-| L2 | `crates/octos-harness` | Product policy hooks (context compaction, per-iteration `MaxTokens` recovery, repeated-call guard, plan-only nudge), built-in coding tools (`exec_command`, `read_file`, `write_file`, `edit_file`, `apply_patch`, `search`, `subagent`, `workflow_run`), cross-platform sandbox (Linux `bwrap` / macOS Seatbelt), workspace/memory/skill loading (with read-only `skill_read_roots`), MCP client (`stdio` + Streamable HTTP), and `OCTOS_RECORD`. |
+| L2 | `crates/octos-harness` | Product policy hooks (context compaction, per-iteration `MaxTokens` recovery, repeated-call guard, plan-only nudge), built-in coding tools (`exec_command`, `read_file`, `write_file`, `edit_file`, `apply_patch`, `search`, `subagent`, `workflow_run`), cross-platform sandbox (Linux `bwrap` / Landlock+seccomp, macOS Seatbelt, Windows AppContainer), workspace/memory/skill loading (with read-only `skill_read_roots`), MCP client (`stdio` + Streamable HTTP), and `OCTOS_RECORD`. |
 | Wire | `crates/octos-ui-protocol` | Minimal Octos UI Protocol (OUP) JSON-RPC 2.0 wire types, event constants, and frame codec. |
 | Store | `crates/octos-store` | Unified SQLite + JSONL persistence for sessions, messages, usage, users, one-time login links, team workspace grants, goals/cron, LLM routes, and MCP connectors. |
 | Server | `crates/octos-server` | Thin Axum HTTP + `/api/ui-protocol/ws` server driving `octos-harness` via `HarnessTurnBackend`, with solo loopback mode, minimal multi-user / team workspace auth, and unified `GoalRunner` (goals + cron). |
@@ -75,8 +75,8 @@ proxy.
   `fresh_session`, `output_path`, `effort`, `max_output_tokens`). Never put
   domain workflow semantics into core crates.
 - Protocol changes must align `crates/octos-ui-protocol`, `crates/octos-server`,
-  capability/permission checks, and affected clients. Read
-  [the protocol specification](api/OCTOS_UI_PROTOCOL_V1_SPEC_2026-04-24.md).
+  capability/permission checks, and affected clients (OUP v2 types live in
+  `crates/octos-ui-protocol/src/`).
 - Run focused existing tests for changed behavior, including negative
   authorization and cancellation cases where relevant. For documentation
   changes, verify source links and symbols and run `git diff --check`.

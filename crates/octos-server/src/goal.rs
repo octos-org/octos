@@ -185,6 +185,15 @@ fn check_goal_owner_access(
     if !state.config.solo_mode && owner.is_none() {
         return Ok(Some("goal owner account no longer exists"));
     }
+    let owner_is_admin = owner.as_ref().is_some_and(|u| u.role == UserRole::Admin);
+    if sess.permission_profile == PermissionProfile::Full
+        && !state.config.solo_mode
+        && !owner_is_admin
+    {
+        return Ok(Some(
+            "goal owner no longer holds admin authority for full permission profile",
+        ));
+    }
     if let Some(tws_id) = sess.team_workspace_id.as_deref() {
         let Some(user) = owner else {
             return Ok(Some("goal owner account no longer exists"));
@@ -394,18 +403,14 @@ async fn run_registered_goal_turn(
         Some(routes.remove(0))
     };
     // Re-check the owner's LIVE role on every scheduled goal turn so a demoted admin
-    // cannot retain Full (unsandboxed) permission or Stdio MCP connectors.
+    // cannot retain Stdio MCP connectors (Full permission is already blocked & marked
+    // Failed before append_message in `check_goal_owner_access`).
     let owner_is_admin = state
         .store
         .get_user(&sess.owner_user_id)
         .map_err(store_err)?
         .is_some_and(|u| u.role == UserRole::Admin);
     let can_use_privileged = state.config.solo_mode || owner_is_admin;
-    if sess.permission_profile == PermissionProfile::Full && !can_use_privileged {
-        return Err(RpcError::permission_denied(
-            "goal owner no longer holds admin authority for full permission profile",
-        ));
-    }
     let mcp_connectors = state
         .store
         .list_mcp_connectors(&sess.profile_id)
@@ -1832,5 +1837,16 @@ mod tests {
             .unwrap();
         let err = run_goal_once(&st, &full_goal.id, None).await.unwrap_err();
         assert_eq!(err.code, -32003);
+        // Goal MUST be marked Failed with zero messages appended (no 2s retry loop!).
+        let failed_goal = st.store.get_goal(&full_goal.id).unwrap().unwrap();
+        assert_eq!(failed_goal.status, GoalStatus::Failed);
+        assert!(failed_goal.last_error.is_some());
+        assert!(
+            st.store
+                .list_messages_after(&full_goal.session_id, 0)
+                .unwrap()
+                .is_empty(),
+            "rejected full-permission goal must not append messages before failing"
+        );
     }
 }

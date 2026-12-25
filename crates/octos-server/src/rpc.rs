@@ -2117,7 +2117,12 @@ async fn send_models_probe(
         Ok(resp) => {
             let code = resp.status().as_u16();
             let ok = resp.status().is_success();
-            let body: Value = resp.json().await.unwrap_or(json!({}));
+            let body: Value =
+                crate::mcp::read_bounded_response_bytes(resp, crate::mcp::MAX_PROBE_RESPONSE_BYTES)
+                    .await
+                    .ok()
+                    .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+                    .unwrap_or(json!({}));
             ProfileLlmTestResult {
                 ok,
                 status_code: Some(code),
@@ -2280,7 +2285,14 @@ async fn test_oasp_llm_route(
             Ok(resp) => {
                 let code = resp.status().as_u16();
                 if resp.status().is_success() {
-                    let body: Value = resp.json().await.unwrap_or(json!({}));
+                    let body: Value = crate::mcp::read_bounded_response_bytes(
+                        resp,
+                        crate::mcp::MAX_PROBE_RESPONSE_BYTES,
+                    )
+                    .await
+                    .ok()
+                    .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+                    .unwrap_or(json!({}));
                     ProfileLlmTestResult {
                         ok: true,
                         status_code: Some(code),

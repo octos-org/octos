@@ -630,6 +630,22 @@ impl WorkflowRunner<'_> {
         match result {
             Ok(text) => {
                 if let Some(rel) = job.output_path.as_deref() {
+                    if self
+                        .agent
+                        .config
+                        .tools
+                        .as_deref()
+                        .is_some_and(|allowed| !allowed.iter().any(|t| t == "write_file"))
+                    {
+                        return json!({
+                            "item": job.item,
+                            "phase": job.phase,
+                            "role": job.role,
+                            "ok": false,
+                            "model_calls": spent,
+                            "error": format!("worker output write `{rel}` denied: parent agent does not allow write_file")
+                        });
+                    }
                     if text.trim().is_empty() {
                         return json!({
                             "item": job.item,
