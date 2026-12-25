@@ -2,8 +2,8 @@
 //! - Linux: prefers `bwrap` (bubblewrap) mount/namespace isolation (RO system dirs, RW workspace
 //!   root, tmpfs `/tmp`). When `bwrap` is unavailable (e.g., restricted user namespaces), falls
 //!   back to a single-binary self-reexec Landlock (`ABI::V5`, best-effort) + seccomp-bpf helper
-//!   invoked through [`maybe_run_sandbox_helper`]. Degrades to host shell with a one-time warning
-//!   only if both are unavailable unless `OCTOS_SANDBOX_STRICT=1`.
+//!   invoked through [`maybe_run_sandbox_helper`]. Fails closed by default if both are unavailable;
+//!   degrades to an unsandboxed host shell only when `OCTOS_SANDBOX_STRICT=0` is explicitly set.
 //! - macOS: `/usr/bin/sandbox-exec` (Seatbelt SBPL, `(deny default)`) confining writes to workspace + a
 //!   validated scoped temp dir, blocking network and cross-process signals, and denying read/write access
 //!   to sensitive credential directories (`~/.octos`, `~/.ssh`, `~/.aws`, `~/.gnupg`, etc.).
@@ -178,6 +178,7 @@ pub enum SandboxMode {
     MacosSeatbelt,
     WindowsAppContainer,
     FallbackHost,
+    Unavailable,
 }
 
 /// Entrypoint for single-binary self-reexec sandbox execution.
@@ -498,14 +499,10 @@ pub fn build_command(script: &str, root: &Path, cwd: &Path, sandbox: bool) -> Re
             }
             return Ok(cmd);
         }
-        if strict {
-            bail!(
-                "sandbox=true requires working bubblewrap (`bwrap`) or Linux Landlock+seccomp helper (set OCTOS_SANDBOX_STRICT=0 or --dangerously-bypass-approvals-and-sandbox to fall back)"
-            );
-        }
-        warn_sandbox_fallback(
-            "bubblewrap (`bwrap`) and Linux Landlock+seccomp sandbox helper are unavailable",
-        );
+        ensure_sandbox_fallback_allowed(
+            strict,
+            "working bubblewrap (`bwrap`) or Linux Landlock+seccomp helper",
+        )?;
         Ok(direct_shell(script, &canon_cwd, true))
     }
 
@@ -524,10 +521,7 @@ pub fn build_command(script: &str, root: &Path, cwd: &Path, sandbox: bool) -> Re
             }
             return Ok(cmd);
         }
-        if strict {
-            bail!("sandbox=true requires /usr/bin/sandbox-exec on macOS");
-        }
-        warn_sandbox_fallback("/usr/bin/sandbox-exec is unavailable on macOS");
+        ensure_sandbox_fallback_allowed(strict, "/usr/bin/sandbox-exec on macOS")?;
         Ok(direct_shell(script, &canon_cwd, true))
     }
 
@@ -549,21 +543,13 @@ pub fn build_command(script: &str, root: &Path, cwd: &Path, sandbox: bool) -> Re
             }
             return Ok(cmd);
         }
-        if strict {
-            bail!(
-                "sandbox=true requires Windows AppContainer sandbox helper (set OCTOS_SANDBOX_STRICT=0 or --dangerously-bypass-approvals-and-sandbox to fall back)"
-            );
-        }
-        warn_sandbox_fallback("Windows AppContainer sandbox helper is unavailable");
+        ensure_sandbox_fallback_allowed(strict, "Windows AppContainer sandbox helper")?;
         Ok(direct_shell(script, &cwd_dir, true))
     }
 
     #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
     {
-        if strict {
-            bail!("command sandboxing is not supported on this platform");
-        }
-        warn_sandbox_fallback("command sandboxing is not supported on this platform");
+        ensure_sandbox_fallback_allowed(strict, "a supported OS sandbox backend on this platform")?;
         Ok(direct_shell(script, &canon_cwd, true))
     }
 }
@@ -573,43 +559,54 @@ pub fn active_mode(sandbox: bool) -> SandboxMode {
     if !sandbox {
         return SandboxMode::Bypass;
     }
+    let strict = is_strict_sandbox();
     #[cfg(target_os = "linux")]
     {
-        resolve_linux_mode(probe_bwrap_usable(), probe_landlock_usable())
+        resolve_linux_mode(probe_bwrap_usable(), probe_landlock_usable(), strict)
     }
     #[cfg(target_os = "macos")]
     {
         if Path::new("/usr/bin/sandbox-exec").is_file() {
             SandboxMode::MacosSeatbelt
+        } else if strict {
+            SandboxMode::Unavailable
         } else {
             SandboxMode::FallbackHost
         }
     }
     #[cfg(target_os = "windows")]
     {
-        resolve_windows_mode(probe_windows_appcontainer_usable())
+        resolve_windows_mode(probe_windows_appcontainer_usable(), strict)
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
     {
-        SandboxMode::FallbackHost
+        if strict {
+            SandboxMode::Unavailable
+        } else {
+            SandboxMode::FallbackHost
+        }
     }
 }
 
 #[cfg(any(target_os = "linux", test))]
-fn resolve_linux_mode(bwrap_ok: bool, landlock_ok: bool) -> SandboxMode {
+fn resolve_linux_mode(bwrap_ok: bool, landlock_ok: bool, strict: bool) -> SandboxMode {
     if bwrap_ok {
         SandboxMode::LinuxBwrap
     } else if landlock_ok {
         SandboxMode::LinuxLandlock
+    } else if strict {
+        SandboxMode::Unavailable
     } else {
         SandboxMode::FallbackHost
     }
 }
 
 #[cfg(any(target_os = "windows", test))]
-fn resolve_windows_mode(appcontainer_ok: bool) -> SandboxMode {
+fn resolve_windows_mode(appcontainer_ok: bool, strict: bool) -> SandboxMode {
     if appcontainer_ok {
         SandboxMode::WindowsAppContainer
+    } else if strict {
+        SandboxMode::Unavailable
     } else {
         SandboxMode::FallbackHost
     }
@@ -831,13 +828,16 @@ fn preferred_shell() -> &'static str {
     select_shell(Path::new("/bin/bash").is_file())
 }
 
-fn warn_sandbox_fallback(reason: &str) {
-    static WARNED: std::sync::Once = std::sync::Once::new();
-    WARNED.call_once(|| {
-        eprintln!(
-            "warning: sandbox=true requested but {reason}; falling back to unsandboxed shell (set OCTOS_SANDBOX_STRICT=1 to fail closed)"
+fn ensure_sandbox_fallback_allowed(strict: bool, requirement: &str) -> Result<()> {
+    if strict {
+        bail!(
+            "sandbox=true requires {requirement} (set OCTOS_SANDBOX_STRICT=0 or --dangerously-bypass-approvals-and-sandbox to fall back)"
         );
-    });
+    }
+    eprintln!(
+        "warning: sandbox=true requested but {requirement} is unavailable; running unsandboxed because OCTOS_SANDBOX_STRICT=0 is set"
+    );
+    Ok(())
 }
 
 fn direct_shell(script: &str, cwd: &Path, confined: bool) -> Command {
@@ -1006,6 +1006,7 @@ fn macos_scratch_dir(canon_ws: &Path, home_dir: Option<&Path>) -> Option<PathBuf
     validated_extra_temp(&canon, canon_ws, home_dir)
 }
 
+#[cfg(target_os = "windows")]
 fn is_env_truthy(key: &str) -> bool {
     matches!(
         std::env::var(key).as_deref(),
@@ -1013,8 +1014,18 @@ fn is_env_truthy(key: &str) -> bool {
     )
 }
 
+fn parse_strict_sandbox(raw: Option<&str>) -> bool {
+    let Some(val) = raw.map(str::trim) else {
+        return true;
+    };
+    !matches!(
+        val.to_ascii_lowercase().as_str(),
+        "0" | "false" | "no" | "off"
+    )
+}
+
 fn is_strict_sandbox() -> bool {
-    is_env_truthy("OCTOS_SANDBOX_STRICT")
+    parse_strict_sandbox(std::env::var("OCTOS_SANDBOX_STRICT").ok().as_deref())
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -2209,15 +2220,53 @@ mod tests {
 
     #[test]
     fn sandbox_mode_resolution_precedence_and_fallback() {
-        // Linux: bwrap -> landlock -> host fallback
-        assert_eq!(resolve_linux_mode(true, true), SandboxMode::LinuxBwrap);
-        assert_eq!(resolve_linux_mode(true, false), SandboxMode::LinuxBwrap);
-        assert_eq!(resolve_linux_mode(false, true), SandboxMode::LinuxLandlock);
-        assert_eq!(resolve_linux_mode(false, false), SandboxMode::FallbackHost);
+        // Linux: bwrap -> landlock -> fail-closed by default (Unavailable), FallbackHost only if !strict
+        assert_eq!(
+            resolve_linux_mode(true, true, true),
+            SandboxMode::LinuxBwrap
+        );
+        assert_eq!(
+            resolve_linux_mode(true, false, true),
+            SandboxMode::LinuxBwrap
+        );
+        assert_eq!(
+            resolve_linux_mode(false, true, true),
+            SandboxMode::LinuxLandlock
+        );
+        assert_eq!(
+            resolve_linux_mode(false, false, true),
+            SandboxMode::Unavailable
+        );
+        assert_eq!(
+            resolve_linux_mode(false, false, false),
+            SandboxMode::FallbackHost
+        );
 
-        // Windows: AppContainer -> host fallback
-        assert_eq!(resolve_windows_mode(true), SandboxMode::WindowsAppContainer);
-        assert_eq!(resolve_windows_mode(false), SandboxMode::FallbackHost);
+        // Windows: AppContainer -> Unavailable (strict) or FallbackHost (!strict)
+        assert_eq!(
+            resolve_windows_mode(true, true),
+            SandboxMode::WindowsAppContainer
+        );
+        assert_eq!(resolve_windows_mode(false, true), SandboxMode::Unavailable);
+        assert_eq!(
+            resolve_windows_mode(false, false),
+            SandboxMode::FallbackHost
+        );
+
+        // Strict sandbox defaults to fail-closed unless explicitly opted out.
+        assert!(parse_strict_sandbox(None));
+        assert!(parse_strict_sandbox(Some("")));
+        assert!(parse_strict_sandbox(Some("1")));
+        assert!(parse_strict_sandbox(Some("true")));
+        assert!(parse_strict_sandbox(Some("unexpected")));
+        assert!(!parse_strict_sandbox(Some("0")));
+        assert!(!parse_strict_sandbox(Some("false")));
+        assert!(!parse_strict_sandbox(Some("FALSE")));
+        assert!(!parse_strict_sandbox(Some(" no ")));
+        assert!(!parse_strict_sandbox(Some("off")));
+
+        assert!(ensure_sandbox_fallback_allowed(true, "bwrap or landlock").is_err());
+        assert!(ensure_sandbox_fallback_allowed(false, "bwrap or landlock").is_ok());
     }
 
     #[test]
@@ -2389,14 +2438,24 @@ mod tests {
     #[tokio::test]
     async fn sandboxed_command_runs_inside_workspace_on_current_host() {
         let dir = tempfile::tempdir().unwrap();
-        let mut cmd = build_command("echo hello-sandbox", dir.path(), dir.path(), true).unwrap();
-        let out = cmd.output().await.unwrap();
-        assert!(
-            out.status.success(),
-            "stderr: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "hello-sandbox");
+        match active_mode(true) {
+            SandboxMode::Unavailable => {
+                let err = build_command("echo hello-sandbox", dir.path(), dir.path(), true)
+                    .expect_err("strict sandbox must fail closed when no backend is available");
+                assert!(err.to_string().contains("OCTOS_SANDBOX_STRICT=0"), "{err}");
+            }
+            _ => {
+                let mut cmd =
+                    build_command("echo hello-sandbox", dir.path(), dir.path(), true).unwrap();
+                let out = cmd.output().await.unwrap();
+                assert!(
+                    out.status.success(),
+                    "stderr: {}",
+                    String::from_utf8_lossy(&out.stderr)
+                );
+                assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "hello-sandbox");
+            }
+        }
     }
 
     #[cfg(target_os = "macos")]

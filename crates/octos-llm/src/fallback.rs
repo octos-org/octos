@@ -23,6 +23,9 @@ use crate::{
 
 const DEFAULT_ROUTE_COOLDOWN: Duration = Duration::from_secs(60);
 const MAX_FALLBACK_CONTEXTS: usize = 128;
+const EVICTION_DROP_MAX_ATTEMPTS: usize = 2;
+const EVICTION_DROP_RETRY_DELAY: Duration = Duration::from_millis(100);
+const EVICTION_DROP_TIMEOUT: Duration = Duration::from_secs(5);
 
 struct PendingSeed {
     snapshot: ContextSnapshot,
@@ -77,6 +80,7 @@ pub struct FallbackProvider {
     cooldown_until: Arc<Mutex<Vec<Option<Instant>>>>,
     contexts: Arc<Mutex<HashMap<String, FallbackContext>>>,
     context_tick: Arc<AtomicU64>,
+    eviction_drop_failures: Arc<AtomicU64>,
 }
 
 impl FallbackProvider {
@@ -92,7 +96,13 @@ impl FallbackProvider {
             cooldown_until: Arc::new(Mutex::new(vec![None; len])),
             contexts: Arc::new(Mutex::new(HashMap::new())),
             context_tick: Arc::new(AtomicU64::new(1)),
+            eviction_drop_failures: Arc::new(AtomicU64::new(0)),
         }
+    }
+
+    /// Number of remote route-context drops that still failed after bounded retries during LRU eviction.
+    pub fn eviction_drop_failures(&self) -> u64 {
+        self.eviction_drop_failures.load(Ordering::Relaxed)
     }
 
     pub fn with_on_failover<F>(mut self, callback: F) -> Self
@@ -149,7 +159,7 @@ impl FallbackProvider {
         format!("fb-ctx-{}", NEXT.fetch_add(1, Ordering::Relaxed))
     }
 
-    fn insert_context(&self, id: String, mut ctx: FallbackContext) {
+    async fn insert_context(&self, id: String, mut ctx: FallbackContext) {
         let evicted = {
             let mut map = self.contexts.lock().unwrap();
             let mut evicted = Vec::new();
@@ -169,15 +179,85 @@ impl FallbackProvider {
             map.insert(id, ctx);
             evicted
         };
-        if !evicted.is_empty()
-            && let Ok(rt) = tokio::runtime::Handle::try_current()
-        {
+        if evicted.is_empty() {
+            return;
+        }
+        if let Ok(rt) = tokio::runtime::Handle::try_current() {
             let providers = self.providers.clone();
+            let failures = self.eviction_drop_failures.clone();
             rt.spawn(async move {
-                for route_ids in evicted {
-                    let _ = Self::drop_route_contexts(&providers, route_ids).await;
-                }
+                Self::drop_evicted_contexts(&providers, evicted, &failures, true).await;
             });
+        } else {
+            Self::drop_evicted_contexts(
+                &self.providers,
+                evicted,
+                &self.eviction_drop_failures,
+                false,
+            )
+            .await;
+        }
+    }
+
+    async fn drop_evicted_contexts(
+        providers: &[NamedProvider],
+        evicted: Vec<Vec<Option<String>>>,
+        failures: &AtomicU64,
+        has_tokio: bool,
+    ) {
+        for route_ids in evicted {
+            for (idx, route_ctx) in route_ids.into_iter().enumerate() {
+                let Some(route_ctx) = route_ctx else {
+                    continue;
+                };
+                let Some(entry) = providers.get(idx) else {
+                    continue;
+                };
+                let Some(control) = entry.provider.control() else {
+                    continue;
+                };
+                let mut last_err: Option<String> = None;
+                for attempt in 0..EVICTION_DROP_MAX_ATTEMPTS {
+                    let drop_res = if has_tokio {
+                        match tokio::time::timeout(
+                            EVICTION_DROP_TIMEOUT,
+                            control.drop_context(&route_ctx),
+                        )
+                        .await
+                        {
+                            Ok(res) => res.map_err(|e| e.to_string()),
+                            Err(_) => Err(format!(
+                                "timed out after {}s",
+                                EVICTION_DROP_TIMEOUT.as_secs()
+                            )),
+                        }
+                    } else {
+                        control
+                            .drop_context(&route_ctx)
+                            .await
+                            .map_err(|e| e.to_string())
+                    };
+                    match drop_res {
+                        Ok(()) => {
+                            last_err = None;
+                            break;
+                        }
+                        Err(err) => {
+                            last_err = Some(err);
+                            if attempt + 1 < EVICTION_DROP_MAX_ATTEMPTS && has_tokio {
+                                tokio::time::sleep(EVICTION_DROP_RETRY_DELAY).await;
+                            }
+                        }
+                    }
+                }
+                if let Some(err) = last_err {
+                    failures.fetch_add(1, Ordering::Relaxed);
+                    eprintln!(
+                        "warning: failed to drop evicted route context `{route_ctx}` on provider `{}` after {EVICTION_DROP_MAX_ATTEMPTS} attempts: {err}",
+                        entry.label
+                    );
+                }
+            }
         }
     }
 
@@ -379,7 +459,13 @@ impl SessionControl for FallbackProvider {
                         match control.create_context(Some(&parent_route_ctx)).await {
                             Ok(forked) => route_ids[idx] = Some(forked),
                             Err(err) => {
-                                let _ = Self::drop_route_contexts(&self.providers, route_ids).await;
+                                if let Err(drop_err) =
+                                    Self::drop_route_contexts(&self.providers, route_ids).await
+                                {
+                                    eprintln!(
+                                        "warning: rollback drop after failed fork also failed: {drop_err}"
+                                    );
+                                }
                                 return Err(err);
                             }
                         }
@@ -395,7 +481,8 @@ impl SessionControl for FallbackProvider {
                     pending_seed: None,
                     last_used: 0,
                 },
-            );
+            )
+            .await;
             Ok(id)
         })
     }
@@ -431,7 +518,8 @@ impl SessionControl for FallbackProvider {
                     pending_seed: None,
                     last_used: 0,
                 },
-            );
+            )
+            .await;
             Ok(Some(id))
         })
     }
@@ -1248,5 +1336,158 @@ mod tests {
             *failover_backup.events.lock().unwrap(),
             vec!["create->fb-1", "stream(Some(\"fb-1\"))"]
         );
+    }
+
+    struct FlakyDropRoute {
+        next_id: AtomicU64,
+        fail_first_drops: AtomicU64,
+        dropped: Mutex<Vec<String>>,
+        drop_attempts: AtomicU64,
+    }
+
+    impl FlakyDropRoute {
+        fn new(fail_first_drops: u64) -> Arc<Self> {
+            Arc::new(Self {
+                next_id: AtomicU64::new(0),
+                fail_first_drops: AtomicU64::new(fail_first_drops),
+                dropped: Mutex::new(Vec::new()),
+                drop_attempts: AtomicU64::new(0),
+            })
+        }
+    }
+
+    impl LlmProvider for FlakyDropRoute {
+        fn stream(&self, _request: Request) -> BoxStream<'static, Result<Event, Error>> {
+            Box::pin(futures::stream::iter(vec![Ok(Event::Done {
+                reason: StopReason::EndTurn,
+                blocks: vec![Block::Text { text: "ok".into() }],
+            })]))
+        }
+
+        fn control(&self) -> Option<&dyn SessionControl> {
+            Some(self)
+        }
+    }
+
+    impl SessionControl for FlakyDropRoute {
+        fn create_context<'a>(
+            &'a self,
+            _parent: Option<&'a str>,
+        ) -> BoxFuture<'a, Result<String, Error>> {
+            Box::pin(async move {
+                let n = self.next_id.fetch_add(1, Ordering::Relaxed) + 1;
+                Ok(format!("flaky-{n}"))
+            })
+        }
+
+        fn create_context_with_system_root<'a>(
+            &'a self,
+            _system: &'a str,
+            _tools: &'a [ToolSpec],
+        ) -> BoxFuture<'a, Result<Option<String>, Error>> {
+            Box::pin(async move {
+                let n = self.next_id.fetch_add(1, Ordering::Relaxed) + 1;
+                Ok(Some(format!("flaky-root-{n}")))
+            })
+        }
+
+        fn drop_context<'a>(&'a self, id: &'a str) -> BoxFuture<'a, Result<(), Error>> {
+            let id = id.to_string();
+            Box::pin(async move {
+                let attempt = self.drop_attempts.fetch_add(1, Ordering::Relaxed);
+                if attempt < self.fail_first_drops.load(Ordering::Relaxed) {
+                    return Err(Error::Http {
+                        status: 503,
+                        message: "transient drop failure".into(),
+                    });
+                }
+                self.dropped.lock().unwrap().push(id);
+                Ok(())
+            })
+        }
+
+        fn pin_context<'a>(
+            &'a self,
+            _id: &'a str,
+            _ttl: Duration,
+        ) -> BoxFuture<'a, Result<(), Error>> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn hint_tool_wait<'a>(
+            &'a self,
+            _id: &'a str,
+            _eta: Duration,
+        ) -> BoxFuture<'a, Result<(), Error>> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    #[tokio::test]
+    async fn eviction_retries_transient_drop_and_tracks_persistent_failures() {
+        // Transient single failure should succeed on retry #2 with 0 recorded failures.
+        let transient = FlakyDropRoute::new(1);
+        let fp = FallbackProvider::new(
+            NamedProvider::new("oasp/transient", transient.clone()),
+            vec![],
+        );
+        let ctrl = fp.control().unwrap();
+        for _ in 0..=MAX_FALLBACK_CONTEXTS {
+            ctrl.create_context_with_system_root("sys", &[])
+                .await
+                .unwrap();
+        }
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while transient.dropped.lock().unwrap().is_empty() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("evicted context should be dropped after retry");
+        assert_eq!(*transient.dropped.lock().unwrap(), vec!["flaky-root-1"]);
+        assert_eq!(transient.drop_attempts.load(Ordering::Relaxed), 2);
+        assert_eq!(fp.eviction_drop_failures(), 0);
+
+        // Persistent failure exceeds bounded retries and increments eviction_drop_failures.
+        let persistent = FlakyDropRoute::new(u64::MAX);
+        let fp_fail = FallbackProvider::new(
+            NamedProvider::new("oasp/persistent", persistent.clone()),
+            vec![],
+        );
+        let ctrl_fail = fp_fail.control().unwrap();
+        for _ in 0..=MAX_FALLBACK_CONTEXTS {
+            ctrl_fail
+                .create_context_with_system_root("sys", &[])
+                .await
+                .unwrap();
+        }
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while fp_fail.eviction_drop_failures() == 0 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("persistent eviction failure should be recorded");
+        assert_eq!(
+            persistent.drop_attempts.load(Ordering::Relaxed),
+            EVICTION_DROP_MAX_ATTEMPTS as u64
+        );
+        assert_eq!(fp_fail.eviction_drop_failures(), 1);
+    }
+
+    #[test]
+    fn eviction_cleans_up_remote_contexts_even_without_tokio_runtime() {
+        let route = FlakyDropRoute::new(0);
+        let fp = FallbackProvider::new(NamedProvider::new("oasp/non-tokio", route.clone()), vec![]);
+        let ctrl = fp.control().unwrap();
+        futures::executor::block_on(async {
+            for _ in 0..=MAX_FALLBACK_CONTEXTS {
+                ctrl.create_context_with_system_root("sys", &[])
+                    .await
+                    .unwrap();
+            }
+        });
+        assert_eq!(*route.dropped.lock().unwrap(), vec!["flaky-root-1"]);
+        assert_eq!(fp.eviction_drop_failures(), 0);
     }
 }
