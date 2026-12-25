@@ -57,6 +57,23 @@ fn row_to_message(row: &rusqlite::Row<'_>) -> rusqlite::Result<MessageRecord> {
     })
 }
 
+/// Validate that a session ID contains only `[A-Za-z0-9_-]` and has length `1..=128`.
+///
+/// Strict validation makes the mapping from `session_id` to `<sessions_dir>/<id>.jsonl`
+/// strictly injective, preventing filename collisions or path traversal.
+pub fn validate_session_id(session_id: &str) -> Result<()> {
+    if session_id.is_empty() || session_id.len() > 128 {
+        eyre::bail!("session_id must be 1..=128 characters long");
+    }
+    if !session_id
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        eyre::bail!("session_id may contain only ASCII letters, digits, '-' and '_'");
+    }
+    Ok(())
+}
+
 impl Store {
     fn jsonl_path(&self, session_id: &str) -> PathBuf {
         let safe: String = session_id
@@ -108,15 +125,19 @@ impl Store {
         team_workspace_id: Option<&str>,
         title: Option<&str>,
     ) -> Result<(SessionSummary, bool)> {
-        if let Some(sid) = session_id.filter(|s| !s.trim().is_empty())
-            && let Some(existing) = self.get_session(sid)?
-        {
-            return Ok((existing, false));
+        if let Some(sid) = session_id.filter(|s| !s.trim().is_empty()) {
+            validate_session_id(sid)?;
+            if let Some(existing) = self.get_session(sid)? {
+                return Ok((existing, false));
+            }
         }
-        let sid = session_id
-            .filter(|s| !s.trim().is_empty())
-            .map(ToOwned::to_owned)
-            .unwrap_or_else(|| format!("ses_{}", Uuid::now_v7().simple()));
+        let sid = match session_id.filter(|s| !s.trim().is_empty()) {
+            Some(sid) => {
+                validate_session_id(sid)?;
+                sid.to_string()
+            }
+            None => format!("ses_{}", Uuid::now_v7().simple()),
+        };
         let title = title
             .map(str::trim)
             .filter(|s| !s.is_empty())
@@ -695,4 +716,27 @@ fn highlight_snippet(text: &str, query: &str, radius: usize) -> String {
         out.push('…');
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validate_session_id_prevents_jsonl_filename_collisions() {
+        assert!(validate_session_id("ses_0196abc-123_XYZ").is_ok());
+        for bad in [
+            "",
+            "ses/evil",
+            "ses..evil",
+            "ses:victim",
+            "ses victim",
+            &"a".repeat(129),
+        ] {
+            assert!(
+                validate_session_id(bad).is_err(),
+                "expected invalid session_id `{bad}` to be rejected"
+            );
+        }
+    }
 }

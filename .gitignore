@@ -3,8 +3,6 @@
 /dist/
 /scripts/octos-bundle-*.tar.gz
 **/*.rs.bk
-/book/public/
-/book-zh/public/
 
 # IDE
 .idea/
@@ -69,16 +67,6 @@ test_a2.md
 !docs/SANDBOX.md
 !docs/TESTING.md
 !api/*.md
-
-# mdBook documentation site (EN + ZH)
-!book/book.toml
-!book/src/**/*.md
-!book/theme/*.css
-!book/theme/*.hbs
-!book-zh/book.toml
-!book-zh/src/**/*.md
-!book-zh/theme/*.css
-!book-zh/theme/*.hbs
 
 tsconfig.tsbuildinfo
 .superpowers/

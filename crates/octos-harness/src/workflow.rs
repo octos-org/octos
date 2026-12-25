@@ -340,9 +340,15 @@ impl WorkflowRunner<'_> {
                         continue;
                     }
 
+                    const MAX_ROLE_POOLS: usize = 32;
                     let needs_mcp = !matches!(job.allowed_tools.as_deref(), Some([]));
                     let mcp = if needs_mcp {
                         if !role_mcps.contains_key(&job.identity) {
+                            if role_mcps.len() >= MAX_ROLE_POOLS {
+                                bail!(
+                                    "workflow_run exceeded maximum distinct role MCP pool limit ({MAX_ROLE_POOLS})"
+                                );
+                            }
                             let cloned = self
                                 .agent
                                 .mcp
@@ -359,6 +365,11 @@ impl WorkflowRunner<'_> {
                         None
                     } else {
                         if !role_sessions.contains_key(&job.identity) {
+                            if role_sessions.len() >= MAX_ROLE_POOLS {
+                                bail!(
+                                    "workflow_run exceeded maximum distinct role session pool limit ({MAX_ROLE_POOLS})"
+                                );
+                            }
                             let instr = job
                                 .system_instructions
                                 .as_deref()
@@ -629,6 +640,32 @@ impl WorkflowRunner<'_> {
                             "error": "worker returned empty text for output_path"
                         });
                     }
+                    if self.agent.config.require_approval {
+                        let synthetic = ToolCall {
+                            id: format!("wf-out-{}-{}", job.item, job.phase),
+                            name: "write_file".into(),
+                            arguments: json!({ "path": rel }),
+                            signature: None,
+                            invalid_arguments: false,
+                        };
+                        let approved = match self.host.approvals() {
+                            Some(sink) => tokio::select! {
+                                _ = cancel.cancelled() => false,
+                                ok = sink.approve(&synthetic, self.workspace) => ok,
+                            },
+                            None => false,
+                        };
+                        if !approved {
+                            return json!({
+                                "item": job.item,
+                                "phase": job.phase,
+                                "role": job.role,
+                                "ok": false,
+                                "model_calls": spent,
+                                "error": format!("worker output write `{rel}` denied by approval policy")
+                            });
+                        }
+                    }
                     if let Err(err) = write_worker_output(self.workspace, rel, &text) {
                         return json!({
                             "item": job.item,
@@ -726,19 +763,47 @@ fn write_worker_output(workspace: &Path, rel: &str, text: &str) -> Result<()> {
         bail!("output_path must be a clean workspace-relative path");
     }
     let canon_root = workspace.canonicalize()?;
-    let dest = canon_root.join(rel);
-    let parent = dest
-        .parent()
-        .ok_or_else(|| eyre!("output_path has no parent directory"))?;
-    std::fs::create_dir_all(parent)?;
-    let canon_parent = parent.canonicalize()?;
+    let rel_path = Path::new(rel);
+    let file_name = rel_path
+        .file_name()
+        .ok_or_else(|| eyre!("output_path missing file name"))?;
+
+    // Walk and create each parent directory component strictly inside canon_root,
+    // rejecting any symlink component BEFORE creating subdirectories.
+    let mut cur = canon_root.clone();
+    if let Some(parent) = rel_path.parent() {
+        for comp in parent.components() {
+            let Component::Normal(seg) = comp else {
+                bail!("output_path must contain only normal path components");
+            };
+            cur.push(seg);
+            match std::fs::symlink_metadata(&cur) {
+                Ok(meta) => {
+                    if meta.file_type().is_symlink() || !meta.is_dir() {
+                        bail!("output_path parent component is a symlink or non-directory");
+                    }
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    std::fs::create_dir(&cur)?;
+                }
+                Err(err) => return Err(err.into()),
+            }
+        }
+    }
+    let canon_parent = cur.canonicalize()?;
     if !canon_parent.starts_with(&canon_root) {
         bail!("output_path escapes workspace");
+    }
+    let dest = canon_parent.join(file_name);
+    if let Ok(meta) = std::fs::symlink_metadata(&dest)
+        && meta.file_type().is_symlink()
+    {
+        bail!("refusing to overwrite symlink at output_path");
     }
     let seq = RUN_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp = canon_parent.join(format!(".wf-out-{}-{seq}.tmp", std::process::id()));
     std::fs::write(&tmp, text.as_bytes())?;
-    std::fs::rename(&tmp, canon_parent.join(dest.file_name().unwrap()))?;
+    std::fs::rename(&tmp, dest)?;
     Ok(())
 }
 
@@ -837,6 +902,20 @@ mod tests {
             other => panic!("expected image block, got {other:?}"),
         }
         assert!(load_image_attachment(&dir, "../escape.png").is_err());
+
+        #[cfg(unix)]
+        {
+            let outside = tempfile::tempdir().unwrap();
+            std::os::unix::fs::symlink(outside.path(), dir.join("linkdir")).unwrap();
+            assert!(
+                write_worker_output(&dir, "linkdir/nested/pwn.txt", "bad").is_err(),
+                "must reject symlinked parent directory before creating subdirs"
+            );
+            assert!(
+                !outside.path().join("nested").exists(),
+                "must not create directories outside workspace through symlink"
+            );
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }

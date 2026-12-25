@@ -19,7 +19,8 @@ CI pins Rust `1.97.1` with `--locked`:
 
 ```bash
 cargo +1.97.1 fmt --all -- --check
-cargo +1.97.1 clippy --workspace --all-targets --locked -- -D warnings
+cargo +1.97.1 check --workspace --all-targets --locked
+cargo +1.97.1 clippy --workspace --all-targets --locked            # add -- -D warnings locally
 cargo +1.97.1 test --workspace --locked
 cargo +1.97.1 test -p octos-harness test_name   # one crate, one test
 ```

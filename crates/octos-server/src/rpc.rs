@@ -257,16 +257,18 @@ pub async fn dispatch(
         // -------------------------------------------------------------------
         methods::SESSION_OPEN => {
             let p: SessionOpenParams = parse_params(params)?;
-            if let Some(sid) = p.session_id.as_deref().filter(|s| !s.is_empty())
-                && let Some(existing) = state.store.get_session(sid).map_err(map_store_err)?
-            {
-                authorize_session_read(state, identity, &existing)?;
-                let session = attach_session_seat(state, identity, existing)?;
-                return Ok(serde_json::to_value(SessionOpenResult {
-                    session,
-                    created: false,
-                })
-                .unwrap_or(json!({})));
+            if let Some(sid) = p.session_id.as_deref().filter(|s| !s.is_empty()) {
+                octos_store::validate_session_id(sid)
+                    .map_err(|e| RpcError::invalid_params(e.to_string()))?;
+                if let Some(existing) = state.store.get_session(sid).map_err(map_store_err)? {
+                    authorize_session_read(state, identity, &existing)?;
+                    let session = attach_session_seat(state, identity, existing)?;
+                    return Ok(serde_json::to_value(SessionOpenResult {
+                        session,
+                        created: false,
+                    })
+                    .unwrap_or(json!({})));
+                }
             }
             let profile_id = resolve_scoped_profile_id(identity, p.profile_id.as_deref())?;
             let (workspace_root, team_ws_id) = if let Some(tws_id) =
@@ -1341,9 +1343,6 @@ async fn handle_turn_start(
         return Err(RpcError::permission_denied(
             "full permission profile requires solo mode or admin authority",
         ));
-    }
-    if perm == PermissionProfile::ReadOnly && sess.team_workspace_id.is_some() {
-        // ReadOnly permission is always allowed for editors/owners too.
     }
     if p.permission_profile.is_some() {
         let _ = state

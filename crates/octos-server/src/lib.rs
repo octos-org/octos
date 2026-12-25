@@ -163,12 +163,13 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             auth::require_auth,
         ));
 
+    let solo_mode = state.config.solo_mode;
     let cors = CorsLayer::new()
-        .allow_origin(AllowOrigin::predicate(|origin, _| {
+        .allow_origin(AllowOrigin::predicate(move |origin, req_parts| {
             origin
                 .to_str()
                 .ok()
-                .is_some_and(auth::is_allowed_browser_origin)
+                .is_some_and(|raw| auth::is_allowed_cors_origin(raw, &req_parts.headers, solo_mode))
         }))
         .allow_methods(Any)
         .allow_headers(AllowHeaders::mirror_request());
@@ -1139,6 +1140,7 @@ mod tests {
         let local_cookie = Request::builder()
             .uri("/api/auth/me")
             .header("cookie", format!("octos_session={tok}"))
+            .header("host", "127.0.0.1:8080")
             .header("origin", "http://localhost:5173")
             .body(Body::empty())
             .unwrap();
@@ -1150,6 +1152,24 @@ mod tests {
                 .unwrap()
                 .status(),
             StatusCode::OK
+        );
+
+        // Localhost Origin against a remote multi-user Host must be rejected (blocks localhost CSWSH).
+        let remote_localhost_cookie = Request::builder()
+            .uri("/api/auth/me")
+            .header("cookie", format!("octos_session={tok}"))
+            .header("host", "octos.example.com")
+            .header("origin", "http://localhost:5173")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(
+            multi_app
+                .clone()
+                .oneshot(remote_localhost_cookie)
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::FORBIDDEN
         );
 
         // Same-origin LAN & reverse-proxy cookie requests succeed without OCTOS_CORS_ORIGINS

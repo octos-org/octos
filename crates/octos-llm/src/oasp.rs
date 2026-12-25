@@ -1524,33 +1524,50 @@ impl SessionControl for OaspProvider {
                     }
                     let root_ctx_id = forked.ctx_id;
                     let tick = self.next_held_tick();
-                    let mut roots = self.system_roots.lock().unwrap();
-                    if let Some(existing) = roots
-                        .iter_mut()
-                        .find(|entry| entry.system == system && entry.tools == tools)
+                    let mut evicted_roots: Vec<String> = Vec::new();
                     {
-                        existing.server_ctx_id = root_ctx_id.clone();
-                        existing.engine_epoch_id = epoch;
-                        existing.last_used = tick;
-                    } else {
-                        while roots.len() >= MAX_SYSTEM_ROOTS {
-                            if let Some((oldest_idx, _)) = roots
-                                .iter()
-                                .enumerate()
-                                .min_by_key(|(_, entry)| entry.last_used)
-                            {
-                                roots.swap_remove(oldest_idx);
-                            } else {
-                                break;
+                        let mut roots = self.system_roots.lock().unwrap();
+                        if let Some(existing) = roots
+                            .iter_mut()
+                            .find(|entry| entry.system == system && entry.tools == tools)
+                        {
+                            let old =
+                                std::mem::replace(&mut existing.server_ctx_id, root_ctx_id.clone());
+                            if !old.is_empty() && old != root_ctx_id {
+                                evicted_roots.push(old);
                             }
+                            existing.engine_epoch_id = epoch;
+                            existing.last_used = tick;
+                        } else {
+                            while roots.len() >= MAX_SYSTEM_ROOTS {
+                                if let Some((oldest_idx, _)) = roots
+                                    .iter()
+                                    .enumerate()
+                                    .min_by_key(|(_, entry)| entry.last_used)
+                                {
+                                    let removed = roots.swap_remove(oldest_idx);
+                                    if !removed.server_ctx_id.is_empty() {
+                                        evicted_roots.push(removed.server_ctx_id);
+                                    }
+                                } else {
+                                    break;
+                                }
+                            }
+                            roots.push(SystemRoot {
+                                system: system.to_string(),
+                                tools: tools.to_vec(),
+                                server_ctx_id: root_ctx_id.clone(),
+                                engine_epoch_id: epoch,
+                                last_used: tick,
+                            });
                         }
-                        roots.push(SystemRoot {
-                            system: system.to_string(),
-                            tools: tools.to_vec(),
-                            server_ctx_id: root_ctx_id.clone(),
-                            engine_epoch_id: epoch,
-                            last_used: tick,
-                        });
+                    }
+                    for evicted in evicted_roots {
+                        let _ = tokio::time::timeout(
+                            Duration::from_secs(5),
+                            client.ctx_drop(&evicted, false),
+                        )
+                        .await;
                     }
                     root_ctx_id
                 }

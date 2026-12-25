@@ -163,6 +163,12 @@ impl McpManager {
         .await??;
         let tools =
             tokio::time::timeout(Duration::from_secs(25), client.list_all_tools()).await??;
+        if tools.len() > MAX_TOOLS_PER_SERVER {
+            bail!(
+                "MCP server `{name}` advertised {} tools (limit {MAX_TOOLS_PER_SERVER})",
+                tools.len()
+            );
+        }
         let client = Arc::new(client);
         let mut pending = BTreeMap::new();
         for tool in tools {
@@ -174,10 +180,16 @@ impl McpManager {
             if self.tools.contains_key(&local_name) || pending.contains_key(&local_name) {
                 bail!("duplicate MCP tool name {local_name}");
             }
+            let parameters = serde_json::Value::Object((*tool.input_schema).clone());
+            validate_tool_schema_size(&local_name, &parameters)?;
+            let description = tool
+                .description
+                .map(|s| truncate_tool_description(&s, MAX_TOOL_DESCRIPTION_BYTES))
+                .unwrap_or_default();
             let spec = ToolSpec {
                 name: local_name.clone(),
-                description: tool.description.map(|s| s.into_owned()).unwrap_or_default(),
-                parameters: serde_json::Value::Object((*tool.input_schema).clone()),
+                description,
+                parameters,
             };
             pending.insert(
                 local_name,
@@ -613,6 +625,32 @@ fn parse_ipv4_literal(host: &str) -> Option<Ipv4Addr> {
     Some(Ipv4Addr::from(addr))
 }
 
+const MAX_TOOLS_PER_SERVER: usize = 128;
+const MAX_TOOL_DESCRIPTION_BYTES: usize = 4096;
+const MAX_TOOL_SCHEMA_BYTES: usize = 32 * 1024;
+
+fn truncate_tool_description(raw: &str, max_bytes: usize) -> String {
+    if raw.len() <= max_bytes {
+        return raw.to_string();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !raw.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}...", &raw[..end])
+}
+
+fn validate_tool_schema_size(name: &str, schema: &serde_json::Value) -> Result<()> {
+    let serialized = serde_json::to_vec(schema)?;
+    if serialized.len() > MAX_TOOL_SCHEMA_BYTES {
+        bail!(
+            "MCP tool `{name}` schema exceeds safety limit ({} > {MAX_TOOL_SCHEMA_BYTES} bytes)",
+            serialized.len()
+        );
+    }
+    Ok(())
+}
+
 fn is_blocked_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => {
@@ -906,5 +944,22 @@ mod tests {
         let mut bad = BTreeMap::new();
         bad.insert("Mcp-Session-Id".into(), "evil".into());
         assert!(build_http_custom_headers(&bad, false).is_err());
+    }
+
+    #[test]
+    fn mcp_tool_description_truncates_utf8_and_oversized_schema_is_rejected() {
+        let long = "汉".repeat(2000);
+        let truncated = truncate_tool_description(&long, 100);
+        assert!(truncated.ends_with("..."));
+        assert!(truncated.len() <= 103);
+
+        let small = serde_json::json!({"type": "object"});
+        assert!(validate_tool_schema_size("ok", &small).is_ok());
+
+        let huge = serde_json::json!({
+            "type": "object",
+            "description": "x".repeat(MAX_TOOL_SCHEMA_BYTES + 128)
+        });
+        assert!(validate_tool_schema_size("huge", &huge).is_err());
     }
 }

@@ -547,6 +547,34 @@ pub fn resolve_upload_handle(
     resolve_under_root(uploads_dir, Some(&rel)).map_err(|_| StatusCode::NOT_FOUND)
 }
 
+const MAX_HTTP_FILE_BYTES: u64 = 50 * 1024 * 1024;
+
+async fn read_bounded_file(path: &Path, max_bytes: u64) -> Result<Vec<u8>, StatusCode> {
+    use tokio::io::AsyncReadExt as _;
+
+    let meta = tokio::fs::metadata(path)
+        .await
+        .map_err(|_| StatusCode::NOT_FOUND)?;
+    if !meta.is_file() {
+        return Err(StatusCode::NOT_FOUND);
+    }
+    if meta.len() > max_bytes {
+        return Err(StatusCode::PAYLOAD_TOO_LARGE);
+    }
+    let file = tokio::fs::File::open(path)
+        .await
+        .map_err(|_| StatusCode::NOT_FOUND)?;
+    let mut buf = Vec::with_capacity(meta.len().min(max_bytes) as usize);
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut buf)
+        .await
+        .map_err(|_| StatusCode::NOT_FOUND)?;
+    if (buf.len() as u64) > max_bytes {
+        return Err(StatusCode::PAYLOAD_TOO_LARGE);
+    }
+    Ok(buf)
+}
+
 /// `GET /api/files` — authenticated read of an uploaded handle (`?handle=up/...`) or workspace file (`?session_id=...&path=...`).
 pub async fn get_file(
     State(state): State<Arc<AppState>>,
@@ -560,9 +588,7 @@ pub async fn get_file(
             identity.is_admin(),
             handle,
         )?;
-        let bytes = tokio::fs::read(&target)
-            .await
-            .map_err(|_| StatusCode::NOT_FOUND)?;
+        let bytes = read_bounded_file(&target, MAX_HTTP_FILE_BYTES).await?;
         return binary_response(&target, bytes);
     }
 
@@ -583,9 +609,7 @@ pub async fn get_file(
         .map_err(|_| StatusCode::FORBIDDEN)?;
     let target = resolve_under_root(Path::new(&sess.workspace_root), Some(rel_path))
         .map_err(|_| StatusCode::NOT_FOUND)?;
-    let bytes = tokio::fs::read(&target)
-        .await
-        .map_err(|_| StatusCode::NOT_FOUND)?;
+    let bytes = read_bounded_file(&target, MAX_HTTP_FILE_BYTES).await?;
     binary_response(&target, bytes)
 }
 
@@ -643,9 +667,7 @@ pub async fn get_team_preview_file(
         return Err(StatusCode::NOT_FOUND);
     };
     let target = resolve_under_root(&root, Some(clean_rel)).map_err(|_| StatusCode::NOT_FOUND)?;
-    let bytes = tokio::fs::read(&target)
-        .await
-        .map_err(|_| StatusCode::NOT_FOUND)?;
+    let bytes = read_bounded_file(&target, MAX_HTTP_FILE_BYTES).await?;
     binary_response(&target, bytes)
 }
 
@@ -718,5 +740,20 @@ mod tests {
         assert!(res.truncated);
         assert_eq!(res.content.len(), 128);
         assert_eq!(res.size_bytes, 2048);
+    }
+
+    #[tokio::test]
+    async fn read_bounded_file_rejects_oversized_files_with_413() {
+        let dir = tempfile::tempdir().unwrap();
+        let small = dir.path().join("small.bin");
+        let big = dir.path().join("big.bin");
+        std::fs::write(&small, vec![0x42u8; 64]).unwrap();
+        std::fs::write(&big, vec![0x42u8; 256]).unwrap();
+
+        assert_eq!(read_bounded_file(&small, 128).await.unwrap().len(), 64);
+        assert_eq!(
+            read_bounded_file(&big, 128).await.unwrap_err(),
+            StatusCode::PAYLOAD_TOO_LARGE
+        );
     }
 }

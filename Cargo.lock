@@ -1556,12 +1556,10 @@ dependencies = [
  "octos-ui-protocol",
  "rand 0.8.8",
  "rusqlite",
- "serde",
  "serde_json",
  "sha2",
  "subtle",
  "tempfile",
- "tracing",
  "uuid",
 ]
 
@@ -1572,7 +1570,6 @@ dependencies = [
  "chrono",
  "serde",
  "serde_json",
- "uuid",
 ]
 
 [[package]]
