@@ -63,6 +63,8 @@ test_a2.md
 # Tracked 3.0 documentation under docs/ and api/
 !docs/ARCHITECTURE.md
 !docs/CI_POLICY.md
+!docs/CONFIGURATION.md
+!docs/GAAC.md
 !docs/EXTENSIONS.md
 !docs/SANDBOX.md
 !docs/TESTING.md

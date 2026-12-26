@@ -43,3 +43,11 @@ cargo +1.97.1 test -p octos-cli --locked
 
 - `crates/octos-cli/tests/sandbox_helper.rs` tests single-binary self-reexec sandboxing (`__octos-sandbox-exec` for Linux Landlock+seccomp and Windows AppContainer) against the compiled `octos` binary.
 - In restricted containers where `bwrap` cannot create user namespaces and `cargo test --lib` runs the `libtest` binary rather than `octos`, unit tests verify fail-closed rejection while the integration tests verify real Landlock+seccomp confinement against the compiled `octos` binary.
+
+## Comparing inference runs
+
+Use the [GAAC examples](GAAC.md) with a real model and a separate data directory for each transport. Record the Git revision, model revision, task set and version, tool availability, sampling settings, context and output budgets, concurrency and timeout. Keep these fixed when changing a single variable. Report cold starts separately from resumed sessions.
+
+For coding tasks, check the resulting workspace with the benchmark's own verifier. Count failures, cancellations and timeouts in the run summary. Include the number of tasks, score, latency distribution, token usage and retries. A passing workspace test suite does not establish a benchmark score.
+
+For diagnosis, set `OCTOS_RECORD` to a private file outside the checkout. The [recorder](../crates/octos-harness/src/record.rs) appends JSON lines and may include model text, reasoning, tool arguments and results. Use a fresh file for each run. Review and redact traces before sharing. On HTTP streams, distinguish transport activity from semantic progress when investigating idle timeouts.
