@@ -18,7 +18,12 @@ use tokio_util::sync::CancellationToken;
 
 const OUTPUT_BYTES: usize = 24_000;
 const MAX_JOBS: usize = 64;
+const MAX_LIVE_JOBS: usize = 16;
 const COMPLETED_JOB_TTL: Duration = Duration::from_secs(600);
+pub(crate) const DEFAULT_WAIT: Duration = Duration::from_secs(60);
+pub(crate) const MAX_WAIT: Duration = Duration::from_secs(600);
+pub(crate) const DEFAULT_DEADLINE: Duration = Duration::from_secs(1800);
+pub(crate) const MAX_DEADLINE: Duration = Duration::from_secs(3600);
 
 #[derive(Default)]
 pub(crate) struct Commands {
@@ -34,7 +39,9 @@ struct FinishedJob {
 
 struct Job {
     child_id: Option<u32>,
-    backgrounded: AtomicBool,
+    /// True only when explicitly started with `background=true`; auto-yielded
+    /// foreground commands stay `false` so turn completion and cancellation reap them.
+    explicit_background: bool,
     reaped: Arc<AtomicBool>,
     done: watch::Receiver<Option<FinishedJob>>,
     output: Arc<Mutex<Buffer>>,
@@ -74,7 +81,7 @@ impl Commands {
             let mut map = self.jobs.lock().unwrap_or_else(|e| e.into_inner());
             let fg_ids: Vec<u64> = map
                 .iter()
-                .filter(|(_, job)| !job.backgrounded.load(Ordering::SeqCst))
+                .filter(|(_, job)| !job.explicit_background)
                 .map(|(&id, _)| id)
                 .collect();
             fg_ids
@@ -123,6 +130,7 @@ impl Commands {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn exec(
         &self,
         script: &str,
@@ -130,15 +138,26 @@ impl Commands {
         cwd: &Path,
         sandbox: bool,
         wait: Duration,
+        deadline: Duration,
         background: bool,
     ) -> Result<(String, bool)> {
         {
             let mut jobs = self.jobs.lock().unwrap_or_else(|e| e.into_inner());
             Self::reap_completed(&mut jobs, Instant::now(), COMPLETED_JOB_TTL, MAX_JOBS, None);
+            let live_count = jobs
+                .values()
+                .filter(|job| job.done.borrow().is_none())
+                .count();
+            if live_count >= MAX_LIVE_JOBS {
+                bail!(
+                    "too many running background commands ({live_count}/{MAX_LIVE_JOBS}); poll or cancel an existing job_id first"
+                );
+            }
             if jobs.len() >= MAX_JOBS {
                 bail!("too many background commands");
             }
         }
+        let deadline = deadline.clamp(Duration::from_millis(1), MAX_DEADLINE);
         let (mut command, scratch_guard) =
             crate::sandbox::build_command_with_guard(script, root, cwd, sandbox)?;
         command
@@ -165,7 +184,7 @@ impl Commands {
         let reaped = Arc::new(AtomicBool::new(false));
         let job = Arc::new(Job {
             child_id,
-            backgrounded: AtomicBool::new(background),
+            explicit_background: background,
             reaped: reaped.clone(),
             done,
             output: output.clone(),
@@ -190,7 +209,7 @@ impl Commands {
                     )
                 }
                 _ = cancel.cancelled() => ("cancelled".into(), false),
-                _ = tokio::time::sleep(Duration::from_secs(1800)) => ("time limit exceeded".into(), false),
+                _ = tokio::time::sleep(deadline) => ("time limit exceeded".into(), false),
             };
             if !reaped_now {
                 stop_group(child_id);
@@ -215,6 +234,59 @@ impl Commands {
         });
         self.poll(id, if background { Duration::ZERO } else { wait })
             .await
+    }
+
+    pub(crate) async fn stop_job(&self, id: u64) -> Result<(String, bool)> {
+        let job = {
+            let mut jobs = self.jobs.lock().unwrap_or_else(|e| e.into_inner());
+            Self::reap_completed(
+                &mut jobs,
+                Instant::now(),
+                COMPLETED_JOB_TTL,
+                MAX_JOBS,
+                Some(id),
+            );
+            jobs.remove(&id)
+                .ok_or_else(|| eyre!("unknown or collected job {id}"))?
+        };
+        let already_done = job.done.borrow().as_ref().map(|d| d.status.clone());
+        let was_already_done = already_done.is_some();
+        let status = match already_done {
+            Some(status) => status,
+            None => {
+                if should_stop_group(&job) {
+                    stop_group(job.child_id);
+                }
+                job.cancel.cancel();
+                let mut done = job.done.clone();
+                if done.borrow().is_none() {
+                    let _ = tokio::time::timeout(Duration::from_secs(2), done.changed()).await;
+                }
+                done.borrow()
+                    .as_ref()
+                    .map(|d| d.status.clone())
+                    .unwrap_or_else(|| "cancelled".into())
+            }
+        };
+        let mut buffer = job.output.lock().unwrap_or_else(|e| e.into_inner());
+        let bytes: Vec<_> = buffer.bytes.drain(..).collect();
+        let prefix = if std::mem::take(&mut buffer.truncated) {
+            "[output truncated]\n"
+        } else {
+            ""
+        };
+        let text = String::from_utf8_lossy(&bytes);
+        if was_already_done {
+            Ok((
+                format!("Job {id} already finished (Exit: {status}).\n{prefix}{text}"),
+                status != "0",
+            ))
+        } else {
+            Ok((
+                format!("Stopped job {id} (status: {status}).\n{prefix}{text}"),
+                false,
+            ))
+        }
     }
 
     pub(crate) async fn poll(&self, id: u64, wait: Duration) -> Result<(String, bool)> {
@@ -253,13 +325,16 @@ impl Commands {
                 Ok((format!("Exit: {status}\n{prefix}{text}"), status != "0"))
             }
             None => {
-                job.backgrounded.store(true, Ordering::SeqCst);
-                Ok((
+                let scope_note = if job.explicit_background {
                     format!(
-                        "Running in background. job_id={id}. Poll exec_command with job_id={id}.\n{prefix}{text}"
-                    ),
-                    false,
-                ))
+                        "Running in background. job_id={id}. Poll exec_command with job_id={id} or stop with job_id={id}, cancel=true."
+                    )
+                } else {
+                    format!(
+                        "Command still running (turn-scoped; stops when this turn ends). job_id={id}. Poll exec_command with job_id={id} or stop with job_id={id}, cancel=true."
+                    )
+                };
+                Ok((format!("{scope_note}\n{prefix}{text}"), false))
             }
         }
     }
@@ -342,6 +417,7 @@ mod tests {
                 dir.path(),
                 false,
                 Duration::from_secs(5),
+                DEFAULT_DEADLINE,
                 true,
             )
             .await
@@ -368,6 +444,7 @@ mod tests {
                     dir.path(),
                     false,
                     Duration::from_secs(5),
+                    DEFAULT_DEADLINE,
                     false,
                 )
                 .await
@@ -388,7 +465,7 @@ mod tests {
         let reaped = Arc::new(AtomicBool::new(false));
         let job = Job {
             child_id: Some(999_999),
-            backgrounded: AtomicBool::new(true),
+            explicit_background: true,
             reaped: reaped.clone(),
             done: rx,
             output: Arc::new(Mutex::new(Buffer::default())),
@@ -420,7 +497,7 @@ mod tests {
             }));
             Arc::new(Job {
                 child_id: None,
-                backgrounded: AtomicBool::new(true),
+                explicit_background: true,
                 reaped: Arc::new(AtomicBool::new(finished_at.is_some())),
                 done: rx,
                 output: Arc::new(Mutex::new(Buffer::default())),
@@ -473,6 +550,7 @@ mod tests {
                 dir.path(),
                 false,
                 Duration::from_secs(5),
+                DEFAULT_DEADLINE,
                 true,
             )
             .await
@@ -496,6 +574,7 @@ mod tests {
                 dir.path(),
                 false,
                 Duration::from_secs(5),
+                DEFAULT_DEADLINE,
                 true,
             )
             .await
@@ -509,7 +588,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn capacity_64_evicts_completed_jobs_but_rejects_64_live_jobs() {
+    async fn capacity_evicts_completed_jobs_and_caps_live_jobs() {
         let dir = tempfile::tempdir().unwrap();
         let commands = Commands::default();
 
@@ -525,7 +604,7 @@ mod tests {
                     id,
                     Arc::new(Job {
                         child_id: None,
-                        backgrounded: AtomicBool::new(true),
+                        explicit_background: true,
                         reaped: Arc::new(AtomicBool::new(true)),
                         done: rx,
                         output: Arc::new(Mutex::new(Buffer::default())),
@@ -542,6 +621,7 @@ mod tests {
                 dir.path(),
                 false,
                 Duration::from_secs(5),
+                DEFAULT_DEADLINE,
                 false,
             )
             .await
@@ -549,16 +629,16 @@ mod tests {
         assert!(!err, "{out}");
         assert!(out.contains("ok"), "{out}");
 
-        // Fill table with 64 live jobs; admitting a 65th fails with "too many background commands".
+        // Fill table with MAX_LIVE_JOBS live jobs; admitting another fails with a clear limit error.
         {
             let mut map = commands.jobs.lock().unwrap();
-            for id in 100..164 {
+            for id in 100..(100 + MAX_LIVE_JOBS as u64) {
                 let (_tx, rx) = watch::channel(None);
                 map.insert(
                     id,
                     Arc::new(Job {
                         child_id: None,
-                        backgrounded: AtomicBool::new(true),
+                        explicit_background: true,
                         reaped: Arc::new(AtomicBool::new(false)),
                         done: rx,
                         output: Arc::new(Mutex::new(Buffer::default())),
@@ -574,13 +654,97 @@ mod tests {
                 dir.path(),
                 false,
                 Duration::from_secs(5),
+                DEFAULT_DEADLINE,
                 false,
             )
             .await
             .unwrap_err();
         assert!(
-            err.to_string().contains("too many background commands"),
+            err.to_string()
+                .contains("too many running background commands"),
             "{err}"
         );
+    }
+
+    #[tokio::test]
+    async fn auto_yielded_job_stays_turn_scoped_while_explicit_background_survives_and_stop_job_kills()
+     {
+        let dir = tempfile::tempdir().unwrap();
+        let commands = Commands::default();
+
+        // Foreground command that auto-yields after 50ms must NOT become explicit_background.
+        let (fg_out, fg_err) = commands
+            .exec(
+                "sleep 30",
+                dir.path(),
+                dir.path(),
+                false,
+                Duration::from_millis(50),
+                DEFAULT_DEADLINE,
+                false,
+            )
+            .await
+            .unwrap();
+        assert!(!fg_err, "{fg_out}");
+        assert!(fg_out.contains("turn-scoped"), "{fg_out}");
+        assert!(fg_out.contains("job_id=1"), "{fg_out}");
+
+        // Explicit background job stays alive across `stop_foreground_and_wait`.
+        let (bg_out, bg_err) = commands
+            .exec(
+                "sleep 30",
+                dir.path(),
+                dir.path(),
+                false,
+                Duration::from_millis(50),
+                DEFAULT_DEADLINE,
+                true,
+            )
+            .await
+            .unwrap();
+        assert!(!bg_err, "{bg_out}");
+        assert!(bg_out.contains("job_id=2"), "{bg_out}");
+
+        // Ending the turn reaps job #1 (auto-yielded foreground), leaves job #2 (explicit bg).
+        commands.stop_foreground_and_wait().await;
+        {
+            let map = commands.jobs.lock().unwrap();
+            assert!(
+                !map.contains_key(&1),
+                "auto-yielded job must be reaped at turn end"
+            );
+            assert!(
+                map.contains_key(&2),
+                "explicit background job must survive turn end"
+            );
+        }
+
+        // Explicit `stop_job(2)` terminates and removes job #2.
+        let (stopped, stop_err) = commands.stop_job(2).await.unwrap();
+        assert!(!stop_err, "{stopped}");
+        assert!(stopped.contains("Stopped job 2"), "{stopped}");
+        assert!(commands.jobs.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn deadline_kills_command_and_reports_time_limit_exceeded() {
+        let dir = tempfile::tempdir().unwrap();
+        let commands = Commands::default();
+        let (out, err) = commands
+            .exec(
+                "echo started && sleep 30",
+                dir.path(),
+                dir.path(),
+                false,
+                Duration::from_secs(3),
+                Duration::from_millis(120),
+                false,
+            )
+            .await
+            .unwrap();
+        assert!(err, "deadline expiry must return is_error=true: {out}");
+        assert!(out.contains("Exit: time limit exceeded"), "{out}");
+        assert!(out.contains("started"), "{out}");
+        assert!(commands.jobs.lock().unwrap().is_empty());
     }
 }
