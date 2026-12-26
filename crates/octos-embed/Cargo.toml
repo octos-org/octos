@@ -1,0 +1,23 @@
+[package]
+name = "octos-embed"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Pure-Rust local GGUF embedding inference engine for Octos (EmbeddingGemma-300M, zero C++/CMake)."
+
+[lints]
+workspace = true
+
+[dependencies]
+async-trait = { workspace = true }
+dirs = { workspace = true }
+eyre = { workspace = true }
+octos-llm = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }

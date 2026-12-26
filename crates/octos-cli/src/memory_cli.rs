@@ -5,8 +5,9 @@ use std::sync::Arc;
 
 use clap::Subcommand;
 use eyre::{Result, bail};
+use octos_embed::default_embedder;
 use octos_harness::MemoryHandle;
-use octos_llm::{EmbeddingProvider, HttpProvider, LlmProvider, OpenAIEmbedder, Protocol};
+use octos_llm::{HttpProvider, LlmProvider, Protocol};
 use octos_memory::{NoteKind, NoteOrigin, RecordKind, consolidate};
 use octos_server::harness_backend::parse_protocol;
 use octos_server::memory::profile_memory_data_dir;
@@ -54,11 +55,17 @@ pub enum MemoryCommands {
         #[arg(short, long)]
         model: Option<String>,
     },
+    /// Backfill missing semantic vectors for indexed bank pages, episodes, and records.
+    Reindex {
+        /// Maximum number of records to vectorize in this pass.
+        #[arg(short, long, default_value_t = 500)]
+        limit: usize,
+    },
 }
 
 pub async fn run_memory(data_dir: &Path, profile: &str, action: MemoryCommands) -> Result<()> {
     let mem_data_dir = profile_memory_data_dir(data_dir, profile)?;
-    let embedder = OpenAIEmbedder::from_env().map(|e| Arc::new(e) as Arc<dyn EmbeddingProvider>);
+    let embedder = default_embedder(&mem_data_dir);
     let handle = MemoryHandle::open(&mem_data_dir, embedder)?;
 
     match action {
@@ -77,10 +84,9 @@ pub async fn run_memory(data_dir: &Path, profile: &str, action: MemoryCommands) 
             );
             println!(
                 "Embedder:        {}",
-                if handle.embedder().is_some() {
-                    "configured (HTTP)"
-                } else {
-                    "none (BM25-only)"
+                match handle.embedder() {
+                    Some(emb) => format!("{} ({}d)", emb.provider_id(), emb.dimension()),
+                    None => "none (BM25-only)".to_string(),
                 }
             );
             Ok(())
@@ -207,6 +213,21 @@ pub async fn run_memory(data_dir: &Path, profile: &str, action: MemoryCommands) 
             for err in &outcome.errors {
                 eprintln!("  error: {err}");
             }
+            Ok(())
+        }
+
+        MemoryCommands::Reindex { limit } => {
+            let Some(emb) = handle.embedder() else {
+                bail!(
+                    "no embedder configured (install ~/.octos/models/embeddinggemma-300M-Q8_0.gguf or set OCTOS_EMBEDDING_API_KEY)"
+                );
+            };
+            let stored = handle.backfill_vectors(limit).await?;
+            println!(
+                "Reindexed {stored} record(s) with {} ({}d).",
+                emb.provider_id(),
+                emb.dimension()
+            );
             Ok(())
         }
     }

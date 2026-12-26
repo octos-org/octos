@@ -10,8 +10,9 @@ use std::sync::{Arc, Mutex};
 
 use chrono::{DateTime, NaiveDate, Utc};
 use eyre::Result;
+use octos_embed::default_embedder;
 use octos_harness::MemoryHandle;
-use octos_llm::{EmbeddingProvider, OpenAIEmbedder};
+use octos_llm::EmbeddingProvider;
 use octos_memory::{
     NoteKind, NoteOrigin, Record, RecordDeleteOutcome, RecordKind, Trust, consolidate,
     first_threat, is_valid_entry_id,
@@ -62,8 +63,7 @@ pub struct MemoryManager {
 
 impl MemoryManager {
     pub fn new(base_data_dir: PathBuf) -> Self {
-        let embedder =
-            OpenAIEmbedder::from_env().map(|e| Arc::new(e) as Arc<dyn EmbeddingProvider>);
+        let embedder = default_embedder(&base_data_dir);
         Self {
             base_data_dir,
             embedder,

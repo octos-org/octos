@@ -93,6 +93,7 @@ impl MemoryHandle {
         let mut cfg = RecallConfig::default();
         if let Some(ref emb) = embedder {
             cfg.dimension = emb.dimension();
+            cfg.embedder_id = emb.provider_id();
         }
         let recall = Arc::new(RecallStore::open_or_degraded(&data_dir, cfg)?);
         let store = Arc::new(MemoryStore::at_memory_dir(&memory_dir));
@@ -179,6 +180,55 @@ impl MemoryHandle {
         Ok(count)
     }
 
+    /// Embed up to `limit` unvectorized records in `RecallStore` (such as newly synced
+    /// `bank/entities/*.md` pages or records ingested while offline) and persist the index.
+    pub async fn backfill_vectors(&self, limit: usize) -> Result<usize> {
+        let Some(ref emb) = self.embedder else {
+            return Ok(0);
+        };
+        if !emb.is_ready() || limit == 0 {
+            return Ok(0);
+        }
+        let recall = self.recall.clone();
+        let pending = tokio::task::spawn_blocking(move || recall.records_needing_vectors(limit))
+            .await
+            .wrap_err("backfill scan task failed")??;
+        if pending.is_empty() {
+            return Ok(0);
+        }
+        let refs: Vec<&str> = pending.iter().map(|(_, text)| text.as_str()).collect();
+        let vecs = emb
+            .embed_with_priority(&refs, EmbeddingPriority::Background)
+            .await?;
+        if vecs.len() != pending.len() {
+            eyre::bail!(
+                "embedder returned {} vectors for {} records",
+                vecs.len(),
+                pending.len()
+            );
+        }
+        let pairs: Vec<(String, Vec<f32>)> = pending
+            .into_iter()
+            .zip(vecs)
+            .map(|((id, _), v)| (id, v))
+            .collect();
+        let recall = self.recall.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut stored = 0usize;
+            for (id, vec) in pairs {
+                if recall.store_vector(&id, &vec)? {
+                    stored += 1;
+                }
+            }
+            if stored > 0 {
+                let _ = recall.persist_index();
+            }
+            Ok::<_, eyre::Report>(stored)
+        })
+        .await
+        .wrap_err("backfill store task failed")?
+    }
+
     /// Stage one retrieval: hybrid BM25 + optional vector search across all memory tiers.
     pub async fn search(
         &self,
@@ -192,6 +242,11 @@ impl MemoryHandle {
         let q = query.trim().to_string();
         if q.is_empty() {
             eyre::bail!("memory_search needs a non-empty query");
+        }
+        if let Some(ref emb) = self.embedder
+            && emb.is_ready()
+        {
+            let _ = self.backfill_vectors(64).await;
         }
         let query_vec = if let Some(ref emb) = self.embedder
             && emb.is_ready()
@@ -373,10 +428,7 @@ impl MemoryHandle {
         let vectors: Vec<Option<Vec<f32>>> = if let Some(ref emb) = self.embedder
             && emb.is_ready()
         {
-            let texts: Vec<String> = records
-                .iter()
-                .map(|r| format!("{}\n{}", r.title, r.abstract_))
-                .collect();
+            let texts: Vec<String> = records.iter().map(Record::index_text).collect();
             let refs: Vec<&str> = texts.iter().map(String::as_str).collect();
             match emb
                 .embed_with_priority(&refs, EmbeddingPriority::Background)

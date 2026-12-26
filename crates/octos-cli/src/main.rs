@@ -15,12 +15,13 @@ use crate::goal_cli::{CronCommands, GoalCommands, run_cron, run_goal};
 use async_trait::async_trait;
 use clap::{ArgAction, Parser, Subcommand, ValueEnum};
 use eyre::{Result, WrapErr, bail, eyre};
+use octos_embed::default_embedder;
 use octos_harness::{
     Agent, AgentConfig, ApprovalSink, CancellationToken, Effort, Hook, McpConfig, McpManager,
     MemoryHandle, Session, ToolCall, TurnEvent as HarnessEvent, instructions,
     instructions_without_memory_hint, parse_effort, skill_read_roots,
 };
-use octos_llm::{EmbeddingProvider, HttpProvider, OpenAIEmbedder, Protocol};
+use octos_llm::{HttpProvider, Protocol};
 use octos_server::{
     AppState, HarnessTurnBackend, ServerConfig,
     auth::{LOGIN_LINK_TTL_SECS, SOLO_USER_ID},
@@ -1136,7 +1137,7 @@ async fn run_chat(data_dir: PathBuf, args: ChatArgs) -> Result<()> {
         }
     }
 
-    let embedder = OpenAIEmbedder::from_env().map(|e| Arc::new(e) as Arc<dyn EmbeddingProvider>);
+    let embedder = default_embedder(&data_dir);
     let mut agent = Agent::new(provider, agent_config).with_mcp(mcp);
     match MemoryHandle::open(&data_dir, embedder) {
         Ok(mem) => agent = agent.with_memory(mem),

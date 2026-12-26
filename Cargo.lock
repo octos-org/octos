@@ -1694,6 +1694,7 @@ dependencies = [
  "eyre",
  "futures",
  "libc",
+ "octos-embed",
  "octos-harness",
  "octos-llm",
  "octos-memory",
@@ -1708,6 +1709,19 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "uuid",
+]
+
+[[package]]
+name = "octos-embed"
+version = "3.0.0"
+dependencies = [
+ "async-trait",
+ "dirs",
+ "eyre",
+ "octos-llm",
+ "tempfile",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]
@@ -1815,6 +1829,7 @@ dependencies = [
  "dirs",
  "eyre",
  "futures",
+ "octos-embed",
  "octos-harness",
  "octos-llm",
  "octos-memory",

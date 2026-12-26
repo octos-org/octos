@@ -18,6 +18,7 @@ clap = { workspace = true }
 dirs = { workspace = true }
 eyre = { workspace = true }
 futures = { workspace = true }
+octos-embed = { workspace = true }
 octos-harness = { workspace = true }
 octos-llm = { workspace = true }
 octos-memory = { workspace = true }
