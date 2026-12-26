@@ -201,6 +201,7 @@ impl Context {
             };
             let _ = match what {
                 Told::ToolsRun => control.hint_tool_wait(&id, TOOL_WAIT).await,
+                Told::Prefetch => control.prefetch_context(&id).await,
                 Told::Idle => control.pin_context(&id, IDLE).await,
                 Told::Over => control.drop_context(&id).await,
             };
@@ -210,6 +211,7 @@ impl Context {
 
 enum Told {
     ToolsRun,
+    Prefetch,
     Idle,
     Over,
 }
@@ -605,6 +607,8 @@ impl Agent {
                 declared.clone(),
                 history.clone(),
             );
+            // Warm cold L2/L3 KV anchors back into L1 HBM while preparing the turn.
+            ctx.tell(Told::Prefetch);
         }
         let context = &*context;
         let fixed = context::estimate_text(&system)

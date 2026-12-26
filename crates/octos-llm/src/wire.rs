@@ -2219,6 +2219,7 @@ mod tests {
                 top_p: Some(0.8),
                 top_k: Some(24),
                 effort: Some(Effort::Off),
+                ..Default::default()
             },
             context_id: None,
         };
@@ -2264,6 +2265,7 @@ mod tests {
                 top_p: Some(0.8),
                 top_k: Some(24),
                 effort: None,
+                ..Default::default()
             },
             context_id: None,
         };
@@ -2452,6 +2454,7 @@ mod tests {
                 top_p: Some(0.9),
                 top_k: Some(40),
                 effort: Some(Effort::Medium),
+                ..Default::default()
             },
             context_id: None,
         };
@@ -2529,6 +2532,7 @@ mod tests {
                 top_p: Some(0.9),
                 top_k: Some(10),
                 effort: Some(Effort::High),
+                ..Default::default()
             },
             context_id: None,
         };
@@ -2808,6 +2812,7 @@ mod tests {
                 top_p: Some(0.85),
                 top_k: Some(40),
                 effort: Some(Effort::Max),
+                ..Default::default()
             },
             context_id: None,
         };

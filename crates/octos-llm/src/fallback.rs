@@ -593,6 +593,22 @@ impl SessionControl for FallbackProvider {
         })
     }
 
+    fn prefetch_context<'a>(&'a self, id: &'a str) -> BoxFuture<'a, Result<(), Error>> {
+        Box::pin(async move {
+            let Some((route_idx, route_ctx)) = self.active_route_context(id) else {
+                return Ok(());
+            };
+            let Some(control) = self
+                .providers
+                .get(route_idx)
+                .and_then(|p| p.provider.control())
+            else {
+                return Ok(());
+            };
+            control.prefetch_context(&route_ctx).await
+        })
+    }
+
     fn snapshot_context(&self, id: &str) -> Option<ContextSnapshot> {
         // Cross-process snapshots are bound to the primary route's endpoint/model,
         // so refuse to export a backup route's context ID after failover.

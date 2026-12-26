@@ -86,6 +86,8 @@ pub(crate) async fn write(
                 // Only disable reasoning when the caller configured an effort level;
                 // non-reasoning endpoints (caller_effort == None) reject reasoning_effort.
                 effort: caller_effort.map(|_| Effort::Off),
+                // One-shot compaction summaries are never reused as KV prefixes.
+                ephemeral: true,
                 ..Options::default()
             },
             context_id: None,

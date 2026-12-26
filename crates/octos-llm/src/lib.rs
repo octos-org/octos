@@ -45,6 +45,10 @@ pub struct Options {
     pub top_p: Option<f64>,
     pub top_k: Option<u32>,
     pub effort: Option<Effort>,
+    /// Mark one-shot throwaway requests (such as compaction summaries) so
+    /// semantic-KV providers skip L2 RAM / L3 SSD spillover.
+    #[serde(default)]
+    pub ephemeral: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -424,6 +428,12 @@ pub trait SessionControl: Send + Sync {
     /// have run, in about `eta`.
     fn hint_tool_wait<'a>(&'a self, id: &'a str, eta: Duration)
     -> BoxFuture<'a, Result<(), Error>>;
+
+    /// Proactively promote a context (or its latest semantic anchor) from L2/L3
+    /// back into L1 device memory so the next turn resumes with minimal TTFT.
+    fn prefetch_context<'a>(&'a self, _id: &'a str) -> BoxFuture<'a, Result<(), Error>> {
+        Box::pin(async { Ok(()) })
+    }
 
     /// Snapshot the server-side continuation state of `id`, if available.
     fn snapshot_context(&self, _id: &str) -> Option<ContextSnapshot> {

@@ -1411,8 +1411,8 @@ dependencies = [
 
 [[package]]
 name = "oasp-sdk"
-version = "0.2.3"
-source = "git+https://github.com/OminiX-ai/oasp-sdk-rs.git?tag=v0.2.3#3cd57affc2cb2d3991a3cd5e44ec9abeb49617b4"
+version = "0.3.0"
+source = "git+https://github.com/OminiX-ai/oasp-sdk-rs.git?rev=e0924672a92b3ee12e7db1442dd493721091f350#e0924672a92b3ee12e7db1442dd493721091f350"
 dependencies = [
  "futures",
  "serde",

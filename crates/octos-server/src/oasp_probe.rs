@@ -5,7 +5,7 @@
 use std::collections::BTreeSet;
 use std::time::Duration;
 
-use oasp_sdk::{ClientInfo, HelloParams, OaspClient, OaspEndpoint};
+use oasp_sdk::{ClientInfo, HelloParams, OaspClient, OaspEndpoint, PROFILE_SEMANTIC_V1};
 use octos_ui_protocol::{ProfileLlmTestResult, RpcError};
 use serde_json::{Value, json};
 
@@ -67,6 +67,11 @@ pub async fn test_oasp_llm_route(
                 }
             }
             let protocol = client.hello().protocol.clone();
+            let has_semantic_v1 = client
+                .hello()
+                .accepted_profiles
+                .iter()
+                .any(|p| p == PROFILE_SEMANTIC_V1);
             client.close();
 
             if discovered.is_empty()
@@ -81,6 +86,10 @@ pub async fn test_oasp_llm_route(
 
             let message = if protocol.is_empty() {
                 None
+            } else if has_semantic_v1 {
+                Some(format!(
+                    "OASP handshake verified ({protocol}, {PROFILE_SEMANTIC_V1})"
+                ))
             } else {
                 Some(format!("OASP handshake verified ({protocol})"))
             };

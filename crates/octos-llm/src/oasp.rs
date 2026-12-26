@@ -12,7 +12,7 @@ use std::{
     collections::HashMap,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::Duration,
 };
@@ -24,8 +24,11 @@ use oasp_sdk::{
     Schedule, TaskEvent, TaskSubmitParams, TaskUsage, WarmMode, WorkloadClass,
 };
 pub use oasp_sdk::{
-    GroupCancelResult, GroupCreateParams, GroupCreateResult, GroupEvent, GroupPolicy,
-    GroupSealResult, GroupStatusResult, OASP_PROTOCOL_VERSION, OaspEndpoint,
+    CtxAnchorDropParams, CtxAnchorDropResult, CtxAnchorListResult, CtxAnchorPrefetchParams,
+    CtxAnchorPrefetchResult, GroupCancelResult, GroupCreateParams, GroupCreateResult, GroupEvent,
+    GroupPolicy, GroupSealResult, GroupStatusResult, KvTier, OASP_PROTOCOL_VERSION, OaspEndpoint,
+    PROFILE_SEMANTIC_V1, SemanticAnchor, SemanticAutoAnchor, SemanticAutoConfig, SemanticBoundary,
+    SemanticBoundaryKind, SemanticCheckpoint,
 };
 use serde_json::{Value, json};
 use tokio::sync::{Mutex as AsyncMutex, broadcast, mpsc};
@@ -108,12 +111,124 @@ fn encode_tools(tools: &[ToolSpec]) -> Option<Vec<Value>> {
     )
 }
 
+fn estimate_system_tools_tokens(system: &str, tools: &[ToolSpec]) -> u64 {
+    let mut bytes = system.len();
+    for t in tools {
+        bytes += t.name.len() + t.description.len() + t.parameters.to_string().len() + 32;
+    }
+    ((bytes as u64) / 4).max(1)
+}
+
+fn estimate_messages_tokens(messages: &[Message]) -> u64 {
+    let mut bytes = 0usize;
+    for msg in messages {
+        for block in &msg.blocks {
+            match block {
+                Block::Text { text } => bytes += text.len(),
+                Block::Reasoning { text, .. } => bytes += text.len(),
+                Block::ToolCall(tc) => bytes += tc.name.len() + tc.arguments.to_string().len(),
+                Block::ToolResult { name, content, .. } => {
+                    bytes += name.len();
+                    for inner in content {
+                        if let Block::Text { text } = inner {
+                            bytes += text.len();
+                        }
+                    }
+                }
+                _ => bytes += 64,
+            }
+        }
+    }
+    ((bytes as u64) / 4).max(1)
+}
+
+fn has_tool_result(messages: &[Message]) -> bool {
+    messages.iter().any(|m| {
+        m.blocks
+            .iter()
+            .any(|b| matches!(b, Block::ToolResult { .. }))
+    })
+}
+
+fn build_cache_policy(
+    input: &Request,
+    reuse: Option<&Reuse>,
+    delta_slice: &[Message],
+    semantic_v1: bool,
+) -> CachePolicy {
+    if input.options.ephemeral {
+        let est = estimate_system_tools_tokens(&input.system, &input.tools)
+            + estimate_messages_tokens(&input.messages);
+        return CachePolicy {
+            read: Some(true),
+            write: Some(false),
+            semantic_boundaries: semantic_v1
+                .then(|| vec![SemanticBoundary::ephemeral("ephemeral_turn", est)]),
+            semantic_auto: None,
+            ..Default::default()
+        };
+    }
+
+    if !semantic_v1 {
+        return CachePolicy {
+            read: Some(true),
+            write: Some(true),
+            ..Default::default()
+        };
+    }
+
+    let mut boundaries = Vec::new();
+    let total_est = estimate_system_tools_tokens(&input.system, &input.tools)
+        + estimate_messages_tokens(&input.messages);
+    match reuse {
+        None => {
+            if let Some(ctx_tag) = input.context_id.as_deref()
+                && (!input.system.is_empty() || !input.tools.is_empty())
+            {
+                let sys_est = estimate_system_tools_tokens(&input.system, &input.tools);
+                boundaries.push(
+                    SemanticBoundary::immutable_prefix(format!("sys_{ctx_tag}"), sys_est)
+                        .with_message_index(0),
+                );
+            }
+        }
+        Some(_) => {
+            if let Some(ctx_tag) = input.context_id.as_deref() {
+                let msg_count = input.messages.len();
+                if has_tool_result(delta_slice) {
+                    boundaries.push(SemanticBoundary::tool_turn(
+                        format!("tool_{ctx_tag}_{msg_count}"),
+                        total_est,
+                    ));
+                } else {
+                    boundaries.push(SemanticBoundary {
+                        boundary_id: format!("turn_{ctx_tag}_{msg_count}"),
+                        prefix_token_estimate: Some(total_est),
+                        kind: Some(SemanticBoundaryKind::TurnEnd),
+                        keep_state: Some(true),
+                        ..Default::default()
+                    });
+                }
+            }
+        }
+    }
+
+    CachePolicy {
+        read: Some(true),
+        write: Some(true),
+        semantic_boundaries: (!boundaries.is_empty()).then_some(boundaries),
+        semantic_auto: Some(SemanticAutoConfig::default_agentic()),
+        ..Default::default()
+    }
+}
+
 fn build_submit_params_typed(
     model: &str,
     input: &Request,
     overrides: &Overrides,
     reuse: Option<&Reuse>,
     idempotency_key: Option<String>,
+    semantic_v1: bool,
 ) -> TaskSubmitParams {
     let max_out = input.options.max_output_tokens;
     let delta_slice = match reuse {
@@ -175,11 +290,7 @@ fn build_submit_params_typed(
         delta: Some(Value::Array(delta)),
         group_id: overrides.group.clone(),
         schedule,
-        cache: Some(CachePolicy {
-            read: Some(true),
-            write: Some(true),
-            ..Default::default()
-        }),
+        cache: Some(build_cache_policy(input, reuse, delta_slice, semantic_v1)),
         generation: Some(generation),
         ..Default::default()
     }
@@ -187,7 +298,7 @@ fn build_submit_params_typed(
 
 /// Encode an `octos_llm::Request` into OASP `task.submit` params JSON.
 pub fn build_submit_params(model: &str, input: &Request) -> Value {
-    let typed = build_submit_params_typed(model, input, &Overrides::default(), None, None);
+    let typed = build_submit_params_typed(model, input, &Overrides::default(), None, None, false);
     serde_json::to_value(typed).expect("TaskSubmitParams always serializes to JSON")
 }
 
@@ -764,6 +875,8 @@ struct Held {
     seeded_epoch: Option<String>,
     /// Optional OASP correlated work group attached to this context.
     group_id: Option<String>,
+    /// Engine-materialized semantic anchors observed for this context (`oasp.semantic.v1`).
+    anchors: Vec<SemanticAnchor>,
     last_used: u64,
 }
 
@@ -773,6 +886,7 @@ struct SystemRoot {
     system: String,
     tools: Vec<ToolSpec>,
     server_ctx_id: String,
+    boundary_id: Option<String>,
     engine_epoch_id: String,
     last_used: u64,
 }
@@ -893,6 +1007,7 @@ pub struct OaspProvider {
     model: Arc<str>,
     client: AsyncMutex<Option<OaspClient>>,
     epoch: Mutex<Option<String>>,
+    semantic_v1: AtomicBool,
     held: Mutex<HashMap<String, Held>>,
     system_roots: Mutex<Vec<SystemRoot>>,
     held_tick: AtomicU64,
@@ -915,6 +1030,7 @@ impl OaspProvider {
             model,
             client: AsyncMutex::default(),
             epoch: Mutex::default(),
+            semantic_v1: AtomicBool::new(false),
             held: Mutex::default(),
             system_roots: Mutex::default(),
             held_tick: AtomicU64::new(1),
@@ -969,6 +1085,21 @@ impl OaspProvider {
         self.epoch.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
+    /// Return `true` when the connected OASP endpoint accepted `oasp.semantic.v1`.
+    pub fn supports_semantic_v1(&self) -> bool {
+        self.semantic_v1.load(Ordering::Relaxed)
+    }
+
+    /// Return the semantic anchors most recently materialized for logical context `id`.
+    pub fn context_anchors(&self, id: &str) -> Vec<SemanticAnchor> {
+        self.held
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(id)
+            .map(|h| h.anchors.clone())
+            .unwrap_or_default()
+    }
+
     /// The SDK client, reconnecting when the previous link has closed.
     /// When the engine restarts (`engine_epoch_id` changes), all cached server
     /// continuation handles and warmed system roots are invalidated immediately.
@@ -991,6 +1122,12 @@ impl OaspProvider {
                 let (err, retry) = map_sdk_error(e);
                 (self.redact_error(err), retry)
             })?;
+        let has_semantic_v1 = client
+            .hello()
+            .accepted_profiles
+            .iter()
+            .any(|p| p == PROFILE_SEMANTIC_V1);
+        self.semantic_v1.store(has_semantic_v1, Ordering::Relaxed);
         let new_epoch = client.engine_epoch_id();
         let epoch_changed = if !new_epoch.is_empty() {
             let mut epoch_slot = self.epoch.lock().unwrap_or_else(|e| e.into_inner());
@@ -1007,6 +1144,7 @@ impl OaspProvider {
                     entry.server = None;
                     entry.line.clear();
                     entry.seeded_epoch = None;
+                    entry.anchors.clear();
                 }
             }
             self.system_roots
@@ -1017,6 +1155,79 @@ impl OaspProvider {
         self.reconcile_seeded_epoch(new_epoch);
         *slot = Some(client.clone());
         Ok(client)
+    }
+
+    /// List semantic anchors registered on the OASP engine (`ctx.anchors`),
+    /// optionally scoped to one server `ctx_id`.
+    pub async fn list_anchors(&self, ctx_id: Option<&str>) -> Result<CtxAnchorListResult, Error> {
+        let client = self.client().await.map_err(|(e, _)| e)?;
+        client
+            .ctx_anchors(ctx_id)
+            .await
+            .map_err(|e| self.redact_error(map_sdk_error(e).0))
+    }
+
+    /// Proactively promote a semantic anchor from L2/L3 into L1 HBM (`ctx.anchor.prefetch`).
+    pub async fn prefetch_anchor(
+        &self,
+        params: CtxAnchorPrefetchParams,
+    ) -> Result<CtxAnchorPrefetchResult, Error> {
+        let client = self.client().await.map_err(|(e, _)| e)?;
+        client
+            .ctx_anchor_prefetch(params)
+            .await
+            .map_err(|e| self.redact_error(map_sdk_error(e).0))
+    }
+
+    /// Drop (and optionally unpin) a semantic anchor by `boundary_id` (`ctx.anchor.drop`).
+    pub async fn drop_anchor(
+        &self,
+        params: CtxAnchorDropParams,
+    ) -> Result<CtxAnchorDropResult, Error> {
+        let client = self.client().await.map_err(|(e, _)| e)?;
+        client
+            .ctx_anchor_drop(params)
+            .await
+            .map_err(|e| self.redact_error(map_sdk_error(e).0))
+    }
+
+    /// Fork a new logical context directly from a registered semantic `boundary_id`
+    /// (`ctx.fork` with `parent_ctx_id` / `anchor_id`), returning a logical `context_id`
+    /// ready for subsequent `Request`s.
+    pub async fn fork_from_anchor(
+        &self,
+        boundary_id: &str,
+        system: String,
+        tools: Vec<ToolSpec>,
+        sent: Vec<Message>,
+    ) -> Result<String, Error> {
+        let client = self.client().await.map_err(|(e, _)| e)?;
+        let forked = client
+            .ctx_fork(CtxForkParams {
+                parent_ctx_id: Some(boundary_id.to_string()),
+                anchor_id: Some(boundary_id.to_string()),
+                model: Some(self.model.to_string()),
+                semantic_auto: self
+                    .supports_semantic_v1()
+                    .then(SemanticAutoConfig::default_agentic),
+                ..Default::default()
+            })
+            .await
+            .map_err(|e| self.redact_error(map_sdk_error(e).0))?;
+        let id = Self::next_context_id();
+        let held = Held {
+            server: Some(forked.ctx_id.clone()),
+            line: vec![forked.ctx_id],
+            system,
+            tools,
+            sent,
+            seeded_epoch: None,
+            group_id: None,
+            anchors: forked.anchors,
+            last_used: 0,
+        };
+        self.insert_held(id.clone(), held).await;
+        Ok(id)
     }
 
     /// Create an OASP correlated task group (`all`, `race`, or `quorum`).
@@ -1201,6 +1412,7 @@ impl OaspProvider {
             &self.set,
             reuse.as_ref(),
             Some(next_idempotency_key()),
+            self.supports_semantic_v1(),
         );
         if let Some(ctx_group) = request.context_id.as_deref().and_then(|id| {
             self.held
@@ -1249,6 +1461,7 @@ impl OaspProvider {
         );
         // The context the task left, from its last event.
         let mut left = None;
+        let mut left_anchors: Vec<SemanticAnchor> = Vec::new();
         loop {
             let next = tokio::time::timeout(RPC_TIMEOUT, incoming.next_event()).await;
             let event = match next {
@@ -1317,12 +1530,21 @@ impl OaspProvider {
             if done {
                 let context = event.output_ctx_id.as_deref();
                 left = context.map(str::to_string);
+                let checkpoint = event
+                    .usage
+                    .as_ref()
+                    .and_then(|u| u.semantic_checkpoint.clone());
+                if let Some(ref cp) = checkpoint
+                    && !cp.anchors.is_empty()
+                {
+                    left_anchors = cp.anchors.clone();
+                }
                 let timing_val = event
                     .timing
                     .as_ref()
                     .and_then(|t| serde_json::to_value(t).ok())
                     .unwrap_or(Value::Null);
-                let telemetry = json!({
+                let mut telemetry = json!({
                     "task_id": task,
                     "output_ctx_id": context,
                     "continued_ctx_id": reuse.as_ref().map(Reuse::ctx_id),
@@ -1331,6 +1553,19 @@ impl OaspProvider {
                     "request_bytes": sent,
                     "timing": timing_val,
                 });
+                if let Some(ref cp) = checkpoint
+                    && let Some(obj) = telemetry.as_object_mut()
+                {
+                    obj.insert(
+                        "semantic_checkpoint".into(),
+                        json!({
+                            "restored_boundary_id": cp.restored_boundary_id,
+                            "restored_prefix_tokens": cp.restored_prefix_tokens,
+                            "re_prefill_tokens": cp.re_prefill_tokens,
+                            "anchor_count": cp.anchors.len(),
+                        }),
+                    );
+                }
                 if tx.send(Ok(Event::Telemetry(telemetry))).await.is_err() {
                     return Ok(());
                 }
@@ -1360,6 +1595,9 @@ impl OaspProvider {
                         blocks: blocks.clone(),
                     });
                     held.seeded_epoch = None;
+                    if !left_anchors.is_empty() {
+                        held.anchors = std::mem::take(&mut left_anchors);
+                    }
                     held.last_used = self.next_held_tick();
                 }
                 forwarded = true;
@@ -1497,9 +1735,16 @@ impl SessionControl for OaspProvider {
             }) = parent
             {
                 let client = self.client().await.map_err(|(e, _)| e)?;
+                let sem = self.supports_semantic_v1();
+                let est =
+                    estimate_system_tools_tokens(&system, &tools) + estimate_messages_tokens(&sent);
                 let forked = client
                     .ctx_fork(CtxForkParams {
                         parent_ctx_id: Some(server),
+                        semantic_boundaries: sem.then(|| {
+                            vec![SemanticBoundary::branch_point(format!("branch_{id}"), est)]
+                        }),
+                        semantic_auto: sem.then(SemanticAutoConfig::default_agentic),
                         ..Default::default()
                     })
                     .await
@@ -1512,6 +1757,7 @@ impl SessionControl for OaspProvider {
                     sent,
                     seeded_epoch: None,
                     group_id: None,
+                    anchors: forked.anchors,
                     last_used: 0,
                 };
             }
@@ -1527,6 +1773,7 @@ impl SessionControl for OaspProvider {
     ) -> BoxFuture<'a, Result<Option<String>, Error>> {
         Box::pin(async move {
             let client = self.client().await.map_err(|(e, _)| e)?;
+            let sem = self.supports_semantic_v1();
             let epoch = client.engine_epoch_id().to_string();
             let cached = {
                 let mut roots = self.system_roots.lock().unwrap_or_else(|e| e.into_inner());
@@ -1539,18 +1786,42 @@ impl SessionControl for OaspProvider {
                     })
                     .map(|entry| {
                         entry.last_used = self.next_held_tick();
-                        entry.server_ctx_id.clone()
+                        (entry.server_ctx_id.clone(), entry.boundary_id.clone())
                     })
             };
-            let root_ctx_id = match cached {
-                Some(root_ctx_id) => root_ctx_id,
+            let (root_ctx_id, root_anchors) = match cached {
+                Some((root_ctx_id, boundary_id)) => {
+                    let anchors = boundary_id
+                        .map(|bid| {
+                            vec![SemanticAnchor {
+                                boundary_id: bid,
+                                ctx_id: Some(root_ctx_id.clone()),
+                                kind: Some(SemanticBoundaryKind::ImmutablePrefix),
+                                tier: Some(KvTier::L2),
+                                has_state: true,
+                                ..Default::default()
+                            }]
+                        })
+                        .unwrap_or_default();
+                    (root_ctx_id, anchors)
+                }
                 None => {
+                    let tick = self.next_held_tick();
+                    let declared_boundary = sem.then(|| format!("octos_sys_root_{tick}"));
+                    let sys_est = estimate_system_tools_tokens(system, tools);
                     let forked = client
                         .ctx_fork(CtxForkParams {
                             model: Some(self.model.to_string()),
                             instructions: (!system.is_empty()).then(|| system.to_string()),
                             tools: encode_tools(tools),
                             warm: Some(WarmMode::Eager),
+                            semantic_boundaries: declared_boundary.as_ref().map(|bid| {
+                                vec![
+                                    SemanticBoundary::immutable_prefix(bid.clone(), sys_est)
+                                        .with_message_index(0),
+                                ]
+                            }),
+                            semantic_auto: sem.then(SemanticAutoConfig::default_agentic),
                             ..Default::default()
                         })
                         .await
@@ -1559,7 +1830,11 @@ impl SessionControl for OaspProvider {
                         return Ok(None);
                     }
                     let root_ctx_id = forked.ctx_id;
-                    let tick = self.next_held_tick();
+                    let materialized_boundary = forked
+                        .anchors
+                        .first()
+                        .map(|a| a.boundary_id.clone())
+                        .or(declared_boundary);
                     let mut evicted_roots: Vec<String> = Vec::new();
                     {
                         let mut roots = self.system_roots.lock().unwrap_or_else(|e| e.into_inner());
@@ -1572,6 +1847,7 @@ impl SessionControl for OaspProvider {
                             if !old.is_empty() && old != root_ctx_id {
                                 evicted_roots.push(old);
                             }
+                            existing.boundary_id = materialized_boundary;
                             existing.engine_epoch_id = epoch;
                             existing.last_used = tick;
                         } else {
@@ -1593,6 +1869,7 @@ impl SessionControl for OaspProvider {
                                 system: system.to_string(),
                                 tools: tools.to_vec(),
                                 server_ctx_id: root_ctx_id.clone(),
+                                boundary_id: materialized_boundary,
                                 engine_epoch_id: epoch,
                                 last_used: tick,
                             });
@@ -1605,7 +1882,7 @@ impl SessionControl for OaspProvider {
                         )
                         .await;
                     }
-                    root_ctx_id
+                    (root_ctx_id, forked.anchors)
                 }
             };
             let id = Self::next_context_id();
@@ -1619,6 +1896,7 @@ impl SessionControl for OaspProvider {
                 sent: Vec::new(),
                 seeded_epoch: None,
                 group_id: None,
+                anchors: root_anchors,
                 last_used: 0,
             };
             self.insert_held(id.clone(), held).await;
@@ -1678,6 +1956,37 @@ impl SessionControl for OaspProvider {
                     .await
                     .map_err(|e| self.redact_error(map_sdk_error(e).0))?;
             }
+            Ok(())
+        })
+    }
+
+    fn prefetch_context<'a>(&'a self, id: &'a str) -> BoxFuture<'a, Result<(), Error>> {
+        Box::pin(async move {
+            let target = {
+                let mut map = self.held.lock().unwrap_or_else(|e| e.into_inner());
+                map.get_mut(id).and_then(|entry| {
+                    let server = entry.server.clone()?;
+                    entry.last_used = self.next_held_tick();
+                    let boundary_id = entry.anchors.last().map(|a| a.boundary_id.clone());
+                    Some((server, boundary_id))
+                })
+            };
+            let Some((server, boundary_id)) = target else {
+                return Ok(());
+            };
+            let client = self.client().await.map_err(|(e, _)| e)?;
+            if !self.supports_semantic_v1() {
+                return Ok(());
+            }
+            client
+                .ctx_anchor_prefetch(CtxAnchorPrefetchParams {
+                    boundary_id,
+                    ctx_id: Some(server),
+                    target_tier: Some(KvTier::L1),
+                    pin_ttl_ms: Some(60_000),
+                })
+                .await
+                .map_err(|e| self.redact_error(map_sdk_error(e).0))?;
             Ok(())
         })
     }
@@ -1939,7 +2248,7 @@ mod tests {
         assert_eq!((&unset, &ignored[..]), (&Overrides::default(), &names[..]));
         let mut req_defaults = ask(None, &[(USER, "zero")]);
         (req_defaults.options.temperature, req_defaults.options.top_p) = (Some(1.0), Some(0.9));
-        let typed = build_submit_params_typed("qwen4", &req_defaults, &unset, None, None);
+        let typed = build_submit_params_typed("qwen4", &req_defaults, &unset, None, None, false);
         let generation = typed.generation.unwrap();
         assert_eq!(generation.temperature, Some(1.0));
         assert_eq!(generation.top_p, Some(0.9));
@@ -3848,5 +4157,405 @@ mod tests {
         assert_eq!(submits.len(), 1);
         assert_eq!(submits[0].1["ctx_id"], "cli-root-ctx");
         assert!(submits[0].1.get("instructions").is_none());
+    }
+
+    #[test]
+    fn semantic_cache_policy_tags_immutable_prefix_tool_turn_and_ephemeral() {
+        // 1. Fresh context turn with semantic_v1 -> ImmutablePrefix (L2) + default_agentic auto-anchors.
+        let fresh = ask(Some("ctx-1"), &[(USER, "analyze report")]);
+        let p = build_submit_params_typed("dsv41", &fresh, &Overrides::default(), None, None, true);
+        let cache = p.cache.expect("cache policy");
+        assert_eq!(cache.read, Some(true));
+        assert_eq!(cache.write, Some(true));
+        let bounds = cache.semantic_boundaries.expect("semantic boundaries");
+        assert_eq!(bounds.len(), 1);
+        assert_eq!(bounds[0].boundary_id, "sys_ctx-1");
+        assert_eq!(bounds[0].kind, Some(SemanticBoundaryKind::ImmutablePrefix));
+        assert_eq!(bounds[0].tier, Some(KvTier::L2));
+        assert_eq!(bounds[0].message_index, Some(0));
+        let auto = cache.semantic_auto.expect("semantic_auto");
+        assert_eq!(auto.retain_before_thinking, Some(true));
+        assert_eq!(auto.retain_gap_tokens, Some(256));
+
+        // 2. Continued turn with ToolResult -> ToolTurn (L1).
+        let mut tool_req = ask(Some("ctx-1"), &[(USER, "analyze report")]);
+        tool_req.messages.push(Message {
+            role: Role::User,
+            blocks: vec![Block::ToolResult {
+                id: "call_1".into(),
+                name: "web_search".into(),
+                content: vec![Block::Text {
+                    text: "search hits".into(),
+                }],
+                is_error: false,
+            }],
+        });
+        let reuse = Reuse::Held("srv_1".into(), 1);
+        let p_tool = build_submit_params_typed(
+            "dsv41",
+            &tool_req,
+            &Overrides::default(),
+            Some(&reuse),
+            None,
+            true,
+        );
+        let tool_bounds = p_tool.cache.unwrap().semantic_boundaries.unwrap();
+        assert_eq!(tool_bounds[0].kind, Some(SemanticBoundaryKind::ToolTurn));
+        assert_eq!(tool_bounds[0].tier, Some(KvTier::L1));
+
+        // 3. Ephemeral compaction summary -> write=false + Ephemeral (KvTier::None), no semantic_auto.
+        let mut eph = ask(None, &[(USER, "summarize older history")]);
+        eph.options.ephemeral = true;
+        let p_eph =
+            build_submit_params_typed("dsv41", &eph, &Overrides::default(), None, None, true);
+        let eph_cache = p_eph.cache.unwrap();
+        assert_eq!(eph_cache.write, Some(false));
+        assert!(eph_cache.semantic_auto.is_none());
+        let eph_bounds = eph_cache.semantic_boundaries.unwrap();
+        assert_eq!(eph_bounds[0].kind, Some(SemanticBoundaryKind::Ephemeral));
+        assert_eq!(eph_bounds[0].tier, Some(KvTier::None));
+    }
+
+    #[tokio::test]
+    async fn semantic_v1_anchors_fork_prefetch_drop_and_telemetry_roundtrip() {
+        let seen = Arc::new(Mutex::new(Vec::<(String, Value)>::new()));
+        let seen_srv = seen.clone();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+            while let Some(Ok(WsMessage::Text(txt))) = ws.next().await {
+                let frame: Value = serde_json::from_str(txt.as_str()).unwrap();
+                let id = frame["id"].clone();
+                let method = frame["method"].as_str().unwrap_or("").to_string();
+                let params = frame["params"].clone();
+                seen_srv
+                    .lock()
+                    .unwrap()
+                    .push((method.clone(), params.clone()));
+                match method.as_str() {
+                    "oasp/hello" => {
+                        let resp = json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "protocol": OASP_PROTOCOL_VERSION,
+                                "engine_epoch_id": "ep_sem_1",
+                                "accepted_profiles": [
+                                    oasp_sdk::PROFILE_CORE_V1,
+                                    PROFILE_SEMANTIC_V1
+                                ],
+                                "models": [{"id": "dsv41"}]
+                            }
+                        });
+                        ws.send(WsMessage::Text(resp.to_string().into()))
+                            .await
+                            .unwrap();
+                    }
+                    "ctx.fork" => {
+                        let bid = params
+                            .pointer("/semantic_boundaries/0/boundary_id")
+                            .and_then(Value::as_str)
+                            .or_else(|| params.get("anchor_id").and_then(Value::as_str))
+                            .unwrap_or("anchor_1");
+                        let ctx_id = if params.get("anchor_id").is_some() {
+                            "ctx_anchor_child"
+                        } else if params.get("parent_ctx_id").is_some() {
+                            "ctx_branch_1"
+                        } else {
+                            "ctx_sys_root_1"
+                        };
+                        let resp = json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "ctx_id": ctx_id,
+                                "parent_ctx_id": params.get("parent_ctx_id").cloned().unwrap_or(Value::Null),
+                                "anchors": [{
+                                    "boundary_id": bid,
+                                    "ctx_id": ctx_id,
+                                    "token_pos": 256,
+                                    "aligned_tokens": 256,
+                                    "kind": "immutable_prefix",
+                                    "tier": "l2",
+                                    "has_state": true,
+                                    "auto_detected": false
+                                }]
+                            }
+                        });
+                        ws.send(WsMessage::Text(resp.to_string().into()))
+                            .await
+                            .unwrap();
+                    }
+                    "ctx.anchors" => {
+                        let resp = json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "anchors": [{
+                                    "boundary_id": "octos_sys_root_1",
+                                    "ctx_id": "ctx_sys_root_1",
+                                    "token_pos": 256,
+                                    "aligned_tokens": 256,
+                                    "kind": "immutable_prefix",
+                                    "tier": "l2",
+                                    "has_state": true,
+                                    "auto_detected": false
+                                }]
+                            }
+                        });
+                        ws.send(WsMessage::Text(resp.to_string().into()))
+                            .await
+                            .unwrap();
+                    }
+                    "ctx.anchor.prefetch" => {
+                        let resp = json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "ok": true,
+                                "boundary_id": params.get("boundary_id").cloned().unwrap_or(Value::Null),
+                                "ctx_id": params.get("ctx_id").cloned().unwrap_or(Value::Null),
+                                "hydrated_chunks": 4,
+                                "hydrated_tokens": 1024,
+                                "tier": "l1",
+                                "elapsed_ms": 12
+                            }
+                        });
+                        ws.send(WsMessage::Text(resp.to_string().into()))
+                            .await
+                            .unwrap();
+                    }
+                    "ctx.anchor.drop" => {
+                        let resp = json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "ok": true,
+                                "deleted": true,
+                                "boundary_id": params["boundary_id"]
+                            }
+                        });
+                        ws.send(WsMessage::Text(resp.to_string().into()))
+                            .await
+                            .unwrap();
+                    }
+                    "task.submit" => {
+                        ws.send(WsMessage::Text(
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": {"task_id": "tsk_sem_1", "status": "queued"}
+                            })
+                            .to_string()
+                            .into(),
+                        ))
+                        .await
+                        .unwrap();
+                        ws.send(WsMessage::Text(json!({
+                            "jsonrpc": "2.0",
+                            "method": "task/event",
+                            "params": {
+                                "type": "task.completed",
+                                "task_id": "tsk_sem_1",
+                                "seq": 1,
+                                "status": "completed",
+                                "output_ctx_id": "ctx_out_1",
+                                "output": [{"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "SEM_OK"}]}],
+                                "usage": {
+                                    "input_tokens": 512,
+                                    "output_tokens": 8,
+                                    "input_tokens_details": {"cached_tokens": 480},
+                                    "semantic_checkpoint": {
+                                        "restored_boundary_id": "octos_sys_root_1",
+                                        "restored_prefix_tokens": 480,
+                                        "re_prefill_tokens": 32,
+                                        "anchors": [{
+                                            "boundary_id": "turn_1",
+                                            "ctx_id": "ctx_out_1",
+                                            "token_pos": 520,
+                                            "aligned_tokens": 512,
+                                            "kind": "turn_end",
+                                            "tier": "l1",
+                                            "has_state": true,
+                                            "auto_detected": true
+                                        }]
+                                    }
+                                }
+                            }
+                        }).to_string().into())).await.unwrap();
+                    }
+                    _ => {
+                        ws.send(WsMessage::Text(
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": {"deleted": true}
+                            })
+                            .to_string()
+                            .into(),
+                        ))
+                        .await
+                        .unwrap();
+                    }
+                }
+            }
+        });
+
+        let base = format!("ws://{addr}/v1/oasp/ws");
+        let http = HttpProvider::new(Protocol::Oasp, &base, None, "dsv41").unwrap();
+        let oasp = http.oasp().expect("OASP provider");
+        let ctrl = http.control().expect("SessionControl");
+
+        // 1. System-root warmup registers ImmutablePrefix (L2) + semantic_auto.
+        let root_ctx = ctrl
+            .create_context_with_system_root("sys prompt", &[])
+            .await
+            .unwrap()
+            .expect("system root created");
+        assert!(oasp.supports_semantic_v1());
+
+        // 2. Submit turn -> surfaces semantic_checkpoint in Telemetry and updates context anchors.
+        let evs: Vec<_> = http
+            .stream(ask(Some(&root_ctx), &[(USER, "hello")]))
+            .collect()
+            .await;
+        assert!(evs.iter().any(|e| matches!(
+            e,
+            Ok(Event::Telemetry(v))
+                if v["semantic_checkpoint"]["restored_boundary_id"] == "octos_sys_root_1"
+                && v["semantic_checkpoint"]["restored_prefix_tokens"] == 480
+        )));
+        assert_eq!(oasp.context_anchors(&root_ctx).len(), 1);
+        assert_eq!(oasp.context_anchors(&root_ctx)[0].boundary_id, "turn_1");
+
+        // 3. Prefetch via SessionControl promotes latest anchor to L1.
+        ctrl.prefetch_context(&root_ctx).await.unwrap();
+
+        // 4. Direct anchor RPCs: list, fork_from_anchor, drop.
+        let listed = oasp.list_anchors(Some("ctx_sys_root_1")).await.unwrap();
+        assert_eq!(listed.anchors.len(), 1);
+        let child_ctx = oasp
+            .fork_from_anchor("octos_sys_root_1", "sys prompt".into(), vec![], vec![])
+            .await
+            .unwrap();
+        assert!(!child_ctx.is_empty());
+        let dropped = oasp
+            .drop_anchor(CtxAnchorDropParams {
+                boundary_id: "octos_sys_root_1".into(),
+                unpin: true,
+            })
+            .await
+            .unwrap();
+        assert!(dropped.ok && dropped.deleted);
+
+        // Verify ctx.fork included semantic_boundaries & semantic_auto.
+        let recorded = seen.lock().unwrap().clone();
+        let first_fork = recorded
+            .iter()
+            .find(|(m, _)| m == "ctx.fork")
+            .expect("ctx.fork called");
+        assert_eq!(
+            first_fork.1["semantic_boundaries"][0]["kind"],
+            "immutable_prefix"
+        );
+        assert_eq!(first_fork.1["semantic_boundaries"][0]["tier"], "l2");
+        assert!(first_fork.1.get("semantic_auto").is_some());
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    #[ignore = "requires live OASP v0.3.0 endpoint (OASP_LIVE_URL, OASP_LIVE_MODEL)"]
+    async fn live_oasp_semantic_v1_octos_provider_verification() {
+        let base = std::env::var("OASP_LIVE_URL")
+            .unwrap_or_else(|_| "ws://100.119.99.27:8088/v1/oasp/ws".into());
+        let model =
+            std::env::var("OASP_LIVE_MODEL").unwrap_or_else(|_| "DeepSeek-V4.1-Flash".into());
+        let http =
+            HttpProvider::new(Protocol::Oasp, &base, Some("ominix-local".into()), &model).unwrap();
+        let oasp = http.oasp().expect("OASP provider");
+        let ctrl = http.control().expect("SessionControl");
+
+        // 1. Warm immutable system root (L2 SSD) + verify semantic_v1 negotiated.
+        let salt = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        let sys_prompt = (0..140)
+            .map(|i| format!("octos_sem_{salt}_policy_{i}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let root_ctx = ctrl
+            .create_context_with_system_root(&sys_prompt, &[])
+            .await
+            .expect("create_context_with_system_root")
+            .expect("root context created");
+        assert!(
+            oasp.supports_semantic_v1(),
+            "live endpoint must negotiate oasp.semantic.v1"
+        );
+        let root_anchors = oasp.context_anchors(&root_ctx);
+        assert!(
+            !root_anchors.is_empty(),
+            "system root should materialize an ImmutablePrefix anchor"
+        );
+        let root_bid = root_anchors[0].boundary_id.clone();
+
+        // 2. Query server anchors, prefetch to L1, and fork directly by boundary_id.
+        let listed = oasp.list_anchors(None).await.expect("list_anchors");
+        assert!(
+            listed.anchors.iter().any(|a| a.boundary_id == root_bid),
+            "server ctx.anchors must include {root_bid}"
+        );
+        ctrl.prefetch_context(&root_ctx)
+            .await
+            .expect("prefetch_context");
+
+        let forked_ctx = oasp
+            .fork_from_anchor(&root_bid, sys_prompt.clone(), vec![], vec![])
+            .await
+            .expect("fork_from_anchor");
+
+        // 3. Run real turn on anchor-forked context + ephemeral throwaway turn.
+        let mut req = Request {
+            system: sys_prompt.clone(),
+            messages: vec![Message::text(
+                Role::User,
+                "Reply with exactly: OCTOS_SEM_OK",
+            )],
+            tools: Vec::new(),
+            options: Options {
+                max_output_tokens: 64,
+                effort: Some(Effort::Off),
+                ..Default::default()
+            },
+            context_id: Some(forked_ctx.clone()),
+        };
+        let evs: Vec<_> = http.stream(req.clone()).collect().await;
+        assert!(
+            evs.iter().any(|e| matches!(e, Ok(Event::Done { .. }))),
+            "forked turn completed: {evs:?}"
+        );
+
+        req.context_id = None;
+        req.options.ephemeral = true;
+        req.messages = vec![Message::text(Role::User, "Reply with exactly: EPH_OK")];
+        let eph_evs: Vec<_> = http.stream(req).collect().await;
+        assert!(
+            eph_evs.iter().any(|e| matches!(e, Ok(Event::Done { .. }))),
+            "ephemeral turn completed: {eph_evs:?}"
+        );
+
+        // 4. Clean up forked child + anchor.
+        let _ = ctrl.drop_context(&forked_ctx).await;
+        let _ = ctrl.drop_context(&root_ctx).await;
+        let _ = oasp
+            .drop_anchor(CtxAnchorDropParams {
+                boundary_id: root_bid,
+                unpin: true,
+            })
+            .await;
     }
 }
