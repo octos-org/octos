@@ -1,7 +1,7 @@
 //! Read-only `notebook_retrieve` tool, fail-closed `StrictSources` grounding,
-//! and inline `[N]` citation extraction for Notebook mode (`notebook.v1`).
+//! KV-cache-preserving static prompts, and multi-turn inline `[N]` citation tracking.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex as StdMutex};
 
 use async_trait::async_trait;
@@ -11,12 +11,15 @@ use octos_harness::{
 use octos_llm::LlmProvider;
 use octos_store::Store;
 use octos_ui_protocol::{
-    CitationRef, GroundingMode, NotebookChunkHit, RpcError, SessionSummary, WorkMode,
+    CitationRef, GroundingMode, MessageRecord, NotebookChunkHit, RpcError, SessionSummary,
+    WorkMode, events,
 };
 use serde_json::{Value, json};
 
 use crate::AppState;
-use crate::backend::TurnRequest;
+use crate::backend::{TurnEvent, TurnRequest};
+pub use crate::notebook_citations::extract_used_citations;
+use crate::notebook_citations::{looks_like_source_refusal, sanitize_and_extract_citations};
 use crate::rpc::map_store_err;
 
 pub const NOTEBOOK_RETRIEVE_TOOL: &str = "notebook_retrieve";
@@ -24,8 +27,81 @@ const MAX_RETRIEVE_LIMIT: usize = 15;
 const DEFAULT_RETRIEVE_LIMIT: usize = 6;
 const MAX_QUOTE_CHARS: usize = 240;
 
+const EMPTY_STRICT_SOURCES_REPLY: &str = "No notebook sources are currently selected. Add or select at least one source in the Sources panel to ask grounded questions in Sources-only mode.";
+
+/// Shared citation table populated across history + `NotebookRetrieveTool` calls during a turn.
+#[derive(Debug, Default)]
+pub struct TurnCitations {
+    by_index: HashMap<u32, CitationRef>,
+    by_chunk: HashMap<String, u32>,
+    next_index: u32,
+    strict_with_sources: bool,
+}
+
+impl TurnCitations {
+    /// Seed monotonic citation indices from prior turns so Turn N+1 never collides with
+    /// Turn 1..N `[1]` markers and can cleanly re-cite verified passages from history.
+    pub fn from_history(history: &[MessageRecord], strict_with_sources: bool) -> Self {
+        let mut by_index = HashMap::new();
+        let mut by_chunk = HashMap::new();
+        let mut max_idx = 0u32;
+        for msg in history {
+            for cite in &msg.citations {
+                max_idx = max_idx.max(cite.index);
+                by_index.entry(cite.index).or_insert_with(|| cite.clone());
+                by_chunk.entry(cite.chunk_id.clone()).or_insert(cite.index);
+            }
+            for tc in &msg.tool_calls {
+                if tc.name == NOTEBOOK_RETRIEVE_TOOL
+                    && let Some(out) = tc.output.as_deref()
+                {
+                    for line in out.lines() {
+                        if let Some(rest) = line.strip_prefix('[')
+                            && let Some(end) = rest.find("] Source:")
+                            && let Ok(num) = rest[..end].parse::<u32>()
+                        {
+                            max_idx = max_idx.max(num);
+                        }
+                    }
+                }
+            }
+        }
+        Self {
+            by_index,
+            by_chunk,
+            next_index: max_idx + 1,
+            strict_with_sources,
+        }
+    }
+
+    fn record_hit(&mut self, hit: &NotebookChunkHit) -> u32 {
+        if let Some(&existing) = self.by_chunk.get(&hit.chunk_id) {
+            return existing;
+        }
+        let index = self.next_index.max(1);
+        self.next_index = index + 1;
+        let cite = CitationRef {
+            index,
+            source_id: hit.source_id.clone(),
+            source_title: hit.source_title.clone(),
+            chunk_id: hit.chunk_id.clone(),
+            page: hit.page,
+            line_start: hit.line_start,
+            line_end: hit.line_end,
+            quote: trim_quote(&hit.snippet, MAX_QUOTE_CHARS),
+        };
+        self.by_index.insert(index, cite);
+        self.by_chunk.insert(hit.chunk_id.clone(), index);
+        index
+    }
+
+    fn all_citations(&self) -> Vec<CitationRef> {
+        self.by_index.values().cloned().collect()
+    }
+}
+
 /// Shared citation recorder populated by `NotebookRetrieveTool` during a turn.
-pub type RecordedCitations = Arc<StdMutex<Vec<CitationRef>>>;
+pub type RecordedCitations = Arc<StdMutex<TurnCitations>>;
 
 /// Per-turn notebook grounding settings attached to [`TurnRequest`].
 #[derive(Debug, Clone)]
@@ -74,13 +150,57 @@ pub fn build_turn_context(
     }))
 }
 
+/// Deterministic fail-closed refusal when `StrictSources` runs with zero selected sources:
+/// avoids invoking the LLM at all so parametric hallucinations cannot occur.
+pub fn maybe_short_circuit_empty_strict(
+    state: &AppState,
+    session_id: &str,
+    turn_id: &str,
+    notebook: Option<&NotebookTurnConfig>,
+) -> Result<bool, RpcError> {
+    let Some(nb) = notebook else {
+        return Ok(false);
+    };
+    if nb.grounding_mode != GroundingMode::StrictSources || !nb.source_ids.is_empty() {
+        return Ok(false);
+    }
+    state
+        .store
+        .append_message(
+            session_id,
+            Some(turn_id),
+            "assistant",
+            EMPTY_STRICT_SOURCES_REPLY,
+            None,
+            &[],
+            &[],
+            None,
+        )
+        .map_err(map_store_err)?;
+    state
+        .hub
+        .emit_session_event(session_id, Some(turn_id), events::TURN_STARTED, json!({}));
+    state.hub.emit_session_event(
+        session_id,
+        Some(turn_id),
+        events::MESSAGE_DELTA,
+        json!({ "delta": EMPTY_STRICT_SOURCES_REPLY }),
+    );
+    state.hub.emit_session_event(
+        session_id,
+        Some(turn_id),
+        events::TURN_COMPLETED,
+        json!({ "usage": null, "citations": [] }),
+    );
+    Ok(true)
+}
+
 /// Read-only `Tools` implementation exposed to the agent during notebook turns.
 pub struct NotebookRetrieveTool {
     store: Arc<Store>,
     session_id: String,
     source_ids: Vec<String>,
     recorded: RecordedCitations,
-    chunk_indices: StdMutex<HashMap<String, u32>>,
 }
 
 impl NotebookRetrieveTool {
@@ -95,29 +215,41 @@ impl NotebookRetrieveTool {
             session_id,
             source_ids,
             recorded,
-            chunk_indices: StdMutex::new(HashMap::new()),
         }
     }
 
     fn record_hit(&self, hit: &NotebookChunkHit) -> u32 {
-        let mut map = self.chunk_indices.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(&existing) = map.get(&hit.chunk_id) {
-            return existing;
+        self.recorded
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .record_hit(hit)
+    }
+
+    fn format_hits(&self, hits: &[NotebookChunkHit]) -> String {
+        let mut out = String::new();
+        for hit in hits {
+            let idx = self.record_hit(hit);
+            let mut loc_parts = vec![
+                format!("source_id: {}", hit.source_id),
+                format!("chunk_id: {}", hit.chunk_id),
+            ];
+            if let Some(p) = hit.page {
+                loc_parts.push(format!("p. {p}"));
+            }
+            if let (Some(ls), Some(le)) = (hit.line_start, hit.line_end) {
+                loc_parts.push(format!("lines {ls}-{le}"));
+            }
+            if let Some(ref heading) = hit.section_heading {
+                loc_parts.push(format!("section: {heading}"));
+            }
+            out.push_str(&format!(
+                "[{idx}] Source: \"{}\" ({})\n{}\n\n",
+                hit.source_title,
+                loc_parts.join(", "),
+                hit.text
+            ));
         }
-        let mut recorded = self.recorded.lock().unwrap_or_else(|e| e.into_inner());
-        let index = (recorded.len() + 1) as u32;
-        recorded.push(CitationRef {
-            index,
-            source_id: hit.source_id.clone(),
-            source_title: hit.source_title.clone(),
-            chunk_id: hit.chunk_id.clone(),
-            page: hit.page,
-            line_start: hit.line_start,
-            line_end: hit.line_end,
-            quote: trim_quote(&hit.snippet, MAX_QUOTE_CHARS),
-        });
-        map.insert(hit.chunk_id.clone(), index);
-        index
+        out
     }
 }
 
@@ -126,13 +258,28 @@ impl Tools for NotebookRetrieveTool {
     fn specs(&self) -> Vec<ToolSpec> {
         vec![ToolSpec {
             name: NOTEBOOK_RETRIEVE_TOOL.to_string(),
-            description: "Retrieve grounded passages from the active session's selected notebook sources. Always cite returned passages inline as [1], [2], etc.".to_string(),
+            description: "Retrieve grounded passages from the active session's selected notebook sources. Supports targeted per-source filtering (`source_ids`) and neighbor chunk expansion (`around_chunk_id`). Always cite returned passages inline using their exact `[N]` index.".to_string(),
             parameters: json!({
                 "type": "object",
                 "properties": {
                     "query": {
                         "type": "string",
-                        "description": "Search query keywords or phrase. Omit or leave empty to inspect leading passages of the selected sources."
+                        "description": "Search query keywords or phrase. Omit or leave empty to inspect leading passages across all selected sources."
+                    },
+                    "source_ids": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Optional subset of active source_ids to restrict retrieval (useful for comparing specific documents)."
+                    },
+                    "around_chunk_id": {
+                        "type": "string",
+                        "description": "Optional chunk_id returned by a previous call to read adjacent neighbor chunks in reading order."
+                    },
+                    "window": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 3,
+                        "description": "Number of chunks before and after `around_chunk_id` to read (default 1)."
                     },
                     "limit": {
                         "type": "integer",
@@ -156,11 +303,75 @@ impl Tools for NotebookRetrieveTool {
         if self.source_ids.is_empty() {
             return Output {
                 content: vec![Block::Text {
-                    text: "No notebook sources are selected in this session. Ask the user to add or select at least one source.".to_string(),
+                    text: EMPTY_STRICT_SOURCES_REPLY.to_string(),
                 }],
                 is_error: false,
             };
         }
+
+        // Neighbor-chunk expansion for paragraphs or tables spanning a chunk boundary.
+        if let Some(chunk_id) = call
+            .arguments
+            .get("around_chunk_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let window = call
+                .arguments
+                .get("window")
+                .and_then(Value::as_u64)
+                .map(|n| (n as usize).clamp(1, 3))
+                .unwrap_or(1);
+            match self.store.read_notebook_source_chunks(
+                &self.session_id,
+                None,
+                Some(chunk_id),
+                window,
+                0,
+                10,
+            ) {
+                Ok(Some(res)) if self.source_ids.iter().any(|id| id == &res.source_id) => {
+                    return Output {
+                        content: vec![Block::Text {
+                            text: self.format_hits(&res.chunks),
+                        }],
+                        is_error: false,
+                    };
+                }
+                Ok(_) => {
+                    return Output::error(format!(
+                        "chunk `{chunk_id}` is not in the active selected sources"
+                    ));
+                }
+                Err(err) => return Output::error(format!("notebook chunk read failed: {err}")),
+            }
+        }
+
+        // Intersect optional `source_ids` filter fail-closed with the turn's authorized `source_ids`.
+        let scoped_ids: Vec<String> = if let Some(arr) = call
+            .arguments
+            .get("source_ids")
+            .and_then(Value::as_array)
+            .filter(|a| !a.is_empty())
+        {
+            let filtered: Vec<String> = arr
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .filter(|id| self.source_ids.iter().any(|allowed| allowed == id))
+                .map(ToOwned::to_owned)
+                .collect();
+            if filtered.is_empty() {
+                return Output::error(
+                    "none of the requested source_ids are active in this notebook turn",
+                );
+            }
+            filtered
+        } else {
+            self.source_ids.clone()
+        };
+
         let query = call
             .arguments
             .get("query")
@@ -174,52 +385,30 @@ impl Tools for NotebookRetrieveTool {
             .map(|n| (n as usize).clamp(1, MAX_RETRIEVE_LIMIT))
             .unwrap_or(DEFAULT_RETRIEVE_LIMIT);
 
-        let hits = match self.store.search_notebook_chunks(
-            &self.session_id,
-            &self.source_ids,
-            query,
-            limit,
-        ) {
-            Ok(h) => h,
-            Err(err) => return Output::error(format!("notebook search failed: {err}")),
-        };
+        let hits =
+            match self
+                .store
+                .search_notebook_chunks(&self.session_id, &scoped_ids, query, limit)
+            {
+                Ok(h) => h,
+                Err(err) => return Output::error(format!("notebook search failed: {err}")),
+            };
         if hits.is_empty() {
             return Output {
                 content: vec![Block::Text {
                     text: format!(
-                        "No passages matched `{query}` in the {} selected notebook source(s).",
-                        self.source_ids.len()
+                        "No passages matched `{query}` in the {} scoped notebook source(s).",
+                        scoped_ids.len()
                     ),
                 }],
                 is_error: false,
             };
         }
 
-        let mut out = String::new();
-        for hit in &hits {
-            let idx = self.record_hit(hit);
-            let mut loc_parts = Vec::new();
-            if let Some(p) = hit.page {
-                loc_parts.push(format!("p. {p}"));
-            }
-            if let (Some(ls), Some(le)) = (hit.line_start, hit.line_end) {
-                loc_parts.push(format!("lines {ls}-{le}"));
-            }
-            if let Some(ref heading) = hit.section_heading {
-                loc_parts.push(format!("section: {heading}"));
-            }
-            let loc = if loc_parts.is_empty() {
-                String::new()
-            } else {
-                format!(" ({})", loc_parts.join(", "))
-            };
-            out.push_str(&format!(
-                "[{idx}] Source: \"{}\"{loc}\n{}\n\n",
-                hit.source_title, hit.text
-            ));
-        }
         Output {
-            content: vec![Block::Text { text: out }],
+            content: vec![Block::Text {
+                text: self.format_hits(&hits),
+            }],
             is_error: false,
         }
     }
@@ -230,6 +419,27 @@ pub fn is_strict_notebook_turn(req: &TurnRequest) -> bool {
     req.notebook
         .as_ref()
         .is_some_and(|n| n.grounding_mode == GroundingMode::StrictSources)
+}
+
+/// Prepend live active source inventory to the turn prompt instead of `system_prompt` so
+/// OASP server-side KV contexts (`ctx_id`) stay warm even when sources are added, renamed,
+/// toggled, or promoted between turns.
+pub fn decorate_turn_input(store: Option<&Arc<Store>>, req: &TurnRequest) -> String {
+    let (Some(store), Some(nb)) = (store, req.notebook.as_ref()) else {
+        return req.input.clone();
+    };
+    if nb.grounding_mode == GroundingMode::Open {
+        return req.input.clone();
+    }
+    let lines = summarize_selected_sources(store, &req.session_id, &nb.source_ids);
+    if lines.is_empty() {
+        return req.input.clone();
+    }
+    format!(
+        "[Active notebook sources]\n{}\n[/Active notebook sources]\n\n{}",
+        lines.join("\n"),
+        req.input
+    )
 }
 
 /// Build the `Agent` for a turn, applying notebook grounding and attaching `notebook_retrieve` when active.
@@ -251,7 +461,8 @@ pub fn build_turn_agent(
 /// Apply notebook grounding policy to `AgentConfig` and `McpManager` before running a turn.
 ///
 /// In `GroundingMode::StrictSources`, physically restricts `config.tools` to ONLY
-/// `notebook_retrieve` and clears all MCP connectors so no external/shell/workspace tools exist.
+/// `notebook_retrieve`, disables `include_session_instructions` (blocking `AGENTS.md`/`MEMORY.md`
+/// leakage), clears all MCP connectors, and installs a 100% static KV-cache-friendly system prompt.
 pub fn prepare_notebook_turn(
     store: Option<&Arc<Store>>,
     req: &TurnRequest,
@@ -265,8 +476,12 @@ pub fn prepare_notebook_turn(
         };
     };
 
-    let source_titles = summarize_selected_sources(store, &req.session_id, &nb.source_ids);
-    let recorded = Arc::new(StdMutex::new(Vec::new()));
+    let strict_with_sources =
+        nb.grounding_mode == GroundingMode::StrictSources && !nb.source_ids.is_empty();
+    let recorded = Arc::new(StdMutex::new(TurnCitations::from_history(
+        &req.history,
+        strict_with_sources,
+    )));
     let tool: Arc<dyn Tools> = Arc::new(NotebookRetrieveTool::new(
         store.clone(),
         req.session_id.clone(),
@@ -278,8 +493,9 @@ pub fn prepare_notebook_turn(
         GroundingMode::StrictSources => {
             config.tools = Some(vec![NOTEBOOK_RETRIEVE_TOOL.to_string()]);
             config.require_approval = false;
+            config.include_session_instructions = false;
             *mcp = McpManager::default();
-            config.system_prompt = build_strict_grounding_prompt(&source_titles);
+            config.system_prompt = STRICT_GROUNDING_PROMPT.to_string();
         }
         GroundingMode::Hybrid => {
             if let Some(ref mut allowed) = config.tools
@@ -287,11 +503,7 @@ pub fn prepare_notebook_turn(
             {
                 allowed.push(NOTEBOOK_RETRIEVE_TOOL.to_string());
             }
-            config.system_prompt = format!(
-                "{}\n\n{}",
-                config.system_prompt,
-                build_hybrid_grounding_prompt(&source_titles)
-            );
+            config.system_prompt = format!("{}\n\n{HYBRID_GROUNDING_PROMPT}", config.system_prompt);
         }
         GroundingMode::Open => {
             return PreparedNotebookTurn {
@@ -307,52 +519,37 @@ pub fn prepare_notebook_turn(
     }
 }
 
-/// Extract verified `CitationRef`s referenced by `[N]` markers in the assistant's final reply.
-pub fn finalize_turn_citations(
-    reply_text: &str,
+/// Extract verified `CitationRef`s, strip hallucinated out-of-range citation markers
+/// outside code/links, and emit `TurnEvent::Warning` when strict grounding produces
+/// hallucinated or uncited claims.
+pub fn finalize_turn_reply(
+    reply_text: &mut String,
     recorded: Option<&RecordedCitations>,
+    events: &tokio::sync::mpsc::UnboundedSender<TurnEvent>,
 ) -> Vec<CitationRef> {
     let Some(recorded) = recorded else {
         return Vec::new();
     };
-    let list = recorded.lock().unwrap_or_else(|e| e.into_inner());
-    extract_used_citations(reply_text, &list)
-}
-
-/// Parse `[1]`, `[2]`, `[1, 2]` inline citation markers and keep matching recorded passages.
-pub fn extract_used_citations(reply_text: &str, recorded: &[CitationRef]) -> Vec<CitationRef> {
-    if recorded.is_empty() || reply_text.is_empty() {
-        return Vec::new();
+    let (all, strict_with_sources) = {
+        let guard = recorded.lock().unwrap_or_else(|e| e.into_inner());
+        (guard.all_citations(), guard.strict_with_sources)
+    };
+    let (sanitized, citations, stripped_hallucinated) =
+        sanitize_and_extract_citations(reply_text, &all);
+    if stripped_hallucinated {
+        *reply_text = sanitized;
+        let _ = events.send(TurnEvent::Warning {
+            message:
+                "Removed unverified citation references that did not match retrieved passages."
+                    .into(),
+        });
     }
-    let by_index: HashMap<u32, &CitationRef> = recorded.iter().map(|c| (c.index, c)).collect();
-    let mut matched: BTreeMap<u32, CitationRef> = BTreeMap::new();
-    let bytes = reply_text.as_bytes();
-    let mut i = 0usize;
-    while i < bytes.len() {
-        if bytes[i] == b'['
-            && let Some(rel_end) = reply_text[i + 1..].find(']')
-        {
-            let inner = &reply_text[i + 1..i + 1 + rel_end];
-            if !inner.is_empty()
-                && inner.len() <= 32
-                && inner
-                    .bytes()
-                    .all(|b| b.is_ascii_digit() || matches!(b, b',' | b' '))
-            {
-                for part in inner.split(',') {
-                    if let Ok(num) = part.trim().parse::<u32>()
-                        && let Some(&citation) = by_index.get(&num)
-                    {
-                        matched.entry(num).or_insert_with(|| citation.clone());
-                    }
-                }
-            }
-            i += rel_end + 2;
-            continue;
-        }
-        i += 1;
+    if strict_with_sources && citations.is_empty() && !looks_like_source_refusal(reply_text) {
+        let _ = events.send(TurnEvent::Warning {
+            message: "Strict Sources-only reply contained no verified inline citations.".into(),
+        });
     }
-    matched.into_values().collect()
+    citations
 }
 
 fn summarize_selected_sources(
@@ -367,44 +564,27 @@ fn summarize_selected_sources(
         .filter(|s| source_ids.iter().any(|id| id == &s.id))
         .map(|s| match s.page_count {
             Some(pages) => format!(
-                "- \"{}\" ({pages} pages, {} chunks)",
-                s.title, s.chunk_count
+                "- id={} | \"{}\" ({pages} pages, {} chunks)",
+                s.id, s.title, s.chunk_count
             ),
-            None => format!("- \"{}\" ({} chunks)", s.title, s.chunk_count),
+            None => format!("- id={} | \"{}\" ({} chunks)", s.id, s.title, s.chunk_count),
         })
         .collect()
 }
 
-fn build_strict_grounding_prompt(source_list: &[String]) -> String {
-    let sources_block = if source_list.is_empty() {
-        "(No sources are currently selected.)".to_string()
-    } else {
-        source_list.join("\n")
-    };
-    format!(
-        "You are an enterprise Notebook research assistant operating in STRICT SOURCES-ONLY mode.\n\
-         Selected sources in this notebook:\n{sources_block}\n\n\
-         Mandatory grounding rules:\n\
-         1. Always call `notebook_retrieve` to inspect relevant passages before answering.\n\
-         2. Answer ONLY using facts explicitly supported by passages returned by `notebook_retrieve`.\n\
-         3. Cite every factual claim inline using the exact bracketed passage index returned by `notebook_retrieve`, such as [1] or [2].\n\
-         4. If the selected sources do not contain enough information to answer the question, explicitly state that the information is not found in the selected sources instead of guessing or using outside knowledge.\n\
-         5. Do not fabricate citations, page numbers, or quotes."
-    )
-}
+const STRICT_GROUNDING_PROMPT: &str = "\
+You are an enterprise Notebook research assistant operating in STRICT SOURCES-ONLY mode.\n\
+The active notebook sources for each turn are listed in the `[Active notebook sources]` header.\n\n\
+Mandatory grounding rules:\n\
+1. Always call `notebook_retrieve` to inspect relevant passages before answering. Use `source_ids` when comparing specific documents, or `around_chunk_id` to inspect neighboring chunks.\n\
+2. Answer ONLY using facts explicitly supported by passages returned by `notebook_retrieve`.\n\
+3. Cite every factual claim inline using the exact bracketed passage index returned by `notebook_retrieve`, such as [1] or [2].\n\
+4. If the selected sources do not contain enough information to answer the question, explicitly state that the information is not found in the selected sources instead of guessing or using outside knowledge.\n\
+5. Do not fabricate citations, page numbers, or quotes.";
 
-fn build_hybrid_grounding_prompt(source_list: &[String]) -> String {
-    let sources_block = if source_list.is_empty() {
-        "(No sources are currently selected.)".to_string()
-    } else {
-        source_list.join("\n")
-    };
-    format!(
-        "Notebook context (Hybrid mode):\n\
-         Selected sources in this notebook:\n{sources_block}\n\
-         Call `notebook_retrieve` when answering questions about these sources, and cite returned passages inline using [1], [2], etc."
-    )
-}
+const HYBRID_GROUNDING_PROMPT: &str = "\
+Notebook context (Hybrid mode): The active notebook sources for each turn are listed in `[Active notebook sources]`. \
+Call `notebook_retrieve` when answering questions about these sources, and cite returned passages inline using [1], [2], etc.";
 
 fn trim_quote(raw: &str, max_chars: usize) -> String {
     let compact: String = raw.split_whitespace().collect::<Vec<_>>().join(" ");

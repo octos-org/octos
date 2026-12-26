@@ -137,9 +137,9 @@ impl Store {
         let conn = self.lock_conn();
         conn.execute(
             "UPDATE notebook_notes
-             SET promoted_source_id = ?3, updated_at_ms = ?4
+             SET promoted_source_id = ?3
              WHERE session_id = ?1 AND id = ?2",
-            params![session_id, note_id, source_id, now_ms()],
+            params![session_id, note_id, source_id],
         )?;
         drop(conn);
         self.get_notebook_note(session_id, note_id)

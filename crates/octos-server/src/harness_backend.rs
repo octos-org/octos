@@ -1021,7 +1021,7 @@ impl Hook for HarnessHook {
                 });
             }
             HarnessEvent::Terminal { result } => match result {
-                Ok(res) => {
+                Ok(mut res) => {
                     let reasoning = self
                         .reasoning
                         .lock()
@@ -1034,9 +1034,10 @@ impl Hook for HarnessHook {
                         .ok()
                         .map(|v| v.clone())
                         .unwrap_or_default();
-                    let citations = crate::notebook::finalize_turn_citations(
-                        &res.text,
+                    let citations = crate::notebook::finalize_turn_reply(
+                        &mut res.text,
                         self.recorded_citations.as_ref(),
+                        &self.events,
                     );
                     let _ = self.events.send(TurnEvent::Completed {
                         content: res.text,
@@ -1229,8 +1230,9 @@ impl TurnBackend for HarnessTurnBackend {
                 recorded_citations,
             };
 
+            let turn_input = crate::notebook::decorate_turn_input(store.as_ref(), &req);
             let prompt_blocks = build_prompt_blocks(
-                &req.input,
+                &turn_input,
                 &req.media,
                 data_dir.as_deref(),
                 req.actor_user_id.as_deref(),

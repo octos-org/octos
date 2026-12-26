@@ -11,7 +11,9 @@ pub mod config;
 pub mod crypto;
 pub mod goal;
 pub mod notebook;
+mod notebook_fork;
 pub mod notebook_notes;
+pub mod notebook_search;
 pub mod session;
 pub mod team;
 
@@ -32,7 +34,7 @@ pub use config::LlmRouteSecret;
 pub use crypto::MasterKey;
 pub use goal::{DEFAULT_GOAL_MAX_TURNS, GoalPatch, cron_is_due, validate_cron_expr};
 pub use notebook::{NewNotebookChunk, NewNotebookSource};
-pub use session::validate_session_id;
+pub use session::{NewMessage, validate_session_id};
 pub use team::{EffectiveGrant, TeamActor, TeamError};
 
 const READ_POOL_SIZE: usize = 4;
@@ -390,11 +392,7 @@ fn run_migrations(conn: &Connection) -> Result<()> {
             tokenize = 'unicode61'
         );
 
-        CREATE TRIGGER IF NOT EXISTS trg_notebook_chunks_ad
-        AFTER DELETE ON notebook_chunks
-        BEGIN
-            DELETE FROM notebook_chunks_fts WHERE chunk_id = old.id;
-        END;
+        DROP TRIGGER IF EXISTS trg_notebook_chunks_ad;
 
         CREATE TABLE IF NOT EXISTS notebook_notes (
             id TEXT PRIMARY KEY,

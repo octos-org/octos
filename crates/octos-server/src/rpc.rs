@@ -1,6 +1,5 @@
 //! Flat JSON-RPC 2.0 method dispatcher aligned with the `v3-slim` minimal API surface.
 
-use std::net::{IpAddr, SocketAddr};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -44,8 +43,7 @@ use crate::goal::{
     handle_goal_update,
 };
 use crate::mcp::{
-    allow_private_urls, build_safe_http_client, is_disallowed_ip, redact_connector_secrets,
-    validate_http_url_static, validate_url_host_static,
+    allow_private_urls, build_safe_http_client, redact_connector_secrets, validate_http_url_static,
 };
 use crate::skills::{install_skill, list_local_skills, read_confined_skill_file, remove_skill};
 
@@ -847,7 +845,8 @@ pub async fn dispatch(
         }
         methods::PROFILE_LLM_FETCH_MODELS | methods::PROFILE_LLM_TEST => {
             let p: ProfileLlmTestParams = parse_params(params)?;
-            let res = test_or_fetch_llm_models(state, identity, p).await?;
+            let fetch_only = method == methods::PROFILE_LLM_FETCH_MODELS;
+            let res = test_or_fetch_llm_models(state, identity, p, fetch_only).await?;
             Ok(serde_json::to_value(res).unwrap_or(json!({})))
         }
 
@@ -1378,7 +1377,16 @@ async fn handle_turn_start(
         .list_messages_after(&sess.session_id, 0)
         .map_err(map_store_err)?;
 
-    // Persist user message immediately.
+    let notebook =
+        crate::notebook::build_turn_context(state, &sess, p.grounding_mode, &p.source_ids)?;
+
+    if state.hub.turn_state(&sess.session_id).await.running {
+        return Err(RpcError::conflict(
+            "a turn is already running in this session",
+        ));
+    }
+
+    // Persist user message after fail-closed validation and conflict checks succeed.
     state
         .store
         .append_message(
@@ -1392,6 +1400,19 @@ async fn handle_turn_start(
             None,
         )
         .map_err(map_store_err)?;
+
+    if crate::notebook::maybe_short_circuit_empty_strict(
+        state,
+        &sess.session_id,
+        &turn_id,
+        notebook.as_ref(),
+    )? {
+        return Ok(serde_json::to_value(TurnStartResult {
+            turn_id,
+            session_id: sess.session_id,
+        })
+        .unwrap_or(json!({})));
+    }
 
     let profile = state
         .store
@@ -1435,9 +1456,6 @@ async fn handle_turn_start(
         .into_iter()
         .map(|s| s.scope)
         .collect();
-
-    let notebook =
-        crate::notebook::build_turn_context(state, &sess, p.grounding_mode, &p.source_ids)?;
 
     let (ev_tx, mut ev_rx) = mpsc::channel::<TurnEvent>(128);
     let req = TurnRequest {
@@ -1699,19 +1717,19 @@ async fn handle_turn_start(
                             Some(streamed_reasoning.clone())
                         }
                     });
-                    if let Ok(saved) = st.store.append_message(
-                        &sid,
-                        Some(&tid),
-                        "assistant",
-                        &final_text,
-                        final_reasoning.as_deref(),
-                        &tool_calls,
-                        &[],
-                        usage.as_ref(),
-                    ) && !citations.is_empty()
-                    {
-                        let _ = st.store.set_message_citations(&sid, &saved.id, &citations);
-                    }
+                    let _ = st
+                        .store
+                        .append_message_with_citations(octos_store::NewMessage {
+                            session_id: &sid,
+                            turn_id: Some(&tid),
+                            role: "assistant",
+                            content: &final_text,
+                            reasoning: final_reasoning.as_deref(),
+                            tool_calls: &tool_calls,
+                            media: &[],
+                            usage: usage.as_ref(),
+                            citations: &citations,
+                        });
                     st.hub.emit_session_event(
                         &sid,
                         Some(&tid),
@@ -2091,7 +2109,7 @@ fn is_official_vertex_url(base_url: &str) -> bool {
     })
 }
 
-fn parse_openai_models(body: &Value) -> Vec<String> {
+pub(crate) fn parse_openai_models(body: &Value) -> Vec<String> {
     body["data"]
         .as_array()
         .map(|arr| {
@@ -2149,22 +2167,6 @@ async fn send_models_probe(
             models: Vec::new(),
         },
     }
-}
-
-async fn connect_first_addr(addrs: &[SocketAddr]) -> std::io::Result<tokio::net::TcpStream> {
-    let mut last_err = None;
-    for addr in addrs {
-        match tokio::net::TcpStream::connect(*addr).await {
-            Ok(stream) => return Ok(stream),
-            Err(err) => last_err = Some(err),
-        }
-    }
-    Err(last_err.unwrap_or_else(|| {
-        std::io::Error::new(
-            std::io::ErrorKind::AddrNotAvailable,
-            "no addresses available",
-        )
-    }))
 }
 
 fn test_vertex_llm_route(
@@ -2259,147 +2261,11 @@ fn test_vertex_llm_route(
     })
 }
 
-async fn test_oasp_llm_route(
-    base_url: &str,
-    api_key: Option<&str>,
-    allow_private: bool,
-) -> Result<ProfileLlmTestResult, RpcError> {
-    crate::mcp::validate_llm_base_url_static("oasp", base_url, allow_private)
-        .map_err(RpcError::permission_denied)?;
-    let ws_url = octos_llm::oasp::normalize_ws_url(base_url)
-        .map_err(|err| RpcError::permission_denied(err.to_string()))?;
-    validate_url_host_static(&ws_url, allow_private).map_err(RpcError::permission_denied)?;
-
-    let original_scheme = url::Url::parse(base_url.trim())
-        .ok()
-        .map(|u| u.scheme().to_ascii_lowercase());
-    if matches!(original_scheme.as_deref(), Some("http" | "https")) {
-        let trimmed = base_url.trim().trim_end_matches('/');
-        let models_url = if let Some(prefix) = trimmed.strip_suffix("/v1/oasp/ws") {
-            format!("{prefix}/v1/models")
-        } else if trimmed.ends_with("/v1") {
-            format!("{trimmed}/models")
-        } else if trimmed.ends_with("/models") {
-            trimmed.to_string()
-        } else {
-            format!("{trimmed}/v1/models")
-        };
-        let client = build_safe_http_client(&models_url, allow_private, Duration::from_secs(10))
-            .await
-            .map_err(RpcError::permission_denied)?;
-        let mut req = client.get(&models_url);
-        if let Some(key) = api_key.map(str::trim).filter(|k| !k.is_empty()) {
-            req = req.bearer_auth(key);
-        }
-        return Ok(match req.send().await {
-            Ok(resp) => {
-                let code = resp.status().as_u16();
-                if resp.status().is_success() {
-                    let body: Value = crate::mcp::read_bounded_response_bytes(
-                        resp,
-                        crate::mcp::MAX_PROBE_RESPONSE_BYTES,
-                    )
-                    .await
-                    .ok()
-                    .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-                    .unwrap_or(json!({}));
-                    ProfileLlmTestResult {
-                        ok: true,
-                        status_code: Some(code),
-                        message: None,
-                        models: parse_openai_models(&body),
-                    }
-                } else if matches!(code, 404 | 405 | 426) {
-                    ProfileLlmTestResult {
-                        ok: true,
-                        status_code: Some(code),
-                        message: Some(format!("OASP endpoint reachable at {ws_url}")),
-                        models: Vec::new(),
-                    }
-                } else {
-                    ProfileLlmTestResult {
-                        ok: false,
-                        status_code: Some(code),
-                        message: Some(format!("endpoint returned HTTP {code}")),
-                        models: Vec::new(),
-                    }
-                }
-            }
-            Err(err) => ProfileLlmTestResult {
-                ok: false,
-                status_code: None,
-                message: Some(err.to_string()),
-                models: Vec::new(),
-            },
-        });
-    }
-
-    let port = ws_url
-        .port_or_known_default()
-        .unwrap_or(if ws_url.scheme() == "wss" { 443 } else { 80 });
-    let addrs: Vec<SocketAddr> = match ws_url.host() {
-        Some(url::Host::Ipv4(ip)) => vec![SocketAddr::new(IpAddr::V4(ip), port)],
-        Some(url::Host::Ipv6(ip)) => vec![SocketAddr::new(IpAddr::V6(ip), port)],
-        Some(url::Host::Domain(domain)) => match tokio::net::lookup_host((domain, port)).await {
-            Ok(iter) => {
-                let resolved: Vec<SocketAddr> = iter.collect();
-                if resolved.is_empty() {
-                    return Ok(ProfileLlmTestResult {
-                        ok: false,
-                        status_code: None,
-                        message: Some(format!("host `{domain}` resolved to no addresses")),
-                        models: Vec::new(),
-                    });
-                }
-                if !allow_private && resolved.iter().any(|addr| is_disallowed_ip(addr.ip())) {
-                    return Err(RpcError::permission_denied(
-                        "outbound requests to loopback, private, or link-local IP addresses are not allowed",
-                    ));
-                }
-                resolved
-            }
-            Err(err) => {
-                return Ok(ProfileLlmTestResult {
-                    ok: false,
-                    status_code: None,
-                    message: Some(format!("failed to resolve host `{domain}`: {err}")),
-                    models: Vec::new(),
-                });
-            }
-        },
-        None => return Err(RpcError::permission_denied("URL must include a host")),
-    };
-
-    Ok(
-        match tokio::time::timeout(Duration::from_secs(5), connect_first_addr(&addrs)).await {
-            Ok(Ok(_stream)) => ProfileLlmTestResult {
-                ok: true,
-                status_code: None,
-                message: None,
-                models: Vec::new(),
-            },
-            Ok(Err(err)) => ProfileLlmTestResult {
-                ok: false,
-                status_code: None,
-                message: Some(format!(
-                    "failed to connect to OASP endpoint {ws_url}: {err}"
-                )),
-                models: Vec::new(),
-            },
-            Err(_) => ProfileLlmTestResult {
-                ok: false,
-                status_code: None,
-                message: Some(format!("timed out connecting to OASP endpoint {ws_url}")),
-                models: Vec::new(),
-            },
-        },
-    )
-}
-
 async fn test_or_fetch_llm_models(
     state: &AppState,
     identity: &AuthIdentity,
     p: ProfileLlmTestParams,
+    allow_http_models_fallback: bool,
 ) -> Result<ProfileLlmTestResult, RpcError> {
     let requested_profile = p.profile_id.as_deref();
     let scoped_profile = resolve_scoped_profile_id(identity, requested_profile)?;
@@ -2504,7 +2370,13 @@ async fn test_or_fetch_llm_models(
             allow_private,
         ),
         LlmProbeKind::Oasp => {
-            test_oasp_llm_route(&base_url, api_key.as_deref(), allow_private).await
+            crate::oasp_probe::test_oasp_llm_route(
+                &base_url,
+                api_key.as_deref(),
+                allow_private,
+                allow_http_models_fallback,
+            )
+            .await
         }
         LlmProbeKind::Anthropic => {
             let trimmed = base_url.trim().trim_end_matches('/');
@@ -3051,11 +2923,31 @@ mod tests {
         }
         assert_eq!(openai_hits.load(Ordering::SeqCst), 0);
 
-        // 5. OASP: ws:// reachability, unreachable clean error, http:// /v1/models, and multi-user SSRF check
+        // 5. OASP: ws:// handshake + model discovery, unreachable clean error, http:// /v1/models, and multi-user SSRF check
         let oasp_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let oasp_addr = oasp_listener.local_addr().unwrap();
         let oasp_accept = tokio::spawn(async move {
-            let _ = oasp_listener.accept().await;
+            use futures::{SinkExt as _, StreamExt as _};
+            if let Ok((tcp, _)) = oasp_listener.accept().await
+                && let Ok(mut ws) = tokio_tungstenite::accept_async(tcp).await
+                && let Some(Ok(frame)) = ws.next().await
+                && let Ok(txt) = frame.into_text()
+                && let Ok(msg) = serde_json::from_str::<Value>(&txt)
+            {
+                let resp = json!({
+                    "jsonrpc": "2.0",
+                    "id": msg.get("id").cloned().unwrap_or(json!(1)),
+                    "result": {
+                        "protocol": octos_llm::oasp::OASP_PROTOCOL_VERSION,
+                        "models": [{ "id": "oasp-test-model" }]
+                    }
+                });
+                let _ = ws
+                    .send(tokio_tungstenite::tungstenite::Message::Text(
+                        resp.to_string().into(),
+                    ))
+                    .await;
+            }
         });
         let oasp_ws_ok = dispatch(
             &state,
@@ -3069,6 +2961,7 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(oasp_ws_ok["ok"], true);
+        assert_eq!(oasp_ws_ok["models"], json!(["oasp-test-model"]));
         oasp_accept.abort();
 
         // Bind then drop a listener to guarantee an unused closed port on loopback

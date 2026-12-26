@@ -16,6 +16,19 @@ use uuid::Uuid;
 
 use crate::{Store, ms_to_utc, now_ms, set_private_file_mode};
 
+/// Payload for inserting a persisted session message with optional citations.
+pub struct NewMessage<'a> {
+    pub session_id: &'a str,
+    pub turn_id: Option<&'a str>,
+    pub role: &'a str,
+    pub content: &'a str,
+    pub reasoning: Option<&'a str>,
+    pub tool_calls: &'a [ToolCallRecord],
+    pub media: &'a [MediaAttachment],
+    pub usage: Option<&'a TurnUsage>,
+    pub citations: &'a [CitationRef],
+}
+
 fn row_to_session(row: &rusqlite::Row<'_>) -> rusqlite::Result<SessionSummary> {
     let perm_str: String = row.get(6)?;
     let created_ms: i64 = row.get(9)?;
@@ -292,8 +305,14 @@ impl Store {
     }
 
     pub fn delete_session(&self, session_id: &str) -> Result<bool> {
-        let conn = self.lock_conn();
-        let changed = conn.execute("DELETE FROM sessions WHERE id = ?1", params![session_id])?;
+        let mut conn = self.lock_conn();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "DELETE FROM notebook_chunks_fts WHERE session_id = ?1",
+            params![session_id],
+        )?;
+        let changed = tx.execute("DELETE FROM sessions WHERE id = ?1", params![session_id])?;
+        tx.commit()?;
         drop(conn);
         if changed > 0 {
             let _ = std::fs::remove_file(self.jsonl_path(session_id));
@@ -313,55 +332,72 @@ impl Store {
         media: &[MediaAttachment],
         usage: Option<&TurnUsage>,
     ) -> Result<MessageRecord> {
+        self.append_message_with_citations(NewMessage {
+            session_id,
+            turn_id,
+            role,
+            content,
+            reasoning,
+            tool_calls,
+            media,
+            usage,
+            citations: &[],
+        })
+    }
+
+    /// Persist a message and its grounded inline citations atomically (single SQLite insert + JSONL line).
+    pub fn append_message_with_citations(&self, msg: NewMessage<'_>) -> Result<MessageRecord> {
         let id = format!("msg_{}", Uuid::now_v7().simple());
         let now = now_ms();
-        let tool_calls_json = serde_json::to_string(tool_calls)?;
-        let media_json = serde_json::to_string(media)?;
-        let usage_json = usage.map(serde_json::to_string).transpose()?;
+        let tool_calls_json = serde_json::to_string(msg.tool_calls)?;
+        let media_json = serde_json::to_string(msg.media)?;
+        let usage_json = msg.usage.map(serde_json::to_string).transpose()?;
+        let citations_json = serde_json::to_string(msg.citations)?;
 
         let mut conn = self.lock_conn();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let next_seq: i64 = tx.query_row(
             "SELECT COALESCE(MAX(seq), 0) + 1 FROM messages WHERE session_id = ?1",
-            params![session_id],
+            params![msg.session_id],
             |r| r.get(0),
         )?;
         tx.execute(
-            "INSERT INTO messages (id, session_id, seq, turn_id, role, content, reasoning, tool_calls_json, media_json, usage_json, created_at_ms)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            "INSERT INTO messages (id, session_id, seq, turn_id, role, content, reasoning, tool_calls_json, media_json, usage_json, created_at_ms, citations_json)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
             params![
                 id,
-                session_id,
+                msg.session_id,
                 next_seq,
-                turn_id,
-                role,
-                content,
-                reasoning,
+                msg.turn_id,
+                msg.role,
+                msg.content,
+                msg.reasoning,
                 tool_calls_json,
                 media_json,
                 usage_json,
-                now
+                now,
+                citations_json
             ],
         )?;
         tx.execute(
             "UPDATE sessions SET updated_at_ms = ?2 WHERE id = ?1",
-            params![session_id, now],
+            params![msg.session_id, now],
         )?;
         tx.commit()?;
         drop(conn);
 
         let record = MessageRecord {
             id,
-            session_id: session_id.to_string(),
+            session_id: msg.session_id.to_string(),
             seq: next_seq,
-            turn_id: turn_id.map(ToOwned::to_owned),
-            role: role.to_string(),
-            content: content.to_string(),
-            reasoning: reasoning.map(ToOwned::to_owned),
-            tool_calls: tool_calls.to_vec(),
-            media: media.to_vec(),
-            citations: Vec::new(),
-            usage: usage.cloned(),
+            turn_id: msg.turn_id.map(ToOwned::to_owned),
+            role: msg.role.to_string(),
+            content: msg.content.to_string(),
+            reasoning: msg.reasoning.map(ToOwned::to_owned),
+            tool_calls: msg.tool_calls.to_vec(),
+            media: msg.media.to_vec(),
+            citations: msg.citations.to_vec(),
+            usage: msg.usage.cloned(),
             created_at: ms_to_utc(now),
         };
         self.append_jsonl(&record);
@@ -494,6 +530,8 @@ impl Store {
         if let Some(work_mode) = src.work_mode {
             self.update_session_work_mode(&forked.session_id, work_mode)?;
         }
+        let notebook_maps =
+            self.clone_notebook_data_for_fork(source_session_id, &forked.session_id)?;
 
         let msgs = self.list_messages_after(source_session_id, 0)?;
         for msg in msgs {
@@ -502,19 +540,22 @@ impl Store {
             {
                 break;
             }
-            let created = self.append_message(
-                &forked.session_id,
-                msg.turn_id.as_deref(),
-                &msg.role,
-                &msg.content,
-                msg.reasoning.as_deref(),
-                &msg.tool_calls,
-                &msg.media,
-                None,
-            )?;
-            if !msg.citations.is_empty() {
-                self.set_message_citations(&forked.session_id, &created.id, &msg.citations)?;
-            }
+            let remapped = crate::notebook_fork::remap_citations(
+                &msg.citations,
+                &notebook_maps.source_ids,
+                &notebook_maps.chunk_ids,
+            );
+            let _ = self.append_message_with_citations(NewMessage {
+                session_id: &forked.session_id,
+                turn_id: msg.turn_id.as_deref(),
+                role: &msg.role,
+                content: &msg.content,
+                reasoning: msg.reasoning.as_deref(),
+                tool_calls: &msg.tool_calls,
+                media: &msg.media,
+                usage: None,
+                citations: &remapped,
+            })?;
         }
         self.get_session(&forked.session_id)?
             .ok_or_else(|| eyre!("forked session missing"))

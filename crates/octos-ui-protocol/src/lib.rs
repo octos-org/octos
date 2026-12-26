@@ -141,6 +141,7 @@ pub mod methods {
     pub const NOTEBOOK_SOURCE_UPDATE: &str = "notebook/source/update";
     pub const NOTEBOOK_SOURCE_REMOVE: &str = "notebook/source/remove";
     pub const NOTEBOOK_SOURCE_SEARCH: &str = "notebook/source/search";
+    pub const NOTEBOOK_SOURCE_CHUNKS: &str = "notebook/source/chunks";
     pub const NOTEBOOK_NOTE_LIST: &str = "notebook/note/list";
     pub const NOTEBOOK_NOTE_UPSERT: &str = "notebook/note/upsert";
     pub const NOTEBOOK_NOTE_DELETE: &str = "notebook/note/delete";
@@ -221,6 +222,7 @@ pub mod methods {
         NOTEBOOK_SOURCE_UPDATE,
         NOTEBOOK_SOURCE_REMOVE,
         NOTEBOOK_SOURCE_SEARCH,
+        NOTEBOOK_SOURCE_CHUNKS,
         NOTEBOOK_NOTE_LIST,
         NOTEBOOK_NOTE_UPSERT,
         NOTEBOOK_NOTE_DELETE,

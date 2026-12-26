@@ -303,6 +303,32 @@ pub struct NotebookSourceSearchResult {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NotebookSourceChunksParams {
+    pub session_id: String,
+    #[serde(default)]
+    pub source_id: Option<String>,
+    #[serde(default)]
+    pub around_chunk_id: Option<String>,
+    #[serde(default)]
+    pub window: Option<usize>,
+    #[serde(default)]
+    pub offset: Option<usize>,
+    #[serde(default)]
+    pub limit: Option<usize>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NotebookSourceChunksResult {
+    pub session_id: String,
+    pub source_id: String,
+    pub source_title: String,
+    pub total_chunks: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub highlight_chunk_id: Option<String>,
+    pub chunks: Vec<NotebookChunkHit>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NotebookNoteListParams {
     pub session_id: String,
 }

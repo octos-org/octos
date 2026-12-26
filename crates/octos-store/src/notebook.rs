@@ -1,14 +1,13 @@
-//! SQLite + FTS5 persistence for notebook sources, indexed chunks, and saved notes.
+//! SQLite + FTS5 persistence for notebook sources, indexed chunks, and session fork cloning.
 
 use std::collections::HashSet;
 
 use eyre::{Result, eyre};
-use octos_ui_protocol::{
-    NotebookChunkHit, NotebookSourceKind, NotebookSourceRecord, NotebookSourceStatus,
-};
+use octos_ui_protocol::{NotebookSourceKind, NotebookSourceRecord, NotebookSourceStatus};
 use rusqlite::{OptionalExtension, TransactionBehavior, params};
 use uuid::Uuid;
 
+use crate::notebook_search::index_text_for_fts;
 use crate::{Store, ms_to_utc, now_ms};
 
 /// Input payload for creating a new notebook source.
@@ -70,31 +69,59 @@ fn row_to_source(row: &rusqlite::Row<'_>) -> rusqlite::Result<NotebookSourceReco
     })
 }
 
-fn row_to_chunk_hit(row: &rusqlite::Row<'_>, query: &str) -> rusqlite::Result<NotebookChunkHit> {
-    let chunk_index: i64 = row.get(3)?;
-    let page: Option<i64> = row.get(4)?;
-    let line_start: Option<i64> = row.get(5)?;
-    let line_end: Option<i64> = row.get(6)?;
-    let text: String = row.get(8)?;
-    let score: f64 = row.get(9)?;
-    let snippet = build_excerpt(&text, query, 120);
-    Ok(NotebookChunkHit {
-        chunk_id: row.get(0)?,
-        source_id: row.get(1)?,
-        source_title: row.get(2)?,
-        chunk_index: chunk_index.max(0) as u32,
-        page: page.and_then(|v| u32::try_from(v).ok()),
-        line_start: line_start.and_then(|v| u32::try_from(v).ok()),
-        line_end: line_end.and_then(|v| u32::try_from(v).ok()),
-        section_heading: row.get(7)?,
-        text,
-        snippet,
-        score,
-    })
+pub(crate) fn insert_chunks_tx(
+    tx: &rusqlite::Transaction<'_>,
+    session_id: &str,
+    source_id: &str,
+    title: &str,
+    chunks: &[NewNotebookChunk],
+) -> Result<Vec<String>> {
+    let indexed_title = index_text_for_fts(title);
+    let mut ids = Vec::with_capacity(chunks.len());
+    for chunk in chunks {
+        let chunk_id = format!("chk_{}", Uuid::now_v7().simple());
+        tx.execute(
+            "INSERT INTO notebook_chunks (
+                id, source_id, session_id, chunk_index, page, line_start, line_end, section_heading, text
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![
+                chunk_id,
+                source_id,
+                session_id,
+                i64::from(chunk.chunk_index),
+                chunk.page.map(i64::from),
+                chunk.line_start.map(i64::from),
+                chunk.line_end.map(i64::from),
+                chunk.section_heading,
+                chunk.text,
+            ],
+        )?;
+        let indexed_heading = chunk
+            .section_heading
+            .as_deref()
+            .map(index_text_for_fts)
+            .unwrap_or_default();
+        let indexed_body = index_text_for_fts(&chunk.text);
+        tx.execute(
+            "INSERT INTO notebook_chunks_fts (
+                chunk_id, source_id, session_id, title, section_heading, text
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                chunk_id,
+                source_id,
+                session_id,
+                indexed_title,
+                indexed_heading,
+                indexed_body,
+            ],
+        )?;
+        ids.push(chunk_id);
+    }
+    Ok(ids)
 }
 
 impl Store {
-    /// Insert a notebook source and its indexed chunks (including FTS5 rows) atomically.
+    /// Insert a notebook source and its indexed chunks (including CJK-indexed FTS5 rows) atomically.
     pub fn create_notebook_source(
         &self,
         input: NewNotebookSource,
@@ -134,38 +161,7 @@ impl Store {
                 now,
             ],
         )?;
-        for chunk in chunks {
-            let chunk_id = format!("chk_{}", Uuid::now_v7().simple());
-            tx.execute(
-                "INSERT INTO notebook_chunks (
-                    id, source_id, session_id, chunk_index, page, line_start, line_end, section_heading, text
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-                params![
-                    chunk_id,
-                    source_id,
-                    input.session_id,
-                    i64::from(chunk.chunk_index),
-                    chunk.page.map(i64::from),
-                    chunk.line_start.map(i64::from),
-                    chunk.line_end.map(i64::from),
-                    chunk.section_heading,
-                    chunk.text,
-                ],
-            )?;
-            tx.execute(
-                "INSERT INTO notebook_chunks_fts (
-                    chunk_id, source_id, session_id, title, section_heading, text
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                params![
-                    chunk_id,
-                    source_id,
-                    input.session_id,
-                    title,
-                    chunk.section_heading.as_deref().unwrap_or(""),
-                    chunk.text,
-                ],
-            )?;
-        }
+        insert_chunks_tx(&tx, &input.session_id, &source_id, title, chunks)?;
         tx.execute(
             "UPDATE sessions SET updated_at_ms = ?2 WHERE id = ?1",
             params![input.session_id, now],
@@ -177,7 +173,54 @@ impl Store {
             .ok_or_else(|| eyre!("created notebook source vanished"))
     }
 
-    /// List all notebook sources belonging to `session_id` (most recently updated first).
+    /// Replace title, chunks, and word count of an existing source (e.g. re-syncing a promoted note).
+    pub fn replace_notebook_source_content(
+        &self,
+        session_id: &str,
+        source_id: &str,
+        title: &str,
+        word_count: usize,
+        chunks: &[NewNotebookChunk],
+    ) -> Result<Option<NotebookSourceRecord>> {
+        let title = title.trim();
+        if title.is_empty() {
+            eyre::bail!("source title cannot be empty");
+        }
+        let now = now_ms();
+        let mut conn = self.lock_conn();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let updated = tx.execute(
+            "UPDATE notebook_sources
+             SET title = ?3, status = 'ready', chunk_count = ?4, word_count = ?5,
+                 error_message = NULL, updated_at_ms = ?6
+             WHERE session_id = ?1 AND id = ?2",
+            params![
+                session_id,
+                source_id,
+                title,
+                chunks.len() as i64,
+                word_count as i64,
+                now,
+            ],
+        )?;
+        if updated == 0 {
+            return Ok(None);
+        }
+        tx.execute(
+            "DELETE FROM notebook_chunks_fts WHERE session_id = ?1 AND source_id = ?2",
+            params![session_id, source_id],
+        )?;
+        tx.execute(
+            "DELETE FROM notebook_chunks WHERE session_id = ?1 AND source_id = ?2",
+            params![session_id, source_id],
+        )?;
+        insert_chunks_tx(&tx, session_id, source_id, title, chunks)?;
+        tx.commit()?;
+        drop(conn);
+        self.get_notebook_source(session_id, source_id)
+    }
+
+    /// List all notebook sources belonging to `session_id` in deterministic creation order.
     pub fn list_notebook_sources(&self, session_id: &str) -> Result<Vec<NotebookSourceRecord>> {
         let conn = self.read_conn();
         let mut stmt = conn.prepare(
@@ -187,7 +230,7 @@ impl Store {
                     created_at_ms, updated_at_ms
              FROM notebook_sources
              WHERE session_id = ?1
-             ORDER BY created_at_ms ASC",
+             ORDER BY created_at_ms ASC, id ASC",
         )?;
         let rows = stmt
             .query_map(params![session_id], row_to_source)?
@@ -215,6 +258,25 @@ impl Store {
             )
             .optional()?;
         Ok(row)
+    }
+
+    /// Return `true` if `session_id` references `file_handle` in `notebook_sources`.
+    pub fn session_has_notebook_file_handle(
+        &self,
+        session_id: &str,
+        file_handle: &str,
+    ) -> Result<bool> {
+        let conn = self.read_conn();
+        let found: Option<i64> = conn
+            .query_row(
+                "SELECT 1 FROM notebook_sources
+                 WHERE session_id = ?1 AND file_handle = ?2
+                 LIMIT 1",
+                params![session_id, file_handle],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(found.is_some())
     }
 
     /// Update source title, selection flag, or sensitivity label within `session_id`.
@@ -262,9 +324,10 @@ impl Store {
             ],
         )?;
         if next_title != existing.title {
+            let indexed_title = index_text_for_fts(&next_title);
             tx.execute(
                 "UPDATE notebook_chunks_fts SET title = ?3 WHERE session_id = ?1 AND source_id = ?2",
-                params![session_id, source_id, next_title],
+                params![session_id, source_id, indexed_title],
             )?;
         }
         tx.commit()?;
@@ -272,13 +335,24 @@ impl Store {
         self.get_notebook_source(session_id, source_id)
     }
 
-    /// Remove a notebook source and its chunks (FTS5 rows cleaned automatically via trigger).
+    /// Remove a notebook source, its FTS5 rows, and clear any dangling `promoted_source_id`.
     pub fn remove_notebook_source(&self, session_id: &str, source_id: &str) -> Result<bool> {
-        let conn = self.lock_conn();
-        let changed = conn.execute(
+        let mut conn = self.lock_conn();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "DELETE FROM notebook_chunks_fts WHERE session_id = ?1 AND source_id = ?2",
+            params![session_id, source_id],
+        )?;
+        tx.execute(
+            "UPDATE notebook_notes SET promoted_source_id = NULL
+             WHERE session_id = ?1 AND promoted_source_id = ?2",
+            params![session_id, source_id],
+        )?;
+        let changed = tx.execute(
             "DELETE FROM notebook_sources WHERE session_id = ?1 AND id = ?2",
             params![session_id, source_id],
         )?;
+        tx.commit()?;
         Ok(changed > 0)
     }
 
@@ -288,7 +362,7 @@ impl Store {
         let mut stmt = conn.prepare(
             "SELECT id FROM notebook_sources
              WHERE session_id = ?1 AND selected = 1 AND status = 'ready'
-             ORDER BY created_at_ms ASC",
+             ORDER BY created_at_ms ASC, id ASC",
         )?;
         let rows = stmt
             .query_map(params![session_id], |r| r.get(0))?
@@ -334,235 +408,6 @@ impl Store {
         }
         Ok(unique)
     }
-
-    /// Search indexed chunks strictly within `session_id` and `allowed_source_ids`.
-    ///
-    /// Uses SQLite FTS5 BM25 ranking first, then falls back to scoped substring matching
-    /// for CJK terms or punctuation-heavy identifiers when FTS5 yields fewer than `limit` hits.
-    pub fn search_notebook_chunks(
-        &self,
-        session_id: &str,
-        allowed_source_ids: &[String],
-        query: &str,
-        limit: usize,
-    ) -> Result<Vec<NotebookChunkHit>> {
-        if allowed_source_ids.is_empty() {
-            return Ok(Vec::new());
-        }
-        let limit = limit.clamp(1, 50);
-        let trimmed = query.trim();
-        if trimmed.is_empty() {
-            return self.list_notebook_chunks_for_sources(session_id, allowed_source_ids, limit);
-        }
-
-        let conn = self.read_conn();
-        let placeholders = vec!["?"; allowed_source_ids.len()].join(", ");
-        let mut hits = Vec::new();
-        let mut seen = HashSet::new();
-
-        if let Some(fts_query) = build_fts5_query(trimmed) {
-            let sql = format!(
-                "SELECT c.id, c.source_id, s.title, c.chunk_index, c.page, c.line_start, c.line_end,
-                        c.section_heading, c.text, -bm25(notebook_chunks_fts, 2.0, 1.5, 1.0) AS score
-                 FROM notebook_chunks_fts
-                 JOIN notebook_chunks c ON c.id = notebook_chunks_fts.chunk_id
-                 JOIN notebook_sources s ON s.id = c.source_id
-                 WHERE notebook_chunks_fts MATCH ?
-                   AND c.session_id = ?
-                   AND c.source_id IN ({placeholders})
-                 ORDER BY score DESC, c.chunk_index ASC
-                 LIMIT ?"
-            );
-            let mut values: Vec<rusqlite::types::Value> =
-                Vec::with_capacity(allowed_source_ids.len() + 3);
-            values.push(fts_query.into());
-            values.push(session_id.to_string().into());
-            for id in allowed_source_ids {
-                values.push(id.clone().into());
-            }
-            values.push((limit as i64).into());
-            if let Ok(mut stmt) = conn.prepare(&sql)
-                && let Ok(rows) = stmt.query_map(rusqlite::params_from_iter(values), |row| {
-                    row_to_chunk_hit(row, trimmed)
-                })
-            {
-                for hit in rows.flatten() {
-                    if seen.insert(hit.chunk_id.clone()) {
-                        hits.push(hit);
-                    }
-                }
-            }
-        }
-
-        // Scoped substring match fills in CJK substrings or code/punctuation tokens missed by unicode61.
-        if hits.len() < limit {
-            let terms = extract_substring_terms(trimmed);
-            if !terms.is_empty() {
-                let remaining = limit - hits.len();
-                let like_clauses =
-                    vec!["LOWER(c.text) LIKE LOWER(?) ESCAPE '\\'"; terms.len()].join(" OR ");
-                let sql = format!(
-                    "SELECT c.id, c.source_id, s.title, c.chunk_index, c.page, c.line_start, c.line_end,
-                            c.section_heading, c.text, 0.5 AS score
-                     FROM notebook_chunks c
-                     JOIN notebook_sources s ON s.id = c.source_id
-                     WHERE c.session_id = ?
-                       AND c.source_id IN ({placeholders})
-                       AND ({like_clauses})
-                     ORDER BY c.chunk_index ASC
-                     LIMIT ?"
-                );
-                let mut values: Vec<rusqlite::types::Value> =
-                    Vec::with_capacity(allowed_source_ids.len() + terms.len() + 2);
-                values.push(session_id.to_string().into());
-                for id in allowed_source_ids {
-                    values.push(id.clone().into());
-                }
-                for term in &terms {
-                    values.push(format!("%{}%", escape_like(term)).into());
-                }
-                values.push(((remaining + hits.len()) as i64).into());
-                let mut stmt = conn.prepare(&sql)?;
-                let rows = stmt.query_map(rusqlite::params_from_iter(values), |row| {
-                    row_to_chunk_hit(row, trimmed)
-                })?;
-                for hit in rows.flatten() {
-                    if seen.insert(hit.chunk_id.clone()) {
-                        hits.push(hit);
-                        if hits.len() >= limit {
-                            break;
-                        }
-                    }
-                }
-            }
-        }
-
-        Ok(hits)
-    }
-
-    /// Return leading chunks in reading order for broad summary/overview retrieval.
-    pub fn list_notebook_chunks_for_sources(
-        &self,
-        session_id: &str,
-        allowed_source_ids: &[String],
-        limit: usize,
-    ) -> Result<Vec<NotebookChunkHit>> {
-        if allowed_source_ids.is_empty() {
-            return Ok(Vec::new());
-        }
-        let limit = limit.clamp(1, 50);
-        let conn = self.read_conn();
-        let placeholders = vec!["?"; allowed_source_ids.len()].join(", ");
-        let sql = format!(
-            "SELECT c.id, c.source_id, s.title, c.chunk_index, c.page, c.line_start, c.line_end,
-                    c.section_heading, c.text, 0.1 AS score
-             FROM notebook_chunks c
-             JOIN notebook_sources s ON s.id = c.source_id
-             WHERE c.session_id = ?
-               AND c.source_id IN ({placeholders})
-             ORDER BY s.created_at_ms ASC, c.chunk_index ASC
-             LIMIT ?"
-        );
-        let mut values: Vec<rusqlite::types::Value> =
-            Vec::with_capacity(allowed_source_ids.len() + 2);
-        values.push(session_id.to_string().into());
-        for id in allowed_source_ids {
-            values.push(id.clone().into());
-        }
-        values.push((limit as i64).into());
-        let mut stmt = conn.prepare(&sql)?;
-        let rows = stmt
-            .query_map(rusqlite::params_from_iter(values), |row| {
-                row_to_chunk_hit(row, "")
-            })?
-            .collect::<std::result::Result<Vec<_>, _>>()?;
-        Ok(rows)
-    }
-}
-
-/// Convert free-text query into a safe FTS5 MATCH expression (never allowing syntax injection).
-fn build_fts5_query(raw: &str) -> Option<String> {
-    let mut tokens: Vec<String> = Vec::new();
-    let mut current = String::new();
-    for ch in raw.chars() {
-        if ch.is_alphanumeric() {
-            current.push(ch);
-        } else if !current.is_empty() {
-            tokens.push(std::mem::take(&mut current));
-        }
-    }
-    if !current.is_empty() {
-        tokens.push(current);
-    }
-    if tokens.is_empty() {
-        return None;
-    }
-    tokens.truncate(16);
-    let quoted: Vec<String> = tokens
-        .into_iter()
-        .map(|tok| format!("\"{}\"", tok.replace('"', "\"\"")))
-        .collect();
-    Some(quoted.join(" OR "))
-}
-
-fn extract_substring_terms(raw: &str) -> Vec<String> {
-    let mut terms: Vec<String> = raw
-        .split_whitespace()
-        .map(|s| s.trim_matches(|c: char| !c.is_alphanumeric() && c != '-' && c != '_'))
-        .filter(|s| s.chars().count() >= 2)
-        .map(ToOwned::to_owned)
-        .collect();
-    if terms.is_empty() && raw.chars().count() >= 2 {
-        terms.push(raw.to_string());
-    }
-    terms.truncate(8);
-    terms
-}
-
-fn escape_like(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
-    for ch in raw.chars() {
-        if matches!(ch, '%' | '_' | '\\') {
-            out.push('\\');
-        }
-        out.push(ch);
-    }
-    out
-}
-
-fn build_excerpt(text: &str, query: &str, radius: usize) -> String {
-    let chars: Vec<char> = text.chars().collect();
-    if chars.len() <= radius * 2 {
-        return text.trim().to_string();
-    }
-    let lower_text: Vec<char> = chars.iter().flat_map(|c| c.to_lowercase()).collect();
-    let needle = query
-        .split_whitespace()
-        .find(|w| w.chars().count() >= 2)
-        .unwrap_or(query);
-    let lower_needle: Vec<char> = needle.chars().flat_map(|c| c.to_lowercase()).collect();
-    let pos = if !lower_needle.is_empty() && lower_text.len() == chars.len() {
-        lower_text
-            .windows(lower_needle.len())
-            .position(|w| w == lower_needle.as_slice())
-    } else {
-        None
-    };
-    let Some(idx) = pos else {
-        let prefix: String = chars.iter().take(radius * 2).collect();
-        return format!("{}…", prefix.trim());
-    };
-    let start = idx.saturating_sub(radius / 2);
-    let end = (idx + lower_needle.len() + radius).min(chars.len());
-    let mut out = String::new();
-    if start > 0 {
-        out.push('…');
-    }
-    out.extend(&chars[start..end]);
-    if end < chars.len() {
-        out.push('…');
-    }
-    out.trim().to_string()
 }
 
 #[cfg(test)]
@@ -571,7 +416,7 @@ mod tests {
     use octos_ui_protocol::{CitationRef, WorkMode};
 
     #[test]
-    fn notebook_store_fts5_cjk_scoping_and_cleanup() {
+    fn notebook_store_fts5_cjk_bigrams_diversity_chunks_and_fork() {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(dir.path()).unwrap();
 
@@ -581,15 +426,6 @@ mod tests {
         store
             .update_session_work_mode(&s1.session_id, WorkMode::Notebook)
             .unwrap();
-        assert_eq!(
-            store
-                .get_session(&s1.session_id)
-                .unwrap()
-                .unwrap()
-                .work_mode,
-            Some(WorkMode::Notebook)
-        );
-
         let (s2, _) = store
             .open_or_create_session(None, "u2", "p2", "/tmp", None, Some("NB 2"))
             .unwrap();
@@ -618,7 +454,8 @@ mod tests {
                         line_start: Some(1),
                         line_end: Some(4),
                         section_heading: Some("Revenue".into()),
-                        text: "Enterprise annual recurring revenue reached $48M in Q3.".into(),
+                        text: "Enterprise annual recurring revenue reached $48.5M in Q3-2026."
+                            .into(),
                     },
                     NewNotebookChunk {
                         chunk_index: 1,
@@ -632,7 +469,35 @@ mod tests {
             )
             .unwrap();
 
-        let src_other_session = store
+        let src_b = store
+            .create_notebook_source(
+                NewNotebookSource {
+                    session_id: s1.session_id.clone(),
+                    title: "Security Appendix.md".into(),
+                    kind: NotebookSourceKind::Note,
+                    status: NotebookSourceStatus::Ready,
+                    selected: true,
+                    mime_type: Some("text/markdown".into()),
+                    file_handle: None,
+                    workspace_path: None,
+                    source_url: None,
+                    sensitivity_label: None,
+                    page_count: None,
+                    word_count: 15,
+                    error_message: None,
+                },
+                &[NewNotebookChunk {
+                    chunk_index: 0,
+                    page: None,
+                    line_start: Some(1),
+                    line_end: Some(2),
+                    section_heading: Some("Audit".into()),
+                    text: "SOC2 Type II controls cover annual recurring revenue systems.".into(),
+                }],
+            )
+            .unwrap();
+
+        let src_other = store
             .create_notebook_source(
                 NewNotebookSource {
                     session_id: s2.session_id.clone(),
@@ -640,7 +505,7 @@ mod tests {
                     kind: NotebookSourceKind::Note,
                     status: NotebookSourceStatus::Ready,
                     selected: true,
-                    mime_type: Some("text/markdown".into()),
+                    mime_type: None,
                     file_handle: None,
                     workspace_path: None,
                     source_url: None,
@@ -660,49 +525,66 @@ mod tests {
             )
             .unwrap();
 
-        // FTS5 English retrieval + syntax injection resilience
+        // FTS5 English retrieval + syntax injection resilience + punctuation identifier ($48.5M)
         let hits = store
             .search_notebook_chunks(
                 &s1.session_id,
-                std::slice::from_ref(&src_a.id),
-                "revenue\" OR (nonexistent*) $48M",
+                &[src_a.id.clone(), src_b.id.clone()],
+                "what is revenue\" OR (nonexistent*) $48.5M",
                 5,
             )
             .unwrap();
-        assert_eq!(hits.len(), 1);
-        assert_eq!(hits[0].page, Some(1));
+        assert!(!hits.is_empty());
         assert_eq!(hits[0].source_id, src_a.id);
+        assert_eq!(hits[0].page, Some(1));
 
-        // CJK substring retrieval
+        // CJK bigram recall: "本地部署" MUST match "本地化部署" via FTS5 bigrams!
         let cjk_hits = store
-            .search_notebook_chunks(&s1.session_id, std::slice::from_ref(&src_a.id), "知识库", 5)
+            .search_notebook_chunks(
+                &s1.session_id,
+                std::slice::from_ref(&src_a.id),
+                "本地部署",
+                5,
+            )
             .unwrap();
         assert_eq!(cjk_hits.len(), 1);
         assert_eq!(cjk_hits[0].page, Some(2));
 
-        // Cross-session source_id validation fails closed
+        // Round-robin overview includes BOTH src_a and src_b (no starvation)
+        let overview = store
+            .search_notebook_chunks(&s1.session_id, &[src_a.id.clone(), src_b.id.clone()], "", 2)
+            .unwrap();
+        let overview_sources: HashSet<&str> =
+            overview.iter().map(|h| h.source_id.as_str()).collect();
+        assert_eq!(overview_sources.len(), 2);
+
+        // Chunk neighborhood read for Source Verifier
+        let window = store
+            .read_notebook_source_chunks(
+                &s1.session_id,
+                None,
+                Some(&cjk_hits[0].chunk_id),
+                1,
+                0,
+                10,
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(window.total_chunks, 2);
+        assert_eq!(window.chunks.len(), 2);
+        assert_eq!(
+            window.highlight_chunk_id.as_deref(),
+            Some(cjk_hits[0].chunk_id.as_str())
+        );
+
+        // Cross-session validation fails closed
         assert!(
             store
-                .validate_session_source_ids(
-                    &s1.session_id,
-                    std::slice::from_ref(&src_other_session.id)
-                )
+                .validate_session_source_ids(&s1.session_id, std::slice::from_ref(&src_other.id))
                 .is_err()
         );
 
-        // Message citations round-trip
-        let msg = store
-            .append_message(
-                &s1.session_id,
-                Some("t1"),
-                "assistant",
-                "Q3 ARR reached $48M [1].",
-                None,
-                &[],
-                &[],
-                None,
-            )
-            .unwrap();
+        // Atomic message+citations + note + fork preserves sources, notes, and remapped citations
         let cite = CitationRef {
             index: 1,
             source_id: src_a.id.clone(),
@@ -713,37 +595,59 @@ mod tests {
             line_end: Some(4),
             quote: hits[0].snippet.clone(),
         };
-        store
-            .set_message_citations(&s1.session_id, &msg.id, std::slice::from_ref(&cite))
+        let _msg = store
+            .append_message_with_citations(crate::NewMessage {
+                session_id: &s1.session_id,
+                turn_id: Some("t1"),
+                role: "assistant",
+                content: "Q3 ARR reached $48.5M [1].",
+                reasoning: None,
+                tool_calls: &[],
+                media: &[],
+                usage: None,
+                citations: std::slice::from_ref(&cite),
+            })
             .unwrap();
-        let hydrated = store.list_messages_after(&s1.session_id, 0).unwrap();
-        assert_eq!(hydrated[0].citations, vec![cite.clone()]);
-
-        // Note CRUD & promotion linkage
         let note = store
             .upsert_notebook_note(
                 &s1.session_id,
                 None,
                 "Key Finding",
-                "ARR was $48M [1].",
+                "ARR $48.5M [1]",
                 &[cite],
             )
             .unwrap();
-        let updated_note = store
+        let _ = store
             .set_notebook_note_promoted_source(&s1.session_id, &note.id, &src_a.id)
-            .unwrap()
             .unwrap();
-        assert_eq!(
-            updated_note.promoted_source_id.as_deref(),
+
+        let forked = store
+            .fork_session(&s1.session_id, "u1", "p1", None, Some("Forked NB"))
+            .unwrap();
+        let forked_sources = store.list_notebook_sources(&forked.session_id).unwrap();
+        assert_eq!(forked_sources.len(), 2);
+        let forked_notes = store.list_notebook_notes(&forked.session_id).unwrap();
+        assert_eq!(forked_notes.len(), 1);
+        assert_ne!(
+            forked_notes[0].promoted_source_id.as_deref(),
             Some(src_a.id.as_str())
         );
+        assert!(forked_notes[0].promoted_source_id.is_some());
+        let forked_msgs = store.list_messages_after(&forked.session_id, 0).unwrap();
+        assert_eq!(forked_msgs[0].citations.len(), 1);
+        assert_ne!(forked_msgs[0].citations[0].source_id, src_a.id);
 
-        // Removing source cascades chunks + cleans FTS5 rows via trigger
+        // Removing source clears dangling promoted_source_id and cleans FTS5
         assert!(
             store
                 .remove_notebook_source(&s1.session_id, &src_a.id)
                 .unwrap()
         );
+        let note_after = store
+            .get_notebook_note(&s1.session_id, &note.id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(note_after.promoted_source_id, None);
         let after_delete = store
             .search_notebook_chunks(
                 &s1.session_id,

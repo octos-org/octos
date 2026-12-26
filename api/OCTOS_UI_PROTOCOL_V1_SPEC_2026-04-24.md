@@ -32,7 +32,7 @@ text and exclude it from downloads, previews and resubmission. Only authorized
 
 In Octos 3.0, servers advertising feature `notebook.v1` support Notebook work
 mode (`work_mode: "code" | "chat" | "notebook"` on `session/open` and
-`SessionSummary`), source/note management methods (`notebook/source/{list,add,update,remove,search}`
+`SessionSummary`), source/note management methods (`notebook/source/{list,add,update,remove,search,chunks}`
 and `notebook/note/{list,upsert,delete,promote_to_source}`), push notifications
 (`notebook/source/updated`, `notebook/note/updated`), turn grounding controls
 (`grounding_mode: "strict_sources" | "hybrid" | "open"` and `source_ids[]` on

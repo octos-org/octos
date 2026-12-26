@@ -1,6 +1,7 @@
-//! Source text extraction, SSRF-safe URL fetching, and page/line-aware chunking for Notebook mode.
+//! Source text extraction (PDF, Office XML, CSV/TSV, Markdown, HTML, URL),
+//! SSRF-safe fetching, and page/line/table-aware chunking for Notebook mode.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use octos_harness::net_guard::{
@@ -9,17 +10,58 @@ use octos_harness::net_guard::{
 use octos_store::NewNotebookChunk;
 use octos_ui_protocol::{
     NotebookPageInput, NotebookSourceAddParams, NotebookSourceKind, RpcError, SessionSummary,
+    rpc_error_codes,
 };
+use serde_json::json;
 
 use crate::AppState;
 use crate::auth::AuthIdentity;
 use crate::files::{resolve_under_root, resolve_upload_handle};
+use crate::notebook_chunk::{
+    MAX_CHUNKS_PER_SOURCE, chunk_plain_text_with_heading, derive_title_from_text,
+    extract_html_title, guess_mime, strip_html_to_text,
+};
+pub use crate::notebook_chunk::{chunk_plain_text, count_words};
+use crate::notebook_office::{
+    OfficeExtracted, extract_office_document, format_delimited_as_markdown_table, looks_like_binary,
+};
 
 const MAX_SOURCE_TEXT_BYTES: usize = 10 * 1024 * 1024;
 const MAX_URL_FETCH_BYTES: usize = 5 * 1024 * 1024;
-const MAX_CHUNKS_PER_SOURCE: usize = 2_000;
-const TARGET_CHUNK_CHARS: usize = 1_400;
+const MAX_PAGES_PER_SOURCE: usize = 500;
 const PDFTOTEXT_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// Scoped temporary PDF path removed automatically on drop (including cancellation/error).
+struct TempPdfFile(PathBuf);
+
+impl Drop for TempPdfFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+async fn write_private_temp_pdf(bytes: &[u8]) -> Result<TempPdfFile, RpcError> {
+    let path = std::env::temp_dir().join(format!("octos-nb-{}.pdf", uuid::Uuid::now_v7().simple()));
+    let data = bytes.to_vec();
+    let write_path = path.clone();
+    tokio::task::spawn_blocking(move || -> std::io::Result<()> {
+        use std::io::Write;
+        let mut opts = std::fs::OpenOptions::new();
+        opts.create_new(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts.open(&write_path)?;
+        file.write_all(&data)?;
+        Ok(())
+    })
+    .await
+    .map_err(|e| RpcError::internal(format!("temp PDF write failed: {e}")))?
+    .map_err(|e| RpcError::internal(e.to_string()))?;
+    Ok(TempPdfFile(path))
+}
 
 /// Normalized ingestion output ready for persistence in `octos-store`.
 pub struct IngestedSource {
@@ -45,8 +87,22 @@ pub async fn ingest_source(
     }
 }
 
+fn validate_pages_bounds(pages: &[NotebookPageInput]) -> Result<(), RpcError> {
+    if pages.len() > MAX_PAGES_PER_SOURCE {
+        return Err(RpcError::invalid_params(format!(
+            "source exceeds maximum {MAX_PAGES_PER_SOURCE} pages limit"
+        )));
+    }
+    let total_bytes: usize = pages.iter().map(|p| p.text.len()).sum();
+    if total_bytes > MAX_SOURCE_TEXT_BYTES {
+        return Err(RpcError::invalid_params("source pages exceed 10 MiB limit"));
+    }
+    Ok(())
+}
+
 fn ingest_inline_text(params: &NotebookSourceAddParams) -> Result<IngestedSource, RpcError> {
     if let Some(pages) = params.pages.as_deref().filter(|p| !p.is_empty()) {
+        validate_pages_bounds(pages)?;
         return build_from_pages(
             params
                 .title
@@ -127,6 +183,7 @@ async fn ingest_upload(
         .unwrap_or(fallback_title);
 
     if let Some(pages) = params.pages.as_deref().filter(|p| !p.is_empty()) {
+        validate_pages_bounds(pages)?;
         return build_from_pages(title, params.mime_type.clone(), pages);
     }
     if let Some(text) = params
@@ -172,6 +229,7 @@ async fn ingest_workspace_file(
         .unwrap_or_else(|| rel.to_string());
 
     if let Some(pages) = params.pages.as_deref().filter(|p| !p.is_empty()) {
+        validate_pages_bounds(pages)?;
         return build_from_pages(title, params.mime_type.clone(), pages);
     }
     ingest_local_path(&path, title, params.mime_type.clone()).await
@@ -206,19 +264,89 @@ async fn ingest_local_path(
         let pages = extract_pdf_pages_via_pdftotext(path).await?;
         return build_from_pages(title, Some("application/pdf".into()), &pages);
     }
+    ingest_raw_bytes(raw, ext, title, mime_hint).await
+}
 
-    let text = String::from_utf8_lossy(&raw).to_string();
-    let is_html = matches!(ext.as_str(), "html" | "htm")
-        || mime_hint
-            .as_deref()
-            .is_some_and(|m| m.to_ascii_lowercase().contains("html"));
-    let clean = if is_html {
-        strip_html_to_text(&text)
+async fn ingest_raw_bytes(
+    raw: Vec<u8>,
+    ext: String,
+    title: String,
+    mime_hint: Option<String>,
+) -> Result<IngestedSource, RpcError> {
+    let office_ext = detect_office_ext(&ext, mime_hint.as_deref());
+    if let Some(kind) = office_ext {
+        let kind_owned = kind.to_string();
+        return tokio::task::spawn_blocking(move || {
+            match extract_office_document(&kind_owned, &raw)? {
+                OfficeExtracted::Pages(pages) => build_from_pages(
+                    title,
+                    mime_hint.or_else(|| Some(guess_mime(&kind_owned).into())),
+                    &pages,
+                ),
+                OfficeExtracted::Markdown(md) => build_from_text(
+                    title,
+                    mime_hint.or_else(|| Some(guess_mime(&kind_owned).into())),
+                    &md,
+                ),
+            }
+        })
+        .await
+        .map_err(|e| RpcError::internal(e.to_string()))?;
+    }
+
+    if looks_like_binary(&raw) {
+        return Err(RpcError::invalid_params(
+            "unsupported binary file format; upload PDF, DOCX, PPTX, XLSX, CSV, Markdown, HTML, or plain text",
+        ));
+    }
+
+    tokio::task::spawn_blocking(move || {
+        let text = String::from_utf8_lossy(&raw).to_string();
+        let is_html = matches!(ext.as_str(), "html" | "htm")
+            || mime_hint
+                .as_deref()
+                .is_some_and(|m| m.to_ascii_lowercase().contains("html"));
+        let is_csv = ext == "csv"
+            || mime_hint
+                .as_deref()
+                .is_some_and(|m| m.to_ascii_lowercase().contains("text/csv"));
+        let is_tsv = ext == "tsv"
+            || mime_hint
+                .as_deref()
+                .is_some_and(|m| m.to_ascii_lowercase().contains("tab-separated"));
+        let clean = if is_html {
+            strip_html_to_text(&text)
+        } else if is_csv {
+            format_delimited_as_markdown_table(&text, ',')
+        } else if is_tsv {
+            format_delimited_as_markdown_table(&text, '\t')
+        } else {
+            text
+        };
+        let mime = mime_hint.or_else(|| Some(guess_mime(&ext).to_string()));
+        build_from_text(title, mime, &clean)
+    })
+    .await
+    .map_err(|e| RpcError::internal(e.to_string()))?
+}
+
+fn detect_office_ext(ext: &str, mime: Option<&str>) -> Option<&'static str> {
+    match ext {
+        "docx" => return Some("docx"),
+        "pptx" => return Some("pptx"),
+        "xlsx" => return Some("xlsx"),
+        _ => {}
+    }
+    let m = mime?.to_ascii_lowercase();
+    if m.contains("wordprocessingml") {
+        Some("docx")
+    } else if m.contains("presentationml") {
+        Some("pptx")
+    } else if m.contains("spreadsheetml") {
+        Some("xlsx")
     } else {
-        text
-    };
-    let mime = mime_hint.or_else(|| Some(guess_text_mime(&ext).to_string()));
-    build_from_text(title, mime, &clean)
+        None
+    }
 }
 
 async fn read_bounded_local_file(path: &Path, max_bytes: usize) -> Result<Vec<u8>, RpcError> {
@@ -253,7 +381,7 @@ async fn extract_pdf_pages_via_pdftotext(path: &Path) -> Result<Vec<NotebookPage
         .arg("-")
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
         .kill_on_drop(true);
     let mut child = cmd.spawn().map_err(|_| {
         RpcError::invalid_params(
@@ -264,38 +392,83 @@ async fn extract_pdf_pages_via_pdftotext(path: &Path) -> Result<Vec<NotebookPage
         .stdout
         .take()
         .ok_or_else(|| RpcError::internal("missing pdftotext stdout"))?;
+    let stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| RpcError::internal("missing pdftotext stderr"))?;
     let mut buf = Vec::new();
+    let mut err_buf = Vec::new();
     let timed = tokio::time::timeout(PDFTOTEXT_TIMEOUT, async {
-        let mut limited = stdout.take(MAX_SOURCE_TEXT_BYTES as u64);
-        let _ = limited.read_to_end(&mut buf).await;
-        drop(limited);
-        let _ = child.wait().await;
+        let mut limited_out = stdout.take(MAX_SOURCE_TEXT_BYTES as u64);
+        let mut limited_err = stderr.take(16 * 1024);
+        let _ = tokio::join!(
+            limited_out.read_to_end(&mut buf),
+            limited_err.read_to_end(&mut err_buf)
+        );
+        drop(limited_out);
+        drop(limited_err);
+        child.wait().await
     })
     .await;
-    if timed.is_err() {
-        let _ = child.kill().await;
-        return Err(RpcError::internal("PDF text extraction timed out"));
-    }
-    let decoded = String::from_utf8_lossy(&buf);
-    let pages: Vec<NotebookPageInput> = decoded
-        .split('\u{000c}')
-        .enumerate()
-        .filter_map(|(idx, raw_page)| {
-            let trimmed = raw_page.trim();
-            if trimmed.is_empty() {
-                None
+    let status = match timed {
+        Ok(Ok(s)) => s,
+        Ok(Err(e)) => return Err(RpcError::internal(format!("pdftotext failed: {e}"))),
+        Err(_) => {
+            let _ = child.kill().await;
+            return Err(RpcError::internal("PDF text extraction timed out"));
+        }
+    };
+    if !status.success() {
+        let detail = String::from_utf8_lossy(&err_buf).trim().to_string();
+        let lower = detail.to_ascii_lowercase();
+        let reason = if lower.contains("password") || lower.contains("encrypted") {
+            "pdf_encrypted"
+        } else {
+            "pdf_corrupt"
+        };
+        return Err(RpcError {
+            code: rpc_error_codes::INVALID_PARAMS,
+            message: if detail.is_empty() {
+                "PDF text extraction failed".into()
             } else {
-                Some(NotebookPageInput {
-                    page: (idx + 1) as u32,
-                    text: trimmed.to_string(),
-                })
-            }
-        })
-        .collect();
+                format!("PDF text extraction failed: {detail}")
+            },
+            data: Some(json!({ "reason": reason })),
+        });
+    }
+
+    let decoded = String::from_utf8_lossy(&buf);
+    let raw_pages: Vec<&str> = decoded.split('\u{000c}').collect();
+    let effective_total =
+        if raw_pages.len() > 1 && raw_pages.last().is_some_and(|p| p.trim().is_empty()) {
+            raw_pages.len() - 1
+        } else {
+            raw_pages.len()
+        };
+    let mut pages = Vec::new();
+    let mut empty_pages = 0usize;
+    for (idx, raw_page) in raw_pages.iter().take(effective_total).enumerate() {
+        let trimmed = raw_page.trim();
+        if trimmed.is_empty() {
+            empty_pages += 1;
+        } else {
+            pages.push(NotebookPageInput {
+                page: (idx + 1) as u32,
+                text: trimmed.to_string(),
+            });
+        }
+    }
     if pages.is_empty() {
-        return Err(RpcError::invalid_params(
-            "no extractable text found in PDF; supply OCR-extracted pages from the client",
-        ));
+        return Err(RpcError {
+            code: rpc_error_codes::INVALID_PARAMS,
+            message: "no extractable text found in PDF; run OCR and supply pages from the client"
+                .into(),
+            data: Some(json!({
+                "reason": "pdf_needs_ocr",
+                "total_pages": effective_total,
+                "empty_pages": empty_pages
+            })),
+        });
     }
     Ok(pages)
 }
@@ -341,6 +514,51 @@ async fn ingest_url(
     let body = read_bounded_response_bytes(resp, MAX_URL_FETCH_BYTES)
         .await
         .map_err(|e| RpcError::invalid_params(e.to_string()))?;
+
+    let url_ext = url::Url::parse(&canonical_url)
+        .ok()
+        .and_then(|u| {
+            Path::new(u.path())
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|s| s.to_ascii_lowercase())
+        })
+        .unwrap_or_default();
+
+    let is_pdf = body.starts_with(b"%PDF-")
+        || content_type
+            .as_deref()
+            .is_some_and(|ct| ct.to_ascii_lowercase().contains("application/pdf"));
+    if is_pdf {
+        let tmp = write_private_temp_pdf(&body).await?;
+        let pages = extract_pdf_pages_via_pdftotext(&tmp.0).await?;
+        drop(tmp);
+        let title = params
+            .title
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .unwrap_or(canonical_url);
+        return build_from_pages(title, Some("application/pdf".into()), &pages);
+    }
+
+    if detect_office_ext(&url_ext, content_type.as_deref()).is_some() {
+        let title = params
+            .title
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .unwrap_or(canonical_url);
+        return ingest_raw_bytes(body, url_ext, title, content_type).await;
+    }
+    if looks_like_binary(&body) {
+        return Err(RpcError::invalid_params(
+            "URL returned binary content that cannot be indexed as text",
+        ));
+    }
+
     let raw_text = String::from_utf8_lossy(&body).to_string();
     let is_html = content_type
         .as_deref()
@@ -353,6 +571,8 @@ async fn ingest_url(
     };
     let clean_text = if is_html {
         strip_html_to_text(&raw_text)
+    } else if url_ext == "csv" {
+        format_delimited_as_markdown_table(&raw_text, ',')
     } else {
         raw_text
     };
@@ -396,6 +616,7 @@ fn build_from_pages(
     let mut chunks = Vec::new();
     let mut word_count = 0usize;
     let mut max_page = 0u32;
+    let mut carry_heading: Option<String> = None;
     for page in pages {
         let trimmed = page.text.trim();
         if trimmed.is_empty() {
@@ -403,7 +624,13 @@ fn build_from_pages(
         }
         max_page = max_page.max(page.page);
         word_count = word_count.saturating_add(count_words(trimmed));
-        let mut page_chunks = chunk_plain_text(trimmed, Some(page.page), chunks.len() as u32);
+        let (mut page_chunks, last_heading) = chunk_plain_text_with_heading(
+            trimmed,
+            Some(page.page),
+            chunks.len() as u32,
+            carry_heading,
+        );
+        carry_heading = last_heading;
         chunks.append(&mut page_chunks);
         if chunks.len() >= MAX_CHUNKS_PER_SOURCE {
             chunks.truncate(MAX_CHUNKS_PER_SOURCE);
@@ -422,317 +649,4 @@ fn build_from_pages(
         word_count,
         chunks,
     })
-}
-
-/// Split plain text or Markdown into line-bounded chunks while preserving Markdown headings.
-pub fn chunk_plain_text(
-    text: &str,
-    page: Option<u32>,
-    start_chunk_index: u32,
-) -> Vec<NewNotebookChunk> {
-    let normalized = text.replace("\r\n", "\n");
-    let lines: Vec<&str> = normalized.lines().collect();
-    let mut chunks = Vec::new();
-    let mut next_index = start_chunk_index;
-    let mut current_heading: Option<String> = None;
-    let mut buf = String::new();
-    let mut buf_start_line: Option<u32> = None;
-    let mut buf_end_line: u32 = 1;
-
-    let flush = |chunks: &mut Vec<NewNotebookChunk>,
-                 next_index: &mut u32,
-                 buf: &mut String,
-                 start_line: &mut Option<u32>,
-                 end_line: u32,
-                 heading: &Option<String>| {
-        let trimmed = buf.trim();
-        if !trimmed.is_empty() && chunks.len() < MAX_CHUNKS_PER_SOURCE {
-            chunks.push(NewNotebookChunk {
-                chunk_index: *next_index,
-                page,
-                line_start: *start_line,
-                line_end: Some(end_line),
-                section_heading: heading.clone(),
-                text: trimmed.to_string(),
-            });
-            *next_index = next_index.saturating_add(1);
-        }
-        buf.clear();
-        *start_line = None;
-    };
-
-    for (idx, line) in lines.iter().enumerate() {
-        let line_no = (idx + 1) as u32;
-        let trimmed = line.trim();
-        if let Some(heading) = parse_markdown_heading(trimmed) {
-            if !buf.trim().is_empty() {
-                flush(
-                    &mut chunks,
-                    &mut next_index,
-                    &mut buf,
-                    &mut buf_start_line,
-                    buf_end_line,
-                    &current_heading,
-                );
-            }
-            current_heading = Some(heading);
-        }
-
-        if line.chars().count() > TARGET_CHUNK_CHARS {
-            flush(
-                &mut chunks,
-                &mut next_index,
-                &mut buf,
-                &mut buf_start_line,
-                buf_end_line,
-                &current_heading,
-            );
-            let chars: Vec<char> = line.chars().collect();
-            for piece in chars.chunks(TARGET_CHUNK_CHARS) {
-                if chunks.len() >= MAX_CHUNKS_PER_SOURCE {
-                    break;
-                }
-                let text_piece: String = piece.iter().collect();
-                let clean = text_piece.trim();
-                if !clean.is_empty() {
-                    chunks.push(NewNotebookChunk {
-                        chunk_index: next_index,
-                        page,
-                        line_start: Some(line_no),
-                        line_end: Some(line_no),
-                        section_heading: current_heading.clone(),
-                        text: clean.to_string(),
-                    });
-                    next_index = next_index.saturating_add(1);
-                }
-            }
-            continue;
-        }
-
-        let projected = buf.chars().count() + line.chars().count() + 1;
-        if !buf.is_empty() && projected > TARGET_CHUNK_CHARS {
-            flush(
-                &mut chunks,
-                &mut next_index,
-                &mut buf,
-                &mut buf_start_line,
-                buf_end_line,
-                &current_heading,
-            );
-        }
-        if buf_start_line.is_none() && !trimmed.is_empty() {
-            buf_start_line = Some(line_no);
-        }
-        if !buf.is_empty() {
-            buf.push('\n');
-        }
-        buf.push_str(line);
-        buf_end_line = line_no;
-    }
-
-    flush(
-        &mut chunks,
-        &mut next_index,
-        &mut buf,
-        &mut buf_start_line,
-        buf_end_line,
-        &current_heading,
-    );
-    chunks
-}
-
-fn parse_markdown_heading(line: &str) -> Option<String> {
-    let hashes = line.bytes().take_while(|&b| b == b'#').count();
-    if (1..=6).contains(&hashes) {
-        let rest = line[hashes..].trim();
-        if !rest.is_empty() {
-            return Some(rest.to_string());
-        }
-    }
-    None
-}
-
-pub fn count_words(text: &str) -> usize {
-    let mut words = 0usize;
-    let mut in_latin_word = false;
-    for ch in text.chars() {
-        if is_cjk(ch) {
-            if in_latin_word {
-                words += 1;
-                in_latin_word = false;
-            }
-            words += 1;
-        } else if ch.is_alphanumeric() {
-            in_latin_word = true;
-        } else if in_latin_word {
-            words += 1;
-            in_latin_word = false;
-        }
-    }
-    if in_latin_word {
-        words += 1;
-    }
-    words
-}
-
-fn is_cjk(ch: char) -> bool {
-    matches!(
-        ch as u32,
-        0x4E00..=0x9FFF | 0x3400..=0x4DBF | 0x3040..=0x30FF | 0xAC00..=0xD7AF
-    )
-}
-
-fn derive_title_from_text(text: &str) -> String {
-    let first_line = text
-        .lines()
-        .map(str::trim)
-        .find(|l| !l.is_empty())
-        .unwrap_or("Untitled Note")
-        .trim_start_matches('#')
-        .trim();
-    let chars: Vec<char> = first_line.chars().take(60).collect();
-    if chars.is_empty() {
-        "Untitled Note".into()
-    } else {
-        chars.into_iter().collect()
-    }
-}
-
-fn guess_text_mime(ext: &str) -> &'static str {
-    match ext {
-        "md" | "markdown" => "text/markdown",
-        "csv" => "text/csv",
-        "json" => "application/json",
-        "html" | "htm" => "text/html",
-        _ => "text/plain",
-    }
-}
-
-fn extract_html_title(html: &str) -> Option<String> {
-    let lower = html.to_ascii_lowercase();
-    let start = lower.find("<title")?;
-    let after_open = html[start..].find('>')? + start + 1;
-    let end = lower[after_open..].find("</title>")? + after_open;
-    let raw = html[after_open..end].trim();
-    let decoded = decode_basic_entities(raw);
-    let clean: String = decoded.split_whitespace().collect::<Vec<_>>().join(" ");
-    (!clean.is_empty()).then_some(clean)
-}
-
-/// Remove `<script>`/`<style>` blocks and HTML tags into readable plain text.
-pub fn strip_html_to_text(html: &str) -> String {
-    let mut out = String::with_capacity(html.len() / 2);
-    let bytes = html.as_bytes();
-    let mut i = 0usize;
-    let mut in_tag = false;
-    let mut skip_tag: Option<&'static str> = None;
-
-    while i < bytes.len() {
-        if let Some(close_name) = skip_tag {
-            let needle = format!("</{close_name}");
-            if html[i..].len() >= needle.len()
-                && html[i..i + needle.len()].eq_ignore_ascii_case(&needle)
-                && let Some(gt) = html[i..].find('>')
-            {
-                i += gt + 1;
-                skip_tag = None;
-                continue;
-            }
-            i += 1;
-            continue;
-        }
-        if bytes[i] == b'<' {
-            in_tag = true;
-            let rest = &html[i + 1..];
-            if rest.len() >= 6 && rest[..6].eq_ignore_ascii_case("script") {
-                skip_tag = Some("script");
-            } else if rest.len() >= 5 && rest[..5].eq_ignore_ascii_case("style") {
-                skip_tag = Some("style");
-            } else if rest.starts_with("br")
-                || rest.starts_with("p>")
-                || rest.starts_with("p ")
-                || rest.starts_with("/p>")
-                || rest.starts_with("/div>")
-                || rest.starts_with("/li>")
-                || rest.starts_with("/h")
-            {
-                out.push('\n');
-            }
-            i += 1;
-            continue;
-        }
-        if in_tag {
-            if bytes[i] == b'>' {
-                in_tag = false;
-            }
-            i += 1;
-            continue;
-        }
-        if let Some(ch) = html[i..].chars().next() {
-            out.push(ch);
-            i += ch.len_utf8();
-        } else {
-            break;
-        }
-    }
-    let decoded = decode_basic_entities(&out);
-    decoded
-        .lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty())
-        .collect::<Vec<_>>()
-        .join("\n")
-}
-
-fn decode_basic_entities(s: &str) -> String {
-    s.replace("&amp;", "&")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&quot;", "\"")
-        .replace("&#39;", "'")
-        .replace("&nbsp;", " ")
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn chunking_preserves_headings_lines_and_pages() {
-        let md = "# Intro\nFirst paragraph.\n\n## Financials\nARR reached $48M.\nGrowth was 62%.";
-        let chunks = chunk_plain_text(md, None, 0);
-        assert_eq!(chunks.len(), 2);
-        assert_eq!(chunks[0].section_heading.as_deref(), Some("Intro"));
-        assert_eq!(chunks[0].line_start, Some(1));
-        assert_eq!(chunks[1].section_heading.as_deref(), Some("Financials"));
-        assert!(chunks[1].text.contains("$48M"));
-
-        let pages = vec![
-            NotebookPageInput {
-                page: 1,
-                text: "Page one content".into(),
-            },
-            NotebookPageInput {
-                page: 2,
-                text: "第二页企业知识库内容".into(),
-            },
-        ];
-        let ingested = build_from_pages("Deck.pdf".into(), None, &pages).unwrap();
-        assert_eq!(ingested.page_count, Some(2));
-        assert_eq!(ingested.chunks.len(), 2);
-        assert_eq!(ingested.chunks[0].page, Some(1));
-        assert_eq!(ingested.chunks[1].page, Some(2));
-        assert!(ingested.word_count >= 12);
-    }
-
-    #[test]
-    fn html_stripping_removes_scripts_and_extracts_title() {
-        let html = "<html><head><title>Q3 &amp; Q4 Brief</title><style>body{color:red}</style></head><body><script>alert(1)</script><h1>Summary</h1><p>Revenue grew.</p></body></html>";
-        assert_eq!(extract_html_title(html).as_deref(), Some("Q3 & Q4 Brief"));
-        let text = strip_html_to_text(html);
-        assert!(text.contains("Summary"));
-        assert!(text.contains("Revenue grew."));
-        assert!(!text.contains("alert(1)"));
-        assert!(!text.contains("color:red"));
-    }
 }

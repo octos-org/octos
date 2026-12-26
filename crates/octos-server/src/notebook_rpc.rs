@@ -7,10 +7,11 @@ use octos_ui_protocol::{
     NotebookNoteDeleteParams, NotebookNoteDeleteResult, NotebookNoteListParams,
     NotebookNoteListResult, NotebookNotePromoteParams, NotebookNotePromoteResult,
     NotebookNoteUpsertParams, NotebookNoteUpsertResult, NotebookSourceAddParams,
-    NotebookSourceAddResult, NotebookSourceKind, NotebookSourceListParams,
-    NotebookSourceListResult, NotebookSourceRemoveParams, NotebookSourceRemoveResult,
-    NotebookSourceSearchParams, NotebookSourceSearchResult, NotebookSourceStatus,
-    NotebookSourceUpdateParams, NotebookSourceUpdateResult, RpcError, events, methods,
+    NotebookSourceAddResult, NotebookSourceChunksParams, NotebookSourceChunksResult,
+    NotebookSourceKind, NotebookSourceListParams, NotebookSourceListResult,
+    NotebookSourceRemoveParams, NotebookSourceRemoveResult, NotebookSourceSearchParams,
+    NotebookSourceSearchResult, NotebookSourceStatus, NotebookSourceUpdateParams,
+    NotebookSourceUpdateResult, RpcError, events, methods,
 };
 use serde_json::{Value, json};
 
@@ -152,6 +153,46 @@ pub async fn dispatch(
             })
             .unwrap_or(json!({})))
         }
+        methods::NOTEBOOK_SOURCE_CHUNKS => {
+            let p: NotebookSourceChunksParams = parse_params(params)?;
+            let _ = load_session_for_read(state, identity, &p.session_id)?;
+            if p.source_id
+                .as_deref()
+                .map(str::trim)
+                .unwrap_or("")
+                .is_empty()
+                && p.around_chunk_id
+                    .as_deref()
+                    .map(str::trim)
+                    .unwrap_or("")
+                    .is_empty()
+            {
+                return Err(RpcError::invalid_params(
+                    "source_id or around_chunk_id is required",
+                ));
+            }
+            let res = state
+                .store
+                .read_notebook_source_chunks(
+                    &p.session_id,
+                    p.source_id.as_deref(),
+                    p.around_chunk_id.as_deref(),
+                    p.window.unwrap_or(1),
+                    p.offset.unwrap_or(0),
+                    p.limit.unwrap_or(20),
+                )
+                .map_err(map_store_err)?
+                .ok_or_else(|| RpcError::not_found("notebook source or chunk not found"))?;
+            Ok(serde_json::to_value(NotebookSourceChunksResult {
+                session_id: p.session_id,
+                source_id: res.source_id,
+                source_title: res.source_title,
+                total_chunks: res.total_chunks,
+                highlight_chunk_id: res.highlight_chunk_id,
+                chunks: res.chunks,
+            })
+            .unwrap_or(json!({})))
+        }
         methods::NOTEBOOK_NOTE_LIST => {
             let p: NotebookNoteListParams = parse_params(params)?;
             let _ = load_session_for_read(state, identity, &p.session_id)?;
@@ -232,27 +273,46 @@ pub async fn dispatch(
                 .filter(|s| !s.is_empty())
                 .unwrap_or(&existing.title)
                 .to_string();
-            let source = state
-                .store
-                .create_notebook_source(
-                    NewNotebookSource {
-                        session_id: p.session_id.clone(),
-                        title,
-                        kind: NotebookSourceKind::Note,
-                        status: NotebookSourceStatus::Ready,
-                        selected: true,
-                        mime_type: Some("text/markdown".into()),
-                        file_handle: None,
-                        workspace_path: None,
-                        source_url: None,
-                        sensitivity_label: None,
-                        page_count: None,
-                        word_count: count_words(&existing.content_markdown),
-                        error_message: None,
-                    },
-                    &chunks,
-                )
-                .map_err(map_store_err)?;
+            let word_count = count_words(&existing.content_markdown);
+            let existing_promoted = match existing.promoted_source_id.as_deref() {
+                Some(sid) => state
+                    .store
+                    .replace_notebook_source_content(
+                        &p.session_id,
+                        sid,
+                        &title,
+                        word_count,
+                        &chunks,
+                    )
+                    .map_err(map_store_err)?,
+                None => None,
+            };
+            let (source, action) = if let Some(updated_source) = existing_promoted {
+                (updated_source, "updated")
+            } else {
+                let created = state
+                    .store
+                    .create_notebook_source(
+                        NewNotebookSource {
+                            session_id: p.session_id.clone(),
+                            title,
+                            kind: NotebookSourceKind::Note,
+                            status: NotebookSourceStatus::Ready,
+                            selected: true,
+                            mime_type: Some("text/markdown".into()),
+                            file_handle: None,
+                            workspace_path: None,
+                            source_url: None,
+                            sensitivity_label: None,
+                            page_count: None,
+                            word_count,
+                            error_message: None,
+                        },
+                        &chunks,
+                    )
+                    .map_err(map_store_err)?;
+                (created, "added")
+            };
             let note = state
                 .store
                 .set_notebook_note_promoted_source(&p.session_id, &p.note_id, &source.id)
@@ -262,7 +322,7 @@ pub async fn dispatch(
                 &p.session_id,
                 None,
                 events::NOTEBOOK_SOURCE_UPDATED,
-                json!({ "action": "added", "source": source }),
+                json!({ "action": action, "source": source }),
             );
             state.hub.emit_session_event(
                 &p.session_id,

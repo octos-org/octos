@@ -36,6 +36,9 @@ pub struct AgentConfig {
     /// Have the context kept ready after a turn, for the next one. Of use
     /// only where the next turn runs on the same provider.
     pub keep_between_turns: bool,
+    /// Whether to append workspace/user session instructions (`AGENTS.md`,
+    /// `MEMORY.md`, skills) onto `system_prompt`. Disabled in strict notebook mode.
+    pub include_session_instructions: bool,
 }
 
 /// What is done about a session that no longer fits the context window.
@@ -70,6 +73,7 @@ impl Default for AgentConfig {
             // OCTOS_CONTEXTS=0 sends every request whole, as before.
             contexts: std::env::var("OCTOS_CONTEXTS").as_deref() != Ok("0"),
             keep_between_turns: true,
+            include_session_instructions: true,
         }
     }
 }
@@ -426,7 +430,7 @@ impl Agent {
         let intersected_tools =
             intersect_tool_allowlist(self.config.tools.as_deref(), tools_override);
         let active_tools = intersected_tools.as_deref();
-        let system = if instructions.is_empty() {
+        let system = if !self.config.include_session_instructions || instructions.is_empty() {
             self.config.system_prompt.clone()
         } else {
             format!("{}\n\n{}", self.config.system_prompt, instructions)

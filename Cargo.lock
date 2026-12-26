@@ -1524,6 +1524,7 @@ dependencies = [
  "dirs",
  "eyre",
  "futures",
+ "oasp-sdk",
  "octos-harness",
  "octos-llm",
  "octos-store",

@@ -829,12 +829,37 @@ pub async fn get_file(
     Query(q): Query<FileReadQuery>,
 ) -> Result<Response, StatusCode> {
     if let Some(handle) = q.handle.as_deref().filter(|s| !s.is_empty()) {
-        let target = resolve_upload_handle(
+        let target = match resolve_upload_handle(
             &state.store.uploads_dir(),
             &identity.user.id,
             identity.is_admin(),
             handle,
-        )?;
+        ) {
+            Ok(path) => path,
+            Err(StatusCode::FORBIDDEN) => {
+                let Some(session_id) = q.session_id.as_deref().filter(|s| !s.is_empty()) else {
+                    return Err(StatusCode::FORBIDDEN);
+                };
+                let Some(sess) = state
+                    .store
+                    .get_session(session_id)
+                    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+                else {
+                    return Err(StatusCode::FORBIDDEN);
+                };
+                crate::rpc::authorize_session_read(&state, &identity, &sess)
+                    .map_err(|_| StatusCode::FORBIDDEN)?;
+                let attached = state
+                    .store
+                    .session_has_notebook_file_handle(session_id, handle)
+                    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+                if !attached {
+                    return Err(StatusCode::FORBIDDEN);
+                }
+                resolve_upload_handle(&state.store.uploads_dir(), &identity.user.id, true, handle)?
+            }
+            Err(status) => return Err(status),
+        };
         let bytes = read_bounded_file(&target, MAX_HTTP_FILE_BYTES).await?;
         return binary_response(&target, bytes);
     }
