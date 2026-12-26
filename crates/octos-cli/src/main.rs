@@ -1033,6 +1033,7 @@ async fn run_chat(data_dir: PathBuf, args: ChatArgs) -> Result<()> {
     let mut agent_config = AgentConfig::default();
     agent_config.sandbox = !args.dangerously_bypass_approvals_and_sandbox;
     agent_config.require_approval = !args.dangerously_bypass_approvals_and_sandbox;
+    agent_config.unrestricted_host = args.dangerously_bypass_approvals_and_sandbox;
     // A run of one prompt has no later turn to keep a provider's context for.
     agent_config.keep_between_turns = interactive;
     agent_config.context_window = args

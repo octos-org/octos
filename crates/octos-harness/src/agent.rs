@@ -27,6 +27,11 @@ pub struct AgentConfig {
     pub max_images: usize,
     pub sandbox: bool,
     pub require_approval: bool,
+    /// Explicit CLI-only host bypass (`--dangerously-bypass-approvals-and-sandbox`).
+    /// When `true` alongside `sandbox = false`, preserves container/application env vars,
+    /// allows valid external `cwd` paths in `exec_command`, and enables command spill-to-file.
+    /// Always `false` by default and never set by `octos-server` (including `PermissionProfile::Full`).
+    pub unrestricted_host: bool,
     /// None enables every built-in and connected MCP tool; Some restricts both to the named allowlist.
     pub tools: Option<Vec<String>>,
     pub compaction: Compaction,
@@ -61,6 +66,7 @@ impl Default for AgentConfig {
             max_images: 12,
             sandbox: true,
             require_approval: true,
+            unrestricted_host: false,
             tools: None,
             // For comparing the two on the same build: OCTOS_COMPACTION=summary.
             compaction: match std::env::var("OCTOS_COMPACTION").as_deref() {
@@ -618,11 +624,12 @@ impl Tools for Builtin<'_> {
             .unwrap_or_else(|e| e.into_inner())
             .unwrap_or(self.config.max_images)
             > 0;
-        let run = tools::run(
+        let run = tools::run_with_policy(
             self.workspace,
             self.commands,
             call,
             self.config.sandbox,
+            self.config.unrestricted_host,
             images,
         );
         tools::output(run.await)

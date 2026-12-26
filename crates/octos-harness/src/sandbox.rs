@@ -48,7 +48,36 @@ use tokio::process::Command;
 /// on Linux (Landlock + seccomp) and Windows (AppContainer).
 pub const SANDBOX_HELPER_ARG: &str = "__octos-sandbox-exec";
 
-/// Secret environment variables always stripped from spawned agent shells.
+/// Octos-owned and LLM provider credential keys stripped even in explicit CLI
+/// unrestricted bypass mode (`--dangerously-bypass-approvals-and-sandbox`), while
+/// preserving container/application environment variables (`DATABASE_URL`, `PGPASSWORD`,
+/// `VNC_PASSWORD`, `WORKSTATION_ACCESS_TOKEN`, `BASH_ENV`, etc.).
+const UNRESTRICTED_STRIPPED_ENV_KEYS: &[&str] = &[
+    "ANTHROPIC_API_KEY",
+    "OPENAI_API_KEY",
+    "GEMINI_API_KEY",
+    "GOOGLE_API_KEY",
+    "OASP_API_KEY",
+    "DEEPSEEK_API_KEY",
+    "OPENROUTER_API_KEY",
+    "GROQ_API_KEY",
+    "MISTRAL_API_KEY",
+    "XAI_API_KEY",
+    "COHERE_API_KEY",
+    "TOGETHER_API_KEY",
+    "FIREWORKS_API_KEY",
+    "PERPLEXITY_API_KEY",
+    "AZURE_OPENAI_API_KEY",
+    "VOYAGE_API_KEY",
+    "BEDROCK_API_KEY",
+    "OCTOS_API_KEY",
+    "OCTOS_ADMIN_TOKEN",
+    "OCTOS_MASTER_KEY",
+    "OCTOS_SIGNING_SECRET",
+    "OCTOS_DB_KEY",
+];
+
+/// Secret environment variables always stripped from confined and server agent shells.
 pub const STRIPPED_ENV_KEYS: &[&str] = &[
     "ANTHROPIC_API_KEY",
     "OPENAI_API_KEY",
@@ -485,6 +514,26 @@ fn build_command(script: &str, root: &Path, cwd: &Path, sandbox: bool) -> Result
 
 /// Build a `tokio::process::Command` together with a drop guard that cleans up the
 /// per-invocation sandbox scratch directory after the spawned process exits.
+///
+/// `unrestricted_host` is ONLY honored when `sandbox == false` (explicit CLI
+/// `--dangerously-bypass-approvals-and-sandbox`), preserving container/application env vars
+/// while still stripping Octos/LLM provider credentials. Server `PermissionProfile::Full`,
+/// `sandbox == true`, and `OCTOS_SANDBOX_STRICT=0` fallbacks always pass `false`.
+pub(crate) fn build_command_with_policy(
+    script: &str,
+    root: &Path,
+    cwd: &Path,
+    sandbox: bool,
+    unrestricted_host: bool,
+) -> Result<(Command, Option<ScratchDirGuard>)> {
+    if !sandbox && unrestricted_host {
+        return Ok((direct_shell_unrestricted(script, cwd), None));
+    }
+    build_command_with_guard(script, root, cwd, sandbox)
+}
+
+/// Build a `tokio::process::Command` together with a drop guard that cleans up the
+/// per-invocation sandbox scratch directory after the spawned process exits.
 pub(crate) fn build_command_with_guard(
     script: &str,
     root: &Path,
@@ -850,6 +899,21 @@ pub(crate) fn is_runtime_path_env(name: &str) -> bool {
     RUNTIME_PATH_ENV_VARS.contains(&upper.as_str())
 }
 
+/// Whether `name` should be stripped in explicit CLI `--dangerously-bypass-approvals-and-sandbox`
+/// mode (`unrestricted_host = true`). Strips only Octos-owned and LLM provider secrets while
+/// preserving container/application env vars (`DATABASE_URL`, `PGPASSWORD`, `MYSQL_PASSWORD`,
+/// `WORKSTATION_ACCESS_TOKEN`, `VNC_PASSWORD`, `TOKENIZERS_PARALLELISM`, `BASH_ENV`, etc.).
+pub(crate) fn should_strip_env_unrestricted(name: &str) -> bool {
+    let upper = name.to_ascii_uppercase();
+    if UNRESTRICTED_STRIPPED_ENV_KEYS.contains(&upper.as_str()) {
+        return true;
+    }
+    upper.starts_with("OCTOS_")
+        && SECRET_ENV_SUBSTRINGS
+            .iter()
+            .any(|needle| upper.contains(needle))
+}
+
 /// Whether `name` should be stripped from a spawned agent shell.
 ///
 /// When `confined` is `true` (`sandbox = true`), all `BLOCKED_ENV_VARS` and secrets are
@@ -891,6 +955,33 @@ fn ensure_sandbox_fallback_allowed(strict: bool, requirement: &str) -> Result<()
         "warning: sandbox=true requested but {requirement} is unavailable; running unsandboxed because OCTOS_SANDBOX_STRICT=0 is set"
     );
     Ok(())
+}
+
+fn direct_shell_unrestricted(script: &str, cwd: &Path) -> Command {
+    #[cfg(windows)]
+    let mut command = {
+        let mut cmd = Command::new("cmd");
+        cmd.arg("/C").arg(script);
+        cmd
+    };
+    #[cfg(not(windows))]
+    let mut command = {
+        let mut cmd = Command::new(preferred_shell());
+        cmd.arg("-c").arg(script);
+        cmd
+    };
+    command.current_dir(cwd);
+    for key in UNRESTRICTED_STRIPPED_ENV_KEYS {
+        command.env_remove(key);
+    }
+    for (key, _) in std::env::vars_os() {
+        if let Some(name) = key.to_str()
+            && should_strip_env_unrestricted(name)
+        {
+            command.env_remove(&key);
+        }
+    }
+    command
 }
 
 fn direct_shell(script: &str, cwd: &Path, confined: bool) -> Command {
@@ -2329,6 +2420,54 @@ mod tests {
         assert!(should_strip_env_for_mode("DEEPSEEK_API_KEY", false));
         assert!(should_strip_env_for_mode("GIT_CONFIG_KEY_0", false));
         assert!(should_strip_env_for_mode("GIT_CONFIG_VALUE_0", false));
+
+        // Explicit CLI unrestricted bypass (`sandbox=false, unrestricted_host=true`) preserves
+        // container/application env vars while still stripping Octos & LLM credentials.
+        for preserved in [
+            "DATABASE_URL",
+            "PGPASSWORD",
+            "MYSQL_PASSWORD",
+            "VNC_PASSWORD",
+            "WORKSTATION_ACCESS_TOKEN",
+            "TOKENIZERS_PARALLELISM",
+            "BASH_ENV",
+            "LD_LIBRARY_PATH",
+        ] {
+            assert!(
+                !should_strip_env_unrestricted(preserved),
+                "unrestricted CLI bypass must preserve {preserved}"
+            );
+        }
+        for stripped in [
+            "ANTHROPIC_API_KEY",
+            "OPENAI_API_KEY",
+            "DEEPSEEK_API_KEY",
+            "OPENROUTER_API_KEY",
+            "GEMINI_API_KEY",
+            "GOOGLE_API_KEY",
+            "OASP_API_KEY",
+            "OCTOS_API_KEY",
+            "OCTOS_ADMIN_TOKEN",
+            "OCTOS_MASTER_KEY",
+            "OCTOS_CUSTOM_SECRET",
+        ] {
+            assert!(
+                should_strip_env_unrestricted(stripped),
+                "unrestricted CLI bypass must still strip {stripped}"
+            );
+        }
+        let (unrestricted_cmd, _) =
+            build_command_with_policy("echo ok", dir.path(), dir.path(), false, true).unwrap();
+        let unrestricted_removed: Vec<String> = unrestricted_cmd
+            .as_std()
+            .get_envs()
+            .filter(|(_, v)| v.is_none())
+            .map(|(k, _)| k.to_string_lossy().into_owned())
+            .collect();
+        assert!(!unrestricted_removed.contains(&"DATABASE_URL".to_string()));
+        assert!(!unrestricted_removed.contains(&"BASH_ENV".to_string()));
+        assert!(unrestricted_removed.contains(&"ANTHROPIC_API_KEY".to_string()));
+        assert!(unrestricted_removed.contains(&"OCTOS_ADMIN_TOKEN".to_string()));
     }
 
     #[test]
