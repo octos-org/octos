@@ -19,6 +19,8 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 
 const OUTPUT_BYTES: usize = 24_000;
+// Without a spill file this buffer is the only copy available to the caller.
+const NO_SPILL_OUTPUT_BYTES: usize = 48_000;
 const MAX_SPILL_BYTES: usize = 8 * 1024 * 1024;
 const SPILL_QUEUE_CAPACITY: usize = 64;
 const TERMINAL_REPLAY: Duration = Duration::from_secs(2);
@@ -717,7 +719,12 @@ impl Buffer {
         }
         self.end += bytes.len() as u64;
         self.bytes.extend(bytes);
-        let discard = self.bytes.len().saturating_sub(OUTPUT_BYTES);
+        let limit = if self.spill_enabled {
+            OUTPUT_BYTES
+        } else {
+            NO_SPILL_OUTPUT_BYTES
+        };
+        let discard = self.bytes.len().saturating_sub(limit);
         if discard > 0 {
             self.truncated = true;
             self.bytes.drain(..discard);
@@ -1384,15 +1391,32 @@ mod tests {
     }
 
     #[test]
+    fn restricted_output_preserves_the_only_copy_up_to_48kb() {
+        let mut buffer = Buffer::default();
+        let payload = "a".repeat(48_000);
+        buffer.append(payload.as_bytes());
+        assert_eq!(buffer.snapshot(0, false).len(), payload.len());
+        assert_eq!(buffer.snapshot(0, false), payload);
+        buffer.append(b"z");
+        assert!(buffer.snapshot(0, false).starts_with("[output truncated]"));
+    }
+
+    #[test]
     fn truncated_tail_starts_at_a_scalar_boundary() {
         let mut buffer = Buffer::default();
         buffer.append("🐙".as_bytes());
-        buffer.append(&vec![b'a'; OUTPUT_BYTES - 3]);
+        buffer.append(&vec![b'a'; NO_SPILL_OUTPUT_BYTES - 3]);
         assert_eq!(
             buffer.snapshot(0, false),
-            format!("[output truncated]\n{}", "a".repeat(OUTPUT_BYTES - 3))
+            format!(
+                "[output truncated]\n{}",
+                "a".repeat(NO_SPILL_OUTPUT_BYTES - 3)
+            )
         );
-        assert_eq!(buffer.snapshot(4, false), "a".repeat(OUTPUT_BYTES - 3));
+        assert_eq!(
+            buffer.snapshot(4, false),
+            "a".repeat(NO_SPILL_OUTPUT_BYTES - 3)
+        );
     }
 
     #[tokio::test]
@@ -1748,7 +1772,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let script = "printf 'HEAD_SENTINEL_0001\\n'; head -c 70000 /dev/zero | tr '\\0' 'A'; printf '\\nTAIL_SENTINEL_9999\\n'";
 
-        // 1. Server/restricted mode (`unrestricted_host = false`) keeps 24KB tail without spilling to host /tmp.
+        // 1. Server/restricted mode (`unrestricted_host = false`) keeps 48KB tail without spilling to host /tmp.
         let restricted = Commands::default();
         let (out_r, err_r) = restricted
             .exec_with_policy(
