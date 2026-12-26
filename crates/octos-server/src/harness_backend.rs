@@ -3148,7 +3148,7 @@ mod tests {
         assert_eq!(out, 8_192);
         let (ctx, out) = resolve_turn_limits(Some("anthropic/claude-opus-4-6"), None, None);
         assert_eq!(ctx, 1_000_000);
-        assert_eq!(out, 32_768);
+        assert_eq!(out, 65_536);
         assert_eq!(
             resolve_turn_limits(Some("anthropic/claude-opus-4-6"), Some("65536"), None),
             (65_536, 16_384)

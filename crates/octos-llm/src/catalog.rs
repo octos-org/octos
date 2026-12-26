@@ -16,8 +16,7 @@ pub struct ModelLimits {
 impl ModelLimits {
     /// Per-turn default output limit scaled to the model's own context window:
     /// respects small-output models (e.g. 4096 on Claude 3 Haiku), keeps 32K–64K
-    /// windows at <= 16_384, and lifts large-window models (>= 128K) up to 32_768
-    /// to avoid single-turn runaway streams exhausting wall-clock budgets.
+    /// windows at <= 16_384, and lifts large-window models (>= 256K) up to 65_536.
     pub fn default_max_output_tokens(self) -> u32 {
         self.default_max_output_tokens_for_window(self.context_window)
     }
@@ -26,7 +25,7 @@ impl ModelLimits {
     /// effective context window (e.g. `OCTOS_CONTEXT_WINDOW` / `--context-window`).
     pub fn default_max_output_tokens_for_window(self, effective_context_window: usize) -> u32 {
         let window = effective_context_window.min(self.context_window);
-        let window_cap = (window / 4).clamp(16_384, 32_768) as u32;
+        let window_cap = (window / 4).clamp(16_384, 65_536) as u32;
         self.max_output_tokens.clamp(1, window_cap)
     }
 }
@@ -133,7 +132,7 @@ mod tests {
         let opus46 = model_limits("anthropic/claude-opus-4-6").unwrap();
         assert_eq!(opus46.context_window, 1_000_000);
         assert_eq!(opus46.max_output_tokens, 128_000);
-        assert_eq!(opus46.default_max_output_tokens(), 32_768);
+        assert_eq!(opus46.default_max_output_tokens(), 65_536);
         assert_eq!(opus46.default_max_output_tokens_for_window(32_768), 16_384);
         assert_eq!(opus46.default_max_output_tokens_for_window(49_152), 16_384);
         assert_eq!(opus46.default_max_output_tokens_for_window(65_536), 16_384);

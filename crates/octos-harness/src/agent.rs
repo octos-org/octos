@@ -99,7 +99,7 @@ pub struct AgentConfig {
     /// Have the context kept ready after a turn, for the next one. Of use
     /// only where the next turn runs on the same provider.
     pub keep_between_turns: bool,
-    /// Optional wall-clock deadline in seconds (`OCTOS_DEADLINE_SECS`).
+    /// Optional soft time budget per turn in seconds (`OCTOS_DEADLINE_SECS`).
     /// When set, injects a one-time non-mutating wrap-up nudge and tightens
     /// per-turn output cap as the deadline approaches.
     pub deadline_secs: Option<u64>,
@@ -979,6 +979,7 @@ struct Policy<'a> {
 struct State {
     started_at: Option<std::time::Instant>,
     deadline_nudged: bool,
+    wrap_up_remaining: Option<std::time::Duration>,
     /// Where the current task starts in the session; compaction keeps it.
     task: usize,
     /// The task as first given, once a summary has taken its message's place.
@@ -1525,24 +1526,16 @@ impl octos_kernel::Hook for Policy<'_> {
     }
 
     fn request_nudge(&self) -> Option<String> {
-        let deadline_secs = self.config.deadline_secs?;
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let remaining = state.wrap_up_remaining?;
         if state.deadline_nudged {
             return None;
         }
-        let deadline = std::time::Duration::from_secs(deadline_secs);
-        let elapsed = state
-            .started_at
-            .map_or(std::time::Duration::ZERO, |t| t.elapsed());
-        let remaining = deadline.saturating_sub(elapsed);
-        if remaining <= deadline_warning_window(deadline_secs) {
-            state.deadline_nudged = true;
-            let rem_secs = remaining.as_secs();
-            return Some(format!(
-                "[TIME BUDGET] About {rem_secs}s remain before the run deadline. Stop starting new exploratory work or large outputs; immediately finalize, verify your required deliverables, and give your concise final answer."
-            ));
-        }
-        None
+        state.deadline_nudged = true;
+        Some(format!(
+            "[TIME BUDGET] About {}s remain in this turn's time budget. Finish and verify the requested work now. Avoid new exploration and large outputs.",
+            remaining.as_secs()
+        ))
     }
 
     async fn before_request(&self, history: &mut Vec<Message>, options: &mut Options) {
@@ -1654,16 +1647,16 @@ impl octos_kernel::Hook for Policy<'_> {
             state.last_actual_prompt = None;
         }
         state.last_est_history = Some(context::estimate(history));
-        options.clone_from(&state.model);
-        if let Some(secs) = self.config.deadline_secs {
-            let elapsed = state
-                .started_at
-                .map_or(std::time::Duration::ZERO, |t| t.elapsed());
-            let remaining = std::time::Duration::from_secs(secs).saturating_sub(elapsed);
-            if remaining <= deadline_warning_window(secs) {
-                options.max_output_tokens = options.max_output_tokens.min(8_192);
-            }
+        state.wrap_up_remaining = self.config.deadline_secs.and_then(|secs| {
+            let elapsed = state.started_at?.elapsed();
+            let left = std::time::Duration::from_secs(secs).saturating_sub(elapsed);
+            (left <= deadline_warning_window(secs)).then_some(left)
+        });
+        if state.wrap_up_remaining.is_some() {
+            // Recovery and telemetry must use the same limit as the wire request.
+            state.model.max_output_tokens = state.model.max_output_tokens.min(WRAP_UP_LIMIT);
         }
+        options.clone_from(&state.model);
     }
 
     fn on_error(&self, error: &Error, history: &mut Vec<Message>) -> Recover {
@@ -1759,13 +1752,18 @@ impl octos_kernel::Hook for Policy<'_> {
             let message = "model output ran out of tokens after the recovery attempt";
             return Recover::Fail(("output_truncated", message.into()));
         }
+        let recovery_limit = if state.wrap_up_remaining.is_some() {
+            WRAP_UP_LIMIT
+        } else {
+            u32::MAX
+        };
         let model = &mut state.model;
         let cap = small_window_output_limit(self.config.context_window, self.fixed)
             .unwrap_or_else(|| (self.config.context_window / 2).clamp(1024, 65_536) as u32);
         let larger = model
             .max_output_tokens
             .saturating_mul(2)
-            .min(cap)
+            .min(cap.min(recovery_limit))
             .max(model.max_output_tokens);
         let can_disable_effort = model.effort.is_some_and(|e| e != Effort::Off);
         if !can_disable_effort && larger == model.max_output_tokens {
@@ -1905,6 +1903,8 @@ fn canonical(value: &Value) -> Value {
 
 const MIN_HISTORY_BUDGET: usize = 768;
 const OUTPUT_RESERVE_FLOOR: usize = 16_384;
+
+const WRAP_UP_LIMIT: u32 = 8192;
 
 fn deadline_warning_window(deadline_secs: u64) -> std::time::Duration {
     let window_secs = (deadline_secs / 5).clamp(30, 120).min(deadline_secs);
@@ -4190,6 +4190,94 @@ mod tests {
         );
         assert_eq!(systems[0], systems[1], "system prompt drifted Turn 1 -> 2");
         assert_eq!(systems[1], systems[2], "system prompt drifted Turn 2 -> 3");
+    }
+
+    #[tokio::test]
+    async fn deadline_nudge_is_transient_and_recovery_respects_the_request_cap() {
+        #[derive(Default)]
+        struct Probe(Mutex<Vec<(u32, bool)>>);
+        impl LlmProvider for Probe {
+            fn stream(
+                &self,
+                request: Request,
+            ) -> futures::stream::BoxStream<'static, Result<Event, octos_llm::Error>> {
+                let mut seen = self.0.lock().unwrap();
+                let nudged = request
+                    .messages
+                    .iter()
+                    .flat_map(|m| &m.blocks)
+                    .any(|b| matches!(b, Block::Text {text} if text.contains("[TIME BUDGET]")));
+                seen.push((request.options.max_output_tokens, nudged));
+                let reason = if seen.len() == 1 {
+                    StopReason::MaxTokens
+                } else {
+                    StopReason::EndTurn
+                };
+                Box::pin(futures::stream::iter([Ok(Event::Done {
+                    reason,
+                    blocks: vec![Block::Text {
+                        text: "done".into(),
+                    }],
+                })]))
+            }
+        }
+        for (deadline_secs, effort, limit, expected) in [
+            (Some(10), Effort::Off, 16384, vec![(8192, true)]),
+            (
+                Some(10),
+                Effort::High,
+                16384,
+                vec![(8192, true), (8192, false)],
+            ),
+            (
+                Some(10),
+                Effort::Off,
+                2048,
+                vec![(2048, true), (4096, false)],
+            ),
+            (
+                None,
+                Effort::Off,
+                16384,
+                vec![(16384, false), (32768, false)],
+            ),
+            (
+                Some(900),
+                Effort::Off,
+                16384,
+                vec![(16384, false), (32768, false)],
+            ),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut session = Session::new(dir.path()).unwrap();
+            let provider = Arc::new(Probe::default());
+            let config = AgentConfig {
+                deadline_secs,
+                context_window: 131072,
+                model: Options {
+                    max_output_tokens: limit,
+                    effort: Some(effort),
+                    ..Options::default()
+                },
+                ..AgentConfig::default()
+            };
+            let result = Agent::new(provider.clone(), config)
+                .turn(&mut session, "continue", &(), &CancellationToken::new())
+                .await;
+            assert_eq!(*provider.0.lock().unwrap(), expected);
+            if expected.len() == 1 {
+                assert_eq!(result.unwrap_err().code, "output_truncated");
+            } else {
+                result.unwrap();
+            }
+            assert!(
+                !session
+                    .history()
+                    .iter()
+                    .flat_map(|m| &m.blocks)
+                    .any(|b| matches!(b, Block::Text {text} if text.contains("[TIME BUDGET]")))
+            );
+        }
     }
 
     #[tokio::test]
