@@ -67,10 +67,24 @@ pub(crate) fn specs(allowed: Option<&[String]>, child: bool) -> Vec<ToolSpec> {
     let mut tools = vec![
         spec(
             "exec_command",
-            "Run a shell command in the workspace and wait for it to finish (default 60s, up to 600s). Combine related read-only checks into one command when practical. Use timeout_ms for a hard deadline, yield_time_ms to yield early with job_id, background=true for a long-running daemon, or job_id (optionally cancel=true) to poll/stop an existing job.",
+            "Run a shell command in the workspace and wait for it to finish (default 120s, up to 600s). Combine related read-only checks into one command when practical. Use timeout_ms for a hard deadline in milliseconds (minimum 1000, e.g. 60000 for 60s), yield_time_ms to yield early in milliseconds with job_id, background=true for a long-running daemon, or job_id (optionally cancel=true) to poll/stop an existing job.",
             &[],
             json!({
-                "cmd":string,"cwd":string,"yield_time_ms":int,"timeout_ms":int,"background":boolean,"job_id":int,"cancel":boolean
+                "cmd": string,
+                "cwd": string,
+                "yield_time_ms": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "description": "Optional early yield wait in milliseconds (e.g. 10000 for 10s)."
+                },
+                "timeout_ms": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "description": "Hard deadline in milliseconds (minimum 1000 for new commands, e.g. 60000 for 60s, 300000 for 5m)."
+                },
+                "background": boolean,
+                "job_id": int,
+                "cancel": boolean
             }),
         ),
         spec(
@@ -338,6 +352,26 @@ pub(crate) async fn run(
     run_with_policy(workspace, commands, call, confined, false, images).await
 }
 
+const MIN_EXEC_TIMEOUT_MS: u64 = 1_000;
+
+fn parse_ms_arg(args: &Value, key: &str) -> Result<Option<u64>> {
+    let Some(val) = args.get(key) else {
+        return Ok(None);
+    };
+    if val.is_null() {
+        return Ok(None);
+    }
+    if let Some(ms) = val.as_u64() {
+        return Ok(Some(ms));
+    }
+    if let Some(raw) = val.as_str()
+        && let Ok(ms) = raw.trim().parse::<u64>()
+    {
+        return Ok(Some(ms));
+    }
+    bail!("{key} must be a non-negative integer in milliseconds");
+}
+
 pub(crate) async fn run_with_policy(
     workspace: &Workspace,
     commands: &Commands,
@@ -348,8 +382,8 @@ pub(crate) async fn run_with_policy(
 ) -> Result<Output> {
     let args = &call.arguments;
     if call.name == "exec_command" {
-        let yield_arg = args.get("yield_time_ms").and_then(Value::as_u64);
-        let timeout_arg = args.get("timeout_ms").and_then(Value::as_u64);
+        let yield_arg = parse_ms_arg(args, "yield_time_ms")?;
+        let timeout_arg = parse_ms_arg(args, "timeout_ms")?;
         let cancel_job = args.get("cancel") == Some(&Value::Bool(true))
             || args.get("kill") == Some(&Value::Bool(true));
 
@@ -382,6 +416,26 @@ pub(crate) async fn run_with_policy(
                 .as_str()
                 .or_else(|| args["command"].as_str())
                 .ok_or_else(|| eyre!("cmd is required"))?;
+            if let Some(ms) = timeout_arg
+                && ms < MIN_EXEC_TIMEOUT_MS
+            {
+                if ms == 0 {
+                    bail!(
+                        "timeout_ms=0 is below the {MIN_EXEC_TIMEOUT_MS} ms (1s) minimum — units are milliseconds; pass at least {MIN_EXEC_TIMEOUT_MS} (e.g. 60000 for 60s)"
+                    );
+                }
+                let suggested = ms.saturating_mul(1_000);
+                bail!(
+                    "timeout_ms={ms} is below the {MIN_EXEC_TIMEOUT_MS} ms (1s) minimum — units are milliseconds; if you meant {ms} seconds, pass timeout_ms={suggested}"
+                );
+            }
+            if let (Some(timeout_ms), Some(yield_ms)) = (timeout_arg, yield_arg)
+                && timeout_ms < yield_ms
+            {
+                bail!(
+                    "timeout_ms={timeout_ms} cannot be less than yield_time_ms={yield_ms} (both are in milliseconds; e.g. 60000 for 60s)"
+                );
+            }
             let raw_cwd = args["cwd"]
                 .as_str()
                 .or_else(|| args["workdir"].as_str())
@@ -390,9 +444,11 @@ pub(crate) async fn run_with_policy(
             let cwd = resolve_exec_cwd(workspace, raw_cwd, confine_cwd)?;
             let background = args["background"].as_bool().unwrap_or(false);
             let deadline = timeout_arg
-                .map(|ms| Duration::from_millis(ms.max(1)).min(MAX_DEADLINE))
+                .map(|ms| Duration::from_millis(ms).min(MAX_DEADLINE))
                 .unwrap_or(DEFAULT_DEADLINE);
-            let wait = if let Some(yield_ms) = yield_arg {
+            let wait = if let Some(yield_ms) = yield_arg
+                && timeout_arg != Some(yield_ms)
+            {
                 Duration::from_millis(yield_ms).min(MAX_WAIT)
             } else if timeout_arg.is_some() {
                 if deadline <= MAX_WAIT {
@@ -1484,5 +1540,80 @@ mod tests {
             text.contains("incomplete scan"),
             "skipped file disguised as clean miss: {text}"
         );
+    }
+
+    #[tokio::test]
+    async fn exec_command_rejects_subsecond_and_inconsistent_timeout_ms_without_spawning() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = Workspace::new(dir.path()).unwrap();
+        let commands = Commands::default();
+        let marker = dir.path().join("must_not_exist.txt");
+        let cmd = format!("touch {}", marker.display());
+
+        // Sub-second numeric and stringified timeouts fail fast before spawning.
+        for (args, expected_fragment) in [
+            (json!({"cmd": cmd, "timeout_ms": 0}), "timeout_ms=0"),
+            (json!({"cmd": cmd, "timeout_ms": 45}), "timeout_ms=45000"),
+            (json!({"cmd": cmd, "timeout_ms": 300}), "timeout_ms=300000"),
+            (
+                json!({"cmd": cmd, "timeout_ms": "300"}),
+                "timeout_ms=300000",
+            ),
+            (
+                json!({"cmd": cmd, "timeout_ms": -5}),
+                "non-negative integer",
+            ),
+            (
+                json!({"cmd": cmd, "timeout_ms": 2000, "yield_time_ms": 60000}),
+                "cannot be less than yield_time_ms=60000",
+            ),
+        ] {
+            let err = run(
+                &workspace,
+                &commands,
+                &ToolCall {
+                    id: "bad-timeout".into(),
+                    name: "exec_command".into(),
+                    arguments: args,
+                    signature: None,
+                    invalid_arguments: false,
+                },
+                false,
+                false,
+            )
+            .await
+            .err()
+            .expect("expected timeout_ms validation error");
+            assert!(
+                err.to_string().contains(expected_fragment),
+                "unexpected error for timeout guard: {err}"
+            );
+            assert!(
+                !marker.exists(),
+                "rejected timeout_ms must never spawn the command"
+            );
+        }
+
+        // Valid millisecond timeout (>= 1000 ms) executes normally.
+        let ok = run(
+            &workspace,
+            &commands,
+            &ToolCall {
+                id: "good-timeout".into(),
+                name: "exec_command".into(),
+                arguments: json!({"cmd": "echo ok_ms", "timeout_ms": 1500}),
+                signature: None,
+                invalid_arguments: false,
+            },
+            false,
+            false,
+        )
+        .await
+        .unwrap();
+        assert!(!ok.is_error);
+        let Block::Text { text } = &ok.content[0] else {
+            panic!("expected text");
+        };
+        assert!(text.contains("ok_ms"), "got: {text}");
     }
 }
