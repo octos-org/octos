@@ -2307,30 +2307,26 @@ mod tests {
             .turn(&mut session, "read it", &(), &cancel)
             .await
             .unwrap();
+        // Context::tell spawns independent tasks. A fast file read can finish
+        // before the tool-wait hint runs, so check the first turn as a group.
+        asked_until(&asked, "hint kept").await;
+        asked_until(&asked, "pin kept").await;
+        let request = "request Some(\"kept\")";
+        let mut first = std::mem::take(&mut *asked.lock().unwrap());
+        assert_eq!(&first[..2], ["create None", request]);
+        first[2..].sort();
+        assert_eq!(&first[2..], ["hint kept", "pin kept", request]);
+
         agent
             .turn(&mut session, "again", &(), &cancel)
             .await
             .unwrap();
+        assert_eq!(asked_until(&asked, "pin kept").await, [request, "pin kept"]);
         drop(session);
-        let asked = asked_until(&asked, "drop kept").await;
-        // Created once, named in every request of both turns, hinted at
-        // while the tool ran, kept ready after each turn, dropped at the end.
-        // What the provider is told happens in the background, when the
-        // session next waits: the first turn's pin follows the second's
-        // request. That order is the one of this test's single-threaded
-        // runtime, with nothing to wait for before a turn's first request.
-        let request = "request Some(\"kept\")";
-        let all = [
-            "create None",
-            request,
-            "hint kept",
-            request,
-            request,
-            "pin kept",
-            "pin kept",
-            "drop kept",
-        ];
-        assert_eq!(asked, all);
+        assert_eq!(
+            asked_until(&asked, "drop kept").await,
+            [request, "pin kept", "drop kept"]
+        );
 
         // Switched off, the provider is asked for nothing but replies.
         let (agent, asked) = run(false);
