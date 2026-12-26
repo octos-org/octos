@@ -1,38 +1,57 @@
 services:
   # ─────────────────────────────────────────────
-  # octos Chat (one-shot query)
-  #   docker compose --profile agent run --rm octos-agent -m "Hello"
+  # Octos HTTP + OUP WebSocket Server (default)
+  #   docker compose up -d
   # ─────────────────────────────────────────────
-  octos-agent:
+  octos-serve:
     build:
       context: .
       dockerfile: Dockerfile
-    container_name: octos-agent
-    profiles:
-      - agent
+    container_name: octos-serve
+    restart: unless-stopped
+    ports:
+      - "${OCTOS_PORT:-8080}:8080"
+    environment:
+      OCTOS_PROVIDER: ${OCTOS_PROVIDER:-}
+      OCTOS_BASE_URL: ${OCTOS_BASE_URL:-}
+      OCTOS_MODEL: ${OCTOS_MODEL:-}
+      OCTOS_API_KEY: ${OCTOS_API_KEY:-}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+      OCTOS_ADMIN_TOKEN: ${OCTOS_ADMIN_TOKEN:-}
+      OCTOS_SOLO_LOGIN: ${OCTOS_SOLO_LOGIN:-}
+      RUST_LOG: ${RUST_LOG:-info}
     volumes:
-      - ./.octos/config.json:/root/.octos/config.json:ro
-      - octos-workspace:/root/.octos
+      - octos-data:/home/octos/.octos
+      - ${OCTOS_WORKSPACE:-.}:/workspace
+    command: ["serve", "--host", "0.0.0.0", "--port", "8080", "--workspace", "/workspace"]
+
+  # ─────────────────────────────────────────────
+  # Octos Terminal Coding Agent (on-demand)
+  #   docker compose --profile chat run --rm octos-chat --prompt "Inspect this repo"
+  # ─────────────────────────────────────────────
+  octos-chat:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: octos-chat
+    profiles:
+      - chat
+    environment:
+      OCTOS_PROVIDER: ${OCTOS_PROVIDER:-}
+      OCTOS_BASE_URL: ${OCTOS_BASE_URL:-}
+      OCTOS_MODEL: ${OCTOS_MODEL:-}
+      OCTOS_API_KEY: ${OCTOS_API_KEY:-}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+    volumes:
+      - octos-data:/home/octos/.octos
+      - ${OCTOS_WORKSPACE:-.}:/workspace
     entrypoint: ["octos", "chat"]
     stdin_open: true
     tty: true
 
-  # ─────────────────────────────────────────────
-  # octos Gateway (long-running bot)
-  #   docker compose --profile gateway up -d
-  # ─────────────────────────────────────────────
-  octos-gateway:
-    build:
-      context: .
-      dockerfile: Dockerfile
-    container_name: octos-gateway
-    restart: unless-stopped
-    profiles:
-      - gateway
-    volumes:
-      - ./.octos/config.json:/root/.octos/config.json:ro
-      - octos-workspace:/root/.octos
-    command: ["gateway"]
-
 volumes:
-  octos-workspace:
+  octos-data:

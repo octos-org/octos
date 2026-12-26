@@ -10,7 +10,7 @@
 #   --version TAG            Release version to install (default: latest)
 #   --prefix DIR             Install prefix (default: ~/.octos/bin)
 #   --port PORT              octos serve port (default: 8080)
-#   --auth-token TOKEN       Dashboard auth token (default: auto-generated)
+#   --admin-token TOKEN      Admin token (prefer OCTOS_ADMIN_TOKEN, generated if absent)
 #   --uninstall              Remove octos and frpc services and binaries
 #   --doctor                 Diagnose installation and service health
 #
@@ -35,7 +35,7 @@ set -euo pipefail
 GITHUB_REPO="octos-org/octos"
 VERSION="latest"
 PREFIX="${OCTOS_PREFIX:-$HOME/.octos/bin}"
-DATA_DIR="${OCTOS_HOME:-$HOME/.octos}"
+DATA_DIR="${OCTOS_DATA_DIR:-${OCTOS_HOME:-$HOME/.octos}}"
 FRPC_VERSION="0.65.0"
 
 TENANT_NAME=""
@@ -43,7 +43,7 @@ FRPS_TOKEN="${FRPS_TOKEN:-}"
 FRPS_TOKEN_FILE=""
 FRPS_SERVER="${FRPS_SERVER:-}"
 SSH_PORT="6001"
-AUTH_TOKEN=""
+AUTH_TOKEN="${OCTOS_ADMIN_TOKEN:-}"
 TUNNEL_DOMAIN="octos-cloud.org"
 ENABLE_TUNNEL=false
 CADDY_DOMAIN=""
@@ -63,7 +63,7 @@ while [ $# -gt 0 ]; do
         --version)       needval "$@"; VERSION="$2"; shift 2 ;;
         --prefix)        needval "$@"; PREFIX="$2"; shift 2 ;;
         --port)          needval "$@"; PORT="$2"; shift 2 ;;
-        --auth-token)    needval "$@"; AUTH_TOKEN="$2"; shift 2 ;;
+        --admin-token|--auth-token) needval "$@"; AUTH_TOKEN="$2"; shift 2 ;;
         --caddy-domain)  needval "$@"; CADDY_DOMAIN="$2"; shift 2 ;;
         --tunnel)        ENABLE_TUNNEL=true; shift ;;
         --tenant-name)   needval "$@"; TENANT_NAME="$2"; shift 2 ;;
@@ -88,7 +88,7 @@ Options:
   --version TAG            Release version to install (default: latest)
   --prefix DIR             Install prefix (default: ~/.octos/bin)
   --port PORT              octos serve port (default: 8080)
-  --auth-token TOKEN       Dashboard auth token (default: auto-generated)
+  --admin-token TOKEN      Admin token (prefer OCTOS_ADMIN_TOKEN, generated if absent)
   --uninstall              Remove octos and frpc services and binaries
   --doctor                 Diagnose installation and service health
 
@@ -123,7 +123,7 @@ normalize_path() {
         "~")
             printf '%s\n' "$HOME"
             ;;
-        "~/"*)
+        \~/*)
             printf '%s/%s\n' "$HOME" "${path#"~/"}"
             ;;
         /*)
@@ -138,77 +138,10 @@ normalize_path() {
 PREFIX="$(normalize_path "$PREFIX")"
 DATA_DIR="$(normalize_path "$DATA_DIR")"
 
-# ── Config home resolver (bash mirror of resolve_config_context in Rust) ──
-# Keep this EXACTLY consistent with crates/octos-cli/src/config_context.rs.
-#
-#   config_home = $OCTOS_CONFIG_DIR                       (if set, non-empty)
-#               | $DATA_DIR                               (if explicit: an
-#                                                          OCTOS_HOME override
-#                                                          != $HOME/.octos)
-#               | XDG default                             (otherwise)
-#
-# XDG default (mirror of config_context::xdg_config_home in Rust):
-#   macOS + Linux → ${XDG_CONFIG_HOME:-$HOME/.config}/octos
-#       octos is a CLI, so it uses true XDG ~/.config on macOS too (not Apple's
-#       ~/Library/Application Support) — the prevailing CLI convention and
-#       consistent with Linux.
-#       NOTE: a RELATIVE $XDG_CONFIG_HOME is ignored (XDG spec only honours
-#       absolute values) — fall back to $HOME/.config in that case.
-#   (Windows uses %APPDATA%\octos in Rust; this installer is unix-only.)
-#
-# Empty-string env vars are treated as unset (matching env_nonempty in Rust).
-xdg_config_home() {
-    # Honour XDG_CONFIG_HOME only when it is an ABSOLUTE path; else ~/.config.
-    if [ -n "${XDG_CONFIG_HOME:-}" ] && [ "${XDG_CONFIG_HOME#/}" != "$XDG_CONFIG_HOME" ]; then
-        printf '%s/octos\n' "$XDG_CONFIG_HOME"
-    else
-        printf '%s/octos\n' "$HOME/.config"
-    fi
-}
-
-# Resolve symlinks/. /.. best-effort so the OCTOS_HOME-vs-default comparison
-# matches Rust's canonicalize() (which resolves symlinks when the path exists).
-# Prefer python3's os.path.realpath (consistent across macOS/Linux, handles
-# non-existent paths), then GNU `realpath -m`, then BSD `realpath`, finally the
-# lexical path stripped of any trailing slash.
-canonicalize_path() {
-    local p="$1"
-    if command -v python3 >/dev/null 2>&1; then
-        OCTOS_CANON_IN="$p" python3 -c 'import os; print(os.path.realpath(os.environ["OCTOS_CANON_IN"]))' 2>/dev/null && return 0
-    fi
-    if command -v realpath >/dev/null 2>&1; then
-        # GNU realpath supports -m (no existence requirement); BSD does not.
-        realpath -m "$p" 2>/dev/null && return 0
-        realpath "$p" 2>/dev/null && return 0
-    fi
-    # Lexical fallback: drop a trailing slash so "X/" == "X".
-    case "$p" in
-        */) printf '%s\n' "${p%/}" ;;
-        *)  printf '%s\n' "$p" ;;
-    esac
-}
-
-compute_config_home() {
-    if [ -n "${OCTOS_CONFIG_DIR:-}" ]; then
-        normalize_path "$OCTOS_CONFIG_DIR"
-        return 0
-    fi
-    # Explicit when DATA_DIR (from OCTOS_HOME) is a non-default override.
-    # Compare CANONICALIZED paths so symlinked / trailing-slash variants of
-    # ~/.octos still resolve to the default (mirrors normalize_for_compare).
-    if [ "$(canonicalize_path "$DATA_DIR")" != "$(canonicalize_path "$HOME/.octos")" ]; then
-        printf '%s\n' "$DATA_DIR"
-        return 0
-    fi
-    xdg_config_home
-}
-
-CONFIG_HOME="$(compute_config_home)"
-
 validate() {
     local name="$1" value="$2" pattern="$3"
-    if ! printf '%s' "$value" | grep -qE "^${pattern}\$"; then
-        echo "ERROR: invalid $name: '$value'"
+    if [[ ! $value =~ ^${pattern}$ ]]; then
+        echo "ERROR: invalid $name"
         echo "       Must match: $pattern"
         exit 1
     fi
@@ -235,11 +168,6 @@ validate_inputs() {
     [ -n "$VERSION" ] && [ "$VERSION" != "latest" ] && validate "version" "$VERSION" '[a-zA-Z0-9._-]+'
     [ -n "$PREFIX" ]        && validate "prefix"      "$PREFIX"      '/[a-zA-Z0-9/._~-]*'
     [ -n "$DATA_DIR" ]      && validate "data-dir"    "$DATA_DIR"    '/[a-zA-Z0-9/._~-]*'
-    # CONFIG_HOME may legitimately contain a space (macOS XDG default is
-    # ".../Library/Application Support/octos"). It is only ever used with the
-    # shell tools below (quoted), never interpolated into TOML/plist/systemd
-    # units, so the space-tolerant pattern is safe here.
-    [ -n "${CONFIG_HOME:-}" ] && validate "config-home" "$CONFIG_HOME" '/[a-zA-Z0-9 /._~-]*'
     return 0
 }
 
@@ -247,55 +175,6 @@ validate_inputs
 
 OS="$(uname -s)"
 ARCH="$(uname -m)"
-
-xml_escape() {
-    printf '%s' "$1" | sed \
-        -e 's/&/\&amp;/g' \
-        -e 's/</\&lt;/g' \
-        -e 's/>/\&gt;/g' \
-        -e 's/"/\&quot;/g' \
-        -e "s/'/\&apos;/g"
-}
-
-launchd_env_var_xml() {
-    local key="$1" value="$2"
-    [ -n "$value" ] || return 0
-    printf '        <key>%s</key>\n        <string>%s</string>\n' "$key" "$(xml_escape "$value")"
-}
-
-systemd_env_var_line() {
-    local key="$1" value="$2"
-    [ -n "$value" ] || return 0
-    value="${value//\\/\\\\}"
-    value="${value//\"/\\\"}"
-    printf 'Environment="%s=%s"\n' "$key" "$value"
-}
-
-# Write the SMTP password into `{DATA_DIR}/smtp_secret.json` (mode 0600) so
-# the running `octos serve` can read it without it living in the plist or
-# systemd unit as a plaintext env var. No-op when SMTP_PASSWORD is empty.
-write_smtp_secret_file() {
-    local password="${1:-${SMTP_PASSWORD:-}}"
-    [ -n "$password" ] || return 0
-    [ -d "$DATA_DIR" ] || mkdir -p "$DATA_DIR"
-    local target="$DATA_DIR/smtp_secret.json"
-    # Prefer python3 for JSON-safe escaping; fall back to a conservative
-    # sed-based escape if python3 isn't on PATH.
-    if command -v python3 >/dev/null 2>&1; then
-        SMTP_PASSWORD_TO_WRITE="$password" python3 -c '
-import json, os, sys
-p = os.environ["SMTP_PASSWORD_TO_WRITE"]
-sys.stdout.write(json.dumps({"password": p}, indent=2))
-' > "$target"
-        unset SMTP_PASSWORD_TO_WRITE
-    else
-        local escaped
-        escaped=$(printf '%s' "$password" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g')
-        printf '{\n  "password": "%s"\n}\n' "$escaped" > "$target"
-    fi
-    chmod 600 "$target"
-    ok "wrote SMTP password to $target"
-}
 
 # Write the serve bearer token(s) into `{DATA_DIR}/serve.env` (mode 0600) so
 # the systemd unit can load them via `EnvironmentFile=` without the secrets
@@ -306,20 +185,12 @@ write_serve_env_file() {
     local target="$DATA_DIR/serve.env"
     local token="${AUTH_TOKEN//\\/\\\\}"
     token="${token//\"/\\\"}"
-    local frps=""
-    if [ -n "$FRPS_TOKEN" ]; then
-        frps="${FRPS_TOKEN//\\/\\\\}"
-        frps="${frps//\"/\\\"}"
-    fi
     # umask 077 inside the subshell so the file is created 0600 (a
     # redirect applied to the subshell itself would use the outer umask);
     # the chmod below stays as belt-and-braces.
     (
         umask 077
-        printf 'OCTOS_AUTH_TOKEN="%s"\n' "$token" > "$target"
-        if [ -n "$FRPS_TOKEN" ]; then
-            printf 'FRPS_TOKEN="%s"\n' "$frps" >> "$target"
-        fi
+        printf 'OCTOS_ADMIN_TOKEN="%s"\n' "$token" > "$target"
     )
     chmod 600 "$target"
     ok "wrote serve secrets to $target (mode 0600)"
@@ -630,11 +501,6 @@ UNIT_EOF
 # Write and load the octos serve system service (plist on Darwin, systemd on Linux).
 # Uses globals: OCTOS_BIN, AUTH_TOKEN, DATA_DIR, PREFIX, HOME
 write_octos_service() {
-    # Persist the SMTP password in `$DATA_DIR/smtp_secret.json` (0600) before
-    # loading the service so the fresh process can read it. The password is
-    # intentionally not written into the plist / systemd unit env block.
-    write_smtp_secret_file "${SMTP_PASSWORD:-}"
-
     case "$OS" in
         Darwin)
             # Clean up legacy LaunchAgents (old names that conflict with port 8080)
@@ -670,7 +536,7 @@ write_octos_service() {
         <string>--host</string>
         <string>0.0.0.0</string>
     </array>
-    <!-- #2371: the token travels via OCTOS_AUTH_TOKEN below, never argv —
+    <!-- #2371: the token travels via OCTOS_ADMIN_TOKEN below, never argv —
          ProgramArguments are readable by any local process via ps. #2388:
          the plist holds secrets, so it is installed 0600 root:wheel —
          launchd reads it as root, no other local user can. -->
@@ -691,7 +557,7 @@ write_octos_service() {
     <key>StandardOutPath</key>
     <string>/dev/null</string>
     <key>StandardErrorPath</key>
-    <string>/dev/null</string>
+    <string>$DATA_DIR/serve.log</string>
     <key>EnvironmentVariables</key>
     <dict>
         <key>PATH</key>
@@ -700,17 +566,8 @@ write_octos_service() {
         <string>$HOME</string>
         <key>OCTOS_DATA_DIR</key>
         <string>$DATA_DIR</string>
-        <key>OCTOS_HOME</key>
-        <string>$DATA_DIR</string>
-    <key>OCTOS_AUTH_TOKEN</key>
-    <string>$AUTH_TOKEN</string>
-$(launchd_env_var_xml "XDG_CONFIG_HOME" "${XDG_CONFIG_HOME:-}")
-$(launchd_env_var_xml "OCTOS_CONFIG_DIR" "${OCTOS_CONFIG_DIR:+$CONFIG_HOME}")
-$(launchd_env_var_xml "FRPS_TOKEN" "${FRPS_TOKEN:-}")
-$(launchd_env_var_xml "SMTP_HOST" "${SMTP_HOST:-}")
-$(launchd_env_var_xml "SMTP_PORT" "${SMTP_PORT:-}")
-$(launchd_env_var_xml "SMTP_USERNAME" "${SMTP_USERNAME:-}")
-$(launchd_env_var_xml "SMTP_FROM" "${SMTP_FROM:-}")
+        <key>OCTOS_ADMIN_TOKEN</key>
+        <string>$AUTH_TOKEN</string>
     </dict>
     <key>WorkingDirectory</key>
     <string>$HOME</string>
@@ -736,7 +593,7 @@ EOF
             tmp=$(mktemp /tmp/octos-serve.service.XXXXXX)
             cat > "$tmp" << EOF
 [Unit]
-Description=octos serve (dashboard + gateway)
+Description=Octos 3.0 server
 After=network-online.target
 Wants=network-online.target
 
@@ -753,14 +610,7 @@ RestartSec=5
 EnvironmentFile=$DATA_DIR/serve.env
 Environment=HOME=$HOME
 Environment=OCTOS_DATA_DIR=$DATA_DIR
-Environment=OCTOS_HOME=$DATA_DIR
 Environment=PATH=$PREFIX:/usr/local/bin:/usr/bin:/bin
-$(systemd_env_var_line "XDG_CONFIG_HOME" "${XDG_CONFIG_HOME:-}")
-$(systemd_env_var_line "OCTOS_CONFIG_DIR" "${OCTOS_CONFIG_DIR:+$CONFIG_HOME}")
-$(systemd_env_var_line "SMTP_HOST" "${SMTP_HOST:-}")
-$(systemd_env_var_line "SMTP_PORT" "${SMTP_PORT:-}")
-$(systemd_env_var_line "SMTP_USERNAME" "${SMTP_USERNAME:-}")
-$(systemd_env_var_line "SMTP_FROM" "${SMTP_FROM:-}")
 WorkingDirectory=$HOME
 
 [Install]
@@ -778,7 +628,7 @@ EOF
 
         *)
             warn "octos serve service setup not supported on $OS"
-            hint "Run manually: OCTOS_AUTH_TOKEN=$AUTH_TOKEN $OCTOS_BIN serve --port $PORT --host 0.0.0.0"
+            hint "Run manually: set OCTOS_ADMIN_TOKEN, then run $OCTOS_BIN serve --port $PORT --host 0.0.0.0"
             ;;
     esac
 }
@@ -949,25 +799,15 @@ if [ "$RUN_DOCTOR" = true ]; then
         ok "found: $DATA_DIR"
     else
         err "$DATA_DIR does not exist"
-        hint "Run: octos init --defaults"
+        hint "Run: octos --data-dir $DATA_DIR init"
     fi
 
-    # ── Config ────────────────────────────────────────────────────────
-    # Report the ACTUAL resolved config_home (XDG by default), with the legacy
-    # ~/.octos/config.json honoured as a back-compat fallback for default
-    # installs (matches the Rust resolver precedence).
-    section "Config"
-
-    _DOCTOR_LEGACY_CONFIG="$HOME/.octos/config.json"
-    if [ -f "$CONFIG_HOME/config.json" ]; then
-        ok "config.json: $CONFIG_HOME/config.json"
-    elif [ "$CONFIG_HOME" = "$(xdg_config_home)" ] && [ -z "${OCTOS_CONFIG_DIR:-}" ] \
-         && [ -f "$_DOCTOR_LEGACY_CONFIG" ]; then
-        ok "config.json (legacy): $_DOCTOR_LEGACY_CONFIG"
-        hint "Run 'octos init' to migrate it to $CONFIG_HOME"
+    section "Octos 3.0 store"
+    if [ -f "$DATA_DIR/octos.db" ]; then
+        ok "octos.db: $DATA_DIR/octos.db"
     else
-        warn "config.json missing (expected at $CONFIG_HOME/config.json)"
-        hint "Run: octos init"
+        warn "octos.db missing"
+        hint "Run: octos --data-dir $DATA_DIR init"
     fi
 
     # ── octos serve process ──────────────────────────────────────────
@@ -1023,7 +863,7 @@ if [ "$RUN_DOCTOR" = true ]; then
     fi
 
     if [ -n "$PORT_CMD" ]; then
-        if echo "$PORT_CMD" | grep -qi octos; then
+        if grep -qi octos <<< "$PORT_CMD"; then
             ok "port $PORT held by octos (PID: $PORT_PID)"
         else
             err "port $PORT held by $PORT_CMD (PID: $PORT_PID) — not octos"
@@ -1042,29 +882,25 @@ if [ "$RUN_DOCTOR" = true ]; then
         fi
     fi
 
-    # ── Admin portal ─────────────────────────────────────────────────
-    section "Admin portal"
+    # ── Server health ─────────────────────────────────────────────────
+    section "Server health"
 
-    HTTP_CODE=$(curl -sf -o /dev/null -w "%{http_code}" --max-time 3 "http://localhost:${PORT}/admin/" 2>/dev/null || echo "000")
+    HTTP_CODE=$(curl -s -o /dev/null -w "%{http_code}" --max-time 3 "http://localhost:${PORT}/healthz" 2>/dev/null || true)
     case "$HTTP_CODE" in
         200)
-            ok "http://localhost:${PORT}/admin/ responds 200"
+            ok "http://localhost:${PORT}/healthz responds 200"
             ;;
-        000)
+        000|"")
             err "connection failed (server not reachable on localhost:${PORT})"
             hint "Check 'octos serve' and 'Port ${PORT}' sections above"
             ;;
-        401|403)
-            warn "responds $HTTP_CODE (auth required)"
-            hint "Pass auth token: curl -H 'Authorization: Bearer <token>' http://localhost:${PORT}/admin/"
-            ;;
         404)
-            err "responds 404 (admin route not found)"
-            hint "Binary may be built without 'api' feature. Rebuild with: cargo build --features api"
+            err "missing /healthz on port $PORT"
+            hint "Check the port and the installed Octos version"
             ;;
         *)
             warn "responds HTTP $HTTP_CODE"
-            hint "Check logs: tail -20 $DATA_DIR/logs/serve.$(date +%F).log"
+            hint "Check the service logs with journalctl -u octos-serve or $DATA_DIR/serve.log"
             ;;
     esac
 
@@ -1181,19 +1017,19 @@ if [ "$RUN_DOCTOR" = true ]; then
         # ── Remote access ────────────────────────────────────────────
         section "Remote access"
 
-        ADMIN_OK=false
-        [ "$HTTP_CODE" = "200" ] && ADMIN_OK=true
+        HEALTH_OK=false
+        [ "$HTTP_CODE" = "200" ] && HEALTH_OK=true
 
         FRPC_OK=false
         [ -n "$FRPC_PID" ] && FRPC_OK=true
 
-        if [ "$ADMIN_OK" = true ] && [ "$FRPC_OK" = true ]; then
-            ok "admin portal works locally and frpc tunnel is running"
+        if [ "$HEALTH_OK" = true ] && [ "$FRPC_OK" = true ]; then
+            ok "server works locally and frpc tunnel is running"
             if [ -n "$TENANT" ]; then
                 echo "    Remote URL: https://$TENANT"
             fi
-        elif [ "$ADMIN_OK" = true ] && [ "$FRPC_OK" = false ]; then
-            err "admin portal works locally but frpc is NOT running — remote access is down"
+        elif [ "$HEALTH_OK" = true ] && [ "$FRPC_OK" = false ]; then
+            err "server works locally but frpc is NOT running — remote access is down"
             if [ ! -f /usr/local/bin/frpc ]; then
                 hint "frpc binary missing — reinstall the tunnel:"
                 hint "  Re-run install.sh with --tunnel --tenant-name <name> --frps-token <token>"
@@ -1204,8 +1040,8 @@ if [ "$RUN_DOCTOR" = true ]; then
                 hint "frpc is installed and configured but the process is not running"
                 hint "  Start: $(svc_hint start frpc)"
             fi
-        elif [ "$ADMIN_OK" = false ]; then
-            err "admin portal is not responding locally — fix octos serve first (see above)"
+        elif [ "$HEALTH_OK" = false ]; then
+            err "server is not responding locally — fix octos serve first (see above)"
             hint "Remote access depends on the local server working first"
         fi
     fi
@@ -1402,7 +1238,7 @@ if [ -f "$PREFIX/octos" ] && [ "$ENABLE_TUNNEL" = true ]; then
         [ -z "$TENANT_NAME" ] && err "Tenant name is required"
     fi
     if [ -z "$FRPS_TOKEN" ]; then
-        echo "    Enter the per-tenant tunnel token (from 'octos admin create-tenant'):"
+        echo "    Enter the per-tenant tunnel token (from your tunnel provider):"
         printf "    > "
         read -r FRPS_TOKEN < /dev/tty
         [ -z "$FRPS_TOKEN" ] && err "per-tenant tunnel token is required"
@@ -1421,7 +1257,6 @@ if [ -f "$PREFIX/octos" ] && [ "$ENABLE_TUNNEL" = true ]; then
     echo "    Tunnel configuration:"
     echo "      Tenant:       ${TENANT_NAME}.${TUNNEL_DOMAIN}"
     echo "      frps server:  ${FRPS_SERVER}:7000"
-    echo "      tunnel token: ${FRPS_TOKEN:0:8}..."
     echo "      SSH port:     ${SSH_PORT}"
 
     # Install frpc if missing
@@ -1482,11 +1317,7 @@ esac
 case "$TRIPLE" in
     aarch64-apple-darwin|x86_64-unknown-linux-gnu|aarch64-unknown-linux-gnu) ;; # published in release workflow
     x86_64-apple-darwin)
-        err "macOS x86_64 does not have pre-built binaries yet."
-        hint "Build from source with the canonical feature set:"
-        hint "  cargo install --path crates/octos-cli \\"
-        hint "      --features \"api,telegram,discord,feishu,wecom,wecom-bot,audio_mp3\""
-        hint "(\`api\` is required for \`octos serve\`.)"
+        err "macOS x86_64 requires a source build: cargo install --locked --path crates/octos-cli"
         ;;
 esac
 
@@ -1506,7 +1337,7 @@ elif [ "$INSTALL_DEPS" = true ]; then
     install_pkg git && ok "git installed" || true
 else
     warn "git not found"
-    echo "    Enables: skill installation (octos skills install)"
+    echo "    Enables: skill installation (octos skill install)"
     echo "    Install:"
     echo "      $(pkg_hint git)"
 fi
@@ -1638,6 +1469,10 @@ fi
 verify_bundle_checksum
 
 tar -xzf "${INSTALL_TMP}/${TARBALL}" -C "$INSTALL_TMP"
+case "$("$INSTALL_TMP/octos" --version)" in
+    "octos 3."*) ;;
+    *) err "This installer needs an Octos 3.x bundle. Use the installer from the matching release for 2.x." ;;
+esac
 
 mkdir -p "$PREFIX"
 for bin in "$INSTALL_TMP"/*; do
@@ -1650,6 +1485,12 @@ for bin in "$INSTALL_TMP"/*; do
     chmod +x "$PREFIX/$(basename "$bin")"
 done
 ok "binaries installed to $PREFIX"
+
+if [ -d "$INSTALL_TMP/bundled-skills" ]; then
+    rm -rf "$PREFIX/bundled-skills"
+    cp -R "$INSTALL_TMP/bundled-skills" "$PREFIX/bundled-skills"
+    ok "bundled skills installed to $PREFIX/bundled-skills"
+fi
 
 # Save install and doctor scripts for later use.
 # Try copying the running script first; fall back to downloading from the release.
@@ -1676,6 +1517,7 @@ fi
 # Clear quarantine and sign on macOS
 if [ "$OS" = "Darwin" ]; then
     for bin in "$PREFIX"/*; do
+        [ -f "$bin" ] || continue
         xattr -d com.apple.quarantine "$bin" 2>/dev/null || true
         codesign -s - "$bin" 2>/dev/null || true
     done
@@ -1683,7 +1525,7 @@ if [ "$OS" = "Darwin" ]; then
 fi
 
 # Add to PATH if needed
-if ! echo "$PATH" | grep -q "$PREFIX"; then
+if [[ ":$PATH:" != *":$PREFIX:"* ]]; then
     warn "$PREFIX is not in your PATH"
     echo "    Add this to your shell profile:"
     echo "      export PATH=\"$PREFIX:\$PATH\""
@@ -1694,105 +1536,20 @@ section "Initializing octos"
 
 # Temporarily add PREFIX to PATH for subsequent commands
 export PATH="$PREFIX:$PATH"
-export OCTOS_HOME="$DATA_DIR"
-
-if [ ! -d "$DATA_DIR" ]; then
-    # octos init always writes to $cwd/.octos/, which won't match a custom
-    # DATA_DIR.  When DATA_DIR is the default ~/.octos we can let init create
-    # it; otherwise we set up the directory structure directly.
-    if [ "$DATA_DIR" = "$HOME/.octos" ]; then
-        "$PREFIX/octos" init --cwd "$HOME" --defaults 2>/dev/null || "$PREFIX/octos" init --cwd "$HOME" 2>/dev/null || true
-        ok "workspace initialized via octos init"
-    else
-        mkdir -p "$DATA_DIR"
-        ok "created custom data directory: $DATA_DIR"
-    fi
+export OCTOS_DATA_DIR="$DATA_DIR"
+if [ ! -f "$DATA_DIR/octos.db" ]; then
+    (cd "$HOME" && "$PREFIX/octos" --data-dir "$DATA_DIR" init)
+    ok "initialized the Octos 3.0 store"
 else
-    ok "$DATA_DIR already exists (skipping init)"
+    ok "preserving existing store at $DATA_DIR/octos.db"
 fi
-
-# Ensure required subdirectories, config, and bootstrap files exist.
-# These match what `octos init --defaults` creates (see init.rs).
-#
-# Runtime STATE (profiles/sessions/skills/...) lives under $DATA_DIR. The
-# starter config.json is written to $CONFIG_HOME — the bash mirror of the Rust
-# resolver (XDG for a default install; the state dir for an explicit
-# OCTOS_HOME; OCTOS_CONFIG_DIR when set).
-mkdir -p "$DATA_DIR"/{profiles,memory,sessions,skills,logs,research,history}
-
-# Legacy config for the default case: never shadow an existing legacy config.
-_LEGACY_CONFIG="$HOME/.octos/config.json"
-_CONFIG_FILE="$CONFIG_HOME/config.json"
-
-# Decide whether to write the starter config:
-#   - skip if $CONFIG_HOME/config.json already exists, and
-#   - for the DEFAULT install (CONFIG_HOME == XDG default, i.e. not an explicit
-#     override), also skip if the legacy ~/.octos/config.json exists so the
-#     resolver's back-compat path keeps loading it (no shadowing).
-_WRITE_CONFIG=true
-if [ -f "$_CONFIG_FILE" ]; then
-    _WRITE_CONFIG=false
-elif [ "$CONFIG_HOME" = "$(xdg_config_home)" ] && [ -z "${OCTOS_CONFIG_DIR:-}" ] \
-     && [ -f "$_LEGACY_CONFIG" ]; then
-    # Default install with an existing legacy config — do not shadow it.
-    _WRITE_CONFIG=false
-    ok "existing legacy config kept: $_LEGACY_CONFIG (not shadowed)"
+if [ -f "$DATA_DIR/config.json" ] || [ -d "$DATA_DIR/profiles" ] || [ -d "$DATA_DIR/users" ] || compgen -G "$DATA_DIR/sessions/*.jsonl" >/dev/null; then
+    hint "Preview the 2.x import with: $PREFIX/octos --data-dir $DATA_DIR migrate --dry-run"
 fi
-
-if [ "$_WRITE_CONFIG" = true ]; then
-    # Auto-detect provider from available API keys
-    if [ -n "${OPENAI_API_KEY:-}" ]; then
-        _PROV="openai"; _MODEL="gpt-4.1-mini"; _ENV="OPENAI_API_KEY"
-    elif [ -n "${ANTHROPIC_API_KEY:-}" ]; then
-        _PROV="anthropic"; _MODEL="claude-sonnet-4-20250514"; _ENV="ANTHROPIC_API_KEY"
-    elif [ -n "${GEMINI_API_KEY:-}" ]; then
-        _PROV="gemini"; _MODEL="gemini-2.5-flash"; _ENV="GEMINI_API_KEY"
-    elif [ -n "${DEEPSEEK_API_KEY:-}" ]; then
-        _PROV="deepseek"; _MODEL="deepseek-chat"; _ENV="DEEPSEEK_API_KEY"
-    elif [ -n "${KIMI_API_KEY:-}" ]; then
-        _PROV="moonshot"; _MODEL="kimi-k2.5"; _ENV="KIMI_API_KEY"
-    elif [ -n "${DASHSCOPE_API_KEY:-}" ]; then
-        _PROV="dashscope"; _MODEL="qwen3.5-plus"; _ENV="DASHSCOPE_API_KEY"
-    else
-        # No key detected — use openai as default, user must configure
-        _PROV="openai"; _MODEL="gpt-4.1-mini"; _ENV="OPENAI_API_KEY"
-    fi
-    _MODE="local"
-    _EXTRA_CONFIG=""
-    if [ -n "$TENANT_NAME" ] || [ "$ENABLE_TUNNEL" = true ]; then
-        _MODE="tenant"
-    fi
-    if [ "$ENABLE_TUNNEL" = true ]; then
-        _EXTRA_CONFIG=$(cat <<INITEOF
-,
-  "tunnel_domain": "$TUNNEL_DOMAIN",
-  "frps_server": "$FRPS_SERVER"
-INITEOF
-)
-    fi
-    mkdir -p "$CONFIG_HOME"
-    cat > "$_CONFIG_FILE" << INITEOF
-{
-  "provider": "$_PROV",
-  "model": "$_MODEL",
-  "api_key_env": "$_ENV",
-  "mode": "$_MODE"$_EXTRA_CONFIG
-}
-INITEOF
-    chmod 600 "$_CONFIG_FILE"
-    ok "auto-detected provider: $_PROV ($_ENV)"
-    ok "wrote config: $_CONFIG_FILE"
+mkdir -p "$DATA_DIR/logs"
+if [ ! -f "$DATA_DIR/.gitignore" ]; then
+    printf '%s\n' 'octos.db*' 'master.key' 'backup-v2-*' 'serve.env' 'serve.log' 'uploads/' 'sessions/' > "$DATA_DIR/.gitignore"
 fi
-[ ! -f "$DATA_DIR/.gitignore" ] && cat > "$DATA_DIR/.gitignore" << 'INITEOF'
-# Ignore task state and database files
-tasks/
-sessions/
-*.redb
-INITEOF
-[ ! -f "$DATA_DIR/AGENTS.md" ] && printf '# Agent Instructions\n\nCustomize agent behavior and guidelines here.\n' > "$DATA_DIR/AGENTS.md"
-[ ! -f "$DATA_DIR/SOUL.md" ]   && printf '# Soul — Who You Are\n\n## Core Principles\n\n- Help, don'\''t perform. Skip filler phrases — just do the thing.\n- Be resourceful. Come back with answers, not questions.\n- Have a voice. You can disagree and suggest alternatives.\n- Match the medium. Telegram gets concise replies. CLI gets detail.\n\n## Trust & Safety\n\n- Private things stay private.\n- External actions need care. Internal actions are yours.\n- Never send half-finished replies to messaging channels.\n' > "$DATA_DIR/SOUL.md"
-[ ! -f "$DATA_DIR/USER.md" ]   && printf '# User Info\n\nAdd your information and preferences here.\n' > "$DATA_DIR/USER.md"
-ok "data directory: $DATA_DIR"
 
 # ── Generate auth token ──────────────────────────────────────────────
 if [ -z "$AUTH_TOKEN" ]; then
@@ -1809,7 +1566,7 @@ write_octos_service
 section "Verifying octos serve"
 RETRIES=10
 while [ $RETRIES -gt 0 ]; do
-    if curl -sf --max-time 2 "http://localhost:${PORT}/admin/" > /dev/null 2>&1; then
+    if curl -sf --max-time 2 "http://localhost:${PORT}/healthz" > /dev/null 2>&1; then
         ok "octos serve is running on http://localhost:${PORT}"
         break
     fi
@@ -1818,7 +1575,7 @@ while [ $RETRIES -gt 0 ]; do
 done
 if [ $RETRIES -eq 0 ]; then
     warn "octos serve did not respond within 10 seconds"
-    echo "    Check logs: tail -f $DATA_DIR/logs/serve.\$(date +%F).log"
+    hint "Check the service logs with journalctl -u octos-serve or $DATA_DIR/serve.log"
 fi
 
 # ── Firewall (Caddy only) ─────────────────────────────────────────────
@@ -1918,8 +1675,6 @@ if [ "$ENABLE_TUNNEL" = true ]; then
     echo "      frps server:  ${FRPS_SERVER}:7000"
     if [ "$TOKEN_PLACEHOLDER" = true ]; then
         echo "      tunnel token: CHANGE_ME (placeholder)"
-    else
-        echo "      tunnel token: ${FRPS_TOKEN:0:8}..."
     fi
     echo "      SSH port:     ${SSH_PORT}"
     echo "      Local port:   ${PORT}"
@@ -1961,8 +1716,8 @@ if [ "$ENABLE_TUNNEL" = true ]; then
     fi
 
     # `/api/status` was retired in M12 Phase D-5 (ADR PR #910). Use the
-    # public `/health` endpoint as a daemon liveness probe instead.
-    if curl -sf --max-time 3 "http://localhost:${PORT}/health" > /dev/null 2>&1; then
+    # public `/healthz` endpoint as a daemon liveness probe instead.
+    if curl -sf --max-time 3 "http://localhost:${PORT}/healthz" > /dev/null 2>&1; then
         ok "octos serve is running on port ${PORT}"
     else
         warn "octos serve is not responding on port ${PORT} (tunnel will retry once it starts)"
@@ -2033,9 +1788,6 @@ ${CADDY_DOMAIN} {
     handle /api/* {
         reverse_proxy ${CADDY_UPSTREAM}
     }
-    handle /admin* {
-        reverse_proxy ${CADDY_UPSTREAM}
-    }
     handle /auth/* {
         reverse_proxy ${CADDY_UPSTREAM}
     }
@@ -2062,13 +1814,9 @@ https:// {
 
     handle @sub {
         @api path /api/*
-        @admin path /admin*
         @auth path /auth/*
 
         handle @api {
-            reverse_proxy ${CADDY_UPSTREAM}
-        }
-        handle @admin {
             reverse_proxy ${CADDY_UPSTREAM}
         }
         handle @auth {
@@ -2101,7 +1849,7 @@ CADDYEOF
 
     echo ""
     echo "    Caddy is proxying:"
-    echo "      https://${CADDY_DOMAIN}          → octos dashboard"
+    echo "      https://${CADDY_DOMAIN}          → Octos server"
     echo "      https://*.${CADDY_DOMAIN}        → profile subdomains (on-demand TLS)"
     echo ""
     echo "    Prerequisites:"
@@ -2115,19 +1863,23 @@ section "Installation complete!"
 echo ""
 echo "    Binary:     $PREFIX/octos"
 echo "    Data dir:   $DATA_DIR"
-echo "    Config:     $CONFIG_HOME/config.json"
-echo "    Auth token: $AUTH_TOKEN"
-echo "    Logs:       tail -f $DATA_DIR/logs/serve.\$(date +%F).log"
+echo "    Store:      $DATA_DIR/octos.db"
+if [ "$OS" = "Darwin" ]; then
+    echo "    Admin token: OCTOS_ADMIN_TOKEN in /Library/LaunchDaemons/io.octos.serve.plist (root only)"
+else
+    echo "    Admin token: OCTOS_ADMIN_TOKEN in $DATA_DIR/serve.env (owner only)"
+fi
 echo ""
 echo "  Next steps:"
-echo "    1. Setup LLM models:  octos init"
-echo "    2. Install skills:    octos skills install --all"
+echo "    1. Configure a model: octos init --provider openai --model gpt-5"
+echo "    2. List extensions:   octos ext list"
 echo "    3. Start chatting:    octos chat"
-echo "    4. Open local dashboard: http://localhost:${PORT}/admin/"
+echo "    4. Server health:     http://localhost:${PORT}/healthz"
+echo "    Web client: https://github.com/octos-org/octoscode-web"
 if [ "$ENABLE_TUNNEL" = true ] && [ -n "$TENANT_NAME" ]; then
     echo ""
     echo "  Public tunnel:"
-    echo "    Dashboard:  https://${TENANT_NAME}.${TUNNEL_DOMAIN}"
+    echo "    Server:     https://${TENANT_NAME}.${TUNNEL_DOMAIN}"
 elif [ -n "$TENANT_NAME" ]; then
     echo ""
     echo "  Reserved public name:"
@@ -2137,7 +1889,7 @@ fi
 if [ -n "$CADDY_DOMAIN" ]; then
     echo ""
     echo "  Caddy (on-demand TLS):"
-    echo "    Dashboard:  https://${CADDY_DOMAIN}"
+    echo "    Server:     https://${CADDY_DOMAIN}"
     echo "    Profiles:   https://{name}.${CADDY_DOMAIN}"
     echo "    Caddyfile:  $DATA_DIR/Caddyfile"
 fi

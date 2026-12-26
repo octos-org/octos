@@ -1,21 +1,45 @@
-# Testing
+# Testing (`next` / Octos 3.0)
 
-CI is described in [CI_POLICY.md](CI_POLICY.md). In short, every PR and the
-merge queue run:
+CI behavior and governance are documented in [`CI_POLICY.md`](CI_POLICY.md).
 
-- `cargo fmt --all -- --check` and a Linux compile of the workspace;
-- the frontend typecheck and builds;
-- the kept Rust tests, listed in the `kept-tests` job of
-  `.github/workflows/ci.yml`.
+## Workspace Checks (Exact CI Parity)
 
-Windows and macOS compile after merge and nightly.
-
-Run the same locally:
+Run the same checks that [`.github/workflows/ci.yml`](../.github/workflows/ci.yml) runs on every `next` PR (Rust **`1.97.1`**):
 
 ```bash
-cargo fmt --all -- --check
-cargo check --workspace --all-targets --locked
+cargo +1.97.1 fmt --all -- --check
+cargo +1.97.1 check --workspace --all-targets --locked
+cargo +1.97.1 clippy --workspace --all-targets --locked
+cargo +1.97.1 test --workspace --locked
 ```
 
-To run one kept test, copy its line from the `Run the kept tests` step, e.g.
-`cargo test -p octos-llm --lib -- --exact adaptive::tests::should_record_success_failure_attempts_with_run_attribution`.
+> **Clippy note**: `.github/workflows/ci.yml` runs `cargo clippy --workspace --all-targets --locked` (without `-D warnings`); running with `-- -D warnings` locally is recommended before opening a PR.
+
+> **Local proxy note**: If your shell exports `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY`, unset them before running `cargo test --workspace` so loopback HTTP/WebSocket tests in `octos-llm` and `octos-server` connect directly to `127.0.0.1`.
+
+## Focused Crate Tests
+
+```bash
+# L0 LLM clients (OpenAI, Responses, Anthropic, Gemini, Vertex AI, OASP, Fallback)
+cargo +1.97.1 test -p octos-llm --locked
+
+# L1 policy-free agent loop
+cargo +1.97.1 test -p octos-kernel --locked
+
+# L2 harness (tools, context compaction, sandbox, MCP, workflow runner)
+cargo +1.97.1 test -p octos-harness --locked
+
+# Storage (SQLite WAL, at-rest secret encryption, goals/cron)
+cargo +1.97.1 test -p octos-store --locked
+
+# Server (OUP v2 WebSocket/stdio, CORS/CSWSH, multi-tenant RBAC, SSRF, goals)
+cargo +1.97.1 test -p octos-server --locked
+
+# CLI (chat, serve, ext, mcp, migrate)
+cargo +1.97.1 test -p octos-cli --locked
+```
+
+## Sandbox Integration Tests
+
+- `crates/octos-cli/tests/sandbox_helper.rs` tests single-binary self-reexec sandboxing (`__octos-sandbox-exec` for Linux Landlock+seccomp and Windows AppContainer) against the compiled `octos` binary.
+- In restricted containers where `bwrap` cannot create user namespaces and `cargo test --lib` runs the `libtest` binary rather than `octos`, unit tests verify fail-closed rejection while the integration tests verify real Landlock+seccomp confinement against the compiled `octos` binary.

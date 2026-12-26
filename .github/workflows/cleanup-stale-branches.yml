@@ -51,6 +51,10 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
+          if [ ! -x scripts/branch-cleanup.sh ]; then
+            echo "::notice::scripts/branch-cleanup.sh is not present on this branch; skipping stale branch cleanup."
+            exit 0
+          fi
           apply=""
           if [ "${{ github.event_name }}" = "schedule" ] \
              || [ "${{ inputs.apply }}" = "true" ]; then

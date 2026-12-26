@@ -1,0 +1,562 @@
+//! External MCP connector manager (stdio + HTTP JSON-RPC probe) and OASP/HTTP SSRF wrappers.
+//!
+//! All core IP/hostname/DNS-pinning SSRF checks live in [`octos_harness::net_guard`]; local
+//! `SKILL.md` discovery and installation live in [`crate::skills`].
+
+use std::collections::{BTreeMap, HashMap};
+use std::net::{IpAddr, SocketAddr};
+use std::sync::Arc;
+use std::time::Duration;
+
+use octos_store::{Store, mask_secret};
+use octos_ui_protocol::{McpConnectorConfig, McpConnectorStatus, McpToolInfo, McpTransport};
+use serde_json::{Value, json};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::process::Command;
+use tokio::sync::RwLock;
+
+pub use octos_harness::net_guard::{
+    allow_private_urls, is_disallowed_ip, read_bounded_response_bytes, validate_http_url_static,
+    validate_url_host_static,
+};
+
+pub use crate::skills::{
+    infer_skill_name, install_skill, install_skill_bundle, list_local_skills, remove_skill,
+    validate_skill_name,
+};
+
+fn is_allowed_oasp_wss_host(domain: &str) -> bool {
+    let Ok(raw) = std::env::var("OCTOS_OASP_ALLOWED_HOSTS") else {
+        return false;
+    };
+    let needle = domain.trim().trim_end_matches('.').to_ascii_lowercase();
+    raw.split(',').any(|entry| {
+        let candidate = entry.trim().trim_end_matches('.').to_ascii_lowercase();
+        !candidate.is_empty() && candidate == needle
+    })
+}
+
+/// Synchronously validate an LLM provider `base_url` against disallowed schemes (including
+/// `unix://` / raw socket paths when `!allow_private`) and private/local literal hosts.
+pub fn validate_llm_base_url_static(
+    provider: &str,
+    raw_url: &str,
+    allow_private: bool,
+) -> Result<(), String> {
+    let trimmed = raw_url.trim();
+    if provider.trim().eq_ignore_ascii_case("oasp") {
+        if allow_private {
+            if trimmed.is_empty() {
+                return Err("OASP base_url must not be empty".into());
+            }
+            return Ok(());
+        }
+        let ws_url = octos_llm::oasp::normalize_ws_url(trimmed).map_err(|_| {
+            "OASP unix sockets and non-HTTP/WS URLs require solo mode or OCTOS_ALLOW_PRIVATE_URLS=1"
+                .to_string()
+        })?;
+        validate_url_host_static(&ws_url, false)?;
+        if ws_url.scheme() == "wss"
+            && let Some(url::Host::Domain(domain)) = ws_url.host()
+            && !is_allowed_oasp_wss_host(domain)
+        {
+            return Err(
+                "OASP wss:// domain endpoints require solo mode, OCTOS_ALLOW_PRIVATE_URLS=1, or OCTOS_OASP_ALLOWED_HOSTS"
+                    .into(),
+            );
+        }
+        return Ok(());
+    }
+    let _ = validate_http_url_static(trimmed, allow_private)?;
+    Ok(())
+}
+
+/// Validate an OASP endpoint at connection time (rejecting `unix://` and private DNS resolutions
+/// when `!allow_private`). Returns the safe URL to dial:
+/// - Plaintext `ws://` domains are resolved once, verified public, and IP-pinned so `oasp-sdk`
+///   cannot perform a second rebinding DNS lookup.
+/// - `wss://` domain endpoints fail closed when `!allow_private` unless explicitly listed in
+///   `OCTOS_OASP_ALLOWED_HOSTS` (because `oasp-sdk` does not yet expose a DNS-pinned TLS dialer).
+pub async fn validate_oasp_endpoint(raw_url: &str, allow_private: bool) -> Result<String, String> {
+    if allow_private {
+        return Ok(raw_url.trim().to_string());
+    }
+    let mut ws_url = octos_llm::oasp::normalize_ws_url(raw_url.trim()).map_err(|_| {
+        "OASP unix sockets and non-HTTP/WS URLs require solo mode or OCTOS_ALLOW_PRIVATE_URLS=1"
+            .to_string()
+    })?;
+    validate_url_host_static(&ws_url, false)?;
+    if let Some(url::Host::Domain(domain)) = ws_url.host().map(|h| h.to_owned()) {
+        if ws_url.scheme() == "wss" && !is_allowed_oasp_wss_host(&domain) {
+            return Err(
+                "OASP wss:// domain endpoints require solo mode, OCTOS_ALLOW_PRIVATE_URLS=1, or OCTOS_OASP_ALLOWED_HOSTS"
+                    .into(),
+            );
+        }
+        let port = ws_url.port_or_known_default().unwrap_or(80);
+        let addrs: Vec<SocketAddr> = tokio::net::lookup_host((domain.as_str(), port))
+            .await
+            .map_err(|e| format!("failed to resolve host `{domain}`: {e}"))?
+            .collect();
+        let ips: Vec<IpAddr> = addrs.iter().map(SocketAddr::ip).collect();
+        octos_harness::net_guard::validate_resolved_ips(&domain, &ips)?;
+        if ws_url.scheme() == "ws" {
+            let pinned_ip = addrs[0].ip();
+            let host_lit = match pinned_ip {
+                IpAddr::V4(v4) => v4.to_string(),
+                IpAddr::V6(v6) => format!("[{v6}]"),
+            };
+            ws_url
+                .set_host(Some(&host_lit))
+                .map_err(|e| format!("failed to pin OASP host `{domain}`: {e}"))?;
+        }
+    }
+    Ok(ws_url.into())
+}
+
+pub(crate) const MAX_PROBE_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
+const MAX_MCP_CACHE_ENTRIES: usize = 256;
+const MAX_MCP_PROBE_TOOLS: usize = 128;
+const MAX_MCP_PROBE_DESC_BYTES: usize = 4096;
+const MAX_MCP_PROBE_SCHEMA_BYTES: usize = 32 * 1024;
+const MAX_STDIO_PROBE_LINE_BYTES: usize = 1024 * 1024;
+
+/// Validate an outbound LLM HTTP(S) URL (including DNS resolution when `!allow_private`) and
+/// return a streaming-capable `reqwest::Client` with redirects disabled and resolved IPs pinned.
+pub async fn build_safe_llm_http_client(
+    raw_url: &str,
+    allow_private: bool,
+) -> Result<reqwest::Client, String> {
+    let (client, _) = octos_harness::net_guard::build_pinned_http_client(
+        raw_url,
+        allow_private,
+        Duration::from_secs(20),
+        Some(Duration::from_secs(300)),
+        None,
+    )
+    .await?;
+    Ok(client)
+}
+
+/// Validate an outbound HTTP(S) URL (including DNS resolution when `!allow_private`) and return a
+/// `reqwest::Client` with redirects disabled and resolved addresses pinned.
+pub async fn build_safe_http_client(
+    raw_url: &str,
+    allow_private: bool,
+    timeout: Duration,
+) -> Result<reqwest::Client, String> {
+    let (client, _) = octos_harness::net_guard::build_pinned_http_client(
+        raw_url,
+        allow_private,
+        timeout,
+        None,
+        Some(timeout),
+    )
+    .await?;
+    Ok(client)
+}
+
+fn is_sensitive_header_name(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "authorization" | "proxy-authorization" | "cookie" | "set-cookie" | "x-api-key" | "api-key"
+    ) || lower.contains("token")
+        || lower.contains("secret")
+        || lower.contains("key")
+        || lower.contains("auth")
+        || lower.contains("password")
+        || lower.contains("credential")
+        || lower.contains("bearer")
+}
+
+/// Mask `env` values and sensitive HTTP `headers` before returning an MCP connector to clients.
+pub fn redact_connector_secrets(connector: &McpConnectorConfig) -> McpConnectorConfig {
+    let transport = match &connector.transport {
+        McpTransport::Stdio { command, args, env } => {
+            let masked_env: BTreeMap<String, String> = env
+                .iter()
+                .map(|(k, v)| (k.clone(), mask_secret(v)))
+                .collect();
+            McpTransport::Stdio {
+                command: command.clone(),
+                args: args.clone(),
+                env: masked_env,
+            }
+        }
+        McpTransport::Http { url, headers } => {
+            let masked_headers: BTreeMap<String, String> = headers
+                .iter()
+                .map(|(k, v)| {
+                    if is_sensitive_header_name(k) {
+                        (k.clone(), mask_secret(v))
+                    } else {
+                        (k.clone(), v.clone())
+                    }
+                })
+                .collect();
+            McpTransport::Http {
+                url: url.clone(),
+                headers: masked_headers,
+            }
+        }
+    };
+    McpConnectorConfig {
+        id: connector.id.clone(),
+        profile_id: connector.profile_id.clone(),
+        name: connector.name.clone(),
+        transport,
+        enabled: connector.enabled,
+        created_at: connector.created_at,
+        updated_at: connector.updated_at,
+    }
+}
+
+#[derive(Debug, Clone)]
+struct CachedMcpState {
+    state: String,
+    tools: Vec<McpToolInfo>,
+    error: Option<String>,
+}
+
+/// Tracks live connection status and discovered tools for configured external MCP servers.
+pub struct McpManager {
+    cache: RwLock<HashMap<String, CachedMcpState>>,
+}
+
+impl Default for McpManager {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl McpManager {
+    pub fn new() -> Self {
+        Self {
+            cache: RwLock::new(HashMap::new()),
+        }
+    }
+
+    pub async fn status_list(
+        &self,
+        store: &Store,
+        profile_id: &str,
+        allow_private_urls: bool,
+        allow_stdio: bool,
+    ) -> eyre::Result<Vec<McpConnectorStatus>> {
+        let connectors = store.list_mcp_connectors(profile_id)?;
+        let mut out = Vec::with_capacity(connectors.len());
+        for c in connectors {
+            if !c.enabled {
+                out.push(McpConnectorStatus {
+                    connector: redact_connector_secrets(&c),
+                    state: "disabled".into(),
+                    tools: Vec::new(),
+                    error: None,
+                });
+                continue;
+            }
+            if !allow_stdio && matches!(c.transport, McpTransport::Stdio { .. }) {
+                out.push(McpConnectorStatus {
+                    connector: redact_connector_secrets(&c),
+                    state: "disabled".into(),
+                    tools: Vec::new(),
+                    error: Some("stdio MCP connectors require solo mode or admin authority".into()),
+                });
+                continue;
+            }
+            let cached = self.cache.read().await.get(&c.id).cloned();
+            if let Some(hit) = cached {
+                out.push(McpConnectorStatus {
+                    connector: redact_connector_secrets(&c),
+                    state: hit.state,
+                    tools: hit.tools,
+                    error: hit.error,
+                });
+            } else {
+                // Lazily probe newly added enabled connectors on first status query.
+                out.push(self.reconnect(c, allow_private_urls).await);
+            }
+        }
+        Ok(out)
+    }
+
+    pub async fn reconnect(
+        &self,
+        connector: McpConnectorConfig,
+        allow_private_urls: bool,
+    ) -> McpConnectorStatus {
+        if !connector.enabled {
+            self.cache.write().await.remove(&connector.id);
+            return McpConnectorStatus {
+                connector: redact_connector_secrets(&connector),
+                state: "disabled".into(),
+                tools: Vec::new(),
+                error: None,
+            };
+        }
+
+        let probed = match &connector.transport {
+            McpTransport::Http { url, headers } => {
+                self.probe_http(url, headers, allow_private_urls).await
+            }
+            McpTransport::Stdio { command, args, env } => {
+                self.probe_stdio(command, args, env).await
+            }
+        };
+
+        let cached = match probed {
+            Ok(tools) => CachedMcpState {
+                state: "connected".into(),
+                tools,
+                error: None,
+            },
+            Err(err) => CachedMcpState {
+                state: "error".into(),
+                tools: Vec::new(),
+                error: Some(err.to_string()),
+            },
+        };
+        {
+            let mut cache = self.cache.write().await;
+            if cache.len() >= MAX_MCP_CACHE_ENTRIES
+                && !cache.contains_key(&connector.id)
+                && let Some(evict_key) = cache.keys().next().cloned()
+            {
+                cache.remove(&evict_key);
+            }
+            cache.insert(connector.id.clone(), cached.clone());
+        }
+        McpConnectorStatus {
+            connector: redact_connector_secrets(&connector),
+            state: cached.state,
+            tools: cached.tools,
+            error: cached.error,
+        }
+    }
+
+    pub async fn remove_cached(&self, id: &str) {
+        self.cache.write().await.remove(id);
+    }
+
+    async fn probe_http(
+        &self,
+        url: &str,
+        headers: &BTreeMap<String, String>,
+        allow_private_urls: bool,
+    ) -> eyre::Result<Vec<McpToolInfo>> {
+        let (http, canonical_url) = octos_harness::net_guard::build_pinned_http_client(
+            url,
+            allow_private_urls,
+            Duration::from_secs(10),
+            None,
+            Some(Duration::from_secs(10)),
+        )
+        .await
+        .map_err(|msg| eyre::eyre!(msg))?;
+        let init_body = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2024-11-05",
+                "capabilities": {},
+                "clientInfo": { "name": "octos", "version": env!("CARGO_PKG_VERSION") }
+            }
+        });
+        let mut req = http.post(&canonical_url).json(&init_body);
+        for (k, v) in headers {
+            if !octos_harness::net_guard::is_reserved_mcp_http_header(k) {
+                req = req.header(k, v);
+            }
+        }
+        let resp = req.send().await?;
+        if !resp.status().is_success() {
+            eyre::bail!("MCP HTTP initialize failed: {}", resp.status());
+        }
+        let session_hdr = resp
+            .headers()
+            .get("mcp-session-id")
+            .and_then(|v| v.to_str().ok())
+            .map(ToOwned::to_owned);
+
+        let list_body = json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/list",
+            "params": {}
+        });
+        let mut list_req = http.post(&canonical_url).json(&list_body);
+        for (k, v) in headers {
+            if !octos_harness::net_guard::is_reserved_mcp_http_header(k) {
+                list_req = list_req.header(k, v);
+            }
+        }
+        if let Some(sid) = session_hdr {
+            list_req = list_req.header("mcp-session-id", sid);
+        }
+        let list_resp = list_req.send().await?;
+        if !list_resp.status().is_success() {
+            eyre::bail!("MCP HTTP tools/list failed: {}", list_resp.status());
+        }
+        let body_bytes = read_bounded_response_bytes(list_resp, MAX_PROBE_RESPONSE_BYTES).await?;
+        let val: Value = serde_json::from_slice(&body_bytes)?;
+        Ok(parse_mcp_tools(&val))
+    }
+
+    async fn probe_stdio(
+        &self,
+        command: &str,
+        args: &[String],
+        env: &BTreeMap<String, String>,
+    ) -> eyre::Result<Vec<McpToolInfo>> {
+        // Scrub host secrets & code-injection env vars just like octos-harness McpManager.
+        let filtered_env: BTreeMap<String, String> = env
+            .iter()
+            .filter(|(k, _)| !octos_harness::sandbox::is_code_injection_env(k))
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        let mut cmd = Command::new(command);
+        cmd.args(args)
+            .env_clear()
+            .envs(std::env::vars().filter(|(k, _)| {
+                matches!(
+                    k.as_str(),
+                    "PATH"
+                        | "HOME"
+                        | "USER"
+                        | "LOGNAME"
+                        | "SHELL"
+                        | "LANG"
+                        | "TERM"
+                        | "TMPDIR"
+                        | "TEMP"
+                        | "TMP"
+                        | "XDG_RUNTIME_DIR"
+                        | "SYSTEMROOT"
+                        | "WINDIR"
+                        | "HTTP_PROXY"
+                        | "HTTPS_PROXY"
+                        | "NO_PROXY"
+                        | "http_proxy"
+                        | "https_proxy"
+                        | "no_proxy"
+                ) || k.starts_with("LC_")
+            }))
+            .envs(filtered_env)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .kill_on_drop(true);
+        let mut child = cmd.spawn()?;
+        let mut stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| eyre::eyre!("missing child stdin"))?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| eyre::eyre!("missing child stdout"))?;
+        let mut reader = BufReader::new(stdout);
+
+        async fn read_bounded_line<R: tokio::io::AsyncBufRead + Unpin>(
+            reader: &mut R,
+            max_bytes: usize,
+        ) -> eyre::Result<Option<String>> {
+            use tokio::io::AsyncReadExt as _;
+            let mut raw = Vec::new();
+            let n = reader
+                .take((max_bytes as u64).saturating_add(1))
+                .read_until(b'\n', &mut raw)
+                .await?;
+            if n == 0 {
+                return Ok(None);
+            }
+            if raw.len() > max_bytes {
+                eyre::bail!("MCP stdio response line exceeds safety limit ({max_bytes} bytes)");
+            }
+            let text = String::from_utf8(raw)?;
+            Ok(Some(text.trim_end_matches(['\r', '\n']).to_string()))
+        }
+
+        let init = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2024-11-05",
+                "capabilities": {},
+                "clientInfo": { "name": "octos", "version": env!("CARGO_PKG_VERSION") }
+            }
+        });
+        stdin
+            .write_all(format!("{}\n", serde_json::to_string(&init)?).as_bytes())
+            .await?;
+        stdin.flush().await?;
+
+        let _ = tokio::time::timeout(
+            Duration::from_secs(5),
+            read_bounded_line(&mut reader, MAX_STDIO_PROBE_LINE_BYTES),
+        )
+        .await??;
+
+        let list = json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/list",
+            "params": {}
+        });
+        stdin
+            .write_all(format!("{}\n", serde_json::to_string(&list)?).as_bytes())
+            .await?;
+        stdin.flush().await?;
+
+        let line = tokio::time::timeout(
+            Duration::from_secs(5),
+            read_bounded_line(&mut reader, MAX_STDIO_PROBE_LINE_BYTES),
+        )
+        .await??
+        .ok_or_else(|| eyre::eyre!("MCP server closed stdout"))?;
+        let _ = child.kill().await;
+        let val: Value = serde_json::from_str(&line)?;
+        Ok(parse_mcp_tools(&val))
+    }
+}
+
+fn parse_mcp_tools(val: &Value) -> Vec<McpToolInfo> {
+    val["result"]["tools"]
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .take(MAX_MCP_PROBE_TOOLS)
+                .filter_map(|t| {
+                    let name = t.get("name")?.as_str()?.chars().take(128).collect();
+                    let description = t.get("description").and_then(Value::as_str).map(|s| {
+                        if s.len() <= MAX_MCP_PROBE_DESC_BYTES {
+                            s.to_string()
+                        } else {
+                            let mut end = MAX_MCP_PROBE_DESC_BYTES;
+                            while end > 0 && !s.is_char_boundary(end) {
+                                end -= 1;
+                            }
+                            format!("{}...", &s[..end])
+                        }
+                    });
+                    let input_schema = t.get("inputSchema").and_then(|s| {
+                        let bytes = serde_json::to_vec(s).ok()?;
+                        (bytes.len() <= MAX_MCP_PROBE_SCHEMA_BYTES).then(|| s.clone())
+                    });
+                    Some(McpToolInfo {
+                        name,
+                        description,
+                        input_schema,
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+pub fn new_shared_mcp_manager() -> Arc<McpManager> {
+    Arc::new(McpManager::new())
+}

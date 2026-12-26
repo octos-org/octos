@@ -1,34 +1,22 @@
 {
   pkgs,
   lib,
-  enableAllFeatures ? false,
-  enableAppSkills ? false,
-  features ? null,
 }:
 
 let
-  octos-cli = pkgs.callPackage ./cli.nix { features = actualFeatures; };
-  octos-app-skills = pkgs.callPackage ./app-skills.nix { };
-
-  actualFeatures =
-    if features != null then
-      features
-    else if enableAllFeatures then
-      octos-cli.supportedFeatures
-    else
-      [ ];
+  octos-cli = pkgs.callPackage ./cli.nix { };
 in
 
 pkgs.buildEnv {
   name = "octos";
-  paths = [ octos-cli ] ++ lib.optionals enableAppSkills [ octos-app-skills ];
+  paths = [ octos-cli ];
 
   passthru = {
-    inherit octos-cli octos-app-skills;
+    inherit octos-cli;
   };
 
   meta = with lib; {
-    description = "Octos - Agentic OS";
+    description = "Octos - AI agent harness";
     homepage = "https://github.com/octos-org/octos";
     license = licenses.asl20;
     maintainers = [ ];
