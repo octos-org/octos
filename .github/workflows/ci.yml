@@ -27,7 +27,29 @@ jobs:
         with:
           toolchain: ${{ env.RUST_VERSION }}
           components: rustfmt, clippy
+      # EdgePod runners mount a warm, read-only Cargo cache keyed by Cargo.lock
+      # (/opt/octos-ci/cache/octos/<lock-hash>-<rust-version>.{target,cargo}.tar),
+      # refreshed on the host from next. Restore from local NVMe in ~2s; fall
+      # back to GitHub cache only when the lockfile has no local cache yet.
+      - name: Restore EdgePod local cargo cache
+        id: local-cache
+        shell: bash
+        run: |
+          set -euo pipefail
+          key="$(sha256sum Cargo.lock | cut -c1-16)-${RUST_VERSION}"
+          cache="/opt/octos-ci/cache/octos"
+          if [ -f "$cache/$key.ready" ] && [ -f "$cache/$key.target.tar" ] && [ -f "$cache/$key.cargo.tar" ]; then
+            tar -xf "$cache/$key.target.tar" -C "$GITHUB_WORKSPACE"
+            mkdir -p "${CARGO_HOME:-$HOME/.cargo}"
+            tar -xf "$cache/$key.cargo.tar" -C "${CARGO_HOME:-$HOME/.cargo}"
+            echo "hit=true" >> "$GITHUB_OUTPUT"
+            echo "Restored EdgePod local cargo cache: $key"
+          else
+            echo "hit=false" >> "$GITHUB_OUTPUT"
+            echo "EdgePod local cargo cache miss: $key"
+          fi
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+        if: steps.local-cache.outputs.hit != 'true'
       - name: Format check
         run: cargo fmt --all -- --check
       - name: Workspace check
