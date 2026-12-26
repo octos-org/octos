@@ -718,12 +718,8 @@ fn resolve_turn_limits(
     env_max_output_tokens: Option<&str>,
 ) -> (usize, u32) {
     let defaults = AgentConfig::default();
-    let (mut context_window, mut max_output_tokens) =
-        (defaults.context_window, defaults.model.max_output_tokens);
-    if let Some(limits) = resolved_model.and_then(octos_llm::model_limits) {
-        context_window = limits.context_window;
-        max_output_tokens = limits.default_max_output_tokens();
-    }
+    let catalog_limits = resolved_model.and_then(octos_llm::model_limits);
+    let mut context_window = catalog_limits.map_or(defaults.context_window, |l| l.context_window);
     if let Some(raw) = env_context_window.map(str::trim).filter(|s| !s.is_empty()) {
         match raw.parse::<usize>() {
             Ok(v) if v > 0 => context_window = v,
@@ -733,6 +729,9 @@ fn resolve_turn_limits(
             ),
         }
     }
+    let mut max_output_tokens = catalog_limits.map_or(defaults.model.max_output_tokens, |l| {
+        l.default_max_output_tokens_for_window(context_window)
+    });
     if let Some(raw) = env_max_output_tokens
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -3149,7 +3148,11 @@ mod tests {
         assert_eq!(out, 8_192);
         let (ctx, out) = resolve_turn_limits(Some("anthropic/claude-opus-4-6"), None, None);
         assert_eq!(ctx, 1_000_000);
-        assert_eq!(out, 16_384);
+        assert_eq!(out, 65_536);
+        assert_eq!(
+            resolve_turn_limits(Some("anthropic/claude-opus-4-6"), Some("65536"), None),
+            (65_536, 16_384)
+        );
 
         // Uncataloged model falls back to AgentConfig defaults.
         assert_eq!(
