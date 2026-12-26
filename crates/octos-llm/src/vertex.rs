@@ -928,7 +928,7 @@ mod tests {
             &token_uri,
         ))
         .unwrap();
-        let auth = VertexAuth::new(Client::new(), sa);
+        let auth = VertexAuth::new(crate::build_http_client(|b| b).unwrap(), sa);
 
         // Call 1: fetches tok-1 (fresh). Call 2: hits cache without contacting server.
         assert_eq!(
@@ -1042,7 +1042,7 @@ mod tests {
         ))
         .unwrap();
         let private_key_copy = sa.private_key.clone();
-        let auth = VertexAuth::new(Client::new(), sa);
+        let auth = VertexAuth::new(crate::build_http_client(|b| b).unwrap(), sa);
         let err = auth.bearer_token().await.unwrap_err();
         server.await.unwrap();
 

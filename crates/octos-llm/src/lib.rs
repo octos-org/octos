@@ -12,7 +12,7 @@ use std::{ops::AddAssign, time::Duration};
 
 pub use catalog::{ModelLimits, model_limits};
 pub use fallback::{FallbackEvent, FallbackProvider, NamedProvider};
-pub use http::HttpProvider;
+pub use http::{HttpProvider, build_http_client};
 pub use vertex::ServiceAccount;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
