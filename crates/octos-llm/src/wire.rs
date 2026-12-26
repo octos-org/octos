@@ -120,7 +120,7 @@ fn anthropic_accepts_sampling(model: &str, official: bool, thinking_enabled: boo
 
 fn openai_effort(leaf: &str, effort: Effort, official: bool, responses: bool) -> &'static str {
     match effort {
-        Effort::Off if official || responses => "none",
+        Effort::Off if official || responses || leaf.starts_with("deepseek-v4") => "none",
         Effort::Off => "off",
         Effort::Low => "low",
         Effort::Medium => "medium",
@@ -2204,6 +2204,28 @@ mod tests {
                 request(Protocol::OpenAiResponses, model, &req, official)["reasoning"]["effort"],
                 responses
             );
+        }
+    }
+
+    #[test]
+    fn deepseek_v4_maps_effort_off_to_none_and_keeps_low_high() {
+        for (effort, expected) in [
+            (Effort::Off, "none"),
+            (Effort::Low, "low"),
+            (Effort::High, "high"),
+        ] {
+            let req = Request {
+                system: "sys".into(),
+                messages: vec![Message::text(Role::User, "hi")],
+                tools: Vec::new(),
+                options: crate::Options {
+                    effort: Some(effort),
+                    ..Default::default()
+                },
+                context_id: None,
+            };
+            let body = request(Protocol::OpenAi, "deepseek-v4.1-flash", &req, false);
+            assert_eq!(body["reasoning_effort"], expected);
         }
     }
 

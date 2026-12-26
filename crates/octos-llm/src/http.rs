@@ -859,6 +859,53 @@ impl HttpProvider {
                 attempt_no += 1;
                 result = self.attempt(&body, req_bytes, attempt_no, tx).await;
             }
+            let has_any_effort = body.get("reasoning_effort").is_some()
+                || body
+                    .get("reasoning")
+                    .and_then(|r| r.get("effort"))
+                    .is_some();
+            if has_any_effort
+                && let Err(AttemptError {
+                    error:
+                        ref error @ Error::Http {
+                            status: 400 | 422,
+                            ref message,
+                        },
+                    ..
+                }) = result
+                && {
+                    let lower = message.to_ascii_lowercase();
+                    lower.contains("reasoning effort")
+                        || lower.contains("reasoning_effort")
+                        || lower.contains("reasoning.effort")
+                }
+            {
+                let err_telemetry = serde_json::json!({
+                    "phase": "attempt_error",
+                    "attempt": attempt_no,
+                    "error_kind": error_kind(error),
+                    "status": error_status(error),
+                    "retryable": true,
+                    "retry_delay_ms": 0u64,
+                    "elapsed_ms": attempt_started.elapsed().as_millis() as u64,
+                });
+                if tx.send(Ok(Event::Telemetry(err_telemetry))).await.is_err() {
+                    return;
+                }
+                if let Some(obj) = body.as_object_mut() {
+                    obj.remove("reasoning_effort");
+                    if let Some(r) = obj.get_mut("reasoning").and_then(Value::as_object_mut) {
+                        r.remove("effort");
+                        if r.is_empty() {
+                            obj.remove("reasoning");
+                        }
+                    }
+                }
+                req_bytes = body.to_string().len();
+                attempt_started = tokio::time::Instant::now();
+                attempt_no += 1;
+                result = self.attempt(&body, req_bytes, attempt_no, tx).await;
+            }
             let AttemptError {
                 error, retry_after, ..
             } = match result {
