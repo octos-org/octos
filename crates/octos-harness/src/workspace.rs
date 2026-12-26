@@ -397,6 +397,7 @@ fn build_instructions_with_bundled(
     hint_when_absent: bool,
 ) -> Result<String> {
     let mut text = String::new();
+    let mut skills_text = String::new();
     let mut seen_skills = HashSet::new();
     let workspace = Workspace::new(workspace)?;
     load_instruction(
@@ -414,13 +415,13 @@ fn build_instructions_with_bundled(
     add_skills(
         &workspace,
         Path::new(".octos/skills"),
-        &mut text,
+        &mut skills_text,
         &mut seen_skills,
     );
     add_skills(
         &workspace,
         Path::new(".agents/skills"),
-        &mut text,
+        &mut skills_text,
         &mut seen_skills,
     );
     if let Some(data_dir) = data_dir {
@@ -443,7 +444,12 @@ fn build_instructions_with_bundled(
                 if !same_as_ws_octos {
                     has_memory |=
                         load_memory(&data, Path::new("MEMORY.md"), "User MEMORY.md", &mut text);
-                    add_skills(&data, Path::new("skills"), &mut text, &mut seen_skills);
+                    add_skills(
+                        &data,
+                        Path::new("skills"),
+                        &mut skills_text,
+                        &mut seen_skills,
+                    );
                 }
             }
             Err(error) => {
@@ -462,7 +468,13 @@ fn build_instructions_with_bundled(
     if let Some(bundled_dir) = bundled_dir
         && let Ok(bundled) = Workspace::new(bundled_dir)
     {
-        add_skills(&bundled, Path::new("."), &mut text, &mut seen_skills);
+        add_skills(&bundled, Path::new("."), &mut skills_text, &mut seen_skills);
+    }
+    if !skills_text.is_empty() {
+        text.push_str(
+            "\nAvailable skills (progressive disclosure: call `read_file` on a matching `SKILL.md` before executing a task it covers; do not preload unrelated skills)\n",
+        );
+        text.push_str(&skills_text);
     }
     if hint_when_absent || has_memory {
         text.push_str(
@@ -572,21 +584,23 @@ fn add_skills(
         }
         match skill.text() {
             Ok(content) => {
-                const TOTAL_SKILL_BUDGET: usize = 40_000;
-                const PER_SKILL_BUDGET: usize = 12_000;
-                if text.len() >= TOTAL_SKILL_BUDGET {
+                const TOTAL_SKILL_INDEX_BUDGET: usize = 12_000;
+                const MAX_SKILL_REFS_BYTES: usize = 1_000;
+                if text.len() >= TOTAL_SKILL_INDEX_BUDGET {
                     break;
                 }
-                seen_skills.insert(skill_name);
+                seen_skills.insert(skill_name.clone());
                 let full_skill_path = workspace.root().join(&path);
-                text.push_str(&format!(
-                    "\nSkill {}\n{}\n",
-                    full_skill_path.display(),
-                    crate::context::shorten(
-                        &content,
-                        (TOTAL_SKILL_BUDGET - text.len()).min(PER_SKILL_BUDGET)
-                    )
-                ));
+                let summary = extract_skill_summary(&content);
+                let entry_line = format!(
+                    "- `{skill_name}` ({}): {summary}\n",
+                    full_skill_path.display()
+                );
+                let remaining = TOTAL_SKILL_INDEX_BUDGET.saturating_sub(text.len());
+                if entry_line.len() > remaining {
+                    break;
+                }
+                text.push_str(&entry_line);
                 let refs_rel = skill_dir.join("references");
                 if let Some(refs_str) = refs_rel.to_str()
                     && let Some(refs_dir) = confined_subdir(workspace.root(), refs_str)
@@ -594,20 +608,22 @@ fn add_skills(
                     let mut ref_files = Vec::new();
                     collect_reference_files(&refs_dir, &refs_dir, &mut ref_files, 2);
                     ref_files.sort();
-                    if !ref_files.is_empty() && text.len() < TOTAL_SKILL_BUDGET {
+                    if !ref_files.is_empty() && text.len() < TOTAL_SKILL_INDEX_BUDGET {
                         let list = ref_files
                             .iter()
                             .take(40)
                             .map(|rel| refs_dir.join(rel).display().to_string())
                             .collect::<Vec<_>>()
                             .join(", ");
-                        text.push_str(&format!(
-                            "Skill references (read on demand with read_file): {}\n",
-                            crate::context::shorten(
-                                &list,
-                                (TOTAL_SKILL_BUDGET - text.len()).min(2000)
-                            )
-                        ));
+                        let refs_budget = TOTAL_SKILL_INDEX_BUDGET
+                            .saturating_sub(text.len())
+                            .min(MAX_SKILL_REFS_BYTES);
+                        if refs_budget > 64 {
+                            text.push_str(&format!(
+                                "  Skill references (read on demand with read_file): {}\n",
+                                crate::context::shorten(&list, refs_budget.saturating_sub(56))
+                            ));
+                        }
                     }
                 }
             }
@@ -618,6 +634,80 @@ fn add_skills(
                 );
             }
         }
+    }
+}
+
+/// Extract a concise single-line description from a `SKILL.md` document for the
+/// always-on progressive-disclosure index without inlining the full skill body.
+fn extract_skill_summary(content: &str) -> String {
+    const MAX_SKILL_DESC_BYTES: usize = 640;
+
+    let mut lines = content.lines().peekable();
+    let mut frontmatter_desc: Option<String> = None;
+
+    if lines.peek().is_some_and(|l| l.trim() == "---") {
+        lines.next();
+        while let Some(line) = lines.next() {
+            let trimmed = line.trim();
+            if trimmed == "---" {
+                break;
+            }
+            let Some(rest) = trimmed.strip_prefix("description:") else {
+                continue;
+            };
+            let rest = rest.trim();
+            if matches!(rest, "|" | ">" | "|-" | ">-" | "|+" | ">+") {
+                let mut parts = Vec::new();
+                while let Some(next_line) = lines.peek() {
+                    if next_line.trim() == "---" {
+                        break;
+                    }
+                    if next_line.starts_with(' ')
+                        || next_line.starts_with('\t')
+                        || next_line.trim().is_empty()
+                    {
+                        let part = next_line.trim();
+                        if !part.is_empty() {
+                            parts.push(part);
+                        }
+                        lines.next();
+                    } else {
+                        break;
+                    }
+                }
+                let joined = parts.join(" ");
+                if !joined.is_empty() {
+                    frontmatter_desc = Some(joined);
+                }
+            } else {
+                let unquoted = strip_yaml_quotes(rest);
+                if !unquoted.is_empty() {
+                    frontmatter_desc = Some(unquoted.to_string());
+                }
+            }
+        }
+    }
+
+    let raw = frontmatter_desc.unwrap_or_else(|| {
+        lines
+            .map(str::trim)
+            .find(|line| !line.is_empty())
+            .map(|line| line.trim_start_matches('#').trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "Read SKILL.md for instructions.".to_string())
+    });
+    let compact = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    crate::context::shorten(&compact, MAX_SKILL_DESC_BYTES).to_string()
+}
+
+fn strip_yaml_quotes(raw: &str) -> &str {
+    if raw.len() >= 2
+        && ((raw.starts_with('"') && raw.ends_with('"'))
+            || (raw.starts_with('\'') && raw.ends_with('\'')))
+    {
+        &raw[1..raw.len() - 1]
+    } else {
+        raw
     }
 }
 
@@ -883,5 +973,57 @@ mod tests {
         assert!(loaded.contains("safe.md"));
         assert!(!loaded.contains("evil.md"));
         assert!(!loaded.contains("leak.md"));
+    }
+
+    #[test]
+    fn instructions_emits_skill_index_only_and_allows_on_demand_read_file() {
+        let ws = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+
+        let dr_dir = data.path().join("skills/deep-research");
+        let pptx_dir = data.path().join("skills/pptx");
+        std::fs::create_dir_all(&dr_dir).unwrap();
+        std::fs::create_dir_all(&pptx_dir).unwrap();
+
+        let dr_skill = dr_dir.join("SKILL.md");
+        let dr_body = format!(
+            "---\nname: deep-research\ndescription: \"Deep multi-round web research. Triggers: deep research, 深度搜索.\"\n---\n\n# Deep Research\n\nUNIQUE_DR_BODY_NOT_PRELOADED\n{}\n",
+            "padding ".repeat(600)
+        );
+        std::fs::write(&dr_skill, &dr_body).unwrap();
+
+        let pptx_skill = pptx_dir.join("SKILL.md");
+        let pptx_body = "---\nname: pptx\ndescription: >\n  Editable PPTX deck\n  authoring workflow.\n---\n\n# PPTX\n\nUNIQUE_PPTX_BODY_NOT_PRELOADED\n";
+        std::fs::write(&pptx_skill, pptx_body).unwrap();
+
+        let loaded = instructions(ws.path(), Some(data.path())).unwrap();
+        assert!(loaded.contains("Available skills (progressive disclosure:"));
+        assert!(loaded.contains("`deep-research`"));
+        assert!(
+            loaded.contains("Deep multi-round web research. Triggers: deep research, 深度搜索.")
+        );
+        assert!(loaded.contains("`pptx`"));
+        assert!(loaded.contains("Editable PPTX deck authoring workflow."));
+        // Full bodies must NOT be inlined into the system prompt.
+        assert!(!loaded.contains("UNIQUE_DR_BODY_NOT_PRELOADED"));
+        assert!(!loaded.contains("UNIQUE_PPTX_BODY_NOT_PRELOADED"));
+        assert!(
+            loaded.len() < 1500,
+            "index should stay compact, got {} bytes",
+            loaded.len()
+        );
+
+        // On-demand `read_file` via `locate_read` reads the full SKILL.md while writes stay blocked.
+        let roots = skill_read_roots(ws.path(), Some(data.path()));
+        let workspace = Workspace::new(ws.path()).unwrap().with_read_roots(roots);
+        let canon_dr = dr_skill.canonicalize().unwrap();
+        assert!(loaded.contains(&canon_dr.display().to_string()));
+        let full = workspace
+            .locate_read(&canon_dr, true)
+            .unwrap()
+            .text()
+            .unwrap();
+        assert!(full.contains("UNIQUE_DR_BODY_NOT_PRELOADED"));
+        assert!(workspace.locate(&canon_dr, true).is_err());
     }
 }
