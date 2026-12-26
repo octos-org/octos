@@ -26,6 +26,22 @@ const TRANSIENT_MAX_RETRIES: usize = 3;
 const OVERLOAD_MAX_BACKOFF_FACTOR: u32 = 20;
 const STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 const CHAT_FINISH_TAIL_TIMEOUT: Duration = Duration::from_secs(15);
+const MAX_CHAT_FINISH_TAIL_TIMEOUT_SECS: u64 = 300;
+
+fn parse_chat_finish_tail_timeout(raw: Option<&str>) -> Duration {
+    raw.and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|&secs| (1..=MAX_CHAT_FINISH_TAIL_TIMEOUT_SECS).contains(&secs))
+        .map(Duration::from_secs)
+        .unwrap_or(CHAT_FINISH_TAIL_TIMEOUT)
+}
+
+fn default_chat_finish_tail_timeout() -> Duration {
+    parse_chat_finish_tail_timeout(
+        std::env::var("OCTOS_CHAT_TAIL_TIMEOUT_SECS")
+            .ok()
+            .as_deref(),
+    )
+}
 const STREAM_PROGRESS_INTERVAL: Duration = Duration::from_secs(60);
 const MAX_SSE_LINE_BYTES: usize = 1024 * 1024;
 const MAX_SSE_EVENT_BYTES: usize = 4 * 1024 * 1024;
@@ -208,7 +224,7 @@ impl HttpProvider {
                 overload_retries: OVERLOAD_MAX_RETRIES,
                 retry_base_delay: Duration::from_secs(1),
                 stream_idle_timeout: STREAM_IDLE_TIMEOUT,
-                chat_finish_tail_timeout: CHAT_FINISH_TAIL_TIMEOUT,
+                chat_finish_tail_timeout: default_chat_finish_tail_timeout(),
                 progress_report_interval: STREAM_PROGRESS_INTERVAL,
                 oasp: Some(Arc::new(oasp)),
                 vertex_auth: None,
@@ -305,7 +321,7 @@ impl HttpProvider {
             overload_retries: OVERLOAD_MAX_RETRIES,
             retry_base_delay: Duration::from_secs(1),
             stream_idle_timeout: STREAM_IDLE_TIMEOUT,
-            chat_finish_tail_timeout: CHAT_FINISH_TAIL_TIMEOUT,
+            chat_finish_tail_timeout: default_chat_finish_tail_timeout(),
             progress_report_interval: STREAM_PROGRESS_INTERVAL,
             oasp: None,
             vertex_auth: None,
@@ -339,7 +355,7 @@ impl HttpProvider {
             overload_retries: OVERLOAD_MAX_RETRIES,
             retry_base_delay: Duration::from_secs(1),
             stream_idle_timeout: STREAM_IDLE_TIMEOUT,
-            chat_finish_tail_timeout: CHAT_FINISH_TAIL_TIMEOUT,
+            chat_finish_tail_timeout: default_chat_finish_tail_timeout(),
             progress_report_interval: STREAM_PROGRESS_INTERVAL,
             oasp: None,
             vertex_auth: Some(vertex_auth),
@@ -2980,6 +2996,46 @@ mod tests {
             d_gem.block_count(),
             b_gem,
             "consecutive identical pure thoughtSignature must not append duplicate empty Reasoning block"
+        );
+    }
+
+    #[test]
+    fn chat_finish_tail_timeout_bounds() {
+        assert_eq!(
+            parse_chat_finish_tail_timeout(None),
+            Duration::from_secs(15)
+        );
+        assert_eq!(
+            parse_chat_finish_tail_timeout(Some("")),
+            Duration::from_secs(15)
+        );
+        assert_eq!(
+            parse_chat_finish_tail_timeout(Some("0")),
+            Duration::from_secs(15)
+        );
+        assert_eq!(
+            parse_chat_finish_tail_timeout(Some("1")),
+            Duration::from_secs(1)
+        );
+        assert_eq!(
+            parse_chat_finish_tail_timeout(Some(" 30 ")),
+            Duration::from_secs(30)
+        );
+        assert_eq!(
+            parse_chat_finish_tail_timeout(Some("300")),
+            Duration::from_secs(300)
+        );
+        assert_eq!(
+            parse_chat_finish_tail_timeout(Some("301")),
+            Duration::from_secs(15)
+        );
+        assert_eq!(
+            parse_chat_finish_tail_timeout(Some("18446744073709551615")),
+            Duration::from_secs(15)
+        );
+        assert_eq!(
+            parse_chat_finish_tail_timeout(Some("abc")),
+            Duration::from_secs(15)
         );
     }
 }

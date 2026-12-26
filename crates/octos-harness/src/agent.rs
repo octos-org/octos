@@ -590,7 +590,11 @@ impl Agent {
                 .iter()
                 .map(|s| context::estimate_text(&s.parameters.to_string()) + 24)
                 .sum::<usize>();
-        let active_model = model_override.unwrap_or_else(|| self.config.model.clone());
+        let mut active_model = model_override.unwrap_or_else(|| self.config.model.clone());
+        // Small windows must bound the actual request as well as the history reserve.
+        if let Some(limit) = small_window_output_limit(self.config.context_window, fixed) {
+            active_model.max_output_tokens = active_model.max_output_tokens.min(limit);
+        }
         let policy = Policy {
             config: &self.config,
             host: hook,
@@ -1113,14 +1117,15 @@ impl octos_kernel::Hook for Policy<'_> {
         let est_history = context::estimate(history);
         let (budget, task, over, est_budget) = {
             let state = &mut *self.state.lock().unwrap_or_else(|e| e.into_inner());
-            let reserve_cap = if state.recovered_tokens {
-                (self.config.context_window / 2).max(16_384)
-            } else {
-                (self.config.context_window / 4).max(16_384)
-            };
+            let divisor = if state.recovered_tokens { 2 } else { 4 };
+            let reserve_cap = (self.config.context_window / divisor).max(OUTPUT_RESERVE_FLOOR);
             let output_reserve = (state.model.max_output_tokens as usize).min(reserve_cap);
             let reserved = self.fixed + output_reserve;
-            let mut budget = self.config.context_window.saturating_sub(reserved).max(768);
+            let mut budget = self
+                .config
+                .context_window
+                .saturating_sub(reserved)
+                .max(MIN_HISTORY_BUDGET);
             if let Some(cap) = state.overflow_budget {
                 budget = budget.min(cap);
             }
@@ -1311,7 +1316,8 @@ impl octos_kernel::Hook for Policy<'_> {
             return Recover::Fail(("output_truncated", message.into()));
         }
         let model = &mut state.model;
-        let cap = (self.config.context_window / 2).clamp(1024, 65_536) as u32;
+        let cap = small_window_output_limit(self.config.context_window, self.fixed)
+            .unwrap_or_else(|| (self.config.context_window / 2).clamp(1024, 65_536) as u32);
         let larger = model
             .max_output_tokens
             .saturating_mul(2)
@@ -1444,6 +1450,18 @@ fn canonical(value: &Value) -> Value {
         Value::Array(values) => Value::Array(values.iter().map(canonical).collect()),
         value => value.clone(),
     }
+}
+
+const MIN_HISTORY_BUDGET: usize = 768;
+const OUTPUT_RESERVE_FLOOR: usize = 16_384;
+
+fn small_window_output_limit(window: usize, fixed: usize) -> Option<u32> {
+    (window < 2 * OUTPUT_RESERVE_FLOOR).then(|| {
+        let available = window
+            .saturating_sub(fixed)
+            .saturating_sub(MIN_HISTORY_BUDGET);
+        available.min(window / 2).max(1) as u32
+    })
 }
 
 #[cfg(test)]
@@ -2214,6 +2232,36 @@ mod tests {
             ])),
             seen_options: Mutex::new(Vec::new()),
         });
+        // The recovery request must also leave room for input in a small window.
+        let small = Arc::new(ReplyScript {
+            replies: Mutex::new(VecDeque::from([
+                (StopReason::MaxTokens, vec![]),
+                (
+                    StopReason::EndTurn,
+                    vec![Block::Text {
+                        text: "done".into(),
+                    }],
+                ),
+            ])),
+            seen_options: Mutex::new(Vec::new()),
+        });
+        let mut short_session = Session::new(dir.path()).unwrap();
+        Agent::new(
+            small.clone(),
+            AgentConfig {
+                context_window: 24_576,
+                ..config.clone()
+            },
+        )
+        .turn(&mut short_session, "continue", &(), &cancel)
+        .await
+        .unwrap();
+        {
+            let seen = small.seen_options.lock().unwrap();
+            assert_eq!(seen[0].max_output_tokens, 8192);
+            assert_eq!(seen[1].max_output_tokens, 12_288);
+        }
+
         let no_effort_config = AgentConfig {
             model: Options {
                 effort: None,
@@ -3690,5 +3738,65 @@ mod tests {
         );
         assert_eq!(systems[0], systems[1], "system prompt drifted Turn 1 -> 2");
         assert_eq!(systems[1], systems[2], "system prompt drifted Turn 2 -> 3");
+    }
+
+    #[tokio::test]
+    async fn small_windows_bound_the_request_and_keep_room_for_history() {
+        struct InspectRequest(usize, u32);
+
+        impl LlmProvider for InspectRequest {
+            fn stream(
+                &self,
+                request: Request,
+            ) -> futures::stream::BoxStream<'static, Result<Event, octos_llm::Error>> {
+                let Self(window, expected) = *self;
+                assert_eq!(request.options.max_output_tokens, expected);
+                let fixed = context::estimate_text(&request.system)
+                    + request
+                        .tools
+                        .iter()
+                        .map(|t| context::estimate_text(&t.parameters.to_string()) + 24)
+                        .sum::<usize>();
+                let history = context::estimate(&request.messages);
+                assert!(history > 768, "history was prematurely trimmed");
+                assert!(fixed + history + expected as usize <= window);
+                Box::pin(futures::stream::once(async {
+                    Ok(Event::Done {
+                        reason: StopReason::EndTurn,
+                        blocks: vec![Block::Text {
+                            text: "done".into(),
+                        }],
+                    })
+                }))
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        for (window, requested, expected) in [
+            (8_192, 16_384, 4_096),
+            (16_384, 16_384, 8_192),
+            (24_576, 16_384, 12_288),
+            (24_576, 2_048, 2_048),
+            (32_768, 16_384, 16_384),
+            (131_072, 65_536, 65_536),
+        ] {
+            let config = AgentConfig {
+                context_window: window,
+                model: Options {
+                    max_output_tokens: requested,
+                    ..Options::default()
+                },
+                ..AgentConfig::default()
+            };
+            let history = vec![
+                Message::text(octos_llm::Role::User, "a".repeat(1_500)),
+                Message::text(octos_llm::Role::Assistant, "b".repeat(1_500)),
+            ];
+            let mut session = Session::new(dir.path()).unwrap().with_history(history);
+            Agent::new(Arc::new(InspectRequest(window, expected)), config)
+                .turn(&mut session, "continue", &(), &CancellationToken::new())
+                .await
+                .unwrap();
+        }
     }
 }
