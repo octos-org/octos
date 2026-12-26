@@ -2081,6 +2081,13 @@ fn default_base_url_for_provider(provider: &str) -> &'static str {
             "https://aiplatform.googleapis.com"
         }
         "oasp" => "ws://127.0.0.1:8000/v1/oasp/ws",
+        "gaac" | "gaac-http" | "gaac_http" => "https://infer.gaac.cloud/v1",
+        "gaac-oasp" | "gaac_oasp" => "wss://infer.gaac.cloud/v1/oasp/ws",
+        "nodecode" => "https://api.nodecode.ai/v1",
+        "hopscotch" => "https://api.hopscotchlabs.ai/v1",
+        "martllm" => "https://api.martllm.com/v1",
+        "trustedrouter" => "https://api.trustedrouter.com/v1",
+        "scrokroad" => "https://api.scrokroad.com/v1",
         _ => "http://127.0.0.1:8000/v1",
     }
 }
@@ -2112,7 +2119,7 @@ fn classify_llm_probe(provider: &str) -> LlmProbeKind {
                 catalog_provider: "vertex-anthropic",
             }
         }
-        "oasp" => LlmProbeKind::Oasp,
+        "oasp" | "gaac-oasp" | "gaac_oasp" => LlmProbeKind::Oasp,
         _ => LlmProbeKind::OpenAi,
     }
 }

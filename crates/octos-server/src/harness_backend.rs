@@ -431,6 +431,41 @@ pub fn parse_protocol(provider: &str) -> (Protocol, &'static str, &'static [&'st
             "ws://127.0.0.1:8000/v1/oasp/ws",
             &["OASP_API_KEY"],
         ),
+        "gaac" | "gaac-http" | "gaac_http" => (
+            Protocol::OpenAi,
+            "https://infer.gaac.cloud/v1",
+            &["GAAC_API_KEY", "OASP_API_KEY"],
+        ),
+        "gaac-oasp" | "gaac_oasp" => (
+            Protocol::Oasp,
+            "wss://infer.gaac.cloud/v1/oasp/ws",
+            &["GAAC_API_KEY", "OASP_API_KEY"],
+        ),
+        "nodecode" => (
+            Protocol::OpenAi,
+            "https://api.nodecode.ai/v1",
+            &["NODECODE_API_KEY", "OPENAI_API_KEY"],
+        ),
+        "hopscotch" => (
+            Protocol::OpenAi,
+            "https://api.hopscotchlabs.ai/v1",
+            &["HOPSCOTCH_API_KEY", "OPENAI_API_KEY"],
+        ),
+        "martllm" => (
+            Protocol::OpenAi,
+            "https://api.martllm.com/v1",
+            &["MARTLLM_API_KEY", "OPENAI_API_KEY"],
+        ),
+        "trustedrouter" => (
+            Protocol::OpenAi,
+            "https://api.trustedrouter.com/v1",
+            &["TRUSTEDROUTER_API_KEY", "OPENAI_API_KEY"],
+        ),
+        "scrokroad" => (
+            Protocol::OpenAi,
+            "https://api.scrokroad.com/v1",
+            &["SCROKROAD_API_KEY", "OPENAI_API_KEY"],
+        ),
         _ => (
             Protocol::OpenAi,
             "https://api.openai.com/v1",
@@ -472,6 +507,20 @@ fn is_provider_default_url(provider: &str, base_url: &str) -> bool {
             })
         }
         "oasp" => trimmed.eq_ignore_ascii_case("ws://127.0.0.1:8000/v1/oasp/ws"),
+        "gaac" | "gaac-http" | "gaac_http" => {
+            trimmed.eq_ignore_ascii_case("https://infer.gaac.cloud")
+                || trimmed.eq_ignore_ascii_case("https://infer.gaac.cloud/v1")
+        }
+        "gaac-oasp" | "gaac_oasp" => {
+            trimmed.eq_ignore_ascii_case("wss://infer.gaac.cloud/v1/oasp/ws")
+                || trimmed.eq_ignore_ascii_case("https://infer.gaac.cloud")
+                || trimmed.eq_ignore_ascii_case("https://infer.gaac.cloud/v1")
+        }
+        "nodecode" => trimmed.eq_ignore_ascii_case("https://api.nodecode.ai/v1"),
+        "hopscotch" => trimmed.eq_ignore_ascii_case("https://api.hopscotchlabs.ai/v1"),
+        "martllm" => trimmed.eq_ignore_ascii_case("https://api.martllm.com/v1"),
+        "trustedrouter" => trimmed.eq_ignore_ascii_case("https://api.trustedrouter.com/v1"),
+        "scrokroad" => trimmed.eq_ignore_ascii_case("https://api.scrokroad.com/v1"),
         _ => false,
     }
 }

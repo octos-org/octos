@@ -51,6 +51,10 @@ const PROVIDER_URLS: &[(&str, &str)] = &[
     ("nodecode", "https://api.nodecode.ai/v1"),
     ("hopscotch", "https://api.hopscotchlabs.ai/v1"),
     ("martllm", "https://api.martllm.com/v1"),
+    ("trustedrouter", "https://api.trustedrouter.com/v1"),
+    ("scrokroad", "https://api.scrokroad.com/v1"),
+    ("gaac", "https://infer.gaac.cloud/v1"),
+    ("gaac-oasp", "wss://infer.gaac.cloud/v1/oasp/ws"),
     ("r9s", "https://api.r9s.ai/v1"),
 ];
 
