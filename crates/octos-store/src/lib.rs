@@ -712,12 +712,14 @@ mod tests {
             output_tokens: 50,
             cache_read_tokens: 40,
             cache_write_tokens: 0,
+            ..Default::default()
         };
         let u2 = octos_ui_protocol::TurnUsage {
             input_tokens: 200,
             output_tokens: 30,
             cache_read_tokens: 60,
             cache_write_tokens: 0,
+            ..Default::default()
         };
         store
             .append_message(

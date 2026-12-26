@@ -16,6 +16,7 @@ mod notebook_ingest;
 mod notebook_office;
 mod notebook_rpc;
 mod notebook_zip;
+mod oasp_api;
 pub mod oasp_probe;
 pub mod rpc;
 mod session_title;
@@ -201,6 +202,23 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route(
             "/api/images/generations",
             post(media_proxy::image_generations),
+        )
+        // Authenticated OASP v0.3.0 semantic KV & anchor management routes
+        .route(
+            "/api/sessions/{id}/oasp/anchors",
+            get(oasp_api::list_session_anchors),
+        )
+        .route(
+            "/api/sessions/{id}/oasp/anchors/prefetch",
+            post(oasp_api::prefetch_session_anchor),
+        )
+        .route(
+            "/api/sessions/{id}/oasp/anchors/drop",
+            post(oasp_api::drop_session_anchor),
+        )
+        .route(
+            "/api/sessions/{id}/oasp/anchors/fork",
+            post(oasp_api::fork_session_from_anchor),
         )
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
@@ -978,6 +996,7 @@ mod tests {
                     output_tokens: 45,
                     cache_read_tokens: 80,
                     cache_write_tokens: 0,
+                    ..Default::default()
                 }),
             )
             .unwrap();
@@ -1021,6 +1040,7 @@ mod tests {
             output_tokens: 100,
             cache_read_tokens: 1800,
             cache_write_tokens: 0,
+            ..Default::default()
         };
         store.set_turn_usage(&sess.session_id, "t2", &used).unwrap();
         let totals = store.usage_summary(&alice.id, None).unwrap().totals;

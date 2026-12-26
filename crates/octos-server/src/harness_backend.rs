@@ -19,6 +19,7 @@ use octos_harness::{
     Session as HarnessSession, ToolCall as HarnessToolCall, TurnEvent as HarnessEvent,
     UserQuestion as HarnessUserQuestion, instructions, parse_effort, skill_read_roots,
 };
+use octos_llm::oasp::OaspProvider;
 use octos_llm::{Effort, FallbackProvider, HttpProvider, LlmProvider, NamedProvider, Protocol};
 use octos_store::LlmRouteSecret;
 use octos_ui_protocol::{
@@ -30,7 +31,7 @@ use serde_json::Value;
 use tokio::sync::{Mutex as AsyncMutex, mpsc, oneshot};
 use uuid::Uuid;
 
-use crate::backend::{TurnBackend, TurnEvent, TurnHandle, TurnRequest};
+use crate::backend::{SessionOaspState, TurnBackend, TurnEvent, TurnHandle, TurnRequest};
 
 const MAX_CACHED_SESSIONS: usize = 128;
 const MAX_INLINE_IMAGE_BYTES: u64 = 8 * 1024 * 1024;
@@ -48,8 +49,19 @@ type SessionAllowedMap = Arc<StdMutex<HashMap<String, HashSet<String>>>>;
 type SessionPool = Arc<StdMutex<HashMap<String, CachedSession>>>;
 type ActiveCancelMap = Arc<StdMutex<HashMap<String, (String, CancellationToken)>>>;
 type ProviderPool = Arc<StdMutex<HashMap<String, Kept>>>;
+type OaspStateMap = Arc<StdMutex<HashMap<String, SessionOaspState>>>;
 /// Where a provider's failover warnings go: the events of the turn it is serving.
 type Warnings = Arc<StdMutex<Option<mpsc::WeakUnboundedSender<TurnEvent>>>>;
+
+#[derive(Clone, Default)]
+struct LatestOaspTelemetry {
+    server_ctx_id: Option<String>,
+    restored_boundary_id: Option<String>,
+    restored_prefix_tokens: Option<u64>,
+    re_prefill_tokens: Option<u64>,
+    anchor_count: Option<usize>,
+    tok_per_s: Option<f64>,
+}
 
 /// All the provider of one route is made from.
 #[derive(Clone, PartialEq)]
@@ -69,6 +81,7 @@ struct Kept {
     primary: Route,
     backups: Vec<Route>,
     provider: Arc<dyn LlmProvider>,
+    oasp: Option<Arc<OaspProvider>>,
     warnings: Warnings,
 }
 
@@ -76,6 +89,7 @@ struct Kept {
 pub struct HarnessTurnBackend {
     sessions: SessionPool,
     providers: ProviderPool,
+    oasp_states: OaspStateMap,
     session_tick: AtomicU64,
     max_cached_sessions: usize,
     active_cancels: ActiveCancelMap,
@@ -100,6 +114,7 @@ impl HarnessTurnBackend {
         Self {
             sessions: Arc::new(StdMutex::new(HashMap::new())),
             providers: Arc::new(StdMutex::new(HashMap::new())),
+            oasp_states: Arc::new(StdMutex::new(HashMap::new())),
             session_tick: AtomicU64::new(1),
             max_cached_sessions: MAX_CACHED_SESSIONS,
             active_cancels: Arc::new(StdMutex::new(HashMap::new())),
@@ -298,17 +313,35 @@ impl HarnessTurnBackend {
             }
         }
         let warnings = Warnings::default();
-        let provider = build_provider(
+        let (provider, oasp) = build_provider(
             &primary,
             &backups,
             warnings.clone(),
             self.allow_private_mcp_urls,
         )
         .await?;
+        if let Some(oasp_provider) = oasp.as_ref() {
+            let mut states = self.oasp_states.lock().unwrap_or_else(|e| e.into_inner());
+            let entry = states
+                .entry(req.session_id.clone())
+                .or_insert_with(|| SessionOaspState {
+                    provider: oasp_provider.clone(),
+                    server_ctx_id: None,
+                    restored_boundary_id: None,
+                    restored_prefix_tokens: None,
+                    re_prefill_tokens: None,
+                    anchor_count: None,
+                    tok_per_s: None,
+                    cache_read_tokens: 0,
+                    input_tokens: 0,
+                });
+            entry.provider = oasp_provider.clone();
+        }
         let kept = Kept {
             primary,
             backups,
             provider: provider.clone(),
+            oasp,
             warnings: warnings.clone(),
         };
         self.providers
@@ -361,10 +394,11 @@ async fn build_provider(
     backups: &[Route],
     warnings: Warnings,
     allow_private_urls: bool,
-) -> Result<Arc<dyn LlmProvider>> {
+) -> Result<(Arc<dyn LlmProvider>, Option<Arc<OaspProvider>>)> {
     let primary_http = build_single_http_provider(primary, allow_private_urls).await?;
+    let primary_oasp = primary_http.oasp().cloned();
     if backups.is_empty() {
-        return Ok(Arc::new(primary_http));
+        return Ok((Arc::new(primary_http), primary_oasp));
     }
     // Fail over non-last routes faster on 429/529; keep full overload retries on the final route.
     let primary = NamedProvider::new(
@@ -402,7 +436,7 @@ async fn build_provider(
             });
         }
     });
-    Ok(Arc::new(fp))
+    Ok((Arc::new(fp), primary_oasp))
 }
 
 pub fn parse_protocol(provider: &str) -> (Protocol, &'static str, &'static [&'static str]) {
@@ -720,6 +754,8 @@ struct HarnessHook {
     reasoning: StdMutex<String>,
     tool_calls: StdMutex<Vec<ToolCallRecord>>,
     recorded_citations: Option<crate::notebook::RecordedCitations>,
+    oasp_states: OaspStateMap,
+    latest_oasp: StdMutex<LatestOaspTelemetry>,
 }
 
 #[async_trait]
@@ -948,12 +984,81 @@ impl Hook for HarnessHook {
                     is_error,
                 });
             }
-            HarnessEvent::Telemetry { data } => tracing::info!(
-                session_id = %self.session_id,
-                turn_id = %self.turn_id,
-                %data,
-                "LLM telemetry"
-            ),
+            HarnessEvent::Telemetry { data } => {
+                tracing::info!(
+                    session_id = %self.session_id,
+                    turn_id = %self.turn_id,
+                    %data,
+                    "LLM telemetry"
+                );
+                let server_ctx_id = data
+                    .get("output_ctx_id")
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned);
+                let cp = data.get("semantic_checkpoint");
+                let restored_boundary_id = cp
+                    .and_then(|v| v.get("restored_boundary_id"))
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned);
+                let restored_prefix_tokens = cp
+                    .and_then(|v| v.get("restored_prefix_tokens"))
+                    .and_then(Value::as_u64);
+                let re_prefill_tokens = cp
+                    .and_then(|v| v.get("re_prefill_tokens"))
+                    .and_then(Value::as_u64);
+                let anchor_count = cp
+                    .and_then(|v| v.get("anchor_count"))
+                    .and_then(Value::as_u64)
+                    .map(|n| n as usize);
+                let tok_per_s = data
+                    .pointer("/timing/tok_per_s")
+                    .and_then(Value::as_f64)
+                    .filter(|v| v.is_finite() && *v > 0.0);
+                if let Ok(mut latest) = self.latest_oasp.lock() {
+                    if server_ctx_id.is_some() {
+                        latest.server_ctx_id.clone_from(&server_ctx_id);
+                    }
+                    if restored_boundary_id.is_some() {
+                        latest
+                            .restored_boundary_id
+                            .clone_from(&restored_boundary_id);
+                    }
+                    if restored_prefix_tokens.is_some() {
+                        latest.restored_prefix_tokens = restored_prefix_tokens;
+                    }
+                    if re_prefill_tokens.is_some() {
+                        latest.re_prefill_tokens = re_prefill_tokens;
+                    }
+                    if anchor_count.is_some() {
+                        latest.anchor_count = anchor_count;
+                    }
+                    if tok_per_s.is_some() {
+                        latest.tok_per_s = tok_per_s;
+                    }
+                }
+                if let Ok(mut states) = self.oasp_states.lock()
+                    && let Some(st) = states.get_mut(&self.session_id)
+                {
+                    if server_ctx_id.is_some() {
+                        st.server_ctx_id = server_ctx_id;
+                    }
+                    if restored_boundary_id.is_some() {
+                        st.restored_boundary_id = restored_boundary_id;
+                    }
+                    if restored_prefix_tokens.is_some() {
+                        st.restored_prefix_tokens = restored_prefix_tokens;
+                    }
+                    if re_prefill_tokens.is_some() {
+                        st.re_prefill_tokens = re_prefill_tokens;
+                    }
+                    if anchor_count.is_some() {
+                        st.anchor_count = anchor_count;
+                    }
+                    if tok_per_s.is_some() {
+                        st.tok_per_s = tok_per_s;
+                    }
+                }
+            }
             HarnessEvent::Truncated {
                 how,
                 max_output_tokens,
@@ -1010,6 +1115,17 @@ impl Hook for HarnessHook {
                     cache_read_tokens = usage.cache_read_tokens,
                     "LLM response received"
                 );
+                let latest_oasp = self
+                    .latest_oasp
+                    .lock()
+                    .map(|g| g.clone())
+                    .unwrap_or_default();
+                if let Ok(mut states) = self.oasp_states.lock()
+                    && let Some(st) = states.get_mut(&self.session_id)
+                {
+                    st.cache_read_tokens = usage.cache_read_tokens;
+                    st.input_tokens = usage.input_tokens;
+                }
                 let _ = self.events.send(TurnEvent::ModelResponse {
                     iteration,
                     stop_reason: format!("{reason:?}"),
@@ -1019,6 +1135,10 @@ impl Hook for HarnessHook {
                         output_tokens: usage.output_tokens,
                         cache_read_tokens: usage.cache_read_tokens,
                         cache_write_tokens: 0,
+                        semantic_boundary_id: latest_oasp.restored_boundary_id,
+                        semantic_restored_tokens: latest_oasp.restored_prefix_tokens,
+                        semantic_anchor_count: latest_oasp.anchor_count,
+                        tok_per_s: latest_oasp.tok_per_s,
                     },
                 });
             }
@@ -1036,6 +1156,11 @@ impl Hook for HarnessHook {
                         .ok()
                         .map(|v| v.clone())
                         .unwrap_or_default();
+                    let latest_oasp = self
+                        .latest_oasp
+                        .lock()
+                        .map(|g| g.clone())
+                        .unwrap_or_default();
                     let citations = crate::notebook::finalize_turn_reply(
                         &mut res.text,
                         self.recorded_citations.as_ref(),
@@ -1051,6 +1176,10 @@ impl Hook for HarnessHook {
                             output_tokens: res.usage.output_tokens,
                             cache_read_tokens: res.usage.cache_read_tokens,
                             cache_write_tokens: 0,
+                            semantic_boundary_id: latest_oasp.restored_boundary_id,
+                            semantic_restored_tokens: latest_oasp.restored_prefix_tokens,
+                            semantic_anchor_count: latest_oasp.anchor_count,
+                            tok_per_s: latest_oasp.tok_per_s,
                         }),
                     });
                 }
@@ -1061,6 +1190,11 @@ impl Hook for HarnessHook {
                         .ok()
                         .map(|v| v.clone())
                         .unwrap_or_default();
+                    let latest_oasp = self
+                        .latest_oasp
+                        .lock()
+                        .map(|g| g.clone())
+                        .unwrap_or_default();
                     let _ = self.events.send(TurnEvent::Error {
                         message: format!("[{}] {}", err.code, err.message),
                         tool_calls,
@@ -1069,6 +1203,10 @@ impl Hook for HarnessHook {
                             output_tokens: err.usage.output_tokens,
                             cache_read_tokens: err.usage.cache_read_tokens,
                             cache_write_tokens: 0,
+                            semantic_boundary_id: latest_oasp.restored_boundary_id,
+                            semantic_restored_tokens: latest_oasp.restored_prefix_tokens,
+                            semantic_anchor_count: latest_oasp.anchor_count,
+                            tok_per_s: latest_oasp.tok_per_s,
                         }),
                     });
                 }
@@ -1133,6 +1271,7 @@ impl TurnBackend for HarnessTurnBackend {
             }
         }
         let active_cancels = self.active_cancels.clone();
+        let oasp_states = self.oasp_states.clone();
         let allow_private_mcp_urls = self.allow_private_mcp_urls;
         let data_dir = self.data_dir.clone();
         let store = self.store.clone();
@@ -1235,6 +1374,8 @@ impl TurnBackend for HarnessTurnBackend {
                 reasoning: StdMutex::new(String::new()),
                 tool_calls: StdMutex::new(Vec::new()),
                 recorded_citations,
+                oasp_states,
+                latest_oasp: StdMutex::new(LatestOaspTelemetry::default()),
             };
 
             let turn_input = crate::notebook::decorate_turn_input(store.as_ref(), &req);
@@ -1375,7 +1516,40 @@ impl TurnBackend for HarnessTurnBackend {
         ]
     }
 
+    fn session_oasp_state(&self, session_id: &str) -> Option<SessionOaspState> {
+        if let Some(st) = self
+            .oasp_states
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(session_id)
+            .cloned()
+        {
+            return Some(st);
+        }
+        let provider = self
+            .providers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(session_id)
+            .and_then(|kept| kept.oasp.clone())?;
+        Some(SessionOaspState {
+            provider,
+            server_ctx_id: None,
+            restored_boundary_id: None,
+            restored_prefix_tokens: None,
+            re_prefill_tokens: None,
+            anchor_count: None,
+            tok_per_s: None,
+            cache_read_tokens: 0,
+            input_tokens: 0,
+        })
+    }
+
     async fn close_session(&self, session_id: &str) {
+        self.oasp_states
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(session_id);
         if let Some((_, cancel)) = self
             .active_cancels
             .lock()

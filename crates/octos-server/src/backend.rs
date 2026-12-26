@@ -3,6 +3,8 @@
 //! `octos-harness` plugs in via [`crate::HarnessTurnBackend`], implementing [`TurnBackend`] and
 //! passing an `Arc<dyn TurnBackend>` into `AppState::new`.
 
+use std::sync::Arc;
+
 use async_trait::async_trait;
 use eyre::Result;
 use octos_store::LlmRouteSecret;
@@ -151,6 +153,20 @@ pub enum TurnEvent {
     },
 }
 
+/// Live OASP v0.3.0 semantic KV & anchor state observed for a session.
+#[derive(Clone)]
+pub struct SessionOaspState {
+    pub provider: Arc<octos_llm::oasp::OaspProvider>,
+    pub server_ctx_id: Option<String>,
+    pub restored_boundary_id: Option<String>,
+    pub restored_prefix_tokens: Option<u64>,
+    pub re_prefill_tokens: Option<u64>,
+    pub anchor_count: Option<usize>,
+    pub tok_per_s: Option<f64>,
+    pub cache_read_tokens: u64,
+    pub input_tokens: u64,
+}
+
 /// Minimal execution boundary between the thin server/CLI and an agent harness (`octos-harness`).
 #[async_trait]
 pub trait TurnBackend: Send + Sync + 'static {
@@ -193,6 +209,11 @@ pub trait TurnBackend: Send + Sync + 'static {
 
     /// Advertise built-in tools supported by this backend for `tool/status/list`.
     async fn list_builtin_tools(&self) -> Vec<ToolStatusItem>;
+
+    /// Return live OASP provider and semantic KV telemetry for `session_id`, if active.
+    fn session_oasp_state(&self, _session_id: &str) -> Option<SessionOaspState> {
+        None
+    }
 
     /// Tear down a deleted session and reap any background commands it owns.
     async fn close_session(&self, _session_id: &str) {}
@@ -252,6 +273,7 @@ impl TurnBackend for StubTurnBackend {
                         output_tokens: 16,
                         cache_read_tokens: 0,
                         cache_write_tokens: 0,
+                        ..Default::default()
                     }),
                 })
                 .await;

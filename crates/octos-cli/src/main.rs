@@ -1509,6 +1509,7 @@ fn persist_turn_if_tracked(
         output_tokens: result.usage.output_tokens,
         cache_read_tokens: result.usage.cache_read_tokens,
         cache_write_tokens: 0,
+        ..Default::default()
     };
     store
         .append_message(
