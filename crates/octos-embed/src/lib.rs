@@ -199,16 +199,26 @@ impl EmbeddingProvider for LocalEmbedder {
         format!("local/{stem}")
     }
 
+    fn is_in_process(&self) -> bool {
+        true
+    }
+
     fn is_ready(&self) -> bool {
         self.model_path.is_file()
     }
 }
 
 /// Resolve the active embedding provider for `data_dir`:
-/// 1. Explicit remote/local HTTP embedder (`OCTOS_EMBEDDING_API_KEY` / `OCTOS_EMBEDDING_BASE_URL`)
-/// 2. Pure-Rust in-process [`LocalEmbedder`] if an EmbeddingGemma GGUF is installed
-/// 3. `None` (BM25-only recall)
+/// Explicit model paths take priority, including a disabled or missing model.
+/// Without an override, prefer configured HTTP embeddings over auto-discovery.
 pub fn default_embedder(data_dir: &Path) -> Option<Arc<dyn EmbeddingProvider>> {
+    if let Some(path) = std::env::var_os("OCTOS_EMBEDDING_MODEL_PATH") {
+        let path = path.to_str()?.trim();
+        if !path.is_empty() {
+            return LocalEmbedder::discover(data_dir)
+                .map(|e| Arc::new(e) as Arc<dyn EmbeddingProvider>);
+        }
+    }
     if let Some(remote) = OpenAIEmbedder::from_env() {
         return Some(Arc::new(remote));
     }
@@ -218,6 +228,40 @@ pub fn default_embedder(data_dir: &Path) -> Option<Arc<dyn EmbeddingProvider>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn explicit_model_path_never_falls_back_to_http() {
+        const CHILD: &str = "OCTOS_TEST_EMBED_ROUTE";
+        if let Ok(case) = std::env::var(CHILD) {
+            let provider = default_embedder(Path::new("."));
+            match case.as_str() {
+                "local" => assert!(provider.unwrap().is_in_process()),
+                "http" => assert!(!provider.unwrap().is_in_process()),
+                _ => assert!(provider.is_none()),
+            }
+            return;
+        }
+        let exe = std::env::current_exe().unwrap();
+        for (case, path) in [
+            ("local", exe.as_path()),
+            ("missing", Path::new("missing-test-model.gguf")),
+            ("disabled", Path::new("off")),
+            ("http", Path::new("")),
+        ] {
+            let status = std::process::Command::new(&exe)
+                .args([
+                    "--exact",
+                    "tests::explicit_model_path_never_falls_back_to_http",
+                ])
+                .env(CHILD, case)
+                .env("OCTOS_EMBEDDING_MODEL_PATH", path)
+                .env("OCTOS_EMBEDDING_API_KEY", "test-only")
+                .env("OCTOS_EMBEDDING_BASE_URL", "http://127.0.0.1:1")
+                .status()
+                .unwrap();
+            assert!(status.success(), "{case}");
+        }
+    }
 
     fn cosine(a: &[f32], b: &[f32]) -> f32 {
         a.iter().zip(b.iter()).map(|(x, y)| x * y).sum()
