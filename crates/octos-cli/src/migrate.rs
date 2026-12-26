@@ -439,9 +439,22 @@ fn route(
             "vertex-anthropic" | "vertex_anthropic" | "vertex-claude" | "vertex_claude" => {
                 "vertex-anthropic"
             }
-            "oasp" => "oasp",
+            "oasp" | "gaac-oasp" => "oasp",
             _ => "openai",
         },
+    };
+    let wire = if super::is_dedicated_env_provider(&name) {
+        let expected = if name == "gaac-oasp" {
+            "oasp"
+        } else {
+            "openai"
+        };
+        if api_type.is_some() && wire != expected {
+            return Some(Err(eyre!("api_type conflicts with provider `{provider}`")));
+        }
+        name.as_str()
+    } else {
+        wire
     };
     let base_url = match base_url {
         Some(url) => url,
@@ -1121,16 +1134,32 @@ fn plan(store: &Store, from: &Path, data_dir: &Path, sources: Vec<Source>) -> Re
         }
     }
 
-    // v2 kept memory in memory/MEMORY.md; 3.0 reads <data_dir>/MEMORY.md.
-    let memory = from.join("memory").join("MEMORY.md");
-    if let Ok(meta) = std::fs::symlink_metadata(&memory) {
-        if meta.file_type().is_symlink() {
-            plan.notes.push(format!(
-                "Skipping symlink {}: symlinks are not copied.",
-                memory.display()
-            ));
-        } else if meta.is_file() && !data_dir.join("MEMORY.md").exists() {
-            plan.copies.push((memory, data_dir.join("MEMORY.md")));
+    // v2 and 3.0 share the `<data_dir>/memory/` layout (MEMORY.md, bank/, staging/, usage.json)
+    // and `<data_dir>/recall.redb`. When migrating into a separate directory, copy the full
+    // memory tree and recall store (skipping symlinks); in-place upgrades keep them as-is.
+    if from != data_dir {
+        let memory_dir = from.join("memory");
+        if let Ok(meta) = std::fs::symlink_metadata(&memory_dir) {
+            if meta.file_type().is_symlink() {
+                plan.notes.push(format!(
+                    "Skipping symlink {}: symlinks are not copied.",
+                    memory_dir.display()
+                ));
+            } else if meta.is_dir() && !data_dir.join("memory").exists() {
+                collect_symlink_notes(&memory_dir, &mut plan.notes)?;
+                plan.copies.push((memory_dir, data_dir.join("memory")));
+            }
+        }
+        let recall_db = from.join("recall.redb");
+        if let Ok(meta) = std::fs::symlink_metadata(&recall_db) {
+            if meta.file_type().is_symlink() {
+                plan.notes.push(format!(
+                    "Skipping symlink {}: symlinks are not copied.",
+                    recall_db.display()
+                ));
+            } else if meta.is_file() && !data_dir.join("recall.redb").exists() {
+                plan.copies.push((recall_db, data_dir.join("recall.redb")));
+            }
         }
     }
     if from != data_dir
@@ -1413,6 +1442,47 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    #[test]
+    fn migration_preserves_dedicated_routes() {
+        for (provider, api) in [
+            ("gaac", Some("openai")),
+            ("gaac-oasp", None),
+            ("gaac-oasp", Some("oasp")),
+            ("trustedrouter", None),
+        ] {
+            let r = route(
+                "test",
+                0,
+                provider,
+                "model",
+                None,
+                api.map(String::from),
+                None,
+                None,
+                &HashMap::new(),
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(r.provider, provider);
+            assert_eq!(r.base_url, super::super::parse_protocol(provider).1);
+        }
+        assert!(
+            route(
+                "test",
+                0,
+                "gaac",
+                "model",
+                None,
+                Some("oasp".into()),
+                None,
+                None,
+                &HashMap::new()
+            )
+            .unwrap()
+            .is_err()
+        );
+    }
+
     fn args(from: &Path, dry_run: bool) -> MigrateArgs {
         MigrateArgs {
             from: Some(from.to_path_buf()),
@@ -1482,6 +1552,10 @@ mod tests {
             .join("\n"),
         );
         write(&dir.join("memory/MEMORY.md"), "remember me");
+        write(
+            &dir.join("memory/bank/alice.md"),
+            "# Alice\nCore maintainer.",
+        );
         write(&dir.join("skills/review/SKILL.md"), "skill");
     }
 
@@ -1559,8 +1633,12 @@ mod tests {
         assert_eq!(messages[2].content, "  done\n");
 
         assert_eq!(
-            std::fs::read_to_string(target.path().join("MEMORY.md")).unwrap(),
+            std::fs::read_to_string(target.path().join("memory/MEMORY.md")).unwrap(),
             "remember me"
+        );
+        assert_eq!(
+            std::fs::read_to_string(target.path().join("memory/bank/alice.md")).unwrap(),
+            "# Alice\nCore maintainer."
         );
         assert!(target.path().join("skills/review/SKILL.md").is_file());
         let backups: Vec<_> = std::fs::read_dir(target.path())

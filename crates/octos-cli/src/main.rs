@@ -1,7 +1,8 @@
-//! Minimal `octos` CLI: `chat`, `serve`, `init`, `ext`, `skill`, `mcp`, `goal`, `cron`, `user`, `migrate`.
+//! Minimal `octos` CLI: `chat`, `serve`, `init`, `ext`, `skill`, `memory`, `mcp`, `goal`, `cron`, `user`, `migrate`.
 
 mod ext;
 mod goal_cli;
+mod memory_cli;
 mod migrate;
 
 use std::collections::BTreeMap;
@@ -16,10 +17,10 @@ use clap::{ArgAction, Parser, Subcommand, ValueEnum};
 use eyre::{Result, WrapErr, bail, eyre};
 use octos_harness::{
     Agent, AgentConfig, ApprovalSink, CancellationToken, Effort, Hook, McpConfig, McpManager,
-    Session, ToolCall, TurnEvent as HarnessEvent, instructions, instructions_without_memory_hint,
-    parse_effort, skill_read_roots,
+    MemoryHandle, Session, ToolCall, TurnEvent as HarnessEvent, instructions,
+    instructions_without_memory_hint, parse_effort, skill_read_roots,
 };
-use octos_llm::{HttpProvider, Protocol};
+use octos_llm::{EmbeddingProvider, HttpProvider, OpenAIEmbedder, Protocol};
 use octos_server::{
     AppState, HarnessTurnBackend, ServerConfig,
     auth::{LOGIN_LINK_TTL_SECS, SOLO_USER_ID},
@@ -37,6 +38,7 @@ use tracing_subscriber::EnvFilter;
 use uuid::Uuid;
 
 use crate::ext::{ExtCommands, SkillCommands, run_ext, run_skill, sync_bundled_extensions};
+use crate::memory_cli::{MemoryCommands, run_memory};
 
 #[derive(Debug, Parser)]
 #[command(name = "octos", version, about = "Minimal Octos AI coding assistant")]
@@ -255,6 +257,15 @@ enum Commands {
     Skill {
         #[command(subcommand)]
         action: SkillCommands,
+    },
+
+    /// Inspect, search, stage, and consolidate core three-tier memory.
+    Memory {
+        /// Profile ID to inspect (default: local).
+        #[arg(long, default_value = SOLO_USER_ID)]
+        profile: String,
+        #[command(subcommand)]
+        action: MemoryCommands,
     },
 
     /// Minimal multi-user administration (users, login links, team owner, admin token).
@@ -528,7 +539,9 @@ impl Hook for ConsoleHook {
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .clear();
-                eprintln!("Restarting interrupted model draft");
+                if !self.json {
+                    eprintln!("Restarting interrupted model draft");
+                }
             }
             HarnessEvent::ToolStarted { call } => {
                 if !self.json {
@@ -758,6 +771,8 @@ async fn dispatch(command: Commands, data_dir: PathBuf) -> Result<()> {
 
         Commands::Skill { action } => run_skill(&data_dir, action).await,
 
+        Commands::Memory { profile, action } => run_memory(&data_dir, &profile, action).await,
+
         Commands::User { action } => {
             let store = Store::open(&data_dir)?;
             run_user(&store, action)
@@ -794,9 +809,11 @@ async fn run_serve(data_dir: PathBuf, args: ServeArgs) -> Result<()> {
             std::env::var("OCTOS_SOLO_LOGIN").as_deref(),
             Ok("1" | "true" | "TRUE" | "yes")
         );
+    let memory = octos_server::memory::new_shared_memory_manager(data_dir.clone());
     let backend = Arc::new(
         HarnessTurnBackend::new()
             .with_data_dir(data_dir)
+            .with_memory_manager(memory.clone())
             .with_allow_full_permission(solo)
             .with_allow_private_mcp_urls(octos_server::mcp::allow_private_urls(solo)),
     );
@@ -804,7 +821,13 @@ async fn run_serve(data_dir: PathBuf, args: ServeArgs) -> Result<()> {
     if args.stdio {
         let cfg = ServerConfig::new(SocketAddr::from(([127, 0, 0, 1], 0)), true, default_ws);
         let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
-        let state = AppState::with_shutdown(cfg, store, backend.clone(), shutdown_tx.clone());
+        let state = AppState::with_memory(
+            cfg,
+            store,
+            backend.clone(),
+            memory,
+            Some(shutdown_tx.clone()),
+        );
         GoalRunner::spawn(state.clone(), shutdown_rx);
         tracing::info!("octos serve listening on stdio [solo]");
 
@@ -857,7 +880,7 @@ async fn run_serve(data_dir: PathBuf, args: ServeArgs) -> Result<()> {
         "multi-user"
     };
     eprintln!("octos serve listening on http://{bind_addr} [{mode}]");
-    octos_server::serve(cfg, store, backend).await
+    octos_server::serve_with_memory(cfg, store, backend, memory).await
 }
 
 async fn run_chat(data_dir: PathBuf, args: ChatArgs) -> Result<()> {
@@ -1051,6 +1074,10 @@ async fn run_chat(data_dir: PathBuf, args: ChatArgs) -> Result<()> {
             "search",
             "subagent",
             "workflow_run",
+            "memory_search",
+            "memory_load",
+            "memory_note",
+            "record_memory_use",
         ];
         agent_config.tools = Some(
             names
@@ -1059,6 +1086,9 @@ async fn run_chat(data_dir: PathBuf, args: ChatArgs) -> Result<()> {
                     let group = match *name {
                         "exec_command" | "subagent" | "workflow_run" => "group:runtime",
                         "search" => "group:search",
+                        "memory_search" | "memory_load" | "memory_note" | "record_memory_use" => {
+                            "group:memory"
+                        }
                         _ => "group:fs",
                     };
                     let matches = |entry: &String| entry == name || entry == group;
@@ -1103,7 +1133,12 @@ async fn run_chat(data_dir: PathBuf, args: ChatArgs) -> Result<()> {
         }
     }
 
-    let agent = Agent::new(provider, agent_config).with_mcp(mcp);
+    let embedder = OpenAIEmbedder::from_env().map(|e| Arc::new(e) as Arc<dyn EmbeddingProvider>);
+    let mut agent = Agent::new(provider, agent_config).with_mcp(mcp);
+    match MemoryHandle::open(&data_dir, embedder) {
+        Ok(mem) => agent = agent.with_memory(mem),
+        Err(err) => eprintln!("warning: core memory disabled: {err}"),
+    }
     let inst = if interactive {
         instructions(&cwd, Some(&data_dir))?
     } else {
@@ -1708,85 +1743,46 @@ fn resolve_cli_primary_route_with(
     stored_route: Option<&octos_store::LlmRouteSecret>,
     env: impl Fn(&str) -> Option<String>,
 ) -> Result<(Protocol, String, Option<String>)> {
-    let (protocol, default_url, env_keys) = match (api_type, provider) {
-        (Some(at), Some(prov)) if is_dedicated_env_provider(prov) => {
-            let (at_proto, _, _) = at.settings();
-            let (prov_proto, prov_url, prov_keys) = parse_protocol(prov);
-            if at_proto != prov_proto {
-                bail!("--api-type conflicts with --provider `{prov}`");
-            }
-            (prov_proto, prov_url, prov_keys)
+    let saved = stored_route.filter(|_| api_type.is_none() && provider.is_none());
+    let primary_provider_name = provider
+        .or_else(|| saved.map(|r| r.config.provider.as_str()))
+        .unwrap_or("");
+    let (protocol, default_url, env_keys) = if is_dedicated_env_provider(primary_provider_name) {
+        let settings = parse_protocol(primary_provider_name);
+        if api_type.is_some_and(|at| at.settings().0 != settings.0) {
+            bail!("--api-type conflicts with --provider `{primary_provider_name}`");
         }
-        (Some(at), _) => at.settings(),
-        (None, Some(prov)) => {
-            if prov.eq_ignore_ascii_case("oasp") {
-                ApiType::Oasp.settings()
-            } else {
-                parse_protocol(prov)
-            }
-        }
-        (None, None) => {
-            if let Some(route) = stored_route {
-                if route.config.provider.eq_ignore_ascii_case("oasp") {
-                    ApiType::Oasp.settings()
-                } else {
-                    parse_protocol(&route.config.provider)
-                }
-            } else {
-                ApiType::Openai.settings()
-            }
-        }
+        settings
+    } else if let Some(at) = api_type {
+        at.settings()
+    } else if primary_provider_name.eq_ignore_ascii_case("oasp") {
+        ApiType::Oasp.settings()
+    } else if primary_provider_name.is_empty() {
+        ApiType::Openai.settings()
+    } else {
+        parse_protocol(primary_provider_name)
     };
-
-    let override_provider = api_type.is_some() || provider.is_some();
-    let stored_effective_url = stored_route
-        .map(|r| {
-            let u = r.config.base_url.trim();
-            if u.is_empty() { default_url } else { u }
-        })
+    let saved_url = saved
+        .map(|r| r.config.base_url.trim())
+        .filter(|u| !u.is_empty())
         .unwrap_or(default_url);
     let base_url = base_url_override
         .map(str::trim)
         .filter(|u| !u.is_empty())
-        .map(ToOwned::to_owned)
-        .or_else(|| {
-            (!override_provider)
-                .then(|| {
-                    stored_route
-                        .map(|r| r.config.base_url.clone())
-                        .filter(|u| !u.trim().is_empty())
-                })
-                .flatten()
-        })
-        .unwrap_or_else(|| default_url.to_string());
-
-    let primary_provider_name = provider
-        .or_else(|| {
-            (!override_provider)
-                .then(|| stored_route.map(|r| r.config.provider.as_str()))
-                .flatten()
-        })
-        .unwrap_or("");
-    let same_stored_target = base_url
-        .trim()
-        .trim_end_matches("/")
-        .eq_ignore_ascii_case(stored_effective_url.trim().trim_end_matches("/"));
-    let stored_primary_key = (!override_provider && same_stored_target)
-        .then(|| {
-            stored_route
-                .and_then(|r| r.api_key.clone())
-                .filter(|v| !v.trim().is_empty())
-        })
-        .flatten();
+        .unwrap_or(saved_url);
+    // URL paths can be case sensitive, even when the host is unchanged.
+    let stored_primary_key = saved
+        .filter(|_| base_url.trim_end_matches('/') == saved_url.trim_end_matches('/'))
+        .and_then(|r| r.api_key.as_deref());
     let api_key = resolve_cli_primary_api_key_with(
         primary_provider_name,
-        &base_url,
+        base_url,
         env_keys,
         cli_api_key,
-        stored_primary_key.as_deref(),
+        stored_primary_key,
         env,
     );
-    Ok((protocol, base_url, api_key))
+    Ok((protocol, base_url.to_owned(), api_key))
 }
 
 fn resolve_cli_primary_api_key_with(

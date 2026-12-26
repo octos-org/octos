@@ -43,6 +43,7 @@ pub mod features {
     pub const ONBOARDING_WORKSPACE_BROWSE_V1: &str = "onboarding.workspace_browse.v1";
     pub const MCP_CONNECTOR_MANAGE_V1: &str = "mcp.connector.manage.v1";
     pub const GOALS_V1: &str = "goals.v1";
+    pub const MEMORY_V1: &str = "memory.v1";
     pub const TEAM_WORKSPACES_V1: &str = "team.workspaces.v1";
     pub const TEAM_CONDITIONAL_WRITES_V1: &str = "team.conditional-writes.v1";
 
@@ -58,6 +59,7 @@ pub mod features {
         ONBOARDING_WORKSPACE_BROWSE_V1,
         MCP_CONNECTOR_MANAGE_V1,
         GOALS_V1,
+        MEMORY_V1,
     ];
 }
 
@@ -131,6 +133,20 @@ pub mod methods {
     pub const GOAL_RUN_NOW: &str = "goal/run_now";
     pub const GOAL_DELETE: &str = "goal/delete";
 
+    // Core memory (three-tier personal memory & recall index)
+    pub const MEMORY_OVERVIEW: &str = "memory/overview";
+    pub const MEMORY_ENTRIES: &str = "memory/entries";
+    pub const MEMORY_EDIT: &str = "memory/edit";
+    pub const MEMORY_DELETE: &str = "memory/delete";
+    pub const MEMORY_SEARCH: &str = "memory/search";
+    pub const MEMORY_LOAD: &str = "memory/load";
+    pub const MEMORY_REQUEST: &str = "memory/request";
+    pub const MEMORY_RECORDS: &str = "memory/records";
+    pub const MEMORY_RECORD_SOURCES: &str = "memory/record_sources";
+    pub const MEMORY_RECORD_DELETE: &str = "memory/record_delete";
+    pub const MEMORY_INGEST: &str = "memory/ingest";
+    pub const MEMORY_CONSOLIDATE: &str = "memory/consolidate";
+
     // Team workspaces
     pub const TEAM_OWNER_SET: &str = "team/owner/set";
     pub const TEAM_WORKSPACE_CREATE: &str = "team/workspace/create";
@@ -201,6 +217,18 @@ pub mod methods {
         GOAL_UPDATE,
         GOAL_RUN_NOW,
         GOAL_DELETE,
+        MEMORY_OVERVIEW,
+        MEMORY_ENTRIES,
+        MEMORY_EDIT,
+        MEMORY_DELETE,
+        MEMORY_SEARCH,
+        MEMORY_LOAD,
+        MEMORY_REQUEST,
+        MEMORY_RECORDS,
+        MEMORY_RECORD_SOURCES,
+        MEMORY_RECORD_DELETE,
+        MEMORY_INGEST,
+        MEMORY_CONSOLIDATE,
     ];
 
     pub const TEAM_METHODS: &[&str] = &[

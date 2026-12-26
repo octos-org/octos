@@ -44,7 +44,10 @@ pub fn validate_llm_base_url_static(
     allow_private: bool,
 ) -> Result<(), String> {
     let trimmed = raw_url.trim();
-    if provider.trim().eq_ignore_ascii_case("oasp") {
+    if matches!(
+        provider.trim().to_ascii_lowercase().as_str(),
+        "oasp" | "gaac-oasp"
+    ) {
         if allow_private {
             if trimmed.is_empty() {
                 return Err("OASP base_url must not be empty".into());
@@ -559,4 +562,15 @@ fn parse_mcp_tools(val: &Value) -> Vec<McpToolInfo> {
 
 pub fn new_shared_mcp_manager() -> Arc<McpManager> {
     Arc::new(McpManager::new())
+}
+
+#[test]
+fn gaac_oasp_obeys_oasp_host_policy() {
+    let url = "wss://infer.gaac.cloud/v1/oasp/ws";
+    assert!(validate_llm_base_url_static("gaac-oasp", url, true).is_ok());
+    assert_eq!(
+        validate_llm_base_url_static("gaac-oasp", url, false).is_ok(),
+        is_allowed_oasp_wss_host("infer.gaac.cloud")
+    );
+    assert!(validate_llm_base_url_static("gaac-oasp", "ws://127.0.0.1/", false).is_err());
 }

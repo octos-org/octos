@@ -1,4 +1,5 @@
 mod catalog;
+mod embedding;
 mod fallback;
 mod http;
 pub mod oasp;
@@ -11,6 +12,7 @@ use serde_json::Value;
 use std::{ops::AddAssign, sync::Arc, time::Duration};
 
 pub use catalog::{ModelLimits, model_limits};
+pub use embedding::{EmbedQueueFull, EmbeddingPriority, EmbeddingProvider, OpenAIEmbedder};
 pub use fallback::{FallbackEvent, FallbackProvider, NamedProvider};
 pub use http::{HttpProvider, build_http_client};
 pub use vertex::ServiceAccount;

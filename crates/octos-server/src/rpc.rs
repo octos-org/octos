@@ -1121,6 +1121,42 @@ pub async fn dispatch(
         methods::GOAL_DELETE => handle_goal_delete(state, identity, parse_params(params)?).await,
 
         // -------------------------------------------------------------------
+        // 2.6c Core three-tier memory & recall index
+        // -------------------------------------------------------------------
+        methods::MEMORY_OVERVIEW => {
+            crate::memory::handle_memory_overview(state, identity, params).await
+        }
+        methods::MEMORY_ENTRIES => {
+            crate::memory::handle_memory_entries(state, identity, params).await
+        }
+        methods::MEMORY_EDIT => crate::memory::handle_memory_edit(state, identity, params).await,
+        methods::MEMORY_DELETE => {
+            crate::memory::handle_memory_delete(state, identity, params).await
+        }
+        methods::MEMORY_SEARCH => {
+            crate::memory::handle_memory_search(state, identity, params).await
+        }
+        methods::MEMORY_LOAD => crate::memory::handle_memory_load(state, identity, params).await,
+        methods::MEMORY_REQUEST => {
+            crate::memory::handle_memory_request(state, identity, params).await
+        }
+        methods::MEMORY_RECORDS => {
+            crate::memory::handle_memory_records(state, identity, params).await
+        }
+        methods::MEMORY_RECORD_SOURCES => {
+            crate::memory::handle_memory_record_sources(state, identity, params).await
+        }
+        methods::MEMORY_RECORD_DELETE => {
+            crate::memory::handle_memory_record_delete(state, identity, params).await
+        }
+        methods::MEMORY_INGEST => {
+            crate::memory::handle_memory_ingest(state, identity, params).await
+        }
+        methods::MEMORY_CONSOLIDATE => {
+            crate::memory::handle_memory_consolidate(state, identity, params).await
+        }
+
+        // -------------------------------------------------------------------
         // 2.7 Minimal team workspaces & RBAC
         // -------------------------------------------------------------------
         methods::TEAM_OWNER_SET => {
@@ -1838,7 +1874,7 @@ async fn handle_turn_start(
     .unwrap_or(json!({})))
 }
 
-fn resolve_scoped_profile_id<'a>(
+pub(crate) fn resolve_scoped_profile_id<'a>(
     identity: &'a AuthIdentity,
     requested: Option<&'a str>,
 ) -> Result<&'a str, RpcError> {

@@ -83,6 +83,7 @@ pub struct HarnessTurnBackend {
     pending_questions: PendingQuestionMap,
     session_allowed_tools: SessionAllowedMap,
     data_dir: Option<PathBuf>,
+    memory: Option<Arc<crate::memory::MemoryManager>>,
     provider_override: Option<Arc<dyn LlmProvider>>,
     allow_full_permission: bool,
     allow_private_mcp_urls: bool,
@@ -106,6 +107,7 @@ impl HarnessTurnBackend {
             pending_questions: Arc::new(StdMutex::new(HashMap::new())),
             session_allowed_tools: Arc::new(StdMutex::new(HashMap::new())),
             data_dir: None,
+            memory: None,
             provider_override: None,
             allow_full_permission: false,
             allow_private_mcp_urls: false,
@@ -122,9 +124,19 @@ impl HarnessTurnBackend {
         self.session_tick.fetch_add(1, Ordering::Relaxed)
     }
 
-    /// Configure the global data directory so `<data_dir>/MEMORY.md` and skills are loaded.
+    /// Configure the global data directory so `<data_dir>/memory/` and skills are loaded.
     pub fn with_data_dir(mut self, data_dir: PathBuf) -> Self {
+        if self.memory.is_none() {
+            self.memory = Some(crate::memory::new_shared_memory_manager(data_dir.clone()));
+        }
         self.data_dir = Some(data_dir);
+        self
+    }
+
+    /// Share an existing [`crate::memory::MemoryManager`] with `AppState` so active
+    /// agent turns and OUP `memory/*` RPCs use the same open `RecallStore` handle.
+    pub fn with_memory_manager(mut self, memory: Arc<crate::memory::MemoryManager>) -> Self {
+        self.memory = Some(memory);
         self
     }
 
@@ -173,11 +185,22 @@ impl HarnessTurnBackend {
         }
     }
 
+    #[cfg(test)]
     fn get_or_open_session(
         &self,
         session_id: &str,
         workspace_root: &str,
         history: &[MessageRecord],
+    ) -> Result<Arc<AsyncMutex<HarnessSession>>> {
+        self.get_or_open_session_for_profile(session_id, workspace_root, history, None)
+    }
+
+    fn get_or_open_session_for_profile(
+        &self,
+        session_id: &str,
+        workspace_root: &str,
+        history: &[MessageRecord],
+        profile_id: Option<&str>,
     ) -> Result<Arc<AsyncMutex<HarnessSession>>> {
         let mut evicted = Vec::new();
         let arc = {
@@ -187,7 +210,12 @@ impl HarnessTurnBackend {
                 return Ok(existing.session.clone());
             }
             let ws = PathBuf::from(workspace_root);
-            let inst = instructions(&ws, self.data_dir.as_deref()).unwrap_or_default();
+            let scoped_data_dir = match (self.data_dir.as_deref(), profile_id) {
+                (Some(base), Some(pid)) => crate::memory::profile_memory_data_dir(base, pid).ok(),
+                (Some(base), None) => Some(base.to_path_buf()),
+                (None, _) => None,
+            };
+            let inst = instructions(&ws, scoped_data_dir.as_deref()).unwrap_or_default();
             let converted = convert_history(history);
             let session = HarnessSession::new(&ws)?
                 .with_read_roots(skill_read_roots(&ws, self.data_dir.as_deref()))
@@ -319,6 +347,16 @@ struct ResolvedProvider {
     provider: Arc<dyn LlmProvider>,
     warnings: Option<Warnings>,
     model: Option<String>,
+}
+
+pub(crate) async fn build_provider_for_route(
+    route: Option<&LlmRouteSecret>,
+    model_override: Option<&str>,
+    allow_private_urls: bool,
+) -> Result<Arc<dyn LlmProvider>> {
+    let resolved = resolve_route(route, model_override)?;
+    let http = build_single_http_provider(&resolved, allow_private_urls).await?;
+    Ok(Arc::new(http))
 }
 
 async fn build_single_http_provider(
@@ -1204,8 +1242,13 @@ impl TurnBackend for HarnessTurnBackend {
         });
 
         let provider_res = self.resolve_provider(&req).await;
-        let session_res =
-            self.get_or_open_session(&req.session_id, &req.workspace_root, &req.history);
+        let session_res = self.get_or_open_session_for_profile(
+            &req.session_id,
+            &req.workspace_root,
+            &req.history,
+            req.actor_user_id.as_deref(),
+        );
+        let memory_manager = self.memory.clone();
         let pending_approvals = self.pending_approvals.clone();
         let pending_questions = self.pending_questions.clone();
         let session_allowed_tools = self.session_allowed_tools.clone();
@@ -1281,7 +1324,12 @@ impl TurnBackend for HarnessTurnBackend {
                 PermissionProfile::ReadOnly => {
                     config.sandbox = true;
                     config.require_approval = false;
-                    config.tools = Some(vec!["read_file".into(), "search".into()]);
+                    config.tools = Some(vec![
+                        "read_file".into(),
+                        "search".into(),
+                        "memory_search".into(),
+                        "memory_load".into(),
+                    ]);
                 }
                 PermissionProfile::Sandbox => {
                     config.sandbox = true;
@@ -1301,7 +1349,16 @@ impl TurnBackend for HarnessTurnBackend {
                 allow_private_mcp_urls,
             )
             .await;
-            let agent = Agent::new(provider, config).with_mcp(mcp);
+            let mut agent = Agent::new(provider, config).with_mcp(mcp);
+            if let Some(ref mgr) = memory_manager {
+                let profile_id = req
+                    .actor_user_id
+                    .as_deref()
+                    .unwrap_or(crate::auth::SOLO_USER_ID);
+                if let Ok(mem_handle) = mgr.handle_for_profile(profile_id) {
+                    agent = agent.with_memory(mem_handle);
+                }
+            }
 
             let hook = HarnessHook {
                 session_id: req.session_id.clone(),
@@ -1448,6 +1505,39 @@ impl TurnBackend for HarnessTurnBackend {
                 description: Some(
                     "Ask the user structured clarifying questions during an interactive turn"
                         .into(),
+                ),
+                enabled: true,
+            },
+            ToolStatusItem {
+                name: "memory_search".into(),
+                source: "builtin".into(),
+                description: Some(
+                    "Search personal memory across knowledge-bank pages, episodes, and indexed records"
+                        .into(),
+                ),
+                enabled: true,
+            },
+            ToolStatusItem {
+                name: "memory_load".into(),
+                source: "builtin".into(),
+                description: Some(
+                    "Load full content for a memory record, bank entity, or MEMORY.md".into(),
+                ),
+                enabled: true,
+            },
+            ToolStatusItem {
+                name: "memory_note".into(),
+                source: "builtin".into(),
+                description: Some(
+                    "Stage an append-only observation, correction, or user memory request".into(),
+                ),
+                enabled: true,
+            },
+            ToolStatusItem {
+                name: "record_memory_use".into(),
+                source: "builtin".into(),
+                description: Some(
+                    "Report remembered entries that informed the answer for aging/retention".into(),
                 ),
                 enabled: true,
             },

@@ -140,7 +140,7 @@ mod tests {
         assert_eq!(gemini3.context_window, 1_048_576);
         assert_eq!(gemini3.max_output_tokens, 65_536);
 
-        // GAAC DeepSeek-V4.1-Flash catalog entry (1M ctx, 256K max output).
+        // GAAC DeepSeek-V4.1-Flash catalog entry (1M ctx, 384K max output).
         let ds41 = model_limits("gaac/deepseek-v4.1-flash").unwrap();
         assert_eq!(ds41.context_window, 1_048_576);
         assert_eq!(ds41.max_output_tokens, 384_000);
