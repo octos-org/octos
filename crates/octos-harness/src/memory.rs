@@ -189,6 +189,9 @@ impl MemoryHandle {
         if !emb.is_ready() || limit == 0 {
             return Ok(0);
         }
+        if self.recall.is_degraded() {
+            eyre::bail!("cannot reindex while the recall store is in degraded mode");
+        }
         let recall = self.recall.clone();
         let pending = tokio::task::spawn_blocking(move || recall.records_needing_vectors(limit))
             .await
@@ -244,7 +247,9 @@ impl MemoryHandle {
             eyre::bail!("memory_search needs a non-empty query");
         }
         if let Some(ref emb) = self.embedder
+            && emb.is_in_process()
             && emb.is_ready()
+            && !self.recall.is_degraded()
         {
             let _ = self.backfill_vectors(64).await;
         }
@@ -428,7 +433,16 @@ impl MemoryHandle {
         let vectors: Vec<Option<Vec<f32>>> = if let Some(ref emb) = self.embedder
             && emb.is_ready()
         {
-            let texts: Vec<String> = records.iter().map(Record::index_text).collect();
+            let texts: Vec<String> = records
+                .iter()
+                .map(|r| {
+                    if emb.is_in_process() {
+                        r.index_text()
+                    } else {
+                        format!("{}\n{}", r.title, r.abstract_)
+                    }
+                })
+                .collect();
             let refs: Vec<&str> = texts.iter().map(String::as_str).collect();
             match emb
                 .embed_with_priority(&refs, EmbeddingPriority::Background)
@@ -786,6 +800,57 @@ impl MemoryTools<'_> {
 mod tests {
     use super::*;
     use octos_memory::{AgentId, EpisodeOutcome, TaskId};
+
+    #[tokio::test]
+    async fn external_embedding_search_does_not_backfill_or_send_bodies() {
+        #[derive(Default)]
+        struct Capture(std::sync::Mutex<Vec<String>>);
+        #[async_trait::async_trait]
+        impl EmbeddingProvider for Capture {
+            fn dimension(&self) -> usize {
+                256
+            }
+            async fn embed(&self, texts: &[&str]) -> eyre::Result<Vec<Vec<f32>>> {
+                self.0
+                    .lock()
+                    .unwrap()
+                    .extend(texts.iter().map(|s| s.to_string()));
+                Ok(vec![vec![0.1; 256]; texts.len()])
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let capture = Arc::new(Capture::default());
+        let h = MemoryHandle::open(dir.path(), Some(capture.clone())).unwrap();
+        h.store()
+            .write_entity("alice", "# Alice\nExample\n\n## Notes\nPrivate details.")
+            .await
+            .unwrap();
+        h.sync_bank_to_recall_blocking().unwrap();
+        assert!(!h.recall().records_needing_vectors(1).unwrap().is_empty());
+        for _ in 0..2 {
+            h.search("lookup", vec![], vec![], None, None, 5)
+                .await
+                .unwrap();
+        }
+        let mut r = Record::new(
+            "sample",
+            RecordKind::Knowledge,
+            "test",
+            Utc::now(),
+            "title",
+            "summary",
+        );
+        r.body = Some("private record body".into());
+        h.ingest_records(vec![r]).await.unwrap();
+        assert_eq!(
+            *capture.0.lock().unwrap(),
+            ["lookup", "lookup", "title\nsummary"]
+        );
+        let second = MemoryHandle::open(dir.path(), Some(capture.clone())).unwrap();
+        assert!(second.recall().is_degraded());
+        assert!(second.backfill_vectors(64).await.is_err());
+        assert_eq!(capture.0.lock().unwrap().len(), 3);
+    }
 
     #[tokio::test]
     async fn memory_tools_search_load_note_and_usage_end_to_end() {

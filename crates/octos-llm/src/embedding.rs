@@ -66,6 +66,11 @@ pub trait EmbeddingProvider: Send + Sync {
         format!("embed-{}", self.dimension())
     }
 
+    /// Only in-process providers may automatically embed stored record bodies.
+    fn is_in_process(&self) -> bool {
+        false
+    }
+
     /// Whether this provider can currently produce vectors immediately.
     fn is_ready(&self) -> bool {
         true

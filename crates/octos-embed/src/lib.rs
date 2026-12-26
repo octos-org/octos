@@ -200,6 +200,10 @@ impl EmbeddingProvider for LocalEmbedder {
         format!("local/{stem}")
     }
 
+    fn is_in_process(&self) -> bool {
+        true
+    }
+
     fn is_ready(&self) -> bool {
         self.model_path.is_file()
     }
@@ -382,39 +386,22 @@ fn resolve_embedder_with_env(
 ) -> Option<Arc<dyn EmbeddingProvider>> {
     let env_mode =
         non_empty(env("OCTOS_EMBEDDING_PROVIDER")).and_then(|v| EmbeddingMode::parse(&v));
-    let env_has_http = non_empty(env("OCTOS_EMBEDDING_API_KEY")).is_some()
-        || non_empty(env("OCTOS_EMBEDDING_BASE_URL")).is_some();
-    let env_path = non_empty(env("OCTOS_EMBEDDING_MODEL_PATH"));
-    let env_disabled_local = env_path
-        .as_deref()
-        .is_some_and(|v| v.eq_ignore_ascii_case("none") || v.eq_ignore_ascii_case("off"));
-
-    let mode = env_mode.unwrap_or(cfg.provider);
-
-    // Explicit HTTP env vars override a file-level `local` or `auto` setting unless
-    // the caller also explicitly pinned `OCTOS_EMBEDDING_PROVIDER=local|none`.
-    if env_has_http && !matches!(env_mode, Some(EmbeddingMode::Local | EmbeddingMode::None)) {
-        return build_openai_embedder(cfg, env);
-    }
-
+    // A configured HTTP credential alone must not override a local or disabled route.
+    let path_set = non_empty(env("OCTOS_EMBEDDING_MODEL_PATH")).is_some();
+    let mode = match env_mode {
+        Some(mode) => mode,
+        None if path_set && cfg.provider != EmbeddingMode::None => EmbeddingMode::Local,
+        None => cfg.provider,
+    };
     match mode {
         EmbeddingMode::None => None,
         EmbeddingMode::Openai => build_openai_embedder(cfg, env),
-        EmbeddingMode::Local => {
-            if env_disabled_local {
-                None
-            } else {
-                build_local_embedder(data_dir, cfg, env)
-            }
+        EmbeddingMode::Local => build_local_embedder(data_dir, cfg, env),
+        EmbeddingMode::Auto if path_set || non_empty(cfg.model_path.clone()).is_some() => {
+            build_local_embedder(data_dir, cfg, env)
         }
         EmbeddingMode::Auto => {
-            if let Some(remote) = build_openai_embedder(cfg, env) {
-                return Some(remote);
-            }
-            if env_disabled_local {
-                return None;
-            }
-            build_local_embedder(data_dir, cfg, env)
+            build_openai_embedder(cfg, env).or_else(|| build_local_embedder(data_dir, cfg, env))
         }
     }
 }
@@ -423,23 +410,20 @@ fn resolve_embedder_with_env(
 /// `<data_dir>/config.json`'s `"embedding"` section (env overrides file config).
 pub fn resolve_embedder(data_dir: &Path) -> Result<Option<Arc<dyn EmbeddingProvider>>> {
     let cfg = load_embedding_config(data_dir)?;
+    if std::env::var_os("OCTOS_EMBEDDING_MODEL_PATH").is_some_and(|s| s.to_str().is_none()) {
+        return Ok(None);
+    }
     Ok(resolve_embedder_with_env(data_dir, &cfg, &|k| {
         std::env::var(k).ok()
     }))
 }
 
-/// Infallible wrapper around [`resolve_embedder`] that logs a warning and falls
-/// back to env-only resolution if `<data_dir>/config.json` is malformed.
+/// Use lexical search if the configured embedding route cannot be read.
 pub fn default_embedder(data_dir: &Path) -> Option<Arc<dyn EmbeddingProvider>> {
-    match resolve_embedder(data_dir) {
-        Ok(emb) => emb,
-        Err(err) => {
-            tracing::warn!("ignoring malformed embedding config: {err}");
-            resolve_embedder_with_env(data_dir, &EmbeddingConfig::default(), &|k| {
-                std::env::var(k).ok()
-            })
-        }
-    }
+    resolve_embedder(data_dir).unwrap_or_else(|_| {
+        tracing::warn!("cannot read embedding configuration, using lexical search");
+        None
+    })
 }
 
 #[cfg(test)]
@@ -506,14 +490,31 @@ mod tests {
         let env_none = |k: &str| (k == "OCTOS_EMBEDDING_PROVIDER").then(|| "none".to_string());
         assert!(resolve_embedder_with_env(dir.path(), &cfg, &env_none).is_none());
 
-        // 4. Env var OCTOS_EMBEDDING_BASE_URL overrides file provider="local" -> OpenAI HTTP.
+        // Only an explicit provider override switches a pinned local route to HTTP.
         let env_http = |k: &str| match k {
             "OCTOS_EMBEDDING_BASE_URL" => Some("http://127.0.0.1:11434/v1".into()),
             "OCTOS_EMBEDDING_MODEL" => Some("bge-m3".into()),
             "OCTOS_EMBEDDING_DIMENSIONS" => Some("1024".into()),
             _ => None,
         };
-        let emb = resolve_embedder_with_env(dir.path(), &cfg, &env_http).unwrap();
+        assert!(
+            resolve_embedder_with_env(dir.path(), &cfg, &env_http)
+                .unwrap()
+                .is_in_process()
+        );
+        let disabled = EmbeddingConfig {
+            provider: EmbeddingMode::None,
+            ..Default::default()
+        };
+        assert!(resolve_embedder_with_env(dir.path(), &disabled, &env_http).is_none());
+        let override_http = |k: &str| {
+            if k == "OCTOS_EMBEDDING_PROVIDER" {
+                Some("http".into())
+            } else {
+                env_http(k)
+            }
+        };
+        let emb = resolve_embedder_with_env(dir.path(), &cfg, &override_http).unwrap();
         assert_eq!(emb.provider_id(), "openai/bge-m3");
         assert_eq!(emb.dimension(), 1024);
 
@@ -536,6 +537,25 @@ mod tests {
         let emb = resolve_embedder_with_env(dir.path(), &cfg, &env_key).unwrap();
         assert_eq!(emb.provider_id(), "openai/text-embedding-v4");
         assert_eq!(emb.dimension(), 256);
+
+        for path in [
+            "off",
+            "none",
+            "missing-embed-model-test.gguf",
+            fake_gguf.to_str().unwrap(),
+        ] {
+            let path_env = |k: &str| match k {
+                "OCTOS_EMBEDDING_MODEL_PATH" => Some(path.to_owned()),
+                "OCTOS_EMBEDDING_API_KEY" => Some("test-only".into()),
+                _ => env_http(k),
+            };
+            let provider = resolve_embedder_with_env(dir.path(), &cfg, &path_env);
+            if Path::new(path).is_file() {
+                assert!(provider.unwrap().is_in_process());
+            } else {
+                assert!(provider.is_none());
+            }
+        }
 
         // 6. Env OCTOS_EMBEDDING_PROVIDER=local overrides file provider="openai".
         let env_force_local = |k: &str| match k {
