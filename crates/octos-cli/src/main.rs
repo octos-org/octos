@@ -493,14 +493,40 @@ impl Hook for ConsoleHook {
                 print!("{text}");
                 let _ = io::stdout().flush();
             }
+            HarnessEvent::Telemetry { data } => {
+                match data.get("phase").and_then(serde_json::Value::as_str) {
+                    Some("attempt_error") => {
+                        let attempt = data["attempt"].as_u64().unwrap_or(0);
+                        let kind = data["error_kind"].as_str().unwrap_or("unknown");
+                        let status = data["status"]
+                            .as_u64()
+                            .map_or_else(|| "-".to_owned(), |s| s.to_string());
+                        let retryable = data["retryable"].as_bool().unwrap_or(false);
+                        let delay_ms = data["retry_delay_ms"].as_u64().unwrap_or(0);
+                        let elapsed_ms = data["elapsed_ms"].as_u64().unwrap_or(0);
+                        eprintln!(
+                            "LLM attempt error attempt={attempt} kind={kind} status={status} retryable={retryable} retry_delay_ms={delay_ms} elapsed_ms={elapsed_ms}"
+                        );
+                    }
+                    Some("stream_progress") => {
+                        let attempt = data["attempt"].as_u64().unwrap_or(0);
+                        let elapsed_ms = data["elapsed_ms"].as_u64().unwrap_or(0);
+                        let semantic_frames = data["semantic_frames"].as_u64().unwrap_or(0);
+                        let idle_frames = data["idle_frames"].as_u64().unwrap_or(0);
+                        let sse_bytes = data["sse_bytes"].as_u64().unwrap_or(0);
+                        eprintln!(
+                            "LLM stream progress attempt={attempt} elapsed_ms={elapsed_ms} semantic_frames={semantic_frames} idle_frames={idle_frames} sse_bytes={sse_bytes}"
+                        );
+                    }
+                    _ => {}
+                }
+            }
             HarnessEvent::Reset => {
                 self.reasoning
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .clear();
-                if !self.json {
-                    eprintln!("Restarting interrupted model draft");
-                }
+                eprintln!("Restarting interrupted model draft");
             }
             HarnessEvent::ToolStarted { call } => {
                 if !self.json {

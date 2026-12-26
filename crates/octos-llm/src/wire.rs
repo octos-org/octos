@@ -955,10 +955,14 @@ pub(crate) struct Decoder {
     blocks: BTreeMap<usize, Block>,
     arguments: BTreeMap<usize, String>,
     item_ids: HashMap<String, usize>,
+    started_blocks: std::collections::HashSet<usize>,
+    stopped_blocks: std::collections::HashSet<usize>,
     route: Option<Arc<str>>,
     saw_refusal: bool,
+    refusal_done: Option<String>,
     pub(crate) reason: Option<StopReason>,
     usage: Usage,
+    progress_units: u64,
 }
 
 fn classify_stream_error(err: &Value) -> Error {
@@ -1041,6 +1045,16 @@ impl Decoder {
             route: Some(route),
             ..Self::default()
         }
+    }
+
+    /// Monotonic counter incremented only when a decoded SSE frame carries real semantic
+    /// progress (non-empty text/reasoning/tool-arg/signature delta, changed usage, or stop reason).
+    pub(crate) fn progress_units(&self) -> u64 {
+        self.progress_units
+    }
+
+    pub(crate) fn has_stop_reason(&self) -> bool {
+        self.reason.is_some()
     }
 
     #[cfg(test)]
@@ -1129,6 +1143,7 @@ impl Decoder {
             }
             _ => return,
         }
+        self.progress_units += 1;
         events.push(if thought {
             Event::ReasoningDelta(text.into())
         } else {
@@ -1142,6 +1157,7 @@ impl Decoder {
                 .as_u64()
                 .or_else(|| usage["prompt_cache_hit_tokens"].as_u64())
                 .unwrap_or_default();
+            let prev = self.usage;
             self.usage = Usage {
                 input_tokens: usage["prompt_tokens"]
                     .as_u64()
@@ -1150,6 +1166,9 @@ impl Decoder {
                 output_tokens: number(usage, "completion_tokens"),
                 cache_read_tokens: cache,
             };
+            if self.usage != prev {
+                self.progress_units += 1;
+            }
             events.push(Event::Usage(self.usage));
         }
         let choice = &v["choices"][0];
@@ -1181,24 +1200,40 @@ impl Decoder {
                     })
                 });
                 if let Block::ToolCall(call) = block {
-                    if !text(part, "id").is_empty() {
-                        call.id = text(part, "id").into();
+                    let mut touched = false;
+                    let id_part = text(part, "id");
+                    if !id_part.is_empty() && call.id != id_part {
+                        call.id = id_part.into();
+                        touched = true;
                     }
                     let name_part = text(&part["function"], "name");
                     if !name_part.is_empty()
                         && (call.name.is_empty() || call.name != name_part || name_part.len() < 2)
                     {
                         call.name.push_str(name_part);
+                        touched = true;
                     }
-                    self.arguments
-                        .entry(index)
-                        .or_default()
-                        .push_str(text(&part["function"], "arguments"));
+                    let args_part = text(&part["function"], "arguments");
+                    if !args_part.is_empty() {
+                        self.arguments.entry(index).or_default().push_str(args_part);
+                        touched = true;
+                    }
+                    if touched {
+                        self.progress_units += 1;
+                    }
                 }
             }
         }
-        if let Some(stop) = choice["finish_reason"].as_str() {
-            self.reason = Some(stop_reason(stop));
+        if let Some(stop) = choice["finish_reason"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let next = stop_reason(stop);
+            if self.reason != Some(next) {
+                self.reason = Some(next);
+                self.progress_units += 1;
+            }
         }
     }
 
@@ -1297,20 +1332,25 @@ impl Decoder {
         }
         let item_id = text(item, "id");
         let call_id = text(item, "call_id");
+        let prev_blocks_len = self.blocks.len();
         let slot = self.responses_slot(kind, item_id, call_id, index, added);
+        let mut changed = self.blocks.len() > prev_blocks_len;
         match self.blocks.get_mut(&slot) {
             Some(Block::ToolCall(call)) if kind == "function_call" => {
                 let name = text(item, "name");
-                if !name.is_empty() {
+                if !name.is_empty() && call.name != name {
                     call.name = name.to_owned();
+                    changed = true;
                 }
-                if text(item, "status") == "incomplete" {
+                if text(item, "status") == "incomplete" && !call.invalid_arguments {
                     call.invalid_arguments = true;
+                    changed = true;
                 }
                 // A final item can complete a partial arguments delta.
                 let args = text(item, "arguments");
-                if !args.is_empty() {
+                if !args.is_empty() && self.arguments.get(&slot).map(String::as_str) != Some(args) {
                     self.arguments.insert(slot, args.to_owned());
+                    changed = true;
                 }
             }
             Some(Block::ResponsesReasoning {
@@ -1321,8 +1361,10 @@ impl Decoder {
             }) if kind == "reasoning" => {
                 if let Some(ciphertext) =
                     item["encrypted_content"].as_str().filter(|s| !s.is_empty())
+                    && encrypted_content.as_deref() != Some(ciphertext)
                 {
                     *encrypted_content = Some(ciphertext.to_owned());
+                    changed = true;
                 }
                 for (name, parts) in [("summary", summary), ("content", content)] {
                     if let Some(values) = item[name].as_array() {
@@ -1330,8 +1372,9 @@ impl Decoder {
                             .iter()
                             .filter_map(|part| part["text"].as_str().map(str::to_owned))
                             .collect();
-                        if final_parts.iter().any(|p| !p.is_empty()) {
+                        if final_parts.iter().any(|p| !p.is_empty()) && *parts != final_parts {
                             *parts = final_parts;
+                            changed = true;
                         }
                     }
                 }
@@ -1341,22 +1384,31 @@ impl Decoder {
                     let mut full = String::new();
                     for part in parts {
                         match text(part, "type") {
-                            "refusal" => self.saw_refusal = true,
+                            "refusal" => {
+                                if !self.saw_refusal {
+                                    self.saw_refusal = true;
+                                    changed = true;
+                                }
+                            }
                             "output_text" => full.push_str(text(part, "text")),
                             _ => {}
                         }
                     }
-                    if !full.is_empty() {
+                    if !full.is_empty() && *buffer != full {
                         if let Some(rest) =
                             full.strip_prefix(buffer.as_str()).filter(|s| !s.is_empty())
                         {
                             events.push(Event::TextDelta(rest.into()));
                         }
                         *buffer = full;
+                        changed = true;
                     }
                 }
             }
             _ => return None,
+        }
+        if changed {
+            self.progress_units += 1;
         }
         Some(slot)
     }
@@ -1449,6 +1501,9 @@ impl Decoder {
                     let buf = &mut parts[part.min(last)];
                     if event_type.ends_with(".done") {
                         if let Some(t) = v["text"].as_str() {
+                            if !t.is_empty() && *buf != t {
+                                self.progress_units += 1;
+                            }
                             *buf = t.to_owned();
                         }
                     } else {
@@ -1457,13 +1512,25 @@ impl Decoder {
                             .unwrap_or_else(|| text(&v["delta"], "text"));
                         if !t.is_empty() {
                             buf.push_str(t);
+                            self.progress_units += 1;
                             events.push(Event::ReasoningDelta(t.into()));
                         }
                     }
                 }
             }
-            "response.refusal.delta" | "response.refusal.done" => {
-                self.saw_refusal = true;
+            "response.refusal.delta" => {
+                if !text(v, "delta").is_empty() {
+                    self.saw_refusal = true;
+                    self.progress_units += 1;
+                }
+            }
+            "response.refusal.done" => {
+                let refusal_text = text(v, "refusal");
+                if self.refusal_done.as_deref() != Some(refusal_text) {
+                    self.refusal_done = Some(refusal_text.to_owned());
+                    self.saw_refusal = true;
+                    self.progress_units += 1;
+                }
             }
             "response.output_item.added" | "response.output_item.done" => {
                 let added = event_type.ends_with(".added");
@@ -1481,19 +1548,25 @@ impl Decoder {
                 let slot =
                     self.responses_slot("function_call", item_id, text(v, "call_id"), index, false);
                 if event_type.ends_with(".delta") {
-                    self.arguments
-                        .entry(slot)
-                        .or_default()
-                        .push_str(text(v, "delta"));
+                    let delta = text(v, "delta");
+                    if !delta.is_empty() {
+                        self.arguments.entry(slot).or_default().push_str(delta);
+                        self.progress_units += 1;
+                    }
                 } else {
                     if let Some(Block::ToolCall(call)) = self.blocks.get_mut(&slot)
                         && let Some(name) = v["name"].as_str().filter(|s| !s.is_empty())
+                        && call.name != name
                     {
                         call.name = name.to_owned();
+                        self.progress_units += 1;
                     }
                     let args = text(v, "arguments");
-                    if !args.is_empty() {
+                    if !args.is_empty()
+                        && self.arguments.get(&slot).map(String::as_str) != Some(args)
+                    {
                         self.arguments.insert(slot, args.to_owned());
+                        self.progress_units += 1;
                     }
                 }
             }
@@ -1524,7 +1597,7 @@ impl Decoder {
                     .blocks
                     .values()
                     .any(|b| matches!(b, Block::ToolCall(_)));
-                self.reason = Some(if incomplete {
+                let next = if incomplete {
                     if response["incomplete_details"]["reason"].as_str() == Some("content_filter") {
                         StopReason::Refused
                     } else {
@@ -1536,7 +1609,11 @@ impl Decoder {
                     StopReason::ToolUse
                 } else {
                     StopReason::EndTurn
-                });
+                };
+                if self.reason != Some(next) {
+                    self.reason = Some(next);
+                    self.progress_units += 1;
+                }
             }
             "response.failed" => {
                 let response = &v["response"];
@@ -1561,48 +1638,71 @@ impl Decoder {
             "message_start" => self.anthropic_usage(&v["message"]["usage"], events),
             "message_delta" => {
                 self.anthropic_usage(&v["usage"], events);
-                if let Some(stop) = v["delta"]["stop_reason"].as_str() {
-                    self.reason = Some(stop_reason(stop));
+                if let Some(stop) = v["delta"]["stop_reason"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    let next = stop_reason(stop);
+                    if self.reason != Some(next) {
+                        self.reason = Some(next);
+                        self.progress_units += 1;
+                    }
                 }
             }
             "content_block_start" => {
                 let b = &v["content_block"];
+                let is_first = self.started_blocks.insert(index);
                 match text(b, "type") {
-                    "text" => self.delta(index, text(b, "text"), false, events),
+                    "text" => {
+                        if is_first {
+                            self.progress_units += 1;
+                        }
+                        self.delta(index, text(b, "text"), false, events);
+                    }
                     "thinking" => {
-                        self.blocks.insert(
-                            index,
-                            Block::Reasoning {
+                        if is_first {
+                            self.progress_units += 1;
+                        }
+                        self.blocks
+                            .entry(index)
+                            .or_insert_with(|| Block::Reasoning {
                                 text: String::new(),
                                 signature: b["signature"].as_str().map(str::to_owned),
-                            },
-                        );
+                            });
                         self.delta(index, text(b, "thinking"), true, events);
                     }
                     "redacted_thinking" => {
-                        self.blocks.insert(
-                            index,
-                            Block::RedactedReasoning {
+                        if is_first {
+                            self.progress_units += 1;
+                        }
+                        self.blocks
+                            .entry(index)
+                            .or_insert_with(|| Block::RedactedReasoning {
                                 data: text(b, "data").into(),
-                            },
-                        );
+                            });
                     }
                     "tool_use" => {
-                        self.blocks.insert(
-                            index,
+                        if is_first {
+                            self.progress_units += 1;
+                        }
+                        self.blocks.entry(index).or_insert_with(|| {
                             Block::ToolCall(ToolCall {
                                 id: text(b, "id").into(),
                                 name: text(b, "name").into(),
                                 arguments: b.get("input").cloned().unwrap_or_else(|| json!({})),
                                 invalid_arguments: true,
                                 signature: None,
-                            }),
-                        );
+                            })
+                        });
                     }
                     _ => {}
                 }
             }
             "content_block_stop" => {
+                if self.stopped_blocks.insert(index) {
+                    self.progress_units += 1;
+                }
                 if let Some(Block::ToolCall(call)) = self.blocks.get_mut(&index) {
                     call.invalid_arguments = false;
                 }
@@ -1612,18 +1712,21 @@ impl Decoder {
                 match text(d, "type") {
                     "text_delta" => self.delta(index, text(d, "text"), false, events),
                     "thinking_delta" => self.delta(index, text(d, "thinking"), true, events),
-                    "input_json_delta" => self
-                        .arguments
-                        .entry(index)
-                        .or_default()
-                        .push_str(text(d, "partial_json")),
+                    "input_json_delta" => {
+                        let partial = text(d, "partial_json");
+                        if !partial.is_empty() {
+                            self.arguments.entry(index).or_default().push_str(partial);
+                            self.progress_units += 1;
+                        }
+                    }
                     "signature_delta" => {
-                        if let Some(Block::Reasoning { signature, .. }) =
-                            self.blocks.get_mut(&index)
+                        let sig = text(d, "signature");
+                        if !sig.is_empty()
+                            && let Some(Block::Reasoning { signature, .. }) =
+                                self.blocks.get_mut(&index)
                         {
-                            signature
-                                .get_or_insert_with(String::new)
-                                .push_str(text(d, "signature"));
+                            signature.get_or_insert_with(String::new).push_str(sig);
+                            self.progress_units += 1;
                         }
                     }
                     _ => {}
@@ -1637,6 +1740,7 @@ impl Decoder {
         if !usage.is_object() {
             return;
         }
+        let prev = self.usage;
         if let Some(input) = usage["input_tokens"].as_u64()
             && (input > 0
                 || self.usage.input_tokens == 0
@@ -1651,11 +1755,15 @@ impl Decoder {
         if let Some(output) = usage["output_tokens"].as_u64() {
             self.usage.output_tokens = output;
         }
+        if self.usage != prev {
+            self.progress_units += 1;
+        }
         events.push(Event::Usage(self.usage));
     }
 
     fn gemini(&mut self, v: &Value, events: &mut Vec<Event>) {
         if let Some(usage) = v.get("usageMetadata") {
+            let prev = self.usage;
             let cache = number(usage, "cachedContentTokenCount");
             self.usage = Usage {
                 input_tokens: number(usage, "promptTokenCount").saturating_sub(cache),
@@ -1663,6 +1771,9 @@ impl Decoder {
                     .saturating_add(number(usage, "thoughtsTokenCount")),
                 cache_read_tokens: cache,
             };
+            if self.usage != prev {
+                self.progress_units += 1;
+            }
             events.push(Event::Usage(self.usage));
         }
         let candidate = &v["candidates"][0];
@@ -1670,6 +1781,7 @@ impl Decoder {
             for part in parts {
                 let new_index = self.blocks.len();
                 if let Some(call) = part.get("functionCall") {
+                    self.progress_units += 1;
                     self.blocks.insert(
                         new_index,
                         Block::ToolCall(ToolCall {
@@ -1715,29 +1827,49 @@ impl Decoder {
                                 },
                             );
                         }
-                        if let Some(sig) = signature {
-                            self.attach_gemini_signature(index, sig);
+                        if let Some(sig) = signature
+                            && self.attach_gemini_signature(index, sig)
+                        {
+                            self.progress_units += 1;
                         }
-                    } else if let Some(sig) = signature {
-                        self.attach_gemini_signature(new_index, sig);
+                    } else if let Some(sig) = signature
+                        && self.attach_gemini_signature(new_index, sig)
+                    {
+                        self.progress_units += 1;
                     }
                 }
             }
         }
-        if let Some(stop) = candidate["finishReason"].as_str() {
-            self.reason = Some(stop_reason(stop));
-        } else if v["promptFeedback"]["blockReason"].is_string() {
+        if let Some(stop) = candidate["finishReason"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let next = stop_reason(stop);
+            if self.reason != Some(next) {
+                self.reason = Some(next);
+                self.progress_units += 1;
+            }
+        } else if v["promptFeedback"]["blockReason"]
+            .as_str()
+            .is_some_and(|s| !s.trim().is_empty())
+            && self.reason != Some(StopReason::Refused)
+        {
             self.reason = Some(StopReason::Refused);
+            self.progress_units += 1;
         }
     }
 
-    fn attach_gemini_signature(&mut self, preferred_index: usize, signature: &str) {
+    fn attach_gemini_signature(&mut self, preferred_index: usize, signature: &str) -> bool {
         if let Some(Block::Reasoning {
             signature: stored, ..
         }) = self.blocks.get_mut(&preferred_index)
         {
-            *stored = Some(signature.into());
-            return;
+            if stored.as_deref() != Some(signature) {
+                *stored = Some(signature.into());
+                return true;
+            }
+            return false;
         }
         if let Some((
             _,
@@ -1754,7 +1886,18 @@ impl Decoder {
             )
         }) {
             *stored = Some(signature.into());
-            return;
+            return true;
+        }
+        if let Some((
+            _,
+            Block::Reasoning {
+                signature: Some(prev),
+                ..
+            },
+        )) = self.blocks.last_key_value()
+            && prev == signature
+        {
+            return false;
         }
         let next = self.blocks.len();
         self.blocks.insert(
@@ -1764,6 +1907,12 @@ impl Decoder {
                 signature: Some(signature.into()),
             },
         );
+        true
+    }
+
+    #[cfg(test)]
+    pub(crate) fn block_count(&self) -> usize {
+        self.blocks.len()
     }
 }
 

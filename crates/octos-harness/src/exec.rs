@@ -118,6 +118,24 @@ const SPILL_CONFIRMED: u8 = 1;
 const SPILL_CAPPED: u8 = 2;
 const SPILL_FAILED: u8 = 3;
 
+const SPILL_FAIL_NONE: u8 = 0;
+const SPILL_FAIL_IO: u8 = 1;
+const SPILL_FAIL_QUEUE_FULL: u8 = 2;
+const SPILL_FAIL_FLUSH_TIMEOUT: u8 = 3;
+const SPILL_FAIL_FLUSH_FAILED: u8 = 4;
+const SPILL_FAIL_REGISTRY_CLOSED: u8 = 5;
+
+fn spill_fail_reason_label(code: u8) -> &'static str {
+    match code {
+        SPILL_FAIL_IO => "io_error",
+        SPILL_FAIL_QUEUE_FULL => "queue_full",
+        SPILL_FAIL_FLUSH_TIMEOUT => "flush_timeout",
+        SPILL_FAIL_FLUSH_FAILED => "flush_failed",
+        SPILL_FAIL_REGISTRY_CLOSED => "registry_closed",
+        _ => "failed",
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum FlushOutcome {
     Ok { capped: bool, written: usize },
@@ -154,6 +172,7 @@ enum SpillControlOp {
 struct SpillStatus {
     state: AtomicU8,
     written: AtomicUsize,
+    fail_reason: AtomicU8,
 }
 
 impl SpillStatus {
@@ -161,7 +180,22 @@ impl SpillStatus {
         Self {
             state: AtomicU8::new(SPILL_PENDING),
             written: AtomicUsize::new(0),
+            fail_reason: AtomicU8::new(SPILL_FAIL_NONE),
         }
+    }
+
+    fn mark_failed(&self, reason: u8) {
+        let _ = self.fail_reason.compare_exchange(
+            SPILL_FAIL_NONE,
+            reason,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
+        self.state.store(SPILL_FAILED, Ordering::Release);
+    }
+
+    fn fail_reason_label(&self) -> &'static str {
+        spill_fail_reason_label(self.fail_reason.load(Ordering::Acquire))
     }
 }
 
@@ -407,7 +441,7 @@ impl SpillWriter {
                     } else {
                         let _ = std::fs::remove_file(path);
                         self.open_count.store(open.len(), Ordering::Release);
-                        status.state.store(SPILL_FAILED, Ordering::Release);
+                        status.mark_failed(SPILL_FAIL_FLUSH_FAILED);
                         FlushOutcome::Failed
                     }
                 } else {
@@ -433,13 +467,13 @@ impl SpillWriter {
                             opts.mode(0o600);
                         }
                         let Ok(mut file) = opts.open(&path) else {
-                            status.state.store(SPILL_FAILED, Ordering::Release);
+                            status.mark_failed(SPILL_FAIL_IO);
                             continue;
                         };
                         if !registry.register(path.clone()) {
                             drop(file);
                             let _ = std::fs::remove_file(&path);
-                            status.state.store(SPILL_FAILED, Ordering::Release);
+                            status.mark_failed(SPILL_FAIL_REGISTRY_CLOSED);
                             continue;
                         }
                         let (slice_len, capped) = if data.len() > self.max_bytes {
@@ -450,7 +484,7 @@ impl SpillWriter {
                         if slice_len > 0 && file.write_all(&data[..slice_len]).is_err() {
                             drop(file);
                             let _ = std::fs::remove_file(&path);
-                            status.state.store(SPILL_FAILED, Ordering::Release);
+                            status.mark_failed(SPILL_FAIL_IO);
                             continue;
                         }
                         open.insert(
@@ -495,7 +529,7 @@ impl SpillWriter {
                         if slice_len > 0 && entry.file.write_all(&data[..slice_len]).is_err() {
                             let entry = open.remove(&id).expect("entry present");
                             self.open_count.store(open.len(), Ordering::Release);
-                            entry.status.state.store(SPILL_FAILED, Ordering::Release);
+                            entry.status.mark_failed(SPILL_FAIL_IO);
                             drop(entry.file);
                             let _ = std::fs::remove_file(entry.path);
                             continue;
@@ -568,7 +602,7 @@ enum SpillState {
         capped: bool,
         written: usize,
     },
-    Failed,
+    Failed(&'static str),
 }
 
 impl Drop for Buffer {
@@ -577,7 +611,7 @@ impl Drop for Buffer {
             SpillState::Active { id, writer, .. } | SpillState::Flushing { id, writer, .. } => {
                 writer.abort(*id);
             }
-            SpillState::Inactive | SpillState::Flushed { .. } | SpillState::Failed => {}
+            SpillState::Inactive | SpillState::Flushed { .. } | SpillState::Failed(_) => {}
         }
     }
 }
@@ -649,10 +683,10 @@ impl Buffer {
                                 status,
                             };
                         } else {
-                            self.spill = SpillState::Failed;
+                            self.spill = SpillState::Failed("queue_full");
                         }
                     } else {
-                        self.spill = SpillState::Failed;
+                        self.spill = SpillState::Failed("writer_unavailable");
                     }
                 }
                 SpillState::Active {
@@ -660,8 +694,9 @@ impl Buffer {
                 } => match status.state.load(Ordering::Acquire) {
                     SPILL_FAILED => {
                         let id = *id;
+                        let reason = status.fail_reason_label();
                         let writer = writer.clone();
-                        self.spill = SpillState::Failed;
+                        self.spill = SpillState::Failed(reason);
                         writer.abort(id);
                     }
                     // Once capped, stop enqueuing immediately so queue pressure cannot turn a
@@ -669,15 +704,15 @@ impl Buffer {
                     SPILL_CAPPED => {}
                     _ => {
                         if !writer.enqueue_write(*id, bytes.to_vec()) {
-                            status.state.store(SPILL_FAILED, Ordering::Release);
-                            self.spill = SpillState::Failed;
+                            status.mark_failed(SPILL_FAIL_QUEUE_FULL);
+                            self.spill = SpillState::Failed(status.fail_reason_label());
                         }
                     }
                 },
                 SpillState::Inactive
                 | SpillState::Flushing { .. }
                 | SpillState::Flushed { .. }
-                | SpillState::Failed => {}
+                | SpillState::Failed(_) => {}
             }
         }
         self.end += bytes.len() as u64;
@@ -704,8 +739,9 @@ impl Buffer {
                 status,
             } => {
                 if status.state.load(Ordering::Acquire) == SPILL_FAILED {
+                    let reason = status.fail_reason_label();
                     writer.abort(id);
-                    self.spill = SpillState::Failed;
+                    self.spill = SpillState::Failed(reason);
                     None
                 } else {
                     let rx = writer.enqueue_flush(id);
@@ -739,18 +775,23 @@ impl Buffer {
         }
     }
 
-    fn mark_spill_failed_and_abort(&mut self) {
-        let prev = std::mem::replace(&mut self.spill, SpillState::Failed);
-        if let SpillState::Flushing {
-            id, writer, status, ..
-        }
-        | SpillState::Active {
-            id, writer, status, ..
-        } = prev
-        {
-            status.state.store(SPILL_FAILED, Ordering::Release);
-            writer.abort(id);
-        }
+    fn mark_spill_failed_and_abort(&mut self, reason_code: u8) {
+        let prev = std::mem::replace(&mut self.spill, SpillState::Inactive);
+        let label = match prev {
+            SpillState::Flushing {
+                id, writer, status, ..
+            }
+            | SpillState::Active {
+                id, writer, status, ..
+            } => {
+                status.mark_failed(reason_code);
+                let label = status.fail_reason_label();
+                writer.abort(id);
+                label
+            }
+            _ => spill_fail_reason_label(reason_code),
+        };
+        self.spill = SpillState::Failed(label);
     }
 
     // Overlapping polls take their cursor before waiting. Keep the bounded tail
@@ -801,10 +842,15 @@ impl Buffer {
                             self.end,
                             path.display()
                         ),
-                        _ => "[output truncated; spill log unavailable]\n".into(),
+                        _ => format!(
+                            "[output truncated; spill log unavailable ({})]\n",
+                            status.fail_reason_label()
+                        ),
                     }
                 }
-                SpillState::Failed => "[output truncated; spill log unavailable]\n".into(),
+                SpillState::Failed(reason) => {
+                    format!("[output truncated; spill log unavailable ({reason})]\n")
+                }
                 SpillState::Inactive => {
                     if start < oldest {
                         "[output truncated]\n".into()
@@ -1045,8 +1091,11 @@ impl Commands {
                     Ok(Ok(FlushOutcome::Ok { capped, written })) => {
                         buffer.mark_spill_flushed(capped, written);
                     }
-                    _ => {
-                        buffer.mark_spill_failed_and_abort();
+                    Err(_) => {
+                        buffer.mark_spill_failed_and_abort(SPILL_FAIL_FLUSH_TIMEOUT);
+                    }
+                    Ok(Ok(FlushOutcome::Failed)) | Ok(Err(_)) => {
+                        buffer.mark_spill_failed_and_abort(SPILL_FAIL_FLUSH_FAILED);
                     }
                 }
             }
@@ -1920,6 +1969,7 @@ mod tests {
             std::thread::sleep(Duration::from_millis(5));
         }
         assert_eq!(status5.state.load(Ordering::Acquire), SPILL_FAILED);
+        assert_eq!(status5.fail_reason_label(), "io_error");
         writer4.abort(99);
         // Synchronize with writer via a dummy flush on another unused id.
         let _ = tokio::time::timeout(Duration::from_secs(2), writer4.enqueue_flush(100)).await;
@@ -1927,6 +1977,15 @@ mod tests {
             std::fs::read_to_string(&existing_path).unwrap(),
             "keep-me-intact",
             "Abort after create_new collision must never delete a pre-existing file"
+        );
+
+        // 5. Missing pre-warmed writer reports explicit `(writer_unavailable)` reason code.
+        let mut buf5 = Buffer::new(true, None, Arc::new(SpillRegistry::default()));
+        buf5.append(&vec![b'z'; OUTPUT_BYTES + 10]);
+        let snap5 = buf5.snapshot(0, true);
+        assert!(
+            snap5.contains("spill log unavailable (writer_unavailable)"),
+            "{snap5}"
         );
 
         writer3.shutdown();
