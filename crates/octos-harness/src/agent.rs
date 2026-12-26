@@ -182,10 +182,11 @@ impl Session {
         })
     }
 
-    /// End the session, and wait until its provider has let go of the
-    /// context it kept for it. Dropping a session tells the provider too,
-    /// without waiting: a process about to exit may be gone before that.
+    /// End the session, kill and reap any spawned command groups, and wait until its
+    /// provider has let go of the context it kept for it. Dropping a session tells the
+    /// provider too, without waiting: a process about to exit may be gone before that.
     pub async fn close(mut self) -> Result<(), octos_llm::Error> {
+        self.commands.stop_all_and_wait().await;
         let Some(mut context) = self.context.take() else {
             return Ok(());
         };
@@ -350,9 +351,9 @@ impl Agent {
         let result = self
             .run(session, blocks, hook, cancel, false, &budget)
             .await;
-        if cancel.is_cancelled() {
-            session.commands.stop_foreground_and_wait().await;
-        }
+        // Reap any turn-scoped foreground commands (including auto-yielded ones) on both
+        // normal completion and cancellation; explicit `background=true` daemons survive.
+        session.commands.stop_foreground_and_wait().await;
         // Another turn may follow after a while.
         if let (true, Some(context)) = (self.config.keep_between_turns, &session.context) {
             context.tell(Told::Idle);

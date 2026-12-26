@@ -1,4 +1,8 @@
-use std::{path::Path, time::Duration};
+use std::{
+    path::Path,
+    sync::{Arc, OnceLock},
+    time::Duration,
+};
 
 use base64::{Engine, engine::general_purpose::STANDARD};
 use eyre::{Result, bail, eyre};
@@ -6,10 +10,23 @@ use globset::Glob;
 use octos_llm::{Block, ToolCall, ToolSpec};
 use regex::Regex;
 use serde_json::{Value, json};
+use tokio::sync::Semaphore;
 
-use crate::{UserQuestion, context, exec::Commands, patch, workspace::Workspace};
+use crate::{
+    UserQuestion, context,
+    exec::{Commands, DEFAULT_DEADLINE, DEFAULT_WAIT, MAX_DEADLINE, MAX_WAIT},
+    patch,
+    workspace::Workspace,
+};
 
 const OUTPUT_LIMIT: usize = 24_000;
+const MAX_CONCURRENT_FS_OPS: usize = 8;
+
+fn fs_blocking_semaphore() -> Arc<Semaphore> {
+    static SEM: OnceLock<Arc<Semaphore>> = OnceLock::new();
+    SEM.get_or_init(|| Arc::new(Semaphore::new(MAX_CONCURRENT_FS_OPS)))
+        .clone()
+}
 
 pub(crate) struct Output {
     pub content: Vec<Block>,
@@ -57,10 +74,10 @@ pub(crate) fn specs(allowed: Option<&[String]>, child: bool) -> Vec<ToolSpec> {
     let mut tools = vec![
         spec(
             "exec_command",
-            "Run a shell command in the workspace. The command keeps running after yield_time_ms; poll using job_id. Use background for a long-running process.",
+            "Run a shell command in the workspace and wait for it to finish (default 60s, up to 600s). Combine related read-only checks into one command when practical. Use timeout_ms for a hard deadline, yield_time_ms to yield early with job_id, background=true for a long-running daemon, or job_id (optionally cancel=true) to poll/stop an existing job.",
             &[],
             json!({
-                "cmd":string,"cwd":string,"yield_time_ms":int,"timeout_ms":int,"background":boolean,"job_id":int
+                "cmd":string,"cwd":string,"yield_time_ms":int,"timeout_ms":int,"background":boolean,"job_id":int,"cancel":boolean
             }),
         ),
         spec(
@@ -295,7 +312,9 @@ pub(crate) fn read_only(call: &ToolCall) -> bool {
                 .and_then(Value::as_u64)
                 .is_some()
             && call.arguments.get("cmd").is_none()
-            && call.arguments.get("command").is_none())
+            && call.arguments.get("command").is_none()
+            && call.arguments.get("cancel") != Some(&Value::Bool(true))
+            && call.arguments.get("kill") != Some(&Value::Bool(true)))
 }
 
 pub(crate) async fn run(
@@ -307,19 +326,36 @@ pub(crate) async fn run(
 ) -> Result<Output> {
     let args = &call.arguments;
     if call.name == "exec_command" {
-        let wait = Duration::from_millis(
-            args["yield_time_ms"]
-                .as_u64()
-                .or_else(|| args["timeout_ms"].as_u64())
-                .unwrap_or(10_000)
-                .min(120_000),
-        );
+        let yield_arg = args.get("yield_time_ms").and_then(Value::as_u64);
+        let timeout_arg = args.get("timeout_ms").and_then(Value::as_u64);
+        let cancel_job = args.get("cancel") == Some(&Value::Bool(true))
+            || args.get("kill") == Some(&Value::Bool(true));
+
         let (text, error) = if let Some(job_id) = args.get("job_id") {
             let id = job_id
                 .as_u64()
                 .ok_or_else(|| eyre!("job_id must be a non-negative integer"))?;
-            commands.poll(id, wait).await?
+            if args.get("cmd").is_some_and(|v| !v.is_null())
+                || args.get("command").is_some_and(|v| !v.is_null())
+            {
+                bail!(
+                    "cannot pass both job_id and cmd; omit cmd to poll or cancel job_id={id}, or omit job_id to start a new command"
+                );
+            }
+            if cancel_job {
+                commands.stop_job(id).await?
+            } else {
+                let wait = yield_arg
+                    .or(timeout_arg)
+                    .map(Duration::from_millis)
+                    .unwrap_or(DEFAULT_WAIT)
+                    .min(MAX_WAIT);
+                commands.poll(id, wait).await?
+            }
         } else {
+            if cancel_job {
+                bail!("cancel=true requires job_id");
+            }
             let cmd = args["cmd"]
                 .as_str()
                 .or_else(|| args["command"].as_str())
@@ -329,6 +365,23 @@ pub(crate) async fn run(
                 .or_else(|| args["workdir"].as_str())
                 .unwrap_or(".");
             let cwd = resolve_exec_cwd(workspace, raw_cwd)?;
+            let background = args["background"].as_bool().unwrap_or(false);
+            let deadline = timeout_arg
+                .map(|ms| Duration::from_millis(ms.max(1)).min(MAX_DEADLINE))
+                .unwrap_or(DEFAULT_DEADLINE);
+            let wait = if let Some(yield_ms) = yield_arg {
+                Duration::from_millis(yield_ms).min(MAX_WAIT)
+            } else if timeout_arg.is_some() {
+                if deadline <= MAX_WAIT {
+                    // Wait slightly past deadline so the process-group kill & reap finishes
+                    // cleanly and reports `Exit: time limit exceeded` rather than racing into yield.
+                    deadline.saturating_add(Duration::from_secs(3))
+                } else {
+                    MAX_WAIT
+                }
+            } else {
+                DEFAULT_WAIT
+            };
             commands
                 .exec(
                     cmd,
@@ -336,7 +389,8 @@ pub(crate) async fn run(
                     &cwd,
                     confined,
                     wait,
-                    args["background"].as_bool().unwrap_or(false),
+                    deadline,
+                    background,
                 )
                 .await?
         };
@@ -347,7 +401,12 @@ pub(crate) async fn run(
     let workspace = workspace.clone();
     let args = args.clone();
     let name = call.name.clone();
+    let _permit = fs_blocking_semaphore()
+        .acquire_owned()
+        .await
+        .map_err(|error| eyre!("filesystem worker pool unavailable: {error}"))?;
     tokio::task::spawn_blocking(move || {
+        let _permit = _permit;
         let args = &args;
         let path = args["path"].as_str().or_else(|| args["file_path"].as_str());
         match name.as_str() {
@@ -393,6 +452,7 @@ pub(crate) async fn run(
                 let body = args["patch"]
                     .as_str()
                     .or_else(|| args["diff"].as_str())
+                    .or_else(|| args["input"].as_str())
                     .ok_or_else(|| eyre!("patch is required"))?;
                 Ok(Output::text(patch::apply(
                     &workspace, path, body, confined,
@@ -470,11 +530,28 @@ fn read_file(
         )));
     }
     let text = String::from_utf8_lossy(&bytes);
+    let total_lines = text.lines().count();
     let offset = args["offset"].as_u64().unwrap_or(1).max(1) as usize - 1;
     let limit = args["limit"].as_u64().unwrap_or(400).clamp(1, 2000) as usize;
+    if total_lines > 0 && offset >= total_lines {
+        return Ok(Output::text(format!(
+            "[offset {} is past end of file ({total_lines} lines total)]\n",
+            offset + 1
+        )));
+    }
     let mut out = String::new();
+    let mut shown = 0usize;
     for (i, line) in text.lines().enumerate().skip(offset).take(limit) {
         out.push_str(&format!("{:>5} | {line}\n", i + 1));
+        shown += 1;
+    }
+    let shown_end = offset + shown;
+    if shown_end < total_lines {
+        out.push_str(&format!(
+            "[Showing lines {}-{shown_end} of {total_lines}; use offset={} to read more]\n",
+            offset + 1,
+            shown_end + 1
+        ));
     }
     Ok(Output::text(out))
 }
@@ -513,8 +590,10 @@ fn search(
         })
         .transpose()?;
     let limit = args["limit"].as_u64().unwrap_or(80).clamp(1, 400) as usize;
+    const MAX_WALK_ENTRIES: usize = 20_000;
     let mut output = Vec::new();
     let mut bytes = 0;
+    let mut truncated_reason: Option<&'static str> = None;
     let mut walker = ignore::WalkBuilder::new(&root);
     walker
         .hidden(false)
@@ -522,7 +601,14 @@ fn search(
         .git_ignore(true)
         .follow_links(false)
         .filter_entry(|e| e.file_name() != ".git");
-    for entry in walker.build().take(20_000).flatten() {
+    for (walked, entry) in walker.build().enumerate() {
+        if walked >= MAX_WALK_ENTRIES {
+            truncated_reason = Some("entry walk cap");
+            break;
+        }
+        let Ok(entry) = entry else {
+            continue;
+        };
         if !entry.file_type().is_some_and(|e| e.is_file()) {
             continue;
         }
@@ -542,27 +628,47 @@ fn search(
             };
             for (index, line) in content.lines().enumerate() {
                 if pattern.is_match(line) {
-                    let line = format!("{display}:{}:{}", index + 1, context::shorten(line, 1200));
-                    bytes += line.len();
-                    output.push(line);
-                    if output.len() >= limit || bytes >= OUTPUT_LIMIT {
+                    if output.len() >= limit {
+                        truncated_reason = Some("match limit");
                         break;
                     }
+                    let line = format!("{display}:{}:{}", index + 1, context::shorten(line, 1200));
+                    if bytes + line.len() > OUTPUT_LIMIT && !output.is_empty() {
+                        truncated_reason = Some("output size limit");
+                        break;
+                    }
+                    bytes += line.len();
+                    output.push(line);
                 }
             }
         } else {
+            if output.len() >= limit {
+                truncated_reason = Some("match limit");
+                break;
+            }
             let path = display.to_string();
+            if bytes + path.len() > OUTPUT_LIMIT && !output.is_empty() {
+                truncated_reason = Some("output size limit");
+                break;
+            }
             bytes += path.len();
             output.push(path);
         }
-        if output.len() >= limit || bytes >= OUTPUT_LIMIT {
+        if truncated_reason.is_some() {
             break;
         }
     }
     if output.is_empty() {
         return Ok(Output::text("No matches"));
     }
-    Ok(Output::text(output.join("\n")))
+    let mut joined = output.join("\n");
+    if let Some(reason) = truncated_reason {
+        joined.push_str(&format!(
+            "\n[Results truncated at {} item(s) ({reason}); narrow `path`/`glob` or increase `limit` (max 400)]",
+            output.len()
+        ));
+    }
+    Ok(Output::text(joined))
 }
 
 #[cfg(test)]
@@ -599,7 +705,142 @@ mod tests {
         assert!(!read_only(&exec_call(
             json!({"job_id": 1, "command": "echo pwn"})
         )));
+        assert!(!read_only(&exec_call(json!({"job_id": 1, "cancel": true}))));
+        assert!(!read_only(&exec_call(json!({"job_id": 1, "kill": true}))));
         assert!(!read_only(&exec_call(json!({"cmd": "ls"}))));
+    }
+
+    #[tokio::test]
+    async fn exec_command_rejects_ambiguous_job_id_with_cmd_and_supports_cancel() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = Workspace::new(dir.path()).unwrap();
+        let commands = Commands::default();
+
+        let err = run(
+            &workspace,
+            &commands,
+            &exec_call(json!({"job_id": 1, "cmd": "echo hi"})),
+            false,
+            false,
+        )
+        .await
+        .err()
+        .expect("passing both job_id and cmd must fail loudly");
+        assert!(
+            err.to_string().contains("cannot pass both job_id and cmd"),
+            "{err}"
+        );
+
+        let started = run(
+            &workspace,
+            &commands,
+            &exec_call(json!({"cmd": "sleep 30", "background": true})),
+            false,
+            false,
+        )
+        .await
+        .unwrap();
+        assert!(!started.is_error);
+        let stopped = run(
+            &workspace,
+            &commands,
+            &exec_call(json!({"job_id": 1, "cancel": true})),
+            false,
+            false,
+        )
+        .await
+        .unwrap();
+        assert!(!stopped.is_error);
+        let Block::Text { text } = &stopped.content[0] else {
+            panic!("expected text block");
+        };
+        assert!(text.contains("Stopped job 1"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn apply_patch_accepts_input_alias_and_read_search_report_truncation() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("sample.txt");
+        let body: String = (1..=15).map(|i| format!("line-{i}\n")).collect();
+        std::fs::write(&file, &body).unwrap();
+        for i in 0..6 {
+            std::fs::write(dir.path().join(format!("m{i}.txt")), "needle\n").unwrap();
+        }
+        let workspace = Workspace::new(dir.path()).unwrap();
+        let commands = Commands::default();
+
+        // 1. `apply_patch` accepts Codex-style `input` parameter alias.
+        let patch_call = ToolCall {
+            id: "p1".into(),
+            name: "apply_patch".into(),
+            arguments: json!({
+                "input": "*** Begin Patch\n*** Update File: sample.txt\n@@\n line-1\n-line-2\n+line-2-patched\n line-3\n*** End Patch"
+            }),
+            signature: None,
+            invalid_arguments: false,
+        };
+        let patched = run(&workspace, &commands, &patch_call, false, false)
+            .await
+            .unwrap();
+        assert!(!patched.is_error);
+        assert!(
+            std::fs::read_to_string(&file)
+                .unwrap()
+                .contains("line-2-patched")
+        );
+
+        // 2. `read_file` appends pagination footer when truncated and notifies past-EOF offset.
+        let read_call = ToolCall {
+            id: "r1".into(),
+            name: "read_file".into(),
+            arguments: json!({"path": "sample.txt", "offset": 1, "limit": 5}),
+            signature: None,
+            invalid_arguments: false,
+        };
+        let read_out = run(&workspace, &commands, &read_call, false, false)
+            .await
+            .unwrap();
+        let Block::Text { text } = &read_out.content[0] else {
+            panic!("expected text");
+        };
+        assert!(
+            text.contains("[Showing lines 1-5 of 15; use offset=6 to read more]"),
+            "{text}"
+        );
+
+        let eof_call = ToolCall {
+            id: "r2".into(),
+            name: "read_file".into(),
+            arguments: json!({"path": "sample.txt", "offset": 99, "limit": 5}),
+            signature: None,
+            invalid_arguments: false,
+        };
+        let eof_out = run(&workspace, &commands, &eof_call, false, false)
+            .await
+            .unwrap();
+        let Block::Text { text } = &eof_out.content[0] else {
+            panic!("expected text");
+        };
+        assert!(text.contains("past end of file (15 lines total)"), "{text}");
+
+        // 3. `search` appends truncation notice when hitting match limit.
+        let search_call = ToolCall {
+            id: "s1".into(),
+            name: "search".into(),
+            arguments: json!({"pattern": "needle", "limit": 3}),
+            signature: None,
+            invalid_arguments: false,
+        };
+        let search_out = run(&workspace, &commands, &search_call, false, false)
+            .await
+            .unwrap();
+        let Block::Text { text } = &search_out.content[0] else {
+            panic!("expected text");
+        };
+        assert!(
+            text.contains("[Results truncated at 3 item(s) (match limit)"),
+            "{text}"
+        );
     }
 
     #[tokio::test]
