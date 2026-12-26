@@ -1272,8 +1272,25 @@ impl RepeatTracker {
         text
     }
 
-    fn outcome_digest(output: &Output) -> (bool, String) {
+    fn outcome_digest(call: &ToolCall, output: &Output) -> (bool, String) {
         let mut text = Self::raw_output_text(output);
+        // Spill files have a new name for every execution. Normalize only the
+        // generated header in the digest, leaving the actual tool output intact.
+        if call.name == "exec_command"
+            && text.starts_with("Exit: ")
+            && let Some((status, rest)) = text.split_once('\n')
+            && let Some(header) = rest.lines().next()
+            && header.starts_with("[output truncated (showing tail of ")
+            && header.ends_with(" — inspect with read_file/search]")
+        {
+            static SPILL_NAME: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+                regex::Regex::new(r"octos-cmd-[0-9]+-[0-9]+\.log").unwrap()
+            });
+            if let Some(name) = SPILL_NAME.find(header) {
+                let start = status.len() + 1;
+                text.replace_range(start + name.start()..start + name.end(), "octos-cmd.log");
+            }
+        }
         context::truncate(&mut text, 512);
         (output.is_error, text)
     }
@@ -1392,7 +1409,7 @@ impl RepeatTracker {
             return;
         }
         let key = (call.name.clone(), canonical(&call.arguments));
-        let sig = Self::outcome_digest(output);
+        let sig = Self::outcome_digest(call, output);
         let wrote = matches!(
             call.name.as_str(),
             "write_file" | "edit_file" | "apply_patch"
@@ -4272,6 +4289,42 @@ mod tests {
         .await
         .unwrap_err();
         assert_eq!(err.code, "empty_response");
+    }
+
+    #[test]
+    fn repeated_exec_ignores_only_generated_spill_names() {
+        let mut tracker = RepeatTracker::default();
+        let call = ToolCall {
+            id: "c".into(),
+            name: "exec_command".into(),
+            arguments: serde_json::json!({"cmd":"cat large.txt"}),
+            signature: None,
+            invalid_arguments: false,
+        };
+        let output = |id, tail: &str| {
+            Output::from(tools::Output::text(format!(
+                "Exit: 0\n[output truncated (showing tail of 30000 bytes); full output saved to /tmp/octos-cmd-42-{id}.log — inspect with read_file/search]\n{}{tail}",
+                "x".repeat(23_990)
+            )))
+        };
+        let mut stop = false;
+        for id in 1..=3 {
+            assert!(tracker.check(&call, &mut stop).is_none());
+            tracker.record(&call, &output(id, "same"));
+        }
+        assert!(tracker.check(&call, &mut stop).is_some());
+        tracker.record(&call, &output(4, "changed"));
+        assert!(tracker.check(&call, &mut stop).is_none());
+        let ordinary = |id| {
+            Output::from(tools::Output::text(format!(
+                "Exit: 0\n/tmp/octos-cmd-42-{id}.log"
+            )))
+        };
+        tracker.clear_all();
+        for id in 1..=4 {
+            tracker.record(&call, &ordinary(id));
+        }
+        assert!(tracker.check(&call, &mut stop).is_none());
     }
 
     #[test]
