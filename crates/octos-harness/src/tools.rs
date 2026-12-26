@@ -382,8 +382,6 @@ pub(crate) async fn run_with_policy(
 ) -> Result<Output> {
     let args = &call.arguments;
     if call.name == "exec_command" {
-        let yield_arg = parse_ms_arg(args, "yield_time_ms")?;
-        let timeout_arg = parse_ms_arg(args, "timeout_ms")?;
         let cancel_job = args.get("cancel") == Some(&Value::Bool(true))
             || args.get("kill") == Some(&Value::Bool(true));
 
@@ -401,8 +399,8 @@ pub(crate) async fn run_with_policy(
             if cancel_job {
                 commands.stop_job(id).await?
             } else {
-                let wait = yield_arg
-                    .or(timeout_arg)
+                let wait = parse_ms_arg(args, "yield_time_ms")?
+                    .or(parse_ms_arg(args, "timeout_ms")?)
                     .map(Duration::from_millis)
                     .unwrap_or(DEFAULT_WAIT)
                     .min(MAX_WAIT);
@@ -416,6 +414,8 @@ pub(crate) async fn run_with_policy(
                 .as_str()
                 .or_else(|| args["command"].as_str())
                 .ok_or_else(|| eyre!("cmd is required"))?;
+            let yield_arg = parse_ms_arg(args, "yield_time_ms")?;
+            let timeout_arg = parse_ms_arg(args, "timeout_ms")?;
             if let Some(ms) = timeout_arg
                 && ms < MIN_EXEC_TIMEOUT_MS
             {
@@ -1053,7 +1053,9 @@ mod tests {
         let stopped = run(
             &workspace,
             &commands,
-            &exec_call(json!({"job_id": 1, "cancel": true})),
+            &exec_call(
+                json!({"job_id": 1, "cancel": true, "timeout_ms": -1, "yield_time_ms": "bad"}),
+            ),
             false,
             false,
         )
