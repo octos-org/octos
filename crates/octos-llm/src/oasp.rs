@@ -413,12 +413,22 @@ fn prefix_overflow(msg: &str) -> String {
 #[derive(Default)]
 pub struct OaspDecoder {
     last_seq: u64,
+    requested_max_output: u32,
     text: String,
     reasoning: String,
     tool_calls: Vec<(String, String, String, String)>,
 }
 
 impl OaspDecoder {
+    /// Construct a decoder aware of the requested `max_output_tokens` cap so truncated
+    /// tool-call JSON at the output boundary is classified as `StopReason::MaxTokens` even
+    /// when a gateway emits `status: "completed"`.
+    pub fn with_max_output(max_output: u32) -> Self {
+        Self {
+            requested_max_output: max_output,
+            ..Self::default()
+        }
+    }
     /// Decode one raw JSON `task/event` payload. Returns `Ok(true)` once terminal `Event::Done` is emitted.
     pub fn push(&mut self, ev: &Value, out: &mut Vec<Event>) -> Result<bool, Error> {
         let typed: TaskEvent = serde_json::from_value(ev.clone())
@@ -552,7 +562,9 @@ impl OaspDecoder {
                         })
                         .collect()
                 };
-                if let Some(u) = ev.usage.as_ref().map(convert_usage) {
+                let usage = ev.usage.as_ref().map(convert_usage);
+                let out_tokens = usage.as_ref().map_or(0, |u| u.output_tokens);
+                if let Some(u) = usage {
                     out.push(Event::Usage(u));
                 }
                 let mut blocks = Vec::new();
@@ -566,11 +578,15 @@ impl OaspDecoder {
                     blocks.push(Block::Text { text: final_text });
                 }
                 let has_calls = !calls.is_empty();
+                let has_invalid_call = calls.iter().any(|c| c.invalid_arguments);
                 for call in calls {
                     out.push(Event::ToolCall(call.clone()));
                     blocks.push(Block::ToolCall(call));
                 }
-                let reason = if ev.is_incomplete() {
+                let truncated_tool_at_cap = self.requested_max_output > 0
+                    && out_tokens >= u64::from(self.requested_max_output)
+                    && has_invalid_call;
+                let reason = if ev.is_incomplete() || truncated_tool_at_cap {
                     StopReason::MaxTokens
                 } else if has_calls {
                     StopReason::ToolUse
@@ -1195,6 +1211,11 @@ impl OaspProvider {
         }) {
             params.group_id = Some(ctx_group);
         }
+        let requested_max_output = params
+            .generation
+            .as_ref()
+            .and_then(|g| g.max_output_tokens)
+            .unwrap_or(0);
         // How much is sent for this reply: the JSON of the params of
         // task.submit, which on a continued context hold only what is new.
         let sent = serde_json::to_string(&params).map(|s| s.len()).unwrap_or(0);
@@ -1220,8 +1241,12 @@ impl OaspProvider {
             handle.events
         };
 
-        let (mut decoder, mut out, mut forwarded, mut attached) =
-            (OaspDecoder::default(), Vec::new(), false, false);
+        let (mut decoder, mut out, mut forwarded, mut attached) = (
+            OaspDecoder::with_max_output(requested_max_output),
+            Vec::new(),
+            false,
+            false,
+        );
         // The context the task left, from its last event.
         let mut left = None;
         loop {
@@ -1870,6 +1895,22 @@ mod tests {
         );
         assert!(evs.iter().any(|e| matches!(e, Event::Usage(u) if u.input_tokens == 300 && u.output_tokens == 120 && u.cache_read_tokens == 700)));
         assert!(evs.iter().any(|e| matches!(e, Event::Done { reason: StopReason::ToolUse, blocks } if blocks.iter().any(|b| matches!(b, Block::ToolCall(tc) if tc.id == "call_9" && tc.arguments["path"] == "lib.rs")))));
+    }
+
+    #[test]
+    fn decoder_maps_truncated_tool_args_at_output_cap_to_max_tokens() {
+        let mut dec = OaspDecoder::with_max_output(16_384);
+        let mut evs = Vec::new();
+        assert!(!dec.push(&json!({"type": "task.delta", "seq": 1, "kind": "tool_call_start", "item": {"type": "function_call", "id": "fc_1", "call_id": "call_1", "name": "write_file", "arguments": ""}}), &mut evs).unwrap());
+        assert!(!dec.push(&json!({"type": "task.delta", "seq": 2, "kind": "tool_call_args", "item_id": "fc_1", "delta": "{\"path\":\"report.md\",\"content\":\"unterminated"}), &mut evs).unwrap());
+        assert!(dec.push(&json!({"type": "task.completed", "seq": 3, "status": "completed", "usage": {"input_tokens": 5000, "output_tokens": 16384}}), &mut evs).unwrap());
+        assert!(evs.iter().any(|e| matches!(
+            e,
+            Event::Done {
+                reason: StopReason::MaxTokens,
+                blocks
+            } if blocks.iter().any(|b| matches!(b, Block::ToolCall(tc) if tc.invalid_arguments))
+        )));
     }
 
     #[tokio::test]

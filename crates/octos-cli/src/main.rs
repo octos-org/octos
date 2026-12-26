@@ -1092,7 +1092,7 @@ async fn run_chat(data_dir: PathBuf, args: ChatArgs) -> Result<()> {
     if let Some(max) = args
         .max_output_tokens
         .or(file_cfg.gateway.max_output_tokens)
-        .or_else(|| catalog_limits.map(octos_llm::ModelLimits::default_max_output_tokens))
+        .or_else(|| catalog_limits.map(|l| l.max_output_for_effort(agent_config.model.effort)))
     {
         if max == 0 {
             bail!("max_output_tokens must be positive");

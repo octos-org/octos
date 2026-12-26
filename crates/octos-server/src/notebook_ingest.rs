@@ -409,7 +409,9 @@ async fn read_bounded_local_file(path: &Path, max_bytes: usize) -> Result<Vec<u8
     Ok(buf)
 }
 
-async fn extract_pdf_pages_via_pdftotext(path: &Path) -> Result<Vec<NotebookPageInput>, RpcError> {
+pub(crate) async fn extract_pdf_pages_via_pdftotext(
+    path: &Path,
+) -> Result<Vec<NotebookPageInput>, RpcError> {
     use tokio::io::AsyncReadExt as _;
 
     let mut cmd = tokio::process::Command::new("pdftotext");

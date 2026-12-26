@@ -254,6 +254,38 @@ impl McpManager {
             .collect()
     }
 
+    /// Return structured workflow metadata (`server`, advertised `workflow` enum values,
+    /// and tool description) for each connected `workflow_driver` MCP server so `workflow_run`
+    /// advertises real driver capabilities without hardcoding domain workflow names.
+    pub(crate) fn workflow_driver_infos(&self) -> Vec<crate::tools::WorkflowDriverInfo> {
+        let mut infos: Vec<crate::tools::WorkflowDriverInfo> = self
+            .tools
+            .values()
+            .filter(|tool| tool.remote_name == "workflow_driver")
+            .map(|tool| {
+                let workflows = tool
+                    .spec
+                    .parameters
+                    .pointer("/properties/workflow/enum")
+                    .and_then(serde_json::Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(serde_json::Value::as_str)
+                            .map(ToOwned::to_owned)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                crate::tools::WorkflowDriverInfo {
+                    server: tool.server_name.clone(),
+                    workflows,
+                    description: tool.spec.description.clone(),
+                }
+            })
+            .collect();
+        infos.sort_by(|a, b| a.server.cmp(&b.server));
+        infos
+    }
+
     pub fn specs(&self) -> Vec<ToolSpec> {
         self.tools
             .values()

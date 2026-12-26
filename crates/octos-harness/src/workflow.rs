@@ -847,7 +847,18 @@ mod tests {
 
     #[test]
     fn workflow_run_spec_declares_generic_parameters_without_domain_coupling() {
-        let spec = tools::workflow_run_spec(&["office".into()]);
+        let spec = tools::workflow_run_spec(&[tools::WorkflowDriverInfo {
+            server: "office".into(),
+            workflows: vec!["demo_flow".into()],
+            description: "Generic test workflow driver.".into(),
+        }]);
+        assert!(spec.description.contains("demo_flow"));
+        assert!(
+            spec.parameters["properties"]["workflow"]["description"]
+                .as_str()
+                .unwrap_or("")
+                .contains("demo_flow")
+        );
         assert_eq!(spec.name, "workflow_run");
         assert_eq!(spec.parameters["required"], json!(["workflow", "input"]));
         assert!(spec.parameters["properties"]["driver"].is_object());

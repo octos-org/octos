@@ -511,16 +511,12 @@ impl Agent {
                 host: hook,
                 budget,
             });
-        let driver_names: Vec<String> = active_mcp
-            .workflow_drivers()
-            .into_iter()
-            .map(|(server, _, _)| server)
-            .collect();
-        let workflow_runner = (!child && !driver_names.is_empty())
+        let driver_infos = active_mcp.workflow_driver_infos();
+        let workflow_runner = (!child && !driver_infos.is_empty())
             .then(|| active_tools.is_none_or(|allowed| allowed.iter().any(|n| n == "workflow_run")))
             .filter(|&allowed| allowed)
             .map(|_| workflow::WorkflowRunner {
-                spec: tools::workflow_run_spec(&driver_names),
+                spec: tools::workflow_run_spec(&driver_infos),
                 agent: self,
                 workspace: workspace.root(),
                 read_roots: workspace.read_root_paths(),

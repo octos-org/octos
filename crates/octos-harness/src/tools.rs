@@ -147,22 +147,77 @@ fn spec(name: &str, description: &str, required: &[&str], properties: Value) -> 
     }
 }
 
-pub(crate) fn workflow_run_spec(drivers: &[String]) -> ToolSpec {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct WorkflowDriverInfo {
+    pub(crate) server: String,
+    pub(crate) workflows: Vec<String>,
+    pub(crate) description: String,
+}
+
+pub(crate) fn workflow_run_spec(drivers: &[WorkflowDriverInfo]) -> ToolSpec {
+    let driver_names: Vec<&str> = drivers.iter().map(|d| d.server.as_str()).collect();
+    let mut all_workflows: Vec<&str> = Vec::new();
+    let mut summary_lines: Vec<String> = Vec::new();
+    for d in drivers {
+        for w in &d.workflows {
+            if !all_workflows.contains(&w.as_str()) {
+                all_workflows.push(w.as_str());
+            }
+        }
+        let desc = d.description.trim();
+        let brief = if desc.chars().count() > 220 {
+            let head: String = desc.chars().take(220).collect();
+            format!("{head}…")
+        } else {
+            desc.to_string()
+        };
+        if d.workflows.is_empty() {
+            if brief.is_empty() {
+                summary_lines.push(format!("- {}", d.server));
+            } else {
+                summary_lines.push(format!("- {}: {brief}", d.server));
+            }
+        } else if brief.is_empty() {
+            summary_lines.push(format!("- {} [{}]", d.server, d.workflows.join(", ")));
+        } else {
+            summary_lines.push(format!(
+                "- {} [{}]: {brief}",
+                d.server,
+                d.workflows.join(", ")
+            ));
+        }
+    }
+    let tool_desc = if summary_lines.is_empty() {
+        "Run a verified multi-role workflow driven by a connected MCP workflow driver (prepare -> parallel/serial isolated worker turns with host-enforced role identities and tool confinement -> finalize).".to_string()
+    } else {
+        format!(
+            "Run a verified multi-role workflow driven by a connected MCP workflow driver (prepare -> parallel/serial isolated worker turns -> finalize). Prefer this over manual multi-step tool loops when a connected workflow fits the task.\nConnected workflow drivers:\n{}",
+            summary_lines.join("\n")
+        )
+    };
+    let workflow_desc = if all_workflows.is_empty() {
+        "Workflow kind handled by the driver (as documented by the installed skill).".to_string()
+    } else {
+        format!(
+            "Workflow kind handled by the driver (available: {}; read the matching SKILL.md for exact input fields).",
+            all_workflows.join(", ")
+        )
+    };
     spec(
         "workflow_run",
-        "Run a verified multi-role workflow driven by a connected MCP workflow driver (prepare -> parallel/serial isolated worker turns with host-enforced role identities and tool confinement -> finalize).",
+        &tool_desc,
         &["workflow", "input"],
         json!({
             "driver": {
                 "type": "string",
                 "description": format!(
                     "MCP server name exposing workflow_driver (available: {}; optional when only one driver is connected).",
-                    drivers.join(", ")
+                    driver_names.join(", ")
                 )
             },
             "workflow": {
                 "type": "string",
-                "description": "Workflow kind handled by the driver (as documented by the installed skill)."
+                "description": workflow_desc
             },
             "input": {
                 "type": "object",

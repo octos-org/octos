@@ -14,11 +14,22 @@ pub struct ModelLimits {
 }
 
 impl ModelLimits {
-    /// Conservative per-turn default output limit: respects small-output models
-    /// (e.g. 4096 on Claude 3 Haiku) while capping the initial default at 16 KiB
-    /// so `MaxTokens` recovery still has room to scale up cleanly.
+    /// Effort-aware per-turn output limit that never exceeds the model's real
+    /// `max_output_tokens`, while scaling headroom with thinking effort so
+    /// reasoning chains and long tool/file outputs do not collide with a
+    /// hardcoded 16 KiB ceiling.
+    pub fn max_output_for_effort(self, effort: Option<crate::Effort>) -> u32 {
+        let ceiling = match effort {
+            Some(crate::Effort::Off | crate::Effort::Low) => 16_384,
+            Some(crate::Effort::Medium) => 32_768,
+            Some(crate::Effort::High | crate::Effort::Max) | None => 65_536,
+        };
+        self.max_output_tokens.clamp(1, ceiling)
+    }
+
+    /// Default per-turn output limit when no explicit thinking effort is set.
     pub fn default_max_output_tokens(self) -> u32 {
-        self.max_output_tokens.clamp(1, 16_384)
+        self.max_output_for_effort(None)
     }
 }
 
@@ -124,7 +135,23 @@ mod tests {
         let opus46 = model_limits("anthropic/claude-opus-4-6").unwrap();
         assert_eq!(opus46.context_window, 1_000_000);
         assert_eq!(opus46.max_output_tokens, 128_000);
-        assert_eq!(opus46.default_max_output_tokens(), 16_384);
+        assert_eq!(opus46.default_max_output_tokens(), 65_536);
+        assert_eq!(
+            opus46.max_output_for_effort(Some(crate::Effort::Low)),
+            16_384
+        );
+        assert_eq!(
+            opus46.max_output_for_effort(Some(crate::Effort::Medium)),
+            32_768
+        );
+        assert_eq!(
+            opus46.max_output_for_effort(Some(crate::Effort::High)),
+            65_536
+        );
+        assert_eq!(
+            opus46.max_output_for_effort(Some(crate::Effort::Max)),
+            65_536
+        );
 
         // Dot-separated OpenRouter ID and dated snapshot resolve to claude-opus-4-6.
         assert_eq!(model_limits("anthropic/claude-opus-4.6"), Some(opus46));

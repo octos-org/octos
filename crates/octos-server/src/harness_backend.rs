@@ -19,7 +19,7 @@ use octos_harness::{
     Session as HarnessSession, ToolCall as HarnessToolCall, TurnEvent as HarnessEvent,
     UserQuestion as HarnessUserQuestion, instructions, parse_effort, skill_read_roots,
 };
-use octos_llm::{FallbackProvider, HttpProvider, LlmProvider, NamedProvider, Protocol};
+use octos_llm::{Effort, FallbackProvider, HttpProvider, LlmProvider, NamedProvider, Protocol};
 use octos_store::LlmRouteSecret;
 use octos_ui_protocol::{
     ApprovalDecision, McpConnectorConfig, McpTransport, MediaAttachment, MessageRecord,
@@ -574,10 +574,12 @@ fn resolve_env_key_for_protocol(protocol: Protocol, env_keys: &[&str]) -> Option
 }
 
 /// Resolve per-turn `(context_window, max_output_tokens)` from `AgentConfig` defaults,
-/// compiled `model_catalog.json` limits, and optional `OCTOS_CONTEXT_WINDOW` /
+/// compiled `model_catalog.json` limits (scaled by thinking `effort` without exceeding
+/// the model's real upper limit), and optional `OCTOS_CONTEXT_WINDOW` /
 /// `OCTOS_MAX_OUTPUT_TOKENS` server overrides.
 fn resolve_turn_limits(
     resolved_model: Option<&str>,
+    effort: Option<Effort>,
     env_context_window: Option<&str>,
     env_max_output_tokens: Option<&str>,
 ) -> (usize, u32) {
@@ -586,7 +588,7 @@ fn resolve_turn_limits(
         (defaults.context_window, defaults.model.max_output_tokens);
     if let Some(limits) = resolved_model.and_then(octos_llm::model_limits) {
         context_window = limits.context_window;
-        max_output_tokens = limits.default_max_output_tokens();
+        max_output_tokens = limits.max_output_for_effort(effort);
     }
     if let Some(raw) = env_context_window.map(str::trim).filter(|s| !s.is_empty()) {
         match raw.parse::<usize>() {
@@ -1179,14 +1181,16 @@ impl TurnBackend for HarnessTurnBackend {
             };
 
             let mut config = AgentConfig::default();
+            let effort = parse_effort(req.effort.as_deref());
             let (context_window, max_output_tokens) = resolve_turn_limits(
                 resolved_model.as_deref(),
+                effort,
                 std::env::var("OCTOS_CONTEXT_WINDOW").ok().as_deref(),
                 std::env::var("OCTOS_MAX_OUTPUT_TOKENS").ok().as_deref(),
             );
             config.context_window = context_window;
             config.model.max_output_tokens = max_output_tokens;
-            config.model.effort = parse_effort(req.effort.as_deref());
+            config.model.effort = effort;
             match req.permission_profile {
                 PermissionProfile::ReadOnly => {
                     config.sandbox = true;
@@ -1532,6 +1536,79 @@ async fn build_prompt_blocks(
             .mime_type
             .as_deref()
             .unwrap_or("application/octet-stream");
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|s| s.to_ascii_lowercase())
+            .unwrap_or_default();
+        if ext == "pdf" || mime.eq_ignore_ascii_case("application/pdf") {
+            match crate::notebook_ingest::extract_pdf_pages_via_pdftotext(&path).await {
+                Ok(pages) if !pages.is_empty() => {
+                    const MAX_INLINE_PDF_BYTES: usize = 48 * 1024;
+                    let total_pages = pages.len();
+                    let mut excerpt = String::new();
+                    let mut truncated = false;
+                    for page in &pages {
+                        let chunk = format!("[Page {}]\n{}\n\n", page.page, page.text.trim());
+                        if excerpt.len() + chunk.len() > MAX_INLINE_PDF_BYTES {
+                            let remain = MAX_INLINE_PDF_BYTES.saturating_sub(excerpt.len());
+                            if remain > 64 {
+                                let cut = chunk.floor_char_boundary(remain);
+                                excerpt.push_str(&chunk[..cut]);
+                            }
+                            truncated = true;
+                            break;
+                        }
+                        excerpt.push_str(&chunk);
+                    }
+                    let tail = if truncated {
+                        format!(
+                            "\n[... truncated at 48 KiB of {total_pages} pages; upload to Notebook Sources for full indexed retrieval ...]"
+                        )
+                    } else {
+                        String::new()
+                    };
+                    notes.push(format!(
+                        "[Attached file: {} ({mime}, {total_pages} pages, {size} bytes)]\n{}{}",
+                        att.filename,
+                        excerpt.trim_end(),
+                        tail
+                    ));
+                    continue;
+                }
+                Ok(_) | Err(_) => {
+                    notes.push(format!(
+                        "[Attached file: {} ({mime}, {size} bytes; no embedded text layer extracted — upload to Notebook Sources for OCR)]",
+                        att.filename
+                    ));
+                    continue;
+                }
+            }
+        }
+        if size <= 48 * 1024
+            && matches!(
+                ext.as_str(),
+                "txt"
+                    | "md"
+                    | "markdown"
+                    | "csv"
+                    | "tsv"
+                    | "json"
+                    | "yaml"
+                    | "yml"
+                    | "toml"
+                    | "log"
+            )
+            && let Ok(raw) = tokio::fs::read(&path).await
+            && let Ok(text) = String::from_utf8(raw)
+        {
+            notes.push(format!(
+                "[Attached file: {} ({mime}, {size} bytes)]\n{}",
+                att.filename,
+                text.trim_end()
+            ));
+            continue;
+        }
         notes.push(format!(
             "[Attached file: {} ({mime}, {size} bytes)]",
             att.filename
@@ -2835,17 +2912,41 @@ mod tests {
     fn turn_limits_respect_catalog_and_server_env_overrides() {
         let defaults = AgentConfig::default();
 
-        // Cataloged models pick up their catalog limits (clamped at 16K output).
-        let (ctx, out) = resolve_turn_limits(Some("dashscope/qwen-long-latest"), None, None);
+        // Cataloged models pick up their catalog limits and scale output budget with effort
+        // while never exceeding the model's real max_output_tokens.
+        let (ctx, out) = resolve_turn_limits(Some("dashscope/qwen-long-latest"), None, None, None);
         assert_eq!(ctx, 10_000_000);
         assert_eq!(out, 8_192);
-        let (ctx, out) = resolve_turn_limits(Some("anthropic/claude-opus-4-6"), None, None);
+        let (ctx, out_low) = resolve_turn_limits(
+            Some("anthropic/claude-opus-4-6"),
+            Some(Effort::Low),
+            None,
+            None,
+        );
         assert_eq!(ctx, 1_000_000);
-        assert_eq!(out, 16_384);
+        assert_eq!(out_low, 16_384);
+        assert_eq!(
+            resolve_turn_limits(
+                Some("anthropic/claude-opus-4-6"),
+                Some(Effort::Medium),
+                None,
+                None,
+            ),
+            (1_000_000, 32_768)
+        );
+        assert_eq!(
+            resolve_turn_limits(
+                Some("nvidia/deepseek-ai/deepseek-v4.1-flash"),
+                Some(Effort::High),
+                None,
+                None,
+            ),
+            (1_048_576, 65_536)
+        );
 
         // Uncataloged model falls back to AgentConfig defaults.
         assert_eq!(
-            resolve_turn_limits(Some("custom-local-model"), None, None),
+            resolve_turn_limits(Some("custom-local-model"), None, None, None),
             (defaults.context_window, defaults.model.max_output_tokens)
         );
 
@@ -2853,19 +2954,30 @@ mod tests {
         assert_eq!(
             resolve_turn_limits(
                 Some("dashscope/qwen-long-latest"),
+                Some(Effort::High),
                 Some("131072"),
                 Some("8192")
             ),
             (131_072, 8_192)
         );
         assert_eq!(
-            resolve_turn_limits(Some("custom-local-model"), Some("32768"), Some("4096")),
+            resolve_turn_limits(
+                Some("custom-local-model"),
+                None,
+                Some("32768"),
+                Some("4096")
+            ),
             (32_768, 4_096)
         );
 
         // Zero, blank, or unparseable overrides are ignored safely.
         assert_eq!(
-            resolve_turn_limits(Some("claude-3-haiku-20240307"), Some("0"), Some("nope")),
+            resolve_turn_limits(
+                Some("claude-3-haiku-20240307"),
+                Some(Effort::Max),
+                Some("0"),
+                Some("nope")
+            ),
             (200_000, 4_096)
         );
     }
