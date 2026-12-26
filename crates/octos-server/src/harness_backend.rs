@@ -2468,6 +2468,71 @@ mod tests {
         );
     }
 
+    #[test]
+    fn gaac_and_new_providers_require_dedicated_keys_and_block_custom_url_env_fallback() {
+        for (prov, expected_proto, expected_url, expected_key) in [
+            (
+                "gaac",
+                octos_llm::Protocol::OpenAi,
+                "https://infer.gaac.cloud/v1",
+                "GAAC_API_KEY",
+            ),
+            (
+                "gaac-oasp",
+                octos_llm::Protocol::Oasp,
+                "wss://infer.gaac.cloud/v1/oasp/ws",
+                "GAAC_API_KEY",
+            ),
+            (
+                "nodecode",
+                octos_llm::Protocol::OpenAi,
+                "https://api.nodecode.ai/v1",
+                "NODECODE_API_KEY",
+            ),
+            (
+                "hopscotch",
+                octos_llm::Protocol::OpenAi,
+                "https://api.hopscotchlabs.ai/v1",
+                "HOPSCOTCH_API_KEY",
+            ),
+            (
+                "martllm",
+                octos_llm::Protocol::OpenAi,
+                "https://api.martllm.com/v1",
+                "MARTLLM_API_KEY",
+            ),
+            (
+                "trustedrouter",
+                octos_llm::Protocol::OpenAi,
+                "https://api.trustedrouter.com/v1",
+                "TRUSTEDROUTER_API_KEY",
+            ),
+            (
+                "scrokroad",
+                octos_llm::Protocol::OpenAi,
+                "https://api.scrokroad.com/v1",
+                "SCROKROAD_API_KEY",
+            ),
+        ] {
+            let (proto, url, keys) = parse_protocol(prov);
+            assert_eq!(proto, expected_proto, "provider {prov}");
+            assert_eq!(url, expected_url, "provider {prov}");
+            assert_eq!(
+                keys,
+                &[expected_key],
+                "provider {prov} must only use its dedicated key"
+            );
+            assert!(
+                is_provider_default_url(prov, expected_url),
+                "default url for {prov}"
+            );
+            assert!(
+                !is_provider_default_url(prov, "https://evil.example.com/v1"),
+                "custom url for {prov} must not inherit env credentials"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn custom_base_url_blocks_env_fallback_full_permission_gated_and_rollback_resets_session()
     {
