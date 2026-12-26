@@ -434,37 +434,37 @@ pub fn parse_protocol(provider: &str) -> (Protocol, &'static str, &'static [&'st
         "gaac" | "gaac-http" | "gaac_http" => (
             Protocol::OpenAi,
             "https://infer.gaac.cloud/v1",
-            &["GAAC_API_KEY", "OASP_API_KEY"],
+            &["GAAC_API_KEY"],
         ),
         "gaac-oasp" | "gaac_oasp" => (
             Protocol::Oasp,
             "wss://infer.gaac.cloud/v1/oasp/ws",
-            &["GAAC_API_KEY", "OASP_API_KEY"],
+            &["GAAC_API_KEY"],
         ),
         "nodecode" => (
             Protocol::OpenAi,
             "https://api.nodecode.ai/v1",
-            &["NODECODE_API_KEY", "OPENAI_API_KEY"],
+            &["NODECODE_API_KEY"],
         ),
         "hopscotch" => (
             Protocol::OpenAi,
             "https://api.hopscotchlabs.ai/v1",
-            &["HOPSCOTCH_API_KEY", "OPENAI_API_KEY"],
+            &["HOPSCOTCH_API_KEY"],
         ),
         "martllm" => (
             Protocol::OpenAi,
             "https://api.martllm.com/v1",
-            &["MARTLLM_API_KEY", "OPENAI_API_KEY"],
+            &["MARTLLM_API_KEY"],
         ),
         "trustedrouter" => (
             Protocol::OpenAi,
             "https://api.trustedrouter.com/v1",
-            &["TRUSTEDROUTER_API_KEY", "OPENAI_API_KEY"],
+            &["TRUSTEDROUTER_API_KEY"],
         ),
         "scrokroad" => (
             Protocol::OpenAi,
             "https://api.scrokroad.com/v1",
-            &["SCROKROAD_API_KEY", "OPENAI_API_KEY"],
+            &["SCROKROAD_API_KEY"],
         ),
         _ => (
             Protocol::OpenAi,

@@ -2470,7 +2470,7 @@ mod tests {
             "GEMINI_API_KEY",
             "GOOGLE_API_KEY",
             "OASP_API_KEY",
-    "GAAC_API_KEY",
+            "GAAC_API_KEY",
             "OCTOS_API_KEY",
             "OCTOS_ADMIN_TOKEN",
             "OCTOS_MASTER_KEY",
