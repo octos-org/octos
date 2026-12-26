@@ -945,6 +945,28 @@ fn preferred_shell() -> &'static str {
     select_shell(Path::new("/bin/bash").is_file())
 }
 
+/// Shell executable actually used by `exec_command` for the given `sandbox` setting.
+pub(crate) fn effective_shell_name(sandbox: bool) -> &'static str {
+    #[cfg(windows)]
+    {
+        let _ = sandbox;
+        "cmd"
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if sandbox && Path::new("/usr/bin/sandbox-exec").is_file() {
+            "/bin/sh"
+        } else {
+            preferred_shell()
+        }
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        let _ = sandbox;
+        preferred_shell()
+    }
+}
+
 fn ensure_sandbox_fallback_allowed(strict: bool, requirement: &str) -> Result<()> {
     if strict {
         bail!(
