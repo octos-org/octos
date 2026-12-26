@@ -259,6 +259,24 @@ async fn ingest_local_path(
         return build_from_pages(title, Some("application/pdf".into()), &pages);
     }
 
+    if is_audio_source(&ext, mime_hint.as_deref()) {
+        let raw = read_bounded_local_file(path, crate::media_proxy::MAX_AUDIO_UPLOAD_BYTES).await?;
+        let filename = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("audio.wav");
+        let mime = mime_hint
+            .clone()
+            .unwrap_or_else(|| guess_audio_mime(&ext).to_string());
+        let tr = crate::media_proxy::transcribe_audio_bytes(&raw, filename, &mime, None)
+            .await
+            .map_err(|e| {
+                RpcError::invalid_params(format!("audio transcription failed: {}", e.message))
+            })?;
+        let transcript = crate::media_proxy::format_transcript_for_notebook(&tr);
+        return build_from_text(title, Some(mime), &transcript);
+    }
+
     let raw = read_bounded_local_file(path, MAX_SOURCE_TEXT_BYTES).await?;
     if raw.starts_with(b"%PDF-") {
         let pages = extract_pdf_pages_via_pdftotext(path).await?;
@@ -328,6 +346,29 @@ async fn ingest_raw_bytes(
     })
     .await
     .map_err(|e| RpcError::internal(e.to_string()))?
+}
+
+fn is_audio_source(ext: &str, mime: Option<&str>) -> bool {
+    if matches!(
+        ext,
+        "wav" | "mp3" | "m4a" | "ogg" | "webm" | "flac" | "aac" | "opus"
+    ) {
+        return true;
+    }
+    mime.is_some_and(|m| m.to_ascii_lowercase().starts_with("audio/"))
+}
+
+fn guess_audio_mime(ext: &str) -> &'static str {
+    match ext {
+        "mp3" => "audio/mpeg",
+        "wav" => "audio/wav",
+        "m4a" => "audio/mp4",
+        "ogg" | "opus" => "audio/ogg",
+        "webm" => "audio/webm",
+        "flac" => "audio/flac",
+        "aac" => "audio/aac",
+        _ => "audio/octet-stream",
+    }
 }
 
 fn detect_office_ext(ext: &str, mime: Option<&str>) -> Option<&'static str> {

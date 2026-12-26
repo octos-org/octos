@@ -8,6 +8,7 @@ pub mod goal;
 pub mod harness_backend;
 pub mod hub;
 pub mod mcp;
+pub mod media_proxy;
 pub mod notebook;
 mod notebook_chunk;
 mod notebook_citations;
@@ -29,7 +30,7 @@ use axum::Router;
 use axum::extract::{DefaultBodyLimit, Query, State};
 use axum::http::StatusCode;
 use axum::middleware;
-use axum::routing::{get, patch, post};
+use axum::routing::{delete, get, patch, post};
 use eyre::Result;
 use octos_store::Store;
 use octos_ui_protocol::{UsageSummaryParams, UsageSummaryResult};
@@ -167,6 +168,31 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             post(files::upload_file).layer(DefaultBodyLimit::max(MAX_UPLOAD_BYTES + 1024 * 1024)),
         )
         .route("/api/files", get(files::get_file))
+        // Authenticated multimodal proxy routes (ASR, TTS, voice cloning, podcast, image gen)
+        .route(
+            "/api/media/capabilities",
+            get(media_proxy::media_capabilities),
+        )
+        .route(
+            "/api/audio/transcriptions",
+            post(media_proxy::audio_transcriptions).layer(DefaultBodyLimit::max(
+                media_proxy::MAX_AUDIO_UPLOAD_BYTES + 1024 * 1024,
+            )),
+        )
+        .route("/api/audio/voices", get(media_proxy::list_voices))
+        .route(
+            "/api/audio/voices/register",
+            post(media_proxy::register_voice).layer(DefaultBodyLimit::max(
+                media_proxy::MAX_VOICE_REF_BYTES + 1024 * 1024,
+            )),
+        )
+        .route("/api/audio/voices/{id}", delete(media_proxy::delete_voice))
+        .route("/api/audio/speech", post(media_proxy::audio_speech))
+        .route("/api/audio/podcast", post(media_proxy::audio_podcast))
+        .route(
+            "/api/images/generations",
+            post(media_proxy::image_generations),
+        )
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
             auth::require_auth,
