@@ -153,6 +153,7 @@ impl MemoryHandle {
             if first_threat(&content).is_some() {
                 continue;
             }
+            let heading = first_markdown_heading(&content);
             let abstract_ = extract_abstract(&content);
             let modified = entry
                 .metadata()
@@ -161,7 +162,13 @@ impl MemoryHandle {
                 .map(DateTime::<Utc>::from)
                 .unwrap_or_else(Utc::now);
             let fp = format!("{}:{}", content.len(), abstract_.len());
-            records.push(record_from_bank_page(slug, &abstract_, modified, &fp));
+            let mut rec = record_from_bank_page(slug, &abstract_, modified, &fp);
+            if let Some(h) = heading {
+                rec.title = format!("{h} ({slug})");
+            }
+            rec.body = Some(content);
+            rec.clamp();
+            records.push(rec);
         }
         if records.is_empty() {
             return Ok(0);
@@ -476,20 +483,48 @@ fn memory_specs() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "record_memory_use".into(),
-            description: "Report which prompt-injected `^m...` MEMORY.md entry ids and/or bank entity names actually informed your answer so useful memories stay active and unused ones can age out. Call at most once per turn, only when remembered content genuinely shaped the answer.".into(),
+            description: "Optional: report which prompt-injected `^m...` MEMORY.md entry ids informed your answer so useful entries stay active. Do NOT call this for bank pages or episodes loaded via `memory_load` (those visits are already recorded automatically). If you call this tool, call it BEFORE writing your final reply — never emit your final answer in the same message as this tool call.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
                     "ids": {
                         "type": "array",
                         "items": {"type": "string"},
-                        "description": "MEMORY.md entry ids (e.g. \"^m4k2abq\") and/or bank entity names."
+                        "description": "Prompt-injected MEMORY.md entry ids (e.g. \"^m4k2abq\")."
                     }
                 },
                 "required": ["ids"]
             }),
         },
     ]
+}
+
+fn first_markdown_heading(content: &str) -> Option<&str> {
+    let mut lines = content.lines();
+    let first = lines.next()?;
+    if first.trim() == "---" {
+        for line in lines.by_ref() {
+            if line.trim() == "---" {
+                break;
+            }
+        }
+    } else if let Some(h) = parse_heading_line(first) {
+        return Some(h);
+    }
+    for line in lines {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        return parse_heading_line(trimmed);
+    }
+    None
+}
+
+fn parse_heading_line(line: &str) -> Option<&str> {
+    let rest = line.trim().strip_prefix('#')?;
+    let trimmed = rest.trim_start_matches('#').trim();
+    (!trimmed.is_empty()).then_some(trimmed)
 }
 
 fn parse_date_bound(raw: &str, end_of_day: bool) -> Result<DateTime<Utc>> {
@@ -550,6 +585,10 @@ impl Tools for MemoryTools<'_> {
             .into_iter()
             .filter(|s| self.permits(&s.name))
             .collect()
+    }
+
+    fn read_only(&self, call: &ToolCall) -> bool {
+        matches!(call.name.as_str(), "memory_search" | "memory_load")
     }
 
     async fn run(&self, call: &ToolCall, _cancel: &CancellationToken) -> KernelOutput {

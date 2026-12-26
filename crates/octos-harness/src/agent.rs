@@ -686,7 +686,17 @@ impl Tools for Builtin<'_> {
     /// With no tool list configured, a name nothing declares is still asked
     /// about and then reported as unknown, as it was before the split.
     fn accepts(&self, name: &str) -> bool {
-        self.allow_unknown && !matches!(name, "subagent" | "ask_user" | "workflow_run")
+        self.allow_unknown
+            && !matches!(
+                name,
+                "subagent"
+                    | "ask_user"
+                    | "workflow_run"
+                    | "memory_search"
+                    | "memory_load"
+                    | "memory_note"
+                    | "record_memory_use"
+            )
     }
 
     fn read_only(&self, call: &ToolCall) -> bool {
@@ -1755,7 +1765,10 @@ impl octos_kernel::Hook for Policy<'_> {
     async fn permit(&self, call: &ToolCall, read_only: bool) -> bool {
         if !self.config.require_approval
             || read_only
-            || matches!(call.name.as_str(), "subagent" | "ask_user" | "workflow_run")
+            || matches!(
+                call.name.as_str(),
+                "subagent" | "ask_user" | "workflow_run" | "memory_note" | "record_memory_use"
+            )
         {
             return true;
         }
@@ -4410,6 +4423,78 @@ mod tests {
         assert!(
             !stop4,
             "stale marker_skips from before eviction must not trigger immediate hard stop"
+        );
+    }
+
+    #[tokio::test]
+    async fn memory_tools_run_under_default_approval_policy() {
+        struct Scripted(Mutex<VecDeque<Vec<Block>>>);
+        impl LlmProvider for Scripted {
+            fn stream(
+                &self,
+                _request: Request,
+            ) -> futures::stream::BoxStream<'static, Result<Event, octos_llm::Error>> {
+                let blocks = self.0.lock().unwrap().pop_front().unwrap();
+                let reason = if blocks.iter().any(|b| matches!(b, Block::ToolCall(_))) {
+                    StopReason::ToolUse
+                } else {
+                    StopReason::EndTurn
+                };
+                Box::pin(futures::stream::once(async move {
+                    Ok(Event::Done { reason, blocks })
+                }))
+            }
+        }
+
+        let ws = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let handle = MemoryHandle::open(data.path(), None).unwrap();
+        let provider = Arc::new(Scripted(Mutex::new(VecDeque::from([
+            vec![
+                Block::ToolCall(ToolCall {
+                    id: "m1".into(),
+                    name: "memory_note".into(),
+                    arguments: serde_json::json!({
+                        "kind": "fact",
+                        "content": "Prefer medium effort on 910B."
+                    }),
+                    signature: None,
+                    invalid_arguments: false,
+                }),
+                Block::ToolCall(ToolCall {
+                    id: "m2".into(),
+                    name: "record_memory_use".into(),
+                    arguments: serde_json::json!({"ids": ["^m2a3b4c"]}),
+                    signature: None,
+                    invalid_arguments: false,
+                }),
+            ],
+            vec![Block::Text {
+                text: "saved".into(),
+            }],
+        ]))));
+
+        // Default AgentConfig has require_approval=true and &() hook has approvals()=None.
+        let agent = Agent::new(provider, AgentConfig::default()).with_memory(handle.clone());
+        let mut session = Session::new(ws.path()).unwrap();
+        let out = agent
+            .turn(
+                &mut session,
+                "remember preference",
+                &(),
+                &CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(out.text, "saved");
+        assert_eq!(handle.store().count_staging_notes().await, 1);
+        assert!(
+            handle
+                .store()
+                .load_usage()
+                .await
+                .entries
+                .contains_key("^m2a3b4c")
         );
     }
 }

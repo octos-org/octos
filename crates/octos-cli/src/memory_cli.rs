@@ -191,7 +191,7 @@ pub async fn run_memory(data_dir: &Path, profile: &str, action: MemoryCommands) 
                 return Ok(());
             }
             println!(
-                "Consolidation {} (consumed {} staging file(s): +{} added, ~{} updated, -{} archived, !{} deleted)",
+                "Consolidation {} (consumed {} staging file(s): +{} added, ~{} updated, ↻{} superseded, -{} archived, !{} deleted)",
                 if outcome.merge_applied {
                     "applied"
                 } else {
@@ -200,6 +200,7 @@ pub async fn run_memory(data_dir: &Path, profile: &str, action: MemoryCommands) 
                 outcome.consumed_staging_files,
                 outcome.added.len(),
                 outcome.updated.len(),
+                outcome.superseded.len(),
                 outcome.archived.len(),
                 outcome.hard_deleted.len(),
             );
