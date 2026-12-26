@@ -115,6 +115,20 @@ impl Tools for WorkflowRunner<'_> {
     }
 }
 
+fn workflow_status(next: &Value, budget_deferred: bool, max_rounds_hit: bool) -> &'static str {
+    if next["done"] == true {
+        "completed"
+    } else if next["blocked"] == true {
+        "driver_blocked"
+    } else if budget_deferred {
+        "budget_exhausted"
+    } else if max_rounds_hit {
+        "max_rounds_reached"
+    } else {
+        "driver_blocked"
+    }
+}
+
 impl WorkflowRunner<'_> {
     async fn execute(&self, args: &Value, cancel: &CancellationToken) -> Result<tools::Output> {
         let workflow = args["workflow"]
@@ -219,14 +233,13 @@ impl WorkflowRunner<'_> {
         let mut in_flight_groups: HashSet<String> = HashSet::new();
         let mut in_flight = FuturesUnordered::new();
         let mut schedule_ticks = 0usize;
-        let mut completed = false;
-        let mut blocked = false;
         let mut last_next = Value::Null;
+        let mut max_rounds_hit = false;
 
         // Continuous per-item pipeline scheduling: whenever any worker completes,
         // immediately query `op=next` and dispatch newly unblocked phases for that
         // item without waiting for slower sibling items in a round barrier.
-        loop {
+        let status = loop {
             if cancel.is_cancelled() {
                 drop(in_flight);
                 for (_, session) in role_sessions {
@@ -241,6 +254,7 @@ impl WorkflowRunner<'_> {
                 bail!("workflow_run cancelled");
             }
 
+            let mut budget_deferred = false;
             while in_flight.len() < concurrency {
                 schedule_ticks += 1;
                 let available_slots = concurrency.saturating_sub(in_flight.len());
@@ -272,7 +286,6 @@ impl WorkflowRunner<'_> {
 
                 let raw_jobs = next["jobs"].as_array().cloned().unwrap_or_default();
                 let mut dispatched = 0usize;
-                let mut budget_deferred = false;
                 for raw in raw_jobs {
                     if in_flight.len() >= concurrency {
                         break;
@@ -295,6 +308,7 @@ impl WorkflowRunner<'_> {
                     }
                     let dispatches = item_dispatches.get(&job.item).copied().unwrap_or(0);
                     if dispatches >= max_rounds {
+                        max_rounds_hit = true;
                         if stalled_set.insert(job.item.clone()) {
                             stalled_items.push(json!({
                                 "item": job.item,
@@ -418,12 +432,9 @@ impl WorkflowRunner<'_> {
             }
 
             if in_flight.is_empty() {
-                if last_next["done"] == true {
-                    completed = true;
-                } else {
-                    blocked = true;
-                }
-                break;
+                // A failed reservation is final only once no worker can refund
+                // more calls. Record that reason before async session cleanup.
+                break workflow_status(&last_next, budget_deferred, max_rounds_hit);
             }
 
             if let Some((done_item, done_group, log_entry)) = in_flight.next().await {
@@ -433,7 +444,7 @@ impl WorkflowRunner<'_> {
                 }
                 worker_log.push(log_entry);
             }
-        }
+        };
 
         let rounds_run = item_dispatches
             .values()
@@ -456,7 +467,7 @@ impl WorkflowRunner<'_> {
                 tokio::time::timeout(Duration::from_secs(5), control.seal_work_group(gid)).await;
         }
 
-        let finalized = if completed {
+        let finalized = if status == "completed" {
             Some(
                 coord_mcp
                     .call_json(
@@ -475,13 +486,6 @@ impl WorkflowRunner<'_> {
             None
         };
 
-        let status = if completed {
-            "completed"
-        } else if blocked {
-            "blocked"
-        } else {
-            "max_rounds_reached"
-        };
         let summary = json!({
             "status": status,
             "workflow": workflow,
@@ -563,7 +567,8 @@ impl WorkflowRunner<'_> {
 
         let result = if let Some(shared) = shared_session {
             let mut session = shared.lock().await;
-            self.agent
+            let result = self
+                .agent
                 .run_with_overrides(
                     &mut session,
                     blocks,
@@ -575,7 +580,11 @@ impl WorkflowRunner<'_> {
                     job.allowed_tools.as_deref(),
                     model_override,
                 )
-                .await
+                .await;
+            // The next worker for this identity reuses the session. Finish this
+            // turn's foreground jobs before releasing its lock, even on errors.
+            session.commands.stop_foreground_and_wait().await;
+            result
         } else {
             let instr = job
                 .system_instructions
@@ -806,6 +815,22 @@ fn write_worker_output(workspace: &Path, rel: &str, text: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn completion_and_driver_blocking_are_distinct_from_exhaustion() {
+        let next = json!({"jobs":[]});
+        assert_eq!(workflow_status(&next, false, false), "driver_blocked");
+        assert_eq!(workflow_status(&next, false, true), "max_rounds_reached");
+        assert_eq!(workflow_status(&next, true, false), "budget_exhausted");
+        assert_eq!(
+            workflow_status(&json!({"blocked":true}), false, true),
+            "driver_blocked"
+        );
+        assert_eq!(
+            workflow_status(&json!({"done":true}), false, true),
+            "completed"
+        );
+    }
 
     #[test]
     fn role_env_sets_both_generic_and_continuation_owner() {

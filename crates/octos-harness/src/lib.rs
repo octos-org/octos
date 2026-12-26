@@ -1,6 +1,7 @@
 mod agent;
 mod context;
 mod exec;
+mod fs_pool;
 mod mcp;
 pub mod net_guard;
 mod patch;
