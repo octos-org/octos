@@ -17,7 +17,9 @@ use crate::{
     workspace::Workspace,
 };
 
-const OUTPUT_LIMIT: usize = 24_000;
+const OUTPUT_LIMIT: usize = 50_000;
+const READ_BYTE_BUDGET: usize = 48_000;
+const DEFAULT_READ_LIMIT: u64 = 1_500;
 
 pub(crate) struct Output {
     pub content: Vec<Block>,
@@ -73,7 +75,7 @@ pub(crate) fn specs(allowed: Option<&[String]>, child: bool) -> Vec<ToolSpec> {
         ),
         spec(
             "read_file",
-            "Read a UTF-8 file by line or list a directory. Large text is shortened. Use offset and limit to page.",
+            "Read a UTF-8 file by line (default 1500 lines / ~48 KB) or list a directory. Use offset and limit to page through larger files.",
             &["path"],
             json!({"path":string,"offset":int,"limit":int}),
         ),
@@ -85,9 +87,26 @@ pub(crate) fn specs(allowed: Option<&[String]>, child: bool) -> Vec<ToolSpec> {
         ),
         spec(
             "edit_file",
-            "Replace one exact text match, or all matches with replace_all. Read the file first.",
-            &["path", "old_string", "new_string"],
-            json!({"path":string,"old_string":string,"new_string":string,"replace_all":boolean}),
+            "Replace exact text in a file. Pass either a single old_string/new_string pair or an atomic `edits` array of `{old_string, new_string, replace_all?}` objects to batch multiple edits to one file in a single call. Read the file first.",
+            &["path"],
+            json!({
+                "path": string,
+                "old_string": string,
+                "new_string": string,
+                "replace_all": boolean,
+                "edits": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "old_string": string,
+                            "new_string": string,
+                            "replace_all": boolean
+                        },
+                        "required": ["old_string", "new_string"]
+                    }
+                }
+            }),
         ),
         spec(
             "apply_patch",
@@ -308,11 +327,23 @@ pub(crate) fn read_only(call: &ToolCall) -> bool {
             && call.arguments.get("kill") != Some(&Value::Bool(true)))
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) async fn run(
     workspace: &Workspace,
     commands: &Commands,
     call: &ToolCall,
     confined: bool,
+    images: bool,
+) -> Result<Output> {
+    run_with_policy(workspace, commands, call, confined, false, images).await
+}
+
+pub(crate) async fn run_with_policy(
+    workspace: &Workspace,
+    commands: &Commands,
+    call: &ToolCall,
+    confined: bool,
+    unrestricted_host: bool,
     images: bool,
 ) -> Result<Output> {
     let args = &call.arguments;
@@ -355,7 +386,8 @@ pub(crate) async fn run(
                 .as_str()
                 .or_else(|| args["workdir"].as_str())
                 .unwrap_or(".");
-            let cwd = resolve_exec_cwd(workspace, raw_cwd)?;
+            let confine_cwd = confined || !unrestricted_host;
+            let cwd = resolve_exec_cwd(workspace, raw_cwd, confine_cwd)?;
             let background = args["background"].as_bool().unwrap_or(false);
             let deadline = timeout_arg
                 .map(|ms| Duration::from_millis(ms.max(1)).min(MAX_DEADLINE))
@@ -374,11 +406,12 @@ pub(crate) async fn run(
                 DEFAULT_WAIT
             };
             commands
-                .exec(
+                .exec_with_policy(
                     cmd,
                     workspace.root(),
                     &cwd,
                     confined,
+                    unrestricted_host,
                     wait,
                     deadline,
                     background,
@@ -416,27 +449,12 @@ pub(crate) async fn run(
                 )?;
                 Ok(Output::text(format!("Wrote {path}")))
             }
-            "edit_file" => {
-                let path = path.ok_or_else(|| eyre!("path is required"))?;
-                let old = string(args, "old_string")?;
-                let new = string(args, "new_string")?;
-                if old.is_empty() {
-                    bail!("old_string must be nonempty");
-                }
-                let file = workspace.locate(Path::new(path), confined)?;
-                let content = file.text()?;
-                let count = content.matches(old).count();
-                if count == 0 {
-                    bail!("old_string does not match {path}");
-                }
-                if count > 1 && args["replace_all"] != true {
-                    bail!("old_string has {count} matches; provide more context or replace_all");
-                }
-                file.write(content.replace(old, new).as_bytes(), false, false)?;
-                Ok(Output::text(format!(
-                    "Replaced {count} match(es) in {path}"
-                )))
-            }
+            "edit_file" => edit_file(
+                &workspace,
+                args,
+                path.ok_or_else(|| eyre!("path is required"))?,
+                confined,
+            ),
             "apply_patch" => {
                 let body = args["patch"]
                     .as_str()
@@ -454,7 +472,11 @@ pub(crate) async fn run(
     .await
 }
 
-fn resolve_exec_cwd(workspace: &Workspace, raw_cwd: &str) -> Result<std::path::PathBuf> {
+fn resolve_exec_cwd(
+    workspace: &Workspace,
+    raw_cwd: &str,
+    confine_cwd: bool,
+) -> Result<std::path::PathBuf> {
     let candidate = if raw_cwd.is_empty() {
         workspace.root().to_path_buf()
     } else {
@@ -463,13 +485,168 @@ fn resolve_exec_cwd(workspace: &Workspace, raw_cwd: &str) -> Result<std::path::P
     let cwd = candidate
         .canonicalize()
         .map_err(|error| eyre!("invalid cwd {raw_cwd}: {error}"))?;
-    if !cwd.starts_with(workspace.root()) {
+    if confine_cwd && !cwd.starts_with(workspace.root()) {
         bail!("cwd must stay inside the workspace");
     }
     if !cwd.is_dir() {
         bail!("cwd is not a directory: {raw_cwd}");
     }
     Ok(cwd)
+}
+
+struct EditSpec {
+    old: String,
+    new: String,
+    replace_all: bool,
+}
+
+fn parse_edit_entry(obj: &Value, default_replace_all: bool, idx: usize) -> Result<EditSpec> {
+    let old = obj["old_string"]
+        .as_str()
+        .or_else(|| obj["oldText"].as_str())
+        .ok_or_else(|| eyre!("edit #{idx}: old_string is required"))?;
+    let new = obj["new_string"]
+        .as_str()
+        .or_else(|| obj["newText"].as_str())
+        .ok_or_else(|| eyre!("edit #{idx}: new_string is required"))?;
+    if old.is_empty() {
+        bail!("edit #{idx}: old_string must be nonempty");
+    }
+    let replace_all = obj["replace_all"].as_bool().unwrap_or(default_replace_all);
+    Ok(EditSpec {
+        old: old.to_owned(),
+        new: new.to_owned(),
+        replace_all,
+    })
+}
+
+fn parse_edits(args: &Value) -> Result<Vec<EditSpec>> {
+    let default_replace_all = args["replace_all"].as_bool().unwrap_or(false);
+    if let Some(raw_edits) = args.get("edits").filter(|v| !v.is_null()) {
+        let owned;
+        let resolved = if let Some(s) = raw_edits.as_str() {
+            owned = serde_json::from_str::<Value>(s)
+                .map_err(|e| eyre!("invalid JSON in edits string: {e}"))?;
+            &owned
+        } else {
+            raw_edits
+        };
+        let items: Vec<&Value> = if let Some(arr) = resolved.as_array() {
+            arr.iter().collect()
+        } else if resolved.is_object() {
+            vec![resolved]
+        } else {
+            bail!("edits must be a non-empty array of {{old_string, new_string}} objects");
+        };
+        if items.is_empty() {
+            bail!("edits array must not be empty");
+        }
+        return items
+            .into_iter()
+            .enumerate()
+            .map(|(i, item)| parse_edit_entry(item, default_replace_all, i + 1))
+            .collect();
+    }
+    let old = args["old_string"]
+        .as_str()
+        .or_else(|| args["oldText"].as_str())
+        .ok_or_else(|| eyre!("old_string is required"))?;
+    let new = args["new_string"]
+        .as_str()
+        .or_else(|| args["newText"].as_str())
+        .ok_or_else(|| eyre!("new_string is required"))?;
+    if old.is_empty() {
+        bail!("old_string must be nonempty");
+    }
+    Ok(vec![EditSpec {
+        old: old.to_owned(),
+        new: new.to_owned(),
+        replace_all: default_replace_all,
+    }])
+}
+
+fn edit_file(workspace: &Workspace, args: &Value, path: &str, confined: bool) -> Result<Output> {
+    const MAX_EDITED_FILE_BYTES: usize = 8 * 1024 * 1024;
+    let edits = parse_edits(args)?;
+    let file = workspace.locate(Path::new(path), confined)?;
+    let original = file.text()?;
+    let uses_crlf = original.contains("\r\n");
+    let pure_crlf = uses_crlf && !original.replace("\r\n", "").contains('\n');
+    let mut working = original.clone();
+    let mut total_replacements = 0usize;
+    let edit_count = edits.len();
+
+    for (idx, spec) in edits.into_iter().enumerate() {
+        let mut old = spec.old;
+        let mut new = spec.new;
+        // For pure-CRLF files, normalize both `old` and `new` via CRLF->LF->CRLF so
+        // LF-only OR mixed-ending inputs (e.g. `"A\r\nB\nC"`) never inject bare LF or orphan CR.
+        if pure_crlf {
+            if old.contains('\n') {
+                old = old.replace("\r\n", "\n").replace('\n', "\r\n");
+            }
+            if new.contains('\n') {
+                new = new.replace("\r\n", "\n").replace('\n', "\r\n");
+            }
+        }
+        let mut count = working.matches(&old).count();
+        // For mixed-line-ending files containing CRLF, fall back to CRLF matching only if literal fails.
+        if count == 0 && uses_crlf && !pure_crlf && !old.contains("\r\n") && old.contains('\n') {
+            let crlf_old = old.replace('\n', "\r\n");
+            let crlf_count = working.matches(&crlf_old).count();
+            if crlf_count > 0 {
+                old = crlf_old;
+                if !new.contains("\r\n") {
+                    new = new.replace('\n', "\r\n");
+                }
+                count = crlf_count;
+            }
+        }
+        if count == 0 {
+            if edit_count == 1 {
+                bail!("old_string does not match {path}");
+            }
+            bail!("edit #{} old_string does not match {path}", idx + 1);
+        }
+        if count > 1 && !spec.replace_all {
+            if edit_count == 1 {
+                bail!("old_string has {count} matches; provide more context or replace_all");
+            }
+            bail!(
+                "edit #{} old_string has {count} matches; provide more context or replace_all",
+                idx + 1
+            );
+        }
+        if old == new {
+            if edit_count == 1 {
+                bail!("no changes: old_string and new_string are identical");
+            }
+            bail!("edit #{}: old_string and new_string are identical", idx + 1);
+        }
+        let next_len = working
+            .len()
+            .checked_sub(old.len().saturating_mul(count))
+            .and_then(|base| base.checked_add(new.len().saturating_mul(count)));
+        if next_len.is_none_or(|n| n > MAX_EDITED_FILE_BYTES) {
+            bail!("edited file would exceed 8 MiB limit");
+        }
+        working = working.replace(&old, &new);
+        total_replacements += count;
+    }
+
+    if working == original {
+        bail!("no changes applied to {path}");
+    }
+    file.write(working.as_bytes(), false, false)?;
+    if edit_count == 1 {
+        Ok(Output::text(format!(
+            "Replaced {total_replacements} match(es) in {path}"
+        )))
+    } else {
+        Ok(Output::text(format!(
+            "Replaced {total_replacements} match(es) across {edit_count} edits in {path}"
+        )))
+    }
 }
 
 fn string<'a>(args: &'a Value, field: &str) -> Result<&'a str> {
@@ -521,28 +698,73 @@ fn read_file(
     let text = String::from_utf8_lossy(&bytes);
     let total_lines = text.lines().count();
     let offset = args["offset"].as_u64().unwrap_or(1).max(1) as usize - 1;
-    let limit = args["limit"].as_u64().unwrap_or(400).clamp(1, 2000) as usize;
+    let limit = args["limit"]
+        .as_u64()
+        .unwrap_or(DEFAULT_READ_LIMIT)
+        .clamp(1, 2000) as usize;
     if total_lines > 0 && offset >= total_lines {
         return Ok(Output::text(format!(
             "[offset {} is past end of file ({total_lines} lines total)]\n",
             offset + 1
         )));
     }
+    // Count only complete contiguous lines that fit within `READ_BYTE_BUDGET` so
+    // `Output::text` never middle-truncates a page and leaves an invisible gap.
     let mut out = String::new();
     let mut shown = 0usize;
+    let mut byte_capped = false;
     for (i, line) in text.lines().enumerate().skip(offset).take(limit) {
-        out.push_str(&format!("{:>5} | {line}\n", i + 1));
+        let formatted = format!("{:>5} | {line}\n", i + 1);
+        if shown > 0 && out.len() + formatted.len() > READ_BYTE_BUDGET {
+            byte_capped = true;
+            break;
+        }
+        if formatted.len() > READ_BYTE_BUDGET {
+            let prefix_len = READ_BYTE_BUDGET.saturating_sub(96);
+            let cut = formatted.floor_char_boundary(prefix_len);
+            out.push_str(&formatted[..cut]);
+            out.push_str(&format!(
+                "… [line {} truncated from {} bytes]\n",
+                i + 1,
+                line.len()
+            ));
+            shown = 1;
+            byte_capped = true;
+            break;
+        }
+        out.push_str(&formatted);
         shown += 1;
     }
     let shown_end = offset + shown;
     if shown_end < total_lines {
+        let cap_note = if byte_capped { " (byte budget)" } else { "" };
         out.push_str(&format!(
-            "[Showing lines {}-{shown_end} of {total_lines}; use offset={} to read more]\n",
+            "[Showing lines {}-{shown_end} of {total_lines}{cap_note}; use offset={} to read more]\n",
             offset + 1,
             shown_end + 1
         ));
     }
     Ok(Output::text(out))
+}
+
+fn match_centered_excerpt(
+    line: &str,
+    match_start: usize,
+    match_end: usize,
+    max_bytes: usize,
+) -> String {
+    if line.len() <= max_bytes {
+        return line.to_owned();
+    }
+    let half = max_bytes / 2;
+    let center = match_start.saturating_add(match_end.saturating_sub(match_start) / 2);
+    let raw_start = center.saturating_sub(half);
+    let start = line.ceil_char_boundary(raw_start.min(match_start));
+    let raw_end = start.saturating_add(max_bytes).min(line.len());
+    let end = line.floor_char_boundary(raw_end);
+    let prefix = if start > 0 { "…" } else { "" };
+    let suffix = if end < line.len() { "…" } else { "" };
+    format!("{prefix}{}{suffix}", &line[start..end])
 }
 
 fn search(
@@ -580,8 +802,11 @@ fn search(
         .transpose()?;
     let limit = args["limit"].as_u64().unwrap_or(80).clamp(1, 400) as usize;
     const MAX_WALK_ENTRIES: usize = 20_000;
+    const SEARCH_BYTE_BUDGET: usize = OUTPUT_LIMIT - 256;
     let mut output = Vec::new();
-    let mut bytes = 0;
+    let mut bytes = 0usize;
+    let mut scanned_files = 0usize;
+    let mut skipped_files = 0usize;
     let mut truncated_reason: Option<&'static str> = None;
     let mut walker = ignore::WalkBuilder::new(&root);
     walker
@@ -596,6 +821,7 @@ fn search(
             break;
         }
         let Ok(entry) = entry else {
+            skipped_files += 1;
             continue;
         };
         if !entry.file_type().is_some_and(|e| e.is_file()) {
@@ -611,36 +837,50 @@ fn search(
             .unwrap_or(entry.path())
             .display();
         if let Some(pattern) = &pattern {
-            let file = workspace.locate_read(entry.path(), confined)?;
-            let Ok(content) = file.text() else {
+            let Ok(file) = workspace.locate_read(entry.path(), confined) else {
+                skipped_files += 1;
                 continue;
             };
+            let Ok(content) = file.text() else {
+                skipped_files += 1;
+                continue;
+            };
+            scanned_files += 1;
             for (index, line) in content.lines().enumerate() {
-                if pattern.is_match(line) {
+                if let Some(m) = pattern.find(line) {
                     if output.len() >= limit {
                         truncated_reason = Some("match limit");
                         break;
                     }
-                    let line = format!("{display}:{}:{}", index + 1, context::shorten(line, 1200));
-                    if bytes + line.len() > OUTPUT_LIMIT && !output.is_empty() {
+                    let excerpt = match_centered_excerpt(line, m.start(), m.end(), 1200);
+                    let formatted = if m.start() >= 1200 {
+                        let col = line[..m.start()].chars().count() + 1;
+                        format!("{display}:{}:{col}:{}", index + 1, excerpt)
+                    } else {
+                        format!("{display}:{}:{}", index + 1, excerpt)
+                    };
+                    let add_bytes = formatted.len() + usize::from(!output.is_empty());
+                    if bytes + add_bytes > SEARCH_BYTE_BUDGET && !output.is_empty() {
                         truncated_reason = Some("output size limit");
                         break;
                     }
-                    bytes += line.len();
-                    output.push(line);
+                    bytes += add_bytes;
+                    output.push(formatted);
                 }
             }
         } else {
+            scanned_files += 1;
             if output.len() >= limit {
                 truncated_reason = Some("match limit");
                 break;
             }
             let path = display.to_string();
-            if bytes + path.len() > OUTPUT_LIMIT && !output.is_empty() {
+            let add_bytes = path.len() + usize::from(!output.is_empty());
+            if bytes + add_bytes > SEARCH_BYTE_BUDGET && !output.is_empty() {
                 truncated_reason = Some("output size limit");
                 break;
             }
-            bytes += path.len();
+            bytes += add_bytes;
             output.push(path);
         }
         if truncated_reason.is_some() {
@@ -648,13 +888,37 @@ fn search(
         }
     }
     if output.is_empty() {
-        return Ok(Output::text("No matches"));
+        if truncated_reason.is_none() && skipped_files == 0 {
+            return Ok(Output::text("No matches"));
+        }
+        let mut details = Vec::new();
+        if let Some(reason) = truncated_reason {
+            details.push(format!("stopped at {reason}"));
+        }
+        if skipped_files > 0 {
+            details.push(format!(
+                "skipped {skipped_files} unreadable/oversized/non-UTF-8 file(s)"
+            ));
+        }
+        return Ok(Output::text(format!(
+            "No matches found in {scanned_files} scanned file(s) [incomplete scan: {}; narrow `path` or `glob`]",
+            details.join("; ")
+        )));
     }
     let mut joined = output.join("\n");
-    if let Some(reason) = truncated_reason {
+    if truncated_reason.is_some() || skipped_files > 0 {
+        let mut notes = Vec::new();
+        if let Some(reason) = truncated_reason {
+            notes.push(format!("truncated at {} item(s) ({reason})", output.len()));
+        }
+        if skipped_files > 0 {
+            notes.push(format!(
+                "skipped {skipped_files} unreadable/oversized/non-UTF-8 file(s)"
+            ));
+        }
         joined.push_str(&format!(
-            "\n[Results truncated at {} item(s) ({reason}); narrow `path`/`glob` or increase `limit` (max 400)]",
-            output.len()
+            "\n[Results {}; narrow `path`/`glob` or increase `limit` (max 400)]",
+            notes.join("; ")
         ));
     }
     Ok(Output::text(joined))
@@ -979,5 +1243,246 @@ mod tests {
                 "expected error for {invalid}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn edit_file_multi_edits_crlf_atomicity_and_unrestricted_cwd() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let file = dir.path().join("code.rs");
+        std::fs::write(&file, "fn alpha() {}\r\nfn beta() {}\r\nfn gamma() {}\r\n").unwrap();
+        let workspace = Workspace::new(dir.path()).unwrap();
+        let commands = Commands::default();
+
+        // 1. Atomic multi-edit with CRLF preservation and oldText/newText aliases.
+        let batch_edit = ToolCall {
+            id: "e1".into(),
+            name: "edit_file".into(),
+            arguments: json!({
+                "path": "code.rs",
+                "edits": [
+                    {"old_string": "fn alpha() {}\nfn beta() {}", "new_string": "fn alpha() { 1 }\nfn beta() { 2 }"},
+                    {"oldText": "fn gamma() {}", "newText": "fn gamma() { 3 }"}
+                ]
+            }),
+            signature: None,
+            invalid_arguments: false,
+        };
+        let out = run(&workspace, &commands, &batch_edit, true, false)
+            .await
+            .unwrap();
+        assert!(!out.is_error);
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            "fn alpha() { 1 }\r\nfn beta() { 2 }\r\nfn gamma() { 3 }\r\n"
+        );
+
+        // 1b. Pure-CRLF file normalizes LF inside `new_string` even when `old_string` has no LF,
+        // and strips `\r\n` cleanly when `old_string` starts with `\n`.
+        let crlf_single = ToolCall {
+            id: "e1b".into(),
+            name: "edit_file".into(),
+            arguments: json!({
+                "path": "code.rs",
+                "edits": [
+                    {"old_string": "fn alpha() { 1 }", "new_string": "fn alpha() { 1 }\nfn extra() {}"},
+                    {"old_string": "\nfn gamma() { 3 }", "new_string": ""}
+                ]
+            }),
+            signature: None,
+            invalid_arguments: false,
+        };
+        run(&workspace, &commands, &crlf_single, true, false)
+            .await
+            .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            "fn alpha() { 1 }\r\nfn extra() {}\r\nfn beta() { 2 }\r\n"
+        );
+
+        // 2. Failed second edit leaves file untouched (atomic).
+        let failing_edit = ToolCall {
+            id: "e2".into(),
+            name: "edit_file".into(),
+            arguments: json!({
+                "path": "code.rs",
+                "edits": r#"[{"old_string":"fn alpha() { 1 }","new_string":"CHANGED"},{"old_string":"NO_SUCH","new_string":"X"}]"#
+            }),
+            signature: None,
+            invalid_arguments: false,
+        };
+        assert!(
+            run(&workspace, &commands, &failing_edit, true, false)
+                .await
+                .is_err()
+        );
+        assert!(
+            std::fs::read_to_string(&file)
+                .unwrap()
+                .contains("fn alpha() { 1 }")
+        );
+
+        // 3. No-op edit is rejected instead of claiming success.
+        let noop = ToolCall {
+            id: "e3".into(),
+            name: "edit_file".into(),
+            arguments: json!({"path": "code.rs", "old_string": "fn beta() { 2 }", "new_string": "fn beta() { 2 }"}),
+            signature: None,
+            invalid_arguments: false,
+        };
+        assert!(
+            run(&workspace, &commands, &noop, true, false)
+                .await
+                .is_err()
+        );
+
+        // 4. External `cwd` allowed ONLY under explicit CLI unrestricted_host (sandbox=false, unrestricted=true).
+        let ext_call = exec_call(json!({"cmd": "pwd", "cwd": outside.path().to_string_lossy()}));
+        assert!(
+            run_with_policy(&workspace, &commands, &ext_call, false, false, false)
+                .await
+                .is_err()
+        );
+        assert!(
+            run_with_policy(&workspace, &commands, &ext_call, true, true, false)
+                .await
+                .is_err()
+        );
+        let ok = run_with_policy(&workspace, &commands, &ext_call, false, true, false)
+            .await
+            .unwrap();
+        assert!(!ok.is_error);
+
+        // 5. Pure-CRLF file edited with mixed CRLF+LF `new_string` stays 100% pure CRLF (no bare LF or orphan CR).
+        let crlf_path = dir.path().join("win.txt");
+        std::fs::write(&crlf_path, "A\r\nD\r\n").unwrap();
+        let crlf_edit = ToolCall {
+            id: "e5".into(),
+            name: "edit_file".into(),
+            arguments: json!({
+                "path": "win.txt",
+                "edits": [
+                    {"old_string": "A", "new_string": "A\r\nB\nC"},
+                    {"old_string": "\nD", "new_string": ""}
+                ]
+            }),
+            signature: None,
+            invalid_arguments: false,
+        };
+        run(&workspace, &commands, &crlf_edit, true, false)
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read(&crlf_path).unwrap(), b"A\r\nB\r\nC\r\n");
+    }
+
+    #[tokio::test]
+    async fn read_file_byte_accurate_pagination_and_search_centered_honest_scan() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = Workspace::new(dir.path()).unwrap();
+        let commands = Commands::default();
+
+        // 1. 600 lines * ~100 bytes = ~65KB -> byte-budget paging yields contiguous lines
+        //    with ZERO `[… output shortened …]` hole, and following `offset=` reads all lines.
+        let long_content: String = (1..=600)
+            .map(|i| format!("L{i:04}: {}\n", "x".repeat(95)))
+            .collect();
+        std::fs::write(dir.path().join("many.txt"), &long_content).unwrap();
+
+        let mut offset = 1u64;
+        let mut collected_lines = Vec::new();
+        loop {
+            let call = ToolCall {
+                id: "rf".into(),
+                name: "read_file".into(),
+                arguments: json!({"path": "many.txt", "offset": offset}),
+                signature: None,
+                invalid_arguments: false,
+            };
+            let out = run(&workspace, &commands, &call, true, false)
+                .await
+                .unwrap();
+            let Block::Text { text } = &out.content[0] else {
+                panic!("expected text");
+            };
+            assert!(
+                !text.contains("[… output shortened …]"),
+                "byte-accurate read_file must never middle-truncate"
+            );
+            let mut next_offset = None;
+            for line in text.lines() {
+                if let Some(rest) = line.strip_prefix("[Showing lines ") {
+                    let after = rest.split("use offset=").nth(1).unwrap();
+                    next_offset = Some(
+                        after
+                            .split_whitespace()
+                            .next()
+                            .unwrap()
+                            .parse::<u64>()
+                            .unwrap(),
+                    );
+                } else {
+                    collected_lines.push(line.to_owned());
+                }
+            }
+            match next_offset {
+                Some(next) => offset = next,
+                None => break,
+            }
+        }
+        assert_eq!(collected_lines.len(), 600);
+        assert!(collected_lines[0].contains("L0001:"));
+        assert!(collected_lines[599].contains("L0600:"));
+
+        // 2. Search centers matches past column 1200 and reports skipped non-UTF-8 files honestly.
+        let wide_line = format!("{}NEEDLE_AT_5000{}\n", "a".repeat(5000), "b".repeat(500));
+        std::fs::write(dir.path().join("wide.txt"), &wide_line).unwrap();
+        std::fs::write(dir.path().join("bad.bin"), [0xffu8, 0xfe, 0x00, 0xfd]).unwrap();
+
+        let s_hit = run(
+            &workspace,
+            &commands,
+            &ToolCall {
+                id: "s1".into(),
+                name: "search".into(),
+                arguments: json!({"pattern": "NEEDLE_AT_5000"}),
+                signature: None,
+                invalid_arguments: false,
+            },
+            true,
+            false,
+        )
+        .await
+        .unwrap();
+        let Block::Text { text } = &s_hit.content[0] else {
+            panic!("expected text");
+        };
+        assert!(
+            text.contains("NEEDLE_AT_5000"),
+            "match at col 5000 hidden: {text}"
+        );
+        assert!(text.contains("skipped 1"), "{text}");
+
+        let s_miss = run(
+            &workspace,
+            &commands,
+            &ToolCall {
+                id: "s2".into(),
+                name: "search".into(),
+                arguments: json!({"pattern": "DOES_NOT_EXIST"}),
+                signature: None,
+                invalid_arguments: false,
+            },
+            true,
+            false,
+        )
+        .await
+        .unwrap();
+        let Block::Text { text } = &s_miss.content[0] else {
+            panic!("expected text");
+        };
+        assert!(
+            text.contains("incomplete scan"),
+            "skipped file disguised as clean miss: {text}"
+        );
     }
 }
