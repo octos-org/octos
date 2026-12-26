@@ -60,6 +60,12 @@ pub trait EmbeddingProvider: Send + Sync {
     /// The dimensionality of the embedding vectors.
     fn dimension(&self) -> usize;
 
+    /// Stable identifier for provenance tracking (`provider/model`), e.g.
+    /// `local/embeddinggemma-300M-Q8_0` or `openai/text-embedding-3-small`.
+    fn provider_id(&self) -> String {
+        format!("embed-{}", self.dimension())
+    }
+
     /// Whether this provider can currently produce vectors immediately.
     fn is_ready(&self) -> bool {
         true
@@ -241,6 +247,10 @@ impl EmbeddingProvider for OpenAIEmbedder {
             "text-embedding-3-large" => 3072,
             _ => 1536,
         }
+    }
+
+    fn provider_id(&self) -> String {
+        format!("openai/{}", self.model)
     }
 }
 

@@ -19,13 +19,14 @@ OCTOS_DATA_DIR="$HOME/.octos-gaac-http" \
 
 配置好本地用户后，运行 `octos serve --solo --port 8080` 供本机 Web 客户端连接。多人部署与命令执行权限分别见[服务端配置](docs/CONFIGURATION.md#serving-clients)和[沙箱说明](docs/SANDBOX.md)。
 
-Octos 3.0 由 **8 个核心 crate** 组成，具备无策略的 L1 内核循环、清晰的 L0/L1/L2 分层、内置三层核心记忆引擎、极简多用户认证，以及通过 MCP / OUP 挂载的按需外部扩展。
+Octos 3.0 由 **9 个核心 crate** 组成，具备无策略的 L1 内核循环、清晰的 L0/L1/L2 分层、内置三层核心记忆引擎与纯 Rust 本地向量推理引擎、极简多用户认证，以及通过 MCP / OUP 挂载的按需外部扩展。
 
-## 架构（8 个 Crate）
+## 架构（9 个 Crate）
 
 | Crate | 职责 |
 |---|---|
 | `crates/octos-llm` | L0 流式 LLM 客户端，支持 OpenAI、OpenAI Responses、Anthropic、Gemini、Vertex AI 与 OASP，内置重试退避、多线路 failover、前缀缓存（`cache_read_tokens`）、`effort` 透传与纯 Rust HTTP `EmbeddingProvider`。 |
+| `crates/octos-embed` | 纯 Rust 进程内 GGUF 向量推理引擎（`EmbeddingGemma-300M`，Q8_0/F16/F32、SentencePiece BPE、Matryoshka 256 维，零 C++/CMake，`deny(unsafe_code)`）。 |
 | `crates/octos-kernel` | L1 无策略 Agent 主循环（`Agent::run`）、`Tools` trait、`Hook` 策略/遥测接口与 `Budget`。 |
 | `crates/octos-memory` | 内置三层个人记忆引擎：热层 `MEMORY.md`、温层实体知识库（`bank/`）、BM25 + HNSW 混合检索 `RecallStore`、情景存储 `EpisodeStore`、内容注入检测与加锁 LLM 整合（`consolidate`）。 |
 | `crates/octos-harness` | L2 Harness 策略钩子、上下文压缩、核心编码与记忆工具（`exec_command`、`read_file`、`write_file`、`edit_file`、`apply_patch`、`search`、`subagent`、`workflow_run`、`memory_search`、`memory_load`、`memory_note`、`record_memory_use`）、跨平台沙箱（Linux `bwrap` / Landlock+seccomp、macOS Seatbelt、Windows AppContainer）与 MCP 客户端（`stdio` + Streamable HTTP）。 |

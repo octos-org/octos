@@ -19,13 +19,14 @@ For native OASP, use `--provider gaac-oasp`. See [both examples](docs/GAAC.md) a
 
 After configuring a profile, use `octos serve --solo --port 8080` for a local Web client. See [server setup](docs/CONFIGURATION.md#serving-clients) for shared deployments and [sandbox behavior](docs/SANDBOX.md) for command execution.
 
-Octos 3.0 consists of **8 crates** with a policy-free L1 kernel loop, L0/L1/L2 separation, built-in three-tier core memory, minimal multi-user auth, and opt-in external extensions over MCP / OUP.
+Octos 3.0 consists of **9 crates** with a policy-free L1 kernel loop, L0/L1/L2 separation, built-in three-tier core memory + pure-Rust local embedding engine, minimal multi-user auth, and opt-in external extensions over MCP / OUP.
 
-## Architecture (8 crates)
+## Architecture (9 crates)
 
 | Crate | Role |
 |---|---|
 | `crates/octos-llm` | L0 streaming client for OpenAI, OpenAI Responses, Anthropic, Gemini, Vertex AI, and OASP with retry, failover, prompt caching (`cache_read_tokens`), `effort` passthrough, and pure-Rust HTTP `EmbeddingProvider`. |
+| `crates/octos-embed` | Pure-Rust in-process GGUF embedding inference engine (`EmbeddingGemma-300M`, Q8_0/F16/F32, SentencePiece BPE, Matryoshka 256d, zero C++/CMake, `deny(unsafe_code)`). |
 | `crates/octos-kernel` | L1 policy-free agent loop (`Agent::run`), `Tools` trait, `Hook` policy/telemetry interface, and `Budget`. |
 | `crates/octos-memory` | Built-in three-tier personal memory engine: hot-tier `MEMORY.md`, warm knowledge bank (`bank/`), hybrid BM25 + HNSW `RecallStore`, `EpisodeStore`, injection screening, and locked LLM consolidation (`consolidate`). |
 | `crates/octos-harness` | L2 harness policy hooks, context compaction, core coding & memory tools (`exec_command`, `read_file`, `write_file`, `edit_file`, `apply_patch`, `search`, `subagent`, `workflow_run`, `memory_search`, `memory_load`, `memory_note`, `record_memory_use`), cross-platform sandbox (Linux `bwrap` / Landlock+seccomp, macOS Seatbelt, Windows AppContainer), and MCP client (`stdio` + Streamable HTTP). |
