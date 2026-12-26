@@ -1719,6 +1719,8 @@ dependencies = [
  "dirs",
  "eyre",
  "octos-llm",
+ "serde",
+ "serde_json",
  "tempfile",
  "tokio",
  "tracing",

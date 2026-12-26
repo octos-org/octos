@@ -15,7 +15,7 @@ use crate::goal_cli::{CronCommands, GoalCommands, run_cron, run_goal};
 use async_trait::async_trait;
 use clap::{ArgAction, Parser, Subcommand, ValueEnum};
 use eyre::{Result, WrapErr, bail, eyre};
-use octos_embed::default_embedder;
+use octos_embed::{EmbeddingConfig, default_embedder};
 use octos_harness::{
     Agent, AgentConfig, ApprovalSink, CancellationToken, Effort, Hook, McpConfig, McpManager,
     MemoryHandle, Session, ToolCall, TurnEvent as HarnessEvent, instructions,
@@ -384,6 +384,7 @@ struct FileConfig {
     gateway: GatewayConfig,
     tool_policy: ToolPolicyConfig,
     mcp_servers: BTreeMap<String, McpConfig>,
+    embedding: EmbeddingConfig,
 }
 
 #[derive(Default, Deserialize)]
@@ -1137,6 +1138,8 @@ async fn run_chat(data_dir: PathBuf, args: ChatArgs) -> Result<()> {
         }
     }
 
+    // Validate/load embedder from env + <data_dir>/config.json (`file_cfg.embedding` already parsed above).
+    let _ = &file_cfg.embedding;
     let embedder = default_embedder(&data_dir);
     let mut agent = Agent::new(provider, agent_config).with_mcp(mcp);
     match MemoryHandle::open(&data_dir, embedder) {

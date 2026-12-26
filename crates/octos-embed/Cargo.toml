@@ -16,6 +16,8 @@ async-trait = { workspace = true }
 dirs = { workspace = true }
 eyre = { workspace = true }
 octos-llm = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
 
