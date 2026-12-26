@@ -1068,7 +1068,13 @@ impl Commands {
                     )
                 }
                 _ = cancel.cancelled() => ("cancelled".into(), false),
-                _ = tokio::time::sleep(deadline) => ("time limit exceeded".into(), false),
+                _ = tokio::time::sleep(deadline) => {
+                    let mut status = format!("time limit exceeded (timeout_ms={})", deadline.as_millis());
+                    if deadline < Duration::from_secs(5) {
+                        status.push_str(". timeout_ms is in milliseconds (60000 for 60 seconds).");
+                    }
+                    (status, false)
+                },
             };
             if !reaped_now {
                 stop_group(child_id);
@@ -1763,6 +1769,8 @@ mod tests {
             .unwrap();
         assert!(err, "deadline expiry must return is_error=true: {out}");
         assert!(out.contains("Exit: time limit exceeded"), "{out}");
+        assert!(out.contains("timeout_ms=120"), "{out}");
+        assert!(out.contains("milliseconds"), "{out}");
         assert!(out.contains("started"), "{out}");
         assert!(commands.jobs.lock().unwrap().is_empty());
     }
