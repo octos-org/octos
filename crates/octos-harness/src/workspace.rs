@@ -259,14 +259,18 @@ impl Location {
         }
         let parent = cap::open_dir(&self.dir, parent)?;
         let name = Path::new(name);
-        let existing_permissions = match cap::stat(&parent, name, cap::FollowSymlinks::No) {
-            Ok(metadata) if metadata.is_file() && !create_only => Some(metadata.permissions()),
+        #[cfg(unix)]
+        use cap_primitives::fs::MetadataExt as _;
+        let existing_meta = match cap::stat(&parent, name, cap::FollowSymlinks::No) {
+            Ok(metadata) if metadata.is_file() && !create_only => Some(metadata),
             Ok(_) if create_only => return Err(eyre!("file already exists")),
             Ok(_) => return Err(eyre!("write target must be a regular file")),
             Err(error) if error.kind() == io::ErrorKind::NotFound => None,
             Err(error) => return Err(error.into()),
         };
-        let permissions = explicit_permissions.or(existing_permissions);
+        #[cfg(unix)]
+        let existing_owner = existing_meta.as_ref().map(|m| (m.uid(), m.gid()));
+        let permissions = explicit_permissions.or_else(|| existing_meta.map(|m| m.permissions()));
         let temp = format!(
             ".octos-write-{}-{}",
             std::process::id(),
@@ -280,6 +284,17 @@ impl Location {
         )?;
         let result = (|| -> io::Result<()> {
             file.write_all(bytes)?;
+            // Preserve original file ownership (`uid:gid`) on Unix before restoring mode bits
+            // (chown can clear setuid/setgid) and before atomic rename. Best-effort so non-root
+            // edits of group-writable files still succeed when `fchown` returns EPERM.
+            #[cfg(unix)]
+            if let Some((uid, gid)) = existing_owner {
+                let _ = rustix::fs::fchown(
+                    &file,
+                    Some(rustix::fs::Uid::from_raw(uid)),
+                    Some(rustix::fs::Gid::from_raw(gid)),
+                );
+            }
             drop(file);
             if let Some(permissions) = permissions {
                 cap::set_permissions(&parent, temp, permissions)?;
