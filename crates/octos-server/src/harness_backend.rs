@@ -965,6 +965,12 @@ impl Hook for HarnessHook {
                     arguments: call.arguments,
                 });
             }
+            HarnessEvent::ToolProgress { id, output } => {
+                let _ = self.events.send(TurnEvent::ToolProgress {
+                    tool_call_id: id,
+                    output,
+                });
+            }
             HarnessEvent::ToolFinished {
                 id,
                 name,

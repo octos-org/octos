@@ -9,27 +9,23 @@ use std::{
     collections::{BTreeMap, HashMap, HashSet},
     path::{Component, Path, PathBuf},
     sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering},
+        Arc, Mutex,
+        atomic::{AtomicU64, AtomicUsize, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use async_trait::async_trait;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use eyre::{Result, bail, eyre};
 use futures::stream::{FuturesUnordered, StreamExt};
-use octos_kernel::{Budget, Output, Tools};
+use octos_kernel::{Budget, Output, Tools, TurnEvent};
 use octos_llm::{Block, ToolCall, ToolSpec};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
-use crate::{
-    Agent, Hook, McpManager, Session,
-    agent::{ChildHook, parse_effort},
-    tools,
-};
+use crate::{Agent, ApprovalSink, Hook, McpManager, Session, agent::parse_effort, tools};
 
 static RUN_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -104,6 +100,81 @@ pub(crate) fn role_env(identity: &str) -> BTreeMap<String, String> {
     env
 }
 
+struct WorkflowWorkerHook<'a> {
+    parent: &'a dyn Hook,
+    call_id: String,
+    phase: String,
+    item: String,
+    chars: AtomicUsize,
+    last_emit: Mutex<Option<Instant>>,
+}
+
+impl<'a> WorkflowWorkerHook<'a> {
+    fn new(parent: &'a dyn Hook, call_id: &str, phase: &str, item: &str) -> Self {
+        Self {
+            parent,
+            call_id: call_id.to_string(),
+            phase: phase.to_string(),
+            item: item.to_string(),
+            chars: AtomicUsize::new(0),
+            last_emit: Mutex::new(None),
+        }
+    }
+
+    fn maybe_emit(&self, label: &str, min_interval: Duration) {
+        let now = Instant::now();
+        let should_emit = match self.last_emit.lock() {
+            Ok(mut guard) => {
+                let due = guard.is_none_or(|prev| now.duration_since(prev) >= min_interval);
+                if due {
+                    *guard = Some(now);
+                }
+                due
+            }
+            Err(_) => false,
+        };
+        if !should_emit {
+            return;
+        }
+        let chars = self.chars.load(Ordering::Relaxed);
+        let msg = if chars > 0 {
+            format!("[{}/{}] {label} ({chars} chars)\n", self.phase, self.item)
+        } else {
+            format!("[{}/{}] {label}\n", self.phase, self.item)
+        };
+        self.parent.event(TurnEvent::ToolProgress {
+            id: self.call_id.clone(),
+            output: msg,
+        });
+    }
+}
+
+impl Hook for WorkflowWorkerHook<'_> {
+    fn event(&self, event: TurnEvent) {
+        match event {
+            TurnEvent::ModelResponse { .. } => self.parent.event(event),
+            TurnEvent::Reasoning { ref text } => {
+                self.chars
+                    .fetch_add(text.chars().count(), Ordering::Relaxed);
+                self.maybe_emit("Reasoning…", Duration::from_secs(4));
+            }
+            TurnEvent::Text { ref text } => {
+                self.chars
+                    .fetch_add(text.chars().count(), Ordering::Relaxed);
+                self.maybe_emit("Writing…", Duration::from_secs(4));
+            }
+            TurnEvent::ToolStarted { ref call } => {
+                self.maybe_emit(&format!("Running {}…", call.name), Duration::from_secs(2));
+            }
+            _ => {}
+        }
+    }
+
+    fn approvals(&self) -> Option<&dyn ApprovalSink> {
+        self.parent.approvals()
+    }
+}
+
 #[async_trait]
 impl Tools for WorkflowRunner<'_> {
     fn specs(&self) -> Vec<ToolSpec> {
@@ -111,7 +182,7 @@ impl Tools for WorkflowRunner<'_> {
     }
 
     async fn run(&self, call: &ToolCall, cancel: &CancellationToken) -> Output {
-        tools::output(self.execute(&call.arguments, cancel).await)
+        tools::output(self.execute(&call.id, &call.arguments, cancel).await)
     }
 }
 
@@ -130,7 +201,19 @@ fn workflow_status(next: &Value, budget_deferred: bool, max_rounds_hit: bool) ->
 }
 
 impl WorkflowRunner<'_> {
-    async fn execute(&self, args: &Value, cancel: &CancellationToken) -> Result<tools::Output> {
+    fn emit_progress(&self, call_id: &str, line: impl AsRef<str>) {
+        self.host.event(TurnEvent::ToolProgress {
+            id: call_id.to_string(),
+            output: format!("{}\n", line.as_ref()),
+        });
+    }
+
+    async fn execute(
+        &self,
+        call_id: &str,
+        args: &Value,
+        cancel: &CancellationToken,
+    ) -> Result<tools::Output> {
         let workflow = args["workflow"]
             .as_str()
             .map(str::trim)
@@ -190,6 +273,10 @@ impl WorkflowRunner<'_> {
             .as_str()
             .unwrap_or("default")
             .to_string();
+        self.emit_progress(
+            call_id,
+            format!("[prepare] Starting workflow `{workflow}` ({workflow_id})"),
+        );
         let item_count = prepared["items"]
             .as_array()
             .map(Vec::len)
@@ -404,15 +491,29 @@ impl WorkflowRunner<'_> {
 
                     *item_dispatches.entry(job.item.clone()).or_insert(0) += 1;
                     let item_id = job.item.clone();
+                    let job_phase = job.phase.clone();
                     in_flight_items.insert(item_id.clone());
                     if let Some(g) = &group {
                         in_flight_groups.insert(g.clone());
                     }
                     dispatched += 1;
+                    self.emit_progress(
+                        call_id,
+                        if retry > 0 {
+                            format!(
+                                "[{job_phase}] Retrying `{item_id}` (attempt {})…",
+                                retry + 1
+                            )
+                        } else {
+                            format!("[{job_phase}] Running `{item_id}`…")
+                        },
+                    );
                     let group_id = oasp_group_id.clone();
+                    let progress_call_id = call_id.to_string();
                     in_flight.push(async move {
                         let log = self
                             .run_worker(
+                                &progress_call_id,
                                 job,
                                 retry,
                                 budget_share,
@@ -442,6 +543,15 @@ impl WorkflowRunner<'_> {
                 if let Some(g) = done_group {
                     in_flight_groups.remove(&g);
                 }
+                let phase = log_entry["phase"].as_str().unwrap_or("step");
+                let ok = log_entry["ok"].as_bool().unwrap_or(false);
+                self.emit_progress(
+                    call_id,
+                    format!(
+                        "[{phase}] Finished `{done_item}` ({})",
+                        if ok { "ok" } else { "retry" }
+                    ),
+                );
                 worker_log.push(log_entry);
             }
         };
@@ -468,6 +578,7 @@ impl WorkflowRunner<'_> {
         }
 
         let finalized = if status == "completed" {
+            self.emit_progress(call_id, "[finalize] Assembling final deliverable…");
             Some(
                 coord_mcp
                     .call_json(
@@ -507,6 +618,7 @@ impl WorkflowRunner<'_> {
     #[allow(clippy::too_many_arguments)]
     async fn run_worker(
         &self,
+        call_id: &str,
         job: DriverJob,
         retry: u32,
         share: crate::agent::BudgetShare<'_>,
@@ -542,7 +654,7 @@ impl WorkflowRunner<'_> {
         };
         blocks.push(Block::Text { text: prompt });
 
-        let host = ChildHook(self.host);
+        let host = WorkflowWorkerHook::new(self.host, call_id, &job.phase, &job.item);
 
         let model_override =
             if job.effort.is_some() || job.max_output_tokens.is_some() || job.temperature.is_some()

@@ -148,6 +148,10 @@ pub enum TurnEvent {
     ToolStarted {
         call: ToolCall,
     },
+    ToolProgress {
+        id: String,
+        output: String,
+    },
     ToolFinished {
         id: String,
         name: String,
