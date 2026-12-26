@@ -2005,6 +2005,13 @@ fn llm_catalog() -> Vec<LlmProviderCatalogItem> {
             default_models: vec![],
             supports_effort: true,
         },
+        LlmProviderCatalogItem {
+            provider: "oasp".into(),
+            display_name: "OASP".into(),
+            default_base_url: "ws://127.0.0.1:8000/v1/oasp/ws".into(),
+            default_models: vec![],
+            supports_effort: true,
+        },
     ]
 }
 
