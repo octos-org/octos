@@ -40,6 +40,42 @@ pub enum Effort {
     Max,
 }
 
+/// Semantic role of a message boundary for KV-cache tiering and recurrent/SWA
+/// state checkpointing (`oasp.semantic.v1`). Providers without semantic support
+/// ignore these hints.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SemanticBoundaryKindHint {
+    /// Fixed system prompt, tool schemas, or read-only repository / codebase context
+    /// (`tier = "l2"`, `keep_state = true`).
+    ImmutablePrefix,
+    /// Multi-turn user checkpoint, planning milestone, or subagent fork point
+    /// (`tier = "l1.5"`, `keep_state = true`, stays in Host RAM without SSD churn).
+    BranchPoint,
+    /// Normal tool-call / tool-result turn boundary (`keep_state = true`).
+    ToolTurn,
+    /// Transient / failed command output, verbose test dump, or scratch retry
+    /// (`tier = "none"`, `keep_state = false`, skipped on L2/L3 spill).
+    Ephemeral,
+}
+
+/// Message-level semantic boundary hint attached to [`Options::semantic_boundaries`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SemanticBoundaryHint {
+    pub boundary_id: String,
+    /// `None` targets the system prompt + tool schema prefix; `Some(i)` targets
+    /// the inclusive end of `Request::messages[i]`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message_index: Option<usize>,
+    pub kind: SemanticBoundaryKindHint,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tier: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keep_state: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pin_ttl_ms: Option<u64>,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Options {
     pub max_output_tokens: u32,
@@ -47,6 +83,9 @@ pub struct Options {
     pub top_p: Option<f64>,
     pub top_k: Option<u32>,
     pub effort: Option<Effort>,
+    /// Optional message-level semantic KV-cache boundaries populated by the harness.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub semantic_boundaries: Vec<SemanticBoundaryHint>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

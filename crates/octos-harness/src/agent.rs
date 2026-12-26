@@ -189,6 +189,9 @@ pub struct Session {
     pending_snapshot: Option<octos_llm::ContextSnapshot>,
     /// Optional provider work-group id (e.g. OASP correlated group with straggler_boost).
     group_id: Option<String>,
+    /// History message indices created by [`Session::fork`] that should be pinned as
+    /// OASP semantic `branch_point` anchors (`l1.5` RAM).
+    fork_points: Vec<usize>,
 }
 
 /// A context a provider keeps for a session. The provider is told to drop
@@ -251,6 +254,7 @@ impl Session {
             context: None,
             pending_snapshot: None,
             group_id: None,
+            fork_points: Vec::new(),
         })
     }
 
@@ -324,6 +328,12 @@ impl Session {
         } else {
             None
         };
+        let mut fork_points = self.fork_points.clone();
+        if let Some(last_idx) = self.history.len().checked_sub(1)
+            && !fork_points.contains(&last_idx)
+        {
+            fork_points.push(last_idx);
+        }
         Ok(Self {
             workspace: Workspace::new(self.workspace.root())?
                 .with_read_roots(self.workspace.read_root_paths()),
@@ -335,6 +345,7 @@ impl Session {
             context,
             pending_snapshot: None,
             group_id: self.group_id.clone(),
+            fork_points,
         })
     }
 
@@ -492,6 +503,7 @@ impl Agent {
             context,
             pending_snapshot,
             group_id,
+            fork_points,
             ..
         } = session;
         let vision = &*vision;
@@ -627,6 +639,7 @@ impl Agent {
             config: &self.config,
             host: hook,
             workspace: workspace.root(),
+            system: &system,
             vision,
             fixed,
             provider: &*self.provider,
@@ -643,18 +656,26 @@ impl Agent {
                     .unwrap_or(self.config.max_images),
                 started_at: Some(std::time::Instant::now()),
                 deadline_nudged: false,
+                fork_points: fork_points.clone(),
                 ..State::default()
             }),
         };
         let kernel = octos_kernel::Agent {
             provider: &*self.provider,
-            system,
+            system: system.clone(),
             options: active_model,
             tools,
             hooks: vec![&policy],
             context: context.as_ref().map(|context| context.id.clone()),
         };
-        kernel.run_blocks(history, blocks, cancel, budget).await
+        let result = kernel.run_blocks(history, blocks, cancel, budget).await;
+        *fork_points = policy
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .fork_points
+            .clone();
+        result
     }
 }
 
@@ -964,6 +985,7 @@ struct Policy<'a> {
     config: &'a AgentConfig,
     host: &'a dyn Hook,
     workspace: &'a Path,
+    system: &'a str,
     vision: &'a Mutex<Option<usize>>,
     /// Estimated tokens of the system prompt and the tool declarations.
     fixed: usize,
@@ -1008,6 +1030,7 @@ struct State {
     total_empty_retries: u8,
     nudged_plan_only: bool,
     repeats: RepeatTracker,
+    fork_points: Vec<usize>,
     stop: bool,
 }
 
@@ -1018,7 +1041,7 @@ const MAX_MARKER_OUTPUT_BYTES: usize = 512;
 
 /// Conservatively check that a shell prefix consists solely of read-only inspection
 /// commands with no redirections, command substitutions, or backgrounding.
-fn is_read_only_shell_prefix(prefix: &str) -> bool {
+pub(crate) fn is_read_only_shell_prefix(prefix: &str) -> bool {
     let bytes = prefix.as_bytes();
     let mut in_single = false;
     let mut in_double = false;
@@ -1645,6 +1668,7 @@ impl octos_kernel::Hook for Policy<'_> {
         context::limit_images(history, state.image_limit);
         if compacted_now {
             state.last_actual_prompt = None;
+            state.fork_points.clear();
         }
         state.last_est_history = Some(context::estimate(history));
         state.wrap_up_remaining = self.config.deadline_secs.and_then(|secs| {
@@ -1657,6 +1681,8 @@ impl octos_kernel::Hook for Policy<'_> {
             state.model.max_output_tokens = state.model.max_output_tokens.min(WRAP_UP_LIMIT);
         }
         options.clone_from(&state.model);
+        options.semantic_boundaries =
+            context::classify_semantic_boundaries(self.system, history, &state.fork_points);
     }
 
     fn on_error(&self, error: &Error, history: &mut Vec<Message>) -> Recover {
@@ -4680,5 +4706,139 @@ mod tests {
                 .entries
                 .contains_key("^m2a3b4c")
         );
+    }
+
+    #[tokio::test]
+    async fn harness_populates_message_level_oasp_boundaries_across_tools_and_fork() {
+        use octos_llm::SemanticBoundaryKindHint;
+
+        struct CaptureProvider {
+            replies: Mutex<VecDeque<Vec<Block>>>,
+            captured: Mutex<Vec<Vec<octos_llm::SemanticBoundaryHint>>>,
+        }
+
+        impl LlmProvider for CaptureProvider {
+            fn stream(
+                &self,
+                request: Request,
+            ) -> futures::stream::BoxStream<'static, Result<Event, octos_llm::Error>> {
+                self.captured
+                    .lock()
+                    .unwrap()
+                    .push(request.options.semantic_boundaries.clone());
+                let blocks = self.replies.lock().unwrap().pop_front().unwrap();
+                let reason = if blocks.iter().any(|b| matches!(b, Block::ToolCall(_))) {
+                    StopReason::ToolUse
+                } else {
+                    StopReason::EndTurn
+                };
+                Box::pin(futures::stream::once(async move {
+                    Ok(Event::Done { reason, blocks })
+                }))
+            }
+        }
+
+        let ws = tempfile::tempdir().unwrap();
+        std::fs::write(
+            ws.path().join("repo.rs"),
+            "pub fn important_codebase_fn() -> usize { 42 }\n".repeat(40),
+        )
+        .unwrap();
+
+        let provider = Arc::new(CaptureProvider {
+            replies: Mutex::new(VecDeque::from([
+                // Turn 1 step 1: read codebase file
+                vec![Block::ToolCall(ToolCall {
+                    id: "c1".into(),
+                    name: "read_file".into(),
+                    arguments: serde_json::json!({"path": "repo.rs"}),
+                    signature: None,
+                    invalid_arguments: false,
+                })],
+                // Turn 1 step 2: run a failing command (unknown/non-zero exit)
+                vec![Block::ToolCall(ToolCall {
+                    id: "c2".into(),
+                    name: "exec_command".into(),
+                    arguments: serde_json::json!({"cmd": "false"}),
+                    signature: None,
+                    invalid_arguments: false,
+                })],
+                // Turn 1 step 3: finish turn 1
+                vec![Block::Text {
+                    text: "inspected repo and saw failure".into(),
+                }],
+                // Forked session turn 2: finish immediately
+                vec![Block::Text {
+                    text: "forked answer".into(),
+                }],
+            ])),
+            captured: Mutex::new(Vec::new()),
+        });
+
+        let config = AgentConfig {
+            require_approval: false,
+            sandbox: false,
+            ..AgentConfig::default()
+        };
+        let agent = Agent::new(provider.clone(), config);
+        let mut session = Session::new(ws.path()).unwrap();
+        let out1 = agent
+            .turn(
+                &mut session,
+                "analyze repo.rs",
+                &(),
+                &CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(out1.text, "inspected repo and saw failure");
+
+        let mut forked = session.fork().await.unwrap();
+        let out2 = agent
+            .turn(
+                &mut forked,
+                "explore branch B",
+                &(),
+                &CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(out2.text, "forked answer");
+
+        let caps = provider.captured.lock().unwrap();
+        assert_eq!(caps.len(), 4);
+
+        // Request 3 (after read_file + failing exec_command):
+        // must contain system immutable_prefix, repo immutable_prefix, pre-ephemeral branch_point, and ephemeral error!
+        let r3 = &caps[2];
+        assert!(r3.iter().any(|b| {
+            b.message_index.is_none()
+                && b.kind == SemanticBoundaryKindHint::ImmutablePrefix
+                && b.tier.as_deref() == Some("l2")
+        }));
+        assert!(r3.iter().any(|b| {
+            b.boundary_id.starts_with("repo_prefix_")
+                && b.kind == SemanticBoundaryKindHint::ImmutablePrefix
+                && b.tier.as_deref() == Some("l2")
+        }));
+        assert!(r3.iter().any(|b| {
+            b.boundary_id.starts_with("pre_ephemeral_")
+                && b.kind == SemanticBoundaryKindHint::BranchPoint
+                && b.tier.as_deref() == Some("l1.5")
+        }));
+        assert!(r3.iter().any(|b| {
+            b.boundary_id.starts_with("ephemeral_")
+                && b.kind == SemanticBoundaryKindHint::Ephemeral
+                && b.tier.as_deref() == Some("none")
+                && b.keep_state == Some(false)
+        }));
+
+        // Request 4 (after Session::fork()): must carry explicit `session_fork_*` branch_point!
+        let r4 = &caps[3];
+        assert!(r4.iter().any(|b| {
+            b.boundary_id.starts_with("session_fork_")
+                && b.kind == SemanticBoundaryKindHint::BranchPoint
+                && b.tier.as_deref() == Some("l1.5")
+        }));
     }
 }

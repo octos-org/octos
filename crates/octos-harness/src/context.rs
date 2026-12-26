@@ -1,4 +1,18 @@
-use octos_llm::{Block, Message, Role};
+use std::collections::{HashMap, HashSet};
+
+use octos_llm::{Block, Message, Role, SemanticBoundaryHint, SemanticBoundaryKindHint, ToolCall};
+
+/// Minimum text size (bytes) of a successful read-only repo/file tool batch to mark
+/// it as a persistent `ImmutablePrefix` (`tier = "l2"`).
+const REPO_PREFIX_MIN_BYTES: usize = 512;
+
+/// Minimum text size (bytes) of a non-read-only command output (`exec_command` / `bash` / `shell`)
+/// to mark it as `Ephemeral` (`tier = "none"`, skipped on L2/L3 KV spillover).
+const EPHEMERAL_CMD_MIN_BYTES: usize = 1024;
+
+/// Maximum explicit boundaries emitted per request (stays comfortably inside engine
+/// SWA/recurrent anchor budgets while covering fixed prefix + branch + ephemeral spans).
+const MAX_SEMANTIC_BOUNDARIES: usize = 24;
 
 /// Cumulative decoded image-byte cap retained in model context (12 MiB raw ≈ 16 MiB base64).
 pub const MAX_RETAINED_IMAGE_BYTES: usize = 12 * 1024 * 1024;
@@ -403,6 +417,304 @@ pub(crate) fn truncate(text: &mut String, len: usize) {
     }
 }
 
+fn fnv1a64(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for b in bytes {
+        h ^= u64::from(*b);
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
+}
+
+fn blocks_text_bytes(blocks: &[Block]) -> usize {
+    blocks
+        .iter()
+        .map(|b| match b {
+            Block::Text { text } => text.len(),
+            Block::ToolResult { content, .. } => blocks_text_bytes(content),
+            _ => 0,
+        })
+        .sum()
+}
+
+fn blocks_contain_transient_marker(blocks: &[Block]) -> bool {
+    blocks.iter().any(|b| match b {
+        Block::Text { text } => {
+            text.contains(TRUNCATE_MARKER.trim())
+                || text.contains("command timed out")
+                || text.contains("Command timed out")
+                || text.contains("exit status:")
+                || text.contains("exit code:")
+        }
+        Block::ToolResult { content, .. } => blocks_contain_transient_marker(content),
+        _ => false,
+    })
+}
+
+fn is_static_read_tool_name(name: &str) -> bool {
+    matches!(
+        name,
+        "read_file"
+            | "search"
+            | "list_dir"
+            | "glob"
+            | "grep"
+            | "find_files"
+            | "view_file"
+            | "codebase_search"
+    )
+}
+
+fn is_shell_tool_name(name: &str) -> bool {
+    matches!(name, "exec_command" | "bash" | "shell" | "run_command")
+}
+
+fn is_read_only_repo_call(call: &ToolCall) -> bool {
+    if is_static_read_tool_name(&call.name) {
+        return true;
+    }
+    if is_shell_tool_name(&call.name)
+        && let Some(cmd) = call
+            .arguments
+            .get("cmd")
+            .or_else(|| call.arguments.get("command"))
+            .and_then(serde_json::Value::as_str)
+    {
+        return crate::agent::is_read_only_shell_prefix(cmd.trim());
+    }
+    false
+}
+
+/// Classify a conversation into model-agnostic OASP message-level semantic boundaries:
+/// - **Fixed codebase / system prefix** (`ImmutablePrefix`, `tier = "l2"`, `keep_state = true`):
+///   system prompt + tool schemas and non-error read-only repo/file inspection outputs.
+/// - **Branch / planning checkpoints** (`BranchPoint`, `tier = "l1.5"`, `keep_state = true`):
+///   user turns, explicit [`Session::fork`] checkpoints, successful edit/subagent milestones,
+///   and surgical pre-ephemeral isolation checkpoints.
+/// - **Transient command outputs** (`Ephemeral`, `tier = "none"`, `keep_state = false`):
+///   failed tool calls (`is_error == true`) and large/truncated non-read-only command logs.
+///
+/// Purely observational: never mutates `history`, preserving 100% append-only KV prefix stability.
+pub fn classify_semantic_boundaries(
+    system: &str,
+    history: &[Message],
+    fork_points: &[usize],
+) -> Vec<SemanticBoundaryHint> {
+    let mut out: Vec<SemanticBoundaryHint> = Vec::new();
+
+    if !system.trim().is_empty() {
+        out.push(SemanticBoundaryHint {
+            boundary_id: format!("sys_prefix_{:016x}", fnv1a64(system.as_bytes())),
+            message_index: None,
+            kind: SemanticBoundaryKindHint::ImmutablePrefix,
+            tier: Some("l2".into()),
+            keep_state: Some(true),
+            pin_ttl_ms: None,
+        });
+    }
+
+    let fork_set: HashSet<usize> = fork_points.iter().copied().collect();
+    let mut call_meta: HashMap<String, (String, bool)> = HashMap::new();
+    let mut prev_was_ephemeral = false;
+
+    for (idx, msg) in history.iter().enumerate() {
+        if msg.role == Role::Assistant {
+            for block in &msg.blocks {
+                if let Block::ToolCall(call) = block {
+                    call_meta.insert(
+                        call.id.clone(),
+                        (call.name.clone(), is_read_only_repo_call(call)),
+                    );
+                }
+            }
+        }
+
+        let explicit_fork = fork_set.contains(&idx);
+        let mut candidate: Option<SemanticBoundaryHint> = None;
+
+        if explicit_fork {
+            candidate = Some(SemanticBoundaryHint {
+                boundary_id: format!("session_fork_{idx}"),
+                message_index: Some(idx),
+                kind: SemanticBoundaryKindHint::BranchPoint,
+                tier: Some("l1.5".into()),
+                keep_state: Some(true),
+                pin_ttl_ms: Some(120_000),
+            });
+        } else if msg.role == Role::User && !is_results(msg) {
+            let has_content = msg.blocks.iter().any(|b| match b {
+                Block::Text { text } => !text.trim().is_empty(),
+                Block::Image { .. } => true,
+                _ => false,
+            });
+            if has_content {
+                candidate = Some(SemanticBoundaryHint {
+                    boundary_id: format!("turn_branch_{idx}"),
+                    message_index: Some(idx),
+                    kind: SemanticBoundaryKindHint::BranchPoint,
+                    tier: Some("l1.5".into()),
+                    keep_state: Some(true),
+                    pin_ttl_ms: None,
+                });
+            }
+        } else if is_results(msg) {
+            let mut total_bytes = 0usize;
+            let mut any_error = false;
+            let mut all_repo_reads = true;
+            let mut any_ephemeral_cmd = false;
+            let mut result_count = 0usize;
+
+            for block in &msg.blocks {
+                if let Block::ToolResult {
+                    id,
+                    name,
+                    content,
+                    is_error,
+                } = block
+                {
+                    result_count += 1;
+                    let bytes = blocks_text_bytes(content);
+                    total_bytes = total_bytes.saturating_add(bytes);
+                    if *is_error {
+                        any_error = true;
+                        all_repo_reads = false;
+                        continue;
+                    }
+                    let is_repo_read = call_meta
+                        .get(id)
+                        .map(|(_, ro)| *ro)
+                        .unwrap_or_else(|| is_static_read_tool_name(name));
+                    if !is_repo_read {
+                        all_repo_reads = false;
+                    }
+                    let is_shell = is_shell_tool_name(name)
+                        || call_meta
+                            .get(id)
+                            .is_some_and(|(cname, _)| is_shell_tool_name(cname));
+                    if is_shell
+                        && !is_repo_read
+                        && (bytes >= EPHEMERAL_CMD_MIN_BYTES
+                            || blocks_contain_transient_marker(content))
+                    {
+                        any_ephemeral_cmd = true;
+                    }
+                }
+            }
+
+            if result_count > 0 {
+                if all_repo_reads && total_bytes >= REPO_PREFIX_MIN_BYTES {
+                    candidate = Some(SemanticBoundaryHint {
+                        boundary_id: format!("repo_prefix_{idx}"),
+                        message_index: Some(idx),
+                        kind: SemanticBoundaryKindHint::ImmutablePrefix,
+                        tier: Some("l2".into()),
+                        keep_state: Some(true),
+                        pin_ttl_ms: None,
+                    });
+                } else if any_error || any_ephemeral_cmd {
+                    // Isolate ephemeral span `[idx-1 .. idx]` so the preceding assistant plan/call
+                    // remains cached in L1.5 RAM with live SWA while ONLY this transient output skips spill.
+                    if idx > 0
+                        && out
+                            .last()
+                            .is_none_or(|prev| prev.message_index != Some(idx - 1))
+                    {
+                        out.push(SemanticBoundaryHint {
+                            boundary_id: format!("pre_ephemeral_{}", idx - 1),
+                            message_index: Some(idx - 1),
+                            kind: SemanticBoundaryKindHint::BranchPoint,
+                            tier: Some("l1.5".into()),
+                            keep_state: Some(true),
+                            pin_ttl_ms: None,
+                        });
+                    }
+                    let prefix = if any_error {
+                        "ephemeral_err"
+                    } else {
+                        "ephemeral_cmd"
+                    };
+                    candidate = Some(SemanticBoundaryHint {
+                        boundary_id: format!("{prefix}_{idx}"),
+                        message_index: Some(idx),
+                        kind: SemanticBoundaryKindHint::Ephemeral,
+                        tier: Some("none".into()),
+                        keep_state: Some(false),
+                        pin_ttl_ms: None,
+                    });
+                } else {
+                    candidate = Some(SemanticBoundaryHint {
+                        boundary_id: format!("tool_branch_{idx}"),
+                        message_index: Some(idx),
+                        kind: SemanticBoundaryKindHint::BranchPoint,
+                        tier: Some("l1.5".into()),
+                        keep_state: Some(true),
+                        pin_ttl_ms: None,
+                    });
+                }
+            }
+        } else if msg.role == Role::Assistant {
+            let has_visible_text = msg
+                .blocks
+                .iter()
+                .any(|b| matches!(b, Block::Text { text } if !text.trim().is_empty()));
+            let has_calls = has_tool_calls(msg);
+            // Completed multi-turn assistant reply or first recovery step after an ephemeral output.
+            if (has_visible_text && !has_calls && idx + 1 < history.len())
+                || (prev_was_ephemeral && (has_visible_text || has_calls))
+            {
+                candidate = Some(SemanticBoundaryHint {
+                    boundary_id: format!("reply_branch_{idx}"),
+                    message_index: Some(idx),
+                    kind: SemanticBoundaryKindHint::BranchPoint,
+                    tier: Some("l1.5".into()),
+                    keep_state: Some(true),
+                    pin_ttl_ms: None,
+                });
+            }
+        }
+
+        if let Some(hint) = candidate {
+            prev_was_ephemeral = hint.kind == SemanticBoundaryKindHint::Ephemeral;
+            out.push(hint);
+        }
+    }
+
+    if out.len() <= MAX_SEMANTIC_BOUNDARIES {
+        return out;
+    }
+
+    // Budgeted retention: always preserve system prefix, explicit fork points,
+    // deepest repo prefix, and the most recent conversation frontier.
+    let mut keep = vec![false; out.len()];
+    if out.first().is_some_and(|b| b.message_index.is_none()) {
+        keep[0] = true;
+    }
+    if let Some(last_repo) = out.iter().rposition(|b| {
+        b.message_index.is_some() && b.kind == SemanticBoundaryKindHint::ImmutablePrefix
+    }) {
+        keep[last_repo] = true;
+    }
+    for (i, b) in out.iter().enumerate() {
+        if b.boundary_id.starts_with("session_fork_") {
+            keep[i] = true;
+        }
+    }
+    let mut kept_count = keep.iter().filter(|&&k| k).count();
+    for i in (0..out.len()).rev() {
+        if kept_count >= MAX_SEMANTIC_BOUNDARIES {
+            break;
+        }
+        if !keep[i] {
+            keep[i] = true;
+            kept_count += 1;
+        }
+    }
+    out.into_iter()
+        .enumerate()
+        .filter_map(|(i, b)| keep[i].then_some(b))
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -798,5 +1110,163 @@ mod tests {
         let kept = messages.iter().filter(|m| image(m)).count();
         assert_eq!(kept, 5);
         assert!(messages[6..].iter().all(image));
+    }
+
+    #[test]
+    fn classify_semantic_boundaries_marks_codebase_branches_and_ephemeral_outputs() {
+        let history = vec![
+            Message::text(Role::User, "Fix the parser bug in src/lib.rs"),
+            Message {
+                role: Role::Assistant,
+                blocks: vec![Block::ToolCall(ToolCall {
+                    id: "c_read".into(),
+                    name: "read_file".into(),
+                    arguments: serde_json::json!({"path": "src/lib.rs"}),
+                    signature: None,
+                    invalid_arguments: false,
+                })],
+            },
+            Message {
+                role: Role::User,
+                blocks: vec![Block::ToolResult {
+                    id: "c_read".into(),
+                    name: "read_file".into(),
+                    content: vec![Block::Text {
+                        text: "pub fn parse() {}\n".repeat(60),
+                    }],
+                    is_error: false,
+                }],
+            },
+            Message {
+                role: Role::Assistant,
+                blocks: vec![Block::ToolCall(ToolCall {
+                    id: "c_cat".into(),
+                    name: "exec_command".into(),
+                    arguments: serde_json::json!({"cmd": "cat src/ast.rs | head -n 100"}),
+                    signature: None,
+                    invalid_arguments: false,
+                })],
+            },
+            Message {
+                role: Role::User,
+                blocks: vec![Block::ToolResult {
+                    id: "c_cat".into(),
+                    name: "exec_command".into(),
+                    content: vec![Block::Text {
+                        text: "struct Node { id: usize }\n".repeat(40),
+                    }],
+                    is_error: false,
+                }],
+            },
+            Message {
+                role: Role::Assistant,
+                blocks: vec![Block::ToolCall(ToolCall {
+                    id: "c_test_fail".into(),
+                    name: "exec_command".into(),
+                    arguments: serde_json::json!({"cmd": "cargo test"}),
+                    signature: None,
+                    invalid_arguments: false,
+                })],
+            },
+            Message {
+                role: Role::User,
+                blocks: vec![Block::ToolResult {
+                    id: "c_test_fail".into(),
+                    name: "exec_command".into(),
+                    content: vec![Block::Text {
+                        text: "error[E0308]: mismatched types\n".repeat(50),
+                    }],
+                    is_error: true,
+                }],
+            },
+            Message {
+                role: Role::Assistant,
+                blocks: vec![Block::ToolCall(ToolCall {
+                    id: "c_test_log".into(),
+                    name: "exec_command".into(),
+                    arguments: serde_json::json!({"cmd": "pytest -vv"}),
+                    signature: None,
+                    invalid_arguments: false,
+                })],
+            },
+            Message {
+                role: Role::User,
+                blocks: vec![Block::ToolResult {
+                    id: "c_test_log".into(),
+                    name: "exec_command".into(),
+                    content: vec![Block::Text {
+                        text: "PASSED test_case_verbose_log_line\n".repeat(80),
+                    }],
+                    is_error: false,
+                }],
+            },
+            Message {
+                role: Role::Assistant,
+                blocks: vec![Block::ToolCall(ToolCall {
+                    id: "c_edit".into(),
+                    name: "edit_file".into(),
+                    arguments: serde_json::json!({"path": "src/lib.rs"}),
+                    signature: None,
+                    invalid_arguments: false,
+                })],
+            },
+            Message {
+                role: Role::User,
+                blocks: vec![Block::ToolResult {
+                    id: "c_edit".into(),
+                    name: "edit_file".into(),
+                    content: vec![Block::Text {
+                        text: "applied patch".into(),
+                    }],
+                    is_error: false,
+                }],
+            },
+        ];
+
+        let bounds = classify_semantic_boundaries("You are a coding agent.", &history, &[10]);
+        let by_idx = |idx: Option<usize>| bounds.iter().find(|b| b.message_index == idx);
+
+        // System prompt -> immutable_prefix (L2)
+        let sys = by_idx(None).expect("system boundary");
+        assert_eq!(sys.kind, SemanticBoundaryKindHint::ImmutablePrefix);
+        assert_eq!(sys.tier.as_deref(), Some("l2"));
+        assert_eq!(sys.keep_state, Some(true));
+
+        // Initial user prompt -> branch_point (L1.5)
+        let turn0 = by_idx(Some(0)).expect("turn 0 branch");
+        assert_eq!(turn0.kind, SemanticBoundaryKindHint::BranchPoint);
+        assert_eq!(turn0.tier.as_deref(), Some("l1.5"));
+
+        // read_file + read-only `cat | head` -> immutable_prefix (L2)
+        let repo2 = by_idx(Some(2)).expect("read_file repo prefix");
+        assert_eq!(repo2.kind, SemanticBoundaryKindHint::ImmutablePrefix);
+        assert_eq!(repo2.tier.as_deref(), Some("l2"));
+        let repo4 = by_idx(Some(4)).expect("read-only shell repo prefix");
+        assert_eq!(repo4.kind, SemanticBoundaryKindHint::ImmutablePrefix);
+        assert_eq!(repo4.tier.as_deref(), Some("l2"));
+
+        // Pre-ephemeral isolation boundary at idx 5 + failed cargo test at idx 6 -> ephemeral (none)
+        let pre5 = by_idx(Some(5)).expect("pre-ephemeral isolation branch");
+        assert_eq!(pre5.kind, SemanticBoundaryKindHint::BranchPoint);
+        assert_eq!(pre5.tier.as_deref(), Some("l1.5"));
+        let err6 = by_idx(Some(6)).expect("failed command ephemeral");
+        assert_eq!(err6.kind, SemanticBoundaryKindHint::Ephemeral);
+        assert_eq!(err6.tier.as_deref(), Some("none"));
+        assert_eq!(err6.keep_state, Some(false));
+
+        // Recovery assistant call at idx 7 isolates large pytest log at idx 8 -> ephemeral (none)
+        let rec7 = by_idx(Some(7)).expect("recovery branch after ephemeral");
+        assert_eq!(rec7.kind, SemanticBoundaryKindHint::BranchPoint);
+        let log8 = by_idx(Some(8)).expect("large mutating command dump ephemeral");
+        assert_eq!(log8.kind, SemanticBoundaryKindHint::Ephemeral);
+        assert_eq!(log8.tier.as_deref(), Some("none"));
+        assert_eq!(log8.keep_state, Some(false));
+
+        // Explicit Session::fork checkpoint at idx 10 -> session_fork branch_point (L1.5 + pin)
+        let fork10 = by_idx(Some(10)).expect("session fork branch");
+        assert_eq!(fork10.boundary_id, "session_fork_10");
+        assert_eq!(fork10.kind, SemanticBoundaryKindHint::BranchPoint);
+        assert_eq!(fork10.tier.as_deref(), Some("l1.5"));
+        assert_eq!(fork10.pin_ttl_ms, Some(120_000));
     }
 }
