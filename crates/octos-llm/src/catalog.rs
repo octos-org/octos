@@ -18,7 +18,7 @@ impl ModelLimits {
     /// (e.g. 4096 on Claude 3 Haiku) while capping the initial default at 16 KiB
     /// so `MaxTokens` recovery still has room to scale up cleanly.
     pub fn default_max_output_tokens(self) -> u32 {
-        self.max_output_tokens.clamp(1, 16_384)
+        self.max_output_tokens.clamp(1, 65_536)
     }
 }
 
@@ -124,7 +124,7 @@ mod tests {
         let opus46 = model_limits("anthropic/claude-opus-4-6").unwrap();
         assert_eq!(opus46.context_window, 1_000_000);
         assert_eq!(opus46.max_output_tokens, 128_000);
-        assert_eq!(opus46.default_max_output_tokens(), 16_384);
+        assert_eq!(opus46.default_max_output_tokens(), 65_536);
 
         // Dot-separated OpenRouter ID and dated snapshot resolve to claude-opus-4-6.
         assert_eq!(model_limits("anthropic/claude-opus-4.6"), Some(opus46));

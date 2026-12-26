@@ -24,7 +24,40 @@ pub(crate) fn limit_images(messages: &mut [Message], max: usize) {
     limit_images_with_cap(messages, max, MAX_RETAINED_IMAGE_BYTES);
 }
 
+fn count_images_in_blocks(blocks: &[Block]) -> (usize, usize) {
+    let mut count = 0usize;
+    let mut bytes = 0usize;
+    for block in blocks {
+        match block {
+            Block::Image { data, .. } => {
+                count += 1;
+                bytes = bytes.saturating_add(decoded_base64_bytes(data));
+            }
+            Block::ToolResult { content, .. } => {
+                let (c, b) = count_images_in_blocks(content);
+                count += c;
+                bytes = bytes.saturating_add(b);
+            }
+            _ => {}
+        }
+    }
+    (count, bytes)
+}
+
 fn limit_images_with_cap(messages: &mut [Message], max: usize, max_bytes: usize) {
+    let (mut total_count, mut total_bytes) = (0usize, 0usize);
+    for message in messages.iter() {
+        let (c, b) = count_images_in_blocks(&message.blocks);
+        total_count += c;
+        total_bytes = total_bytes.saturating_add(b);
+    }
+    if total_count <= max && total_bytes <= max_bytes {
+        return;
+    }
+    // Bulk-evict to half capacity when over budget so subsequent images do not
+    // rewrite history and break prompt cache on every single turn.
+    let target_count = if max >= 8 { max / 2 } else { max };
+    let target_bytes = max_bytes;
     let mut kept_count = 0usize;
     let mut kept_bytes = 0usize;
     for message in messages.iter_mut().rev() {
@@ -32,8 +65,8 @@ fn limit_images_with_cap(messages: &mut [Message], max: usize, max_bytes: usize)
             &mut message.blocks,
             &mut kept_count,
             &mut kept_bytes,
-            max,
-            max_bytes,
+            target_count,
+            target_bytes,
         );
     }
 }

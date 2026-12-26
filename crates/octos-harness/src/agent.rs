@@ -24,8 +24,10 @@ use crate::{
 
 const DEFAULT_PROMPT: &str = "You are a coding agent working in the workspace specified in <environment>. \
 Inspect the relevant files and task requirements thoroughly before making changes; batch independent read-only calls in parallel and combine related shell checks when practical. \
+Start with the simplest approach that could work; fix every defect a check reports before re-checking. \
 Prefer targeted edits (including `edit_file` with `edits` for multiple changes to one file) over rewriting whole files. \
 When commands or tests fail, diagnose the root cause from the full error output and keep iterating until fixed. \
+For performance or optimization tasks, profile the hot path, iterate on algorithmic improvements while time remains, and avoid on-disk JIT caches (e.g., `numba` `cache=True`) that can break isolated verifiers. \
 Before giving your final answer, verify every explicit requirement in the prompt (exact file paths, interfaces, schemas, edge cases, builds, and tests) and report concisely what you verified.";
 
 /// Assemble the deterministic, prefix-cache-stable system prompt sent to the model.
@@ -115,11 +117,11 @@ impl Default for AgentConfig {
             system_prompt: DEFAULT_PROMPT.into(),
             context_window: 65_536,
             model: Options {
-                max_output_tokens: 16_384,
+                max_output_tokens: 65_536,
                 ..Options::default()
             },
             max_model_calls: 512,
-            max_images: 12,
+            max_images: 20,
             sandbox: true,
             require_approval: true,
             unrestricted_host: false,
@@ -979,6 +981,9 @@ struct State {
     recovered_tokens: bool,
     empty_retries: u8,
     nudged_plan_only: bool,
+    calls_made: usize,
+    started_at: Option<std::time::Instant>,
+    deadline_notified: bool,
     repeats: RepeatTracker,
     stop: bool,
 }
@@ -1236,6 +1241,45 @@ impl octos_kernel::Hook for Policy<'_> {
             None => {}
         }
         context::limit_images(history, state.image_limit);
+        let started = *state.started_at.get_or_insert_with(std::time::Instant::now);
+        let calls_so_far = state.calls_made;
+        state.calls_made = calls_so_far.saturating_add(1);
+        let mut notes: Vec<String> = Vec::new();
+        if calls_so_far > 0 && calls_so_far % 25 == 0 {
+            let remaining = self.budget.calls.load(Ordering::Acquire);
+            notes.push(format!(
+                "[Progress check: {calls_so_far} model calls used ({remaining} remaining). Verify you are taking the simplest direct route and wrap up once all requirements pass.]"
+            ));
+        }
+        if !state.deadline_notified {
+            if let Ok(raw) = std::env::var("OCTOS_DEADLINE_SECS") {
+                if let Ok(deadline_secs) = raw.trim().parse::<u64>() {
+                    if deadline_secs >= 60 {
+                        let elapsed = started.elapsed().as_secs();
+                        let rem = deadline_secs.saturating_sub(elapsed);
+                        let warn_at = (deadline_secs / 5).clamp(30, 180);
+                        if rem <= warn_at {
+                            state.deadline_notified = true;
+                            notes.push(format!(
+                                "[Deadline notice: ~{rem}s remaining. Save your best verified solution now and finish cleanly.]"
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        if !notes.is_empty() {
+            if let Some(last) = history.last_mut() {
+                if last.role == octos_llm::Role::User {
+                    let note_text = format!("\n\n{}", notes.join("\n"));
+                    if let Some(octos_llm::Block::ToolResult { content, .. }) = last.blocks.last_mut() {
+                        content.push(octos_llm::Block::Text { text: note_text });
+                    } else {
+                        last.blocks.push(octos_llm::Block::Text { text: note_text });
+                    }
+                }
+            }
+        }
         if compacted_now {
             state.last_actual_prompt = None;
         }
