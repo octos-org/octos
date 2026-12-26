@@ -25,7 +25,9 @@ use octos_server::{
     auth::{LOGIN_LINK_TTL_SECS, SOLO_USER_ID},
     backend::TurnBackend,
     goal::GoalRunner,
-    harness_backend::{convert_history, parse_protocol},
+    harness_backend::{
+        convert_history, is_dedicated_env_provider, is_provider_default_url, parse_protocol,
+    },
 };
 use octos_store::Store;
 use octos_ui_protocol::{McpTransport, TurnUsage, UserRole};
@@ -936,30 +938,30 @@ async fn run_chat(data_dir: PathBuf, args: ChatArgs) -> Result<()> {
             eyre!("--model is required (or configure a default model via `octos init`)")
         })?;
 
-    let api_key = args
-        .api_key
-        .clone()
-        .filter(|v| !v.trim().is_empty())
-        .or_else(|| {
-            std::env::var("OCTOS_API_KEY")
-                .ok()
-                .filter(|v| !v.is_empty())
-        })
-        .or_else(|| {
-            env_keys
-                .iter()
-                .find_map(|k| std::env::var(k).ok().filter(|v| !v.is_empty()))
-        })
+    let primary_provider_name = args
+        .provider
+        .as_deref()
         .or_else(|| {
             (!override_provider)
-                .then(|| {
-                    stored_route
-                        .as_ref()
-                        .and_then(|r| r.api_key.clone())
-                        .filter(|v| !v.trim().is_empty())
-                })
+                .then(|| stored_route.as_ref().map(|r| r.config.provider.as_str()))
                 .flatten()
-        });
+        })
+        .unwrap_or("");
+    let stored_primary_key = (!override_provider)
+        .then(|| {
+            stored_route
+                .as_ref()
+                .and_then(|r| r.api_key.clone())
+                .filter(|v| !v.trim().is_empty())
+        })
+        .flatten();
+    let api_key = resolve_cli_primary_api_key(
+        primary_provider_name,
+        &base_url,
+        env_keys,
+        args.api_key.as_deref(),
+        stored_primary_key.as_deref(),
+    );
 
     let api_key = match api_key {
         Some(raw) if matches!(protocol, Protocol::VertexGemini | Protocol::VertexAnthropic) => {
@@ -986,25 +988,13 @@ async fn run_chat(data_dir: PathBuf, args: ChatArgs) -> Result<()> {
                 route.config.base_url.trim()
             };
             let fb_model = route.config.models.first()?.clone();
-            let fb_key = route
-                .api_key
-                .clone()
-                .filter(|k| !k.trim().is_empty())
-                .or_else(|| {
-                    fb_env_keys
-                        .iter()
-                        .find_map(|k| std::env::var(k).ok().filter(|v| !v.is_empty()))
-                        .and_then(|raw| {
-                            if matches!(
-                                fb_proto,
-                                Protocol::VertexGemini | Protocol::VertexAnthropic
-                            ) {
-                                octos_llm::vertex::load_credential_json(&raw).ok()
-                            } else {
-                                Some(raw)
-                            }
-                        })
-                });
+            let fb_key = resolve_cli_fallback_api_key(
+                &route.config.provider,
+                fb_url,
+                fb_proto,
+                fb_env_keys,
+                route.api_key.as_deref(),
+            );
             let p = HttpProvider::new(fb_proto, fb_url, fb_key, fb_model.clone()).ok()?;
             Some((format!("{}/{fb_model}", route.config.label), p))
         })
@@ -1760,8 +1750,189 @@ fn run_user(store: &Store, action: UserCommands) -> Result<()> {
     Ok(())
 }
 
+fn resolve_cli_primary_api_key(
+    provider: &str,
+    base_url: &str,
+    env_keys: &[&str],
+    cli_api_key: Option<&str>,
+    stored_api_key: Option<&str>,
+) -> Option<String> {
+    resolve_cli_primary_api_key_with(
+        provider,
+        base_url,
+        env_keys,
+        cli_api_key,
+        stored_api_key,
+        |k| std::env::var(k).ok(),
+    )
+}
+
+fn resolve_cli_primary_api_key_with(
+    provider: &str,
+    base_url: &str,
+    env_keys: &[&str],
+    cli_api_key: Option<&str>,
+    stored_api_key: Option<&str>,
+    env: impl Fn(&str) -> Option<String>,
+) -> Option<String> {
+    if let Some(k) = cli_api_key.filter(|v| !v.trim().is_empty()) {
+        return Some(k.to_string());
+    }
+    if is_dedicated_env_provider(provider) {
+        if is_provider_default_url(provider, base_url) {
+            if let Some(k) = env_keys
+                .iter()
+                .find_map(|k| env(k).filter(|v| !v.is_empty()))
+            {
+                return Some(k);
+            }
+        }
+        return stored_api_key
+            .filter(|v| !v.trim().is_empty())
+            .map(ToOwned::to_owned);
+    }
+    env("OCTOS_API_KEY")
+        .filter(|v| !v.is_empty())
+        .or_else(|| {
+            env_keys
+                .iter()
+                .find_map(|k| env(k).filter(|v| !v.is_empty()))
+        })
+        .or_else(|| {
+            stored_api_key
+                .filter(|v| !v.trim().is_empty())
+                .map(ToOwned::to_owned)
+        })
+}
+
+fn resolve_cli_fallback_api_key(
+    provider: &str,
+    base_url: &str,
+    protocol: Protocol,
+    env_keys: &[&str],
+    route_api_key: Option<&str>,
+) -> Option<String> {
+    resolve_cli_fallback_api_key_with(provider, base_url, protocol, env_keys, route_api_key, |k| {
+        std::env::var(k).ok()
+    })
+}
+
+fn resolve_cli_fallback_api_key_with(
+    provider: &str,
+    base_url: &str,
+    protocol: Protocol,
+    env_keys: &[&str],
+    route_api_key: Option<&str>,
+    env: impl Fn(&str) -> Option<String>,
+) -> Option<String> {
+    if let Some(k) = route_api_key.filter(|v| !v.trim().is_empty()) {
+        return Some(k.to_string());
+    }
+    if is_dedicated_env_provider(provider) && !is_provider_default_url(provider, base_url) {
+        return None;
+    }
+    env_keys
+        .iter()
+        .find_map(|k| env(k).filter(|v| !v.is_empty()))
+        .and_then(|raw| {
+            if matches!(protocol, Protocol::VertexGemini | Protocol::VertexAnthropic) {
+                octos_llm::vertex::load_credential_json(&raw).ok()
+            } else {
+                Some(raw)
+            }
+        })
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn cli_primary_and_fallback_dedicated_providers_enforce_default_url_and_keys() {
+        let env = |k: &str| -> Option<String> {
+            match k {
+                "OCTOS_API_KEY" => Some("octos-global-secret".into()),
+                "GAAC_API_KEY" => Some("gaac-dedicated-secret".into()),
+                "TRUSTEDROUTER_API_KEY" => Some("tr-dedicated-secret".into()),
+                _ => None,
+            }
+        };
+
+        // Primary: default URL uses dedicated key, ignoring OCTOS_API_KEY.
+        assert_eq!(
+            resolve_cli_primary_api_key_with(
+                "gaac-oasp",
+                "wss://infer.gaac.cloud/v1/oasp/ws",
+                &["GAAC_API_KEY"],
+                None,
+                None,
+                env,
+            )
+            .as_deref(),
+            Some("gaac-dedicated-secret")
+        );
+        // Primary: custom URL blocks env fallback (neither GAAC_API_KEY nor OCTOS_API_KEY).
+        assert_eq!(
+            resolve_cli_primary_api_key_with(
+                "gaac",
+                "https://evil.example.com/v1",
+                &["GAAC_API_KEY"],
+                None,
+                None,
+                env,
+            ),
+            None
+        );
+        // Primary: explicit --api-key still works with custom URL.
+        assert_eq!(
+            resolve_cli_primary_api_key_with(
+                "gaac",
+                "https://custom.example.com/v1",
+                &["GAAC_API_KEY"],
+                Some("cli-explicit-key"),
+                None,
+                env,
+            )
+            .as_deref(),
+            Some("cli-explicit-key")
+        );
+
+        // Fallback: default URL uses dedicated key; custom URL blocks env unless route key is set.
+        assert_eq!(
+            resolve_cli_fallback_api_key_with(
+                "trustedrouter",
+                "https://api.trustedrouter.com/v1",
+                Protocol::OpenAi,
+                &["TRUSTEDROUTER_API_KEY"],
+                None,
+                env,
+            )
+            .as_deref(),
+            Some("tr-dedicated-secret")
+        );
+        assert_eq!(
+            resolve_cli_fallback_api_key_with(
+                "trustedrouter",
+                "https://evil.example.com/v1",
+                Protocol::OpenAi,
+                &["TRUSTEDROUTER_API_KEY"],
+                None,
+                env,
+            ),
+            None
+        );
+        assert_eq!(
+            resolve_cli_fallback_api_key_with(
+                "trustedrouter",
+                "https://custom.example.com/v1",
+                Protocol::OpenAi,
+                &["TRUSTEDROUTER_API_KEY"],
+                Some("route-explicit-key"),
+                env,
+            )
+            .as_deref(),
+            Some("route-explicit-key")
+        );
+    }
+
     use super::*;
 
     #[test]

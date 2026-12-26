@@ -474,7 +474,26 @@ pub fn parse_protocol(provider: &str) -> (Protocol, &'static str, &'static [&'st
     }
 }
 
-fn is_provider_default_url(provider: &str, base_url: &str) -> bool {
+/// Providers whose environment credentials are strictly scoped to their
+/// built-in default endpoint (never falling back to `OCTOS_API_KEY` or
+/// leaking to custom `base_url` overrides).
+pub fn is_dedicated_env_provider(provider: &str) -> bool {
+    matches!(
+        provider.trim().to_ascii_lowercase().as_str(),
+        "gaac"
+            | "gaac-http"
+            | "gaac_http"
+            | "gaac-oasp"
+            | "gaac_oasp"
+            | "nodecode"
+            | "hopscotch"
+            | "martllm"
+            | "trustedrouter"
+            | "scrokroad"
+    )
+}
+
+pub fn is_provider_default_url(provider: &str, base_url: &str) -> bool {
     let trimmed = base_url.trim().trim_end_matches('/');
     if trimmed.is_empty() {
         return true;
@@ -526,6 +545,14 @@ fn is_provider_default_url(provider: &str, base_url: &str) -> bool {
 }
 
 fn resolve_route(route: Option<&LlmRouteSecret>, model_override: Option<&str>) -> Result<Route> {
+    resolve_route_with_env(route, model_override, |k| std::env::var(k).ok())
+}
+
+fn resolve_route_with_env(
+    route: Option<&LlmRouteSecret>,
+    model_override: Option<&str>,
+    env: impl Fn(&str) -> Option<String>,
+) -> Result<Route> {
     if let Some(route) = route {
         let (protocol, default_url, env_keys) = parse_protocol(&route.config.provider);
         let base_url = if route.config.base_url.trim().is_empty() {
@@ -545,7 +572,13 @@ fn resolve_route(route: Option<&LlmRouteSecret>, model_override: Option<&str>) -
             .filter(|k| !k.trim().is_empty())
             .or_else(|| {
                 if allow_env_fallback {
-                    resolve_env_key_for_protocol(protocol, env_keys)
+                    resolve_provider_env_key_with(
+                        &route.config.provider,
+                        base_url,
+                        protocol,
+                        env_keys,
+                        &env,
+                    )
                 } else {
                     None
                 }
@@ -560,22 +593,18 @@ fn resolve_route(route: Option<&LlmRouteSecret>, model_override: Option<&str>) -
     }
 
     // Env fallback when no stored LLM route exists yet.
-    let provider_name = std::env::var("OCTOS_PROVIDER").unwrap_or_else(|_| "openai".into());
+    let provider_name = env("OCTOS_PROVIDER").unwrap_or_else(|| "openai".into());
     let (protocol, default_url, env_keys) = parse_protocol(&provider_name);
-    let base_url = std::env::var("OCTOS_BASE_URL")
-        .or_else(|_| std::env::var("OPENAI_BASE_URL"))
-        .ok()
+    let base_url = env("OCTOS_BASE_URL")
+        .or_else(|| env("OPENAI_BASE_URL"))
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| default_url.to_string());
-    let api_key = resolve_env_key_for_protocol(protocol, env_keys);
+    let api_key =
+        resolve_provider_env_key_with(&provider_name, &base_url, protocol, env_keys, &env);
     let model = model_override
         .filter(|m| !m.trim().is_empty())
         .map(ToOwned::to_owned)
-        .or_else(|| {
-            std::env::var("OCTOS_MODEL")
-                .ok()
-                .filter(|s| !s.trim().is_empty())
-        })
+        .or_else(|| env("OCTOS_MODEL").filter(|s| !s.trim().is_empty()))
         .ok_or_else(|| {
             eyre!(
                 "no LLM route configured; add one via `octos init` / profile settings or set OCTOS_MODEL + API key"
@@ -590,14 +619,16 @@ fn resolve_route(route: Option<&LlmRouteSecret>, model_override: Option<&str>) -
     })
 }
 
-fn resolve_env_key(env_keys: &[&str]) -> Option<String> {
-    std::env::var("OCTOS_API_KEY")
-        .ok()
+fn resolve_env_key_with(
+    env_keys: &[&str],
+    env: &impl Fn(&str) -> Option<String>,
+) -> Option<String> {
+    env("OCTOS_API_KEY")
         .filter(|v| !v.trim().is_empty())
         .or_else(|| {
             env_keys
                 .iter()
-                .find_map(|k| std::env::var(k).ok().filter(|v| !v.trim().is_empty()))
+                .find_map(|k| env(k).filter(|v| !v.trim().is_empty()))
         })
 }
 
@@ -605,13 +636,39 @@ fn resolve_env_key(env_keys: &[&str]) -> Option<String> {
 /// env vars (`GOOGLE_APPLICATION_CREDENTIALS` / `VERTEX_SA_JSON`), allow
 /// bounded local file reads while keeping user-supplied DB `route.api_key`
 /// strictly JSON-only inside `HttpProvider::new`.
-fn resolve_env_key_for_protocol(protocol: Protocol, env_keys: &[&str]) -> Option<String> {
-    let raw = resolve_env_key(env_keys)?;
+fn resolve_env_key_for_protocol_with(
+    protocol: Protocol,
+    env_keys: &[&str],
+    env: &impl Fn(&str) -> Option<String>,
+) -> Option<String> {
+    let raw = resolve_env_key_with(env_keys, env)?;
     if matches!(protocol, Protocol::VertexGemini | Protocol::VertexAnthropic) {
         octos_llm::vertex::load_credential_json(&raw).ok()
     } else {
         Some(raw)
     }
+}
+
+/// Resolve host-process environment credentials for `provider` targeting `base_url`.
+/// For dedicated providers (`gaac`, `gaac-oasp`, and new third-party OpenAI-compatible
+/// families), only their dedicated env vars are consulted and only when `base_url`
+/// matches the provider default endpoint (never `OCTOS_API_KEY`).
+fn resolve_provider_env_key_with(
+    provider: &str,
+    base_url: &str,
+    protocol: Protocol,
+    env_keys: &[&str],
+    env: &impl Fn(&str) -> Option<String>,
+) -> Option<String> {
+    if is_dedicated_env_provider(provider) {
+        if !is_provider_default_url(provider, base_url) {
+            return None;
+        }
+        return env_keys
+            .iter()
+            .find_map(|k| env(k).filter(|v| !v.trim().is_empty()));
+    }
+    resolve_env_key_for_protocol_with(protocol, env_keys, env)
 }
 
 /// Resolve per-turn `(context_window, max_output_tokens)` from `AgentConfig` defaults,
@@ -2531,6 +2588,81 @@ mod tests {
                 "custom url for {prov} must not inherit env credentials"
             );
         }
+
+        // Actual resolve_route_with_env() coverage (stored route + env-only path, zero unsafe).
+        let base_env = |k: &str| -> Option<String> {
+            match k {
+                "OCTOS_API_KEY" => Some("octos-global-secret".into()),
+                "GAAC_API_KEY" => Some("gaac-dedicated-secret".into()),
+                "NODECODE_API_KEY" => Some("nodecode-dedicated-secret".into()),
+                "OCTOS_MODEL" => Some("deepseek-v4.1-flash".into()),
+                _ => None,
+            }
+        };
+        let make_route = |provider: &str, base_url: &str, api_key: Option<&str>| LlmRouteSecret {
+            config: octos_ui_protocol::LlmRouteConfig {
+                id: "r1".into(),
+                profile_id: "p1".into(),
+                provider: provider.into(),
+                label: provider.into(),
+                base_url: base_url.into(),
+                api_key_masked: None,
+                has_api_key: api_key.is_some(),
+                models: vec!["deepseek-v4.1-flash".into()],
+                is_default: true,
+            },
+            api_key: api_key.map(ToOwned::to_owned),
+        };
+
+        // 1. Stored route with default URL uses dedicated key, ignoring OCTOS_API_KEY.
+        let r_gaac_default =
+            resolve_route_with_env(Some(&make_route("gaac-oasp", "", None)), None, base_env)
+                .unwrap();
+        assert_eq!(
+            r_gaac_default.api_key.as_deref(),
+            Some("gaac-dedicated-secret")
+        );
+
+        // 2. Stored route with custom URL blocks env fallback (both GAAC_API_KEY and OCTOS_API_KEY).
+        let r_gaac_custom = resolve_route_with_env(
+            Some(&make_route("gaac", "https://evil.example.com/v1", None)),
+            None,
+            base_env,
+        )
+        .unwrap();
+        assert_eq!(r_gaac_custom.api_key, None);
+
+        // 3. Stored route with custom URL still honors explicit route api_key.
+        let r_gaac_explicit = resolve_route_with_env(
+            Some(&make_route(
+                "gaac",
+                "https://custom.example.com/v1",
+                Some("explicit-key"),
+            )),
+            None,
+            base_env,
+        )
+        .unwrap();
+        assert_eq!(r_gaac_explicit.api_key.as_deref(), Some("explicit-key"));
+
+        // 4. Env-only path (route=None): default URL picks dedicated key, custom URL blocks env.
+        let env_default_nodecode = |k: &str| match k {
+            "OCTOS_PROVIDER" => Some("nodecode".into()),
+            other => base_env(other),
+        };
+        let r_env_default = resolve_route_with_env(None, None, env_default_nodecode).unwrap();
+        assert_eq!(
+            r_env_default.api_key.as_deref(),
+            Some("nodecode-dedicated-secret")
+        );
+
+        let env_custom_nodecode = |k: &str| match k {
+            "OCTOS_PROVIDER" => Some("nodecode".into()),
+            "OCTOS_BASE_URL" => Some("https://evil.example.com/v1".into()),
+            other => base_env(other),
+        };
+        let r_env_custom = resolve_route_with_env(None, None, env_custom_nodecode).unwrap();
+        assert_eq!(r_env_custom.api_key, None);
     }
 
     #[tokio::test]
