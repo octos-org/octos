@@ -56,7 +56,8 @@ axum = { version = "0.8", features = ["multipart", "ws"] }
 tower = { version = "0.5", features = ["util"] }
 tower-http = { version = "0.6", features = ["cors", "trace"] }
 reqwest = { version = "0.13", default-features = false, features = ["json", "stream", "rustls", "http2"] }
-tokio-tungstenite = { version = "0.26", default-features = false, features = ["connect", "rustls-tls-native-roots"] }
+tokio-tungstenite = { version = "0.26", default-features = false, features = ["connect", "rustls-tls-native-roots", "rustls-tls-webpki-roots"] }
+webpki-root-certs = "1"
 oasp-sdk = { git = "https://github.com/OminiX-ai/oasp-sdk-rs.git", tag = "v0.2.3", default-features = false }
 url = "2"
 

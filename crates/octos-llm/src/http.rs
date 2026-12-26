@@ -1,6 +1,7 @@
 use std::{
+    error::Error as StdError,
     sync::{
-        Arc,
+        Arc, OnceLock,
         atomic::{AtomicU64, Ordering},
     },
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -8,7 +9,7 @@ use std::{
 
 use futures::{StreamExt, stream::BoxStream};
 use reqwest::{
-    Client, Url,
+    Certificate, Client, ClientBuilder, Url,
     header::{HeaderMap, RETRY_AFTER},
     redirect,
 };
@@ -47,7 +48,7 @@ impl From<Error> for AttemptError {
 
 #[derive(Clone)]
 pub struct HttpProvider {
-    client: Client,
+    client: Option<Client>,
     protocol: Protocol,
     endpoint: Url,
     model: Arc<str>,
@@ -62,6 +63,73 @@ pub struct HttpProvider {
     vertex_auth: Option<Arc<crate::vertex::VertexAuth>>,
 }
 
+/// Build a `reqwest::Client` using platform root certificates first, and on Linux/Unix hosts
+/// where no system CA bundle is installed (e.g. minimal containers without `ca-certificates`),
+/// fall back to `webpki-root-certs` DER roots without overriding explicit CA configuration.
+pub fn build_http_client(
+    configure: impl Fn(ClientBuilder) -> ClientBuilder,
+) -> Result<Client, reqwest::Error> {
+    build_http_client_inner(configure, !has_explicit_ca_env())
+}
+
+fn build_http_client_inner(
+    configure: impl Fn(ClientBuilder) -> ClientBuilder,
+    allow_webpki_fallback: bool,
+) -> Result<Client, reqwest::Error> {
+    match configure(Client::builder()).build() {
+        Ok(client) => Ok(client),
+        Err(error) if allow_webpki_fallback && is_missing_system_roots_error(&error) => {
+            configure(Client::builder())
+                .tls_certs_merge(webpki_fallback_certs().iter().cloned())
+                .build()
+        }
+        Err(error) => Err(error),
+    }
+}
+
+fn has_explicit_ca_env() -> bool {
+    ["SSL_CERT_FILE", "SSL_CERT_DIR"]
+        .iter()
+        .any(|var| std::env::var_os(var).is_some_and(|val| !val.is_empty()))
+}
+
+fn is_missing_system_roots_error(error: &reqwest::Error) -> bool {
+    if !error.is_builder() {
+        return false;
+    }
+    let mut current: Option<&(dyn StdError + 'static)> = Some(error);
+    while let Some(err) = current {
+        if err
+            .to_string()
+            .contains("No CA certificates were loaded from the system")
+        {
+            return true;
+        }
+        current = err.source();
+    }
+    false
+}
+
+fn webpki_fallback_certs() -> &'static [Certificate] {
+    static CERTS: OnceLock<Vec<Certificate>> = OnceLock::new();
+    CERTS.get_or_init(|| {
+        webpki_root_certs::TLS_SERVER_ROOT_CERTS
+            .iter()
+            .filter_map(|der| Certificate::from_der(der.as_ref()).ok())
+            .collect()
+    })
+}
+
+fn build_default_http_client() -> Result<Client, Error> {
+    build_http_client(|builder| {
+        builder
+            .connect_timeout(Duration::from_secs(20))
+            .read_timeout(Duration::from_secs(300))
+            .redirect(redirect::Policy::none())
+    })
+    .map_err(http_error)
+}
+
 impl HttpProvider {
     pub fn new(
         protocol: Protocol,
@@ -69,10 +137,30 @@ impl HttpProvider {
         api_key: Option<String>,
         model: impl Into<String>,
     ) -> Result<Self, Error> {
-        Self::with(protocol, base_url, api_key, model.into(), None)
+        Self::with_client(protocol, base_url, api_key, model.into(), None, None)
+    }
+
+    /// Construct an [`HttpProvider`] using an already-built `reqwest::Client`
+    /// (e.g. DNS-pinned, redirect-disabled) without allocating a throwaway default client.
+    pub fn new_with_client(
+        protocol: Protocol,
+        base_url: &str,
+        api_key: Option<String>,
+        model: impl Into<String>,
+        client: Client,
+    ) -> Result<Self, Error> {
+        Self::with_client(
+            protocol,
+            base_url,
+            api_key,
+            model.into(),
+            None,
+            Some(client),
+        )
     }
 
     /// `set` stands in for what the process sets for every OASP task.
+    #[cfg(test)]
     pub(crate) fn with(
         protocol: Protocol,
         base_url: &str,
@@ -80,15 +168,20 @@ impl HttpProvider {
         model: String,
         set: Option<crate::oasp::Overrides>,
     ) -> Result<Self, Error> {
+        Self::with_client(protocol, base_url, api_key, model, set, None)
+    }
+
+    fn with_client(
+        protocol: Protocol,
+        base_url: &str,
+        api_key: Option<String>,
+        model: String,
+        set: Option<crate::oasp::Overrides>,
+        prebuilt_client: Option<Client>,
+    ) -> Result<Self, Error> {
         if protocol == Protocol::Oasp {
             let (oasp_endpoint, redaction_url) =
                 crate::oasp::parse_endpoint(base_url, api_key.clone())?;
-            let client = Client::builder()
-                .connect_timeout(Duration::from_secs(20))
-                .read_timeout(Duration::from_secs(300))
-                .redirect(redirect::Policy::none())
-                .build()
-                .map_err(http_error)?;
             let model: Arc<str> = model.into();
             let api_key: Option<Arc<str>> = api_key.map(Into::into);
             // What the process sets for every OASP task is read once, here.
@@ -101,7 +194,7 @@ impl HttpProvider {
                 set,
             );
             return Ok(Self {
-                client,
+                client: None,
                 protocol,
                 endpoint: redaction_url,
                 model,
@@ -130,7 +223,7 @@ impl HttpProvider {
                 )),
                 other => other,
             })?;
-            return Self::from_vertex_sa(protocol, base_url, raw_sa, sa, model);
+            return Self::from_vertex_sa(protocol, base_url, raw_sa, sa, model, prebuilt_client);
         }
         let mut endpoint = Url::parse(base_url).map_err(|err| Error::Protocol(err.to_string()))?;
         if !matches!(endpoint.scheme(), "http" | "https") {
@@ -191,14 +284,12 @@ impl HttpProvider {
         if protocol == Protocol::Gemini && !endpoint.query_pairs().any(|(k, _)| k == "alt") {
             endpoint.query_pairs_mut().append_pair("alt", "sse");
         }
-        let client = Client::builder()
-            .connect_timeout(Duration::from_secs(20))
-            .read_timeout(Duration::from_secs(300))
-            .redirect(redirect::Policy::none())
-            .build()
-            .map_err(http_error)?;
+        let client = match prebuilt_client {
+            Some(client) => client,
+            None => build_default_http_client()?,
+        };
         Ok(Self {
-            client,
+            client: Some(client),
             protocol,
             endpoint,
             model: model.into(),
@@ -218,20 +309,19 @@ impl HttpProvider {
         raw_sa: &str,
         sa: crate::vertex::ServiceAccount,
         model: String,
+        prebuilt_client: Option<Client>,
     ) -> Result<Self, Error> {
         let endpoint = crate::vertex::vertex_endpoint(protocol, base_url, &sa.project_id, &model)?;
         let official = endpoint
             .host_str()
             .is_some_and(crate::vertex::is_vertex_host);
-        let client = Client::builder()
-            .connect_timeout(Duration::from_secs(20))
-            .read_timeout(Duration::from_secs(300))
-            .redirect(redirect::Policy::none())
-            .build()
-            .map_err(http_error)?;
+        let client = match prebuilt_client {
+            Some(client) => client,
+            None => build_default_http_client()?,
+        };
         let vertex_auth = Arc::new(crate::vertex::VertexAuth::new(client.clone(), sa));
         Ok(Self {
-            client,
+            client: Some(client),
             protocol,
             endpoint,
             model: model.into(),
@@ -253,12 +343,12 @@ impl HttpProvider {
         model: impl Into<String>,
     ) -> Result<Self, Error> {
         let sa = crate::vertex::ServiceAccount::from_json_allow_custom_token_uri(raw_sa)?;
-        Self::from_vertex_sa(protocol, base_url, raw_sa, sa, model.into())
+        Self::from_vertex_sa(protocol, base_url, raw_sa, sa, model.into(), None)
     }
 
     /// Replace the underlying `reqwest::Client` (e.g., with a DNS-pinned, redirect-disabled client).
     pub fn with_http_client(mut self, client: Client) -> Self {
-        self.client = client;
+        self.client = Some(client);
         self
     }
 
@@ -303,7 +393,11 @@ impl HttpProvider {
         } else {
             (None, false)
         };
-        let mut request = self.client.post(self.endpoint.clone()).json(body);
+        let client = self
+            .client
+            .as_ref()
+            .ok_or_else(|| Error::Protocol("HTTP client unavailable for OASP provider".into()))?;
+        let mut request = client.post(self.endpoint.clone()).json(body);
         request = match self.protocol {
             Protocol::OpenAi | Protocol::OpenAiResponses => {
                 if let Some(key) = &self.api_key {
@@ -719,11 +813,26 @@ impl SseParser {
     }
 }
 
+fn format_reqwest_error(error: &reqwest::Error) -> String {
+    let mut msg = error.to_string();
+    let mut source = error.source();
+    while let Some(cause) = source {
+        let piece = cause.to_string();
+        if !piece.is_empty() && !msg.contains(&piece) {
+            msg.push_str(": ");
+            msg.push_str(&piece);
+        }
+        source = cause.source();
+    }
+    msg
+}
+
 fn http_error(error: reqwest::Error) -> Error {
-    if error.is_builder() {
-        Error::Protocol(error.without_url().to_string())
+    let cleaned = error.without_url();
+    if cleaned.is_builder() {
+        Error::Protocol(format_reqwest_error(&cleaned))
     } else {
-        Error::Interrupted(error.without_url().to_string())
+        Error::Interrupted(cleaned.to_string())
     }
 }
 
@@ -1818,6 +1927,421 @@ mod tests {
             ev2.iter()
                 .any(|e| matches!(e, Ok(Event::TextDelta(t)) if t == "ok-after-refresh")),
             "{ev2:?}"
+        );
+    }
+
+    // ---- Pure-Rust ephemeral X.509 v3 DER cert helpers (aws-lc-rs, zero committed keys) ----
+
+    fn der_tag(tag: u8, content: &[u8]) -> Vec<u8> {
+        let mut out = vec![tag];
+        let len = content.len();
+        if len < 0x80 {
+            out.push(len as u8);
+        } else if len <= 0xff {
+            out.push(0x81);
+            out.push(len as u8);
+        } else {
+            out.push(0x82);
+            out.push((len >> 8) as u8);
+            out.push((len & 0xff) as u8);
+        }
+        out.extend_from_slice(content);
+        out
+    }
+
+    fn der_seq(parts: &[Vec<u8>]) -> Vec<u8> {
+        let body: Vec<u8> = parts.iter().flat_map(|p| p.iter().copied()).collect();
+        der_tag(0x30, &body)
+    }
+
+    fn der_set(parts: &[Vec<u8>]) -> Vec<u8> {
+        let body: Vec<u8> = parts.iter().flat_map(|p| p.iter().copied()).collect();
+        der_tag(0x31, &body)
+    }
+
+    fn der_bit_string(bytes: &[u8]) -> Vec<u8> {
+        let mut body = Vec::with_capacity(bytes.len() + 1);
+        body.push(0);
+        body.extend_from_slice(bytes);
+        der_tag(0x03, &body)
+    }
+
+    fn der_oid(encoded: &[u8]) -> Vec<u8> {
+        der_tag(0x06, encoded)
+    }
+
+    fn der_int(bytes: &[u8]) -> Vec<u8> {
+        der_tag(0x02, bytes)
+    }
+
+    fn der_name_cn(cn: &str) -> Vec<u8> {
+        // OID 2.5.4.3 (commonName) = 55 04 03
+        der_seq(&[der_set(&[der_seq(&[
+            der_oid(&[0x55, 0x04, 0x03]),
+            der_tag(0x0c, cn.as_bytes()),
+        ])])])
+    }
+
+    fn der_p256_spki(pub_bytes: &[u8]) -> Vec<u8> {
+        // id-ecPublicKey (1.2.840.10045.2.1) + prime256v1 (1.2.840.10045.3.1.7)
+        der_seq(&[
+            der_seq(&[
+                der_oid(&[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01]),
+                der_oid(&[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07]),
+            ]),
+            der_bit_string(pub_bytes),
+        ])
+    }
+
+    fn der_ecdsa_sha256_alg() -> Vec<u8> {
+        // ecdsa-with-SHA256 (1.2.840.10045.4.3.2)
+        der_seq(&[der_oid(&[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02])])
+    }
+
+    fn der_validity() -> Vec<u8> {
+        // 2020-01-01 .. 2099-01-01 (GeneralizedTime)
+        der_seq(&[
+            der_tag(0x18, b"20200101000000Z"),
+            der_tag(0x18, b"20990101000000Z"),
+        ])
+    }
+
+    fn sign_x509_cert(
+        serial: u8,
+        issuer_cn: &str,
+        subject_cn: &str,
+        subject_pub: &[u8],
+        signer: &aws_lc_rs::signature::EcdsaKeyPair,
+        is_ca: bool,
+    ) -> Vec<u8> {
+        let mut exts = Vec::new();
+        // basicConstraints (2.5.29.19)
+        let bc_val = if is_ca {
+            der_seq(&[der_tag(0x01, &[0xff])])
+        } else {
+            der_seq(&[])
+        };
+        exts.push(der_seq(&[
+            der_oid(&[0x55, 0x1d, 0x13]),
+            der_tag(0x01, &[0xff]),
+            der_tag(0x04, &bc_val),
+        ]));
+        if is_ca {
+            // keyUsage (2.5.29.15): keyCertSign (bit 5 -> 0x04, 2 unused bits)
+            let ku = der_tag(0x03, &[0x02, 0x04]);
+            exts.push(der_seq(&[
+                der_oid(&[0x55, 0x1d, 0x0f]),
+                der_tag(0x01, &[0xff]),
+                der_tag(0x04, &ku),
+            ]));
+        } else {
+            // subjectAltName (2.5.29.17): DNS:localhost + IP:127.0.0.1
+            let san = der_seq(&[der_tag(0x82, b"localhost"), der_tag(0x87, &[127, 0, 0, 1])]);
+            exts.push(der_seq(&[
+                der_oid(&[0x55, 0x1d, 0x11]),
+                der_tag(0x04, &san),
+            ]));
+            // extendedKeyUsage (2.5.29.37): serverAuth (1.3.6.1.5.5.7.3.1)
+            let eku = der_seq(&[der_oid(&[0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x01])]);
+            exts.push(der_seq(&[
+                der_oid(&[0x55, 0x1d, 0x25]),
+                der_tag(0x04, &eku),
+            ]));
+        }
+        let tbs = der_seq(&[
+            der_tag(0xa0, &der_int(&[0x02])), // v3
+            der_int(&[serial]),
+            der_ecdsa_sha256_alg(),
+            der_name_cn(issuer_cn),
+            der_validity(),
+            der_name_cn(subject_cn),
+            der_p256_spki(subject_pub),
+            der_tag(0xa3, &der_seq(&exts)),
+        ]);
+        let rng = aws_lc_rs::rand::SystemRandom::new();
+        let sig = signer.sign(&rng, &tbs).unwrap();
+        der_seq(&[tbs, der_ecdsa_sha256_alg(), der_bit_string(sig.as_ref())])
+    }
+
+    fn pem_wrap(label: &str, der: &[u8]) -> String {
+        use base64::Engine;
+        let b64 = base64::engine::general_purpose::STANDARD.encode(der);
+        let mut out = format!("-----BEGIN {label}-----\n");
+        for chunk in b64.as_bytes().chunks(64) {
+            out.push_str(std::str::from_utf8(chunk).unwrap());
+            out.push('\n');
+        }
+        out.push_str(&format!("-----END {label}-----\n"));
+        out
+    }
+
+    struct EphemeralPki {
+        ca_pem: String,
+        leaf_der: Vec<u8>,
+        leaf_key_pkcs8_der: Vec<u8>,
+    }
+
+    fn generate_ephemeral_pki(ca_cn: &str) -> EphemeralPki {
+        use aws_lc_rs::signature::{ECDSA_P256_SHA256_ASN1_SIGNING, EcdsaKeyPair, KeyPair};
+        let rng = aws_lc_rs::rand::SystemRandom::new();
+        let ca_pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &rng).unwrap();
+        let ca_pair =
+            EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, ca_pkcs8.as_ref()).unwrap();
+        let ca_der = sign_x509_cert(
+            1,
+            ca_cn,
+            ca_cn,
+            ca_pair.public_key().as_ref(),
+            &ca_pair,
+            true,
+        );
+
+        let leaf_pkcs8 =
+            EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &rng).unwrap();
+        let leaf_pair =
+            EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, leaf_pkcs8.as_ref()).unwrap();
+        let leaf_der = sign_x509_cert(
+            2,
+            ca_cn,
+            "localhost",
+            leaf_pair.public_key().as_ref(),
+            &ca_pair,
+            false,
+        );
+        EphemeralPki {
+            ca_pem: pem_wrap("CERTIFICATE", &ca_der),
+            leaf_der,
+            leaf_key_pkcs8_der: leaf_pkcs8.as_ref().to_vec(),
+        }
+    }
+
+    async fn spawn_https_ok_server(
+        leaf_der: Vec<u8>,
+        key_pkcs8_der: Vec<u8>,
+    ) -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
+        use rustls_pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let server_cfg = rustls::ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![CertificateDer::from(leaf_der)],
+                PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key_pkcs8_der)),
+            )
+            .unwrap();
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server_cfg));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let task = tokio::spawn(async move {
+            if let Ok((tcp, _)) = listener.accept().await
+                && let Ok(mut tls) = acceptor.accept(tcp).await
+            {
+                let mut buf = [0u8; 1024];
+                let _ = tls.read(&mut buf).await;
+                let _ = tls
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                    )
+                    .await;
+                let _ = tls.shutdown().await;
+            }
+        });
+        (addr, task)
+    }
+
+    #[tokio::test]
+    async fn tls_rootless_fallback_enterprise_ca_bad_cert_and_oasp_no_http_client() {
+        // Subprocess runner avoids `unsafe { std::env::set_var }` while exercising real
+        // process-level `SSL_CERT_FILE` / `SSL_CERT_DIR` loading in `rustls-platform-verifier`.
+        if let Ok(mode) = std::env::var("OCTOS_TLS_CHILD_MODE") {
+            match mode.as_str() {
+                "rootless_fallback" => {
+                    // Explicit `SSL_CERT_FILE` points nowhere so platform verifier returns
+                    // "No CA certificates were loaded from the system", simulating a bare
+                    // Linux container without `ca-certificates`. Enabling fallback must recover
+                    // using `webpki-root-certs`, serve plain HTTP, and still reject untrusted HTTPS.
+                    let client =
+                        build_http_client_inner(|b| b.redirect(redirect::Policy::none()), true)
+                            .expect(
+                                "webpki-root-certs fallback must build client without system CAs",
+                            );
+
+                    let (http_url, _hits, http_srv) = spawn_mock_http_server(vec![
+                        "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"
+                            .into(),
+                    ])
+                    .await;
+                    let resp = client.get(&http_url).send().await.unwrap();
+                    assert_eq!(resp.status(), reqwest::StatusCode::OK);
+                    http_srv.await.unwrap();
+
+                    let untrusted = generate_ephemeral_pki("Untrusted Root");
+                    let (https_addr, https_srv) =
+                        spawn_https_ok_server(untrusted.leaf_der, untrusted.leaf_key_pkcs8_der)
+                            .await;
+                    let err = client
+                        .get(format!("https://127.0.0.1:{}/", https_addr.port()))
+                        .send()
+                        .await
+                        .expect_err("fallback roots must still reject untrusted TLS certs");
+                    assert!(
+                        !err.is_builder(),
+                        "expected TLS handshake rejection, got: {err}"
+                    );
+                    https_srv.abort();
+                }
+                "explicit_broken_env_fails_closed" => {
+                    // When the operator explicitly configures a broken SSL_CERT_FILE,
+                    // `build_http_client` must fail closed instead of silently swapping in
+                    // public Mozilla roots, and `http_error` must include the root cause.
+                    let err = build_http_client(|b| b)
+                        .expect_err("explicit broken SSL_CERT_FILE must fail closed");
+                    assert!(is_missing_system_roots_error(&err), "{err:?}");
+                    let formatted = http_error(err).to_string();
+                    assert!(
+                        formatted.contains("No CA certificates were loaded from the system"),
+                        "diagnostic source missing: {formatted}"
+                    );
+                }
+                "oasp_skips_http_client" => {
+                    // Even with broken SSL_CERT_FILE, OASP UDS and WS must not build an HTTP client.
+                    let uds = HttpProvider::new(
+                        Protocol::Oasp,
+                        "unix:///tmp/octos-oasp-test.sock",
+                        None,
+                        "qwen4",
+                    )
+                    .expect("OASP UDS must not require an HTTP client or CA bundle");
+                    assert!(uds.client.is_none());
+                    let ws =
+                        HttpProvider::new(Protocol::Oasp, "ws://127.0.0.1:9999", None, "qwen4")
+                            .expect("OASP WS must not require an HTTP client or CA bundle");
+                    assert!(ws.client.is_none());
+                }
+                "enterprise_ca" => {
+                    let leaf_der =
+                        std::fs::read(std::env::var("OCTOS_TLS_GOOD_LEAF").unwrap()).unwrap();
+                    let leaf_key =
+                        std::fs::read(std::env::var("OCTOS_TLS_GOOD_KEY").unwrap()).unwrap();
+                    let other_leaf =
+                        std::fs::read(std::env::var("OCTOS_TLS_BAD_LEAF").unwrap()).unwrap();
+                    let other_key =
+                        std::fs::read(std::env::var("OCTOS_TLS_BAD_KEY").unwrap()).unwrap();
+
+                    let client = build_http_client(|b| b.redirect(redirect::Policy::none()))
+                        .expect("enterprise CA SSL_CERT_FILE must build client");
+
+                    let (good_addr, good_srv) = spawn_https_ok_server(leaf_der, leaf_key).await;
+                    let resp = client
+                        .get(format!("https://127.0.0.1:{}/", good_addr.port()))
+                        .send()
+                        .await
+                        .expect("client must trust leaf signed by enterprise CA");
+                    assert_eq!(resp.status(), reqwest::StatusCode::OK);
+                    good_srv.await.unwrap();
+
+                    let (bad_addr, bad_srv) = spawn_https_ok_server(other_leaf, other_key).await;
+                    let err = client
+                        .get(format!("https://127.0.0.1:{}/", bad_addr.port()))
+                        .send()
+                        .await
+                        .expect_err("client must reject leaf signed by a different CA");
+                    assert!(!err.is_builder(), "expected TLS handshake failure: {err}");
+                    bad_srv.abort();
+                }
+                other => panic!("unexpected OCTOS_TLS_CHILD_MODE: {other}"),
+            }
+            return;
+        }
+
+        let exe = std::env::current_exe().unwrap();
+        let test_name =
+            "http::tests::tls_rootless_fallback_enterprise_ca_bad_cert_and_oasp_no_http_client";
+        let dir = tempfile::tempdir().unwrap();
+        let missing_file = dir.path().join("does-not-exist.pem");
+        let missing_dir = dir.path().join("does-not-exist-dir");
+
+        // 1-3: Linux-only platform-verifier env behavior (macOS/Windows use Keychain/CertStore).
+        #[cfg(all(unix, not(target_os = "macos"), not(target_os = "android")))]
+        for mode in [
+            "rootless_fallback",
+            "explicit_broken_env_fails_closed",
+            "oasp_skips_http_client",
+        ] {
+            let output = std::process::Command::new(&exe)
+                .args(["--exact", test_name, "--nocapture"])
+                .env("OCTOS_TLS_CHILD_MODE", mode)
+                .env("SSL_CERT_FILE", &missing_file)
+                .env("SSL_CERT_DIR", &missing_dir)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "child mode `{mode}` failed:\nstdout: {}\nstderr: {}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+
+        // 4: Enterprise CA trust & untrusted CA rejection (Unix platforms honoring SSL_CERT_FILE).
+        #[cfg(all(unix, not(target_os = "macos"), not(target_os = "android")))]
+        {
+            let corp = generate_ephemeral_pki("Octos Enterprise Test CA");
+            let other = generate_ephemeral_pki("Octos Untrusted Other CA");
+            let ca_path = dir.path().join("corp-ca.pem");
+            let good_leaf = dir.path().join("good-leaf.der");
+            let good_key = dir.path().join("good-key.der");
+            let bad_leaf = dir.path().join("bad-leaf.der");
+            let bad_key = dir.path().join("bad-key.der");
+            std::fs::write(&ca_path, &corp.ca_pem).unwrap();
+            std::fs::write(&good_leaf, &corp.leaf_der).unwrap();
+            std::fs::write(&good_key, &corp.leaf_key_pkcs8_der).unwrap();
+            std::fs::write(&bad_leaf, &other.leaf_der).unwrap();
+            std::fs::write(&bad_key, &other.leaf_key_pkcs8_der).unwrap();
+
+            let output = std::process::Command::new(&exe)
+                .args(["--exact", test_name, "--nocapture"])
+                .env("OCTOS_TLS_CHILD_MODE", "enterprise_ca")
+                .env("SSL_CERT_FILE", &ca_path)
+                .env("SSL_CERT_DIR", &missing_dir)
+                .env("OCTOS_TLS_GOOD_LEAF", &good_leaf)
+                .env("OCTOS_TLS_GOOD_KEY", &good_key)
+                .env("OCTOS_TLS_BAD_LEAF", &bad_leaf)
+                .env("OCTOS_TLS_BAD_KEY", &bad_key)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "child mode `enterprise_ca` failed:\nstdout: {}\nstderr: {}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+
+        // 5: Prebuilt single-client constructor works directly without rebuilding a default client.
+        let (url, hits, srv) = spawn_mock_http_server(vec![
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: 91\r\nConnection: close\r\n\r\ndata: {\"choices\":[{\"delta\":{\"content\":\"hi\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"
+                .into(),
+        ])
+        .await;
+        let prebuilt = build_http_client(|b| b.redirect(redirect::Policy::none())).unwrap();
+        let provider = HttpProvider::new_with_client(
+            Protocol::OpenAi,
+            &url,
+            Some("test-key".into()),
+            "gpt-test",
+            prebuilt,
+        )
+        .unwrap();
+        let events: Vec<_> = provider.stream(sample_request()).collect().await;
+        srv.await.unwrap();
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, Ok(Event::TextDelta(t)) if t == "hi")),
+            "{events:?}"
         );
     }
 }

@@ -336,16 +336,16 @@ async fn build_single_http_provider(
             route.model.clone(),
         )?);
     }
-    let provider = HttpProvider::new(
+    let client = crate::mcp::build_safe_llm_http_client(&route.base_url, allow_private_urls)
+        .await
+        .map_err(|msg| eyre::eyre!("{msg}"))?;
+    Ok(HttpProvider::new_with_client(
         route.protocol,
         &route.base_url,
         route.api_key.clone(),
         route.model.clone(),
-    )?;
-    let client = crate::mcp::build_safe_llm_http_client(&route.base_url, allow_private_urls)
-        .await
-        .map_err(|msg| eyre::eyre!("{msg}"))?;
-    Ok(provider.with_http_client(client))
+        client,
+    )?)
 }
 
 async fn build_provider(
