@@ -163,6 +163,23 @@ impl Record {
             out.push('\n');
             out.push_str(p);
         }
+        // Index up to 4 KiB of curated bank/episode bodies so BM25 finds key
+        // parameters and entity facts while keeping bulk Document records compact.
+        if matches!(self.kind, RecordKind::Knowledge | RecordKind::Episode)
+            && let Some(body) = &self.body
+        {
+            const MAX_INDEX_BODY_BYTES: usize = 4 * 1024;
+            out.push('\n');
+            if body.len() <= MAX_INDEX_BODY_BYTES {
+                out.push_str(body);
+            } else {
+                let mut end = MAX_INDEX_BODY_BYTES;
+                while end > 0 && !body.is_char_boundary(end) {
+                    end -= 1;
+                }
+                out.push_str(&body[..end]);
+            }
+        }
     }
 
     /// Enforce the size caps (UTF-8 safe).
