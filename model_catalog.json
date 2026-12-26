@@ -2547,6 +2547,16 @@
           "api_key_env": "ZAI_API_KEY"
         }
       ]
+    },
+    {
+      "provider": "gaac/deepseek-v4.1-flash",
+      "context_window": 1048576,
+      "max_output": 384000
+    },
+    {
+      "provider": "gaac/deepseek-v4.1-flash-thinking",
+      "context_window": 1048576,
+      "max_output": 384000
     }
   ]
 }

@@ -51,6 +51,10 @@ const PROVIDER_URLS: &[(&str, &str)] = &[
     ("nodecode", "https://api.nodecode.ai/v1"),
     ("hopscotch", "https://api.hopscotchlabs.ai/v1"),
     ("martllm", "https://api.martllm.com/v1"),
+    ("trustedrouter", "https://api.trustedrouter.com/v1"),
+    ("scrokroad", "https://api.scrokroad.com/v1"),
+    ("gaac", "https://infer.gaac.cloud/v1"),
+    ("gaac-oasp", "wss://infer.gaac.cloud/v1/oasp/ws"),
     ("r9s", "https://api.r9s.ai/v1"),
 ];
 
@@ -410,6 +414,11 @@ fn route(
         return None;
     }
     let name = provider.trim().to_ascii_lowercase();
+    let name = match name.as_str() {
+        "gaac_oasp" => "gaac-oasp".to_owned(),
+        "gaac_http" | "gaac-http" => "gaac".to_owned(),
+        _ => name,
+    };
     let wire = match api_type
         .as_deref()
         .map(|s| s.trim().to_ascii_lowercase())
@@ -435,9 +444,22 @@ fn route(
             "vertex-anthropic" | "vertex_anthropic" | "vertex-claude" | "vertex_claude" => {
                 "vertex-anthropic"
             }
-            "oasp" => "oasp",
+            "oasp" | "gaac-oasp" => "oasp",
             _ => "openai",
         },
+    };
+    let wire = if super::is_dedicated_env_provider(&name) {
+        let expected = if name == "gaac-oasp" {
+            "oasp"
+        } else {
+            "openai"
+        };
+        if api_type.is_some() && wire != expected {
+            return Some(Err(eyre!("api_type conflicts with provider `{provider}`")));
+        }
+        name.as_str()
+    } else {
+        wire
     };
     let base_url = match base_url {
         Some(url) => url,
@@ -1424,6 +1446,47 @@ fn copy_tree(src: &Path, dst: &Path, notes: &mut Vec<String>) -> Result<()> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn migration_preserves_dedicated_routes() {
+        for (provider, api) in [
+            ("gaac", Some("openai")),
+            ("gaac-oasp", None),
+            ("gaac-oasp", Some("oasp")),
+            ("trustedrouter", None),
+        ] {
+            let r = route(
+                "test",
+                0,
+                provider,
+                "model",
+                None,
+                api.map(String::from),
+                None,
+                None,
+                &HashMap::new(),
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(r.provider, provider);
+            assert_eq!(r.base_url, super::super::parse_protocol(provider).1);
+        }
+        assert!(
+            route(
+                "test",
+                0,
+                "gaac",
+                "model",
+                None,
+                Some("oasp".into()),
+                None,
+                None,
+                &HashMap::new()
+            )
+            .unwrap()
+            .is_err()
+        );
+    }
 
     fn args(from: &Path, dry_run: bool) -> MigrateArgs {
         MigrateArgs {
