@@ -979,36 +979,299 @@ struct State {
     recovered_images: bool,
     context_retries: u8,
     recovered_tokens: bool,
-    empty_retries: u8,
+    /// Consecutive empty replies without an intervening tool call or visible answer.
+    consecutive_empty_retries: u8,
+    /// Total empty replies recovered within this turn (hard ceiling).
+    total_empty_retries: u8,
     nudged_plan_only: bool,
     repeats: RepeatTracker,
     stop: bool,
 }
 
+const MAX_CONSECUTIVE_EMPTY_RETRIES: u8 = 1;
+const MAX_TOTAL_EMPTY_RETRIES: u8 = 6;
+
+const MAX_MARKER_OUTPUT_BYTES: usize = 512;
+
+/// Conservatively check that a shell prefix consists solely of read-only inspection
+/// commands with no redirections, command substitutions, or backgrounding.
+fn is_read_only_shell_prefix(prefix: &str) -> bool {
+    let bytes = prefix.as_bytes();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escape = false;
+    let mut segments: Vec<&str> = Vec::new();
+    let mut seg_start = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if escape {
+            escape = false;
+            i += 1;
+            continue;
+        }
+        if matches!(b, b'\n' | b'\r') {
+            return false;
+        }
+        if !in_single && b == b'\\' {
+            escape = true;
+            i += 1;
+            continue;
+        }
+        if !in_double && b == b'\'' {
+            in_single = !in_single;
+            i += 1;
+            continue;
+        }
+        if !in_single && b == b'"' {
+            in_double = !in_double;
+            i += 1;
+            continue;
+        }
+        if !in_single && (b == b'`' || (b == b'$' && i + 1 < bytes.len() && bytes[i + 1] == b'(')) {
+            return false;
+        }
+        if !in_single && !in_double {
+            if matches!(b, b'>' | b'<' | b'(' | b')') {
+                return false;
+            }
+            if b == b';' {
+                segments.push(&prefix[seg_start..i]);
+                seg_start = i + 1;
+            } else if b == b'&' {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'&' {
+                    segments.push(&prefix[seg_start..i]);
+                    seg_start = i + 2;
+                    i += 2;
+                    continue;
+                }
+                return false;
+            } else if b == b'|' {
+                segments.push(&prefix[seg_start..i]);
+                if i + 1 < bytes.len() && bytes[i + 1] == b'|' {
+                    seg_start = i + 2;
+                    i += 2;
+                    continue;
+                }
+                seg_start = i + 1;
+            }
+        }
+        i += 1;
+    }
+    if in_single || in_double || escape {
+        return false;
+    }
+    segments.push(&prefix[seg_start..]);
+    if segments.is_empty() {
+        return false;
+    }
+    for seg in segments {
+        let seg = seg.trim();
+        if seg.is_empty() {
+            return false;
+        }
+        // Skip leading POSIX `NAME=value` assignments to locate the command word.
+        let mut cmd_word = None;
+        for token in seg.split_ascii_whitespace() {
+            if let Some((name, _)) = token.split_once('=')
+                && !name.is_empty()
+                && !token.contains(['\'', '"'])
+                && name
+                    .as_bytes()
+                    .first()
+                    .is_some_and(|b| b.is_ascii_alphabetic() || *b == b'_')
+                && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+            {
+                continue;
+            }
+            cmd_word = Some(token);
+            break;
+        }
+        let Some(word) = cmd_word else {
+            return false;
+        };
+        if !matches!(
+            word,
+            "cd" | "pwd"
+                | "ls"
+                | "cat"
+                | "head"
+                | "tail"
+                | "grep"
+                | "egrep"
+                | "fgrep"
+                | "rg"
+                | "wc"
+                | "cut"
+                | "tr"
+                | "stat"
+                | "file"
+                | "which"
+                | "nl"
+                | "dirname"
+                | "basename"
+                | "realpath"
+                | "readlink"
+                | "echo"
+                | "printf"
+                | "test"
+                | "["
+        ) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Strip a trailing bare static-literal marker `echo` clause (e.g. `; echo END97`,
+/// `&& echo "DONE 1"`) from a conservatively read-only shell command.
+/// Rejects mutating prefixes, flags (`-n`, `'-n'`), globs/expansions, and multi-token args.
+fn strip_trailing_marker_echo(cmd: &str) -> Option<(&str, String)> {
+    let trimmed = cmd.trim_end().trim_end_matches(';').trim_end();
+    let bytes = trimmed.as_bytes();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escape = false;
+    let mut last_sep: Option<(usize, usize)> = None;
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if escape {
+            escape = false;
+            i += 1;
+            continue;
+        }
+        if !in_single && b == b'\\' {
+            escape = true;
+            i += 1;
+            continue;
+        }
+        if !in_double && b == b'\'' {
+            in_single = !in_single;
+            i += 1;
+            continue;
+        }
+        if !in_single && b == b'"' {
+            in_double = !in_double;
+            i += 1;
+            continue;
+        }
+        if !in_single && !in_double {
+            if b == b';' {
+                last_sep = Some((i, i + 1));
+            } else if b == b'&' && i + 1 < bytes.len() && bytes[i + 1] == b'&' {
+                last_sep = Some((i, i + 2));
+                i += 2;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    if in_single || in_double || escape {
+        return None;
+    }
+    let (sep_start, sep_end) = last_sep?;
+    let prefix = trimmed[..sep_start].trim();
+    let tail = trimmed[sep_end..].trim();
+    if prefix.is_empty() || !is_read_only_shell_prefix(prefix) {
+        return None;
+    }
+    let rest = tail.strip_prefix("echo")?;
+    if !rest.starts_with([' ', '\t']) {
+        return None;
+    }
+    let arg_raw = rest.trim();
+    if arg_raw.is_empty() || arg_raw.contains(['\n', '\r']) {
+        return None;
+    }
+    let marker = if arg_raw.len() >= 2 && arg_raw.starts_with('\'') && arg_raw.ends_with('\'') {
+        let inner = &arg_raw[1..arg_raw.len() - 1];
+        if inner.contains('\'') {
+            return None;
+        }
+        inner.to_owned()
+    } else if arg_raw.len() >= 2 && arg_raw.starts_with('"') && arg_raw.ends_with('"') {
+        let inner = &arg_raw[1..arg_raw.len() - 1];
+        if inner.contains(['"', '\\', '$', '`']) {
+            return None;
+        }
+        inner.to_owned()
+    } else {
+        // Unquoted marker must be a single static token without shell metacharacters or globs.
+        if arg_raw.chars().any(|ch| {
+            ch.is_ascii_whitespace()
+                || matches!(
+                    ch,
+                    '\'' | '"'
+                        | '\\'
+                        | '$'
+                        | '`'
+                        | '>'
+                        | '<'
+                        | '|'
+                        | '&'
+                        | ';'
+                        | '('
+                        | ')'
+                        | '*'
+                        | '?'
+                        | '['
+                        | ']'
+                        | '~'
+                        | '{'
+                        | '}'
+                        | '#'
+                )
+        }) {
+            return None;
+        }
+        arg_raw.to_owned()
+    };
+    if marker.is_empty() || marker.starts_with('-') {
+        return None;
+    }
+    Some((prefix, marker))
+}
+
+struct RecentEntry {
+    key: (String, Value),
+    sig: (bool, String),
+    marker: Option<(Value, (bool, String))>,
+}
+
 #[derive(Default)]
 struct RepeatTracker {
-    /// Recent executed tool calls with their observed outcome digest (never unexecuted calls).
-    recent: VecDeque<((String, Value), (bool, String))>,
+    /// Recent executed tool calls with their observed outcome digest and optional
+    /// verified marker-echo skeleton entry (aging in lockstep over the same 12-item window).
+    recent: VecDeque<RecentEntry>,
     /// Separate bounded window of recently seen successful mutating `exec_command`
     /// `(key, outcome)` pairs so alternating two fixed successful commands (A, B, A, B...)
     /// cannot endlessly reset novelty. Cleared only on explicit file writes.
     seen_execs: VecDeque<((String, Value), (bool, String))>,
     /// Per-call skip counts while stuck on the same no-progress key; cleared on progress or eviction.
     skips: HashMap<(String, Value), u8>,
+    /// Separate bounded window of recently seen verified `(skeleton, outcome)` pairs so
+    /// interleaved already-seen commands cannot reset marker-echo stagnation. Cleared only
+    /// on explicit file writes; never resurrects evicted `marker_skips`.
+    seen_markers: VecDeque<(Value, (bool, String))>,
+    /// Skip counts for marker-echo stagnation loops; cleared on progress, changed output, or eviction.
+    marker_skips: HashMap<Value, u8>,
 }
 
 impl RepeatTracker {
     fn clear_progress(&mut self) {
         self.recent.clear();
         self.skips.clear();
+        self.marker_skips.clear();
     }
 
     fn clear_all(&mut self) {
         self.clear_progress();
         self.seen_execs.clear();
+        self.seen_markers.clear();
     }
 
-    fn outcome_digest(output: &Output) -> (bool, String) {
+    fn raw_output_text(output: &Output) -> String {
         let mut text = String::new();
         for block in &output.content {
             if let octos_llm::Block::Text { text: chunk } = block {
@@ -1018,8 +1281,47 @@ impl RepeatTracker {
                 text.push_str(chunk);
             }
         }
+        text
+    }
+
+    fn outcome_digest(output: &Output) -> (bool, String) {
+        let mut text = Self::raw_output_text(output);
         context::truncate(&mut text, 512);
         (output.is_error, text)
+    }
+
+    fn marker_skeleton(call: &ToolCall) -> Option<(Value, String)> {
+        if call.name != "exec_command" || tools::read_only(call) {
+            return None;
+        }
+        let cmd = call
+            .arguments
+            .get("cmd")
+            .and_then(Value::as_str)
+            .or_else(|| call.arguments.get("command").and_then(Value::as_str))?;
+        let (prefix, marker) = strip_trailing_marker_echo(cmd)?;
+        let mut args = canonical(&call.arguments);
+        if let Some(obj) = args.as_object_mut() {
+            obj.remove("command");
+            obj.insert("cmd".into(), Value::String(prefix.to_owned()));
+        }
+        Some((args, marker))
+    }
+
+    /// Return the exact, un-truncated underlying output ONLY when the trailing non-empty line
+    /// matches `marker` and the remaining output fits completely within `MAX_MARKER_OUTPUT_BYTES`.
+    fn marker_outcome_digest(output: &Output, marker: &str) -> Option<(bool, String)> {
+        let raw = Self::raw_output_text(output);
+        let trimmed = raw.trim_end_matches(['\r', '\n']);
+        let stripped = match trimmed.rsplit_once('\n') {
+            Some((head, last)) if last == marker => head,
+            None if trimmed == marker => "",
+            _ => return None,
+        };
+        if stripped.len() > MAX_MARKER_OUTPUT_BYTES {
+            return None;
+        }
+        Some((output.is_error, stripped.to_owned()))
     }
 
     fn check(&mut self, call: &ToolCall, stop: &mut bool) -> Option<tools::Output> {
@@ -1038,15 +1340,15 @@ impl RepeatTracker {
             .recent
             .iter()
             .rev()
-            .find(|(past_key, _)| past_key == &key)
-            .map(|(_, sig)| sig);
+            .find(|entry| entry.key == key)
+            .map(|entry| &entry.sig);
         let no_progress = match latest_outcome {
             Some(target_sig) => self
                 .recent
                 .iter()
                 .rev()
-                .filter(|(past_key, _)| past_key == &key)
-                .take_while(|(_, sig)| sig == target_sig)
+                .filter(|entry| entry.key == key)
+                .take_while(|entry| &entry.sig == target_sig)
                 .count(),
             None => 0,
         };
@@ -1055,15 +1357,46 @@ impl RepeatTracker {
             *skip_count += 1;
             if *skip_count >= 3 {
                 *stop = true;
-                Some(tools::Output::error("too many identical tool calls"))
-            } else {
-                Some(tools::Output::error(
-                    "repeated identical tool call skipped; use the previous result and change your approach",
-                ))
+                return Some(tools::Output::error("too many identical tool calls"));
             }
-        } else {
-            None
+            return Some(tools::Output::error(
+                "repeated identical tool call skipped; use the previous result and change your approach",
+            ));
         }
+        if let Some((skeleton_key, _)) = Self::marker_skeleton(call) {
+            let latest_marker = self
+                .recent
+                .iter()
+                .rev()
+                .filter_map(|entry| entry.marker.as_ref())
+                .find(|(past_key, _)| past_key == &skeleton_key)
+                .map(|(_, sig)| sig);
+            let marker_no_progress = match latest_marker {
+                Some(target_sig) => self
+                    .recent
+                    .iter()
+                    .rev()
+                    .filter_map(|entry| entry.marker.as_ref())
+                    .filter(|(past_key, _)| past_key == &skeleton_key)
+                    .take_while(|(_, sig)| sig == target_sig)
+                    .count(),
+                None => 0,
+            };
+            if marker_no_progress >= 4 {
+                let skip_count = self.marker_skips.entry(skeleton_key).or_insert(0);
+                *skip_count += 1;
+                if *skip_count >= 3 {
+                    *stop = true;
+                    return Some(tools::Output::error(
+                        "too many equivalent shell calls with unchanged output",
+                    ));
+                }
+                return Some(tools::Output::error(
+                    "repeated equivalent shell command skipped (differs only by trailing echo marker with unchanged output); use the previous result and change your approach",
+                ));
+            }
+        }
+        None
     }
 
     fn record(&mut self, call: &ToolCall, output: &Output) {
@@ -1080,11 +1413,19 @@ impl RepeatTracker {
             self.clear_all();
             return;
         }
+        let marker_entry = Self::marker_skeleton(call).and_then(|(sk, marker)| {
+            Self::marker_outcome_digest(output, &marker).map(|ss| (sk, ss))
+        });
+        let repeated_marker = marker_entry
+            .as_ref()
+            .is_some_and(|(sk, ss)| self.seen_markers.iter().any(|(k, s)| k == sk && s == ss));
         // A novel successful mutating `exec_command` (whose exact `(args, outcome)` was not
-        // seen in `seen_execs`) resets the no-progress window while keeping `seen_execs`
-        // intact so two alternating fixed successful commands still trigger loop detection.
+        // seen in `seen_execs`, nor already seen under its verified trailing-echo skeleton)
+        // resets the no-progress window while keeping `seen_execs` / `seen_markers` intact so
+        // alternating fixed commands or counter-echo loops still trigger loop detection.
         let novel_exec = call.name == "exec_command"
             && !output.is_error
+            && !repeated_marker
             && !self.seen_execs.iter().any(|(k, s)| k == &key && s == &sig);
         if novel_exec {
             self.clear_progress();
@@ -1092,23 +1433,56 @@ impl RepeatTracker {
             if self.seen_execs.len() > 12 {
                 self.seen_execs.pop_front();
             }
+            if let Some((sk, ss)) = marker_entry.as_ref() {
+                self.seen_markers.push_back((sk.clone(), ss.clone()));
+                if self.seen_markers.len() > 12 {
+                    self.seen_markers.pop_front();
+                }
+            }
         } else {
             let prev_sig = self
                 .recent
                 .iter()
                 .rev()
-                .find(|(k, _)| k == &key)
-                .map(|(_, s)| s);
+                .find(|entry| entry.key == key)
+                .map(|entry| &entry.sig);
             if prev_sig != Some(&sig) {
                 self.skips.remove(&key);
             }
+            if let Some((sk, ss)) = marker_entry.as_ref() {
+                let prev_marker_sig = self
+                    .recent
+                    .iter()
+                    .rev()
+                    .filter_map(|entry| entry.marker.as_ref())
+                    .find(|(k, _)| k == sk)
+                    .map(|(_, s)| s);
+                if prev_marker_sig != Some(ss) {
+                    self.marker_skips.remove(sk);
+                }
+            }
         }
-        self.recent.push_back((key, sig));
+        self.recent.push_back(RecentEntry {
+            key,
+            sig,
+            marker: marker_entry,
+        });
         if self.recent.len() > 12
-            && let Some((evicted_key, _)) = self.recent.pop_front()
-            && !self.recent.iter().any(|(k, _)| k == &evicted_key)
+            && let Some(evicted) = self.recent.pop_front()
         {
-            self.skips.remove(&evicted_key);
+            if !self.recent.iter().any(|entry| entry.key == evicted.key) {
+                self.skips.remove(&evicted.key);
+            }
+            if let Some((evicted_marker_key, _)) = evicted.marker
+                && !self.recent.iter().any(|entry| {
+                    entry
+                        .marker
+                        .as_ref()
+                        .is_some_and(|(k, _)| k == &evicted_marker_key)
+                })
+            {
+                self.marker_skips.remove(&evicted_marker_key);
+            }
         }
     }
 }
@@ -1317,6 +1691,9 @@ impl octos_kernel::Hook for Policy<'_> {
         if reason != StopReason::MaxTokens
             || !(calls.is_empty() || calls.iter().any(|c| c.invalid_arguments))
         {
+            if !calls.is_empty() {
+                state.consecutive_empty_retries = 0;
+            }
             if state.recovered_tokens {
                 state.recovered_tokens = false;
                 state.model = state.base_model.clone();
@@ -1368,10 +1745,13 @@ impl octos_kernel::Hook for Policy<'_> {
             return None;
         }
         let state = &mut *self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if state.empty_retries >= 1 {
+        if state.consecutive_empty_retries >= MAX_CONSECUTIVE_EMPTY_RETRIES
+            || state.total_empty_retries >= MAX_TOTAL_EMPTY_RETRIES
+        {
             return None;
         }
-        state.empty_retries += 1;
+        state.consecutive_empty_retries += 1;
+        state.total_empty_retries += 1;
         Some(if had_reasoning {
             "Your previous reply contained only internal reasoning and no visible response or tool call. Either invoke the next required tool or provide your concise final answer directly.".into()
         } else {
@@ -1381,6 +1761,7 @@ impl octos_kernel::Hook for Policy<'_> {
 
     fn on_answer(&self, text: &str, tools_run: usize) -> Option<String> {
         let state = &mut *self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.consecutive_empty_retries = 0;
         if state.nudged_plan_only || tools_run > 0 || !looks_like_unexecuted_plan(text) {
             return None;
         }
@@ -3818,5 +4199,235 @@ mod tests {
                 .await
                 .unwrap();
         }
+    }
+
+    #[tokio::test]
+    async fn isolated_empty_replies_reset_after_tool_progress_and_respect_total_cap() {
+        struct ScriptedProvider {
+            replies: Mutex<VecDeque<(StopReason, Vec<Block>)>>,
+        }
+        impl LlmProvider for ScriptedProvider {
+            fn stream(
+                &self,
+                _request: Request,
+            ) -> futures::stream::BoxStream<'static, Result<Event, octos_llm::Error>> {
+                let (reason, blocks) = self.replies.lock().unwrap().pop_front().unwrap();
+                Box::pin(futures::stream::iter(vec![Ok(Event::Done {
+                    reason,
+                    blocks,
+                })]))
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let cancel = CancellationToken::new();
+        std::fs::write(dir.path().join("note.txt"), "hello\n").unwrap();
+        let read_call = |id: &str, limit: usize| {
+            Block::ToolCall(ToolCall {
+                id: id.into(),
+                name: "read_file".into(),
+                arguments: serde_json::json!({"path": "note.txt", "limit": limit}),
+                signature: None,
+                invalid_arguments: false,
+            })
+        };
+
+        // 1. Two isolated empty replies separated by productive tool turns both recover.
+        let p_recover = Arc::new(ScriptedProvider {
+            replies: Mutex::new(VecDeque::from([
+                (StopReason::EndTurn, vec![]),
+                (StopReason::ToolUse, vec![read_call("r1", 1)]),
+                (StopReason::EndTurn, vec![]),
+                (
+                    StopReason::EndTurn,
+                    vec![Block::Text {
+                        text: "finished cleanly".into(),
+                    }],
+                ),
+            ])),
+        });
+        let mut s1 = Session::new(dir.path()).unwrap();
+        let res = Agent::new(
+            p_recover,
+            AgentConfig {
+                require_approval: false,
+                ..AgentConfig::default()
+            },
+        )
+        .turn(&mut s1, "check note", &(), &cancel)
+        .await
+        .unwrap();
+        assert_eq!(res.text, "finished cleanly");
+
+        // 2. Total empty-reply cap (MAX_TOTAL_EMPTY_RETRIES = 6) still halts oscillating turns.
+        let mut replies = VecDeque::new();
+        for i in 0..MAX_TOTAL_EMPTY_RETRIES {
+            replies.push_back((StopReason::EndTurn, vec![]));
+            replies.push_back((
+                StopReason::ToolUse,
+                vec![read_call(&format!("t{i}"), usize::from(i) + 1)],
+            ));
+        }
+        // 7th empty reply exceeds total cap and fails cleanly.
+        replies.push_back((StopReason::EndTurn, vec![]));
+        let p_cap = Arc::new(ScriptedProvider {
+            replies: Mutex::new(replies),
+        });
+        let mut s2 = Session::new(dir.path()).unwrap();
+        let err = Agent::new(
+            p_cap,
+            AgentConfig {
+                require_approval: false,
+                ..AgentConfig::default()
+            },
+        )
+        .turn(&mut s2, "check note", &(), &cancel)
+        .await
+        .unwrap_err();
+        assert_eq!(err.code, "empty_response");
+    }
+
+    #[test]
+    fn repeat_tracker_catches_trailing_marker_echo_loops_without_false_positives() {
+        let mut tracker = RepeatTracker::default();
+        let mut stop = false;
+        let exec_call = |cmd: &str| ToolCall {
+            id: "c".into(),
+            name: "exec_command".into(),
+            arguments: serde_json::json!({"command": cmd}),
+            signature: None,
+            invalid_arguments: false,
+        };
+        let out = |text: &str| Output::from(tools::Output::text(text.to_owned()));
+
+        // 1. Counter-suffix `; echo END1..END7` with identical underlying grep output gets caught.
+        for i in 1..=4 {
+            let call = exec_call(&format!("grep -n foo a.go; echo END{i}"));
+            assert!(tracker.check(&call, &mut stop).is_none(), "call {i} runs");
+            tracker.record(&call, &out(&format!("Exit: 0\n18: foo\nEND{i}\n")));
+        }
+        for i in 5..=6 {
+            let call = exec_call(&format!("grep -n foo a.go; echo END{i}"));
+            let skipped = tracker
+                .check(&call, &mut stop)
+                .expect("should skip repeated marker-echo call");
+            assert!(skipped.is_error);
+            assert!(!stop, "soft skip on attempt {i}");
+        }
+        let call7 = exec_call("grep -n foo a.go; echo END7");
+        let halted = tracker.check(&call7, &mut stop).expect("should halt");
+        assert!(halted.is_error);
+        assert!(stop, "hard stop after 3 marker-echo skips");
+
+        // 2. Novel non-marker shell mutation resets stagnation so verification re-runs.
+        let mut tracker2 = RepeatTracker::default();
+        let mut stop2 = false;
+        for i in 1..=4 {
+            let call = exec_call(&format!("grep -n foo a.go && echo CHECK{i}"));
+            assert!(tracker2.check(&call, &mut stop2).is_none());
+            tracker2.record(&call, &out(&format!("Exit: 0\n18: foo\nCHECK{i}\n")));
+        }
+        let mutate = exec_call("python3 fix.py");
+        assert!(tracker2.check(&mutate, &mut stop2).is_none());
+        tracker2.record(&mutate, &out("Exit: 0\npatched\n"));
+        let verify = exec_call("grep -n foo a.go && echo CHECK5");
+        assert!(
+            tracker2.check(&verify, &mut stop2).is_none(),
+            "novel mutating command must allow re-checking"
+        );
+
+        // 3. Redirections, mutating prefixes, flags (including quoted), globs/tilde/vars,
+        // error fallbacks (||), unmatched trailing lines, and >512B outputs are never falsely merged.
+        assert_eq!(
+            strip_trailing_marker_echo("cd /app && grep -n foo a.go; echo END1"),
+            Some(("cd /app && grep -n foo a.go", "END1".into()))
+        );
+        assert_eq!(
+            strip_trailing_marker_echo("grep -n 'a;b' a.go && echo \"DONE 2\""),
+            Some(("grep -n 'a;b' a.go", "DONE 2".into()))
+        );
+        assert!(strip_trailing_marker_echo("printf 'x\\n' >> log; echo END1").is_none());
+        assert!(strip_trailing_marker_echo("python3 script.py; echo END1").is_none());
+        assert!(strip_trailing_marker_echo("grep foo a.go || echo MISSING").is_none());
+        assert!(strip_trailing_marker_echo("grep foo a.go; echo hi > /tmp/out").is_none());
+        assert!(strip_trailing_marker_echo("grep foo a.go; echo $STATUS").is_none());
+        assert!(strip_trailing_marker_echo("grep foo a.go; echo -n END1").is_none());
+        assert!(strip_trailing_marker_echo("grep foo a.go; echo '-n'").is_none());
+        assert!(strip_trailing_marker_echo("grep foo a.go; echo *.go").is_none());
+        assert!(strip_trailing_marker_echo("grep foo a.go; echo ~").is_none());
+        assert!(strip_trailing_marker_echo("grep foo a.go; echo").is_none());
+        assert!(strip_trailing_marker_echo("grep foo a.go; echo A B").is_none());
+
+        // 4. Unmatched trailing marker (e.g. failed prefix with `&& echo`) & >512B middle-varying
+        // outputs do not merge under marker skeleton.
+        let mut tracker3 = RepeatTracker::default();
+        let mut stop3 = false;
+        for i in 1..=6 {
+            let call = exec_call(&format!("grep -n missing a.go && echo END{i}"));
+            assert!(tracker3.check(&call, &mut stop3).is_none());
+            let mut fail_out = Output::from(tools::Output::text("Exit: 1\n"));
+            fail_out.is_error = true;
+            tracker3.record(&call, &fail_out);
+        }
+        for i in 1..=6 {
+            let call = exec_call(&format!("cat big.txt; echo BIG{i}"));
+            assert!(tracker3.check(&call, &mut stop3).is_none());
+            let body = format!(
+                "Exit: 0\n{}MID{i}{}\nBIG{i}\n",
+                "a".repeat(300),
+                "b".repeat(300)
+            );
+            tracker3.record(&call, &out(&body));
+        }
+
+        // 5. Eviction across 12 non-marker calls clears stale `marker_skips` (never resurrected by `seen_markers`).
+        let mut tracker4 = RepeatTracker::default();
+        let mut stop4 = false;
+        for i in 1..=4 {
+            let call = exec_call(&format!("grep -n foo a.go; echo EV{i}"));
+            assert!(tracker4.check(&call, &mut stop4).is_none());
+            tracker4.record(&call, &out(&format!("Exit: 0\n18: foo\nEV{i}\n")));
+        }
+        assert!(
+            tracker4
+                .check(&exec_call("grep -n foo a.go; echo EV5"), &mut stop4)
+                .is_some()
+        );
+        assert!(
+            tracker4
+                .check(&exec_call("grep -n foo a.go; echo EV6"), &mut stop4)
+                .is_some()
+        );
+        assert!(!stop4);
+        for i in 0..12 {
+            let read = ToolCall {
+                id: format!("r{i}"),
+                name: "read_file".into(),
+                arguments: serde_json::json!({"path": format!("file_{i}.go")}),
+                signature: None,
+                invalid_arguments: false,
+            };
+            assert!(tracker4.check(&read, &mut stop4).is_none());
+            tracker4.record(&read, &out(&format!("content {i}")));
+        }
+        // After eviction, 4 more runs are allowed and the 5th starts fresh at skip #1 (not immediate stop).
+        for i in 7..=10 {
+            let call = exec_call(&format!("grep -n foo a.go; echo EV{i}"));
+            assert!(
+                tracker4.check(&call, &mut stop4).is_none(),
+                "call EV{i} should run after eviction"
+            );
+            tracker4.record(&call, &out(&format!("Exit: 0\n18: foo\nEV{i}\n")));
+        }
+        assert!(
+            tracker4
+                .check(&exec_call("grep -n foo a.go; echo EV11"), &mut stop4)
+                .is_some(),
+            "5th run after eviction should soft-skip"
+        );
+        assert!(
+            !stop4,
+            "stale marker_skips from before eviction must not trigger immediate hard stop"
+        );
     }
 }

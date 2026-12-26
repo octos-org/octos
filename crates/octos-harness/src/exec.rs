@@ -18,14 +18,14 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 
-const OUTPUT_BYTES: usize = 48_000;
+const OUTPUT_BYTES: usize = 24_000;
 const MAX_SPILL_BYTES: usize = 8 * 1024 * 1024;
 const SPILL_QUEUE_CAPACITY: usize = 64;
 const TERMINAL_REPLAY: Duration = Duration::from_secs(2);
 const MAX_JOBS: usize = 64;
 const MAX_LIVE_JOBS: usize = 16;
 const COMPLETED_JOB_TTL: Duration = Duration::from_secs(600);
-pub(crate) const DEFAULT_WAIT: Duration = Duration::from_secs(60);
+pub(crate) const DEFAULT_WAIT: Duration = Duration::from_secs(120);
 pub(crate) const MAX_WAIT: Duration = Duration::from_secs(600);
 pub(crate) const DEFAULT_DEADLINE: Duration = Duration::from_secs(1800);
 pub(crate) const MAX_DEADLINE: Duration = Duration::from_secs(3600);
@@ -1748,7 +1748,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let script = "printf 'HEAD_SENTINEL_0001\\n'; head -c 70000 /dev/zero | tr '\\0' 'A'; printf '\\nTAIL_SENTINEL_9999\\n'";
 
-        // 1. Server/restricted mode (`unrestricted_host = false`) keeps 48KB tail without spilling to host /tmp.
+        // 1. Server/restricted mode (`unrestricted_host = false`) keeps 24KB tail without spilling to host /tmp.
         let restricted = Commands::default();
         let (out_r, err_r) = restricted
             .exec_with_policy(
