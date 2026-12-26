@@ -99,6 +99,10 @@ pub struct AgentConfig {
     /// Have the context kept ready after a turn, for the next one. Of use
     /// only where the next turn runs on the same provider.
     pub keep_between_turns: bool,
+    /// Optional wall-clock deadline in seconds (`OCTOS_DEADLINE_SECS`).
+    /// When set, injects a one-time non-mutating wrap-up nudge and tightens
+    /// per-turn output cap as the deadline approaches.
+    pub deadline_secs: Option<u64>,
 }
 
 /// What is done about a session that no longer fits the context window.
@@ -134,6 +138,10 @@ impl Default for AgentConfig {
             // OCTOS_CONTEXTS=0 sends every request whole, as before.
             contexts: std::env::var("OCTOS_CONTEXTS").as_deref() != Ok("0"),
             keep_between_turns: true,
+            deadline_secs: std::env::var("OCTOS_DEADLINE_SECS")
+                .ok()
+                .and_then(|v| v.trim().parse::<u64>().ok())
+                .filter(|&s| s > 0),
         }
     }
 }
@@ -633,6 +641,8 @@ impl Agent {
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .unwrap_or(self.config.max_images),
+                started_at: Some(std::time::Instant::now()),
+                deadline_nudged: false,
                 ..State::default()
             }),
         };
@@ -967,6 +977,8 @@ struct Policy<'a> {
 
 #[derive(Default)]
 struct State {
+    started_at: Option<std::time::Instant>,
+    deadline_nudged: bool,
     /// Where the current task starts in the session; compaction keeps it.
     task: usize,
     /// The task as first given, once a summary has taken its message's place.
@@ -1512,6 +1524,27 @@ impl octos_kernel::Hook for Policy<'_> {
         }
     }
 
+    fn request_nudge(&self) -> Option<String> {
+        let deadline_secs = self.config.deadline_secs?;
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.deadline_nudged {
+            return None;
+        }
+        let deadline = std::time::Duration::from_secs(deadline_secs);
+        let elapsed = state
+            .started_at
+            .map_or(std::time::Duration::ZERO, |t| t.elapsed());
+        let remaining = deadline.saturating_sub(elapsed);
+        if remaining <= deadline_warning_window(deadline_secs) {
+            state.deadline_nudged = true;
+            let rem_secs = remaining.as_secs();
+            return Some(format!(
+                "[TIME BUDGET] About {rem_secs}s remain before the run deadline. Stop starting new exploratory work or large outputs; immediately finalize, verify your required deliverables, and give your concise final answer."
+            ));
+        }
+        None
+    }
+
     async fn before_request(&self, history: &mut Vec<Message>, options: &mut Options) {
         let est_history = context::estimate(history);
         let (budget, task, over, est_budget) = {
@@ -1622,6 +1655,15 @@ impl octos_kernel::Hook for Policy<'_> {
         }
         state.last_est_history = Some(context::estimate(history));
         options.clone_from(&state.model);
+        if let Some(secs) = self.config.deadline_secs {
+            let elapsed = state
+                .started_at
+                .map_or(std::time::Duration::ZERO, |t| t.elapsed());
+            let remaining = std::time::Duration::from_secs(secs).saturating_sub(elapsed);
+            if remaining <= deadline_warning_window(secs) {
+                options.max_output_tokens = options.max_output_tokens.min(8_192);
+            }
+        }
     }
 
     fn on_error(&self, error: &Error, history: &mut Vec<Message>) -> Recover {
@@ -1863,6 +1905,11 @@ fn canonical(value: &Value) -> Value {
 
 const MIN_HISTORY_BUDGET: usize = 768;
 const OUTPUT_RESERVE_FLOOR: usize = 16_384;
+
+fn deadline_warning_window(deadline_secs: u64) -> std::time::Duration {
+    let window_secs = (deadline_secs / 5).clamp(30, 120).min(deadline_secs);
+    std::time::Duration::from_secs(window_secs)
+}
 
 fn small_window_output_limit(window: usize, fixed: usize) -> Option<u32> {
     (window < 2 * OUTPUT_RESERVE_FLOOR).then(|| {
