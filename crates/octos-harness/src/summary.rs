@@ -141,13 +141,25 @@ pub(crate) fn apply(history: &mut Vec<Message>, cut: usize, task: Option<&str>, 
     history.splice(..cut, [Message::text(Role::User, text)]);
 }
 
-/// The first text of a message: of the message a task starts with, the task.
+/// The user's task text from the starting message (joining all non-empty text
+/// blocks while excluding any trailing internally-appended compaction summary).
 pub(crate) fn first_text(message: &Message) -> String {
-    let texts = message.blocks.iter().filter_map(|block| match block {
-        Block::Text { text } => Some(text.clone()),
-        _ => None,
-    });
-    texts.take(1).collect()
+    let mut texts: Vec<&str> = message
+        .blocks
+        .iter()
+        .filter_map(|block| match block {
+            Block::Text { text } if !text.is_empty() => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    while texts.len() > 1
+        && texts
+            .last()
+            .is_some_and(|t| t.starts_with(context::EARLIER_CONTEXT_PREFIX))
+    {
+        texts.pop();
+    }
+    texts.join("\n\n")
 }
 
 /// `messages` as plain text for the summarizer, at most `room` tokens; when
@@ -166,7 +178,11 @@ fn transcript(messages: &[Message], room: usize) -> String {
                 }
                 Block::ToolResult { name, content, .. } => {
                     let texts = content.iter().filter_map(|block| match block {
-                        Block::Text { text } => Some(context::shorten(text, QUOTE)),
+                        Block::Text { text } => {
+                            let mut excerpt = text.clone();
+                            context::truncate(&mut excerpt, QUOTE);
+                            Some(excerpt)
+                        }
                         _ => None,
                     });
                     format!("<- {name}: {}", texts.collect::<Vec<_>>().join("\n"))
@@ -238,5 +254,45 @@ mod tests {
         assert_eq!(seen.len(), 2);
         assert_eq!(seen[0].effort, None);
         assert_eq!(seen[1].effort, Some(Effort::Off));
+    }
+
+    #[test]
+    fn transcript_preserves_trailing_tool_diagnostics_and_first_text_joins_blocks() {
+        let long_output = format!(
+            "HEADER_SETUP\n{}\nTAIL_ASSERTION_FAILURE: expected 42 got 0",
+            "log line\n".repeat(1200)
+        );
+        let msgs = vec![Message {
+            role: Role::User,
+            blocks: vec![Block::ToolResult {
+                id: "t1".into(),
+                name: "exec_command".into(),
+                is_error: true,
+                content: vec![Block::Text { text: long_output }],
+            }],
+        }];
+        let rendered = transcript(&msgs, 20_000);
+        assert!(rendered.contains("HEADER_SETUP"));
+        assert!(rendered.contains("TAIL_ASSERTION_FAILURE: expected 42 got 0"));
+
+        let multi = Message {
+            role: Role::User,
+            blocks: vec![
+                Block::Image {
+                    media_type: "image/png".into(),
+                    data: "AAAA".into(),
+                },
+                Block::Text {
+                    text: "Part A".into(),
+                },
+                Block::Text {
+                    text: "Part B".into(),
+                },
+                Block::Text {
+                    text: format!("{}old summary", context::EARLIER_CONTEXT_PREFIX),
+                },
+            ],
+        };
+        assert_eq!(first_text(&multi), "Part A\n\nPart B");
     }
 }

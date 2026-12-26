@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::{BTreeMap, HashMap, VecDeque},
     path::{Path, PathBuf},
     sync::{Arc, Mutex, atomic::Ordering},
     time::Duration,
@@ -896,9 +896,138 @@ struct State {
     recovered_images: bool,
     context_retries: u8,
     recovered_tokens: bool,
+    empty_retries: u8,
     nudged_plan_only: bool,
-    repeats: VecDeque<(String, Value)>,
+    repeats: RepeatTracker,
     stop: bool,
+}
+
+#[derive(Default)]
+struct RepeatTracker {
+    /// Recent executed tool calls with their observed outcome digest (never unexecuted calls).
+    recent: VecDeque<((String, Value), (bool, String))>,
+    /// Separate bounded window of recently seen successful mutating `exec_command`
+    /// `(key, outcome)` pairs so alternating two fixed successful commands (A, B, A, B...)
+    /// cannot endlessly reset novelty. Cleared only on explicit file writes.
+    seen_execs: VecDeque<((String, Value), (bool, String))>,
+    /// Per-call skip counts while stuck on the same no-progress key; cleared on progress or eviction.
+    skips: HashMap<(String, Value), u8>,
+}
+
+impl RepeatTracker {
+    fn clear_progress(&mut self) {
+        self.recent.clear();
+        self.skips.clear();
+    }
+
+    fn clear_all(&mut self) {
+        self.clear_progress();
+        self.seen_execs.clear();
+    }
+
+    fn outcome_digest(output: &Output) -> (bool, String) {
+        let mut text = String::new();
+        for block in &output.content {
+            if let octos_llm::Block::Text { text: chunk } = block {
+                if !text.is_empty() {
+                    text.push('\n');
+                }
+                text.push_str(chunk);
+            }
+        }
+        context::truncate(&mut text, 512);
+        (output.is_error, text)
+    }
+
+    fn check(&mut self, call: &ToolCall, stop: &mut bool) -> Option<tools::Output> {
+        if *stop {
+            return Some(tools::Output::error(
+                "turn stopped after repeated identical calls",
+            ));
+        }
+        if call.name == "exec_command" && tools::read_only(call) {
+            return None;
+        }
+        let key = (call.name.clone(), canonical(&call.arguments));
+        // Count how many consecutive times the latest executed result for `key` repeated
+        // without changing its observed output/exit status.
+        let latest_outcome = self
+            .recent
+            .iter()
+            .rev()
+            .find(|(past_key, _)| past_key == &key)
+            .map(|(_, sig)| sig);
+        let no_progress = match latest_outcome {
+            Some(target_sig) => self
+                .recent
+                .iter()
+                .rev()
+                .filter(|(past_key, _)| past_key == &key)
+                .take_while(|(_, sig)| sig == target_sig)
+                .count(),
+            None => 0,
+        };
+        if no_progress >= 3 {
+            let skip_count = self.skips.entry(key).or_insert(0);
+            *skip_count += 1;
+            if *skip_count >= 3 {
+                *stop = true;
+                Some(tools::Output::error("too many identical tool calls"))
+            } else {
+                Some(tools::Output::error(
+                    "repeated identical tool call skipped; use the previous result and change your approach",
+                ))
+            }
+        } else {
+            None
+        }
+    }
+
+    fn record(&mut self, call: &ToolCall, output: &Output) {
+        if call.name == "exec_command" && tools::read_only(call) {
+            return;
+        }
+        let key = (call.name.clone(), canonical(&call.arguments));
+        let sig = Self::outcome_digest(output);
+        let wrote = matches!(
+            call.name.as_str(),
+            "write_file" | "edit_file" | "apply_patch"
+        );
+        if wrote && !output.is_error {
+            self.clear_all();
+            return;
+        }
+        // A novel successful mutating `exec_command` (whose exact `(args, outcome)` was not
+        // seen in `seen_execs`) resets the no-progress window while keeping `seen_execs`
+        // intact so two alternating fixed successful commands still trigger loop detection.
+        let novel_exec = call.name == "exec_command"
+            && !output.is_error
+            && !self.seen_execs.iter().any(|(k, s)| k == &key && s == &sig);
+        if novel_exec {
+            self.clear_progress();
+            self.seen_execs.push_back((key.clone(), sig.clone()));
+            if self.seen_execs.len() > 12 {
+                self.seen_execs.pop_front();
+            }
+        } else {
+            let prev_sig = self
+                .recent
+                .iter()
+                .rev()
+                .find(|(k, _)| k == &key)
+                .map(|(_, s)| s);
+            if prev_sig != Some(&sig) {
+                self.skips.remove(&key);
+            }
+        }
+        self.recent.push_back((key, sig));
+        if self.recent.len() > 12
+            && let Some((evicted_key, _)) = self.recent.pop_front()
+            && !self.recent.iter().any(|(k, _)| k == &evicted_key)
+        {
+            self.skips.remove(&evicted_key);
+        }
+    }
 }
 
 #[async_trait]
@@ -970,12 +1099,18 @@ impl octos_kernel::Hook for Policy<'_> {
         let mut compacted_now = false;
         if let Some(cut) = cut {
             let window = self.config.context_window;
+            let summary_effort = self
+                .state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .base_model
+                .effort;
             let written = summary::write(
                 self.provider,
                 &history[..cut],
                 window,
                 budget,
-                self.config.model.effort,
+                summary_effort,
                 self.budget,
                 self.cancel,
             );
@@ -1073,11 +1208,12 @@ impl octos_kernel::Hook for Policy<'_> {
                 || trimmed
                 || context::drop_reasoning(&mut history[state.task..])
                 || context::shorten_outputs(history);
-            if shrunk {
+            let tokens_after = context::estimate(history);
+            if shrunk && (dropped || trimmed || tokens_after < tokens_before) {
                 let cap = if trimmed {
                     target
                 } else {
-                    context::estimate(history).max(target).min(state.budget)
+                    tokens_after.max(target).min(state.budget)
                 };
                 state.overflow_budget = Some(cap);
                 state.last_actual_prompt = None;
@@ -1137,6 +1273,27 @@ impl octos_kernel::Hook for Policy<'_> {
         Recover::Retry
     }
 
+    fn on_empty_reply(
+        &self,
+        _reason: StopReason,
+        had_reasoning: bool,
+        remaining_calls: usize,
+    ) -> Option<String> {
+        if remaining_calls == 0 {
+            return None;
+        }
+        let state = &mut *self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.empty_retries >= 1 {
+            return None;
+        }
+        state.empty_retries += 1;
+        Some(if had_reasoning {
+            "Your previous reply contained only internal reasoning and no visible response or tool call. Either invoke the next required tool or provide your concise final answer directly.".into()
+        } else {
+            "Your previous reply was empty. Either invoke the next required tool or provide your concise final answer directly.".into()
+        })
+    }
+
     fn on_answer(&self, text: &str, tools_run: usize) -> Option<String> {
         let state = &mut *self.state.lock().unwrap_or_else(|e| e.into_inner());
         if state.nudged_plan_only || tools_run > 0 || !looks_like_unexecuted_plan(text) {
@@ -1148,7 +1305,7 @@ impl octos_kernel::Hook for Policy<'_> {
 
     fn intercept(&self, call: &ToolCall) -> Option<Output> {
         let state = &mut *self.state.lock().unwrap_or_else(|e| e.into_inner());
-        repeated(call, &mut state.repeats, &mut state.stop).map(Into::into)
+        state.repeats.check(call, &mut state.stop).map(Into::into)
     }
 
     async fn permit(&self, call: &ToolCall, read_only: bool) -> bool {
@@ -1164,18 +1321,15 @@ impl octos_kernel::Hook for Policy<'_> {
         }
     }
 
-    fn after_tool(&self, call: &ToolCall, output: &Output) {
-        let wrote = matches!(
-            call.name.as_str(),
-            "write_file" | "edit_file" | "apply_patch"
-        );
-        if wrote && !output.is_error {
-            self.state
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .repeats
-                .clear();
+    fn after_tool_result(&self, call: &ToolCall, output: &Output, executed: bool) {
+        if !executed {
+            return;
         }
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .repeats
+            .record(call, output);
     }
 
     fn after_batch(&self) -> Option<Failure> {
@@ -1233,37 +1387,6 @@ fn canonical(value: &Value) -> Value {
     }
 }
 
-fn repeated(
-    call: &ToolCall,
-    recent: &mut VecDeque<(String, Value)>,
-    stop: &mut bool,
-) -> Option<tools::Output> {
-    if *stop {
-        return Some(tools::Output::error(
-            "turn stopped after repeated identical calls",
-        ));
-    }
-    if call.name == "exec_command" && tools::read_only(call) {
-        return None;
-    }
-    let key = (call.name.clone(), canonical(&call.arguments));
-    let count = recent.iter().filter(|past| **past == key).count();
-    recent.push_back(key);
-    if recent.len() > 12 {
-        recent.pop_front();
-    }
-    if count >= 5 {
-        *stop = true;
-        Some(tools::Output::error("too many identical tool calls"))
-    } else if count >= 3 {
-        Some(tools::Output::error(
-            "repeated identical tool call skipped; use the previous result and change your approach",
-        ))
-    } else {
-        None
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1280,23 +1403,228 @@ mod tests {
 
     #[test]
     fn repeated_tool_arguments_receive_feedback_then_stop() {
-        let mut history = VecDeque::new();
+        let mut tracker = RepeatTracker::default();
         let mut stop = false;
         let call = ToolCall {
-            id: "ignored".into(),
+            id: "c1".into(),
             name: "exec_command".into(),
             arguments: serde_json::json!({"cmd":"cargo check","cwd":"."}),
             signature: None,
             invalid_arguments: false,
         };
-        for _ in 0..3 {
-            assert!(repeated(&call, &mut history, &mut stop).is_none());
+        let same_err = Output::error("Exit: 1\nerror[E0425]: missing");
+        for i in 0..3 {
+            let mut c = call.clone();
+            c.id = format!("run_{i}");
+            assert!(tracker.check(&c, &mut stop).is_none());
+            tracker.record(&c, &same_err);
         }
-        assert!(repeated(&call, &mut history, &mut stop).unwrap().is_error);
-        assert!(!stop);
-        assert!(repeated(&call, &mut history, &mut stop).unwrap().is_error);
-        assert!(repeated(&call, &mut history, &mut stop).unwrap().is_error);
+        // 4th and 5th calls are skipped with warning feedback; 6th trips `stop`.
+        for i in 3..5 {
+            let mut c = call.clone();
+            c.id = format!("skip_{i}");
+            let out = tracker.check(&c, &mut stop).unwrap();
+            assert!(out.is_error);
+            assert!(!stop);
+        }
+        let mut c6 = call.clone();
+        c6.id = "skip_5".into();
+        assert!(tracker.check(&c6, &mut stop).unwrap().is_error);
         assert!(stop);
+    }
+
+    #[test]
+    fn repeated_allows_interleaved_mutating_execs_and_changing_outputs_while_catching_cycles() {
+        // 1. Astra63a's 11-call counterexample: T, A1, T, A2, T, A3, T, A4, T, A5, T
+        let mut tracker = RepeatTracker::default();
+        let mut stop = false;
+        let test_call = ToolCall {
+            id: "t".into(),
+            name: "exec_command".into(),
+            arguments: serde_json::json!({"cmd":"pytest","cwd":"."}),
+            signature: None,
+            invalid_arguments: false,
+        };
+        let fail_out = Output::error("Exit: 1\n1 failed");
+        for i in 0..5 {
+            let mut tc = test_call.clone();
+            tc.id = format!("t_{i}");
+            assert!(tracker.check(&tc, &mut stop).is_none());
+            tracker.record(&tc, &fail_out);
+
+            let edit_cmd = ToolCall {
+                id: format!("a_{i}"),
+                name: "exec_command".into(),
+                arguments: serde_json::json!({"cmd": format!("sed -i 's/v{i}/v{}/' app.py", i + 1)}),
+                signature: None,
+                invalid_arguments: false,
+            };
+            assert!(tracker.check(&edit_cmd, &mut stop).is_none());
+            tracker.record(&edit_cmd, &tools::Output::text("Exit: 0\n").into());
+        }
+        assert!(tracker.check(&test_call, &mut stop).is_none());
+        assert!(!stop);
+
+        // 2. Identical command whose output keeps changing (genuine progress) must NOT trip.
+        let mut prog = RepeatTracker::default();
+        let mut prog_stop = false;
+        for remaining in [5, 3, 2, 1, 0] {
+            let mut tc = test_call.clone();
+            tc.id = format!("p_{remaining}");
+            assert!(prog.check(&tc, &mut prog_stop).is_none());
+            prog.record(
+                &tc,
+                &tools::Output::text(format!("Exit: 1\n{remaining} failed")).into(),
+            );
+        }
+        assert!(!prog_stop);
+
+        // 3. Two alternating fixed SUCCESSFUL commands (echo A / echo B) MUST still be caught!
+        let mut alt = RepeatTracker::default();
+        let mut alt_stop = false;
+        let cmd_a = ToolCall {
+            id: "a".into(),
+            name: "exec_command".into(),
+            arguments: serde_json::json!({"cmd":"echo A"}),
+            signature: None,
+            invalid_arguments: false,
+        };
+        let cmd_b = ToolCall {
+            id: "b".into(),
+            name: "exec_command".into(),
+            arguments: serde_json::json!({"cmd":"echo B"}),
+            signature: None,
+            invalid_arguments: false,
+        };
+        let mut alt_skipped = false;
+        for _ in 0..10 {
+            if alt.check(&cmd_a, &mut alt_stop).is_some() {
+                alt_skipped = true;
+                if alt_stop {
+                    break;
+                }
+            } else {
+                alt.record(&cmd_a, &tools::Output::text("Exit: 0\nA\n").into());
+            }
+            if alt.check(&cmd_b, &mut alt_stop).is_some() {
+                alt_skipped = true;
+                if alt_stop {
+                    break;
+                }
+            } else {
+                alt.record(&cmd_b, &tools::Output::text("Exit: 0\nB\n").into());
+            }
+        }
+        assert!(
+            alt_skipped && alt_stop,
+            "alternating fixed successful commands must trip stop"
+        );
+
+        // 4. Evicting a key from the 12-item window clears stale skip counts.
+        let mut evict = RepeatTracker::default();
+        let mut evict_stop = false;
+        for _ in 0..3 {
+            assert!(evict.check(&test_call, &mut evict_stop).is_none());
+            evict.record(&test_call, &fail_out);
+        }
+        assert!(evict.check(&test_call, &mut evict_stop).is_some());
+        assert!(evict.check(&test_call, &mut evict_stop).is_some());
+        assert!(!evict_stop);
+        for i in 0..12 {
+            let rf = ToolCall {
+                id: format!("r_{i}"),
+                name: "read_file".into(),
+                arguments: serde_json::json!({"path": format!("f{i}.rs")}),
+                signature: None,
+                invalid_arguments: false,
+            };
+            assert!(evict.check(&rf, &mut evict_stop).is_none());
+            evict.record(&rf, &tools::Output::text("ok").into());
+        }
+        for _ in 0..3 {
+            assert!(evict.check(&test_call, &mut evict_stop).is_none());
+            evict.record(&test_call, &fail_out);
+        }
+        assert!(evict.check(&test_call, &mut evict_stop).is_some());
+        assert!(
+            !evict_stop,
+            "stale skip count from evicted window must not cause immediate stop"
+        );
+    }
+
+    #[tokio::test]
+    async fn empty_reasoning_only_end_turn_recovers_once_and_second_empty_fails() {
+        struct EmptyThenAnswer {
+            replies: Mutex<VecDeque<(StopReason, Vec<Block>)>>,
+            seen_messages: Mutex<Vec<Vec<Message>>>,
+        }
+        impl LlmProvider for EmptyThenAnswer {
+            fn stream(
+                &self,
+                request: Request,
+            ) -> futures::stream::BoxStream<'static, Result<Event, octos_llm::Error>> {
+                self.seen_messages.lock().unwrap().push(request.messages);
+                let (reason, blocks) = self.replies.lock().unwrap().pop_front().unwrap();
+                Box::pin(futures::stream::iter(vec![Ok(Event::Done {
+                    reason,
+                    blocks,
+                })]))
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let cancel = CancellationToken::new();
+
+        // 1. Pure-thinking EndTurn recovers on the single retry without polluting session history.
+        let p1 = Arc::new(EmptyThenAnswer {
+            replies: Mutex::new(VecDeque::from([
+                (
+                    StopReason::EndTurn,
+                    vec![Block::Reasoning {
+                        text: "deep internal thought".into(),
+                        signature: None,
+                    }],
+                ),
+                (
+                    StopReason::EndTurn,
+                    vec![Block::Text {
+                        text: "recovered answer".into(),
+                    }],
+                ),
+            ])),
+            seen_messages: Mutex::new(Vec::new()),
+        });
+        let mut s1 = Session::new(dir.path()).unwrap();
+        let res = Agent::new(p1.clone(), AgentConfig::default())
+            .turn(&mut s1, "solve it", &(), &cancel)
+            .await
+            .unwrap();
+        assert_eq!(res.text, "recovered answer");
+        // Session history contains only the user prompt and the recovered assistant reply.
+        assert_eq!(s1.history().len(), 2);
+        // Retry request carried the transient nudge without leaking thinking plaintext.
+        {
+            let seen = p1.seen_messages.lock().unwrap();
+            assert_eq!(seen.len(), 2);
+            let retry_json = serde_json::to_string(&seen[1]).unwrap();
+            assert!(retry_json.contains("internal reasoning"));
+            assert!(!retry_json.contains("deep internal thought"));
+        }
+
+        // 2. Two consecutive empty replies fail cleanly with `empty_response`.
+        let p2 = Arc::new(EmptyThenAnswer {
+            replies: Mutex::new(VecDeque::from([
+                (StopReason::EndTurn, vec![]),
+                (StopReason::EndTurn, vec![]),
+            ])),
+            seen_messages: Mutex::new(Vec::new()),
+        });
+        let mut s2 = Session::new(dir.path()).unwrap();
+        let err = Agent::new(p2, AgentConfig::default())
+            .turn(&mut s2, "still empty", &(), &cancel)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, "empty_response");
     }
 
     struct Scripted(std::sync::Mutex<VecDeque<Vec<Block>>>);
