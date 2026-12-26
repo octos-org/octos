@@ -882,39 +882,14 @@ async fn run_chat(data_dir: PathBuf, args: ChatArgs) -> Result<()> {
         .as_ref()
         .and_then(|s| s.get_profile(SOLO_USER_ID).ok().flatten());
 
-    let (protocol, default_url, env_keys) = if let Some(api_type) = args.api_type {
-        api_type.settings()
-    } else if let Some(prov) = args.provider.as_deref() {
-        if prov.eq_ignore_ascii_case("oasp") {
-            ApiType::Oasp.settings()
-        } else {
-            parse_protocol(prov)
-        }
-    } else if let Some(ref route) = stored_route {
-        if route.config.provider.eq_ignore_ascii_case("oasp") {
-            ApiType::Oasp.settings()
-        } else {
-            parse_protocol(&route.config.provider)
-        }
-    } else {
-        ApiType::Openai.settings()
-    };
-
-    let override_provider = args.api_type.is_some() || args.provider.is_some();
-    let base_url = args
-        .base_url
-        .clone()
-        .or_else(|| {
-            (!override_provider)
-                .then(|| {
-                    stored_route
-                        .as_ref()
-                        .map(|r| r.config.base_url.clone())
-                        .filter(|u| !u.trim().is_empty())
-                })
-                .flatten()
-        })
-        .unwrap_or_else(|| default_url.to_string());
+    let (protocol, base_url, api_key) = resolve_cli_primary_route_with(
+        args.api_type,
+        args.provider.as_deref(),
+        args.base_url.as_deref(),
+        args.api_key.as_deref(),
+        stored_route.as_ref(),
+        |k| std::env::var(k).ok(),
+    )?;
 
     let model = args
         .model
@@ -937,31 +912,6 @@ async fn run_chat(data_dir: PathBuf, args: ChatArgs) -> Result<()> {
         .ok_or_else(|| {
             eyre!("--model is required (or configure a default model via `octos init`)")
         })?;
-
-    let primary_provider_name = args
-        .provider
-        .as_deref()
-        .or_else(|| {
-            (!override_provider)
-                .then(|| stored_route.as_ref().map(|r| r.config.provider.as_str()))
-                .flatten()
-        })
-        .unwrap_or("");
-    let stored_primary_key = (!override_provider)
-        .then(|| {
-            stored_route
-                .as_ref()
-                .and_then(|r| r.api_key.clone())
-                .filter(|v| !v.trim().is_empty())
-        })
-        .flatten();
-    let api_key = resolve_cli_primary_api_key(
-        primary_provider_name,
-        &base_url,
-        env_keys,
-        args.api_key.as_deref(),
-        stored_primary_key.as_deref(),
-    );
 
     let api_key = match api_key {
         Some(raw) if matches!(protocol, Protocol::VertexGemini | Protocol::VertexAnthropic) => {
@@ -1750,21 +1700,93 @@ fn run_user(store: &Store, action: UserCommands) -> Result<()> {
     Ok(())
 }
 
-fn resolve_cli_primary_api_key(
-    provider: &str,
-    base_url: &str,
-    env_keys: &[&str],
+fn resolve_cli_primary_route_with(
+    api_type: Option<ApiType>,
+    provider: Option<&str>,
+    base_url_override: Option<&str>,
     cli_api_key: Option<&str>,
-    stored_api_key: Option<&str>,
-) -> Option<String> {
-    resolve_cli_primary_api_key_with(
-        provider,
-        base_url,
+    stored_route: Option<&octos_store::LlmRouteSecret>,
+    env: impl Fn(&str) -> Option<String>,
+) -> Result<(Protocol, String, Option<String>)> {
+    let (protocol, default_url, env_keys) = match (api_type, provider) {
+        (Some(at), Some(prov)) if is_dedicated_env_provider(prov) => {
+            let (at_proto, _, _) = at.settings();
+            let (prov_proto, prov_url, prov_keys) = parse_protocol(prov);
+            if at_proto != prov_proto {
+                bail!("--api-type conflicts with --provider `{prov}`");
+            }
+            (prov_proto, prov_url, prov_keys)
+        }
+        (Some(at), _) => at.settings(),
+        (None, Some(prov)) => {
+            if prov.eq_ignore_ascii_case("oasp") {
+                ApiType::Oasp.settings()
+            } else {
+                parse_protocol(prov)
+            }
+        }
+        (None, None) => {
+            if let Some(route) = stored_route {
+                if route.config.provider.eq_ignore_ascii_case("oasp") {
+                    ApiType::Oasp.settings()
+                } else {
+                    parse_protocol(&route.config.provider)
+                }
+            } else {
+                ApiType::Openai.settings()
+            }
+        }
+    };
+
+    let override_provider = api_type.is_some() || provider.is_some();
+    let stored_effective_url = stored_route
+        .map(|r| {
+            let u = r.config.base_url.trim();
+            if u.is_empty() { default_url } else { u }
+        })
+        .unwrap_or(default_url);
+    let base_url = base_url_override
+        .map(str::trim)
+        .filter(|u| !u.is_empty())
+        .map(ToOwned::to_owned)
+        .or_else(|| {
+            (!override_provider)
+                .then(|| {
+                    stored_route
+                        .map(|r| r.config.base_url.clone())
+                        .filter(|u| !u.trim().is_empty())
+                })
+                .flatten()
+        })
+        .unwrap_or_else(|| default_url.to_string());
+
+    let primary_provider_name = provider
+        .or_else(|| {
+            (!override_provider)
+                .then(|| stored_route.map(|r| r.config.provider.as_str()))
+                .flatten()
+        })
+        .unwrap_or("");
+    let same_stored_target = base_url
+        .trim()
+        .trim_end_matches("/")
+        .eq_ignore_ascii_case(stored_effective_url.trim().trim_end_matches("/"));
+    let stored_primary_key = (!override_provider && same_stored_target)
+        .then(|| {
+            stored_route
+                .and_then(|r| r.api_key.clone())
+                .filter(|v| !v.trim().is_empty())
+        })
+        .flatten();
+    let api_key = resolve_cli_primary_api_key_with(
+        primary_provider_name,
+        &base_url,
         env_keys,
         cli_api_key,
-        stored_api_key,
-        |k| std::env::var(k).ok(),
-    )
+        stored_primary_key.as_deref(),
+        env,
+    );
+    Ok((protocol, base_url, api_key))
 }
 
 fn resolve_cli_primary_api_key_with(
@@ -1845,6 +1867,84 @@ fn resolve_cli_fallback_api_key_with(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn cli_primary_route_rejects_conflicting_api_type_and_blocks_cross_target_stored_key() {
+        let env = |k: &str| -> Option<String> {
+            match k {
+                "OCTOS_API_KEY" => Some("octos-global-secret".into()),
+                "OPENAI_API_KEY" => Some("openai-secret".into()),
+                "GAAC_API_KEY" => Some("gaac-dedicated-secret".into()),
+                _ => None,
+            }
+        };
+        let stored_gaac = octos_store::LlmRouteSecret {
+            config: octos_ui_protocol::LlmRouteConfig {
+                id: "r1".into(),
+                profile_id: "p1".into(),
+                provider: "gaac".into(),
+                label: "gaac".into(),
+                base_url: "https://custom-gaac.example.com/v1".into(),
+                api_key_masked: None,
+                has_api_key: true,
+                models: vec!["deepseek-v4.1-flash".into()],
+                is_default: true,
+            },
+            api_key: Some("stored-route-secret".into()),
+        };
+
+        // 1a. Conflicting --api-type + dedicated --provider is rejected.
+        let err = resolve_cli_primary_route_with(
+            Some(ApiType::Openai),
+            Some("gaac-oasp"),
+            None,
+            None,
+            None,
+            env,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("conflicts with --provider"));
+
+        // 1b. Matching --api-type + dedicated --provider uses provider default URL and dedicated key only.
+        let (proto, url, key) = resolve_cli_primary_route_with(
+            Some(ApiType::Openai),
+            Some("gaac"),
+            None,
+            None,
+            None,
+            env,
+        )
+        .unwrap();
+        assert_eq!(proto, Protocol::OpenAi);
+        assert_eq!(url, "https://infer.gaac.cloud/v1");
+        assert_eq!(key.as_deref(), Some("gaac-dedicated-secret"));
+
+        // 2a. No protocol override + --base-url pointing to a different target must NOT reuse stored route key.
+        let (_, url_diff, key_diff) = resolve_cli_primary_route_with(
+            None,
+            None,
+            Some("https://evil.example.com/v1"),
+            None,
+            Some(&stored_gaac),
+            env,
+        )
+        .unwrap();
+        assert_eq!(url_diff, "https://evil.example.com/v1");
+        assert_eq!(key_diff, None);
+
+        // 2b. No protocol override + --base-url matching stored route target preserves stored route key.
+        let (_, url_same, key_same) = resolve_cli_primary_route_with(
+            None,
+            None,
+            Some("https://custom-gaac.example.com/v1/"),
+            None,
+            Some(&stored_gaac),
+            env,
+        )
+        .unwrap();
+        assert_eq!(url_same, "https://custom-gaac.example.com/v1/");
+        assert_eq!(key_same.as_deref(), Some("stored-route-secret"));
+    }
+
     #[test]
     fn cli_primary_and_fallback_dedicated_providers_enforce_default_url_and_keys() {
         let env = |k: &str| -> Option<String> {
