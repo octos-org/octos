@@ -46,7 +46,7 @@ pub fn validate_llm_base_url_static(
     let trimmed = raw_url.trim();
     if matches!(
         provider.trim().to_ascii_lowercase().as_str(),
-        "oasp" | "gaac-oasp"
+        "oasp" | "gaac-oasp" | "gaac_oasp"
     ) {
         if allow_private {
             if trimmed.is_empty() {

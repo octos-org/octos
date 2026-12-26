@@ -233,8 +233,11 @@ fn resolve_cli_provider(
             .or_else(|| stored_profile.and_then(|p| p.default_model))
             .or_else(|| route.config.models.first().cloned())
             .ok_or_else(|| eyre::eyre!("no model configured for profile `{profile}`"))?;
-        let api_key = super::resolve_cli_primary_api_key_with(
-            &route.config.provider, base_url, env_keys, None, route.api_key.as_deref(),
+        let api_key = memory_route_key(
+            &route.config.provider,
+            base_url,
+            env_keys,
+            route.api_key.as_deref(),
             |k| std::env::var(k).ok(),
         );
         let api_key = match api_key {
@@ -266,10 +269,44 @@ fn resolve_cli_provider(
         .ok_or_else(|| {
             eyre::eyre!("no LLM route configured; run `octos init` or pass --model with API key")
         })?;
-    let api_key = super::resolve_cli_primary_api_key_with(
-        &prov, &base_url, env_keys, None, None, |k| std::env::var(k).ok(),
-    );
+    let api_key =
+        super::resolve_cli_primary_api_key_with(&prov, &base_url, env_keys, None, None, |k| {
+            std::env::var(k).ok()
+        });
     Ok(Arc::new(HttpProvider::new(
         protocol, &base_url, api_key, model,
     )?))
+}
+
+fn memory_route_key(
+    provider: &str,
+    url: &str,
+    keys: &[&str],
+    saved: Option<&str>,
+    env: impl Fn(&str) -> Option<String>,
+) -> Option<String> {
+    saved
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_owned)
+        .or_else(|| super::resolve_cli_primary_api_key_with(provider, url, keys, None, None, env))
+}
+
+#[test]
+fn memory_route_prefers_saved_key_and_scopes_gaac_env() {
+    let env = |name: &str| Some(name.to_owned());
+    let custom = "https://example.org/v1";
+    let (_, url, keys) = parse_protocol("gaac");
+    assert_eq!(
+        memory_route_key("openai", custom, &["OPENAI_API_KEY"], Some("saved"), env).as_deref(),
+        Some("saved")
+    );
+    assert_eq!(
+        memory_route_key("gaac", url, keys, Some("saved"), env).as_deref(),
+        Some("saved")
+    );
+    assert_eq!(
+        memory_route_key("gaac", url, keys, None, env).as_deref(),
+        Some("GAAC_API_KEY")
+    );
+    assert!(memory_route_key("gaac", custom, keys, None, env).is_none());
 }

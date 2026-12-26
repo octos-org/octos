@@ -414,6 +414,11 @@ fn route(
         return None;
     }
     let name = provider.trim().to_ascii_lowercase();
+    let name = match name.as_str() {
+        "gaac_oasp" => "gaac-oasp".to_owned(),
+        "gaac_http" | "gaac-http" => "gaac".to_owned(),
+        _ => name,
+    };
     let wire = match api_type
         .as_deref()
         .map(|s| s.trim().to_ascii_lowercase())
