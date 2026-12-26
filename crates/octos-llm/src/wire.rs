@@ -1,6 +1,9 @@
 use std::{
     collections::{BTreeMap, HashMap},
-    sync::atomic::{AtomicU64, Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
 use serde_json::{Value, json};
@@ -115,7 +118,40 @@ fn anthropic_accepts_sampling(model: &str, official: bool, thinking_enabled: boo
     !official || !thinking_enabled
 }
 
+fn openai_effort(leaf: &str, effort: Effort, official: bool, responses: bool) -> &'static str {
+    match effort {
+        Effort::Off if official || responses => "none",
+        Effort::Off => "off",
+        Effort::Low => "low",
+        Effort::Medium => "medium",
+        Effort::High => "high",
+        // Older OpenAI reasoning models stop at high. GPT-5.2 introduced xhigh.
+        Effort::Max if official => {
+            let xhigh = leaf.starts_with("gpt-6")
+                || leaf.starts_with("gpt-5.1-codex-max")
+                || leaf
+                    .strip_prefix("gpt-5.")
+                    .and_then(|s| s.split('-').next()?.parse::<u32>().ok())
+                    .is_some_and(|minor| minor >= 2);
+            if xhigh { "xhigh" } else { "high" }
+        }
+        Effort::Max if responses || leaf.starts_with("qwen4") => "xhigh",
+        Effort::Max => "max",
+    }
+}
+
+#[cfg(test)]
 pub(crate) fn request(protocol: Protocol, model: &str, input: &Request, official: bool) -> Value {
+    request_on_route(protocol, Arc::from(model), input, official)
+}
+
+pub(crate) fn request_on_route(
+    protocol: Protocol,
+    route: Arc<str>,
+    input: &Request,
+    official: bool,
+) -> Value {
+    let model = &*route;
     let options = &input.options;
     let max = if options.max_output_tokens == 0 {
         8192
@@ -154,15 +190,7 @@ pub(crate) fn request(protocol: Protocol, model: &str, input: &Request, official
                 }
             }
             if let Some(effort) = options.effort {
-                body["reasoning_effort"] = json!(match effort {
-                    Effort::Off if official => "none",
-                    Effort::Off => "off",
-                    Effort::Low => "low",
-                    Effort::Medium => "medium",
-                    Effort::High => "high",
-                    Effort::Max if official || leaf.starts_with("qwen4") => "xhigh",
-                    Effort::Max => "max",
-                });
+                body["reasoning_effort"] = json!(openai_effort(&leaf, effort, official, false));
             }
             if has_tools {
                 body["tools"] =
@@ -173,11 +201,15 @@ pub(crate) fn request(protocol: Protocol, model: &str, input: &Request, official
             }
             body
         }
-        Protocol::OpenAiResponses => openai_responses_request(model, input, max, official),
+        Protocol::OpenAiResponses => openai_responses_request(&route, input, max, official),
         Protocol::Anthropic | Protocol::VertexAnthropic => {
             let mut messages: Vec<Value> = Vec::new();
             for m in &input.messages {
-                let content: Vec<_> = m.blocks.iter().filter_map(anthropic_block).collect();
+                let content: Vec<_> = m
+                    .blocks
+                    .iter()
+                    .filter_map(|b| anthropic_block(b, official))
+                    .collect();
                 if content.is_empty() {
                     continue;
                 }
@@ -225,12 +257,19 @@ pub(crate) fn request(protocol: Protocol, model: &str, input: &Request, official
                 && max >= 1536
             {
                 thinking_enabled = true;
-                let budget = match effort {
-                    Effort::Low => 1024,
-                    Effort::Medium => 2048,
-                    Effort::High => 4096,
-                    Effort::Max => 8192,
+                let (base, divisor) = match effort {
+                    Effort::Low => (1024, 16),
+                    Effort::Medium => (2048, 8),
+                    Effort::High => (4096, 4),
+                    Effort::Max => (8192, 2),
                     Effort::Off => unreachable!(),
+                };
+                // Keep Claude's fixed budgets. Compatible models scale with the output
+                // window up to 4K / 8K / 16K / 32K, reserving room for the answer.
+                let budget = if model_leaf(model).starts_with("claude-") {
+                    base
+                } else {
+                    (max / divisor).clamp(base, base * 4)
                 };
                 body["thinking"] =
                     json!({"type":"enabled","budget_tokens":budget.min(max - (max / 4).max(512))});
@@ -254,6 +293,7 @@ pub(crate) fn request(protocol: Protocol, model: &str, input: &Request, official
                     json!(input.tools.iter().map(|t| json!({
                     "name":t.name,"description":t.description,"input_schema":t.parameters
                 })).collect::<Vec<_>>());
+                body["tools"][input.tools.len() - 1]["cache_control"] = json!({"type":"ephemeral"});
             }
             if protocol == Protocol::VertexAnthropic
                 && let Some(obj) = body.as_object_mut()
@@ -514,7 +554,7 @@ fn openai_message(
                     }
                 }
             }
-            Block::RedactedReasoning { .. } => {}
+            Block::RedactedReasoning { .. } | Block::ResponsesReasoning { .. } => {}
         }
     }
     if text.is_empty() && calls.is_empty() && images.is_empty() {
@@ -597,7 +637,8 @@ fn push_or_merge_responses_user(items: &mut Vec<Value>, parts: Vec<Value>) {
     items.push(json!({"role": "user", "content": parts}));
 }
 
-fn openai_responses_request(model: &str, input: &Request, max: u32, official: bool) -> Value {
+fn openai_responses_request(route: &Arc<str>, input: &Request, max: u32, official: bool) -> Value {
+    let model = route.as_ref();
     let options = &input.options;
     let mut items = Vec::new();
     for message in &input.messages {
@@ -653,18 +694,18 @@ fn openai_responses_request(model: &str, input: &Request, max: u32, official: bo
             }
             Role::Assistant => {
                 let mut text_parts = Vec::new();
+                let flush_text = |items: &mut Vec<Value>, parts: &mut Vec<Value>| {
+                    if !parts.is_empty() {
+                        items.push(json!({"role":"assistant", "content":std::mem::take(parts)}));
+                    }
+                };
                 for block in &message.blocks {
                     match block {
                         Block::Text { text } if !text.is_empty() => {
                             text_parts.push(json!({"type": "output_text", "text": text}));
                         }
                         Block::ToolCall(call) => {
-                            if !text_parts.is_empty() {
-                                items.push(json!({
-                                    "role": "assistant",
-                                    "content": std::mem::take(&mut text_parts),
-                                }));
-                            }
+                            flush_text(&mut items, &mut text_parts);
                             items.push(json!({
                                 "type": "function_call",
                                 "id": responses_function_call_id(&call.id),
@@ -673,16 +714,38 @@ fn openai_responses_request(model: &str, input: &Request, max: u32, official: bo
                                 "arguments": call.arguments.to_string(),
                             }));
                         }
-                        Block::Reasoning { .. } | Block::RedactedReasoning { .. } => {}
+                        Block::ResponsesReasoning {
+                            route: Some(source),
+                            id,
+                            summary,
+                            content,
+                            encrypted_content,
+                        } if Arc::ptr_eq(source, route) => {
+                            flush_text(&mut items, &mut text_parts);
+                            let mut item = json!({
+                                "type": "reasoning",
+                                "summary": summary.iter().map(|s| json!({"type":"summary_text","text":s})).collect::<Vec<_>>()
+                            });
+                            if let Some(id) = id {
+                                item["id"] = json!(id);
+                            }
+                            if !content.is_empty() {
+                                item["content"] = json!(
+                                    content
+                                        .iter()
+                                        .map(|s| json!({"type":"reasoning_text","text":s}))
+                                        .collect::<Vec<_>>()
+                                );
+                            }
+                            if let Some(encrypted) = encrypted_content {
+                                item["encrypted_content"] = json!(encrypted);
+                            }
+                            items.push(item);
+                        }
                         _ => {}
                     }
                 }
-                if !text_parts.is_empty() {
-                    items.push(json!({
-                        "role": "assistant",
-                        "content": text_parts,
-                    }));
-                }
+                flush_text(&mut items, &mut text_parts);
             }
         }
     }
@@ -696,6 +759,9 @@ fn openai_responses_request(model: &str, input: &Request, max: u32, official: bo
     if !input.system.is_empty() {
         body["instructions"] = json!(input.system);
     }
+    if official {
+        body["include"] = json!(["reasoning.encrypted_content"]);
+    }
     if !official && !openai_fixed_temperature(model) {
         if let Some(temperature) = options.temperature {
             body["temperature"] = json!(temperature);
@@ -705,14 +771,7 @@ fn openai_responses_request(model: &str, input: &Request, max: u32, official: bo
         }
     }
     if let Some(effort) = options.effort {
-        let effort_str = match effort {
-            Effort::Off => "none",
-            Effort::Low => "low",
-            Effort::Medium => "medium",
-            Effort::High => "high",
-            Effort::Max if official => "high",
-            Effort::Max => "xhigh",
-        };
+        let effort_str = openai_effort(&model_leaf(model), effort, official, true);
         body["reasoning"] = json!({"effort": effort_str});
     }
     if !input.tools.is_empty() {
@@ -756,17 +815,20 @@ fn mark_last_anthropic_cache_breakpoint(messages: &mut [Value]) {
     }
 }
 
-fn anthropic_block(block: &Block) -> Option<Value> {
+fn anthropic_block(block: &Block, official: bool) -> Option<Value> {
     Some(match block {
         Block::Text { text } if !text.is_empty() => json!({"type":"text","text":text}),
         Block::Image { media_type, data } => json!({
             "type":"image","source":{"type":"base64","media_type":media_type,"data":data}
         }),
-        Block::Reasoning {
-            text,
-            signature: Some(signature),
-        } => {
-            json!({"type":"thinking","thinking":text,"signature":signature})
+        Block::Reasoning { text, signature } => {
+            let mut thinking = json!({"type":"thinking","thinking":text});
+            if let Some(sig) = signature.as_deref().filter(|s| !s.is_empty()) {
+                thinking["signature"] = json!(sig);
+            } else if official {
+                return None;
+            }
+            thinking
         }
         Block::RedactedReasoning { data } => json!({"type":"redacted_thinking","data":data}),
         Block::ToolCall(call) => {
@@ -779,7 +841,7 @@ fn anthropic_block(block: &Block) -> Option<Value> {
             ..
         } => json!({
             "type":"tool_result","tool_use_id":id,"is_error":is_error,
-            "content":content.iter().filter_map(anthropic_block).collect::<Vec<_>>()
+            "content":content.iter().filter_map(|b| anthropic_block(b, official)).collect::<Vec<_>>()
         }),
         _ => return None,
     })
@@ -893,9 +955,8 @@ pub(crate) struct Decoder {
     blocks: BTreeMap<usize, Block>,
     arguments: BTreeMap<usize, String>,
     item_ids: HashMap<String, usize>,
-    next_slot: usize,
+    route: Option<Arc<str>>,
     saw_refusal: bool,
-    saw_untracked_text_delta: bool,
     pub(crate) reason: Option<StopReason>,
     usage: Usage,
 }
@@ -975,6 +1036,13 @@ fn classify_stream_error(err: &Value) -> Error {
 }
 
 impl Decoder {
+    pub(crate) fn for_route(route: Arc<str>) -> Self {
+        Self {
+            route: Some(route),
+            ..Self::default()
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn push(&mut self, protocol: Protocol, value: &Value) -> Result<Vec<Event>, Error> {
         self.push_with_event(protocol, None, value)
@@ -1134,143 +1202,203 @@ impl Decoder {
         }
     }
 
-    fn alloc_slot(&mut self) -> usize {
-        let slot = self.next_slot;
-        self.next_slot += 1;
-        slot
+    fn responses_kind(block: &Block) -> &'static str {
+        match block {
+            Block::ToolCall(_) => "function_call",
+            Block::ResponsesReasoning { .. } => "reasoning",
+            Block::Text { .. } => "message",
+            _ => unreachable!("unsupported Responses output item"),
+        }
     }
 
-    fn last_tool_call_slot(&self) -> Option<usize> {
-        self.blocks
-            .iter()
-            .rev()
-            .find_map(|(&idx, b)| matches!(b, Block::ToolCall(_)).then_some(idx))
-    }
-
-    fn responses_text_slot(&mut self, item_id: &str, thought: bool) -> usize {
-        if !item_id.is_empty() {
-            if let Some(&slot) = self.item_ids.get(item_id) {
-                let matches_kind = match self.blocks.get(&slot) {
-                    Some(Block::Reasoning { .. }) => thought,
-                    Some(Block::Text { .. }) => !thought,
-                    None => true,
-                    Some(_) => false,
-                };
-                if matches_kind {
-                    return slot;
-                }
-            }
-            let slot = self.alloc_slot();
-            self.item_ids.insert(item_id.to_owned(), slot);
+    // Responses interleaves deltas for multiple items. Keep their output positions
+    // even when one item has no deltas (e.g. an encrypted reasoning item).
+    fn responses_slot(
+        &mut self,
+        kind: &str,
+        id: &str,
+        call_id: &str,
+        index: Option<usize>,
+        added: bool,
+    ) -> usize {
+        let compatible = |slot: &usize| {
+            self.blocks
+                .get(slot)
+                .is_none_or(|b| Self::responses_kind(b) == kind)
+        };
+        let existing = self.item_ids.get(id).copied().filter(compatible);
+        if call_id.is_empty()
+            && let Some(slot) = existing
+        {
             return slot;
         }
-        if let Some((&idx, block)) = self.blocks.last_key_value() {
-            let matches_kind = matches!(
-                (block, thought),
-                (Block::Reasoning { .. }, true) | (Block::Text { .. }, false)
-            );
-            if matches_kind {
-                return idx;
+        let slot = existing
+            .or_else(|| self.item_ids.get(call_id).copied().filter(compatible))
+            .or_else(|| index.filter(compatible))
+            .or_else(|| {
+                if added || !id.is_empty() || !call_id.is_empty() {
+                    return None;
+                }
+                self.blocks
+                    .iter()
+                    .rev()
+                    .find_map(|(&i, b)| (Self::responses_kind(b) == kind).then_some(i))
+            })
+            .unwrap_or_else(|| {
+                self.blocks
+                    .last_key_value()
+                    .map_or(0, |(i, _)| i.saturating_add(1))
+            });
+        for key in [id, call_id] {
+            if !key.is_empty() {
+                self.item_ids.insert(key.into(), slot);
             }
         }
-        self.alloc_slot()
-    }
-
-    fn responses_tool_slot(&mut self, item_id: &str, call_id: &str) -> usize {
-        let existing = (!item_id.is_empty())
-            .then(|| self.item_ids.get(item_id).copied())
-            .flatten()
-            .or_else(|| {
-                (!call_id.is_empty())
-                    .then(|| self.item_ids.get(call_id).copied())
-                    .flatten()
-            });
-        let slot = existing.unwrap_or_else(|| {
-            let slot = self.alloc_slot();
-            self.blocks.insert(
-                slot,
-                Block::ToolCall(ToolCall {
-                    id: String::new(),
-                    name: String::new(),
-                    arguments: json!({}),
-                    signature: None,
-                    invalid_arguments: false,
-                }),
-            );
-            slot
+        let block = self.blocks.entry(slot).or_insert_with(|| match kind {
+            "function_call" => Block::ToolCall(ToolCall {
+                id: String::new(),
+                name: String::new(),
+                arguments: json!({}),
+                signature: None,
+                invalid_arguments: false,
+            }),
+            "reasoning" => Block::ResponsesReasoning {
+                route: self.route.clone(),
+                id: None,
+                summary: Vec::new(),
+                content: Vec::new(),
+                encrypted_content: None,
+            },
+            _ => Block::Text {
+                text: String::new(),
+            },
         });
-        if !item_id.is_empty() {
-            self.item_ids.insert(item_id.to_owned(), slot);
-        }
-        if !call_id.is_empty() {
-            self.item_ids.insert(call_id.to_owned(), slot);
+        // Some gateways supply the IDs only after output_item.added.
+        match block {
+            Block::ToolCall(call) if !call_id.is_empty() => call.id = call_id.into(),
+            Block::ResponsesReasoning { id: item_id, .. } if !id.is_empty() => {
+                *item_id = Some(id.into());
+            }
+            _ => {}
         }
         slot
     }
 
-    fn responses_upsert_function_call(&mut self, item: &Value) {
+    fn responses_item(
+        &mut self,
+        item: &Value,
+        index: Option<usize>,
+        added: bool,
+        events: &mut Vec<Event>,
+    ) -> Option<usize> {
+        let kind = text(item, "type");
+        if !matches!(kind, "function_call" | "message" | "reasoning") {
+            return None;
+        }
         let item_id = text(item, "id");
         let call_id = text(item, "call_id");
-        let slot = self.responses_tool_slot(item_id, call_id);
-        if let Some(Block::ToolCall(call)) = self.blocks.get_mut(&slot) {
-            let effective_id = if !call_id.is_empty() {
-                call_id
-            } else {
-                item_id
-            };
-            if !effective_id.is_empty() && (call.id.is_empty() || !call_id.is_empty()) {
-                call.id = effective_id.to_owned();
-            }
-            let name = text(item, "name");
-            if !name.is_empty() && call.name.is_empty() {
-                call.name = name.to_owned();
-            }
-            if text(item, "status") == "incomplete" {
-                call.invalid_arguments = true;
-            }
-        }
-        let args = text(item, "arguments");
-        if !args.is_empty() && self.arguments.get(&slot).is_none_or(String::is_empty) {
-            self.arguments.insert(slot, args.to_owned());
-        }
-    }
-
-    fn responses_item_done(&mut self, item: &Value, from_completed: bool, events: &mut Vec<Event>) {
-        match text(item, "type") {
-            "function_call" => {
-                if from_completed
-                    && text(item, "id").is_empty()
-                    && text(item, "call_id").is_empty()
-                    && self.last_tool_call_slot().is_some()
-                {
-                    return;
+        let slot = self.responses_slot(kind, item_id, call_id, index, added);
+        match self.blocks.get_mut(&slot) {
+            Some(Block::ToolCall(call)) if kind == "function_call" => {
+                let name = text(item, "name");
+                if !name.is_empty() {
+                    call.name = name.to_owned();
                 }
-                self.responses_upsert_function_call(item);
+                if text(item, "status") == "incomplete" {
+                    call.invalid_arguments = true;
+                }
+                // A final item can complete a partial arguments delta.
+                let args = text(item, "arguments");
+                if !args.is_empty() {
+                    self.arguments.insert(slot, args.to_owned());
+                }
             }
-            "message" => {
-                let item_id = text(item, "id");
-                let already_streamed = self.saw_untracked_text_delta
-                    || (!item_id.is_empty() && self.item_ids.contains_key(item_id));
-                if let Some(parts) = item["content"].as_array() {
-                    for part in parts {
-                        match text(part, "type") {
-                            "refusal" => self.saw_refusal = true,
-                            "output_text" if !already_streamed => {
-                                let t = text(part, "text");
-                                if !t.is_empty() {
-                                    if item_id.is_empty() {
-                                        self.saw_untracked_text_delta = true;
-                                    }
-                                    let slot = self.responses_text_slot(item_id, false);
-                                    self.delta(slot, t, false, events);
-                                }
-                            }
-                            _ => {}
+            Some(Block::ResponsesReasoning {
+                summary,
+                content,
+                encrypted_content,
+                ..
+            }) if kind == "reasoning" => {
+                if let Some(ciphertext) =
+                    item["encrypted_content"].as_str().filter(|s| !s.is_empty())
+                {
+                    *encrypted_content = Some(ciphertext.to_owned());
+                }
+                for (name, parts) in [("summary", summary), ("content", content)] {
+                    if let Some(values) = item[name].as_array() {
+                        let final_parts: Vec<_> = values
+                            .iter()
+                            .filter_map(|part| part["text"].as_str().map(str::to_owned))
+                            .collect();
+                        if final_parts.iter().any(|p| !p.is_empty()) {
+                            *parts = final_parts;
                         }
                     }
                 }
             }
-            _ => {}
+            Some(Block::Text { text: buffer }) if kind == "message" => {
+                if let Some(parts) = item["content"].as_array() {
+                    let mut full = String::new();
+                    for part in parts {
+                        match text(part, "type") {
+                            "refusal" => self.saw_refusal = true,
+                            "output_text" => full.push_str(text(part, "text")),
+                            _ => {}
+                        }
+                    }
+                    if !full.is_empty() {
+                        if let Some(rest) =
+                            full.strip_prefix(buffer.as_str()).filter(|s| !s.is_empty())
+                        {
+                            events.push(Event::TextDelta(rest.into()));
+                        }
+                        *buffer = full;
+                    }
+                }
+            }
+            _ => return None,
+        }
+        Some(slot)
+    }
+
+    // A gateway can omit output_index on deltas and send an earlier item only
+    // in the terminal array. Reorder by that array when it covers the stream.
+    // Partial terminal arrays must not erase items already delivered by SSE.
+    fn responses_output(&mut self, output: &[Value], events: &mut Vec<Event>) {
+        let mut unnamed: BTreeMap<_, _> = self
+            .blocks
+            .iter()
+            .map(|(&i, b)| (i, Self::responses_kind(b)))
+            .collect();
+        for slot in self.item_ids.values() {
+            unnamed.remove(slot);
+        }
+        let mut order = HashMap::new();
+        for (index, item) in output.iter().enumerate() {
+            let kind = text(item, "type");
+            let anonymous = text(item, "id").is_empty() && text(item, "call_id").is_empty();
+            let position = if anonymous || unnamed.get(&index) == Some(&kind) {
+                Some(index)
+            } else {
+                unnamed.iter().find_map(|(&i, &k)| (k == kind).then_some(i))
+            };
+            if let Some(slot) = self.responses_item(item, position, false, events) {
+                unnamed.remove(&slot);
+                order.insert(slot, index);
+            }
+        }
+        if order.len() == self.blocks.len() && order.iter().any(|(i, j)| i != j) {
+            for slot in self.item_ids.values_mut() {
+                *slot = order[slot];
+            }
+            self.blocks = std::mem::take(&mut self.blocks)
+                .into_iter()
+                .map(|(slot, b)| (order[&slot], b))
+                .collect();
+            self.arguments = std::mem::take(&mut self.arguments)
+                .into_iter()
+                .map(|(slot, a)| (order[&slot], a))
+                .collect();
         }
     }
 
@@ -1286,78 +1414,88 @@ impl Decoder {
             .filter(|t| !t.is_empty())
             .or(sse_event)
             .unwrap_or_default();
+        let index = v["output_index"]
+            .as_u64()
+            .and_then(|i| usize::try_from(i).ok());
+        let item_id = text(v, "item_id");
         match event_type {
             "response.output_text.delta" => {
-                let delta_text = text(v, "delta");
-                if !delta_text.is_empty() {
-                    let item_id = text(v, "item_id");
-                    if item_id.is_empty() {
-                        self.saw_untracked_text_delta = true;
-                    }
-                    let slot = self.responses_text_slot(item_id, false);
-                    self.delta(slot, delta_text, false, events);
+                let delta = text(v, "delta");
+                if !delta.is_empty() {
+                    let slot = self.responses_slot("message", item_id, "", index, false);
+                    self.delta(slot, delta, false, events);
                 }
             }
             "response.reasoning.delta"
             | "response.reasoning_text.delta"
-            | "response.reasoning_summary_text.delta" => {
-                let delta_text = v["delta"]
-                    .as_str()
-                    .or_else(|| v["delta"]["text"].as_str())
-                    .unwrap_or_default();
-                if !delta_text.is_empty() {
-                    let item_id = text(v, "item_id");
-                    let slot = self.responses_text_slot(item_id, true);
-                    self.delta(slot, delta_text, true, events);
+            | "response.reasoning_summary_text.delta"
+            | "response.reasoning_text.done"
+            | "response.reasoning_summary_text.done" => {
+                let slot = self.responses_slot("reasoning", item_id, "", index, false);
+                if let Some(Block::ResponsesReasoning {
+                    summary, content, ..
+                }) = self.blocks.get_mut(&slot)
+                {
+                    let (parts, key) = if event_type.contains("summary") {
+                        (summary, "summary_index")
+                    } else {
+                        (content, "content_index")
+                    };
+                    let part = number(v, key) as usize;
+                    if part >= parts.len() {
+                        parts.push(String::new());
+                    }
+                    let last = parts.len() - 1;
+                    let buf = &mut parts[part.min(last)];
+                    if event_type.ends_with(".done") {
+                        if let Some(t) = v["text"].as_str() {
+                            *buf = t.to_owned();
+                        }
+                    } else {
+                        let t = v["delta"]
+                            .as_str()
+                            .unwrap_or_else(|| text(&v["delta"], "text"));
+                        if !t.is_empty() {
+                            buf.push_str(t);
+                            events.push(Event::ReasoningDelta(t.into()));
+                        }
+                    }
                 }
             }
             "response.refusal.delta" | "response.refusal.done" => {
                 self.saw_refusal = true;
             }
-            "response.output_item.added" => {
-                let item = &v["item"];
-                if text(item, "type") == "function_call" {
-                    self.responses_upsert_function_call(item);
-                }
+            "response.output_item.added" | "response.output_item.done" => {
+                let added = event_type.ends_with(".added");
+                // Unindexed deltas may get their first identifier in output_item.done.
+                let index = index.or_else(|| {
+                    let (&last, block) = self.blocks.last_key_value()?;
+                    (!added
+                        && Self::responses_kind(block) == text(&v["item"], "type")
+                        && !self.item_ids.values().any(|&i| i == last))
+                    .then_some(last)
+                });
+                self.responses_item(&v["item"], index, added, events);
             }
-            "response.function_call_arguments.delta" => {
-                let item_id = text(v, "item_id");
-                let slot = (!item_id.is_empty())
-                    .then(|| self.item_ids.get(item_id).copied())
-                    .flatten()
-                    .or_else(|| self.last_tool_call_slot())
-                    .unwrap_or_else(|| self.responses_tool_slot(item_id, ""));
-                let delta_text = text(v, "delta");
-                if !delta_text.is_empty() {
-                    self.arguments.entry(slot).or_default().push_str(delta_text);
-                }
-            }
-            "response.function_call_arguments.done" => {
-                let item_id = text(v, "item_id");
-                let name = text(v, "name");
-                let args = text(v, "arguments");
-                let slot = (!item_id.is_empty())
-                    .then(|| self.item_ids.get(item_id).copied())
-                    .flatten()
-                    .or_else(|| self.last_tool_call_slot())
-                    .or_else(|| {
-                        (!name.is_empty() || !args.is_empty())
-                            .then(|| self.responses_tool_slot(item_id, ""))
-                    });
-                if let Some(slot) = slot {
+            "response.function_call_arguments.delta" | "response.function_call_arguments.done" => {
+                let slot =
+                    self.responses_slot("function_call", item_id, text(v, "call_id"), index, false);
+                if event_type.ends_with(".delta") {
+                    self.arguments
+                        .entry(slot)
+                        .or_default()
+                        .push_str(text(v, "delta"));
+                } else {
                     if let Some(Block::ToolCall(call)) = self.blocks.get_mut(&slot)
-                        && !name.is_empty()
-                        && call.name.is_empty()
+                        && let Some(name) = v["name"].as_str().filter(|s| !s.is_empty())
                     {
                         call.name = name.to_owned();
                     }
-                    if !args.is_empty() && self.arguments.get(&slot).is_none_or(String::is_empty) {
+                    let args = text(v, "arguments");
+                    if !args.is_empty() {
                         self.arguments.insert(slot, args.to_owned());
                     }
                 }
-            }
-            "response.output_item.done" => {
-                self.responses_item_done(&v["item"], false, events);
             }
             "response.completed" | "response.incomplete" => {
                 let response = &v["response"];
@@ -1368,9 +1506,7 @@ impl Decoder {
                     return Err(classify_stream_error(err));
                 }
                 if let Some(output) = response["output"].as_array() {
-                    for item in output {
-                        self.responses_item_done(item, true, events);
-                    }
+                    self.responses_output(output, events);
                 }
                 if let Some(usage) = response.get("usage").filter(|u| u.is_object()) {
                     let cached = usage["input_tokens_details"]["cached_tokens"]
@@ -1438,7 +1574,7 @@ impl Decoder {
                             index,
                             Block::Reasoning {
                                 text: String::new(),
-                                signature: None,
+                                signature: b["signature"].as_str().map(str::to_owned),
                             },
                         );
                         self.delta(index, text(b, "thinking"), true, events);
@@ -1652,6 +1788,275 @@ fn stop_reason(stop: &str) -> StopReason {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn replay(blocks: Vec<Block>) -> Request {
+        Request {
+            system: String::new(),
+            messages: vec![Message {
+                role: Role::Assistant,
+                blocks,
+            }],
+            tools: vec![],
+            options: crate::Options::default(),
+            context_id: None,
+        }
+    }
+
+    fn decoded_blocks(decoder: Decoder) -> Vec<Block> {
+        let Some(Event::Done { blocks, .. }) = decoder.finish().unwrap().pop() else {
+            panic!("expected a terminal event");
+        };
+        blocks
+    }
+
+    #[test]
+    fn responses_replays_gateway_items_in_output_order_with_final_arguments() {
+        let route: Arc<str> = Arc::from("deepseek-v4.1-flash");
+        let mut decoder = Decoder::for_route(route.clone());
+        let first = json!({"type":"reasoning", "id":"rs_1", "summary":[],
+            "content":[{"type":"reasoning_text","text":"inspect"}]});
+        let last = json!({"type":"reasoning", "id":"rs_2",
+            "summary":[{"type":"summary_text","text":"verified"}],
+            "content":[{"type":"reasoning_text","text":"one"},{"type":"reasoning_text","text":"two"}]});
+        let call = json!({"type":"function_call","id":"fc_call_1","call_id":"call_1",
+            "name":"read_file","arguments":r#"{"path":"a.rs"}"#});
+        for frame in [
+            json!({"type":"response.output_item.added","output_index":1,
+                "item":{"type":"function_call","id":"fc_call_1","call_id":"call_1",
+                    "name":"read_file","arguments":""}}),
+            json!({"type":"response.function_call_arguments.delta","item_id":"fc_call_1","delta":"{\"path\":"}),
+            json!({"type":"response.reasoning_text.delta","output_index":0,"item_id":"rs_1","delta":"in"}),
+            json!({"type":"response.reasoning_text.delta","output_index":0,"item_id":"rs_1","delta":"spect"}),
+            json!({"type":"response.output_item.done","output_index":0,"item":first}),
+            json!({"type":"response.output_item.done","output_index":2,"item":last}),
+            json!({"type":"response.completed","response":{"output":[first,call,last]}}),
+        ] {
+            decoder.push(Protocol::OpenAiResponses, &frame).unwrap();
+        }
+        let blocks = decoded_blocks(decoder);
+        assert!(
+            matches!(&blocks[1], Block::ToolCall(c) if !c.invalid_arguments && c.arguments["path"] == "a.rs")
+        );
+        let req = replay(blocks);
+        let body = request_on_route(Protocol::OpenAiResponses, route, &req, false);
+        assert_eq!(body["input"], json!([first, call, last]));
+        assert!(body.get("include").is_none());
+    }
+
+    #[test]
+    fn responses_terminal_reasoning_before_a_streamed_call_without_output_index() {
+        let route: Arc<str> = Arc::from("gateway");
+        let mut decoder = Decoder::for_route(route.clone());
+        let reasoning =
+            json!({"type":"reasoning","id":"rs","summary":[],"encrypted_content":"opaque"});
+        let call = json!({"type":"function_call","name":"test","id":"fc_one","call_id":"one","arguments":"{\"n\":1}"});
+        for frame in [
+            json!({"type":"response.output_item.done","item":call}),
+            json!({"type":"response.completed","response":{"output":[reasoning,call]}}),
+        ] {
+            decoder.push(Protocol::OpenAiResponses, &frame).unwrap();
+        }
+        let req = replay(decoded_blocks(decoder));
+        let body = request_on_route(Protocol::OpenAiResponses, route, &req, false);
+        assert_eq!(body["input"], json!([reasoning, call]));
+    }
+
+    #[test]
+    fn responses_terminal_ids_reconcile_anonymous_text_without_repeating_it() {
+        let message =
+            json!({"type":"message","id":"msg","content":[{"type":"output_text","text":"answer"}]});
+        for has_item_done in [false, true] {
+            let mut decoder = Decoder::default();
+            let streamed = decoder
+                .push(
+                    Protocol::OpenAiResponses,
+                    &json!({
+                        "type":"response.output_text.delta","delta":"answer"
+                    }),
+                )
+                .unwrap();
+            assert!(matches!(streamed.as_slice(), [Event::TextDelta(t)] if t == "answer"));
+            if has_item_done {
+                let done = decoder
+                    .push(
+                        Protocol::OpenAiResponses,
+                        &json!({
+                            "type":"response.output_item.done","item":message
+                        }),
+                    )
+                    .unwrap();
+                assert!(done.is_empty());
+            }
+            let terminal = decoder.push(Protocol::OpenAiResponses, &json!({
+                "type":"response.completed","response":{"output":[
+                    {"type":"reasoning","id":"rs","summary":[],"encrypted_content":"opaque"}, message
+                ]}
+            })).unwrap();
+            assert!(terminal.is_empty());
+            assert!(matches!(decoded_blocks(decoder).as_slice(), [
+                Block::ResponsesReasoning { id: Some(id), .. }, Block::Text { text }
+            ] if id == "rs" && text == "answer"));
+        }
+    }
+
+    #[test]
+    fn responses_replays_encrypted_item_only_on_original_route_and_never_after_restore() {
+        let route: Arc<str> = Arc::from("gpt-5.2");
+        let item = json!({"type":"reasoning","id":"rs_private","encrypted_content":"ciphertext",
+            "summary":[{"type":"summary_text","text":"only on this route"}]});
+        let mut decoder = Decoder::for_route(route.clone());
+        decoder
+            .push(
+                Protocol::OpenAiResponses,
+                &json!({
+                    "type":"response.completed","response":{"output":[item,
+                        {"type":"message","content":[{"type":"output_text","text":"ok"}]}]}
+                }),
+            )
+            .unwrap();
+        let mut req = replay(decoded_blocks(decoder));
+        let same = request_on_route(Protocol::OpenAiResponses, route.clone(), &req, true);
+        assert_eq!(same["include"], json!(["reasoning.encrypted_content"]));
+        assert_eq!(same["input"][0], item);
+        for protocol in [
+            Protocol::OpenAiResponses,
+            Protocol::OpenAi,
+            Protocol::Anthropic,
+            Protocol::Gemini,
+        ] {
+            // A different backend can serve exactly the same model.
+            let other = request_on_route(protocol, Arc::from(&*route), &req, false).to_string();
+            assert!(other.contains("ok"));
+            for secret in ["rs_private", "ciphertext", "only on this route"] {
+                assert!(!other.contains(secret), "{protocol:?}");
+            }
+        }
+        let saved = serde_json::to_value(&req.messages).unwrap();
+        assert!(saved[0]["blocks"][0].get("route").is_none());
+        req.messages = serde_json::from_value(saved).unwrap();
+        let restored = request_on_route(Protocol::OpenAiResponses, route, &req, true);
+        assert_eq!(restored["input"], json!([same["input"][1]]));
+    }
+
+    #[test]
+    fn responses_delta_only_reasoning_and_arguments_done_stay_separate() {
+        let route: Arc<str> = Arc::from("gateway");
+        let mut decoder = Decoder::for_route(route.clone());
+        for frame in [
+            json!({"type":"response.output_item.added","output_index":0,"item":{"type":"reasoning"}}),
+            json!({"type":"response.reasoning_summary_text.delta","output_index":0,"item_id":"rs","delta":"brief"}),
+            json!({"type":"response.reasoning_text.delta","item_id":"rs","delta":"first"}),
+            json!({"type":"response.reasoning_text.delta","item_id":"rs","content_index":1,"delta":"second"}),
+            json!({"type":"response.output_text.delta","item_id":"keepalive","delta":""}),
+            json!({"type":"response.function_call_arguments.delta","item_id":"fc","delta":"{\"a\""}),
+            json!({"type":"response.function_call_arguments.done","item_id":"fc","call_id":"tool_1","name":"test","arguments":"{\"a\":1}"}),
+            json!({"type":"response.completed","response":{"status":"completed"}}),
+        ] {
+            decoder.push(Protocol::OpenAiResponses, &frame).unwrap();
+        }
+        let blocks = decoded_blocks(decoder);
+        assert!(matches!(
+            blocks.as_slice(),
+            [Block::ResponsesReasoning { .. }, Block::ToolCall(_)]
+        ));
+        let req = replay(blocks);
+        let body = request_on_route(Protocol::OpenAiResponses, route, &req, false);
+        assert_eq!(
+            body["input"][0],
+            json!({"type":"reasoning","id":"rs",
+            "summary":[{"type":"summary_text","text":"brief"}],
+            "content":[{"type":"reasoning_text","text":"first"},{"type":"reasoning_text","text":"second"}]})
+        );
+        assert_eq!(body["input"][1]["arguments"], r#"{"a":1}"#);
+        assert_eq!(body["input"][1]["call_id"], "tool_1");
+    }
+
+    #[test]
+    fn anthropic_start_signature_and_unsigned_compatible_thinking() {
+        let mut decoder = Decoder::default();
+        for frame in [
+            json!({"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"a","signature":"abc"}}),
+            json!({"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"def"}}),
+            json!({"type":"content_block_start","index":1,"content_block":{"type":"thinking","thinking":"b","signature":""}}),
+            json!({"type":"content_block_start","index":2,"content_block":{"type":"thinking","thinking":"c"}}),
+            json!({"type":"message_delta","delta":{"stop_reason":"end_turn"}}),
+        ] {
+            decoder.push(Protocol::Anthropic, &frame).unwrap();
+        }
+        let req = replay(decoded_blocks(decoder));
+        let signed = json!({"type":"thinking","thinking":"a","signature":"abcdef"});
+        let official = request(Protocol::Anthropic, "claude", &req, true);
+        assert_eq!(official["messages"][0]["content"], json!([signed]));
+        for model in ["deepseek-v4.1-flash", "qwen4-35b"] {
+            let gateway = request(Protocol::Anthropic, model, &req, false);
+            assert_eq!(
+                gateway["messages"][0]["content"],
+                json!([signed,
+                {"type":"thinking","thinking":"b"}, {"type":"thinking","thinking":"c"}])
+            );
+        }
+    }
+
+    #[test]
+    fn anthropic_scales_compatible_thinking_and_caches_last_tool() {
+        let mut req = replay(vec![]);
+        req.tools = ["read", "write"]
+            .map(|name| crate::ToolSpec {
+                name: name.into(),
+                description: String::new(),
+                parameters: json!({"type":"object"}),
+            })
+            .into();
+        for (effort, budget) in [
+            (Effort::Low, 4096),
+            (Effort::Medium, 8192),
+            (Effort::High, 16384),
+            (Effort::Max, 32768),
+        ] {
+            req.options.effort = Some(effort);
+            req.options.max_output_tokens = 131072;
+            let body = request(Protocol::Anthropic, "deepseek-v4.1-flash", &req, false);
+            assert_eq!(body["thinking"]["budget_tokens"], budget);
+            assert!(body["tools"][0].get("cache_control").is_none());
+            assert_eq!(
+                body["tools"][1]["cache_control"],
+                json!({"type":"ephemeral"})
+            );
+        }
+        let claude = request(Protocol::Anthropic, "claude-sonnet-4-5", &req, false);
+        assert_eq!(claude["thinking"]["budget_tokens"], 8192);
+        req.options.max_output_tokens = 1536;
+        assert_eq!(
+            request(Protocol::Anthropic, "compatible", &req, false)["thinking"]["budget_tokens"],
+            1024
+        );
+        req.options.max_output_tokens = 1535;
+        assert_eq!(
+            request(Protocol::Anthropic, "compatible", &req, false)["thinking"]["type"],
+            "disabled"
+        );
+    }
+
+    #[test]
+    fn max_effort_matches_chat_and_responses_model_capabilities() {
+        let mut req = replay(vec![]);
+        req.options.effort = Some(serde_json::from_str(r#""xhigh""#).unwrap());
+        for (model, official, chat, responses) in [
+            ("gpt-5", true, "high", "high"),
+            ("gpt-5.2", true, "xhigh", "xhigh"),
+            ("deepseek-v4.1-flash", false, "max", "xhigh"),
+            ("Qwen4-35B", false, "xhigh", "xhigh"),
+        ] {
+            assert_eq!(
+                request(Protocol::OpenAi, model, &req, official)["reasoning_effort"],
+                chat
+            );
+            assert_eq!(
+                request(Protocol::OpenAiResponses, model, &req, official)["reasoning"]["effort"],
+                responses
+            );
+        }
+    }
 
     #[test]
     fn compatible_requests_keep_sampling_and_effort() {
@@ -1958,7 +2363,7 @@ mod tests {
             system: "sys".into(),
             messages: vec![
                 Message::text(Role::User, "first"),
-                // Unsigned reasoning-only assistant message gets dropped on Anthropic
+                // Unsigned reasoning-only assistant message gets dropped on official Anthropic
                 Message {
                     role: Role::Assistant,
                     blocks: vec![Block::Reasoning {
@@ -1995,7 +2400,12 @@ mod tests {
             assert!(body.get("temperature").is_none(), "{model}");
             assert!(body.get("top_p").is_none(), "{model}");
             assert!(body.get("top_k").is_none(), "{model}");
+            assert_eq!(
+                body["messages"][1]["content"][0],
+                json!({"type":"thinking","thinking":"unsigned"})
+            );
             // Adjacent user messages after dropping unsigned reasoning must be merged.
+            let body = request(Protocol::Anthropic, model, &req, true);
             assert_eq!(body["messages"].as_array().unwrap().len(), 1);
             assert_eq!(body["messages"][0]["content"].as_array().unwrap().len(), 2);
         }
@@ -2558,7 +2968,8 @@ mod tests {
         };
         assert_eq!(blocks.len(), 5);
         assert!(
-            matches!(&blocks[0], Block::Reasoning { text, .. } if text == "Plan: inspect files.")
+            matches!(&blocks[0], Block::ResponsesReasoning { summary, content, .. }
+                if summary == &["Plan: "] && content == &["inspect files."])
         );
         assert!(matches!(&blocks[1], Block::Text { text } if text == "Checking both files."));
 

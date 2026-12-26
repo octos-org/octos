@@ -689,14 +689,14 @@ impl Tools for AskUser<'_> {
     }
 }
 
-/// Parse a reasoning effort level string (`off`/`none`/`low`/`medium`/`med`/`high`/`max`).
+/// Parse a reasoning effort level string (`off`/`none`/`low`/`medium`/`med`/`high`/`max`/`xhigh`).
 pub fn parse_effort(raw: Option<&str>) -> Option<Effort> {
     match raw?.trim().to_ascii_lowercase().as_str() {
         "off" | "none" => Some(Effort::Off),
         "low" => Some(Effort::Low),
         "medium" | "med" => Some(Effort::Medium),
         "high" => Some(Effort::High),
-        "max" => Some(Effort::Max),
+        "max" | "xhigh" => Some(Effort::Max),
         _ => None,
     }
 }
@@ -1181,6 +1181,14 @@ fn repeated(
 mod tests {
     use super::*;
     use octos_llm::{Block, Event, Request};
+
+    #[test]
+    fn parse_effort_accepts_xhigh_as_max() {
+        for name in ["xhigh", " XHigh ", "max"] {
+            assert_eq!(parse_effort(Some(name)), Some(Effort::Max));
+        }
+        assert_eq!(parse_effort(Some("unknown")), None);
+    }
 
     #[test]
     fn repeated_tool_arguments_receive_feedback_then_stop() {

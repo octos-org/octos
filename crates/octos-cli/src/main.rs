@@ -156,7 +156,7 @@ struct ChatArgs {
     /// Override model name.
     #[arg(short, long)]
     model: Option<String>,
-    /// Reasoning effort (off | low | medium | high | max).
+    /// Reasoning effort (off | low | medium | high | max, alias xhigh).
     #[arg(long)]
     effort: Option<String>,
     /// Bypass approval prompts and workspace command sandbox.

@@ -122,6 +122,21 @@ fn cost(blocks: &[Block]) -> usize {
         .iter()
         .map(|b| match b {
             Block::Text { text } | Block::Reasoning { text, .. } => estimate_text(text),
+            Block::ResponsesReasoning {
+                summary,
+                content,
+                encrypted_content,
+                ..
+            } => {
+                summary
+                    .iter()
+                    .chain(content)
+                    .map(|s| estimate_text(s))
+                    .sum::<usize>()
+                    + encrypted_content
+                        .as_ref()
+                        .map_or(0, |s| s.len().div_ceil(8))
+            }
             Block::Image { .. } => 1100,
             Block::RedactedReasoning { data } => data.len().div_ceil(8),
             Block::ToolCall(call) => 20 + estimate_text(&call.arguments.to_string()),
@@ -275,7 +290,9 @@ pub(crate) fn drop_reasoning(messages: &mut [Message]) -> bool {
     let reasoning = |block: &Block| {
         matches!(
             block,
-            Block::Reasoning { .. } | Block::RedactedReasoning { .. }
+            Block::Reasoning { .. }
+                | Block::RedactedReasoning { .. }
+                | Block::ResponsesReasoning { .. }
         )
     };
     let mut dropped = false;
