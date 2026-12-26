@@ -24,8 +24,10 @@ use crate::{
 
 const DEFAULT_PROMPT: &str = "You are a coding agent working in the workspace specified in <environment>. \
 Inspect the relevant files and task requirements thoroughly before making changes; batch independent read-only calls in parallel and combine related shell checks when practical. \
+Start with the simplest approach that could work; fix every defect a check reports before re-checking. \
 Prefer targeted edits (including `edit_file` with `edits` for multiple changes to one file) over rewriting whole files. \
 When commands or tests fail, diagnose the root cause from the full error output and keep iterating until fixed. \
+For performance or optimization tasks, profile the hot path, iterate on algorithmic improvements while time remains, and avoid on-disk JIT caches (e.g., `numba` `cache=True`) that can break isolated verifiers. \
 Before giving your final answer, verify every explicit requirement in the prompt (exact file paths, interfaces, schemas, edge cases, builds, and tests) and report concisely what you verified.";
 
 /// Assemble the deterministic, prefix-cache-stable system prompt sent to the model.
@@ -119,7 +121,7 @@ impl Default for AgentConfig {
                 ..Options::default()
             },
             max_model_calls: 512,
-            max_images: 12,
+            max_images: 20,
             sandbox: true,
             require_approval: true,
             unrestricted_host: false,
