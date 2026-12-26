@@ -526,7 +526,9 @@ impl Hook for ConsoleHook {
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .clear();
-                eprintln!("Restarting interrupted model draft");
+                if !self.json {
+                    eprintln!("Restarting interrupted model draft");
+                }
             }
             HarnessEvent::ToolStarted { call } => {
                 if !self.json {

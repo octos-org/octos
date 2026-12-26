@@ -1113,12 +1113,11 @@ impl octos_kernel::Hook for Policy<'_> {
         let est_history = context::estimate(history);
         let (budget, task, over, est_budget) = {
             let state = &mut *self.state.lock().unwrap_or_else(|e| e.into_inner());
-            let reserve_cap = if state.recovered_tokens {
-                (self.config.context_window / 2).max(16_384)
-            } else {
-                (self.config.context_window / 4).max(16_384)
-            };
-            let output_reserve = (state.model.max_output_tokens as usize).min(reserve_cap);
+            let output_reserve = compute_output_reserve(
+                self.config.context_window,
+                state.model.max_output_tokens,
+                state.recovered_tokens,
+            );
             let reserved = self.fixed + output_reserve;
             let mut budget = self.config.context_window.saturating_sub(reserved).max(768);
             if let Some(cap) = state.overflow_budget {
@@ -1444,6 +1443,20 @@ fn canonical(value: &Value) -> Value {
         Value::Array(values) => Value::Array(values.iter().map(canonical).collect()),
         value => value.clone(),
     }
+}
+
+fn compute_output_reserve(
+    context_window: usize,
+    max_output_tokens: u32,
+    recovered_tokens: bool,
+) -> usize {
+    let reserve_cap = if recovered_tokens {
+        (context_window / 2).max(16_384)
+    } else {
+        (context_window / 4).max(16_384)
+    }
+    .min(context_window / 2);
+    (max_output_tokens as usize).min(reserve_cap)
 }
 
 #[cfg(test)]
@@ -3690,5 +3703,26 @@ mod tests {
         );
         assert_eq!(systems[0], systems[1], "system prompt drifted Turn 1 -> 2");
         assert_eq!(systems[1], systems[2], "system prompt drifted Turn 2 -> 3");
+    }
+
+    #[test]
+    fn small_context_window_reserve_does_not_collapse_history_budget() {
+        // <=16K window with default 16384 max_output_tokens must cap reserve at window/2.
+        let reserve_16k = compute_output_reserve(16_384, 16_384, false);
+        assert_eq!(reserve_16k, 8_192);
+        let fixed = 2_000;
+        let history_budget = 16_384usize.saturating_sub(fixed + reserve_16k).max(768);
+        assert!(
+            history_budget > 4_000,
+            "small window history budget collapsed to {history_budget}"
+        );
+
+        let reserve_8k = compute_output_reserve(8_192, 16_384, true);
+        assert_eq!(reserve_8k, 4_096);
+
+        // Large windows retain existing 1/4 (or 1/2 on recovery) cap behavior.
+        assert_eq!(compute_output_reserve(128_000, 16_384, false), 16_384);
+        assert_eq!(compute_output_reserve(128_000, 65_536, false), 32_000);
+        assert_eq!(compute_output_reserve(128_000, 65_536, true), 64_000);
     }
 }
