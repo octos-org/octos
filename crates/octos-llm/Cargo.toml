@@ -16,13 +16,17 @@ sha2.workspace = true
 thiserror = "2"
 tokio.workspace = true
 tokio-stream = "0.1"
+tokio-tungstenite.workspace = true
 url.workspace = true
+webpki-root-certs.workspace = true
 
 [dev-dependencies]
 aws-lc-rs.workspace = true
 base64.workspace = true
+rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "std", "tls12"] }
+rustls-pki-types = "1"
 tempfile.workspace = true
-tokio-tungstenite.workspace = true
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws-lc-rs", "tls12"] }
 
 [lints]
 workspace = true

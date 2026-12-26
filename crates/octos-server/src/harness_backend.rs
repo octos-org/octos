@@ -344,16 +344,16 @@ async fn build_single_http_provider(
             route.model.clone(),
         )?);
     }
-    let provider = HttpProvider::new(
+    let client = crate::mcp::build_safe_llm_http_client(&route.base_url, allow_private_urls)
+        .await
+        .map_err(|msg| eyre::eyre!("{msg}"))?;
+    Ok(HttpProvider::new_with_client(
         route.protocol,
         &route.base_url,
         route.api_key.clone(),
         route.model.clone(),
-    )?;
-    let client = crate::mcp::build_safe_llm_http_client(&route.base_url, allow_private_urls)
-        .await
-        .map_err(|msg| eyre::eyre!("{msg}"))?;
-    Ok(provider.with_http_client(client))
+        client,
+    )?)
 }
 
 async fn build_provider(
@@ -1082,22 +1082,25 @@ impl TurnBackend for HarnessTurnBackend {
         req: TurnRequest,
         events: mpsc::Sender<TurnEvent>,
     ) -> Result<TurnHandle> {
+        let handle = TurnHandle::new(req.turn_id.clone());
+        self.start_turn_with_handle(req, events, handle).await
+    }
+
+    async fn start_turn_with_handle(
+        &self,
+        req: TurnRequest,
+        events: mpsc::Sender<TurnEvent>,
+        handle: TurnHandle,
+    ) -> Result<TurnHandle> {
         if req.permission_profile == PermissionProfile::Full
             && !self.allow_full_permission
             && !req.actor_is_admin
         {
             eyre::bail!("full permission profile requires solo mode or admin authority");
         }
-        let handle = TurnHandle::new(req.turn_id.clone());
-        let cancel = CancellationToken::new();
-
-        // Bridge TurnHandle cancellation to CancellationToken.
-        let handle_for_cancel = handle.clone();
-        let cancel_for_watch = cancel.clone();
-        tokio::spawn(async move {
-            handle_for_cancel.cancelled().await;
-            cancel_for_watch.cancel();
-        });
+        // Reuse the TurnHandle's CancellationToken directly instead of spawning a
+        // watcher task that would park forever on normal turn completion.
+        let cancel = handle.cancel_token();
 
         // Bridge unbounded hook sender into the bounded OUP TurnEvent channel.
         let (raw_tx, mut raw_rx) = mpsc::unbounded_channel::<TurnEvent>();

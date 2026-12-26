@@ -129,9 +129,12 @@ impl ApiType {
 
 #[derive(Debug, clap::Args)]
 struct ChatArgs {
-    /// Optional one-shot prompt (exits after one turn).
+    /// Optional one-shot prompt (exits after one turn; prefer stdin or --message-file for long prompts).
     #[arg(short, long, alias = "message", allow_hyphen_values = true)]
     prompt: Option<String>,
+    /// Read one-shot prompt from a UTF-8 file (avoids exposing prompt text in process argv).
+    #[arg(long = "message-file", alias = "prompt-file")]
+    message_file: Option<PathBuf>,
     /// Resume or create a specific session ID in the local store.
     #[arg(long)]
     session: Option<String>,
@@ -153,7 +156,7 @@ struct ChatArgs {
     /// Override model name.
     #[arg(short, long)]
     model: Option<String>,
-    /// Reasoning effort (off | low | medium | high | max).
+    /// Reasoning effort (off | low | medium | high | max, alias xhigh).
     #[arg(long)]
     effort: Option<String>,
     /// Bypass approval prompts and workspace command sandbox.
@@ -171,6 +174,9 @@ struct ChatArgs {
     /// Context window override (tokens).
     #[arg(long)]
     context_window: Option<usize>,
+    /// Maximum model calls allowed per turn (overrides config.json).
+    #[arg(long)]
+    max_model_calls: Option<usize>,
     /// Pre-warmed OASP root context ID for Turn 1 (overrides OASP_SHARED_CTX_ID).
     #[arg(long)]
     ctx_id: Option<String>,
@@ -487,14 +493,40 @@ impl Hook for ConsoleHook {
                 print!("{text}");
                 let _ = io::stdout().flush();
             }
+            HarnessEvent::Telemetry { data } => {
+                match data.get("phase").and_then(serde_json::Value::as_str) {
+                    Some("attempt_error") => {
+                        let attempt = data["attempt"].as_u64().unwrap_or(0);
+                        let kind = data["error_kind"].as_str().unwrap_or("unknown");
+                        let status = data["status"]
+                            .as_u64()
+                            .map_or_else(|| "-".to_owned(), |s| s.to_string());
+                        let retryable = data["retryable"].as_bool().unwrap_or(false);
+                        let delay_ms = data["retry_delay_ms"].as_u64().unwrap_or(0);
+                        let elapsed_ms = data["elapsed_ms"].as_u64().unwrap_or(0);
+                        eprintln!(
+                            "LLM attempt error attempt={attempt} kind={kind} status={status} retryable={retryable} retry_delay_ms={delay_ms} elapsed_ms={elapsed_ms}"
+                        );
+                    }
+                    Some("stream_progress") => {
+                        let attempt = data["attempt"].as_u64().unwrap_or(0);
+                        let elapsed_ms = data["elapsed_ms"].as_u64().unwrap_or(0);
+                        let semantic_frames = data["semantic_frames"].as_u64().unwrap_or(0);
+                        let idle_frames = data["idle_frames"].as_u64().unwrap_or(0);
+                        let sse_bytes = data["sse_bytes"].as_u64().unwrap_or(0);
+                        eprintln!(
+                            "LLM stream progress attempt={attempt} elapsed_ms={elapsed_ms} semantic_frames={semantic_frames} idle_frames={idle_frames} sse_bytes={sse_bytes}"
+                        );
+                    }
+                    _ => {}
+                }
+            }
             HarnessEvent::Reset => {
                 self.reasoning
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .clear();
-                if !self.json {
-                    eprintln!("Restarting interrupted model draft");
-                }
+                eprintln!("Restarting interrupted model draft");
             }
             HarnessEvent::ToolStarted { call } => {
                 if !self.json {
@@ -561,11 +593,46 @@ fn resolve_user_id(store: &Store, id_or_email: &str) -> Result<String> {
     Err(eyre!("user not found: {id_or_email}"))
 }
 
+fn is_serve_subcommand<I, S>(args: I) -> bool
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<std::ffi::OsStr>,
+{
+    let mut iter = args.into_iter().skip(1);
+    while let Some(arg) = iter.next() {
+        let s = arg.as_ref().to_string_lossy();
+        if s == "--data-dir" {
+            let _ = iter.next();
+            continue;
+        }
+        if s.starts_with("--data-dir=") || s.starts_with('-') {
+            continue;
+        }
+        return s == "serve";
+    }
+    false
+}
+
+fn runtime_thread_limits(is_serve: bool, available_cpus: usize) -> (usize, usize) {
+    if is_serve {
+        (available_cpus.clamp(2, 32), 64)
+    } else {
+        (available_cpus.clamp(2, 8), 16)
+    }
+}
+
 fn main() -> std::process::ExitCode {
     if let Some(code) = octos_harness::sandbox::maybe_run_sandbox_helper() {
         std::process::exit(code);
     }
+    let avail = std::thread::available_parallelism()
+        .map(std::num::NonZeroUsize::get)
+        .unwrap_or(4);
+    let (worker_threads, max_blocking_threads) =
+        runtime_thread_limits(is_serve_subcommand(std::env::args_os()), avail);
     let runtime = match tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(worker_threads)
+        .max_blocking_threads(max_blocking_threads)
         .enable_all()
         .build()
     {
@@ -981,7 +1048,11 @@ async fn run_chat(data_dir: PathBuf, args: ChatArgs) -> Result<()> {
         )
     };
 
-    let interactive = args.prompt.is_none() && io::stdin().is_terminal();
+    if args.prompt.is_some() && args.message_file.is_some() {
+        bail!("cannot pass both --prompt/--message and --message-file");
+    }
+    let interactive =
+        args.prompt.is_none() && args.message_file.is_none() && io::stdin().is_terminal();
     let ask = interactive && !args.dangerously_bypass_approvals_and_sandbox;
     let console = ConsoleHook::new(args.json, ask, octos_harness::Record::from_env()?);
 
@@ -989,6 +1060,7 @@ async fn run_chat(data_dir: PathBuf, args: ChatArgs) -> Result<()> {
     let mut agent_config = AgentConfig::default();
     agent_config.sandbox = !args.dangerously_bypass_approvals_and_sandbox;
     agent_config.require_approval = !args.dangerously_bypass_approvals_and_sandbox;
+    agent_config.unrestricted_host = args.dangerously_bypass_approvals_and_sandbox;
     // A run of one prompt has no later turn to keep a provider's context for.
     agent_config.keep_between_turns = interactive;
     agent_config.context_window = args
@@ -999,7 +1071,10 @@ async fn run_chat(data_dir: PathBuf, args: ChatArgs) -> Result<()> {
     if let Some(images) = file_cfg.max_images {
         agent_config.max_images = images;
     }
-    if let Some(calls) = file_cfg.max_model_calls {
+    if let Some(calls) = args.max_model_calls.or(file_cfg.max_model_calls) {
+        if calls == 0 {
+            bail!("max_model_calls must be positive");
+        }
         agent_config.max_model_calls = calls;
     }
     agent_config.model.effort = parse_effort(args.effort.as_deref())
@@ -1188,13 +1263,16 @@ async fn run_chat(data_dir: PathBuf, args: ChatArgs) -> Result<()> {
         }
         finish_session(session, persisted_oasp_ctx).await;
     } else {
-        let prompt = match args.prompt {
-            Some(prompt) => prompt,
-            None => {
+        let prompt = match (args.prompt, args.message_file) {
+            (Some(prompt), None) => prompt,
+            (None, Some(path)) => std::fs::read_to_string(&path)
+                .wrap_err_with(|| format!("failed to read --message-file {}", path.display()))?,
+            (None, None) => {
                 let mut text = String::new();
                 io::stdin().read_to_string(&mut text)?;
                 text
             }
+            (Some(_), Some(_)) => bail!("cannot pass both --prompt/--message and --message-file"),
         };
         if prompt.trim().is_empty() {
             bail!("a prompt is required");
@@ -1379,9 +1457,10 @@ fn persist_oasp_ctx_if_tracked(
 }
 
 /// Pin and detach the session context when persisted for cross-process `--session`
-/// resume; otherwise drop it cleanly before exiting.
+/// resume; otherwise drop it cleanly before exiting. Always reaps child commands.
 async fn finish_session(mut session: Session, keep_server_ctx: bool) {
     if keep_server_ctx {
+        session.stop_all_commands_and_wait().await;
         match tokio::time::timeout(std::time::Duration::from_secs(5), session.pin_context()).await {
             Ok(Ok(())) => {}
             Ok(Err(error)) => {
@@ -2159,5 +2238,52 @@ mod tests {
         let err =
             update_mcp_env(&store, "local", "remote-http", &["FOO=bar".into()], &[]).unwrap_err();
         assert!(err.to_string().contains("HTTP transport"));
+    }
+
+    #[test]
+    fn cli_message_file_max_model_calls_and_runtime_thread_caps() {
+        let parsed = Cli::try_parse_from([
+            "octos",
+            "chat",
+            "--model",
+            "deepseek-v4.1-flash",
+            "--message-file",
+            "/tmp/task.md",
+            "--max-model-calls",
+            "512",
+        ])
+        .unwrap();
+        assert!(matches!(
+            parsed.command,
+            Commands::Chat(ChatArgs {
+                prompt: None,
+                message_file: Some(ref p),
+                max_model_calls: Some(512),
+                ..
+            }) if p == std::path::Path::new("/tmp/task.md")
+        ));
+
+        assert!(is_serve_subcommand(["octos", "serve", "--port", "8080"]));
+        assert!(is_serve_subcommand([
+            "octos",
+            "--data-dir",
+            "/tmp/d",
+            "serve",
+            "--stdio"
+        ]));
+        assert!(is_serve_subcommand(["octos", "--data-dir=/tmp/d", "serve"]));
+        assert!(!is_serve_subcommand(["octos", "chat", "--prompt", "serve"]));
+        assert!(!is_serve_subcommand([
+            "octos",
+            "--data-dir",
+            "/tmp/d",
+            "chat"
+        ]));
+
+        // 192-core host must stay strictly bounded for single-shot CLI chat and serve.
+        assert_eq!(runtime_thread_limits(false, 192), (8, 16));
+        assert_eq!(runtime_thread_limits(false, 1), (2, 16));
+        assert_eq!(runtime_thread_limits(true, 192), (32, 64));
+        assert_eq!(runtime_thread_limits(true, 1), (2, 64));
     }
 }

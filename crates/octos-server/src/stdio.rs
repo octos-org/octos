@@ -16,7 +16,7 @@ use octos_ui_protocol::{
     to_compact_json,
 };
 use serde_json::json;
-use tokio::sync::{RwLock, broadcast, mpsc};
+use tokio::sync::{RwLock, broadcast, mpsc, oneshot};
 use tokio::task::JoinSet;
 
 use crate::AppState;
@@ -126,6 +126,22 @@ pub async fn serve_stdio(state: Arc<AppState>) -> Result<()> {
     serve_stdio_io(state, BufReader::new(std::io::stdin()), std::io::stdout()).await
 }
 
+fn write_frames(mut writer: impl Write, mut frames: mpsc::Receiver<String>) -> std::io::Result<()> {
+    while let Some(mut frame) = frames.blocking_recv() {
+        frame.push('\n');
+        if let Err(err) = writer
+            .write_all(frame.as_bytes())
+            .and_then(|()| writer.flush())
+        {
+            if err.kind() == std::io::ErrorKind::BrokenPipe {
+                return Ok(());
+            }
+            return Err(err);
+        }
+    }
+    Ok(())
+}
+
 /// Serve OUP JSON-RPC 2.0 over arbitrary buffered reader and writer streams.
 ///
 /// The writer runs on a dedicated OS thread (`octos-stdio-writer`) and flushes after every
@@ -146,27 +162,12 @@ where
         raw_token: None,
     };
 
-    let (out_tx, mut out_rx) = mpsc::channel::<String>(OUTBOUND_CHANNEL_CAPACITY);
-    let writer_thread = std::thread::Builder::new()
+    let (out_tx, out_rx) = mpsc::channel::<String>(OUTBOUND_CHANNEL_CAPACITY);
+    let (finished, writer_done) = oneshot::channel();
+    std::thread::Builder::new()
         .name("octos-stdio-writer".into())
-        .spawn(move || -> std::io::Result<()> {
-            let mut writer = writer;
-            while let Some(mut frame) = out_rx.blocking_recv() {
-                frame.push('\n');
-                if let Err(err) = writer.write_all(frame.as_bytes()) {
-                    if err.kind() == std::io::ErrorKind::BrokenPipe {
-                        return Ok(());
-                    }
-                    return Err(err);
-                }
-                if let Err(err) = writer.flush() {
-                    if err.kind() == std::io::ErrorKind::BrokenPipe {
-                        return Ok(());
-                    }
-                    return Err(err);
-                }
-            }
-            Ok(())
+        .spawn(move || {
+            let _ = finished.send(write_frames(writer, out_rx));
         })
         .wrap_err("failed to spawn octos-stdio-writer thread")?;
 
@@ -405,13 +406,13 @@ where
     let _ = forwarder.await;
     drop(out_tx);
 
-    let writer_result: Result<()> =
-        match tokio::task::spawn_blocking(move || writer_thread.join()).await {
-            Ok(Ok(Ok(()))) => Ok(()),
-            Ok(Ok(Err(err))) => Err(err).wrap_err("octos-stdio-writer I/O error"),
-            Ok(Err(_)) => Err(eyre!("octos-stdio-writer thread panicked")),
-            Err(err) => Err(err).wrap_err("stdio writer join task failed"),
-        };
+    // The dedicated writer reports after its final flush. A stalled pipe must
+    // not hold shutdown open or require another OS thread just to join it.
+    let writer_result = match tokio::time::timeout(EOF_DRAIN_TIMEOUT, writer_done).await {
+        Ok(Ok(result)) => result.wrap_err("octos-stdio-writer I/O error"),
+        Ok(Err(_)) => Err(eyre!("octos-stdio-writer thread panicked")),
+        Err(_) => Err(eyre!("timed out draining octos-stdio-writer")),
+    };
 
     state.backend.shutdown().await;
     writer_result
@@ -970,6 +971,36 @@ mod tests {
             .expect("serve_stdio_io did not exit on stdin EOF")
             .unwrap()
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn stdio_reports_flush_failure_and_still_shuts_down_the_backend() {
+        struct FailedFlush;
+
+        impl Write for FailedFlush {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                Ok(buf.len())
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                Err(std::io::Error::other("flush failed"))
+            }
+        }
+
+        let backend = Arc::new(BlockingTurnBackend::new());
+        let (_dir, state) = make_solo_state(backend.clone());
+        let mut input = Vec::new();
+        write_request(
+            &mut input,
+            "1",
+            methods::CONFIG_CAPABILITIES_LIST,
+            json!({}),
+        );
+        let error = serve_stdio_io(state, Cursor::new(input), FailedFlush)
+            .await
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("flush failed"));
+        assert_eq!(backend.shutdown_calls.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]

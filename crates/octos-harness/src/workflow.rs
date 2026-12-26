@@ -115,6 +115,20 @@ impl Tools for WorkflowRunner<'_> {
     }
 }
 
+fn workflow_status(next: &Value, budget_deferred: bool, max_rounds_hit: bool) -> &'static str {
+    if next["done"] == true {
+        "completed"
+    } else if next["blocked"] == true {
+        "driver_blocked"
+    } else if budget_deferred {
+        "budget_exhausted"
+    } else if max_rounds_hit {
+        "max_rounds_reached"
+    } else {
+        "driver_blocked"
+    }
+}
+
 impl WorkflowRunner<'_> {
     async fn execute(&self, args: &Value, cancel: &CancellationToken) -> Result<tools::Output> {
         let workflow = args["workflow"]
@@ -219,14 +233,13 @@ impl WorkflowRunner<'_> {
         let mut in_flight_groups: HashSet<String> = HashSet::new();
         let mut in_flight = FuturesUnordered::new();
         let mut schedule_ticks = 0usize;
-        let mut completed = false;
-        let mut blocked = false;
         let mut last_next = Value::Null;
+        let mut max_rounds_hit = false;
 
         // Continuous per-item pipeline scheduling: whenever any worker completes,
         // immediately query `op=next` and dispatch newly unblocked phases for that
         // item without waiting for slower sibling items in a round barrier.
-        loop {
+        let status = loop {
             if cancel.is_cancelled() {
                 drop(in_flight);
                 for (_, session) in role_sessions {
@@ -241,6 +254,7 @@ impl WorkflowRunner<'_> {
                 bail!("workflow_run cancelled");
             }
 
+            let mut budget_deferred = false;
             while in_flight.len() < concurrency {
                 schedule_ticks += 1;
                 let available_slots = concurrency.saturating_sub(in_flight.len());
@@ -294,6 +308,7 @@ impl WorkflowRunner<'_> {
                     }
                     let dispatches = item_dispatches.get(&job.item).copied().unwrap_or(0);
                     if dispatches >= max_rounds {
+                        max_rounds_hit = true;
                         if stalled_set.insert(job.item.clone()) {
                             stalled_items.push(json!({
                                 "item": job.item,
@@ -304,6 +319,17 @@ impl WorkflowRunner<'_> {
                         }
                         continue;
                     }
+
+                    // Reserve worker call budget at schedule time BEFORE advancing retry/dispatch
+                    // counters. If budget is temporarily held by in-flight workers, defer this job
+                    // and wait for an in-flight worker to finish and refund unused calls rather
+                    // than burning retries or stalling the item.
+                    let cap = job.max_model_calls.unwrap_or(default_calls).clamp(1, 256);
+                    let Some(budget_share) = crate::agent::BudgetShare::reserve(self.budget, cap)
+                    else {
+                        budget_deferred = true;
+                        break;
+                    };
 
                     let key = job
                         .state_key
@@ -389,7 +415,7 @@ impl WorkflowRunner<'_> {
                             .run_worker(
                                 job,
                                 retry,
-                                default_calls,
+                                budget_share,
                                 mcp,
                                 shared_session,
                                 group_id,
@@ -400,18 +426,15 @@ impl WorkflowRunner<'_> {
                     });
                 }
 
-                if dispatched == 0 || next["has_more"] != true {
+                if budget_deferred || dispatched == 0 || next["has_more"] != true {
                     break;
                 }
             }
 
             if in_flight.is_empty() {
-                if last_next["done"] == true {
-                    completed = true;
-                } else {
-                    blocked = true;
-                }
-                break;
+                // A failed reservation is final only once no worker can refund
+                // more calls. Record that reason before async session cleanup.
+                break workflow_status(&last_next, budget_deferred, max_rounds_hit);
             }
 
             if let Some((done_item, done_group, log_entry)) = in_flight.next().await {
@@ -421,7 +444,7 @@ impl WorkflowRunner<'_> {
                 }
                 worker_log.push(log_entry);
             }
-        }
+        };
 
         let rounds_run = item_dispatches
             .values()
@@ -444,7 +467,7 @@ impl WorkflowRunner<'_> {
                 tokio::time::timeout(Duration::from_secs(5), control.seal_work_group(gid)).await;
         }
 
-        let finalized = if completed {
+        let finalized = if status == "completed" {
             Some(
                 coord_mcp
                     .call_json(
@@ -463,13 +486,6 @@ impl WorkflowRunner<'_> {
             None
         };
 
-        let status = if completed {
-            "completed"
-        } else if blocked {
-            "blocked"
-        } else {
-            "max_rounds_reached"
-        };
         let summary = json!({
             "status": status,
             "workflow": workflow,
@@ -493,7 +509,7 @@ impl WorkflowRunner<'_> {
         &self,
         job: DriverJob,
         retry: u32,
-        default_calls: usize,
+        share: crate::agent::BudgetShare<'_>,
         mcp: Option<Arc<McpManager>>,
         shared_session: Option<Arc<tokio::sync::Mutex<Session>>>,
         group_id: Option<String>,
@@ -526,10 +542,6 @@ impl WorkflowRunner<'_> {
         };
         blocks.push(Block::Text { text: prompt });
 
-        let cap = job.max_model_calls.unwrap_or(default_calls).clamp(1, 256);
-        let available = self.budget.calls.load(Ordering::Relaxed);
-        let share_limit = available.min(cap).max(1);
-        let child_budget = Budget::new(share_limit);
         let host = ChildHook(self.host);
 
         let model_override =
@@ -555,19 +567,24 @@ impl WorkflowRunner<'_> {
 
         let result = if let Some(shared) = shared_session {
             let mut session = shared.lock().await;
-            self.agent
+            let result = self
+                .agent
                 .run_with_overrides(
                     &mut session,
                     blocks,
                     &host,
                     cancel,
                     true,
-                    &child_budget,
+                    &share.child,
                     mcp.as_deref(),
                     job.allowed_tools.as_deref(),
                     model_override,
                 )
-                .await
+                .await;
+            // The next worker for this identity reuses the session. Finish this
+            // turn's foreground jobs before releasing its lock, even on errors.
+            session.commands.stop_foreground_and_wait().await;
+            result
         } else {
             let instr = job
                 .system_instructions
@@ -597,7 +614,7 @@ impl WorkflowRunner<'_> {
                     &host,
                     cancel,
                     true,
-                    &child_budget,
+                    &share.child,
                     mcp.as_deref(),
                     job.allowed_tools.as_deref(),
                     model_override,
@@ -607,15 +624,8 @@ impl WorkflowRunner<'_> {
             res
         };
 
-        let unused = child_budget.calls.load(Ordering::Acquire);
-        let spent = share_limit.saturating_sub(unused);
-        let _ = self
-            .budget
-            .calls
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |calls| {
-                Some(calls.saturating_sub(spent))
-            });
-        self.budget.add(child_budget.usage());
+        let spent = share.spent();
+        drop(share);
 
         match result {
             Ok(text) => {
@@ -805,6 +815,22 @@ fn write_worker_output(workspace: &Path, rel: &str, text: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn completion_and_driver_blocking_are_distinct_from_exhaustion() {
+        let next = json!({"jobs":[]});
+        assert_eq!(workflow_status(&next, false, false), "driver_blocked");
+        assert_eq!(workflow_status(&next, false, true), "max_rounds_reached");
+        assert_eq!(workflow_status(&next, true, false), "budget_exhausted");
+        assert_eq!(
+            workflow_status(&json!({"blocked":true}), false, true),
+            "driver_blocked"
+        );
+        assert_eq!(
+            workflow_status(&json!({"done":true}), false, true),
+            "completed"
+        );
+    }
 
     #[test]
     fn role_env_sets_both_generic_and_continuation_owner() {

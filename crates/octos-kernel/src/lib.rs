@@ -85,6 +85,19 @@ pub trait Hook: Send + Sync {
         Recover::No
     }
 
+    /// The model returned no visible text and no tool calls (after `Refused`
+    /// and `on_reply` checks). Returning `Some(nudge)` retries once with
+    /// `nudge` appended to the next request without writing an empty assistant
+    /// reply into session history.
+    fn on_empty_reply(
+        &self,
+        _reason: StopReason,
+        _had_reasoning: bool,
+        _remaining_calls: usize,
+    ) -> Option<String> {
+        None
+    }
+
     /// The model answered without calling a tool. A returned message is sent
     /// back to it as the user and the run goes on.
     fn on_answer(&self, _text: &str, _tools_run: usize) -> Option<String> {
@@ -105,6 +118,12 @@ pub trait Hook: Send + Sync {
     fn before_batch(&self, _calls: &[ToolCall]) {}
 
     fn after_tool(&self, _call: &ToolCall, _output: &Output) {}
+
+    /// Like [`Hook::after_tool`], also reporting whether the tool actually ran
+    /// (`false` for intercepted, invalid-argument, denied, or unknown calls).
+    fn after_tool_result(&self, call: &ToolCall, output: &Output, _executed: bool) {
+        self.after_tool(call, output);
+    }
 
     /// After the results of a batch are in the session: end the run or go on.
     fn after_batch(&self) -> Option<Failure> {
@@ -290,6 +309,7 @@ impl Agent<'_> {
         let mut options = self.options.clone();
         let mut tools_run = 0;
         let mut iteration = 0;
+        let mut pending_nudge: Option<String> = None;
         while budget.calls.load(Ordering::Acquire) > 0 {
             if cancel.is_cancelled() {
                 return Err(cancelled());
@@ -303,9 +323,27 @@ impl Agent<'_> {
             if !budget.take_call() {
                 break;
             }
+            let mut req_messages = history.clone();
+            if let Some(nudge) = pending_nudge.take() {
+                let append_inline = req_messages.last().is_some_and(|m| {
+                    m.role == Role::User
+                        && !matches!(m.blocks.first(), Some(Block::ToolResult { .. }))
+                });
+                if append_inline {
+                    if let Some(last) = req_messages.last_mut() {
+                        // Separate with a blank line because OpenAI Chat concatenates
+                        // consecutive text blocks inside a single message directly.
+                        last.blocks.push(Block::Text {
+                            text: format!("\n\n{nudge}"),
+                        });
+                    }
+                } else {
+                    req_messages.push(Message::text(Role::User, nudge));
+                }
+            }
             let request = Request {
                 system: self.system.clone(),
-                messages: history.clone(),
+                messages: req_messages,
                 tools: specs.clone(),
                 options: options.clone(),
                 context_id: self.context.clone(),
@@ -321,6 +359,7 @@ impl Agent<'_> {
             // Usage of the attempt in flight; a restarted attempt is still paid for.
             let mut attempt = Usage::default();
             let mut streamed = false;
+            let mut saw_reasoning = false;
             let resolved = loop {
                 let next = tokio::select! {
                     _ = cancel.cancelled() => { budget.add(attempt); return Err(cancelled()); }
@@ -334,6 +373,7 @@ impl Agent<'_> {
                     }
                     Some(Ok(Event::ReasoningDelta(text))) => {
                         streamed = true;
+                        saw_reasoning = true;
                         piece(&mut pieces);
                         self.emit(TurnEvent::Reasoning { text });
                     }
@@ -342,6 +382,7 @@ impl Agent<'_> {
                         budget.add(std::mem::take(&mut attempt));
                         self.reset(&mut streamed);
                         pieces = None;
+                        saw_reasoning = false;
                     }
                     Some(Ok(Event::Done { reason, blocks })) => break Ok((reason, blocks)),
                     Some(Ok(Event::Telemetry(data))) => self.emit(TurnEvent::Telemetry { data }),
@@ -384,6 +425,15 @@ impl Agent<'_> {
                     _ => None,
                 })
                 .collect();
+            let had_reasoning = saw_reasoning
+                || blocks.iter().any(|block| {
+                    matches!(
+                        block,
+                        Block::Reasoning { .. }
+                            | Block::RedactedReasoning { .. }
+                            | Block::ResponsesReasoning { .. }
+                    )
+                });
             self.emit(TurnEvent::ModelResponse {
                 iteration,
                 reason,
@@ -411,6 +461,17 @@ impl Agent<'_> {
             }
             if calls.is_empty() {
                 if text.trim().is_empty() {
+                    let remaining = budget.calls.load(Ordering::Acquire);
+                    if remaining > 0
+                        && let Some(nudge) = self
+                            .hooks
+                            .iter()
+                            .find_map(|h| h.on_empty_reply(reason, had_reasoning, remaining))
+                    {
+                        pending_nudge = Some(nudge);
+                        self.reset(&mut streamed);
+                        continue;
+                    }
                     return Err((
                         "empty_response",
                         "the model stopped without a response or tool call".into(),
@@ -434,7 +495,6 @@ impl Agent<'_> {
                 self.reset(&mut streamed);
                 continue;
             }
-            tools_run += calls.len();
             // Malformed parameters are sent back as a tool error. Keep the paired call in history.
             for block in &mut blocks {
                 if let Block::ToolCall(call) = block
@@ -471,15 +531,18 @@ impl Agent<'_> {
                     let answered = self.hooks.iter().find_map(|hook| hook.intercept(call));
                     async {
                         match answered {
-                            Some(output) => output,
+                            Some(output) => (output, false),
                             None => self.execute(call, owner(call), cancel).await,
                         }
                     }
                 });
                 let outputs = futures::future::join_all(batch).await;
-                for (call, output) in calls[at..end].iter().zip(outputs) {
+                for (call, (output, executed)) in calls[at..end].iter().zip(outputs) {
+                    if executed {
+                        tools_run += 1;
+                    }
                     for hook in &self.hooks {
-                        hook.after_tool(call, &output);
+                        hook.after_tool_result(call, &output, executed);
                     }
                     results.push(result(call, output));
                 }
@@ -528,25 +591,28 @@ impl Agent<'_> {
         call: &ToolCall,
         tools: Option<&dyn Tools>,
         cancel: &CancellationToken,
-    ) -> Output {
+    ) -> (Output, bool) {
         self.emit(TurnEvent::ToolStarted { call: call.clone() });
-        let output = if call.invalid_arguments {
-            Output::error("incomplete tool arguments; provide a JSON object")
+        let (output, executed) = if call.invalid_arguments {
+            (
+                Output::error("incomplete tool arguments; provide a JSON object"),
+                false,
+            )
         } else if let Some(tools) = tools {
             let run = async {
                 for hook in &self.hooks {
                     if !hook.permit(call, tools.read_only(call)).await {
-                        return Output::error("tool approval denied");
+                        return (Output::error("tool approval denied"), false);
                     }
                 }
-                tools.run(call, cancel).await
+                (tools.run(call, cancel).await, true)
             };
             tokio::select! {
-                _ = cancel.cancelled() => Output::error("turn cancelled"),
-                output = run => output,
+                _ = cancel.cancelled() => (Output::error("turn cancelled"), false),
+                res = run => res,
             }
         } else {
-            Output::error("tool is unavailable")
+            (Output::error("tool is unavailable"), false)
         };
         self.emit(TurnEvent::ToolFinished {
             id: call.id.clone(),
@@ -554,7 +620,7 @@ impl Agent<'_> {
             output: preview(&output.content, 8192),
             is_error: output.is_error,
         });
-        output
+        (output, executed)
     }
 }
 

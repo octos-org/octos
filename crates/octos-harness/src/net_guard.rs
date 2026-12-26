@@ -171,16 +171,7 @@ pub async fn build_pinned_http_client(
         .ok()
         .and_then(|u| u.host_str().map(ToOwned::to_owned));
     let parsed = validate_http_url_static(raw_url, allow_private)?;
-    let mut builder = reqwest::Client::builder()
-        .connect_timeout(connect_timeout)
-        .redirect(reqwest::redirect::Policy::none());
-    if let Some(rt) = read_timeout {
-        builder = builder.read_timeout(rt);
-    }
-    if let Some(tt) = total_timeout {
-        builder = builder.timeout(tt);
-    }
-
+    let mut pinned_hosts: Vec<(String, Vec<SocketAddr>)> = Vec::new();
     if !allow_private && let Some(host_str) = parsed.host_str() {
         let ip_candidate = host_str.trim_start_matches('[').trim_end_matches(']');
         if ip_candidate.parse::<IpAddr>().is_err() {
@@ -191,18 +182,31 @@ pub async fn build_pinned_http_client(
                 .collect();
             let ips: Vec<IpAddr> = addrs.iter().map(SocketAddr::ip).collect();
             validate_resolved_ips(host_str, &ips)?;
-            builder = builder.resolve_to_addrs(host_str, &addrs);
+            pinned_hosts.push((host_str.to_owned(), addrs.clone()));
             if let Some(orig) = raw_host.as_deref()
                 && !orig.eq_ignore_ascii_case(host_str)
             {
-                builder = builder.resolve_to_addrs(orig, &addrs);
+                pinned_hosts.push((orig.to_owned(), addrs));
             }
         }
     }
 
-    let client = builder
-        .build()
-        .map_err(|e| format!("failed to build HTTP client: {e}"))?;
+    let client = octos_llm::build_http_client(|mut builder| {
+        builder = builder
+            .connect_timeout(connect_timeout)
+            .redirect(reqwest::redirect::Policy::none());
+        if let Some(rt) = read_timeout {
+            builder = builder.read_timeout(rt);
+        }
+        if let Some(tt) = total_timeout {
+            builder = builder.timeout(tt);
+        }
+        for (host, addrs) in &pinned_hosts {
+            builder = builder.resolve_to_addrs(host, addrs);
+        }
+        builder
+    })
+    .map_err(|e| format!("failed to build HTTP client: {e}"))?;
     Ok((client, parsed.into()))
 }
 
@@ -246,4 +250,59 @@ pub async fn read_bounded_response_bytes(
         buf.extend_from_slice(&chunk);
     }
     Ok(buf)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn build_pinned_http_client_enforces_private_guard_and_disables_redirects() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            if let Ok((mut tcp, _)) = listener.accept().await {
+                let mut buf = [0u8; 512];
+                let _ = tcp.read(&mut buf).await;
+                let _ = tcp
+                    .write_all(
+                        b"HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:1/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    )
+                    .await;
+                let _ = tcp.shutdown().await;
+            }
+        });
+
+        let url = format!("http://{addr}/ping");
+        // Disallowed when allow_private = false.
+        let denied = build_pinned_http_client(
+            &url,
+            false,
+            Duration::from_secs(5),
+            Some(Duration::from_secs(5)),
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            denied.contains("loopback") || denied.contains("disallowed"),
+            "{denied}"
+        );
+
+        // Allowed when allow_private = true, and redirects must not be followed.
+        let (client, canonical) = build_pinned_http_client(
+            &url,
+            true,
+            Duration::from_secs(5),
+            Some(Duration::from_secs(5)),
+            None,
+        )
+        .await
+        .unwrap();
+        let resp = client.get(&canonical).send().await.unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::FOUND);
+        srv.await.unwrap();
+    }
 }

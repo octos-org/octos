@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::{BTreeMap, HashMap, VecDeque},
     path::{Path, PathBuf},
     sync::{Arc, Mutex, atomic::Ordering},
     time::Duration,
@@ -16,7 +16,57 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{McpManager, context, exec::Commands, summary, tools, workflow, workspace::Workspace};
 
-const DEFAULT_PROMPT: &str = "You are a coding agent working in the supplied repository. Before editing, write a plan of 3-6 short steps once. Inspect the code, make focused changes, and run the relevant checks. Keep the change small and focused on what the task asks. Finish the task before responding. Keep working through ordinary command and test failures. Give a concise final answer.";
+const DEFAULT_PROMPT: &str = "You are a coding agent working in the workspace specified in <environment>. \
+Inspect the relevant files and task requirements thoroughly before making changes; batch independent read-only calls in parallel and combine related shell checks when practical. \
+Prefer targeted edits (including `edit_file` with `edits` for multiple changes to one file) over rewriting whole files. \
+When commands or tests fail, diagnose the root cause from the full error output and keep iterating until fixed. \
+Before giving your final answer, verify every explicit requirement in the prompt (exact file paths, interfaces, schemas, edge cases, builds, and tests) and report concisely what you verified.";
+
+/// Assemble the deterministic, prefix-cache-stable system prompt sent to the model.
+///
+/// Injects a static `<environment>` block containing only immutable session-level facts
+/// (canonical workspace root, OS/architecture, executor shell, and execution mode) — never
+/// timestamps, PIDs, or mutable git state — so prompt prefixes stay byte-identical across
+/// turns and OASP system-root caches.
+fn compose_system_prompt(
+    base_prompt: &str,
+    workspace_root: &Path,
+    sandbox: bool,
+    unrestricted_host: bool,
+    instructions: &str,
+) -> String {
+    let raw_root = workspace_root.display().to_string();
+    let safe_root = raw_root
+        .replace(['\r', '\n', '\0'], " ")
+        .replace("</environment>", "</_environment>");
+    let mode = if sandbox {
+        "sandboxed (writes confined to workspace)"
+    } else if unrestricted_host {
+        "unrestricted host bypass (no sandbox)"
+    } else {
+        "unsandboxed (workspace-confined shell cwd)"
+    };
+    let env_block = format!(
+        "<environment>\n\
+         Working directory: {safe_root}\n\
+         Platform: {}/{}\n\
+         Shell: {}\n\
+         Execution mode: {mode}\n\
+         </environment>",
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+        crate::sandbox::effective_shell_name(sandbox),
+    );
+    let mut parts: Vec<&str> = Vec::with_capacity(3);
+    if !base_prompt.is_empty() {
+        parts.push(base_prompt);
+    }
+    parts.push(&env_block);
+    if !instructions.is_empty() {
+        parts.push(instructions);
+    }
+    parts.join("\n\n")
+}
 
 #[derive(Clone)]
 pub struct AgentConfig {
@@ -27,6 +77,11 @@ pub struct AgentConfig {
     pub max_images: usize,
     pub sandbox: bool,
     pub require_approval: bool,
+    /// Explicit CLI-only host bypass (`--dangerously-bypass-approvals-and-sandbox`).
+    /// When `true` alongside `sandbox = false`, preserves container/application env vars,
+    /// allows valid external `cwd` paths in `exec_command`, and enables command spill-to-file.
+    /// Always `false` by default and never set by `octos-server` (including `PermissionProfile::Full`).
+    pub unrestricted_host: bool,
     /// None enables every built-in and connected MCP tool; Some restricts both to the named allowlist.
     pub tools: Option<Vec<String>>,
     pub compaction: Compaction,
@@ -57,13 +112,14 @@ impl Default for AgentConfig {
             system_prompt: DEFAULT_PROMPT.into(),
             context_window: 65_536,
             model: Options {
-                max_output_tokens: 8192,
+                max_output_tokens: 16_384,
                 ..Options::default()
             },
-            max_model_calls: 256,
+            max_model_calls: 512,
             max_images: 12,
             sandbox: true,
             require_approval: true,
+            unrestricted_host: false,
             tools: None,
             // For comparing the two on the same build: OCTOS_COMPACTION=summary.
             compaction: match std::env::var("OCTOS_COMPACTION").as_deref() {
@@ -186,10 +242,11 @@ impl Session {
         })
     }
 
-    /// End the session, and wait until its provider has let go of the
-    /// context it kept for it. Dropping a session tells the provider too,
-    /// without waiting: a process about to exit may be gone before that.
+    /// End the session, kill and reap any spawned command groups, and wait until its
+    /// provider has let go of the context it kept for it. Dropping a session tells the
+    /// provider too, without waiting: a process about to exit may be gone before that.
     pub async fn close(mut self) -> Result<(), octos_llm::Error> {
+        self.commands.stop_all_and_wait().await;
         let Some(mut context) = self.context.take() else {
             return Ok(());
         };
@@ -361,9 +418,9 @@ impl Agent {
         let result = self
             .run(session, blocks, hook, cancel, false, &budget)
             .await;
-        if cancel.is_cancelled() {
-            session.commands.stop_foreground_and_wait().await;
-        }
+        // Reap any turn-scoped foreground commands (including auto-yielded ones) on both
+        // normal completion and cancellation; explicit `background=true` daemons survive.
+        session.commands.stop_foreground_and_wait().await;
         // Another turn may follow after a while.
         if let (true, Some(context)) = (self.config.keep_between_turns, &session.context) {
             context.tell(Told::Idle);
@@ -430,11 +487,18 @@ impl Agent {
         let intersected_tools =
             intersect_tool_allowlist(self.config.tools.as_deref(), tools_override);
         let active_tools = intersected_tools.as_deref();
-        let system = if !self.config.include_session_instructions || instructions.is_empty() {
-            self.config.system_prompt.clone()
+        let session_instructions = if self.config.include_session_instructions {
+            instructions.as_str()
         } else {
-            format!("{}\n\n{}", self.config.system_prompt, instructions)
+            ""
         };
+        let system = compose_system_prompt(
+            &self.config.system_prompt,
+            workspace.root(),
+            self.config.sandbox,
+            self.config.unrestricted_host,
+            session_instructions,
+        );
         let mut specs = tools::specs(active_tools, child);
         let subagent = specs
             .pop_if(|spec| spec.name == "subagent")
@@ -565,6 +629,7 @@ impl Agent {
             cancel,
             state: Mutex::new(State {
                 task: history.len(),
+                base_model: active_model.clone(),
                 model: active_model.clone(),
                 image_limit: vision
                     .lock()
@@ -637,11 +702,12 @@ impl Tools for Builtin<'_> {
             .unwrap_or_else(|e| e.into_inner())
             .unwrap_or(self.config.max_images)
             > 0;
-        let run = tools::run(
+        let run = tools::run_with_policy(
             self.workspace,
             self.commands,
             call,
             self.config.sandbox,
+            self.config.unrestricted_host,
             images,
         );
         tools::output(run.await)
@@ -709,14 +775,14 @@ impl Tools for AskUser<'_> {
     }
 }
 
-/// Parse a reasoning effort level string (`off`/`none`/`low`/`medium`/`med`/`high`/`max`).
+/// Parse a reasoning effort level string (`off`/`none`/`low`/`medium`/`med`/`high`/`max`/`xhigh`).
 pub fn parse_effort(raw: Option<&str>) -> Option<Effort> {
     match raw?.trim().to_ascii_lowercase().as_str() {
         "off" | "none" => Some(Effort::Off),
         "low" => Some(Effort::Low),
         "medium" | "med" => Some(Effort::Medium),
         "high" => Some(Effort::High),
-        "max" => Some(Effort::Max),
+        "max" | "xhigh" => Some(Effort::Max),
         _ => None,
     }
 }
@@ -733,6 +799,54 @@ impl Hook for ChildHook<'_> {
 
     fn approvals(&self) -> Option<&dyn ApprovalSink> {
         self.0.approvals()
+    }
+}
+
+/// Atomically reserves up to `cap` model calls from `parent` and refunds any
+/// unused calls + transfers token usage on drop (including cancellation/panic).
+pub(crate) struct BudgetShare<'a> {
+    parent: &'a Budget,
+    pub(crate) child: Budget,
+    reserved: usize,
+}
+
+impl<'a> BudgetShare<'a> {
+    pub(crate) fn reserve(parent: &'a Budget, cap: usize) -> Option<Self> {
+        if cap == 0 {
+            return None;
+        }
+        let mut reserved = 0;
+        parent
+            .calls
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |avail| {
+                if avail == 0 {
+                    return None;
+                }
+                let take = avail.min(cap);
+                reserved = take;
+                Some(avail - take)
+            })
+            .ok()?;
+        Some(Self {
+            parent,
+            child: Budget::new(reserved),
+            reserved,
+        })
+    }
+
+    pub(crate) fn spent(&self) -> usize {
+        self.reserved
+            .saturating_sub(self.child.calls.load(Ordering::Acquire))
+    }
+}
+
+impl Drop for BudgetShare<'_> {
+    fn drop(&mut self) {
+        let unused = self.child.calls.swap(0, Ordering::AcqRel);
+        if unused > 0 {
+            self.parent.calls.fetch_add(unused, Ordering::AcqRel);
+        }
+        self.parent.add(self.child.usage());
     }
 }
 
@@ -781,6 +895,9 @@ impl Tools for Subagent<'_> {
                     })
                     .collect()
             });
+        let Some(share) = BudgetShare::reserve(self.budget, 32) else {
+            return Output::error("model call budget exhausted");
+        };
         let role_mcp = if let Some(role) = role {
             let identity = format!("session:subagent-{}-{role}", std::process::id());
             match self
@@ -801,24 +918,6 @@ impl Tools for Subagent<'_> {
                 .with_instructions(self.instructions),
             Err(error) => return Output::error(error.to_string()),
         };
-        // What the child used goes to the parent when this is dropped, which
-        // on a cancelled turn is before the child has returned.
-        struct Share<'a>(&'a Budget, Budget, usize);
-        impl Drop for Share<'_> {
-            fn drop(&mut self) {
-                let unused = self.1.calls.load(Ordering::Acquire);
-                let spent = self.2.saturating_sub(unused);
-                let _ = self
-                    .0
-                    .calls
-                    .fetch_update(Ordering::AcqRel, Ordering::Acquire, |calls| {
-                        Some(calls.saturating_sub(spent))
-                    });
-                self.0.add(self.1.usage());
-            }
-        }
-        let share = self.budget.calls.load(Ordering::Relaxed).min(32);
-        let share = Share(self.budget, Budget::new(share), share);
         let host = ChildHook(self.host);
         let run = self.agent.run_with_overrides(
             &mut session,
@@ -826,7 +925,7 @@ impl Tools for Subagent<'_> {
             &host,
             cancel,
             true,
-            &share.1,
+            &share.child,
             role_mcp.as_ref(),
             child_tools.as_deref(),
             None,
@@ -864,6 +963,8 @@ struct State {
     task: usize,
     /// The task as first given, once a summary has taken its message's place.
     task_text: Option<String>,
+    /// Baseline options for this turn (preserving worker `model_override`).
+    base_model: Options,
     /// The options of the next request; a cut-off reply changes them.
     model: Options,
     image_limit: usize,
@@ -872,17 +973,158 @@ struct State {
     /// Sticky upper bound set after provider context-overflow recovery so
     /// subsequent iterations in the same turn do not re-inflate past it.
     overflow_budget: Option<usize>,
+    /// Heuristic history token estimate captured right before the last request.
+    last_est_history: Option<usize>,
+    /// Actual prompt tokens (`input_tokens + cache_read_tokens`) reported by
+    /// the provider on the last `ModelResponse`, used to calibrate compaction.
+    last_actual_prompt: Option<usize>,
     recovered_images: bool,
     context_retries: u8,
     recovered_tokens: bool,
+    empty_retries: u8,
     nudged_plan_only: bool,
-    repeats: VecDeque<(String, Value)>,
+    repeats: RepeatTracker,
     stop: bool,
+}
+
+#[derive(Default)]
+struct RepeatTracker {
+    /// Recent executed tool calls with their observed outcome digest (never unexecuted calls).
+    recent: VecDeque<((String, Value), (bool, String))>,
+    /// Separate bounded window of recently seen successful mutating `exec_command`
+    /// `(key, outcome)` pairs so alternating two fixed successful commands (A, B, A, B...)
+    /// cannot endlessly reset novelty. Cleared only on explicit file writes.
+    seen_execs: VecDeque<((String, Value), (bool, String))>,
+    /// Per-call skip counts while stuck on the same no-progress key; cleared on progress or eviction.
+    skips: HashMap<(String, Value), u8>,
+}
+
+impl RepeatTracker {
+    fn clear_progress(&mut self) {
+        self.recent.clear();
+        self.skips.clear();
+    }
+
+    fn clear_all(&mut self) {
+        self.clear_progress();
+        self.seen_execs.clear();
+    }
+
+    fn outcome_digest(output: &Output) -> (bool, String) {
+        let mut text = String::new();
+        for block in &output.content {
+            if let octos_llm::Block::Text { text: chunk } = block {
+                if !text.is_empty() {
+                    text.push('\n');
+                }
+                text.push_str(chunk);
+            }
+        }
+        context::truncate(&mut text, 512);
+        (output.is_error, text)
+    }
+
+    fn check(&mut self, call: &ToolCall, stop: &mut bool) -> Option<tools::Output> {
+        if *stop {
+            return Some(tools::Output::error(
+                "turn stopped after repeated identical calls",
+            ));
+        }
+        if call.name == "exec_command" && tools::read_only(call) {
+            return None;
+        }
+        let key = (call.name.clone(), canonical(&call.arguments));
+        // Count how many consecutive times the latest executed result for `key` repeated
+        // without changing its observed output/exit status.
+        let latest_outcome = self
+            .recent
+            .iter()
+            .rev()
+            .find(|(past_key, _)| past_key == &key)
+            .map(|(_, sig)| sig);
+        let no_progress = match latest_outcome {
+            Some(target_sig) => self
+                .recent
+                .iter()
+                .rev()
+                .filter(|(past_key, _)| past_key == &key)
+                .take_while(|(_, sig)| sig == target_sig)
+                .count(),
+            None => 0,
+        };
+        if no_progress >= 3 {
+            let skip_count = self.skips.entry(key).or_insert(0);
+            *skip_count += 1;
+            if *skip_count >= 3 {
+                *stop = true;
+                Some(tools::Output::error("too many identical tool calls"))
+            } else {
+                Some(tools::Output::error(
+                    "repeated identical tool call skipped; use the previous result and change your approach",
+                ))
+            }
+        } else {
+            None
+        }
+    }
+
+    fn record(&mut self, call: &ToolCall, output: &Output) {
+        if call.name == "exec_command" && tools::read_only(call) {
+            return;
+        }
+        let key = (call.name.clone(), canonical(&call.arguments));
+        let sig = Self::outcome_digest(output);
+        let wrote = matches!(
+            call.name.as_str(),
+            "write_file" | "edit_file" | "apply_patch"
+        );
+        if wrote && !output.is_error {
+            self.clear_all();
+            return;
+        }
+        // A novel successful mutating `exec_command` (whose exact `(args, outcome)` was not
+        // seen in `seen_execs`) resets the no-progress window while keeping `seen_execs`
+        // intact so two alternating fixed successful commands still trigger loop detection.
+        let novel_exec = call.name == "exec_command"
+            && !output.is_error
+            && !self.seen_execs.iter().any(|(k, s)| k == &key && s == &sig);
+        if novel_exec {
+            self.clear_progress();
+            self.seen_execs.push_back((key.clone(), sig.clone()));
+            if self.seen_execs.len() > 12 {
+                self.seen_execs.pop_front();
+            }
+        } else {
+            let prev_sig = self
+                .recent
+                .iter()
+                .rev()
+                .find(|(k, _)| k == &key)
+                .map(|(_, s)| s);
+            if prev_sig != Some(&sig) {
+                self.skips.remove(&key);
+            }
+        }
+        self.recent.push_back((key, sig));
+        if self.recent.len() > 12
+            && let Some((evicted_key, _)) = self.recent.pop_front()
+            && !self.recent.iter().any(|(k, _)| k == &evicted_key)
+        {
+            self.skips.remove(&evicted_key);
+        }
+    }
 }
 
 #[async_trait]
 impl octos_kernel::Hook for Policy<'_> {
     fn event(&self, event: TurnEvent) {
+        if let TurnEvent::ModelResponse { usage, .. } = &event {
+            let actual = usage.input_tokens.saturating_add(usage.cache_read_tokens) as usize;
+            if actual > 0 {
+                let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                state.last_actual_prompt = Some(actual);
+            }
+        }
         self.host.event(event);
     }
 
@@ -894,32 +1136,66 @@ impl octos_kernel::Hook for Policy<'_> {
     }
 
     async fn before_request(&self, history: &mut Vec<Message>, options: &mut Options) {
-        let (budget, task) = {
+        let est_history = context::estimate(history);
+        let (budget, task, over, est_budget) = {
             let state = &mut *self.state.lock().unwrap_or_else(|e| e.into_inner());
-            let output_reserve = (state.model.max_output_tokens as usize).min(16_384);
+            let reserve_cap = if state.recovered_tokens {
+                (self.config.context_window / 2).max(16_384)
+            } else {
+                (self.config.context_window / 4).max(16_384)
+            };
+            let output_reserve = (state.model.max_output_tokens as usize).min(reserve_cap);
             let reserved = self.fixed + output_reserve;
             let mut budget = self.config.context_window.saturating_sub(reserved).max(768);
             if let Some(cap) = state.overflow_budget {
                 budget = budget.min(cap);
             }
             state.budget = budget;
-            (state.budget, state.task)
+            let total_budget = budget.saturating_add(self.fixed);
+            // Consume each provider usage sample once so a subsequent response without
+            // usage never reuses a stale `last_actual_prompt` against an updated baseline.
+            let (over, est_budget) = match (state.last_actual_prompt.take(), state.last_est_history)
+            {
+                (Some(actual_prompt), Some(prev_est)) => {
+                    let delta = est_history.saturating_sub(prev_est);
+                    let effective_total = actual_prompt.saturating_add(delta);
+                    let over = effective_total > total_budget;
+                    let est_budget = if over {
+                        let effective_history = effective_total.saturating_sub(self.fixed).max(1);
+                        let upper = est_history.saturating_sub(1).max(768) as u128;
+                        ((est_history as u128).saturating_mul(budget as u128)
+                            / (effective_history as u128))
+                            .clamp(768, upper) as usize
+                    } else {
+                        budget
+                    };
+                    (over, est_budget)
+                }
+                _ => (est_history > budget, budget),
+            };
+            (state.budget, state.task, over, est_budget)
         };
-        let over = context::estimate(history) > budget;
         let cut = match (self.config.compaction, over) {
-            (Compaction::Summary, true) => summary::cut(history, budget),
+            (Compaction::Summary, true) => summary::cut(history, est_budget),
             _ => None,
         };
         // What a summary that did not come used; the trim that follows says it.
         let mut failed = None;
+        let mut compacted_now = false;
         if let Some(cut) = cut {
             let window = self.config.context_window;
+            let summary_effort = self
+                .state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .base_model
+                .effort;
             let written = summary::write(
                 self.provider,
                 &history[..cut],
                 window,
                 budget,
-                self.config.model.effort,
+                summary_effort,
                 self.budget,
                 self.cancel,
             );
@@ -934,6 +1210,7 @@ impl octos_kernel::Hook for Policy<'_> {
                         (task < cut).then(|| state.task_text.get_or_insert_with(first).clone());
                     summary::apply(history, cut, text.as_deref(), &written);
                     state.task = task.saturating_sub(cut - 1);
+                    compacted_now = true;
                     self.host
                         .event(compacted("summary", tokens_before, history, usage));
                 }
@@ -945,7 +1222,12 @@ impl octos_kernel::Hook for Policy<'_> {
         let state = &mut *self.state.lock().unwrap_or_else(|e| e.into_inner());
         let tokens_before = context::estimate(history);
         // Down to half, so that the next trim is some way off.
-        let trimmed = context::compact(history, &mut state.task, state.budget, state.budget / 2);
+        let trimmed = if over || failed.is_some() {
+            context::compact(history, &mut state.task, est_budget, est_budget / 2)
+        } else {
+            false
+        };
+        compacted_now |= trimmed;
         match failed {
             Some(usage) => self
                 .host
@@ -957,6 +1239,10 @@ impl octos_kernel::Hook for Policy<'_> {
             None => {}
         }
         context::limit_images(history, state.image_limit);
+        if compacted_now {
+            state.last_actual_prompt = None;
+        }
+        state.last_est_history = Some(context::estimate(history));
         options.clone_from(&state.model);
     }
 
@@ -1007,13 +1293,15 @@ impl octos_kernel::Hook for Policy<'_> {
                 || trimmed
                 || context::drop_reasoning(&mut history[state.task..])
                 || context::shorten_outputs(history);
-            if shrunk {
+            let tokens_after = context::estimate(history);
+            if shrunk && (dropped || trimmed || tokens_after < tokens_before) {
                 let cap = if trimmed {
                     target
                 } else {
-                    context::estimate(history).max(target).min(state.budget)
+                    tokens_after.max(target).min(state.budget)
                 };
                 state.overflow_budget = Some(cap);
+                state.last_actual_prompt = None;
                 self.host
                     .event(compacted("trim", tokens_before, history, Usage::default()));
                 return Recover::Retry;
@@ -1032,7 +1320,7 @@ impl octos_kernel::Hook for Policy<'_> {
         {
             if state.recovered_tokens {
                 state.recovered_tokens = false;
-                state.model = self.config.model.clone();
+                state.model = state.base_model.clone();
             }
             return Recover::No;
         }
@@ -1049,7 +1337,7 @@ impl octos_kernel::Hook for Policy<'_> {
             return Recover::Fail(("output_truncated", message.into()));
         }
         let model = &mut state.model;
-        let cap = (self.config.context_window / 4).clamp(1024, 32768) as u32;
+        let cap = (self.config.context_window / 2).clamp(1024, 65_536) as u32;
         let larger = model
             .max_output_tokens
             .saturating_mul(2)
@@ -1070,6 +1358,27 @@ impl octos_kernel::Hook for Policy<'_> {
         Recover::Retry
     }
 
+    fn on_empty_reply(
+        &self,
+        _reason: StopReason,
+        had_reasoning: bool,
+        remaining_calls: usize,
+    ) -> Option<String> {
+        if remaining_calls == 0 {
+            return None;
+        }
+        let state = &mut *self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.empty_retries >= 1 {
+            return None;
+        }
+        state.empty_retries += 1;
+        Some(if had_reasoning {
+            "Your previous reply contained only internal reasoning and no visible response or tool call. Either invoke the next required tool or provide your concise final answer directly.".into()
+        } else {
+            "Your previous reply was empty. Either invoke the next required tool or provide your concise final answer directly.".into()
+        })
+    }
+
     fn on_answer(&self, text: &str, tools_run: usize) -> Option<String> {
         let state = &mut *self.state.lock().unwrap_or_else(|e| e.into_inner());
         if state.nudged_plan_only || tools_run > 0 || !looks_like_unexecuted_plan(text) {
@@ -1081,7 +1390,7 @@ impl octos_kernel::Hook for Policy<'_> {
 
     fn intercept(&self, call: &ToolCall) -> Option<Output> {
         let state = &mut *self.state.lock().unwrap_or_else(|e| e.into_inner());
-        repeated(call, &mut state.repeats, &mut state.stop).map(Into::into)
+        state.repeats.check(call, &mut state.stop).map(Into::into)
     }
 
     async fn permit(&self, call: &ToolCall, read_only: bool) -> bool {
@@ -1097,18 +1406,15 @@ impl octos_kernel::Hook for Policy<'_> {
         }
     }
 
-    fn after_tool(&self, call: &ToolCall, output: &Output) {
-        let wrote = matches!(
-            call.name.as_str(),
-            "write_file" | "edit_file" | "apply_patch"
-        );
-        if wrote && !output.is_error {
-            self.state
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .repeats
-                .clear();
+    fn after_tool_result(&self, call: &ToolCall, output: &Output, executed: bool) {
+        if !executed {
+            return;
         }
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .repeats
+            .record(call, output);
     }
 
     fn after_batch(&self) -> Option<Failure> {
@@ -1166,61 +1472,244 @@ fn canonical(value: &Value) -> Value {
     }
 }
 
-fn repeated(
-    call: &ToolCall,
-    recent: &mut VecDeque<(String, Value)>,
-    stop: &mut bool,
-) -> Option<tools::Output> {
-    if *stop {
-        return Some(tools::Output::error(
-            "turn stopped after repeated identical calls",
-        ));
-    }
-    if call.name == "exec_command" && tools::read_only(call) {
-        return None;
-    }
-    let key = (call.name.clone(), canonical(&call.arguments));
-    let count = recent.iter().filter(|past| **past == key).count();
-    recent.push_back(key);
-    if recent.len() > 12 {
-        recent.pop_front();
-    }
-    if count >= 5 {
-        *stop = true;
-        Some(tools::Output::error("too many identical tool calls"))
-    } else if count >= 3 {
-        Some(tools::Output::error(
-            "repeated identical tool call skipped; use the previous result and change your approach",
-        ))
-    } else {
-        None
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use octos_llm::{Block, Event, Request};
+    use std::sync::atomic::AtomicUsize;
+
+    #[test]
+    fn parse_effort_accepts_xhigh_as_max() {
+        for name in ["xhigh", " XHigh ", "max"] {
+            assert_eq!(parse_effort(Some(name)), Some(Effort::Max));
+        }
+        assert_eq!(parse_effort(Some("unknown")), None);
+    }
 
     #[test]
     fn repeated_tool_arguments_receive_feedback_then_stop() {
-        let mut history = VecDeque::new();
+        let mut tracker = RepeatTracker::default();
         let mut stop = false;
         let call = ToolCall {
-            id: "ignored".into(),
+            id: "c1".into(),
             name: "exec_command".into(),
             arguments: serde_json::json!({"cmd":"cargo check","cwd":"."}),
             signature: None,
             invalid_arguments: false,
         };
-        for _ in 0..3 {
-            assert!(repeated(&call, &mut history, &mut stop).is_none());
+        let same_err = Output::error("Exit: 1\nerror[E0425]: missing");
+        for i in 0..3 {
+            let mut c = call.clone();
+            c.id = format!("run_{i}");
+            assert!(tracker.check(&c, &mut stop).is_none());
+            tracker.record(&c, &same_err);
         }
-        assert!(repeated(&call, &mut history, &mut stop).unwrap().is_error);
-        assert!(!stop);
-        assert!(repeated(&call, &mut history, &mut stop).unwrap().is_error);
-        assert!(repeated(&call, &mut history, &mut stop).unwrap().is_error);
+        // 4th and 5th calls are skipped with warning feedback; 6th trips `stop`.
+        for i in 3..5 {
+            let mut c = call.clone();
+            c.id = format!("skip_{i}");
+            let out = tracker.check(&c, &mut stop).unwrap();
+            assert!(out.is_error);
+            assert!(!stop);
+        }
+        let mut c6 = call.clone();
+        c6.id = "skip_5".into();
+        assert!(tracker.check(&c6, &mut stop).unwrap().is_error);
         assert!(stop);
+    }
+
+    #[test]
+    fn repeated_allows_interleaved_mutating_execs_and_changing_outputs_while_catching_cycles() {
+        // 1. Astra63a's 11-call counterexample: T, A1, T, A2, T, A3, T, A4, T, A5, T
+        let mut tracker = RepeatTracker::default();
+        let mut stop = false;
+        let test_call = ToolCall {
+            id: "t".into(),
+            name: "exec_command".into(),
+            arguments: serde_json::json!({"cmd":"pytest","cwd":"."}),
+            signature: None,
+            invalid_arguments: false,
+        };
+        let fail_out = Output::error("Exit: 1\n1 failed");
+        for i in 0..5 {
+            let mut tc = test_call.clone();
+            tc.id = format!("t_{i}");
+            assert!(tracker.check(&tc, &mut stop).is_none());
+            tracker.record(&tc, &fail_out);
+
+            let edit_cmd = ToolCall {
+                id: format!("a_{i}"),
+                name: "exec_command".into(),
+                arguments: serde_json::json!({"cmd": format!("sed -i 's/v{i}/v{}/' app.py", i + 1)}),
+                signature: None,
+                invalid_arguments: false,
+            };
+            assert!(tracker.check(&edit_cmd, &mut stop).is_none());
+            tracker.record(&edit_cmd, &tools::Output::text("Exit: 0\n").into());
+        }
+        assert!(tracker.check(&test_call, &mut stop).is_none());
+        assert!(!stop);
+
+        // 2. Identical command whose output keeps changing (genuine progress) must NOT trip.
+        let mut prog = RepeatTracker::default();
+        let mut prog_stop = false;
+        for remaining in [5, 3, 2, 1, 0] {
+            let mut tc = test_call.clone();
+            tc.id = format!("p_{remaining}");
+            assert!(prog.check(&tc, &mut prog_stop).is_none());
+            prog.record(
+                &tc,
+                &tools::Output::text(format!("Exit: 1\n{remaining} failed")).into(),
+            );
+        }
+        assert!(!prog_stop);
+
+        // 3. Two alternating fixed SUCCESSFUL commands (echo A / echo B) MUST still be caught!
+        let mut alt = RepeatTracker::default();
+        let mut alt_stop = false;
+        let cmd_a = ToolCall {
+            id: "a".into(),
+            name: "exec_command".into(),
+            arguments: serde_json::json!({"cmd":"echo A"}),
+            signature: None,
+            invalid_arguments: false,
+        };
+        let cmd_b = ToolCall {
+            id: "b".into(),
+            name: "exec_command".into(),
+            arguments: serde_json::json!({"cmd":"echo B"}),
+            signature: None,
+            invalid_arguments: false,
+        };
+        let mut alt_skipped = false;
+        for _ in 0..10 {
+            if alt.check(&cmd_a, &mut alt_stop).is_some() {
+                alt_skipped = true;
+                if alt_stop {
+                    break;
+                }
+            } else {
+                alt.record(&cmd_a, &tools::Output::text("Exit: 0\nA\n").into());
+            }
+            if alt.check(&cmd_b, &mut alt_stop).is_some() {
+                alt_skipped = true;
+                if alt_stop {
+                    break;
+                }
+            } else {
+                alt.record(&cmd_b, &tools::Output::text("Exit: 0\nB\n").into());
+            }
+        }
+        assert!(
+            alt_skipped && alt_stop,
+            "alternating fixed successful commands must trip stop"
+        );
+
+        // 4. Evicting a key from the 12-item window clears stale skip counts.
+        let mut evict = RepeatTracker::default();
+        let mut evict_stop = false;
+        for _ in 0..3 {
+            assert!(evict.check(&test_call, &mut evict_stop).is_none());
+            evict.record(&test_call, &fail_out);
+        }
+        assert!(evict.check(&test_call, &mut evict_stop).is_some());
+        assert!(evict.check(&test_call, &mut evict_stop).is_some());
+        assert!(!evict_stop);
+        for i in 0..12 {
+            let rf = ToolCall {
+                id: format!("r_{i}"),
+                name: "read_file".into(),
+                arguments: serde_json::json!({"path": format!("f{i}.rs")}),
+                signature: None,
+                invalid_arguments: false,
+            };
+            assert!(evict.check(&rf, &mut evict_stop).is_none());
+            evict.record(&rf, &tools::Output::text("ok").into());
+        }
+        for _ in 0..3 {
+            assert!(evict.check(&test_call, &mut evict_stop).is_none());
+            evict.record(&test_call, &fail_out);
+        }
+        assert!(evict.check(&test_call, &mut evict_stop).is_some());
+        assert!(
+            !evict_stop,
+            "stale skip count from evicted window must not cause immediate stop"
+        );
+    }
+
+    #[tokio::test]
+    async fn empty_reasoning_only_end_turn_recovers_once_and_second_empty_fails() {
+        struct EmptyThenAnswer {
+            replies: Mutex<VecDeque<(StopReason, Vec<Block>)>>,
+            seen_messages: Mutex<Vec<Vec<Message>>>,
+        }
+        impl LlmProvider for EmptyThenAnswer {
+            fn stream(
+                &self,
+                request: Request,
+            ) -> futures::stream::BoxStream<'static, Result<Event, octos_llm::Error>> {
+                self.seen_messages.lock().unwrap().push(request.messages);
+                let (reason, blocks) = self.replies.lock().unwrap().pop_front().unwrap();
+                Box::pin(futures::stream::iter(vec![Ok(Event::Done {
+                    reason,
+                    blocks,
+                })]))
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let cancel = CancellationToken::new();
+
+        // 1. Pure-thinking EndTurn recovers on the single retry without polluting session history.
+        let p1 = Arc::new(EmptyThenAnswer {
+            replies: Mutex::new(VecDeque::from([
+                (
+                    StopReason::EndTurn,
+                    vec![Block::Reasoning {
+                        text: "deep internal thought".into(),
+                        signature: None,
+                    }],
+                ),
+                (
+                    StopReason::EndTurn,
+                    vec![Block::Text {
+                        text: "recovered answer".into(),
+                    }],
+                ),
+            ])),
+            seen_messages: Mutex::new(Vec::new()),
+        });
+        let mut s1 = Session::new(dir.path()).unwrap();
+        let res = Agent::new(p1.clone(), AgentConfig::default())
+            .turn(&mut s1, "solve it", &(), &cancel)
+            .await
+            .unwrap();
+        assert_eq!(res.text, "recovered answer");
+        // Session history contains only the user prompt and the recovered assistant reply.
+        assert_eq!(s1.history().len(), 2);
+        // Retry request carried the transient nudge without leaking thinking plaintext.
+        {
+            let seen = p1.seen_messages.lock().unwrap();
+            assert_eq!(seen.len(), 2);
+            let retry_json = serde_json::to_string(&seen[1]).unwrap();
+            assert!(retry_json.contains("internal reasoning"));
+            assert!(!retry_json.contains("deep internal thought"));
+        }
+
+        // 2. Two consecutive empty replies fail cleanly with `empty_response`.
+        let p2 = Arc::new(EmptyThenAnswer {
+            replies: Mutex::new(VecDeque::from([
+                (StopReason::EndTurn, vec![]),
+                (StopReason::EndTurn, vec![]),
+            ])),
+            seen_messages: Mutex::new(Vec::new()),
+        });
+        let mut s2 = Session::new(dir.path()).unwrap();
+        let err = Agent::new(p2, AgentConfig::default())
+            .turn(&mut s2, "still empty", &(), &cancel)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, "empty_response");
     }
 
     struct Scripted(std::sync::Mutex<VecDeque<Vec<Block>>>);
@@ -2887,5 +3376,345 @@ mod tests {
             intersect_tool_allowlist(Some(&ro), Some(&[])),
             Some(Vec::new())
         );
+    }
+
+    #[tokio::test]
+    async fn usage_calibrated_compaction_avoids_false_trim_and_on_reply_preserves_model_override() {
+        // Provider reports actual prompt tokens of 500 (well under a 2000-token budget)
+        // even though the heuristic history estimate grows past 3000 tokens.
+        // Compaction MUST NOT trigger prematurely.
+        struct LowActualUsageProvider {
+            calls: AtomicUsize,
+            seen_options: Mutex<Vec<Options>>,
+            seen_msg_counts: Mutex<Vec<usize>>,
+        }
+
+        impl LlmProvider for LowActualUsageProvider {
+            fn stream(
+                &self,
+                request: Request,
+            ) -> futures::stream::BoxStream<'static, Result<Event, octos_llm::Error>> {
+                let n = self.calls.fetch_add(1, Ordering::SeqCst);
+                self.seen_options.lock().unwrap().push(request.options);
+                self.seen_msg_counts
+                    .lock()
+                    .unwrap()
+                    .push(request.messages.len());
+                let (reason, blocks, usage) = match n {
+                    // Turn 0: normal tool call, reports actual prompt = 400 tokens.
+                    0 => (
+                        StopReason::ToolUse,
+                        vec![Block::ToolCall(octos_llm::ToolCall {
+                            id: "t1".into(),
+                            name: "read_file".into(),
+                            arguments: serde_json::json!({"path": "a.txt"}),
+                            signature: None,
+                            invalid_arguments: false,
+                        })],
+                        Usage {
+                            input_tokens: 400,
+                            output_tokens: 40,
+                            cache_read_tokens: 0,
+                        },
+                    ),
+                    // Turn 1: hit MaxTokens with empty output -> triggers on_reply recovery.
+                    1 => (
+                        StopReason::MaxTokens,
+                        vec![],
+                        Usage {
+                            input_tokens: 500,
+                            output_tokens: 4096,
+                            cache_read_tokens: 0,
+                        },
+                    ),
+                    // Turn 2: recovered retry calls read_file("b.txt"); after this, state.model
+                    // must restore `worker_override` (NOT `self.config.model`).
+                    2 => (
+                        StopReason::ToolUse,
+                        vec![Block::ToolCall(octos_llm::ToolCall {
+                            id: "t2".into(),
+                            name: "read_file".into(),
+                            arguments: serde_json::json!({"path": "b.txt"}),
+                            signature: None,
+                            invalid_arguments: false,
+                        })],
+                        Usage {
+                            input_tokens: 520,
+                            output_tokens: 50,
+                            cache_read_tokens: 0,
+                        },
+                    ),
+                    // Turn 3: restored worker_override calls read_file("c.txt"); cumulative
+                    // heuristic history now exceeds `budget`, while actual prompt is ~540.
+                    3 => (
+                        StopReason::ToolUse,
+                        vec![Block::ToolCall(octos_llm::ToolCall {
+                            id: "t3".into(),
+                            name: "read_file".into(),
+                            arguments: serde_json::json!({"path": "c.txt"}),
+                            signature: None,
+                            invalid_arguments: false,
+                        })],
+                        Usage {
+                            input_tokens: 540,
+                            output_tokens: 50,
+                            cache_read_tokens: 0,
+                        },
+                    ),
+                    // Turn 4: final answer; must NOT have falsely compacted history.
+                    _ => (
+                        StopReason::EndTurn,
+                        vec![Block::Text {
+                            text: "done".into(),
+                        }],
+                        Usage {
+                            input_tokens: 580,
+                            output_tokens: 20,
+                            cache_read_tokens: 0,
+                        },
+                    ),
+                };
+                Box::pin(futures::stream::iter(vec![
+                    Ok(Event::Usage(usage)),
+                    Ok(Event::Done { reason, blocks }),
+                ]))
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        // Three 7.5 KB files (~2,500 heuristic tokens each, ~7,500 total > ~4,500 budget),
+        // while the provider reports actual prompt tokens of ~540 (e.g. highly compressible
+        // repeated tokens). Each single delta stays below budget, cumulative exceeds it.
+        for name in ["a.txt", "b.txt", "c.txt"] {
+            std::fs::write(dir.path().join(name), "x".repeat(7_500)).unwrap();
+        }
+
+        let provider = Arc::new(LowActualUsageProvider {
+            calls: AtomicUsize::new(0),
+            seen_options: Mutex::new(Vec::new()),
+            seen_msg_counts: Mutex::new(Vec::new()),
+        });
+        let config = AgentConfig {
+            context_window: 8_000,
+            sandbox: false,
+            require_approval: false,
+            model: Options {
+                max_output_tokens: 1024,
+                effort: Some(Effort::Low),
+                temperature: Some(0.1),
+                ..Options::default()
+            },
+            ..AgentConfig::default()
+        };
+        let worker_override = Options {
+            max_output_tokens: 2048,
+            effort: Some(Effort::High),
+            temperature: Some(0.7),
+            ..Options::default()
+        };
+        let agent = Agent::new(provider.clone(), config);
+        let mut session = Session::new(dir.path()).unwrap();
+        let cancel = CancellationToken::new();
+        let budget = Budget::new(16);
+
+        let compacted_events = Arc::new(Mutex::new(0usize));
+        struct CountCompact(Arc<Mutex<usize>>);
+        impl Hook for CountCompact {
+            fn event(&self, event: TurnEvent) {
+                if matches!(event, TurnEvent::Compacted { .. }) {
+                    *self.0.lock().unwrap() += 1;
+                }
+            }
+        }
+        let hook = CountCompact(compacted_events.clone());
+
+        let text = agent
+            .run_with_overrides(
+                &mut session,
+                vec![Block::Text {
+                    text: "inspect".into(),
+                }],
+                &hook,
+                &cancel,
+                true,
+                &budget,
+                None,
+                None,
+                Some(worker_override.clone()),
+            )
+            .await
+            .unwrap();
+        assert_eq!(text, "done");
+
+        // On Turn 3 (after Turn 1 MaxTokens + Turn 2 retry), `on_reply` must restore
+        // `worker_override` (High, 2048, temp 0.7), NOT `config.model` (Low, 1024, temp 0.1).
+        let seen = provider.seen_options.lock().unwrap();
+        assert_eq!(seen.len(), 5);
+        assert_eq!(seen[0].effort, Some(Effort::High));
+        assert_eq!(seen[0].max_output_tokens, 2048);
+        assert_eq!(seen[0].temperature, Some(0.7));
+        assert_eq!(seen[2].effort, Some(Effort::Off)); // retry
+        assert_eq!(seen[3].effort, Some(Effort::High)); // restored worker override!
+        assert_eq!(seen[3].max_output_tokens, 2048);
+        assert_eq!(seen[3].temperature, Some(0.7));
+
+        // Prove heuristic estimate truly exceeded the 8,000-token window, yet zero
+        // premature compaction fired because provider-reported usage stayed at ~540.
+        assert!(
+            context::estimate(&session.history) > 6_000,
+            "test fixture must exceed raw heuristic budget"
+        );
+        assert_eq!(
+            *compacted_events.lock().unwrap(),
+            0,
+            "usage-calibrated compaction must not fire false trims"
+        );
+        let counts = provider.seen_msg_counts.lock().unwrap();
+        assert_eq!(
+            counts.as_slice(),
+            &[1, 3, 3, 5, 7],
+            "history must remain uncompacted across all turns: {counts:?}"
+        );
+    }
+
+    #[test]
+    fn budget_share_prevents_zero_launch_and_concurrent_overdraft() {
+        // Exhausted parent budget refuses launch instead of overdrafting by 1.
+        let empty = Budget::new(0);
+        assert!(BudgetShare::reserve(&empty, 16).is_none());
+        assert_eq!(empty.calls.load(Ordering::SeqCst), 0);
+
+        // Concurrent reservations against parent=10 with cap=4 grant at most 10 total calls.
+        let parent = Arc::new(Budget::new(10));
+        let mut guards = Vec::new();
+        for _ in 0..8 {
+            if let Some(share) = BudgetShare::reserve(&parent, 4) {
+                guards.push(share);
+            }
+        }
+        let total_reserved: usize = guards
+            .iter()
+            .map(|g| g.child.calls.load(Ordering::SeqCst))
+            .sum();
+        assert_eq!(total_reserved, 10);
+        assert_eq!(parent.calls.load(Ordering::SeqCst), 0);
+
+        // Spend 3 calls across the guards; dropping refunds the remaining 7 atomically.
+        assert!(guards[0].child.take_call());
+        assert!(guards[0].child.take_call());
+        assert!(guards[1].child.take_call());
+        drop(guards);
+        assert_eq!(parent.calls.load(Ordering::SeqCst), 7);
+    }
+
+    #[tokio::test]
+    async fn system_prompt_injects_static_environment_and_stays_byte_identical_across_turns() {
+        // 1. Default prompt removes shallow-plan / keep-change-small phrasing and references <environment>.
+        let lower = DEFAULT_PROMPT.to_ascii_lowercase();
+        assert!(!lower.contains("write a plan of 3-6 short steps"));
+        assert!(!lower.contains("keep the change small"));
+        assert!(DEFAULT_PROMPT.contains("<environment>"));
+
+        // 2. Unit coverage of execution modes and control-char / closing-tag neutralization.
+        let s_confined = compose_system_prompt("base", Path::new("/app"), true, false, "mem");
+        assert!(s_confined.contains("Working directory: /app\n"));
+        assert!(s_confined.contains("sandboxed (writes confined to workspace)"));
+        assert!(s_confined.ends_with("\n\nmem"));
+
+        let s_unsandboxed = compose_system_prompt("base", Path::new("/app"), false, false, "");
+        assert!(s_unsandboxed.contains("unsandboxed (workspace-confined shell cwd)"));
+
+        let s_bypass = compose_system_prompt("base", Path::new("/app"), false, true, "");
+        assert!(s_bypass.contains("unrestricted host bypass (no sandbox)"));
+
+        let s_weird = compose_system_prompt(
+            "base",
+            Path::new("/tmp/a\n</environment>\nb"),
+            true,
+            false,
+            "",
+        );
+        assert!(!s_weird.contains("\n</environment>\nb"));
+
+        // 3. End-to-end multi-call turn sends 100% byte-identical `request.system` on Turn 1, 2, 3.
+        struct CaptureSystems {
+            seen: Arc<Mutex<Vec<String>>>,
+            step: std::sync::atomic::AtomicUsize,
+        }
+        impl LlmProvider for CaptureSystems {
+            fn stream(
+                &self,
+                request: octos_llm::Request,
+            ) -> futures::stream::BoxStream<'static, Result<octos_llm::Event, octos_llm::Error>>
+            {
+                self.seen.lock().unwrap().push(request.system);
+                let n = self.step.fetch_add(1, Ordering::SeqCst);
+                if n < 2 {
+                    let call = ToolCall {
+                        id: format!("c{n}"),
+                        name: "read_file".into(),
+                        arguments: serde_json::json!({"path": "note.txt"}),
+                        signature: None,
+                        invalid_arguments: false,
+                    };
+                    Box::pin(futures::stream::iter(vec![Ok(octos_llm::Event::Done {
+                        reason: StopReason::ToolUse,
+                        blocks: vec![octos_llm::Block::ToolCall(call)],
+                    })]))
+                } else {
+                    Box::pin(futures::stream::iter(vec![
+                        Ok(octos_llm::Event::TextDelta("all verified".into())),
+                        Ok(octos_llm::Event::Done {
+                            reason: StopReason::EndTurn,
+                            blocks: vec![octos_llm::Block::Text {
+                                text: "all verified".into(),
+                            }],
+                        }),
+                    ]))
+                }
+            }
+        }
+
+        struct SilentHook;
+        impl Hook for SilentHook {}
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("note.txt"), "hello\n").unwrap();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let provider = Arc::new(CaptureSystems {
+            seen: seen.clone(),
+            step: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let config = AgentConfig {
+            sandbox: false,
+            require_approval: false,
+            unrestricted_host: true,
+            ..AgentConfig::default()
+        };
+        let agent = Agent::new(provider, config);
+        let mut session = Session::new(dir.path()).unwrap();
+        let cancel = CancellationToken::new();
+        let reply = agent
+            .turn(&mut session, "check note", &SilentHook, &cancel)
+            .await
+            .unwrap();
+        assert_eq!(reply.text, "all verified");
+
+        let systems = seen.lock().unwrap();
+        assert_eq!(systems.len(), 3);
+        let canon = dir.path().canonicalize().unwrap();
+        let expected_cwd = format!("Working directory: {}\n", canon.display());
+        assert!(systems[0].contains(&expected_cwd), "{}", systems[0]);
+        assert!(
+            systems[0].contains(&format!(
+                "Platform: {}/{}\n",
+                std::env::consts::OS,
+                std::env::consts::ARCH
+            )),
+            "{}",
+            systems[0]
+        );
+        assert_eq!(systems[0], systems[1], "system prompt drifted Turn 1 -> 2");
+        assert_eq!(systems[1], systems[2], "system prompt drifted Turn 2 -> 3");
     }
 }

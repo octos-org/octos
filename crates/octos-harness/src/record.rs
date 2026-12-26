@@ -49,10 +49,17 @@ impl Record {
         match event {
             TurnEvent::Text { text } => open.text.push_str(text),
             TurnEvent::Reasoning { text } => open.reasoning.push_str(text),
-            // The draft is being replaced; what was written of it is dropped.
+            // The draft is being replaced; record the reset metadata before dropping partial buffers.
             TurnEvent::Reset => {
+                let dropped_text_bytes = open.text.len();
+                let dropped_reasoning_bytes = open.reasoning.len();
                 open.text.clear();
                 open.reasoning.clear();
+                open.line(json!({
+                    "type": "reset",
+                    "dropped_text_bytes": dropped_text_bytes,
+                    "dropped_reasoning_bytes": dropped_reasoning_bytes,
+                }));
             }
             event => {
                 if matches!(event, TurnEvent::ModelResponse { .. }) {
@@ -109,12 +116,16 @@ mod tests {
             })),
         };
 
-        // Turn 1 streams partial text/reasoning then cancels before ModelResponse.
+        // Turn 1 streams partial text/reasoning, receives Reset, then cancels before ModelResponse.
         record.event(&TurnEvent::Reasoning {
             text: "aborted thought".into(),
         });
         record.event(&TurnEvent::Text {
             text: "aborted text".into(),
+        });
+        record.event(&TurnEvent::Reset);
+        record.event(&TurnEvent::Reasoning {
+            text: "cancelled retry thought".into(),
         });
         record.event(&TurnEvent::Terminal {
             result: Err(TurnError {
@@ -152,6 +163,12 @@ mod tests {
             .lines()
             .map(|l| serde_json::from_str(l).unwrap())
             .collect();
+        let reset = lines
+            .iter()
+            .find(|v| v["type"] == "reset")
+            .expect("reset line");
+        assert_eq!(reset["dropped_text_bytes"], "aborted text".len());
+        assert_eq!(reset["dropped_reasoning_bytes"], "aborted thought".len());
         let assistant = lines
             .iter()
             .find(|v| v["type"] == "assistant")

@@ -12,6 +12,8 @@ use std::{
 use cap_primitives::{ambient_authority, fs as cap};
 use eyre::{Result, bail, eyre};
 
+use crate::fs_pool::Operation;
+
 const MAX_FILE: u64 = 8 * 1024 * 1024;
 const MAX_MEMORY_BYTES: usize = 16 * 1024;
 static TEMP_FILE_ID: AtomicU64 = AtomicU64::new(0);
@@ -21,11 +23,13 @@ pub(crate) struct Workspace {
     root: PathBuf,
     dir: Arc<File>,
     read_roots: Vec<(PathBuf, Arc<File>)>,
+    operation: Option<Arc<Operation>>,
 }
 
 pub(crate) struct Location {
     dir: File,
     relative: PathBuf,
+    operation: Option<Arc<Operation>>,
 }
 
 impl Workspace {
@@ -36,7 +40,13 @@ impl Workspace {
             root,
             dir: Arc::new(dir),
             read_roots: Vec::new(),
+            operation: None,
         })
+    }
+
+    pub(crate) fn with_operation(mut self, operation: Arc<Operation>) -> Self {
+        self.operation = Some(operation);
+        self
     }
 
     pub(crate) fn with_read_roots(mut self, roots: Vec<PathBuf>) -> Self {
@@ -75,6 +85,7 @@ impl Workspace {
                             .all(|c| matches!(c, Component::Normal(_) | Component::CurDir))
                     {
                         return Ok(Location {
+                            operation: self.operation.clone(),
                             dir: dir.try_clone()?,
                             relative: if relative.as_os_str().is_empty() {
                                 ".".into()
@@ -111,6 +122,7 @@ impl Workspace {
             }
             let relative = components.as_path();
             return Ok(Location {
+                operation: self.operation.clone(),
                 dir: cap::open_ambient_dir(&separator, ambient_authority())?,
                 relative: if relative.as_os_str().is_empty() {
                     ".".into()
@@ -131,6 +143,7 @@ impl Workspace {
             bail!("path must stay inside the session workspace");
         }
         Ok(Location {
+            operation: self.operation.clone(),
             dir: self.dir.try_clone()?,
             relative: if relative.as_os_str().is_empty() {
                 ".".into()
@@ -246,14 +259,18 @@ impl Location {
         }
         let parent = cap::open_dir(&self.dir, parent)?;
         let name = Path::new(name);
-        let existing_permissions = match cap::stat(&parent, name, cap::FollowSymlinks::No) {
-            Ok(metadata) if metadata.is_file() && !create_only => Some(metadata.permissions()),
+        #[cfg(unix)]
+        use cap_primitives::fs::MetadataExt as _;
+        let existing_meta = match cap::stat(&parent, name, cap::FollowSymlinks::No) {
+            Ok(metadata) if metadata.is_file() && !create_only => Some(metadata),
             Ok(_) if create_only => return Err(eyre!("file already exists")),
             Ok(_) => return Err(eyre!("write target must be a regular file")),
             Err(error) if error.kind() == io::ErrorKind::NotFound => None,
             Err(error) => return Err(error.into()),
         };
-        let permissions = explicit_permissions.or(existing_permissions);
+        #[cfg(unix)]
+        let existing_owner = existing_meta.as_ref().map(|m| (m.uid(), m.gid()));
+        let permissions = explicit_permissions.or_else(|| existing_meta.map(|m| m.permissions()));
         let temp = format!(
             ".octos-write-{}-{}",
             std::process::id(),
@@ -267,9 +284,23 @@ impl Location {
         )?;
         let result = (|| -> io::Result<()> {
             file.write_all(bytes)?;
+            // Preserve original file ownership (`uid:gid`) on Unix before restoring mode bits
+            // (chown can clear setuid/setgid) and before atomic rename. Best-effort so non-root
+            // edits of group-writable files still succeed when `fchown` returns EPERM.
+            #[cfg(unix)]
+            if let Some((uid, gid)) = existing_owner {
+                let _ = rustix::fs::fchown(
+                    &file,
+                    Some(rustix::fs::Uid::from_raw(uid)),
+                    Some(rustix::fs::Gid::from_raw(gid)),
+                );
+            }
             drop(file);
             if let Some(permissions) = permissions {
                 cap::set_permissions(&parent, temp, permissions)?;
+            }
+            if let Some(operation) = &self.operation {
+                operation.begin_commit()?;
             }
             if create_only {
                 cap::hard_link(&parent, temp, &parent, name)?;
@@ -286,6 +317,9 @@ impl Location {
     }
 
     pub(crate) fn remove(&self) -> Result<()> {
+        if let Some(operation) = &self.operation {
+            operation.begin_commit()?;
+        }
         cap::remove_file(&self.dir, &self.relative)?;
         Ok(())
     }
