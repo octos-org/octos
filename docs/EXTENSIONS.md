@@ -1,6 +1,6 @@
 # Octos 3.0 extensions and migration
 
-Octos 3.0 keeps the harness, server and CLI in [seven crates](../README.md#architecture-7-crates). The [upgrade instructions](../README.md#upgrading-from-2x) cover the data import. See [#4091](https://github.com/octos-org/octos/issues/4091) for the design discussion and benchmark history. The 2.x tree is available on [`release/v2`](https://github.com/octos-org/octos/tree/release/v2).
+Octos 3.0 keeps the core runtime, memory, harness, server and CLI in [eight crates](../README.md#architecture-8-crates). The [upgrade instructions](../README.md#upgrading-from-2x) cover the data import. See [#4091](https://github.com/octos-org/octos/issues/4091) for the design discussion and benchmark history. The 2.x tree is available on [`release/v2`](https://github.com/octos-org/octos/tree/release/v2).
 
 ## Legacy Feature Accounting (Honest Classification)
 
@@ -17,13 +17,13 @@ Each legacy module in 2.x falls into one of three categories: **Extracted (core 
 
 ### 2. Kept in 3.0 Core (Minimal Form)
 
-- **LLM, Kernel & Harness** (`octos-llm`, `octos-kernel`, `octos-harness`): L1 policy-free loop (`octos-kernel`) + L2 policy hooks, core tools (`exec_command`, `read_file`, `write_file`, `edit_file`, `apply_patch`, `search`, `subagent`, `workflow_run`), MCP client (`workflow_driver` 3-verb generic workflow runner supporting both persistent role-isolated agentic turns and packed single-turn multimodal jobs with `attachments` / `fresh_session` / `output_path` / `effort` / `max_output_tokens` + OASP work-group `straggler_boost`), `AGENTS.md`/`SKILL.md`/`MEMORY.md` + multi-file skill reference loading, Linux `bwrap` / Landlock+seccomp, macOS Seatbelt, Windows AppContainer sandbox, OpenAI (Chat Completions and Responses), Anthropic, Gemini, Vertex AI, OpenAI-compatible and OASP providers + `FallbackProvider` failover.
-- **Server, Store & CLI** (`octos-store`, `octos-ui-protocol`, `octos-server`, `octos-cli`): Thin Axum HTTP + OUP WS, SQLite WAL + JSONL store, solo mode + minimal multi-user (one-time login links, team invite links, `owner`/`editor`/`reviewer` RBAC), minimal unified `goal` + 5-field `cron`, `usage/summary`, `session/search`, `octos ext` & `octos skill`.
+- **LLM, Kernel, Memory & Harness** (`octos-llm`, `octos-kernel`, `octos-memory`, `octos-harness`): L1 policy-free loop (`octos-kernel`) + built-in three-tier personal memory engine (`octos-memory`: hot `MEMORY.md`, warm `bank/` entity pages, hybrid BM25 + HNSW `RecallStore`, `EpisodeStore`, injection screening, locked LLM `consolidate`) + L2 policy hooks, core coding & memory tools (`exec_command`, `read_file`, `write_file`, `edit_file`, `apply_patch`, `search`, `subagent`, `workflow_run`, `memory_search`, `memory_load`, `memory_note`, `record_memory_use`), MCP client (`workflow_driver` 3-verb generic workflow runner supporting both persistent role-isolated agentic turns and packed single-turn multimodal jobs with `attachments` / `fresh_session` / `output_path` / `effort` / `max_output_tokens` + OASP work-group `straggler_boost`), `AGENTS.md`/`SKILL.md`/`MEMORY.md` + multi-file skill reference loading, Linux `bwrap` / Landlock+seccomp, macOS Seatbelt, Windows AppContainer sandbox, OpenAI (Chat Completions, Responses, and `/embeddings`), Anthropic, Gemini, Vertex AI, OpenAI-compatible and OASP providers + `FallbackProvider` failover.
+- **Server, Store & CLI** (`octos-store`, `octos-ui-protocol`, `octos-server`, `octos-cli`): Thin Axum HTTP + OUP WS, SQLite WAL + JSONL store, solo mode + minimal multi-user (one-time login links, team invite links, `owner`/`editor`/`reviewer` RBAC), profile-isolated `memory/*` RPCs, minimal unified `goal` + 5-field `cron`, `usage/summary`, `session/search`, `octos memory`, `octos ext` & `octos skill`.
 
 ### 3. Removed (Not Carried Forward in 3.0)
 
 - `octos-llm`: `credential_pool`, `adaptive`, `ominix`, billing/quota enforcement.
-- `octos-server` / `octos-agent` / extra crates: `octos-fleet` & `octos-fleet-worker`, `peers` / `octos-ext-peers`, `octos-memory` vector/entity store & `octos-embed-llama`, `octos-plugin` legacy SDK, `octos-services`, `octos-workflows`, `octos-diagnostics`, `weather`, `smart-home`, `ominix_runtime`, mandatory SMTP OTP login, heavy admin audit/metrics dashboards, `scripts/export-minimal.py`, and runtime legacy data recovery layers. Use `octos migrate` to import 2.x data.
+- `octos-server` / `octos-agent` / extra crates: `octos-fleet` & `octos-fleet-worker`, `peers` / `octos-ext-peers`, `octos-embed-llama` (local C++ llama.cpp embedder — 3.0 uses pure-Rust BM25 + optional HTTP `/embeddings`), `octos-plugin` legacy SDK, `octos-services`, `octos-workflows`, `octos-diagnostics`, `weather`, `smart-home`, `ominix_runtime`, mandatory SMTP OTP login, heavy admin audit/metrics dashboards, `scripts/export-minimal.py`, and runtime legacy data recovery layers. Use `octos migrate` to import 2.x data (including `memory/` and `recall.redb`).
 
 ---
 

@@ -3,6 +3,7 @@ mod context;
 mod exec;
 mod fs_pool;
 mod mcp;
+mod memory;
 pub mod net_guard;
 mod patch;
 mod record;
@@ -17,6 +18,7 @@ pub use agent::{
     TurnEvent, TurnResult, UserQuestion, parse_effort,
 };
 pub use mcp::{McpConfig, McpManager};
+pub use memory::{LoadedMemory, MEMORY_TOOL_NAMES, MemoryHandle};
 pub use octos_llm::{Block, ContextSnapshot, Effort, Message, Options, Role, ToolCall, Usage};
 pub use record::Record;
 pub use tokio_util::sync::CancellationToken;

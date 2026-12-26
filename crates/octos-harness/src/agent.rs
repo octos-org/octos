@@ -14,7 +14,13 @@ use octos_llm::{
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
-use crate::{McpManager, context, exec::Commands, summary, tools, workflow, workspace::Workspace};
+use crate::{
+    McpManager, context,
+    exec::Commands,
+    memory::{MemoryHandle, MemoryTools},
+    summary, tools, workflow,
+    workspace::Workspace,
+};
 
 const DEFAULT_PROMPT: &str = "You are a coding agent working in the workspace specified in <environment>. \
 Inspect the relevant files and task requirements thoroughly before making changes; batch independent read-only calls in parallel and combine related shell checks when practical. \
@@ -361,6 +367,7 @@ pub struct Agent {
     pub(crate) provider: Arc<dyn LlmProvider>,
     pub(crate) config: AgentConfig,
     pub(crate) mcp: McpManager,
+    pub(crate) memory: Option<MemoryHandle>,
 }
 
 impl Agent {
@@ -369,11 +376,17 @@ impl Agent {
             provider,
             config,
             mcp: McpManager::default(),
+            memory: None,
         }
     }
 
     pub fn with_mcp(mut self, mcp: McpManager) -> Self {
         self.mcp = mcp;
+        self
+    }
+
+    pub fn with_memory(mut self, memory: MemoryHandle) -> Self {
+        self.memory = Some(memory);
         self
     }
 
@@ -530,11 +543,16 @@ impl Agent {
             config: &self.config,
             allow_unknown: active_tools.is_none(),
         };
+        let memory_tools = self.memory.as_ref().map(|handle| MemoryTools {
+            handle,
+            allowed: active_tools,
+        });
         let mcp = McpTools {
             mcp: active_mcp,
             allowed: active_tools,
         };
         let mut tools: Vec<&dyn Tools> = vec![&builtin];
+        tools.extend(memory_tools.as_ref().map(|m| m as &dyn Tools));
         tools.extend(subagent.as_ref().map(|subagent| subagent as &dyn Tools));
         tools.extend(workflow_runner.as_ref().map(|runner| runner as &dyn Tools));
         tools.extend(ask_user.as_ref().map(|ask_user| ask_user as &dyn Tools));

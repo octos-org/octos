@@ -16,6 +16,7 @@ eyre = { workspace = true }
 futures = { workspace = true }
 octos-harness = { workspace = true }
 octos-llm = { workspace = true }
+octos-memory = { workspace = true }
 octos-store = { workspace = true }
 octos-ui-protocol = { workspace = true }
 reqwest = { workspace = true }

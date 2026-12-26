@@ -7,19 +7,20 @@
 
 极简、高速的 Rust 编码 Agent Harness、轻量 WebSocket/HTTP 服务端与 CLI。
 
-Octos 3.0 由 **7 个核心 crate** 组成，具备无策略的 L1 内核循环、清晰的 L0/L1/L2 分层、极简多用户认证，以及通过 MCP / OUP 挂载的按需外部扩展。
+Octos 3.0 由 **8 个核心 crate** 组成，具备无策略的 L1 内核循环、清晰的 L0/L1/L2 分层、内置三层核心记忆引擎、极简多用户认证，以及通过 MCP / OUP 挂载的按需外部扩展。
 
-## 架构（7 个 Crate）
+## 架构（8 个 Crate）
 
 | Crate | 职责 |
 |---|---|
-| `crates/octos-llm` | L0 流式 LLM 客户端，支持 OpenAI、OpenAI Responses、Anthropic、Gemini、Vertex AI 与 OASP，内置重试退避、多线路 failover、前缀缓存（`cache_read_tokens`）与 `effort` 透传。 |
+| `crates/octos-llm` | L0 流式 LLM 客户端，支持 OpenAI、OpenAI Responses、Anthropic、Gemini、Vertex AI 与 OASP，内置重试退避、多线路 failover、前缀缓存（`cache_read_tokens`）、`effort` 透传与纯 Rust HTTP `EmbeddingProvider`。 |
 | `crates/octos-kernel` | L1 无策略 Agent 主循环（`Agent::run`）、`Tools` trait、`Hook` 策略/遥测接口与 `Budget`。 |
-| `crates/octos-harness` | L2 Harness 策略钩子、上下文压缩、核心编码工具（`exec_command`、`read_file`、`write_file`、`edit_file`、`apply_patch`、`search`、`subagent`、`workflow_run`）、跨平台沙箱（Linux `bwrap` / Landlock+seccomp、macOS Seatbelt、Windows AppContainer）与 MCP 客户端（`stdio` + Streamable HTTP）。 |
+| `crates/octos-memory` | 内置三层个人记忆引擎：热层 `MEMORY.md`、温层实体知识库（`bank/`）、BM25 + HNSW 混合检索 `RecallStore`、情景存储 `EpisodeStore`、内容注入检测与加锁 LLM 整合（`consolidate`）。 |
+| `crates/octos-harness` | L2 Harness 策略钩子、上下文压缩、核心编码与记忆工具（`exec_command`、`read_file`、`write_file`、`edit_file`、`apply_patch`、`search`、`subagent`、`workflow_run`、`memory_search`、`memory_load`、`memory_note`、`record_memory_use`）、跨平台沙箱（Linux `bwrap` / Landlock+seccomp、macOS Seatbelt、Windows AppContainer）与 MCP 客户端（`stdio` + Streamable HTTP）。 |
 | `crates/octos-ui-protocol` | 极简 Octos UI 协议（OUP）JSON-RPC 2.0 线缆类型与帧编解码器。 |
 | `crates/octos-store` | 统一的 SQLite + JSONL 持久化层，管理会话、消息、用量统计、用户、一次性登录链接、团队工作区授权、Goal/Cron、LLM 线路与 MCP 连接器。 |
-| `crates/octos-server` | 轻量 Axum HTTP + `/api/ui-protocol/ws` 服务端，通过 `HarnessTurnBackend` 驱动 `octos-harness`，支持本机 Solo 模式与极简多用户 / 团队工作区。 |
-| `crates/octos-cli` | 轻量 `octos` 命令行工具：`chat`、`serve`、`init`、`ext`、`skill`、`mcp`、`goal`、`cron`、`user`、`migrate`。 |
+| `crates/octos-server` | 轻量 Axum HTTP + `/api/ui-protocol/ws` 服务端，通过 `HarnessTurnBackend` 驱动 `octos-harness`，支持本机 Solo 模式、租户隔离 `memory/*` RPC 与极简多用户 / 团队工作区。 |
+| `crates/octos-cli` | 轻量 `octos` 命令行工具：`chat`、`serve`、`init`、`ext`、`skill`、`memory`、`mcp`、`goal`、`cron`、`user`、`migrate`。 |
 
 ## 从 2.x 升级
 

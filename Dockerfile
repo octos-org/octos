@@ -1,5 +1,5 @@
 # ============================================================
-# Stage 1: Build the octos 3.0.0 binary (7-crate workspace)
+# Stage 1: Build the octos 3.0.0 binary (8-crate workspace)
 # ============================================================
 FROM rust:1.97-slim-bookworm AS builder
 
@@ -17,6 +17,7 @@ WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY crates/octos-llm/Cargo.toml crates/octos-llm/Cargo.toml
 COPY crates/octos-kernel/Cargo.toml crates/octos-kernel/Cargo.toml
+COPY crates/octos-memory/Cargo.toml crates/octos-memory/Cargo.toml
 COPY crates/octos-harness/Cargo.toml crates/octos-harness/Cargo.toml
 COPY crates/octos-ui-protocol/Cargo.toml crates/octos-ui-protocol/Cargo.toml
 COPY crates/octos-store/Cargo.toml crates/octos-store/Cargo.toml
@@ -25,6 +26,7 @@ COPY crates/octos-cli/Cargo.toml crates/octos-cli/Cargo.toml
 
 RUN mkdir -p crates/octos-llm/src && touch crates/octos-llm/src/lib.rs && \
     mkdir -p crates/octos-kernel/src && touch crates/octos-kernel/src/lib.rs && \
+    mkdir -p crates/octos-memory/src && touch crates/octos-memory/src/lib.rs && \
     mkdir -p crates/octos-harness/src && touch crates/octos-harness/src/lib.rs && \
     mkdir -p crates/octos-ui-protocol/src && touch crates/octos-ui-protocol/src/lib.rs && \
     mkdir -p crates/octos-store/src && touch crates/octos-store/src/lib.rs && \
