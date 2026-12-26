@@ -2,6 +2,8 @@ use octos_llm::{Block, Message, Role};
 
 /// Cumulative decoded image-byte cap retained in model context (12 MiB raw ≈ 16 MiB base64).
 pub const MAX_RETAINED_IMAGE_BYTES: usize = 12 * 1024 * 1024;
+pub(crate) const EARLIER_CONTEXT_PREFIX: &str = "Earlier context, most recent first:\n";
+const TRUNCATE_MARKER: &str = "\n[… output shortened …]\n";
 
 pub(crate) fn image(message: &Message) -> bool {
     message.blocks.iter().any(|b| match b {
@@ -163,7 +165,16 @@ pub(crate) fn compact(
         return false;
     }
     let mut task = messages[*task_index].clone();
-    task.blocks.truncate(1);
+    // Strip only trailing internally-appended compaction summary blocks (preserving
+    // multimodal blocks and even a user prompt that happens to start with the prefix).
+    while task.blocks.len() > 1
+        && matches!(
+            task.blocks.last(),
+            Some(Block::Text { text }) if text.starts_with(EARLIER_CONTEXT_PREFIX)
+        )
+    {
+        task.blocks.pop();
+    }
     let reserved = 12 + cost(&task.blocks) + (keep / 8).min(1500);
     let mut tail = messages.len();
     let mut used = 0;
@@ -241,7 +252,7 @@ pub(crate) fn compact(
         let prev_assistant = messages[*task_index - 1].clone();
         kept.push(Message::text(
             Role::User,
-            format!("Earlier context, most recent first:\n{summary}"),
+            format!("{EARLIER_CONTEXT_PREFIX}{summary}"),
         ));
         kept.push(prev_assistant);
         let idx = kept.len();
@@ -250,7 +261,7 @@ pub(crate) fn compact(
     } else {
         if !summary.is_empty() {
             task.blocks.push(Block::Text {
-                text: format!("Earlier context, most recent first:\n{summary}"),
+                text: format!("{EARLIER_CONTEXT_PREFIX}{summary}"),
             });
         }
         kept.push(task);
@@ -326,8 +337,9 @@ pub(crate) fn shorten_outputs(messages: &mut [Message]) -> bool {
                 if let Block::Text { text } = segment
                     && text.len() > 3000
                 {
+                    let before = text.len();
                     truncate(text, 3000);
-                    changed = true;
+                    changed |= text.len() < before;
                 }
             }
         }
@@ -341,9 +353,20 @@ pub(crate) fn shorten(text: &str, len: usize) -> &str {
 
 pub(crate) fn truncate(text: &mut String, len: usize) {
     if text.len() > len {
-        let end = text.ceil_char_boundary(text.len() - len * 2 / 3);
-        let start = text.floor_char_boundary(len / 3);
-        text.replace_range(start..end, "\n[… output shortened …]\n");
+        if len <= TRUNCATE_MARKER.len() {
+            text.truncate(text.floor_char_boundary(len));
+            return;
+        }
+        let budget = len - TRUNCATE_MARKER.len();
+        let head = budget / 3;
+        let tail = budget - head;
+        let start = text.floor_char_boundary(head);
+        let end = text.ceil_char_boundary(text.len() - tail);
+        if start < end {
+            text.replace_range(start..end, TRUNCATE_MARKER);
+        } else {
+            text.truncate(text.floor_char_boundary(len));
+        }
     }
 }
 
@@ -645,5 +668,85 @@ mod tests {
             Block::Text { text } if text == "[image omitted after payload-too-large]"
         ));
         assert_eq!(drop_all_images(&mut messages), 0);
+    }
+
+    #[test]
+    fn multimodal_task_preserves_prompt_text_after_image_and_truncate_is_idempotent() {
+        // 1. Workflow-style task where image blocks precede the sole text instruction.
+        let mut messages = vec![
+            Message {
+                role: Role::User,
+                blocks: vec![
+                    Block::Image {
+                        media_type: "image/png".into(),
+                        data: "AAAA".into(),
+                    },
+                    Block::Text {
+                        text: "CRITICAL_TASK_INSTRUCTION".into(),
+                    },
+                ],
+            },
+            Message::text(Role::Assistant, "step 1 ".repeat(600)),
+            Message::text(Role::User, "follow 1 ".repeat(600)),
+            Message::text(Role::Assistant, "step 2 ".repeat(600)),
+            Message::text(Role::User, "latest"),
+        ];
+        let mut task = 0;
+        assert!(compact(&mut messages, &mut task, 2000, 1200));
+        let task_texts: Vec<&str> = messages[task]
+            .blocks
+            .iter()
+            .filter_map(|b| match b {
+                Block::Text { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            task_texts.contains(&"CRITICAL_TASK_INSTRUCTION"),
+            "compaction dropped task text after leading image: {task_texts:?}"
+        );
+        // Second compaction strips prior summary block without dropping task text or stacking summaries.
+        messages.push(Message::text(Role::Assistant, "step 3 ".repeat(800)));
+        messages.push(Message::text(Role::User, "step 4 ".repeat(800)));
+        assert!(compact(&mut messages, &mut task, 2000, 1200));
+        let summary_blocks = messages[task]
+            .blocks
+            .iter()
+            .filter(
+                |b| matches!(b, Block::Text { text } if text.starts_with(EARLIER_CONTEXT_PREFIX)),
+            )
+            .count();
+        assert!(summary_blocks <= 1);
+        assert!(
+            messages[task]
+                .blocks
+                .iter()
+                .any(|b| matches!(b, Block::Text { text } if text == "CRITICAL_TASK_INSTRUCTION"))
+        );
+
+        // 2. `truncate` strictly respects byte limit and is idempotent (fixing 3028B > 3000B loop).
+        let mut big = "a".repeat(9000);
+        truncate(&mut big, 3000);
+        assert!(big.len() <= 3000, "truncated len {} > 3000", big.len());
+        let once = big.clone();
+        truncate(&mut big, 3000);
+        assert_eq!(big, once);
+
+        let mut msgs = vec![Message {
+            role: Role::User,
+            blocks: vec![Block::ToolResult {
+                id: "1".into(),
+                name: "exec_command".into(),
+                is_error: false,
+                content: vec![Block::Text {
+                    text: "x".repeat(9000),
+                }],
+            }],
+        }];
+        assert!(shorten_outputs(&mut msgs));
+        assert!(
+            !shorten_outputs(&mut msgs),
+            "second shorten_outputs must be a no-op"
+        );
     }
 }
