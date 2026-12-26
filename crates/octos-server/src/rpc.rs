@@ -1459,6 +1459,34 @@ async fn handle_turn_start(
         return Err(map_store_err(err));
     }
 
+    // Automatically name sessions that still carry the default placeholder title
+    // so the sidebar reflects the conversation's real subject immediately.
+    let auto_title_provisional = if crate::session_title::is_placeholder_title(&sess.title) {
+        let source_titles: Vec<String> = state
+            .store
+            .list_notebook_sources(&sess.session_id)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|s| s.selected)
+            .map(|s| s.title)
+            .collect();
+        let attachment_names: Vec<String> = p.media.iter().map(|m| m.filename.clone()).collect();
+        if let Some(provisional) = crate::session_title::derive_title_from_turn_start(
+            &p.input,
+            &source_titles,
+            &attachment_names,
+        ) {
+            let _ = state
+                .store
+                .update_session_title(&sess.session_id, &provisional);
+            Some(provisional)
+        } else {
+            Some(sess.title.clone())
+        }
+    } else {
+        None
+    };
+
     match crate::notebook::maybe_short_circuit_empty_strict(
         state,
         &sess.session_id,
@@ -1812,6 +1840,17 @@ async fn handle_turn_start(
                             usage: usage.as_ref(),
                             citations: &citations,
                         });
+                    // Refine the auto-generated provisional title with the assistant's
+                    // opening topic heading when present, unless the user renamed it.
+                    if let Some(ref provisional) = auto_title_provisional
+                        && let Some(refined) =
+                            crate::session_title::extract_title_from_assistant_reply(&final_text)
+                        && let Ok(Some(current)) = st.store.get_session(&sid)
+                        && (current.title == *provisional
+                            || crate::session_title::is_placeholder_title(&current.title))
+                    {
+                        let _ = st.store.update_session_title(&sid, &refined);
+                    }
                     st.hub.emit_session_event(
                         &sid,
                         Some(&tid),

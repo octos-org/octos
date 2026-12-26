@@ -268,6 +268,21 @@ impl Store {
         Ok(changed > 0)
     }
 
+    /// Update a session title without touching `updated_at_ms` (used for
+    /// startup backfill of placeholder titles so sidebar recency order stays intact).
+    pub fn update_session_title_preserving_time(
+        &self,
+        session_id: &str,
+        title: &str,
+    ) -> Result<bool> {
+        let conn = self.lock_conn();
+        let changed = conn.execute(
+            "UPDATE sessions SET title = ?2 WHERE id = ?1",
+            params![session_id, title.trim()],
+        )?;
+        Ok(changed > 0)
+    }
+
     pub fn update_session_work_mode(&self, session_id: &str, work_mode: WorkMode) -> Result<bool> {
         let conn = self.lock_conn();
         let changed = conn.execute(

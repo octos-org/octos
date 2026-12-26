@@ -18,6 +18,7 @@ mod notebook_rpc;
 mod notebook_zip;
 pub mod oasp_probe;
 pub mod rpc;
+mod session_title;
 pub mod skills;
 pub mod stdio;
 pub mod ws;
@@ -91,6 +92,10 @@ impl AppState {
         store: Arc<Store>,
         backend: Arc<dyn TurnBackend>,
     ) -> Arc<Self> {
+        let backfilled = session_title::backfill_placeholder_titles(&store);
+        if backfilled > 0 {
+            tracing::info!(count = backfilled, "backfilled placeholder session titles");
+        }
         Arc::new(Self {
             instance_id: format!("srv_{}", Uuid::now_v7().simple()),
             config,
@@ -109,6 +114,10 @@ impl AppState {
         backend: Arc<dyn TurnBackend>,
         shutdown_tx: watch::Sender<bool>,
     ) -> Arc<Self> {
+        let backfilled = session_title::backfill_placeholder_titles(&store);
+        if backfilled > 0 {
+            tracing::info!(count = backfilled, "backfilled placeholder session titles");
+        }
         Arc::new(Self {
             instance_id: format!("srv_{}", Uuid::now_v7().simple()),
             config,
