@@ -1005,13 +1005,13 @@ fn is_read_only_shell_prefix(prefix: &str) -> bool {
     let mut i = 0;
     while i < bytes.len() {
         let b = bytes[i];
+        if matches!(b, b'\n' | b'\r') {
+            return false;
+        }
         if escape {
             escape = false;
             i += 1;
             continue;
-        }
-        if matches!(b, b'\n' | b'\r') {
-            return false;
         }
         if !in_single && b == b'\\' {
             escape = true;
@@ -1067,27 +1067,7 @@ fn is_read_only_shell_prefix(prefix: &str) -> bool {
     }
     for seg in segments {
         let seg = seg.trim();
-        if seg.is_empty() {
-            return false;
-        }
-        // Skip leading POSIX `NAME=value` assignments to locate the command word.
-        let mut cmd_word = None;
-        for token in seg.split_ascii_whitespace() {
-            if let Some((name, _)) = token.split_once('=')
-                && !name.is_empty()
-                && !token.contains(['\'', '"'])
-                && name
-                    .as_bytes()
-                    .first()
-                    .is_some_and(|b| b.is_ascii_alphabetic() || *b == b'_')
-                && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
-            {
-                continue;
-            }
-            cmd_word = Some(token);
-            break;
-        }
-        let Some(word) = cmd_word else {
+        let Some(word) = seg.split_ascii_whitespace().next() else {
             return false;
         };
         if !matches!(
@@ -1100,12 +1080,10 @@ fn is_read_only_shell_prefix(prefix: &str) -> bool {
                 | "grep"
                 | "egrep"
                 | "fgrep"
-                | "rg"
                 | "wc"
                 | "cut"
                 | "tr"
                 | "stat"
-                | "file"
                 | "which"
                 | "nl"
                 | "dirname"
@@ -4348,6 +4326,10 @@ mod tests {
         );
         assert!(strip_trailing_marker_echo("printf 'x\\n' >> log; echo END1").is_none());
         assert!(strip_trailing_marker_echo("python3 script.py; echo END1").is_none());
+        assert!(strip_trailing_marker_echo("file -C -m magic; echo END1").is_none());
+        assert!(strip_trailing_marker_echo("rg --pre=./render pattern input; echo END1").is_none());
+        assert!(strip_trailing_marker_echo("FOO=a\\ grep foo a.go; echo END1").is_none());
+        assert!(strip_trailing_marker_echo("grep foo \\\na.go; echo END1").is_none());
         assert!(strip_trailing_marker_echo("grep foo a.go || echo MISSING").is_none());
         assert!(strip_trailing_marker_echo("grep foo a.go; echo hi > /tmp/out").is_none());
         assert!(strip_trailing_marker_echo("grep foo a.go; echo $STATUS").is_none());
