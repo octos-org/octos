@@ -2,8 +2,6 @@
 
 Octos 3.0 (`next`) consolidates the workspace into **8 crates** with strict L0 / L1 / L2 layering, a built-in core three-tier memory engine (`octos-memory`), and opt-in external extensions over MCP / OUP.
 
-> **2.x history**: The legacy 2.x multi-crate architecture (`octos-core`, `octos-agent`, `octos-bus`, `octos-services`, etc.) is preserved intact on the [`release/v2`](https://github.com/octos-org/octos/tree/release/v2) branch.
-
 ## Workspace Layering (8 Crates)
 
 ```
@@ -35,3 +33,22 @@ L0 / LLM:                 octos-llm ◄───────────┘
    - Command execution confinement is OS-enforced and fail-closed by default (see [`SANDBOX.md`](SANDBOX.md)).
    - File tools validate canonical workspace containment and reject symlink escapes.
    - HTTP/WS server enforces origin checks (CORS/CSWSH), cross-tenant ownership isolation, SSRF blocking, and encrypted secret storage.
+
+## From prompt to response
+
+1. [`octos chat`](../crates/octos-cli/src/main.rs) loads the local profile and session. For a UI request, [`HarnessTurnBackend`](../crates/octos-server/src/harness_backend.rs) selects the route and workspace for the requesting user.
+2. The [harness](../crates/octos-harness/src/agent.rs) prepares the context, tools and policy hooks. The kernel runs model calls and dispatches tools within the turn budget.
+3. The provider streams a response through the [HTTP client](../crates/octos-llm/src/http.rs) or [OASP adapter](../crates/octos-llm/src/oasp.rs). Tool results return to the loop as input for the next call.
+4. The host persists the conversation. A remote inference context can reduce repeated input while the local transcript remains available for session resumption.
+
+## Protocol boundaries
+
+| Connection | Protocol | Purpose |
+|---|---|---|
+| UI to Octos | OUP v2 over WebSocket or stdio | Sessions, workspaces, turns and approvals |
+| Octos to inference service | Provider HTTP APIs or OASP | Model generation, usage and context management |
+| Harness to tools | MCP over stdio or Streamable HTTP | Tool discovery and invocation |
+
+The UI socket at `/api/ui-protocol/ws` and the [GAAC OASP endpoint](GAAC.md) serve different clients. Configure the inference endpoint on the model route. See [configuration](CONFIGURATION.md) for CLI and server behavior.
+
+See the [UI protocol reference](../api/README.md) for the client request sequence.

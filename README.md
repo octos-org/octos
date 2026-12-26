@@ -1,11 +1,23 @@
 # Octos
 
-[中文](README-zh.md)
+[中文](README-zh.md) · [Architecture](docs/ARCHITECTURE.md) · [Configuration and usage](docs/CONFIGURATION.md) · [GAAC and OASP](docs/GAAC.md) · [Extensions](docs/EXTENSIONS.md)
 
-> **Looking for legacy modules (`octos-bus`, `browser`, `research`, `office`, `voice`)?**
-> They were extracted into standalone opt-in repos or simplified. See **[`docs/EXTENSIONS.md`](docs/EXTENSIONS.md)** for the full accounting and one-line `octos ext install`. The previous server is preserved on [`release/v2`](https://github.com/octos-org/octos/tree/release/v2).
+The `next` branch contains Octos 3.0, a Rust coding agent with a terminal client and an HTTP/WebSocket server. The CLI and server share the same agent loop, coding tools and workspace policies.
 
-Minimal, fast Rust coding agent harness, thin WebSocket/HTTP server, and CLI.
+## Quick start
+
+From a checkout of `next` with the [Rust toolchain used by CI](docs/TESTING.md), install the CLI. For the GAAC example, provide `GAAC_API_KEY` through your secret manager and set `GAAC_MODEL` to a model ID available to your account.
+
+```bash
+cargo install --locked --path crates/octos-cli
+OCTOS_DATA_DIR="$HOME/.octos-gaac-http" \
+  octos chat --provider gaac \
+  --model "${GAAC_MODEL:?}" --prompt 'Explain the layout of this repository.'
+```
+
+For native OASP, use `--provider gaac-oasp`. See [both examples](docs/GAAC.md) and [other providers](docs/CONFIGURATION.md). Omit `--prompt` in a terminal for an interactive session.
+
+After configuring a profile, use `octos serve --solo --port 8080` for a local Web client. See [server setup](docs/CONFIGURATION.md#serving-clients) for shared deployments and [sandbox behavior](docs/SANDBOX.md) for command execution.
 
 Octos 3.0 consists of **8 crates** with a policy-free L1 kernel loop, L0/L1/L2 separation, built-in three-tier core memory, minimal multi-user auth, and opt-in external extensions over MCP / OUP.
 
@@ -34,46 +46,11 @@ export OCTOS_DATA_DIR="$HOME/.octos-v3"
 ./target/debug/octos migrate --from "$HOME/.octos"
 ```
 
-The import reads profiles, routes, MCP connectors and transcripts, including root sessions without `config.json`. It backs up the configuration and existing destination database before writing. Review keychain warnings and re-enter those secrets. Regular files under each source's `media/` up to 50 MiB can be copied. Missing, external or linked files remain references. Keep the original data for rollback with the [2.x server](https://github.com/octos-org/octos/tree/release/v2) and [matching Web](https://github.com/octos-org/octoscode-web/tree/release/v2). New 3.0 conversations stay in the new directory.
+The import reads profiles, routes, MCP connectors and transcripts, including root sessions without `config.json`. It backs up the configuration and existing destination database before writing. Review keychain warnings and re-enter those secrets. Regular files under each source's `media/` up to 50 MiB can be copied. Missing, external or linked files remain references. For rollback, keep the original data and the matching 2.x server and Web versions. New 3.0 conversations stay in the new directory.
 
-## Quick Start
+## Extensions
 
-```bash
-# Build and test the workspace
-cargo test --workspace --locked
-cargo install --locked --path crates/octos-cli
-
-# Initialize local profile & default LLM route
-octos init --provider openai --base-url https://api.openai.com/v1 --model gpt-5
-
-# Install official on-demand extensions (builds binary, registers MCP, installs SKILL.md)
-octos ext list
-octos ext install web-tools office voice
-
-# Optional: set encrypted env vars (e.g. search API keys) on a stdio MCP connector
-octos mcp env web-tools TAVILY_API_KEY=... BRAVE_API_KEY=...
-
-# Terminal coding agent (interactive or single-shot)
-octos chat --prompt "Inspect this repo and run tests"
-
-# Start local solo server for octoscode-web
-octos serve --solo --port 8080
-
-# Minimal multi-user server + one-time passwordless login link
-octos user create alice@example.com --name "Alice" --admin
-octos user create-login-link alice@example.com --base-url https://octos.example.com
-octos serve --host 0.0.0.0 --port 8080
-
-# Alternatively, use Docker Compose for the server or a single CLI turn
-docker compose up -d
-docker compose --profile chat run --rm octos-chat --prompt "Inspect this repo"
-```
-
-The server uses `OCTOS_ADMIN_TOKEN` for a static administrator token and `GET /healthz` for health checks. Use the installer from the same release as the binary.
-
-## Official Extensions (Migrated Peripheral Features)
-
-3.0 release bundles (`install.sh`, `install.ps1`, Docker, and Homebrew once `3.0.0` is tagged — `Formula/octos.rb` tracks the latest published stable release tag) ship **`office`** (`octos-office` + `office`, `pptx`, and `designcraft-editorial` skills) pre-bundled and auto-registered out of the box; all other extensions install on demand via `octos ext install`:
+Use `octos ext list` to check the extensions installed with your build. The CLI can install missing extensions on demand.
 
 | Extension | Replaces (2.x) | Standalone Repo | Install / Upgrade |
 |---|---|---|---|

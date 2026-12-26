@@ -1,11 +1,23 @@
 # Octos
 
-[English](README.md)
+[English](README.md) · [架构](docs/ARCHITECTURE.md) · [配置与使用](docs/CONFIGURATION.md) · [GAAC 与 OASP](docs/GAAC.md) · [扩展](docs/EXTENSIONS.md)
 
-> **在找旧版外围模块（`octos-bus`、`browser`、`research`、`office`、`voice`）？**
-> 它们已拆分为独立的按需安装扩展仓库或精简重构。详见 **[`docs/EXTENSIONS.md`](docs/EXTENSIONS.md)** 获取完整迁移清单与一行 `octos ext install` 安装方式。旧版服务端保留在 [`release/v2`](https://github.com/octos-org/octos/tree/release/v2) 分支。
+`next` 分支提供 Octos 3.0。这款用 Rust 编写的编码助手支持终端和 HTTP/WebSocket 服务。两种入口共用同一套执行循环、编码工具和工作区策略。
 
-极简、高速的 Rust 编码 Agent Harness、轻量 WebSocket/HTTP 服务端与 CLI。
+## 快速开始
+
+在 `next` 源码目录中，使用 [CI 采用的 Rust 工具链](docs/TESTING.md) 安装 CLI。以下示例使用 GAAC 推理服务。通过密钥管理工具提供 `GAAC_API_KEY`，并将 `GAAC_MODEL` 设为账号可用的模型 ID。
+
+```bash
+cargo install --locked --path crates/octos-cli
+OCTOS_DATA_DIR="$HOME/.octos-gaac-http" \
+  octos chat --provider gaac \
+  --model "${GAAC_MODEL:?}" --prompt '请说明当前仓库的目录结构。'
+```
+
+使用原生 OASP 时，将参数改为 `--provider gaac-oasp`。详见[两种接入示例](docs/GAAC.md)和[其他模型服务配置](docs/CONFIGURATION.md)。在终端中省略 `--prompt` 即可进入交互会话。
+
+配置好本地用户后，运行 `octos serve --solo --port 8080` 供本机 Web 客户端连接。多人部署与命令执行权限分别见[服务端配置](docs/CONFIGURATION.md#serving-clients)和[沙箱说明](docs/SANDBOX.md)。
 
 Octos 3.0 由 **8 个核心 crate** 组成，具备无策略的 L1 内核循环、清晰的 L0/L1/L2 分层、内置三层核心记忆引擎、极简多用户认证，以及通过 MCP / OUP 挂载的按需外部扩展。
 
@@ -34,46 +46,11 @@ export OCTOS_DATA_DIR="$HOME/.octos-v3"
 ./target/debug/octos migrate --from "$HOME/.octos"
 ```
 
-迁移工具读取用户配置、模型线路、MCP 连接器和会话，也会读取缺少 `config.json` 的根目录会话。写入前会备份配置和目标目录中已有的数据库。请按提示重新填写原先由系统钥匙串管理的密钥。每个来源的 `media/` 下不超过 50 MiB 的普通文件可以复制，缺失、外部或通过符号链接引用的文件只保留引用。回滚时配套使用[旧版服务端](https://github.com/octos-org/octos/tree/release/v2)、[旧版 Web](https://github.com/octos-org/octoscode-web/tree/release/v2) 和原始数据目录。3.0 新增的会话留在新目录中。
+迁移工具读取用户配置、模型线路、MCP 连接器和会话，也会读取缺少 `config.json` 的根目录会话。写入前会备份配置和目标目录中已有的数据库。请按提示重新填写原先由系统钥匙串管理的密钥。每个来源的 `media/` 下不超过 50 MiB 的普通文件可以复制，缺失、外部或通过符号链接引用的文件只保留引用。请保留原始数据目录和版本匹配的 2.x 服务端与 Web 客户端，以便回滚。3.0 新增的会话留在新目录中。
 
-## 快速开始
+## 扩展
 
-```bash
-# 构建并运行工作区测试
-cargo test --workspace --locked
-cargo install --locked --path crates/octos-cli
-
-# 初始化本机配置与默认 LLM 线路
-octos init --provider openai --base-url https://api.openai.com/v1 --model gpt-5
-
-# 按需安装官方扩展（自动编译二进制、注册 MCP 并安装 SKILL.md）
-octos ext list
-octos ext install web-tools office voice
-
-# 可选：为 stdio MCP 连接器设置加密环境变量（如搜索 API Key）
-octos mcp env web-tools TAVILY_API_KEY=... BRAVE_API_KEY=...
-
-# 终端编码 Agent（交互式 REPL 或单次执行）
-octos chat --prompt "Inspect this repo and run tests"
-
-# 启动本机 Solo 服务端供 octoscode-web 连接
-octos serve --solo --port 8080
-
-# 极简多用户服务端 + 一次性免密登录链接
-octos user create alice@example.com --name "Alice" --admin
-octos user create-login-link alice@example.com --base-url https://octos.example.com
-octos serve --host 0.0.0.0 --port 8080
-
-# 或使用 Docker Compose 启动服务端 / 单次终端对话
-docker compose up -d
-docker compose --profile chat run --rm octos-chat --prompt "Inspect this repo"
-```
-
-服务端使用 `OCTOS_ADMIN_TOKEN` 配置静态管理员令牌，使用 `GET /healthz` 检查服务状态。安装脚本应与二进制文件来自同一发布版本。
-
-## 官方扩展（原外围功能迁移）
-
-3.0 发行包（`install.sh`、`install.ps1`、Docker，以及 `3.0.0` 打标发布后的 Homebrew——仓库根目录 `Formula/octos.rb` 始终跟踪最新已发布稳定版本）已**随包预装 `office`**（包含 `octos-office` 二进制与 `office`、`pptx`、`designcraft-editorial` skills，首次启动自动注册、开箱即用）；其余扩展通过 `octos ext install` 按需安装：
+使用 `octos ext list` 查看当前版本已安装的扩展，缺少的扩展可通过 CLI 按需安装。
 
 | 扩展 | 替代原 2.x 模块 | 独立仓库 | 安装 / 升级 |
 |---|---|---|---|

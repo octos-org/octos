@@ -2,8 +2,6 @@
 
 Owner: repo maintainers. See also [`.github/BRANCH_LIFECYCLE.md`](../.github/BRANCH_LIFECYCLE.md) and [`AGENTS.md`](../AGENTS.md).
 
-> **2.x history**: The legacy `main` / `release/v2` CI policy (`check-features`, `kept-tests`, `ci-budget-check.py`, `CI required`) lives on the [`release/v2`](https://github.com/octos-org/octos/tree/release/v2) branch. This document describes what actually runs on `next`.
-
 ## What CI Runs on `next`
 
 ### 1. Core CI ([`.github/workflows/ci.yml`](../.github/workflows/ci.yml))
