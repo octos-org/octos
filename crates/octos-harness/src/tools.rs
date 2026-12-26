@@ -1,7 +1,6 @@
 use std::{
     path::Path,
-    sync::{Arc, OnceLock},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -10,23 +9,15 @@ use globset::Glob;
 use octos_llm::{Block, ToolCall, ToolSpec};
 use regex::Regex;
 use serde_json::{Value, json};
-use tokio::sync::Semaphore;
 
 use crate::{
     UserQuestion, context,
     exec::{Commands, DEFAULT_DEADLINE, DEFAULT_WAIT, MAX_DEADLINE, MAX_WAIT},
-    patch,
+    fs_pool, patch,
     workspace::Workspace,
 };
 
 const OUTPUT_LIMIT: usize = 24_000;
-const MAX_CONCURRENT_FS_OPS: usize = 8;
-
-fn fs_blocking_semaphore() -> Arc<Semaphore> {
-    static SEM: OnceLock<Arc<Semaphore>> = OnceLock::new();
-    SEM.get_or_init(|| Arc::new(Semaphore::new(MAX_CONCURRENT_FS_OPS)))
-        .clone()
-}
 
 pub(crate) struct Output {
     pub content: Vec<Block>,
@@ -398,15 +389,13 @@ pub(crate) async fn run(
         output.is_error = error;
         return Ok(output);
     }
+    let deadline = Instant::now() + fs_pool::TIMEOUT;
     let workspace = workspace.clone();
     let args = args.clone();
     let name = call.name.clone();
-    let _permit = fs_blocking_semaphore()
-        .acquire_owned()
-        .await
-        .map_err(|error| eyre!("filesystem worker pool unavailable: {error}"))?;
-    tokio::task::spawn_blocking(move || {
-        let _permit = _permit;
+    let pool = fs_pool::global()?;
+    pool.run(deadline, move |operation| {
+        let workspace = workspace.with_operation(operation);
         let args = &args;
         let path = args["path"].as_str().or_else(|| args["file_path"].as_str());
         match name.as_str() {
@@ -462,7 +451,7 @@ pub(crate) async fn run(
             _ => Err(eyre!("unknown tool: {name}")),
         }
     })
-    .await?
+    .await
 }
 
 fn resolve_exec_cwd(workspace: &Workspace, raw_cwd: &str) -> Result<std::path::PathBuf> {

@@ -3,7 +3,7 @@ use std::{
     path::Path,
     process::Stdio,
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
@@ -17,6 +17,7 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 
 const OUTPUT_BYTES: usize = 24_000;
+const TERMINAL_REPLAY: Duration = Duration::from_secs(2);
 const MAX_JOBS: usize = 64;
 const MAX_LIVE_JOBS: usize = 16;
 const COMPLETED_JOB_TTL: Duration = Duration::from_secs(600);
@@ -25,10 +26,21 @@ pub(crate) const MAX_WAIT: Duration = Duration::from_secs(600);
 pub(crate) const DEFAULT_DEADLINE: Duration = Duration::from_secs(1800);
 pub(crate) const MAX_DEADLINE: Duration = Duration::from_secs(3600);
 
-#[derive(Default)]
 pub(crate) struct Commands {
     next_id: AtomicU64,
     jobs: Mutex<HashMap<u64, Arc<Job>>>,
+}
+
+impl Default for Commands {
+    fn default() -> Self {
+        // Start the shared workers before a child can consume the PID budget.
+        // A failed start is retried (and reported) on the next filesystem tool.
+        let _ = crate::fs_pool::global();
+        Self {
+            next_id: AtomicU64::new(0),
+            jobs: Mutex::default(),
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -42,6 +54,7 @@ struct Job {
     /// True only when explicitly started with `background=true`; auto-yielded
     /// foreground commands stay `false` so turn completion and cancellation reap them.
     explicit_background: bool,
+    collected: OnceLock<Instant>,
     reaped: Arc<AtomicBool>,
     done: watch::Receiver<Option<FinishedJob>>,
     output: Arc<Mutex<Buffer>>,
@@ -51,7 +64,42 @@ struct Job {
 #[derive(Default)]
 struct Buffer {
     bytes: VecDeque<u8>,
-    truncated: bool,
+    end: u64,
+    cursor: u64,
+    eof_tail: Vec<u8>,
+}
+
+impl Buffer {
+    fn append(&mut self, bytes: &[u8]) {
+        self.end += bytes.len() as u64;
+        self.bytes.extend(bytes);
+        let discard = self.bytes.len().saturating_sub(OUTPUT_BYTES);
+        if discard > 0 {
+            self.bytes.drain(..discard);
+            while self.bytes.front().is_some_and(|b| b & 0xc0 == 0x80) {
+                self.bytes.pop_front();
+            }
+        }
+    }
+
+    fn finish(&mut self) {
+        let tail = std::mem::take(&mut self.eof_tail);
+        self.append(&tail);
+    }
+
+    // Overlapping polls take their cursor before waiting. Keep the bounded tail
+    // intact so a faster poll cannot consume a slower poll's view of the stream.
+    fn snapshot(&mut self, start: u64) -> String {
+        let oldest = self.end - self.bytes.len() as u64;
+        let skip = start.saturating_sub(oldest) as usize;
+        let prefix = if start < oldest {
+            "[output truncated]\n"
+        } else {
+            ""
+        };
+        let text = String::from_utf8_lossy(&self.bytes.make_contiguous()[skip..]);
+        format!("{prefix}{text}")
+    }
 }
 
 impl Commands {
@@ -101,6 +149,9 @@ impl Commands {
     ) {
         // Proactively reclaim unpolled completed jobs past TTL on every operation.
         jobs.retain(|&id, job| {
+            if let Some(&at) = job.collected.get() {
+                return now.saturating_duration_since(at) < TERMINAL_REPLAY;
+            }
             if Some(id) == protect_id {
                 return true;
             }
@@ -112,17 +163,16 @@ impl Commands {
 
         // If still at capacity, evict the oldest completed jobs first rather than wiping all.
         if jobs.len() >= max_jobs {
-            let mut completed: Vec<(u64, Instant)> = jobs
+            let mut completed: Vec<_> = jobs
                 .iter()
                 .filter(|&(&id, _)| Some(id) != protect_id)
                 .filter_map(|(&id, job)| {
-                    job.done
-                        .borrow()
-                        .as_ref()
-                        .map(|done| (id, done.finished_at))
+                    let done_at = job.done.borrow().as_ref()?.finished_at;
+                    let collected = job.collected.get();
+                    Some((id, (collected.is_none(), done_at)))
                 })
                 .collect();
-            completed.sort_by_key(|&(_, finished_at)| finished_at);
+            completed.sort_by_key(|&(_, priority)| priority);
             let to_remove = jobs.len().saturating_sub(max_jobs.saturating_sub(1));
             for (id, _) in completed.into_iter().take(to_remove) {
                 jobs.remove(&id);
@@ -185,6 +235,7 @@ impl Commands {
         let job = Arc::new(Job {
             child_id,
             explicit_background: background,
+            collected: OnceLock::new(),
             reaped: reaped.clone(),
             done,
             output: output.clone(),
@@ -197,7 +248,7 @@ impl Commands {
         tokio::spawn(async move {
             let _scratch_guard = scratch_guard;
             let mut out = tokio::spawn(capture(stdout, output.clone()));
-            let mut err = tokio::spawn(capture(stderr, output));
+            let mut err = tokio::spawn(capture(stderr, output.clone()));
             let (status, reaped_now) = tokio::select! {
                 result = child.wait() => {
                     reaped.store(true, Ordering::Release);
@@ -227,12 +278,15 @@ impl Commands {
                 out.abort();
                 err.abort();
             }
+            // Publish incomplete EOF tails and terminal status together.
+            let mut buffer = output.lock().unwrap_or_else(|e| e.into_inner());
+            buffer.finish();
             report.send_replace(Some(FinishedJob {
                 status,
                 finished_at: Instant::now(),
             }));
         });
-        self.poll(id, if background { Duration::ZERO } else { wait })
+        self.observe(id, if background { Duration::ZERO } else { wait }, true)
             .await
     }
 
@@ -269,28 +323,27 @@ impl Commands {
             }
         };
         let mut buffer = job.output.lock().unwrap_or_else(|e| e.into_inner());
-        let bytes: Vec<_> = buffer.bytes.drain(..).collect();
-        let prefix = if std::mem::take(&mut buffer.truncated) {
-            "[output truncated]\n"
-        } else {
-            ""
-        };
-        let text = String::from_utf8_lossy(&bytes);
+        let start = buffer.cursor;
+        let text = buffer.snapshot(start);
         if was_already_done {
             Ok((
-                format!("Job {id} already finished (Exit: {status}).\n{prefix}{text}"),
+                format!("Job {id} already finished (Exit: {status}).\n{text}"),
                 status != "0",
             ))
         } else {
             Ok((
-                format!("Stopped job {id} (status: {status}).\n{prefix}{text}"),
+                format!("Stopped job {id} (status: {status}).\n{text}"),
                 false,
             ))
         }
     }
 
     pub(crate) async fn poll(&self, id: u64, wait: Duration) -> Result<(String, bool)> {
-        let job = {
+        self.observe(id, wait, false).await
+    }
+
+    async fn observe(&self, id: u64, wait: Duration, initial: bool) -> Result<(String, bool)> {
+        let (job, start) = {
             let mut jobs = self.jobs.lock().unwrap_or_else(|e| e.into_inner());
             Self::reap_completed(
                 &mut jobs,
@@ -299,30 +352,42 @@ impl Commands {
                 MAX_JOBS,
                 Some(id),
             );
-            jobs.get(&id)
+            let job = jobs
+                .get(&id)
                 .cloned()
-                .ok_or_else(|| eyre!("unknown or collected job {id}"))?
+                .ok_or_else(|| eyre!("unknown or collected job {id}"))?;
+            let start = job.output.lock().unwrap_or_else(|e| e.into_inner()).cursor;
+            (job, start)
         };
         let mut done = job.done.clone();
-        if done.borrow().is_none() && !wait.is_zero() {
-            let _ = tokio::time::timeout(wait, done.changed()).await;
+        if done.borrow().is_none() {
+            if !wait.is_zero() {
+                let _ = tokio::time::timeout(wait, done.changed()).await;
+            } else if !initial {
+                // Admit sibling zero-wait polls from the same parallel tool batch.
+                tokio::task::yield_now().await;
+            }
         }
-        let status = done.borrow().as_ref().map(|d| d.status.clone());
-        let mut buffer = job.output.lock().unwrap_or_else(|e| e.into_inner());
-        let bytes: Vec<_> = buffer.bytes.drain(..).collect();
-        let prefix = if std::mem::take(&mut buffer.truncated) {
-            "[output truncated]\n"
-        } else {
-            ""
+        let (status, text) = {
+            let mut buffer = job.output.lock().unwrap_or_else(|e| e.into_inner());
+            let status = done.borrow().as_ref().map(|d| d.status.clone());
+            if status.is_some() {
+                // Leave the final cursor available briefly for late siblings.
+                job.collected.get_or_init(Instant::now);
+            } else {
+                buffer.cursor = buffer.end;
+            }
+            (status, buffer.snapshot(start))
         };
-        let text = String::from_utf8_lossy(&bytes);
         match status {
             Some(status) => {
-                self.jobs
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .remove(&id);
-                Ok((format!("Exit: {status}\n{prefix}{text}"), status != "0"))
+                if initial {
+                    self.jobs
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remove(&id);
+                }
+                Ok((format!("Exit: {status}\n{text}"), status != "0"))
             }
             None => {
                 let scope_note = if job.explicit_background {
@@ -334,7 +399,7 @@ impl Commands {
                         "Command still running (turn-scoped; stops when this turn ends). job_id={id}. Poll exec_command with job_id={id} or stop with job_id={id}, cancel=true."
                     )
                 };
-                Ok((format!("{scope_note}\n{prefix}{text}"), false))
+                Ok((format!("{scope_note}\n{text}"), false))
             }
         }
     }
@@ -385,24 +450,130 @@ fn stop_group(id: Option<u32>) {
 }
 
 async fn capture(mut reader: impl AsyncRead + Unpin, output: Arc<Mutex<Buffer>>) {
+    // Each pipe owns its incomplete scalar. Bytes from the other pipe must
+    // never land between a UTF-8 lead byte and its continuation bytes.
     let mut chunk = [0; 4096];
-    while let Ok(n) = reader.read(&mut chunk).await {
+    let mut pending = 0;
+    while let Ok(n) = reader.read(&mut chunk[pending..]).await {
         if n == 0 {
             break;
         }
-        let mut buffer = output.lock().unwrap_or_else(|e| e.into_inner());
-        buffer.bytes.extend(&chunk[..n]);
-        let discard = buffer.bytes.len().saturating_sub(OUTPUT_BYTES);
-        if discard > 0 {
-            buffer.bytes.drain(..discard);
-            buffer.truncated = true;
-        }
+        let len = pending + n;
+        let ready = (0..len)
+            .rev()
+            .take(3)
+            .find(|&i| chunk[i] & 0xc0 != 0x80)
+            .filter(|&i| {
+                std::str::from_utf8(&chunk[i..len]).is_err_and(|e| e.error_len().is_none())
+            })
+            .unwrap_or(len);
+        output
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .append(&chunk[..ready]);
+        chunk.copy_within(ready..len, 0);
+        pending = len - ready;
     }
+    output
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .eof_tail
+        .extend_from_slice(&chunk[..pending]);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn overlapping_polls_share_output_and_replay_only_the_last_chunk() {
+        let commands = Commands::default();
+        let (tx, done) = watch::channel(None);
+        let output = Arc::new(Mutex::new(Buffer::default()));
+        commands.jobs.lock().unwrap().insert(
+            1,
+            Arc::new(Job {
+                child_id: None,
+                explicit_background: true,
+                collected: OnceLock::new(),
+                reaped: Arc::new(AtomicBool::new(true)),
+                done,
+                output: output.clone(),
+                cancel: CancellationToken::new(),
+            }),
+        );
+        output.lock().unwrap().append(b"first");
+        let (a, b) = tokio::join!(
+            commands.poll(1, Duration::ZERO),
+            commands.poll(1, Duration::ZERO)
+        );
+        let a = a.unwrap();
+        assert_eq!(a, b.unwrap());
+        assert!(a.0.ends_with("first"));
+        assert!(
+            !commands
+                .poll(1, Duration::ZERO)
+                .await
+                .unwrap()
+                .0
+                .contains("first")
+        );
+
+        let mut a = Box::pin(commands.poll(1, DEFAULT_WAIT));
+        let mut b = Box::pin(commands.poll(1, DEFAULT_WAIT));
+        assert!(futures::poll!(&mut a).is_pending());
+        assert!(futures::poll!(&mut b).is_pending());
+        output.lock().unwrap().append(b"last");
+        tx.send_replace(Some(FinishedJob {
+            status: "7".into(),
+            finished_at: Instant::now(),
+        }));
+        let expected = ("Exit: 7\nlast".to_owned(), true);
+        assert_eq!(a.await.unwrap(), expected);
+        assert_eq!(b.await.unwrap(), expected);
+        assert_eq!(commands.poll(1, Duration::ZERO).await.unwrap(), expected);
+        let mut jobs = commands.jobs.lock().unwrap();
+        Commands::reap_completed(
+            &mut jobs,
+            Instant::now() + TERMINAL_REPLAY,
+            COMPLETED_JOB_TTL,
+            MAX_JOBS,
+            Some(1),
+        );
+        assert!(jobs.is_empty());
+    }
+
+    #[tokio::test]
+    async fn capture_carries_utf8_per_pipe_and_flushes_incomplete_bytes_at_eof() {
+        use tokio::io::AsyncWriteExt;
+        let output = Arc::new(Mutex::new(Buffer::default()));
+        let (mut tx, rx) = tokio::io::duplex(16);
+        let mut out = Box::pin(capture(rx, output.clone()));
+        tx.write_all(b"A\xf0\x9f").await.unwrap();
+        assert!(futures::poll!(&mut out).is_pending());
+        assert_eq!(output.lock().unwrap().snapshot(0), "A");
+        capture("中".as_bytes(), output.clone()).await;
+        tx.write_all(b"\x90\x99\xe2").await.unwrap();
+        assert!(futures::poll!(&mut out).is_pending());
+        assert_eq!(output.lock().unwrap().snapshot(1), "中🐙");
+        drop(tx);
+        out.await;
+        assert_eq!(output.lock().unwrap().snapshot(1), "中🐙");
+        output.lock().unwrap().finish();
+        assert_eq!(output.lock().unwrap().snapshot(1), "中🐙\u{fffd}");
+    }
+
+    #[test]
+    fn truncated_tail_starts_at_a_scalar_boundary() {
+        let mut buffer = Buffer::default();
+        buffer.append("🐙".as_bytes());
+        buffer.append(&vec![b'a'; OUTPUT_BYTES - 3]);
+        assert_eq!(
+            buffer.snapshot(0),
+            format!("[output truncated]\n{}", "a".repeat(OUTPUT_BYTES - 3))
+        );
+        assert_eq!(buffer.snapshot(4), "a".repeat(OUTPUT_BYTES - 3));
+    }
 
     #[tokio::test]
     async fn sequential_commands_past_64_do_not_evict_unpolled_completed_job() {
@@ -466,6 +637,7 @@ mod tests {
         let job = Job {
             child_id: Some(999_999),
             explicit_background: true,
+            collected: OnceLock::new(),
             reaped: reaped.clone(),
             done: rx,
             output: Arc::new(Mutex::new(Buffer::default())),
@@ -498,6 +670,7 @@ mod tests {
             Arc::new(Job {
                 child_id: None,
                 explicit_background: true,
+                collected: OnceLock::new(),
                 reaped: Arc::new(AtomicBool::new(finished_at.is_some())),
                 done: rx,
                 output: Arc::new(Mutex::new(Buffer::default())),
@@ -605,6 +778,7 @@ mod tests {
                     Arc::new(Job {
                         child_id: None,
                         explicit_background: true,
+                        collected: OnceLock::new(),
                         reaped: Arc::new(AtomicBool::new(true)),
                         done: rx,
                         output: Arc::new(Mutex::new(Buffer::default())),
@@ -639,6 +813,7 @@ mod tests {
                     Arc::new(Job {
                         child_id: None,
                         explicit_background: true,
+                        collected: OnceLock::new(),
                         reaped: Arc::new(AtomicBool::new(false)),
                         done: rx,
                         output: Arc::new(Mutex::new(Buffer::default())),
