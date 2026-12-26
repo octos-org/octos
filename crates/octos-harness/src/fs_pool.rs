@@ -92,10 +92,10 @@ impl FsPool {
             Err(TrySendError::Disconnected(_)) => bail!("filesystem worker pool disconnected"),
         }
         let outcome = tokio::time::timeout_at(deadline.into(), result).await;
-        let timed_out = outcome.is_err() || Instant::now() >= deadline;
-        if !timed_out && let Ok(Ok(result)) = outcome {
+        if let Ok(Ok(result)) = outcome {
             return result;
         }
+        let timed_out = outcome.is_err() || Instant::now() >= deadline;
         let reason = if timed_out { "timed out" } else { "failed" };
         if waiting.0.cancel() == COMMITTING {
             bail!(
@@ -192,6 +192,24 @@ mod tests {
         release.send(()).unwrap();
         first.await.unwrap();
         assert!(skipped.await.is_err());
+    }
+
+    #[tokio::test]
+    async fn committed_reply_survives_a_caller_waking_after_its_deadline() {
+        let pool = FsPool::new(1, 2).unwrap();
+        let (release, wait) = mpsc::channel();
+        let end = Instant::now() + Duration::from_millis(250);
+        let mut request = Box::pin(pool.run(end, move |op| {
+            op.begin_commit()?;
+            wait.recv_timeout(Duration::from_secs(5))?;
+            Ok("written")
+        }));
+        assert!(futures::poll!(&mut request).is_pending());
+        release.send(()).unwrap();
+        // The only worker must have sent the reply before servicing this task.
+        pool.run(deadline(), |_| Ok(())).await.unwrap();
+        tokio::time::sleep_until(end.into()).await;
+        assert_eq!(request.await.unwrap(), "written");
     }
 
     #[tokio::test]
