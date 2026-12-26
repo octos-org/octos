@@ -50,7 +50,7 @@ For `octos chat`, place optional `config.json` in the data directory. Merge the 
 }
 ```
 
-This example disables image attachments and limits each turn to 24 model calls. `max_output_tokens` limits each completion. Both call and output limits must be positive. Choose values supported by the selected model. A small output budget can leave too little room for an answer after reasoning.
+This example disables image attachments and limits each turn to 24 model calls. `max_output_tokens` sets the initial output limit for a model request. Truncation recovery can raise this limit. Both call and output limits must be positive. Choose values supported by the selected model. A small output budget can leave too little room for an answer after reasoning.
 
 `--context-window`, `--max-model-calls`, `--max-output-tokens`, `--temperature` and `--effort` override the corresponding file values. The context window is a top-level `context_window` field. Other gateway options include `llm_top_p`, `llm_top_k` and `system_prompt`. Providers differ in which sampling controls they accept. For OASP, `OASP_TEMPERATURE` overrides the request temperature.
 

@@ -44,6 +44,12 @@ For Chat Completions, Octos translates `--effort off` and `--effort none` to `"r
 
 For example, with a 131,072-token context window and an explicit 16,384-token output limit, a truncated reply with no tool calls can trigger one recovery request with a 32,768-token limit and reasoning disabled. The [HTTP regression test](../crates/octos-server/tests/truncation_recovery.rs) exercises this case. A validation error that mentions the field does not by itself trigger a retry without the field.
 
+## Plan output for timed tasks
+
+At a sustained 90 output tokens per second, generating 65,536 tokens takes about 12 minutes and 8 seconds. A 15-minute task would have less than three minutes left for prompt processing, tool calls, retries and verification. Measure throughput at the concurrency you plan to use.
+
+For a short task, try `--max-output-tokens 16384` and compare completion rates under the same time limit. This sets the initial request budget. Truncation recovery can raise it as described above. Set the task timeout in the evaluation runner. For large edits, write and check smaller sections so that a single long response consumes less of the available time.
+
 ## Linux binaries for evaluation containers
 
 A dynamically linked binary may require a newer glibc than the task image provides. Build in a compatible Linux environment or use a musl toolchain for the target architecture. For a native build in a musl-based Rust environment with the required build dependencies installed, run the following from the repository root.
