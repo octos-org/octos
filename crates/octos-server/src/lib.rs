@@ -8,6 +8,7 @@ pub mod goal;
 pub mod harness_backend;
 pub mod hub;
 pub mod mcp;
+pub mod memory;
 pub mod rpc;
 pub mod skills;
 pub mod stdio;
@@ -40,6 +41,7 @@ use crate::files::MAX_UPLOAD_BYTES;
 use crate::goal::GoalRunner;
 use crate::hub::{SessionHub, new_shared_hub};
 use crate::mcp::{McpManager, new_shared_mcp_manager};
+use crate::memory::{MemoryManager, new_shared_memory_manager};
 
 /// Minimal server runtime configuration.
 #[derive(Debug, Clone)]
@@ -71,6 +73,7 @@ pub struct AppState {
     pub store: Arc<Store>,
     pub backend: Arc<dyn TurnBackend>,
     pub mcp: Arc<McpManager>,
+    pub memory: Arc<MemoryManager>,
     pub hub: Arc<SessionHub>,
     pub goals: Arc<GoalRunner>,
     pub shutdown_tx: Option<watch::Sender<bool>>,
@@ -82,16 +85,8 @@ impl AppState {
         store: Arc<Store>,
         backend: Arc<dyn TurnBackend>,
     ) -> Arc<Self> {
-        Arc::new(Self {
-            instance_id: format!("srv_{}", Uuid::now_v7().simple()),
-            config,
-            store,
-            backend,
-            mcp: new_shared_mcp_manager(),
-            hub: new_shared_hub(),
-            goals: Arc::new(GoalRunner::new()),
-            shutdown_tx: None,
-        })
+        let memory = new_shared_memory_manager(store.data_dir().to_path_buf());
+        Self::with_memory(config, store, backend, memory, None)
     }
 
     pub fn with_shutdown(
@@ -100,15 +95,27 @@ impl AppState {
         backend: Arc<dyn TurnBackend>,
         shutdown_tx: watch::Sender<bool>,
     ) -> Arc<Self> {
+        let memory = new_shared_memory_manager(store.data_dir().to_path_buf());
+        Self::with_memory(config, store, backend, memory, Some(shutdown_tx))
+    }
+
+    pub fn with_memory(
+        config: ServerConfig,
+        store: Arc<Store>,
+        backend: Arc<dyn TurnBackend>,
+        memory: Arc<MemoryManager>,
+        shutdown_tx: Option<watch::Sender<bool>>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             instance_id: format!("srv_{}", Uuid::now_v7().simple()),
             config,
             store,
             backend,
             mcp: new_shared_mcp_manager(),
+            memory,
             hub: new_shared_hub(),
             goals: Arc::new(GoalRunner::new()),
-            shutdown_tx: Some(shutdown_tx),
+            shutdown_tx,
         })
     }
 }
@@ -223,9 +230,20 @@ pub async fn serve(
     store: Arc<Store>,
     backend: Arc<dyn TurnBackend>,
 ) -> Result<()> {
+    let memory = new_shared_memory_manager(store.data_dir().to_path_buf());
+    serve_with_memory(config, store, backend, memory).await
+}
+
+/// Bind and run the Axum server sharing a pre-constructed [`MemoryManager`] with the backend.
+pub async fn serve_with_memory(
+    config: ServerConfig,
+    store: Arc<Store>,
+    backend: Arc<dyn TurnBackend>,
+    memory: Arc<MemoryManager>,
+) -> Result<()> {
     let bind = config.bind_addr;
     let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
-    let state = AppState::with_shutdown(config, store, backend, shutdown_tx.clone());
+    let state = AppState::with_memory(config, store, backend, memory, Some(shutdown_tx.clone()));
     GoalRunner::spawn(state.clone(), shutdown_rx.clone());
     let app = build_router(state.clone());
 

@@ -7,19 +7,20 @@
 
 Minimal, fast Rust coding agent harness, thin WebSocket/HTTP server, and CLI.
 
-Octos 3.0 consists of **7 crates** with a policy-free L1 kernel loop, L0/L1/L2 separation, minimal multi-user auth, and opt-in external extensions over MCP / OUP.
+Octos 3.0 consists of **8 crates** with a policy-free L1 kernel loop, L0/L1/L2 separation, built-in three-tier core memory, minimal multi-user auth, and opt-in external extensions over MCP / OUP.
 
-## Architecture (7 crates)
+## Architecture (8 crates)
 
 | Crate | Role |
 |---|---|
-| `crates/octos-llm` | L0 streaming client for OpenAI, OpenAI Responses, Anthropic, Gemini, Vertex AI, and OASP with retry, failover, prompt caching (`cache_read_tokens`), and `effort` passthrough. |
+| `crates/octos-llm` | L0 streaming client for OpenAI, OpenAI Responses, Anthropic, Gemini, Vertex AI, and OASP with retry, failover, prompt caching (`cache_read_tokens`), `effort` passthrough, and pure-Rust HTTP `EmbeddingProvider`. |
 | `crates/octos-kernel` | L1 policy-free agent loop (`Agent::run`), `Tools` trait, `Hook` policy/telemetry interface, and `Budget`. |
-| `crates/octos-harness` | L2 harness policy hooks, context compaction, core coding tools (`exec_command`, `read_file`, `write_file`, `edit_file`, `apply_patch`, `search`, `subagent`, `workflow_run`), cross-platform sandbox (Linux `bwrap` / Landlock+seccomp, macOS Seatbelt, Windows AppContainer), and MCP client (`stdio` + Streamable HTTP). |
+| `crates/octos-memory` | Built-in three-tier personal memory engine: hot-tier `MEMORY.md`, warm knowledge bank (`bank/`), hybrid BM25 + HNSW `RecallStore`, `EpisodeStore`, injection screening, and locked LLM consolidation (`consolidate`). |
+| `crates/octos-harness` | L2 harness policy hooks, context compaction, core coding & memory tools (`exec_command`, `read_file`, `write_file`, `edit_file`, `apply_patch`, `search`, `subagent`, `workflow_run`, `memory_search`, `memory_load`, `memory_note`, `record_memory_use`), cross-platform sandbox (Linux `bwrap` / Landlock+seccomp, macOS Seatbelt, Windows AppContainer), and MCP client (`stdio` + Streamable HTTP). |
 | `crates/octos-ui-protocol` | Minimal Octos UI Protocol (OUP) JSON-RPC 2.0 wire types and frame codec. |
 | `crates/octos-store` | Unified SQLite + JSONL persistence for sessions, messages, users, one-time login links, team workspace grants, goals/cron, LLM routes, and MCP connectors. |
-| `crates/octos-server` | Thin Axum HTTP + `/api/ui-protocol/ws` server driving `octos-harness` via `HarnessTurnBackend`, supporting solo loopback mode and minimal multi-user / team workspaces. |
-| `crates/octos-cli` | Thin `octos` binary: `chat`, `serve`, `init`, `ext`, `skill`, `mcp`, `goal`, `cron`, `user`, `migrate`. |
+| `crates/octos-server` | Thin Axum HTTP + `/api/ui-protocol/ws` server driving `octos-harness` via `HarnessTurnBackend`, supporting solo loopback mode, profile-isolated `memory/*` RPCs, and minimal multi-user / team workspaces. |
+| `crates/octos-cli` | Thin `octos` binary: `chat`, `serve`, `init`, `ext`, `skill`, `memory`, `mcp`, `goal`, `cron`, `user`, `migrate`. |
 
 ## Upgrading from 2.x
 

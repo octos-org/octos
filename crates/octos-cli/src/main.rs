@@ -1,7 +1,8 @@
-//! Minimal `octos` CLI: `chat`, `serve`, `init`, `ext`, `skill`, `mcp`, `goal`, `cron`, `user`, `migrate`.
+//! Minimal `octos` CLI: `chat`, `serve`, `init`, `ext`, `skill`, `memory`, `mcp`, `goal`, `cron`, `user`, `migrate`.
 
 mod ext;
 mod goal_cli;
+mod memory_cli;
 mod migrate;
 
 use std::collections::BTreeMap;
@@ -16,10 +17,10 @@ use clap::{ArgAction, Parser, Subcommand, ValueEnum};
 use eyre::{Result, WrapErr, bail, eyre};
 use octos_harness::{
     Agent, AgentConfig, ApprovalSink, CancellationToken, Effort, Hook, McpConfig, McpManager,
-    Session, ToolCall, TurnEvent as HarnessEvent, instructions, instructions_without_memory_hint,
-    parse_effort, skill_read_roots,
+    MemoryHandle, Session, ToolCall, TurnEvent as HarnessEvent, instructions,
+    instructions_without_memory_hint, parse_effort, skill_read_roots,
 };
-use octos_llm::{HttpProvider, Protocol};
+use octos_llm::{EmbeddingProvider, HttpProvider, OpenAIEmbedder, Protocol};
 use octos_server::{
     AppState, HarnessTurnBackend, ServerConfig,
     auth::{LOGIN_LINK_TTL_SECS, SOLO_USER_ID},
@@ -35,6 +36,7 @@ use tracing_subscriber::EnvFilter;
 use uuid::Uuid;
 
 use crate::ext::{ExtCommands, SkillCommands, run_ext, run_skill, sync_bundled_extensions};
+use crate::memory_cli::{MemoryCommands, run_memory};
 
 #[derive(Debug, Parser)]
 #[command(name = "octos", version, about = "Minimal Octos AI coding assistant")]
@@ -253,6 +255,15 @@ enum Commands {
     Skill {
         #[command(subcommand)]
         action: SkillCommands,
+    },
+
+    /// Inspect, search, stage, and consolidate core three-tier memory.
+    Memory {
+        /// Profile ID to inspect (default: local).
+        #[arg(long, default_value = SOLO_USER_ID)]
+        profile: String,
+        #[command(subcommand)]
+        action: MemoryCommands,
     },
 
     /// Minimal multi-user administration (users, login links, team owner, admin token).
@@ -756,6 +767,8 @@ async fn dispatch(command: Commands, data_dir: PathBuf) -> Result<()> {
 
         Commands::Skill { action } => run_skill(&data_dir, action).await,
 
+        Commands::Memory { profile, action } => run_memory(&data_dir, &profile, action).await,
+
         Commands::User { action } => {
             let store = Store::open(&data_dir)?;
             run_user(&store, action)
@@ -792,9 +805,11 @@ async fn run_serve(data_dir: PathBuf, args: ServeArgs) -> Result<()> {
             std::env::var("OCTOS_SOLO_LOGIN").as_deref(),
             Ok("1" | "true" | "TRUE" | "yes")
         );
+    let memory = octos_server::memory::new_shared_memory_manager(data_dir.clone());
     let backend = Arc::new(
         HarnessTurnBackend::new()
             .with_data_dir(data_dir)
+            .with_memory_manager(memory.clone())
             .with_allow_full_permission(solo)
             .with_allow_private_mcp_urls(octos_server::mcp::allow_private_urls(solo)),
     );
@@ -802,7 +817,13 @@ async fn run_serve(data_dir: PathBuf, args: ServeArgs) -> Result<()> {
     if args.stdio {
         let cfg = ServerConfig::new(SocketAddr::from(([127, 0, 0, 1], 0)), true, default_ws);
         let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
-        let state = AppState::with_shutdown(cfg, store, backend.clone(), shutdown_tx.clone());
+        let state = AppState::with_memory(
+            cfg,
+            store,
+            backend.clone(),
+            memory,
+            Some(shutdown_tx.clone()),
+        );
         GoalRunner::spawn(state.clone(), shutdown_rx);
         tracing::info!("octos serve listening on stdio [solo]");
 
@@ -855,7 +876,7 @@ async fn run_serve(data_dir: PathBuf, args: ServeArgs) -> Result<()> {
         "multi-user"
     };
     eprintln!("octos serve listening on http://{bind_addr} [{mode}]");
-    octos_server::serve(cfg, store, backend).await
+    octos_server::serve_with_memory(cfg, store, backend, memory).await
 }
 
 async fn run_chat(data_dir: PathBuf, args: ChatArgs) -> Result<()> {
@@ -1111,6 +1132,10 @@ async fn run_chat(data_dir: PathBuf, args: ChatArgs) -> Result<()> {
             "search",
             "subagent",
             "workflow_run",
+            "memory_search",
+            "memory_load",
+            "memory_note",
+            "record_memory_use",
         ];
         agent_config.tools = Some(
             names
@@ -1119,6 +1144,9 @@ async fn run_chat(data_dir: PathBuf, args: ChatArgs) -> Result<()> {
                     let group = match *name {
                         "exec_command" | "subagent" | "workflow_run" => "group:runtime",
                         "search" => "group:search",
+                        "memory_search" | "memory_load" | "memory_note" | "record_memory_use" => {
+                            "group:memory"
+                        }
                         _ => "group:fs",
                     };
                     let matches = |entry: &String| entry == name || entry == group;
@@ -1163,7 +1191,12 @@ async fn run_chat(data_dir: PathBuf, args: ChatArgs) -> Result<()> {
         }
     }
 
-    let agent = Agent::new(provider, agent_config).with_mcp(mcp);
+    let embedder = OpenAIEmbedder::from_env().map(|e| Arc::new(e) as Arc<dyn EmbeddingProvider>);
+    let mut agent = Agent::new(provider, agent_config).with_mcp(mcp);
+    match MemoryHandle::open(&data_dir, embedder) {
+        Ok(mem) => agent = agent.with_memory(mem),
+        Err(err) => eprintln!("warning: core memory disabled: {err}"),
+    }
     let inst = if interactive {
         instructions(&cwd, Some(&data_dir))?
     } else {
