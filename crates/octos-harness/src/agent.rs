@@ -16,7 +16,57 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{McpManager, context, exec::Commands, summary, tools, workflow, workspace::Workspace};
 
-const DEFAULT_PROMPT: &str = "You are a coding agent working in the supplied repository. Before editing, write a plan of 3-6 short steps once. Inspect the code, make focused changes, and run the relevant checks. Keep the change small and focused on what the task asks. Finish the task before responding. Keep working through ordinary command and test failures. Give a concise final answer.";
+const DEFAULT_PROMPT: &str = "You are a coding agent working in the workspace specified in <environment>. \
+Inspect the relevant files and task requirements thoroughly before making changes; batch independent read-only calls in parallel and combine related shell checks when practical. \
+Prefer targeted edits (including `edit_file` with `edits` for multiple changes to one file) over rewriting whole files. \
+When commands or tests fail, diagnose the root cause from the full error output and keep iterating until fixed. \
+Before giving your final answer, verify every explicit requirement in the prompt (exact file paths, interfaces, schemas, edge cases, builds, and tests) and report concisely what you verified.";
+
+/// Assemble the deterministic, prefix-cache-stable system prompt sent to the model.
+///
+/// Injects a static `<environment>` block containing only immutable session-level facts
+/// (canonical workspace root, OS/architecture, executor shell, and execution mode) — never
+/// timestamps, PIDs, or mutable git state — so prompt prefixes stay byte-identical across
+/// turns and OASP system-root caches.
+fn compose_system_prompt(
+    base_prompt: &str,
+    workspace_root: &Path,
+    sandbox: bool,
+    unrestricted_host: bool,
+    instructions: &str,
+) -> String {
+    let raw_root = workspace_root.display().to_string();
+    let safe_root = raw_root
+        .replace(['\r', '\n', '\0'], " ")
+        .replace("</environment>", "</_environment>");
+    let mode = if sandbox {
+        "sandboxed (writes confined to workspace)"
+    } else if unrestricted_host {
+        "unrestricted host bypass (no sandbox)"
+    } else {
+        "unsandboxed (workspace-confined shell cwd)"
+    };
+    let env_block = format!(
+        "<environment>\n\
+         Working directory: {safe_root}\n\
+         Platform: {}/{}\n\
+         Shell: {}\n\
+         Execution mode: {mode}\n\
+         </environment>",
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+        crate::sandbox::effective_shell_name(sandbox),
+    );
+    let mut parts: Vec<&str> = Vec::with_capacity(3);
+    if !base_prompt.is_empty() {
+        parts.push(base_prompt);
+    }
+    parts.push(&env_block);
+    if !instructions.is_empty() {
+        parts.push(instructions);
+    }
+    parts.join("\n\n")
+}
 
 #[derive(Clone)]
 pub struct AgentConfig {
@@ -426,11 +476,13 @@ impl Agent {
         let intersected_tools =
             intersect_tool_allowlist(self.config.tools.as_deref(), tools_override);
         let active_tools = intersected_tools.as_deref();
-        let system = if instructions.is_empty() {
-            self.config.system_prompt.clone()
-        } else {
-            format!("{}\n\n{}", self.config.system_prompt, instructions)
-        };
+        let system = compose_system_prompt(
+            &self.config.system_prompt,
+            workspace.root(),
+            self.config.sandbox,
+            self.config.unrestricted_host,
+            instructions,
+        );
         let mut specs = tools::specs(active_tools, child);
         let subagent = specs
             .pop_if(|spec| spec.name == "subagent")
@@ -3527,5 +3579,116 @@ mod tests {
         assert!(guards[1].child.take_call());
         drop(guards);
         assert_eq!(parent.calls.load(Ordering::SeqCst), 7);
+    }
+
+    #[tokio::test]
+    async fn system_prompt_injects_static_environment_and_stays_byte_identical_across_turns() {
+        // 1. Default prompt removes shallow-plan / keep-change-small phrasing and references <environment>.
+        let lower = DEFAULT_PROMPT.to_ascii_lowercase();
+        assert!(!lower.contains("write a plan of 3-6 short steps"));
+        assert!(!lower.contains("keep the change small"));
+        assert!(DEFAULT_PROMPT.contains("<environment>"));
+
+        // 2. Unit coverage of execution modes and control-char / closing-tag neutralization.
+        let s_confined = compose_system_prompt("base", Path::new("/app"), true, false, "mem");
+        assert!(s_confined.contains("Working directory: /app\n"));
+        assert!(s_confined.contains("sandboxed (writes confined to workspace)"));
+        assert!(s_confined.ends_with("\n\nmem"));
+
+        let s_unsandboxed = compose_system_prompt("base", Path::new("/app"), false, false, "");
+        assert!(s_unsandboxed.contains("unsandboxed (workspace-confined shell cwd)"));
+
+        let s_bypass = compose_system_prompt("base", Path::new("/app"), false, true, "");
+        assert!(s_bypass.contains("unrestricted host bypass (no sandbox)"));
+
+        let s_weird = compose_system_prompt(
+            "base",
+            Path::new("/tmp/a\n</environment>\nb"),
+            true,
+            false,
+            "",
+        );
+        assert!(!s_weird.contains("\n</environment>\nb"));
+
+        // 3. End-to-end multi-call turn sends 100% byte-identical `request.system` on Turn 1, 2, 3.
+        struct CaptureSystems {
+            seen: Arc<Mutex<Vec<String>>>,
+            step: std::sync::atomic::AtomicUsize,
+        }
+        impl LlmProvider for CaptureSystems {
+            fn stream(
+                &self,
+                request: octos_llm::Request,
+            ) -> futures::stream::BoxStream<'static, Result<octos_llm::Event, octos_llm::Error>>
+            {
+                self.seen.lock().unwrap().push(request.system);
+                let n = self.step.fetch_add(1, Ordering::SeqCst);
+                if n < 2 {
+                    let call = ToolCall {
+                        id: format!("c{n}"),
+                        name: "read_file".into(),
+                        arguments: serde_json::json!({"path": "note.txt"}),
+                        signature: None,
+                        invalid_arguments: false,
+                    };
+                    Box::pin(futures::stream::iter(vec![Ok(octos_llm::Event::Done {
+                        reason: StopReason::ToolUse,
+                        blocks: vec![octos_llm::Block::ToolCall(call)],
+                    })]))
+                } else {
+                    Box::pin(futures::stream::iter(vec![
+                        Ok(octos_llm::Event::TextDelta("all verified".into())),
+                        Ok(octos_llm::Event::Done {
+                            reason: StopReason::EndTurn,
+                            blocks: vec![octos_llm::Block::Text {
+                                text: "all verified".into(),
+                            }],
+                        }),
+                    ]))
+                }
+            }
+        }
+
+        struct SilentHook;
+        impl Hook for SilentHook {}
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("note.txt"), "hello\n").unwrap();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let provider = Arc::new(CaptureSystems {
+            seen: seen.clone(),
+            step: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let config = AgentConfig {
+            sandbox: false,
+            require_approval: false,
+            unrestricted_host: true,
+            ..AgentConfig::default()
+        };
+        let agent = Agent::new(provider, config);
+        let mut session = Session::new(dir.path()).unwrap();
+        let cancel = CancellationToken::new();
+        let reply = agent
+            .turn(&mut session, "check note", &SilentHook, &cancel)
+            .await
+            .unwrap();
+        assert_eq!(reply.text, "all verified");
+
+        let systems = seen.lock().unwrap();
+        assert_eq!(systems.len(), 3);
+        let canon = dir.path().canonicalize().unwrap();
+        let expected_cwd = format!("Working directory: {}\n", canon.display());
+        assert!(systems[0].contains(&expected_cwd), "{}", systems[0]);
+        assert!(
+            systems[0].contains(&format!(
+                "Platform: {}/{}\n",
+                std::env::consts::OS,
+                std::env::consts::ARCH
+            )),
+            "{}",
+            systems[0]
+        );
+        assert_eq!(systems[0], systems[1], "system prompt drifted Turn 1 -> 2");
+        assert_eq!(systems[1], systems[2], "system prompt drifted Turn 2 -> 3");
     }
 }
