@@ -19,6 +19,19 @@ env:
 
 jobs:
   check:
+    # check, clippy and test each restore the same warm cache, so run them on
+    # separate ephemeral runners in parallel instead of serially in one job.
+    name: ${{ matrix.name }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - task: lint
+            name: check
+          - task: clippy
+            name: clippy
+          - task: test
+            name: test
     runs-on: octos-linux
     timeout-minutes: 10
     steps:
@@ -51,10 +64,14 @@ jobs:
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
         if: steps.local-cache.outputs.hit != 'true'
       - name: Format check
+        if: matrix.task == 'lint'
         run: cargo fmt --all -- --check
       - name: Workspace check
+        if: matrix.task == 'lint'
         run: cargo check --workspace --all-targets --locked
       - name: Workspace clippy
+        if: matrix.task == 'clippy'
         run: cargo clippy --workspace --all-targets --locked
       - name: Workspace tests
+        if: matrix.task == 'test'
         run: cargo test --workspace --locked

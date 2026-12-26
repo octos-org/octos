@@ -8,12 +8,11 @@ Owner: repo maintainers. See also [`.github/BRANCH_LIFECYCLE.md`](../.github/BRA
 
 ### 1. Core CI ([`.github/workflows/ci.yml`](../.github/workflows/ci.yml))
 Triggers on `push` and `pull_request` targeting `next`, plus manual `workflow_dispatch`.
-Runs a single `check` job (`timeout-minutes: 10`) on disposable ephemeral `octos-linux` runners with Rust **`1.97.1`** (`rustfmt`, `clippy`):
+Runs three `timeout-minutes: 10` jobs in parallel (`check`, `clippy`, `test`) on disposable ephemeral `octos-linux` runners with Rust **`1.97.1`** (`rustfmt`, `clippy`):
 
-1. `cargo fmt --all -- --check`
-2. `cargo check --workspace --all-targets --locked`
-3. `cargo clippy --workspace --all-targets --locked`
-4. `cargo test --workspace --locked`
+- `check`: `cargo fmt --all -- --check`, then `cargo check --workspace --all-targets --locked`
+- `clippy`: `cargo clippy --workspace --all-targets --locked`
+- `test`: `cargo test --workspace --locked`
 
 ### 2. Branch Naming ([`.github/workflows/ci-branch-naming.yml`](../.github/workflows/ci-branch-naming.yml))
 Runs the `Branch name` job on pull requests to enforce `<type>/<slug>` branch naming (`feat/`, `fix/`, `docs/`, `refactor/`, `ci/`, `chore/`, `test/`, `perf/`, `hotfix/`, `release/`).
