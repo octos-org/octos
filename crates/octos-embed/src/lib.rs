@@ -384,8 +384,16 @@ fn resolve_embedder_with_env(
     cfg: &EmbeddingConfig,
     env: &dyn Fn(&str) -> Option<String>,
 ) -> Option<Arc<dyn EmbeddingProvider>> {
-    let env_mode =
-        non_empty(env("OCTOS_EMBEDDING_PROVIDER")).and_then(|v| EmbeddingMode::parse(&v));
+    let env_mode = match non_empty(env("OCTOS_EMBEDDING_PROVIDER")) {
+        Some(raw) => {
+            let Some(mode) = EmbeddingMode::parse(&raw) else {
+                tracing::warn!("invalid OCTOS_EMBEDDING_PROVIDER, using lexical search");
+                return None;
+            };
+            Some(mode)
+        }
+        None => None,
+    };
     // A configured HTTP credential alone must not override a local or disabled route.
     let path_set = non_empty(env("OCTOS_EMBEDDING_MODEL_PATH")).is_some();
     let mode = match env_mode {
@@ -410,7 +418,11 @@ fn resolve_embedder_with_env(
 /// `<data_dir>/config.json`'s `"embedding"` section (env overrides file config).
 pub fn resolve_embedder(data_dir: &Path) -> Result<Option<Arc<dyn EmbeddingProvider>>> {
     let cfg = load_embedding_config(data_dir)?;
-    if std::env::var_os("OCTOS_EMBEDDING_MODEL_PATH").is_some_and(|s| s.to_str().is_none()) {
+    if ["OCTOS_EMBEDDING_PROVIDER", "OCTOS_EMBEDDING_MODEL_PATH"]
+        .iter()
+        .any(|key| std::env::var_os(key).is_some_and(|s| s.to_str().is_none()))
+    {
+        tracing::warn!("invalid embedding route encoding, using lexical search");
         return Ok(None);
     }
     Ok(resolve_embedder_with_env(data_dir, &cfg, &|k| {
@@ -448,6 +460,31 @@ mod tests {
         let t = mrl_truncate(vec![3.0, 4.0, 10.0, 20.0], 2);
         assert_eq!(t.len(), 2);
         assert!((t[0] - 0.6).abs() < 1e-6);
+    }
+
+    #[test]
+    fn invalid_provider_never_selects_http() {
+        for provider in [EmbeddingMode::Auto, EmbeddingMode::Openai] {
+            let cfg = EmbeddingConfig {
+                provider,
+                ..Default::default()
+            };
+            for (value, http) in [
+                ("locla", false),
+                ("non", false),
+                ("  ", true),
+                (" HTTP ", true),
+                ("off", false),
+            ] {
+                let env = |key: &str| match key {
+                    "OCTOS_EMBEDDING_PROVIDER" => Some(value.into()),
+                    "OCTOS_EMBEDDING_BASE_URL" => Some("http://127.0.0.1:1".into()),
+                    _ => None,
+                };
+                let selected = resolve_embedder_with_env(Path::new("."), &cfg, &env);
+                assert_eq!(selected.is_some(), http, "{provider:?} / {value:?}");
+            }
+        }
     }
 
     #[test]
