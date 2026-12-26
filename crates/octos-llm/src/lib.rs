@@ -8,7 +8,7 @@ mod wire;
 use futures::{future::BoxFuture, stream::BoxStream};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::{ops::AddAssign, time::Duration};
+use std::{ops::AddAssign, sync::Arc, time::Duration};
 
 pub use catalog::{ModelLimits, model_limits};
 pub use fallback::{FallbackEvent, FallbackProvider, NamedProvider};
@@ -34,6 +34,7 @@ pub enum Effort {
     Low,
     Medium,
     High,
+    #[serde(alias = "xhigh")]
     Max,
 }
 
@@ -81,6 +82,16 @@ pub enum Block {
     Reasoning {
         text: String,
         signature: Option<String>,
+    },
+    /// One Responses output item. Only the originating provider can replay it.
+    /// Each provider owns its model allocation, shared by its stream clones.
+    ResponsesReasoning {
+        #[serde(skip)]
+        route: Option<Arc<str>>,
+        id: Option<String>,
+        summary: Vec<String>,
+        content: Vec<String>,
+        encrypted_content: Option<String>,
     },
     RedactedReasoning {
         data: String,

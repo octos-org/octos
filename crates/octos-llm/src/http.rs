@@ -473,7 +473,7 @@ impl HttpProvider {
         }
         let mut bytes_stream = response.bytes_stream();
         let mut sse = SseParser::default();
-        let mut decoder = wire::Decoder::default();
+        let mut decoder = wire::Decoder::for_route(Arc::clone(&self.model));
         let mut frames = Vec::new();
         let mut deadline = tokio::time::Instant::now() + self.stream_idle_timeout;
         let mut done = false;
@@ -621,7 +621,12 @@ impl HttpProvider {
                 n += 1;
             }
         }
-        let mut body = wire::request(self.protocol, &self.model, &request, self.official);
+        let mut body = wire::request_on_route(
+            self.protocol,
+            Arc::clone(&self.model),
+            &request,
+            self.official,
+        );
         let mut n = 0usize;
         let mut vertex_auth_retried = false;
         loop {
