@@ -432,6 +432,19 @@ static ALL: &[ProviderEntry] = &[
             ("X-Title", "octos"),
         ],
     },
+    // Scrokroad: OpenAI-compatible API for open-weight models, including
+    // uncensored variants. Docs: <https://scrokroad.com/docs>. Ids carry no
+    // vendor prefix (`glm-5.4-uncensored`), so the default hint detection
+    // applies. `/v1/models` is the standard OpenAI list endpoint.
+    openai_compat_entry! {
+        name: "scrokroad",
+        aliases: &[],
+        api_key_env: "SCROKROAD_API_KEY",
+        key_env_aliases: &[],
+        default_base_url: "https://api.scrokroad.com/v1",
+        detect_patterns: &[],
+        missing_key: "SCROKROAD_API_KEY not set",
+    },
     openai_compat_entry! {
         name: "deepseek",
         aliases: &[],
