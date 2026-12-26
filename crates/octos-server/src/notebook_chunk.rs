@@ -281,15 +281,20 @@ pub fn strip_html_to_text(html: &str) -> String {
     while i < bytes.len() {
         if let Some(close_name) = skip_tag {
             let needle = format!("</{close_name}");
-            if html[i..].len() >= needle.len()
-                && html[i..i + needle.len()].eq_ignore_ascii_case(&needle)
+            let nb = needle.as_bytes();
+            if bytes[i..].len() >= nb.len()
+                && bytes[i..i + nb.len()].eq_ignore_ascii_case(nb)
                 && let Some(gt) = html[i..].find('>')
             {
                 i += gt + 1;
                 skip_tag = None;
                 continue;
             }
-            i += 1;
+            if let Some(ch) = html[i..].chars().next() {
+                i += ch.len_utf8();
+            } else {
+                break;
+            }
             continue;
         }
         if html[i..].starts_with("<!--") {
@@ -333,8 +338,12 @@ pub fn strip_html_to_text(html: &str) -> String {
         if in_tag {
             if bytes[i] == b'>' {
                 in_tag = false;
+                i += 1;
+            } else if let Some(ch) = html[i..].chars().next() {
+                i += ch.len_utf8();
+            } else {
+                break;
             }
-            i += 1;
             continue;
         }
         if let Some(ch) = html[i..].chars().next() {
@@ -419,12 +428,14 @@ mod tests {
     }
 
     #[test]
-    fn html_stripping_handles_comments_svg_uppercase_and_numeric_entities() {
-        let html = "<html><head><title>Q3 &#x2014; Brief</title></head><body><!-- secret --><svg>x</svg><DIV>Alpha &#8217;26</DIV><TR>Beta</TR></body></html>";
+    fn html_stripping_handles_comments_svg_uppercase_utf8_and_numeric_entities() {
+        let html = "<html><head><title>Q3 &#x2014; Brief</title><meta name=\"desc\" content=\"中文标题与属性\" /><script>var msg = \"中国税务公告\";</script><style>/* 样式中文 */ body{}</style></head><body><!-- 中文注释 secret --><svg>图标中文</svg><DIV>Alpha &#8217;26 中文正文</DIV><TR>Beta</TR></body></html>";
         assert_eq!(extract_html_title(html).as_deref(), Some("Q3 — Brief"));
         let text = strip_html_to_text(html);
-        assert!(text.contains("Alpha ’26"));
+        assert!(text.contains("Alpha ’26 中文正文"));
         assert!(text.contains("Beta"));
         assert!(!text.contains("secret"));
+        assert!(!text.contains("中国税务公告"));
+        assert!(!text.contains("图标中文"));
     }
 }
