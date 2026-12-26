@@ -54,10 +54,10 @@ impl Default for AgentConfig {
             system_prompt: DEFAULT_PROMPT.into(),
             context_window: 65_536,
             model: Options {
-                max_output_tokens: 8192,
+                max_output_tokens: 16_384,
                 ..Options::default()
             },
-            max_model_calls: 256,
+            max_model_calls: 512,
             max_images: 12,
             sandbox: true,
             require_approval: true,
@@ -545,6 +545,7 @@ impl Agent {
             cancel,
             state: Mutex::new(State {
                 task: history.len(),
+                base_model: active_model.clone(),
                 model: active_model.clone(),
                 image_limit: vision
                     .lock()
@@ -716,6 +717,54 @@ impl Hook for ChildHook<'_> {
     }
 }
 
+/// Atomically reserves up to `cap` model calls from `parent` and refunds any
+/// unused calls + transfers token usage on drop (including cancellation/panic).
+pub(crate) struct BudgetShare<'a> {
+    parent: &'a Budget,
+    pub(crate) child: Budget,
+    reserved: usize,
+}
+
+impl<'a> BudgetShare<'a> {
+    pub(crate) fn reserve(parent: &'a Budget, cap: usize) -> Option<Self> {
+        if cap == 0 {
+            return None;
+        }
+        let mut reserved = 0;
+        parent
+            .calls
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |avail| {
+                if avail == 0 {
+                    return None;
+                }
+                let take = avail.min(cap);
+                reserved = take;
+                Some(avail - take)
+            })
+            .ok()?;
+        Some(Self {
+            parent,
+            child: Budget::new(reserved),
+            reserved,
+        })
+    }
+
+    pub(crate) fn spent(&self) -> usize {
+        self.reserved
+            .saturating_sub(self.child.calls.load(Ordering::Acquire))
+    }
+}
+
+impl Drop for BudgetShare<'_> {
+    fn drop(&mut self) {
+        let unused = self.child.calls.swap(0, Ordering::AcqRel);
+        if unused > 0 {
+            self.parent.calls.fetch_add(unused, Ordering::AcqRel);
+        }
+        self.parent.add(self.child.usage());
+    }
+}
+
 /// Runs a task in a session of its own, on the parent's budget.
 struct Subagent<'a> {
     spec: ToolSpec,
@@ -761,6 +810,9 @@ impl Tools for Subagent<'_> {
                     })
                     .collect()
             });
+        let Some(share) = BudgetShare::reserve(self.budget, 32) else {
+            return Output::error("model call budget exhausted");
+        };
         let role_mcp = if let Some(role) = role {
             let identity = format!("session:subagent-{}-{role}", std::process::id());
             match self
@@ -781,24 +833,6 @@ impl Tools for Subagent<'_> {
                 .with_instructions(self.instructions),
             Err(error) => return Output::error(error.to_string()),
         };
-        // What the child used goes to the parent when this is dropped, which
-        // on a cancelled turn is before the child has returned.
-        struct Share<'a>(&'a Budget, Budget, usize);
-        impl Drop for Share<'_> {
-            fn drop(&mut self) {
-                let unused = self.1.calls.load(Ordering::Acquire);
-                let spent = self.2.saturating_sub(unused);
-                let _ = self
-                    .0
-                    .calls
-                    .fetch_update(Ordering::AcqRel, Ordering::Acquire, |calls| {
-                        Some(calls.saturating_sub(spent))
-                    });
-                self.0.add(self.1.usage());
-            }
-        }
-        let share = self.budget.calls.load(Ordering::Relaxed).min(32);
-        let share = Share(self.budget, Budget::new(share), share);
         let host = ChildHook(self.host);
         let run = self.agent.run_with_overrides(
             &mut session,
@@ -806,7 +840,7 @@ impl Tools for Subagent<'_> {
             &host,
             cancel,
             true,
-            &share.1,
+            &share.child,
             role_mcp.as_ref(),
             child_tools.as_deref(),
             None,
@@ -844,6 +878,8 @@ struct State {
     task: usize,
     /// The task as first given, once a summary has taken its message's place.
     task_text: Option<String>,
+    /// Baseline options for this turn (preserving worker `model_override`).
+    base_model: Options,
     /// The options of the next request; a cut-off reply changes them.
     model: Options,
     image_limit: usize,
@@ -852,6 +888,11 @@ struct State {
     /// Sticky upper bound set after provider context-overflow recovery so
     /// subsequent iterations in the same turn do not re-inflate past it.
     overflow_budget: Option<usize>,
+    /// Heuristic history token estimate captured right before the last request.
+    last_est_history: Option<usize>,
+    /// Actual prompt tokens (`input_tokens + cache_read_tokens`) reported by
+    /// the provider on the last `ModelResponse`, used to calibrate compaction.
+    last_actual_prompt: Option<usize>,
     recovered_images: bool,
     context_retries: u8,
     recovered_tokens: bool,
@@ -863,6 +904,13 @@ struct State {
 #[async_trait]
 impl octos_kernel::Hook for Policy<'_> {
     fn event(&self, event: TurnEvent) {
+        if let TurnEvent::ModelResponse { usage, .. } = &event {
+            let actual = usage.input_tokens.saturating_add(usage.cache_read_tokens) as usize;
+            if actual > 0 {
+                let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                state.last_actual_prompt = Some(actual);
+            }
+        }
         self.host.event(event);
     }
 
@@ -874,24 +922,52 @@ impl octos_kernel::Hook for Policy<'_> {
     }
 
     async fn before_request(&self, history: &mut Vec<Message>, options: &mut Options) {
-        let (budget, task) = {
+        let est_history = context::estimate(history);
+        let (budget, task, over, est_budget) = {
             let state = &mut *self.state.lock().unwrap_or_else(|e| e.into_inner());
-            let output_reserve = (state.model.max_output_tokens as usize).min(16_384);
+            let reserve_cap = if state.recovered_tokens {
+                (self.config.context_window / 2).max(16_384)
+            } else {
+                (self.config.context_window / 4).max(16_384)
+            };
+            let output_reserve = (state.model.max_output_tokens as usize).min(reserve_cap);
             let reserved = self.fixed + output_reserve;
             let mut budget = self.config.context_window.saturating_sub(reserved).max(768);
             if let Some(cap) = state.overflow_budget {
                 budget = budget.min(cap);
             }
             state.budget = budget;
-            (state.budget, state.task)
+            let total_budget = budget.saturating_add(self.fixed);
+            // Consume each provider usage sample once so a subsequent response without
+            // usage never reuses a stale `last_actual_prompt` against an updated baseline.
+            let (over, est_budget) = match (state.last_actual_prompt.take(), state.last_est_history)
+            {
+                (Some(actual_prompt), Some(prev_est)) => {
+                    let delta = est_history.saturating_sub(prev_est);
+                    let effective_total = actual_prompt.saturating_add(delta);
+                    let over = effective_total > total_budget;
+                    let est_budget = if over {
+                        let effective_history = effective_total.saturating_sub(self.fixed).max(1);
+                        let upper = est_history.saturating_sub(1).max(768) as u128;
+                        ((est_history as u128).saturating_mul(budget as u128)
+                            / (effective_history as u128))
+                            .clamp(768, upper) as usize
+                    } else {
+                        budget
+                    };
+                    (over, est_budget)
+                }
+                _ => (est_history > budget, budget),
+            };
+            (state.budget, state.task, over, est_budget)
         };
-        let over = context::estimate(history) > budget;
         let cut = match (self.config.compaction, over) {
-            (Compaction::Summary, true) => summary::cut(history, budget),
+            (Compaction::Summary, true) => summary::cut(history, est_budget),
             _ => None,
         };
         // What a summary that did not come used; the trim that follows says it.
         let mut failed = None;
+        let mut compacted_now = false;
         if let Some(cut) = cut {
             let window = self.config.context_window;
             let written = summary::write(
@@ -914,6 +990,7 @@ impl octos_kernel::Hook for Policy<'_> {
                         (task < cut).then(|| state.task_text.get_or_insert_with(first).clone());
                     summary::apply(history, cut, text.as_deref(), &written);
                     state.task = task.saturating_sub(cut - 1);
+                    compacted_now = true;
                     self.host
                         .event(compacted("summary", tokens_before, history, usage));
                 }
@@ -925,7 +1002,12 @@ impl octos_kernel::Hook for Policy<'_> {
         let state = &mut *self.state.lock().unwrap_or_else(|e| e.into_inner());
         let tokens_before = context::estimate(history);
         // Down to half, so that the next trim is some way off.
-        let trimmed = context::compact(history, &mut state.task, state.budget, state.budget / 2);
+        let trimmed = if over || failed.is_some() {
+            context::compact(history, &mut state.task, est_budget, est_budget / 2)
+        } else {
+            false
+        };
+        compacted_now |= trimmed;
         match failed {
             Some(usage) => self
                 .host
@@ -937,6 +1019,10 @@ impl octos_kernel::Hook for Policy<'_> {
             None => {}
         }
         context::limit_images(history, state.image_limit);
+        if compacted_now {
+            state.last_actual_prompt = None;
+        }
+        state.last_est_history = Some(context::estimate(history));
         options.clone_from(&state.model);
     }
 
@@ -994,6 +1080,7 @@ impl octos_kernel::Hook for Policy<'_> {
                     context::estimate(history).max(target).min(state.budget)
                 };
                 state.overflow_budget = Some(cap);
+                state.last_actual_prompt = None;
                 self.host
                     .event(compacted("trim", tokens_before, history, Usage::default()));
                 return Recover::Retry;
@@ -1012,7 +1099,7 @@ impl octos_kernel::Hook for Policy<'_> {
         {
             if state.recovered_tokens {
                 state.recovered_tokens = false;
-                state.model = self.config.model.clone();
+                state.model = state.base_model.clone();
             }
             return Recover::No;
         }
@@ -1029,7 +1116,7 @@ impl octos_kernel::Hook for Policy<'_> {
             return Recover::Fail(("output_truncated", message.into()));
         }
         let model = &mut state.model;
-        let cap = (self.config.context_window / 4).clamp(1024, 32768) as u32;
+        let cap = (self.config.context_window / 2).clamp(1024, 65_536) as u32;
         let larger = model
             .max_output_tokens
             .saturating_mul(2)
@@ -1181,6 +1268,7 @@ fn repeated(
 mod tests {
     use super::*;
     use octos_llm::{Block, Event, Request};
+    use std::sync::atomic::AtomicUsize;
 
     #[test]
     fn parse_effort_accepts_xhigh_as_max() {
@@ -2875,5 +2963,234 @@ mod tests {
             intersect_tool_allowlist(Some(&ro), Some(&[])),
             Some(Vec::new())
         );
+    }
+
+    #[tokio::test]
+    async fn usage_calibrated_compaction_avoids_false_trim_and_on_reply_preserves_model_override() {
+        // Provider reports actual prompt tokens of 500 (well under a 2000-token budget)
+        // even though the heuristic history estimate grows past 3000 tokens.
+        // Compaction MUST NOT trigger prematurely.
+        struct LowActualUsageProvider {
+            calls: AtomicUsize,
+            seen_options: Mutex<Vec<Options>>,
+            seen_msg_counts: Mutex<Vec<usize>>,
+        }
+
+        impl LlmProvider for LowActualUsageProvider {
+            fn stream(
+                &self,
+                request: Request,
+            ) -> futures::stream::BoxStream<'static, Result<Event, octos_llm::Error>> {
+                let n = self.calls.fetch_add(1, Ordering::SeqCst);
+                self.seen_options.lock().unwrap().push(request.options);
+                self.seen_msg_counts
+                    .lock()
+                    .unwrap()
+                    .push(request.messages.len());
+                let (reason, blocks, usage) = match n {
+                    // Turn 0: normal tool call, reports actual prompt = 400 tokens.
+                    0 => (
+                        StopReason::ToolUse,
+                        vec![Block::ToolCall(octos_llm::ToolCall {
+                            id: "t1".into(),
+                            name: "read_file".into(),
+                            arguments: serde_json::json!({"path": "a.txt"}),
+                            signature: None,
+                            invalid_arguments: false,
+                        })],
+                        Usage {
+                            input_tokens: 400,
+                            output_tokens: 40,
+                            cache_read_tokens: 0,
+                        },
+                    ),
+                    // Turn 1: hit MaxTokens with empty output -> triggers on_reply recovery.
+                    1 => (
+                        StopReason::MaxTokens,
+                        vec![],
+                        Usage {
+                            input_tokens: 500,
+                            output_tokens: 4096,
+                            cache_read_tokens: 0,
+                        },
+                    ),
+                    // Turn 2: recovered retry calls read_file("b.txt"); after this, state.model
+                    // must restore `worker_override` (NOT `self.config.model`).
+                    2 => (
+                        StopReason::ToolUse,
+                        vec![Block::ToolCall(octos_llm::ToolCall {
+                            id: "t2".into(),
+                            name: "read_file".into(),
+                            arguments: serde_json::json!({"path": "b.txt"}),
+                            signature: None,
+                            invalid_arguments: false,
+                        })],
+                        Usage {
+                            input_tokens: 520,
+                            output_tokens: 50,
+                            cache_read_tokens: 0,
+                        },
+                    ),
+                    // Turn 3: restored worker_override calls read_file("c.txt"); cumulative
+                    // heuristic history now exceeds `budget`, while actual prompt is ~540.
+                    3 => (
+                        StopReason::ToolUse,
+                        vec![Block::ToolCall(octos_llm::ToolCall {
+                            id: "t3".into(),
+                            name: "read_file".into(),
+                            arguments: serde_json::json!({"path": "c.txt"}),
+                            signature: None,
+                            invalid_arguments: false,
+                        })],
+                        Usage {
+                            input_tokens: 540,
+                            output_tokens: 50,
+                            cache_read_tokens: 0,
+                        },
+                    ),
+                    // Turn 4: final answer; must NOT have falsely compacted history.
+                    _ => (
+                        StopReason::EndTurn,
+                        vec![Block::Text {
+                            text: "done".into(),
+                        }],
+                        Usage {
+                            input_tokens: 580,
+                            output_tokens: 20,
+                            cache_read_tokens: 0,
+                        },
+                    ),
+                };
+                Box::pin(futures::stream::iter(vec![
+                    Ok(Event::Usage(usage)),
+                    Ok(Event::Done { reason, blocks }),
+                ]))
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        // Three 7.5 KB files (~2,500 heuristic tokens each, ~7,500 total > ~4,500 budget),
+        // while the provider reports actual prompt tokens of ~540 (e.g. highly compressible
+        // repeated tokens). Each single delta stays below budget, cumulative exceeds it.
+        for name in ["a.txt", "b.txt", "c.txt"] {
+            std::fs::write(dir.path().join(name), "x".repeat(7_500)).unwrap();
+        }
+
+        let provider = Arc::new(LowActualUsageProvider {
+            calls: AtomicUsize::new(0),
+            seen_options: Mutex::new(Vec::new()),
+            seen_msg_counts: Mutex::new(Vec::new()),
+        });
+        let config = AgentConfig {
+            context_window: 8_000,
+            sandbox: false,
+            require_approval: false,
+            model: Options {
+                max_output_tokens: 1024,
+                effort: Some(Effort::Low),
+                temperature: Some(0.1),
+                ..Options::default()
+            },
+            ..AgentConfig::default()
+        };
+        let worker_override = Options {
+            max_output_tokens: 2048,
+            effort: Some(Effort::High),
+            temperature: Some(0.7),
+            ..Options::default()
+        };
+        let agent = Agent::new(provider.clone(), config);
+        let mut session = Session::new(dir.path()).unwrap();
+        let cancel = CancellationToken::new();
+        let budget = Budget::new(16);
+
+        let compacted_events = Arc::new(Mutex::new(0usize));
+        struct CountCompact(Arc<Mutex<usize>>);
+        impl Hook for CountCompact {
+            fn event(&self, event: TurnEvent) {
+                if matches!(event, TurnEvent::Compacted { .. }) {
+                    *self.0.lock().unwrap() += 1;
+                }
+            }
+        }
+        let hook = CountCompact(compacted_events.clone());
+
+        let text = agent
+            .run_with_overrides(
+                &mut session,
+                vec![Block::Text {
+                    text: "inspect".into(),
+                }],
+                &hook,
+                &cancel,
+                true,
+                &budget,
+                None,
+                None,
+                Some(worker_override.clone()),
+            )
+            .await
+            .unwrap();
+        assert_eq!(text, "done");
+
+        // On Turn 3 (after Turn 1 MaxTokens + Turn 2 retry), `on_reply` must restore
+        // `worker_override` (High, 2048, temp 0.7), NOT `config.model` (Low, 1024, temp 0.1).
+        let seen = provider.seen_options.lock().unwrap();
+        assert_eq!(seen.len(), 5);
+        assert_eq!(seen[0].effort, Some(Effort::High));
+        assert_eq!(seen[0].max_output_tokens, 2048);
+        assert_eq!(seen[0].temperature, Some(0.7));
+        assert_eq!(seen[2].effort, Some(Effort::Off)); // retry
+        assert_eq!(seen[3].effort, Some(Effort::High)); // restored worker override!
+        assert_eq!(seen[3].max_output_tokens, 2048);
+        assert_eq!(seen[3].temperature, Some(0.7));
+
+        // Prove heuristic estimate truly exceeded the 8,000-token window, yet zero
+        // premature compaction fired because provider-reported usage stayed at ~540.
+        assert!(
+            context::estimate(&session.history) > 6_000,
+            "test fixture must exceed raw heuristic budget"
+        );
+        assert_eq!(
+            *compacted_events.lock().unwrap(),
+            0,
+            "usage-calibrated compaction must not fire false trims"
+        );
+        let counts = provider.seen_msg_counts.lock().unwrap();
+        assert_eq!(
+            counts.as_slice(),
+            &[1, 3, 3, 5, 7],
+            "history must remain uncompacted across all turns: {counts:?}"
+        );
+    }
+
+    #[test]
+    fn budget_share_prevents_zero_launch_and_concurrent_overdraft() {
+        // Exhausted parent budget refuses launch instead of overdrafting by 1.
+        let empty = Budget::new(0);
+        assert!(BudgetShare::reserve(&empty, 16).is_none());
+        assert_eq!(empty.calls.load(Ordering::SeqCst), 0);
+
+        // Concurrent reservations against parent=10 with cap=4 grant at most 10 total calls.
+        let parent = Arc::new(Budget::new(10));
+        let mut guards = Vec::new();
+        for _ in 0..8 {
+            if let Some(share) = BudgetShare::reserve(&parent, 4) {
+                guards.push(share);
+            }
+        }
+        let total_reserved: usize = guards
+            .iter()
+            .map(|g| g.child.calls.load(Ordering::SeqCst))
+            .sum();
+        assert_eq!(total_reserved, 10);
+        assert_eq!(parent.calls.load(Ordering::SeqCst), 0);
+
+        // Spend 3 calls across the guards; dropping refunds the remaining 7 atomically.
+        assert!(guards[0].child.take_call());
+        assert!(guards[0].child.take_call());
+        assert!(guards[1].child.take_call());
+        drop(guards);
+        assert_eq!(parent.calls.load(Ordering::SeqCst), 7);
     }
 }

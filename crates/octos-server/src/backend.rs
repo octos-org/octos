@@ -33,6 +33,10 @@ impl TurnHandle {
         self.cancel.cancel();
     }
 
+    pub fn cancel_token(&self) -> CancellationToken {
+        self.cancel.clone()
+    }
+
     pub fn is_cancelled(&self) -> bool {
         self.cancel.is_cancelled()
     }
@@ -153,6 +157,20 @@ pub trait TurnBackend: Send + Sync + 'static {
         req: TurnRequest,
         events: mpsc::Sender<TurnEvent>,
     ) -> Result<TurnHandle>;
+
+    /// Start executing a turn reusing a caller-reserved [`TurnHandle`] (so the
+    /// session hub and backend share the exact same cancellation token without
+    /// spawning an extra watcher task). Backends that do not override this fall
+    /// back to [`Self::start_turn`].
+    async fn start_turn_with_handle(
+        &self,
+        req: TurnRequest,
+        events: mpsc::Sender<TurnEvent>,
+        handle: TurnHandle,
+    ) -> Result<TurnHandle> {
+        let _ = handle;
+        self.start_turn(req, events).await
+    }
 
     /// Deliver an approval decision for a pending tool request.
     async fn respond_approval(

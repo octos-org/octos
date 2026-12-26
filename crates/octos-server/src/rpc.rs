@@ -1315,6 +1315,45 @@ pub async fn dispatch(
     }
 }
 
+/// RAII guard that guarantees a reserved hub turn slot is released even if
+/// `handle_turn_start` is cancelled/aborted mid-await or the event pump panics.
+struct TurnSlotClear {
+    state: Arc<AppState>,
+    session_id: String,
+    turn_id: String,
+    active: bool,
+}
+
+impl TurnSlotClear {
+    fn new(state: Arc<AppState>, session_id: String, turn_id: String) -> Self {
+        Self {
+            state,
+            session_id,
+            turn_id,
+            active: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.active = false;
+    }
+}
+
+impl Drop for TurnSlotClear {
+    fn drop(&mut self) {
+        if self.active
+            && let Ok(rt) = tokio::runtime::Handle::try_current()
+        {
+            let state = self.state.clone();
+            let session_id = std::mem::take(&mut self.session_id);
+            let turn_id = std::mem::take(&mut self.turn_id);
+            rt.spawn(async move {
+                state.hub.finish_turn(&session_id, &turn_id).await;
+            });
+        }
+    }
+}
+
 async fn handle_turn_start(
     state: &Arc<AppState>,
     identity: &AuthIdentity,
@@ -1326,18 +1365,6 @@ async fn handle_turn_start(
         return Err(RpcError::permission_denied(
             "full permission profile requires solo mode or admin authority",
         ));
-    }
-    if p.permission_profile.is_some() {
-        let _ = state
-            .store
-            .update_session_permission(&sess.session_id, perm);
-    }
-    if p.model.is_some() || p.effort.is_some() {
-        let _ = state.store.update_session_model(
-            &sess.session_id,
-            p.model.as_deref(),
-            p.effort.as_deref(),
-        );
     }
 
     let turn_id = format!("trn_{}", Uuid::now_v7().simple());
@@ -1363,30 +1390,71 @@ async fn handle_turn_start(
             }
         }
     }
-    let history = state
-        .store
-        .list_messages_after(&sess.session_id, 0)
-        .map_err(map_store_err)?;
-
-    // Persist user message immediately.
-    state
-        .store
-        .append_message(
+    // Reserve the active turn slot BEFORE mutating session config/history or starting the
+    // backend so concurrent turn conflicts fail cleanly with zero SQLite pollution or
+    // active_cancels race. `slot_guard` ensures cancel-safety if this future is dropped or panics.
+    let slot_handle = crate::backend::TurnHandle::new(turn_id.clone());
+    if let Err(msg) = state
+        .hub
+        .register_turn(
             &sess.session_id,
-            Some(&turn_id),
-            "user",
-            &p.input,
-            None,
-            &[],
-            &p.media,
-            None,
+            &identity.user.id,
+            sess.team_workspace_id.clone(),
+            slot_handle.clone(),
         )
-        .map_err(map_store_err)?;
+        .await
+    {
+        return Err(RpcError::conflict(msg));
+    }
+    let mut slot_guard =
+        TurnSlotClear::new(state.clone(), sess.session_id.clone(), turn_id.clone());
 
-    let profile = state
-        .store
-        .get_profile(&sess.profile_id)
-        .map_err(map_store_err)?;
+    if p.permission_profile.is_some() {
+        let _ = state
+            .store
+            .update_session_permission(&sess.session_id, perm);
+    }
+    if p.model.is_some() || p.effort.is_some() {
+        let _ = state.store.update_session_model(
+            &sess.session_id,
+            p.model.as_deref(),
+            p.effort.as_deref(),
+        );
+    }
+
+    let history = match state.store.list_messages_after(&sess.session_id, 0) {
+        Ok(h) => h,
+        Err(err) => {
+            state.hub.finish_turn(&sess.session_id, &turn_id).await;
+            slot_guard.disarm();
+            return Err(map_store_err(err));
+        }
+    };
+
+    // Persist user message after holding the exclusive turn slot.
+    if let Err(err) = state.store.append_message(
+        &sess.session_id,
+        Some(&turn_id),
+        "user",
+        &p.input,
+        None,
+        &[],
+        &p.media,
+        None,
+    ) {
+        state.hub.finish_turn(&sess.session_id, &turn_id).await;
+        slot_guard.disarm();
+        return Err(map_store_err(err));
+    }
+
+    let profile = match state.store.get_profile(&sess.profile_id) {
+        Ok(pr) => pr,
+        Err(err) => {
+            state.hub.finish_turn(&sess.session_id, &turn_id).await;
+            slot_guard.disarm();
+            return Err(map_store_err(err));
+        }
+    };
     let model = p
         .model
         .or(sess.model.clone())
@@ -1418,13 +1486,14 @@ async fn handle_turn_start(
         })
         .collect();
 
-    let approval_scopes: Vec<String> = state
-        .store
-        .list_approval_scopes(&sess.session_id)
-        .map_err(map_store_err)?
-        .into_iter()
-        .map(|s| s.scope)
-        .collect();
+    let approval_scopes: Vec<String> = match state.store.list_approval_scopes(&sess.session_id) {
+        Ok(scopes) => scopes.into_iter().map(|s| s.scope).collect(),
+        Err(err) => {
+            state.hub.finish_turn(&sess.session_id, &turn_id).await;
+            slot_guard.disarm();
+            return Err(map_store_err(err));
+        }
+    };
 
     let (ev_tx, mut ev_rx) = mpsc::channel::<TurnEvent>(128);
     let req = TurnRequest {
@@ -1447,36 +1516,45 @@ async fn handle_turn_start(
         mcp_connectors,
     };
 
-    let handle = state
+    let backend_handle = match state
         .backend
-        .start_turn(req, ev_tx)
-        .await
-        .map_err(map_store_err)?;
-
-    if let Err(msg) = state
-        .hub
-        .register_turn(
-            &sess.session_id,
-            &identity.user.id,
-            sess.team_workspace_id.clone(),
-            handle.clone(),
-        )
+        .start_turn_with_handle(req, ev_tx, slot_handle.clone())
         .await
     {
-        handle.cancel();
-        return Err(RpcError::conflict(msg));
-    }
+        Ok(h) => h,
+        Err(err) => {
+            state.hub.finish_turn(&sess.session_id, &turn_id).await;
+            slot_guard.disarm();
+            return Err(map_store_err(err));
+        }
+    };
 
     // Pump TurnEvents -> WebSocket notifications + SQLite assistant message persistence.
     let st = state.clone();
     let sid = sess.session_id.clone();
     let tid = turn_id.clone();
     tokio::spawn(async move {
+        let mut slot_guard = slot_guard;
         let mut streamed_text = String::new();
         let mut streamed_reasoning = String::new();
         let mut completed = false;
+        let mut forwarded_cancel = slot_handle.is_cancelled();
+        if forwarded_cancel {
+            backend_handle.cancel();
+        }
 
-        while let Some(ev) = ev_rx.recv().await {
+        loop {
+            let ev = tokio::select! {
+                ev = ev_rx.recv() => match ev {
+                    Some(ev) => ev,
+                    None => break,
+                },
+                _ = slot_handle.cancelled(), if !forwarded_cancel => {
+                    forwarded_cancel = true;
+                    backend_handle.cancel();
+                    continue;
+                }
+            };
             match ev {
                 TurnEvent::Started => {
                     st.hub
@@ -1750,6 +1828,7 @@ async fn handle_turn_start(
             );
         }
         st.hub.finish_turn(&sid, &tid).await;
+        slot_guard.disarm();
     });
 
     Ok(serde_json::to_value(TurnStartResult {
@@ -3624,5 +3703,169 @@ mod tests {
             !marker.exists(),
             "demoted admin triggered host probe_stdio via mcp/status/list!"
         );
+    }
+
+    #[tokio::test]
+    async fn conflicting_turn_send_does_not_pollute_history_or_start_backend() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::sync::Notify;
+
+        struct CountingBlockingBackend {
+            starts: Arc<AtomicUsize>,
+            release: Arc<Notify>,
+        }
+
+        #[async_trait::async_trait]
+        impl crate::backend::TurnBackend for CountingBlockingBackend {
+            async fn start_turn(
+                &self,
+                req: TurnRequest,
+                events: mpsc::Sender<TurnEvent>,
+            ) -> eyre::Result<crate::backend::TurnHandle> {
+                let handle = crate::backend::TurnHandle::new(req.turn_id.clone());
+                self.start_turn_with_handle(req, events, handle).await
+            }
+
+            async fn start_turn_with_handle(
+                &self,
+                _req: TurnRequest,
+                events: mpsc::Sender<TurnEvent>,
+                handle: crate::backend::TurnHandle,
+            ) -> eyre::Result<crate::backend::TurnHandle> {
+                self.starts.fetch_add(1, Ordering::SeqCst);
+                let release = self.release.clone();
+                let h = handle.clone();
+                tokio::spawn(async move {
+                    let _ = events.send(TurnEvent::Started).await;
+                    tokio::select! {
+                        _ = release.notified() => {
+                            let _ = events.send(TurnEvent::Completed {
+                                content: "first done".into(),
+                                reasoning: None,
+                                tool_calls: Vec::new(),
+                                usage: None,
+                            }).await;
+                        }
+                        _ = h.cancelled() => {
+                            let _ = events.send(TurnEvent::Error {
+                                message: "cancelled".into(),
+                                tool_calls: Vec::new(),
+                                usage: None,
+                            }).await;
+                        }
+                    }
+                });
+                Ok(handle)
+            }
+
+            async fn respond_approval(
+                &self,
+                _session_id: &str,
+                _request_id: &str,
+                _decision: octos_ui_protocol::ApprovalDecision,
+            ) -> eyre::Result<()> {
+                Ok(())
+            }
+
+            async fn respond_user_question(
+                &self,
+                _session_id: &str,
+                _request_id: &str,
+                _answers: Value,
+            ) -> eyre::Result<()> {
+                Ok(())
+            }
+
+            async fn list_builtin_tools(&self) -> Vec<ToolStatusItem> {
+                Vec::new()
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(octos_store::Store::open(dir.path()).unwrap());
+        let user = store
+            .ensure_user_with_id("local", "local@octos.local", "Local", UserRole::Admin)
+            .unwrap();
+        let ws = dir.path().to_string_lossy().to_string();
+        let (profile, _) = store.upsert_profile(&user.id, "Local", Some(&ws)).unwrap();
+        let (sess, _) = store
+            .open_or_create_session(None, &profile.id, &user.id, &ws, None, None)
+            .unwrap();
+
+        let starts = Arc::new(AtomicUsize::new(0));
+        let release = Arc::new(Notify::new());
+        let backend = Arc::new(CountingBlockingBackend {
+            starts: starts.clone(),
+            release: release.clone(),
+        });
+        let cfg = crate::ServerConfig::new(
+            "127.0.0.1:0".parse().unwrap(),
+            true,
+            dir.path().to_path_buf(),
+        );
+        let state = crate::AppState::new(cfg, store.clone(), backend);
+        let id = AuthIdentity {
+            user,
+            is_admin_token: true,
+            raw_token: None,
+        };
+
+        // Start turn 1 (blocks on `release`).
+        let first = dispatch(
+            &state,
+            &id,
+            methods::TURN_START,
+            json!({ "session_id": sess.session_id, "input": "first prompt" }),
+        )
+        .await
+        .unwrap();
+        assert!(first["turn_id"].is_string());
+        assert_eq!(starts.load(Ordering::SeqCst), 1);
+
+        // Concurrent turn 2 must fail with Conflict BEFORE mutating session config/history
+        // or starting backend.
+        let conflict = dispatch(
+            &state,
+            &id,
+            methods::TURN_START,
+            json!({
+                "session_id": sess.session_id,
+                "input": "conflicting prompt",
+                "model": "rogue-model",
+                "effort": "low",
+                "permission_profile": "full"
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(conflict.code, RpcError::conflict("").code);
+        assert_eq!(
+            starts.load(Ordering::SeqCst),
+            1,
+            "conflicting turn must never invoke backend.start_turn"
+        );
+        let stored_sess = store.get_session(&sess.session_id).unwrap().unwrap();
+        assert_eq!(
+            stored_sess.model, sess.model,
+            "conflicting turn polluted session model"
+        );
+        assert_eq!(
+            stored_sess.effort, sess.effort,
+            "conflicting turn polluted session effort"
+        );
+        assert_eq!(
+            stored_sess.permission_profile, sess.permission_profile,
+            "conflicting turn polluted session permission profile"
+        );
+        let msgs = store.list_messages_after(&sess.session_id, 0).unwrap();
+        assert_eq!(
+            msgs.len(),
+            1,
+            "conflicting turn polluted SQLite history: {msgs:?}"
+        );
+        assert_eq!(msgs[0].content, "first prompt");
+
+        // Release turn 1 cleanly.
+        release.notify_one();
     }
 }

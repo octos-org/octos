@@ -272,6 +272,7 @@ impl WorkflowRunner<'_> {
 
                 let raw_jobs = next["jobs"].as_array().cloned().unwrap_or_default();
                 let mut dispatched = 0usize;
+                let mut budget_deferred = false;
                 for raw in raw_jobs {
                     if in_flight.len() >= concurrency {
                         break;
@@ -304,6 +305,17 @@ impl WorkflowRunner<'_> {
                         }
                         continue;
                     }
+
+                    // Reserve worker call budget at schedule time BEFORE advancing retry/dispatch
+                    // counters. If budget is temporarily held by in-flight workers, defer this job
+                    // and wait for an in-flight worker to finish and refund unused calls rather
+                    // than burning retries or stalling the item.
+                    let cap = job.max_model_calls.unwrap_or(default_calls).clamp(1, 256);
+                    let Some(budget_share) = crate::agent::BudgetShare::reserve(self.budget, cap)
+                    else {
+                        budget_deferred = true;
+                        break;
+                    };
 
                     let key = job
                         .state_key
@@ -389,7 +401,7 @@ impl WorkflowRunner<'_> {
                             .run_worker(
                                 job,
                                 retry,
-                                default_calls,
+                                budget_share,
                                 mcp,
                                 shared_session,
                                 group_id,
@@ -400,7 +412,7 @@ impl WorkflowRunner<'_> {
                     });
                 }
 
-                if dispatched == 0 || next["has_more"] != true {
+                if budget_deferred || dispatched == 0 || next["has_more"] != true {
                     break;
                 }
             }
@@ -493,7 +505,7 @@ impl WorkflowRunner<'_> {
         &self,
         job: DriverJob,
         retry: u32,
-        default_calls: usize,
+        share: crate::agent::BudgetShare<'_>,
         mcp: Option<Arc<McpManager>>,
         shared_session: Option<Arc<tokio::sync::Mutex<Session>>>,
         group_id: Option<String>,
@@ -526,10 +538,6 @@ impl WorkflowRunner<'_> {
         };
         blocks.push(Block::Text { text: prompt });
 
-        let cap = job.max_model_calls.unwrap_or(default_calls).clamp(1, 256);
-        let available = self.budget.calls.load(Ordering::Relaxed);
-        let share_limit = available.min(cap).max(1);
-        let child_budget = Budget::new(share_limit);
         let host = ChildHook(self.host);
 
         let model_override =
@@ -562,7 +570,7 @@ impl WorkflowRunner<'_> {
                     &host,
                     cancel,
                     true,
-                    &child_budget,
+                    &share.child,
                     mcp.as_deref(),
                     job.allowed_tools.as_deref(),
                     model_override,
@@ -597,7 +605,7 @@ impl WorkflowRunner<'_> {
                     &host,
                     cancel,
                     true,
-                    &child_budget,
+                    &share.child,
                     mcp.as_deref(),
                     job.allowed_tools.as_deref(),
                     model_override,
@@ -607,15 +615,8 @@ impl WorkflowRunner<'_> {
             res
         };
 
-        let unused = child_budget.calls.load(Ordering::Acquire);
-        let spent = share_limit.saturating_sub(unused);
-        let _ = self
-            .budget
-            .calls
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |calls| {
-                Some(calls.saturating_sub(spent))
-            });
-        self.budget.add(child_budget.usage());
+        let spent = share.spent();
+        drop(share);
 
         match result {
             Ok(text) => {
