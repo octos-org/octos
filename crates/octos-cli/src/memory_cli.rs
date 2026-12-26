@@ -65,7 +65,7 @@ pub enum MemoryCommands {
 
 pub async fn run_memory(data_dir: &Path, profile: &str, action: MemoryCommands) -> Result<()> {
     let mem_data_dir = profile_memory_data_dir(data_dir, profile)?;
-    let embedder = default_embedder(&mem_data_dir);
+    let embedder = default_embedder(data_dir);
     let handle = MemoryHandle::open(&mem_data_dir, embedder)?;
 
     match action {
