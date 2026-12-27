@@ -78,6 +78,7 @@ pub struct SemanticBoundaryHint {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Options {
+    /// Positive values are sent unchanged. Zero selects the model default.
     pub max_output_tokens: u32,
     pub temperature: Option<f64>,
     pub top_p: Option<f64>,
@@ -86,6 +87,16 @@ pub struct Options {
     /// Optional message-level semantic KV-cache boundaries populated by the harness.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub semantic_boundaries: Vec<SemanticBoundaryHint>,
+}
+
+impl Options {
+    /// A missing limit delegates to the provider for uncataloged models.
+    pub(crate) fn output_budget(&self, model: &str) -> Option<u32> {
+        match self.max_output_tokens {
+            0 => model_limits(model).map(ModelLimits::default_max_output_tokens),
+            n => Some(n),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

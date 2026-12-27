@@ -409,7 +409,12 @@ async fn build_provider(
         } else {
             provider.with_overload_retries(2)
         };
-        named.push(NamedProvider::new(route.label.clone(), Arc::new(provider)));
+        let max_output = octos_llm::model_limits(&catalog_model_id(&route.base_url, &route.model))
+            .map(|l| l.max_output_tokens);
+        named.push(
+            NamedProvider::new(route.label.clone(), Arc::new(provider))
+                .with_max_output_tokens(max_output),
+        );
     }
     let fp = FallbackProvider::new(primary, named).with_on_failover(move |ev| {
         tracing::warn!(
@@ -1337,6 +1342,10 @@ impl TurnBackend for HarnessTurnBackend {
             );
             config.context_window = context_window;
             config.model.max_output_tokens = max_output_tokens;
+            config.max_output_tokens_cap = resolved_model
+                .as_deref()
+                .and_then(octos_llm::model_limits)
+                .map(|l| l.max_output_tokens);
             config.model.effort = parse_effort(req.effort.as_deref());
             match req.permission_profile {
                 PermissionProfile::ReadOnly => {
@@ -4102,5 +4111,173 @@ mod tests {
             "pending_approvals must be empty after interrupt"
         );
         assert!(!ws.join("hello.txt").exists());
+    }
+
+    #[tokio::test]
+    async fn build_provider_clamps_backup_max_output_tokens_from_catalog() {
+        use axum::{Json, Router, http::StatusCode, response::IntoResponse, routing::post};
+        use futures::StreamExt;
+
+        let primary_seen = Arc::new(StdMutex::new(Vec::<u64>::new()));
+        let backup_seen = Arc::new(StdMutex::new(Vec::<u64>::new()));
+        let p_seen = primary_seen.clone();
+        let b_seen = backup_seen.clone();
+
+        let app = Router::new()
+            .route(
+                "/primary/v1/chat/completions",
+                post(move |Json(body): Json<serde_json::Value>| {
+                    let p_seen = p_seen.clone();
+                    async move {
+                        if let Some(n) = body.get("max_tokens").and_then(|v| v.as_u64()) {
+                            p_seen.lock().unwrap().push(n);
+                        }
+                        (StatusCode::PAYMENT_REQUIRED, "out of credits").into_response()
+                    }
+                }),
+            )
+            .route(
+                "/backup/v1/chat/completions",
+                post(move |Json(body): Json<serde_json::Value>| {
+                    let b_seen = b_seen.clone();
+                    async move {
+                        if let Some(n) = body.get("max_tokens").and_then(|v| v.as_u64()) {
+                            b_seen.lock().unwrap().push(n);
+                        }
+                        let event = json!({
+                            "choices": [{"index": 0, "delta": {"content": "ok"}, "finish_reason": "stop"}]
+                        });
+                        (
+                            [("content-type", "text/event-stream")],
+                            format!("data: {event}\n\ndata: [DONE]\n\n"),
+                        )
+                            .into_response()
+                    }
+                }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let primary = Route {
+            label: "primary/opus".into(),
+            protocol: Protocol::OpenAi,
+            base_url: format!("http://{addr}/primary/v1"),
+            api_key: Some("sk-primary".into()),
+            model: "claude-opus-4-6".into(),
+        };
+        let backup = Route {
+            label: "backup/gemini".into(),
+            protocol: Protocol::OpenAi,
+            base_url: format!("http://{addr}/backup/v1"),
+            api_key: Some("sk-backup".into()),
+            model: "gemini-3-flash-preview".into(),
+        };
+
+        let provider = build_provider(&primary, &[backup], Warnings::default(), true)
+            .await
+            .unwrap();
+        let req = Request {
+            system: String::new(),
+            messages: vec![octos_llm::Message::text(octos_llm::Role::User, "hi")],
+            tools: Vec::new(),
+            options: octos_llm::Options {
+                max_output_tokens: 128_000,
+                ..octos_llm::Options::default()
+            },
+            context_id: None,
+        };
+        let events: Vec<_> = provider.stream(req).collect().await;
+        server.abort();
+
+        assert!(
+            events.iter().all(Result::is_ok),
+            "expected failover success, got: {events:?}"
+        );
+        assert_eq!(*primary_seen.lock().unwrap(), vec![128_000]);
+        assert_eq!(*backup_seen.lock().unwrap(), vec![65_536]);
+    }
+
+    #[tokio::test]
+    async fn server_turn_bounds_truncation_recovery_by_catalog_max_output() {
+        type SeenOptions = Arc<StdMutex<Vec<(u32, Option<octos_llm::Effort>)>>>;
+        struct TruncateOnce {
+            seen: SeenOptions,
+        }
+
+        impl LlmProvider for TruncateOnce {
+            fn stream(
+                &self,
+                request: Request,
+            ) -> BoxStream<'static, Result<Event, octos_llm::Error>> {
+                let idx = {
+                    let mut seen = self.seen.lock().unwrap();
+                    seen.push((request.options.max_output_tokens, request.options.effort));
+                    seen.len() - 1
+                };
+                if idx == 0 {
+                    Box::pin(stream::iter(vec![Ok(Event::Done {
+                        reason: StopReason::MaxTokens,
+                        blocks: Vec::new(),
+                    })]))
+                } else {
+                    Box::pin(stream::iter(vec![
+                        Ok(Event::TextDelta("recovered".into())),
+                        Ok(Event::Done {
+                            reason: StopReason::EndTurn,
+                            blocks: vec![Block::Text {
+                                text: "recovered".into(),
+                            }],
+                        }),
+                    ]))
+                }
+            }
+        }
+
+        let ws = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let seen = Arc::new(StdMutex::new(Vec::new()));
+        let backend =
+            HarnessTurnBackend::with_provider(Arc::new(TruncateOnce { seen: seen.clone() }))
+                .with_allow_full_permission(true)
+                .with_data_dir(data.path().to_path_buf());
+
+        let (tx, mut rx) = mpsc::channel(32);
+        let req = TurnRequest {
+            session_id: "ses_cap".into(),
+            turn_id: "trn_cap".into(),
+            workspace_root: ws.path().to_string_lossy().to_string(),
+            input: "hello".into(),
+            media: Vec::new(),
+            actor_user_id: None,
+            actor_is_admin: false,
+            history: Vec::new(),
+            permission_profile: PermissionProfile::Full,
+            approval_scopes: Vec::new(),
+            allow_saved_approval_scopes: true,
+            allow_user_questions: true,
+            model: Some("anthropic/claude-opus-4-6".into()),
+            effort: Some("high".into()),
+            llm_route: None,
+            fallback_routes: Vec::new(),
+            mcp_connectors: Vec::new(),
+        };
+        let _handle = backend.start_turn(req, tx).await.unwrap();
+        let mut final_text = String::new();
+        while let Some(ev) = rx.recv().await {
+            if let TurnEvent::Completed { content, .. } = ev {
+                final_text = content;
+                break;
+            }
+        }
+        assert_eq!(final_text, "recovered");
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec![
+                (128_000, Some(octos_llm::Effort::High)),
+                (128_000, Some(octos_llm::Effort::Off)),
+            ]
+        );
     }
 }

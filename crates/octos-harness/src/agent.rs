@@ -79,9 +79,6 @@ fn compose_system_prompt(
 pub struct AgentConfig {
     pub system_prompt: String,
     pub context_window: usize,
-    /// Optional cap on `max_output_tokens` while the deadline wrap-up window is
-    /// active (`OCTOS_WRAP_UP_MAX_OUTPUT_TOKENS`). `None` keeps the model limit.
-    pub wrap_up_max_output_tokens: Option<u32>,
     pub model: Options,
     pub max_model_calls: usize,
     pub max_images: usize,
@@ -102,9 +99,14 @@ pub struct AgentConfig {
     /// only where the next turn runs on the same provider.
     pub keep_between_turns: bool,
     /// Optional soft time budget per turn in seconds (`OCTOS_DEADLINE_SECS`).
-    /// When set, injects a one-time non-mutating wrap-up nudge and tightens
-    /// per-turn output cap as the deadline approaches.
+    /// Inject a one-time reminder without changing the output budget by default.
     pub deadline_secs: Option<u64>,
+    /// Optional per-request limit during wrap-up (OCTOS_WRAP_UP_MAX_OUTPUT_TOKENS).
+    pub wrap_up_max_output_tokens: Option<u32>,
+    /// Optional model-level upper limit on `max_output_tokens` (e.g., from `model_catalog.json`).
+    /// Bounds automatic `MaxTokens` recovery growth so retries never overshoot a provider's API
+    /// limit, while preserving explicit caller overrides above the catalog cap.
+    pub max_output_tokens_cap: Option<u32>,
 }
 
 /// What is done about a session that no longer fits the context window.
@@ -122,10 +124,6 @@ impl Default for AgentConfig {
         Self {
             system_prompt: DEFAULT_PROMPT.into(),
             context_window: 65_536,
-            wrap_up_max_output_tokens: std::env::var("OCTOS_WRAP_UP_MAX_OUTPUT_TOKENS")
-                .ok()
-                .and_then(|v| v.trim().parse::<u32>().ok())
-                .filter(|&n| n > 0),
             model: Options {
                 max_output_tokens: 16_384,
                 ..Options::default()
@@ -148,6 +146,11 @@ impl Default for AgentConfig {
                 .ok()
                 .and_then(|v| v.trim().parse::<u64>().ok())
                 .filter(|&s| s > 0),
+            wrap_up_max_output_tokens: std::env::var("OCTOS_WRAP_UP_MAX_OUTPUT_TOKENS")
+                .ok()
+                .and_then(|s| s.trim().parse().ok())
+                .filter(|&n| n > 0),
+            max_output_tokens_cap: None,
         }
     }
 }
@@ -1718,10 +1721,11 @@ impl octos_kernel::Hook for Policy<'_> {
             let left = std::time::Duration::from_secs(secs).saturating_sub(elapsed);
             (left <= deadline_warning_window(secs)).then_some(left)
         });
-        if state.wrap_up_remaining.is_some()
-            && let Some(limit) = self.config.wrap_up_max_output_tokens
+        if let Some(limit) = state
+            .wrap_up_remaining
+            .and(self.config.wrap_up_max_output_tokens)
+            .filter(|&n| n > 0)
         {
-            // Latch both active and base limits so post-recovery restores never bounce back up.
             state.base_model.max_output_tokens = state.base_model.max_output_tokens.min(limit);
             state.model.max_output_tokens = state.model.max_output_tokens.min(limit);
         }
@@ -1823,15 +1827,22 @@ impl octos_kernel::Hook for Policy<'_> {
             let message = "model output ran out of tokens after the recovery attempt";
             return Recover::Fail(("output_truncated", message.into()));
         }
-        let recovery_limit = if state.wrap_up_remaining.is_some() {
-            self.config.wrap_up_max_output_tokens.unwrap_or(u32::MAX)
-        } else {
-            u32::MAX
-        };
+        let recovery_limit = state
+            .wrap_up_remaining
+            .and(self.config.wrap_up_max_output_tokens)
+            .filter(|&n| n > 0)
+            .unwrap_or(u32::MAX);
         let model = &mut state.model;
-        let cap = small_window_output_limit(self.config.context_window, self.fixed).unwrap_or_else(
-            || u32::try_from((self.config.context_window / 2).max(1024)).unwrap_or(u32::MAX),
-        );
+        let cap = small_window_output_limit(self.config.context_window, self.fixed)
+            .unwrap_or_else(|| {
+                u32::try_from((self.config.context_window / 2).max(1024)).unwrap_or(u32::MAX)
+            })
+            .min(
+                self.config
+                    .max_output_tokens_cap
+                    .filter(|&limit| limit > 0)
+                    .unwrap_or(u32::MAX),
+            );
         let larger = model
             .max_output_tokens
             .saturating_mul(2)
@@ -2837,10 +2848,179 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(res4.text, "recovered above 32k");
-        let seen4 = large.seen_options.lock().unwrap();
-        assert_eq!(seen4.len(), 2);
-        assert_eq!(seen4[0].max_output_tokens, 32_768);
-        assert_eq!(seen4[1].max_output_tokens, 65_536);
+        {
+            let seen4 = large.seen_options.lock().unwrap();
+            assert_eq!(seen4.len(), 2);
+            assert_eq!(seen4[0].max_output_tokens, 32_768);
+            assert_eq!(seen4[1].max_output_tokens, 65_536);
+        }
+
+        // (e) Model already at its catalog ceiling (e.g., Opus 4.6 128K):
+        //     - with reasoning enabled, retries once at 128K with Effort::Off (never 256K);
+        //     - with reasoning disabled/None, stops cleanly with output_truncated (never 256K).
+        let opus_reasoning = Arc::new(ReplyScript {
+            replies: Mutex::new(VecDeque::from([
+                (StopReason::MaxTokens, vec![]),
+                (
+                    StopReason::EndTurn,
+                    vec![Block::Text {
+                        text: "recovered at 128k off".into(),
+                    }],
+                ),
+            ])),
+            seen_options: Mutex::new(Vec::new()),
+        });
+        let mut opus_session = Session::new(dir.path()).unwrap();
+        let opus_res = Agent::new(
+            opus_reasoning.clone(),
+            AgentConfig {
+                context_window: 1_000_000,
+                max_output_tokens_cap: Some(128_000),
+                model: Options {
+                    effort: Some(Effort::High),
+                    max_output_tokens: 128_000,
+                    ..Options::default()
+                },
+                ..AgentConfig::default()
+            },
+        )
+        .turn(&mut opus_session, "opus reasoning", &(), &cancel)
+        .await
+        .unwrap();
+        assert_eq!(opus_res.text, "recovered at 128k off");
+        {
+            let seen = opus_reasoning.seen_options.lock().unwrap();
+            assert_eq!(seen.len(), 2);
+            assert_eq!(seen[0].max_output_tokens, 128_000);
+            assert_eq!(seen[1].max_output_tokens, 128_000);
+            assert_eq!(seen[1].effort, Some(Effort::Off));
+        }
+
+        let opus_plain = Arc::new(ReplyScript {
+            replies: Mutex::new(VecDeque::from([(StopReason::MaxTokens, vec![])])),
+            seen_options: Mutex::new(Vec::new()),
+        });
+        let mut opus_plain_session = Session::new(dir.path()).unwrap();
+        let opus_err = Agent::new(
+            opus_plain.clone(),
+            AgentConfig {
+                context_window: 1_000_000,
+                max_output_tokens_cap: Some(128_000),
+                model: Options {
+                    effort: None,
+                    max_output_tokens: 128_000,
+                    ..Options::default()
+                },
+                ..AgentConfig::default()
+            },
+        )
+        .turn(&mut opus_plain_session, "opus plain", &(), &cancel)
+        .await
+        .unwrap_err();
+        assert_eq!(opus_err.code, "output_truncated");
+        assert_eq!(opus_plain.seen_options.lock().unwrap().len(), 1);
+
+        // (f) Partial growth up to catalog cap (e.g., GAAC DeepSeek 262_144 -> 384_000, not 524_288).
+        let ds_partial = Arc::new(ReplyScript {
+            replies: Mutex::new(VecDeque::from([
+                (StopReason::MaxTokens, vec![]),
+                (
+                    StopReason::EndTurn,
+                    vec![Block::Text {
+                        text: "recovered at 384k".into(),
+                    }],
+                ),
+            ])),
+            seen_options: Mutex::new(Vec::new()),
+        });
+        let mut ds_session = Session::new(dir.path()).unwrap();
+        let ds_res = Agent::new(
+            ds_partial.clone(),
+            AgentConfig {
+                context_window: 1_048_576,
+                max_output_tokens_cap: Some(384_000),
+                model: Options {
+                    effort: None,
+                    max_output_tokens: 262_144,
+                    ..Options::default()
+                },
+                ..AgentConfig::default()
+            },
+        )
+        .turn(&mut ds_session, "ds partial", &(), &cancel)
+        .await
+        .unwrap();
+        assert_eq!(ds_res.text, "recovered at 384k");
+        {
+            let seen = ds_partial.seen_options.lock().unwrap();
+            assert_eq!(seen.len(), 2);
+            assert_eq!(seen[0].max_output_tokens, 262_144);
+            assert_eq!(seen[1].max_output_tokens, 384_000);
+        }
+
+        // (g) Explicit caller override above catalog cap is preserved (never shrunk),
+        //     and does not grow further.
+        let explicit_high = Arc::new(ReplyScript {
+            replies: Mutex::new(VecDeque::from([
+                (StopReason::MaxTokens, vec![]),
+                (
+                    StopReason::EndTurn,
+                    vec![Block::Text {
+                        text: "preserved override".into(),
+                    }],
+                ),
+            ])),
+            seen_options: Mutex::new(Vec::new()),
+        });
+        let mut explicit_session = Session::new(dir.path()).unwrap();
+        let explicit_res = Agent::new(
+            explicit_high.clone(),
+            AgentConfig {
+                context_window: 1_000_000,
+                max_output_tokens_cap: Some(128_000),
+                model: Options {
+                    effort: Some(Effort::High),
+                    max_output_tokens: 200_000,
+                    ..Options::default()
+                },
+                ..AgentConfig::default()
+            },
+        )
+        .turn(&mut explicit_session, "explicit override", &(), &cancel)
+        .await
+        .unwrap();
+        assert_eq!(explicit_res.text, "preserved override");
+        {
+            let seen = explicit_high.seen_options.lock().unwrap();
+            assert_eq!(seen.len(), 2);
+            assert_eq!(seen[0].max_output_tokens, 200_000);
+            assert_eq!(seen[1].max_output_tokens, 200_000);
+            assert_eq!(seen[1].effort, Some(Effort::Off));
+        }
+
+        let explicit_plain = Arc::new(ReplyScript {
+            replies: Mutex::new(VecDeque::from([(StopReason::MaxTokens, vec![])])),
+            seen_options: Mutex::new(Vec::new()),
+        });
+        let mut explicit_plain_session = Session::new(dir.path()).unwrap();
+        let explicit_err = Agent::new(
+            explicit_plain.clone(),
+            AgentConfig {
+                context_window: 1_000_000,
+                max_output_tokens_cap: Some(128_000),
+                model: Options {
+                    effort: None,
+                    max_output_tokens: 200_000,
+                    ..Options::default()
+                },
+                ..AgentConfig::default()
+            },
+        )
+        .turn(&mut explicit_plain_session, "explicit plain", &(), &cancel)
+        .await
+        .unwrap_err();
+        assert_eq!(explicit_err.code, "output_truncated");
+        assert_eq!(explicit_plain.seen_options.lock().unwrap().len(), 1);
     }
 
     #[tokio::test]
@@ -4340,62 +4520,41 @@ mod tests {
                 })]))
             }
         }
-        for (deadline_secs, effort, limit, wrap_up_cap, expected) in [
+        for (deadline_secs, wrap_up_max_output_tokens, effort, limit, expected) in [
             (
                 Some(10),
-                Effort::Off,
-                16384,
                 None,
-                vec![(16384, true), (32768, false)],
+                Effort::Off,
+                40_000,
+                vec![(40_000, true), (65_536, false)],
             ),
+            (Some(10), Some(8192), Effort::Off, 16384, vec![(8192, true)]),
             (
                 Some(10),
+                Some(12000),
                 Effort::High,
                 16384,
-                None,
-                vec![(16384, true), (32768, false)],
+                vec![(12000, true), (12000, false)],
             ),
             (
                 Some(10),
+                Some(8192),
                 Effort::Off,
                 2048,
-                None,
-                vec![(2048, true), (4096, false)],
-            ),
-            (Some(10), Effort::Off, 16384, Some(8192), vec![(8192, true)]),
-            (
-                Some(10),
-                Effort::High,
-                16384,
-                Some(8192),
-                vec![(8192, true), (8192, false)],
-            ),
-            (
-                Some(10),
-                Effort::Off,
-                2048,
-                Some(8192),
                 vec![(2048, true), (4096, false)],
             ),
             (
                 None,
-                Effort::Off,
-                16384,
-                None,
-                vec![(16384, false), (32768, false)],
-            ),
-            (
-                None,
-                Effort::Off,
-                16384,
                 Some(8192),
+                Effort::Off,
+                16384,
                 vec![(16384, false), (32768, false)],
             ),
             (
                 Some(900),
+                Some(8192),
                 Effort::Off,
                 16384,
-                None,
                 vec![(16384, false), (32768, false)],
             ),
         ] {
@@ -4404,7 +4563,7 @@ mod tests {
             let provider = Arc::new(Probe::default());
             let config = AgentConfig {
                 deadline_secs,
-                wrap_up_max_output_tokens: wrap_up_cap,
+                wrap_up_max_output_tokens,
                 context_window: 131072,
                 model: Options {
                     max_output_tokens: limit,
@@ -5084,7 +5243,7 @@ mod tests {
             sandbox: false,
             require_approval: false,
             deadline_secs: Some(61),
-            wrap_up_max_output_tokens: Some(8_192),
+            wrap_up_max_output_tokens: Some(8192),
             ..AgentConfig::default()
         };
         config.model.max_output_tokens = 16_384;
@@ -5117,7 +5276,7 @@ mod tests {
         // Iteration 2: warning window active, but `pending_nudge` preempted `request_nudge`.
         assert_eq!(events[1]["wrap_up_active"], serde_json::json!(true));
         assert_eq!(events[1]["wrap_up_injected"], serde_json::json!(false));
-        assert!(events[1]["request_max_output_tokens"].as_u64().unwrap() <= 8_192);
+        assert!(events[1]["request_max_output_tokens"].as_u64().unwrap() <= 8192);
         // Iteration 3: `request_nudge` actually injected.
         assert_eq!(events[2]["wrap_up_active"], serde_json::json!(true));
         assert_eq!(events[2]["wrap_up_injected"], serde_json::json!(true));
