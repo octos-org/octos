@@ -1,10 +1,16 @@
 //! Joint FS-State × OASP-KV checkpoints and delivery-bound verification evidence.
 //!
 //! Binds [`VerificationEvidence`] to an immutable [`FsStateId`] and
-//! [`EnvironmentFingerprint`] so any subsequent workspace mutation or
-//! environment drift automatically invalidates prior verification claims.
-//! Recovery always forks from the immutable FS snapshot (FS as Source of Truth)
-//! and degrades OASP KV seeding to history replay on epoch or digest mismatch.
+//! [`EnvironmentFingerprint`] (including execution subject and environment
+//! version) so any subsequent workspace mutation, environment drift, or later
+//! failing check invalidates delivery verification.
+//!
+//! Capture is caller-quiesced (same contract as [`WorkspaceState`]) and does
+//! not claim cross-subsystem atomicity. Recovery forks from the immutable FS
+//! snapshot (FS as source of truth) and produces a pre-flight
+//! [`JointRecoveryPlan`]—returning [`JointRecoveryPlan::KvSeedCandidate`]
+//! only when all KV identity fields and history content digest match, and
+//! failing closed to [`JointRecoveryPlan::HistoryReplay`] otherwise.
 
 use std::path::PathBuf;
 
@@ -14,28 +20,32 @@ use serde::{Deserialize, Serialize};
 
 use crate::workspace_state::{FsStateId, WorkspaceDiff, WorkspaceState};
 
-/// Non-sensitive execution environment fingerprint bound to verification evidence.
+/// Non-sensitive execution subject and environment fingerprint bound to
+/// verification evidence.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct EnvironmentFingerprint {
     pub os: String,
     pub arch: String,
     pub sandbox_mode: String,
-    pub label: Option<String>,
+    /// Execution subject identifier (e.g. `"local_harness"`, `"edgepod_worker"`).
+    pub executor: String,
+    /// Environment / image / toolchain version identifier.
+    pub env_version: String,
 }
 
 impl EnvironmentFingerprint {
-    pub fn current(sandbox_mode: impl Into<String>) -> Self {
+    pub fn current(
+        sandbox_mode: impl Into<String>,
+        executor: impl Into<String>,
+        env_version: impl Into<String>,
+    ) -> Self {
         Self {
             os: std::env::consts::OS.to_string(),
             arch: std::env::consts::ARCH.to_string(),
             sandbox_mode: sandbox_mode.into(),
-            label: None,
+            executor: executor.into(),
+            env_version: env_version.into(),
         }
-    }
-
-    pub fn with_label(mut self, label: impl Into<String>) -> Self {
-        self.label = Some(label.into());
-        self
     }
 }
 
@@ -64,40 +74,49 @@ impl VerificationEvidence {
 }
 
 /// Result of checking whether a [`JointCheckpoint`]'s verification evidence
-/// still holds for the current workspace and target environment.
+/// satisfies a required check set for the current workspace and target
+/// environment.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DeliveryVerificationStatus {
-    /// Workspace matches the checkpoint snapshot and at least one passing
-    /// evidence record matches the expected environment.
-    Verified { evidence_count: usize },
+    /// Workspace matches the checkpoint snapshot and the latest result for
+    /// every required check kind in `expected_env` is [`VerificationOutcome::Passed`].
+    Verified { verified_kinds: usize },
     /// Workspace was mutated after the checkpoint; prior evidence is stale.
     StaleWorkspace { diff: WorkspaceDiff },
-    /// Passing evidence exists for the snapshot, but none matches the expected
-    /// execution environment.
-    EnvironmentMismatch,
-    /// No passing verification evidence has been recorded for this checkpoint.
-    Unverified,
+    /// One or more required checks have a latest recorded outcome of Failed in
+    /// the expected environment.
+    FailedChecks { kinds: Vec<String> },
+    /// One or more required checks have no evidence recorded for the expected
+    /// environment (or `required_kinds` was empty).
+    MissingChecks { kinds: Vec<String> },
 }
 
-/// Reason why OASP KV seeding fell back to history replay during recovery.
+/// Reason why OASP KV seeding fell back to cold history replay during recovery.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum KvFallbackReason {
     NoKvSnapshot,
+    MissingKvIdentity,
     EngineEpochMismatch,
     SystemToolsDigestMismatch,
     HistoryLengthMismatch,
+    HistoryDigestMismatch,
 }
 
-/// Recovery plan produced by [`JointCheckpoint::recover_into_fork`].
+/// Pre-flight recovery plan produced by [`JointCheckpoint::recover_into_fork`].
+///
+/// Note: [`JointRecoveryPlan::KvSeedCandidate`] indicates only that pre-flight
+/// identity and digest checks passed; the caller must still invoke
+/// `SessionControl::seed_context` and handle any runtime rejection.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum JointRecoveryPlan {
-    /// Forked FS is ready and OASP KV snapshot can be seeded directly.
-    KvSeeded {
+    /// Forked FS is ready and OASP KV snapshot passed pre-flight identity and
+    /// history-digest checks for the caller to attempt `seed_context`.
+    KvSeedCandidate {
         fs_root: PathBuf,
         kv_snapshot: ContextSnapshot,
         history_len: usize,
     },
-    /// Forked FS is ready; OASP KV must be reconstructed by replaying
+    /// Forked FS is ready; OASP KV must be reconstructed by cold-replaying
     /// `history[..history_len]`.
     HistoryReplay {
         fs_root: PathBuf,
@@ -106,29 +125,34 @@ pub enum JointRecoveryPlan {
     },
 }
 
-/// Atomic anchor binding an immutable workspace snapshot, an optional OASP KV
-/// snapshot, the conversation history prefix length, and verification evidence.
+/// Caller-quiesced checkpoint binding an immutable workspace snapshot, an
+/// optional OASP KV snapshot, the conversation history length and content
+/// digest, and verification evidence.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct JointCheckpoint {
     pub fs_state_id: FsStateId,
     pub kv_snapshot: Option<ContextSnapshot>,
     pub history_len: usize,
+    pub history_digest: String,
     pub evidence: Vec<VerificationEvidence>,
 }
 
 impl JointCheckpoint {
-    /// Capture a new joint checkpoint from the current workspace state and
-    /// optional OASP KV snapshot.
+    /// Capture a caller-quiesced checkpoint from the current workspace state,
+    /// optional OASP KV snapshot, and conversation history length + content
+    /// digest.
     pub fn capture(
         workspace: &dyn WorkspaceState,
         kv_snapshot: Option<ContextSnapshot>,
         history_len: usize,
+        history_digest: impl Into<String>,
     ) -> Result<Self> {
         let fs_state_id = workspace.snapshot()?;
         Ok(Self {
             fs_state_id,
             kv_snapshot,
             history_len,
+            history_digest: history_digest.into(),
             evidence: Vec::new(),
         })
     }
@@ -150,11 +174,17 @@ impl JointCheckpoint {
         });
     }
 
-    /// Check whether this checkpoint has valid, non-stale verification evidence
-    /// for the current workspace and expected environment.
+    /// Check whether this checkpoint satisfies every check in `required_kinds`
+    /// for the current workspace and `expected_env`.
+    ///
+    /// For each required kind, only the latest recorded evidence (ordered by
+    /// `(recorded_at_epoch_secs, insertion_index)`) matching `self.fs_state_id`
+    /// and `expected_env` is considered, so a later failure supersedes an
+    /// earlier pass.
     pub fn verify_delivery(
         &self,
         workspace: &dyn WorkspaceState,
+        required_kinds: &[&str],
         expected_env: &EnvironmentFingerprint,
     ) -> Result<DeliveryVerificationStatus> {
         let diff = workspace.diff(&self.fs_state_id)?;
@@ -162,39 +192,61 @@ impl JointCheckpoint {
             return Ok(DeliveryVerificationStatus::StaleWorkspace { diff });
         }
 
-        let passing: Vec<_> = self
-            .evidence
-            .iter()
-            .filter(|e| e.fs_state_id == self.fs_state_id && e.is_passed())
-            .collect();
-        if passing.is_empty() {
-            return Ok(DeliveryVerificationStatus::Unverified);
+        if required_kinds.is_empty() {
+            return Ok(DeliveryVerificationStatus::MissingChecks { kinds: Vec::new() });
         }
 
-        let matching_env = passing
-            .iter()
-            .filter(|e| &e.environment == expected_env)
-            .count();
-        if matching_env == 0 {
-            return Ok(DeliveryVerificationStatus::EnvironmentMismatch);
+        let mut failed_kinds = Vec::new();
+        let mut missing_kinds = Vec::new();
+
+        for &kind in required_kinds {
+            let latest = self
+                .evidence
+                .iter()
+                .enumerate()
+                .filter(|(_, e)| {
+                    e.fs_state_id == self.fs_state_id
+                        && e.kind == kind
+                        && &e.environment == expected_env
+                })
+                .max_by_key(|(idx, e)| (e.recorded_at_epoch_secs, *idx))
+                .map(|(_, e)| e);
+
+            match latest {
+                Some(ev) if ev.is_passed() => {}
+                Some(_) => failed_kinds.push(kind.to_string()),
+                None => missing_kinds.push(kind.to_string()),
+            }
+        }
+
+        if !failed_kinds.is_empty() {
+            return Ok(DeliveryVerificationStatus::FailedChecks {
+                kinds: failed_kinds,
+            });
+        }
+        if !missing_kinds.is_empty() {
+            return Ok(DeliveryVerificationStatus::MissingChecks {
+                kinds: missing_kinds,
+            });
         }
 
         Ok(DeliveryVerificationStatus::Verified {
-            evidence_count: matching_env,
+            verified_kinds: required_kinds.len(),
         })
     }
 
     /// Recover into an isolated forked workspace (non-destructive).
     ///
     /// FS is always the source of truth: the fork succeeds even if the OASP KV
-    /// snapshot is absent or invalidated by an engine epoch or system/tools
-    /// digest mismatch, in which case the returned [`JointRecoveryPlan`]
-    /// instructs the caller to replay `history[..history_len]`.
+    /// snapshot is absent, incomplete, or mismatched. KV eligibility fails
+    /// closed: any missing identity (`None` or empty string) or history content
+    /// digest mismatch degrades to [`JointRecoveryPlan::HistoryReplay`].
     pub fn recover_into_fork(
         &self,
         workspace: &dyn WorkspaceState,
         current_engine_epoch: Option<&str>,
         current_system_tools_sha256: Option<&str>,
+        current_history_digest: Option<&str>,
     ) -> Result<(Box<dyn WorkspaceState>, JointRecoveryPlan)> {
         let forked = workspace.fork(&self.fs_state_id)?;
         let fs_root = forked.root().to_path_buf();
@@ -205,37 +257,64 @@ impl JointCheckpoint {
                 history_len: self.history_len,
                 reason: KvFallbackReason::NoKvSnapshot,
             },
-            Some(snap) if snap.known_messages != self.history_len => {
-                JointRecoveryPlan::HistoryReplay {
-                    fs_root,
-                    history_len: self.history_len,
-                    reason: KvFallbackReason::HistoryLengthMismatch,
+            Some(snap) => {
+                let (Some(cur_epoch), Some(cur_sys_digest), Some(cur_hist_digest)) = (
+                    current_engine_epoch.filter(|s| !s.is_empty()),
+                    current_system_tools_sha256.filter(|s| !s.is_empty()),
+                    current_history_digest.filter(|s| !s.is_empty()),
+                ) else {
+                    return Ok((
+                        forked,
+                        JointRecoveryPlan::HistoryReplay {
+                            fs_root,
+                            history_len: self.history_len,
+                            reason: KvFallbackReason::MissingKvIdentity,
+                        },
+                    ));
+                };
+
+                if snap.server_ctx_id.is_empty()
+                    || snap.engine_epoch_id.is_empty()
+                    || snap.system_tools_sha256.is_empty()
+                    || self.history_digest.is_empty()
+                {
+                    JointRecoveryPlan::HistoryReplay {
+                        fs_root,
+                        history_len: self.history_len,
+                        reason: KvFallbackReason::MissingKvIdentity,
+                    }
+                } else if snap.known_messages != self.history_len {
+                    JointRecoveryPlan::HistoryReplay {
+                        fs_root,
+                        history_len: self.history_len,
+                        reason: KvFallbackReason::HistoryLengthMismatch,
+                    }
+                } else if cur_hist_digest != self.history_digest {
+                    JointRecoveryPlan::HistoryReplay {
+                        fs_root,
+                        history_len: self.history_len,
+                        reason: KvFallbackReason::HistoryDigestMismatch,
+                    }
+                } else if cur_epoch != snap.engine_epoch_id {
+                    JointRecoveryPlan::HistoryReplay {
+                        fs_root,
+                        history_len: self.history_len,
+                        reason: KvFallbackReason::EngineEpochMismatch,
+                    }
+                } else if cur_sys_digest != snap.system_tools_sha256 {
+                    JointRecoveryPlan::HistoryReplay {
+                        fs_root,
+                        history_len: self.history_len,
+                        reason: KvFallbackReason::SystemToolsDigestMismatch,
+                    }
+                } else {
+                    JointRecoveryPlan::KvSeedCandidate {
+                        fs_root,
+                        kv_snapshot: snap.clone(),
+                        history_len: self.history_len,
+                    }
                 }
             }
-            Some(snap)
-                if current_engine_epoch.is_some_and(|ep| ep != snap.engine_epoch_id.as_str()) =>
-            {
-                JointRecoveryPlan::HistoryReplay {
-                    fs_root,
-                    history_len: self.history_len,
-                    reason: KvFallbackReason::EngineEpochMismatch,
-                }
-            }
-            Some(snap)
-                if current_system_tools_sha256
-                    .is_some_and(|d| d != snap.system_tools_sha256.as_str()) =>
-            {
-                JointRecoveryPlan::HistoryReplay {
-                    fs_root,
-                    history_len: self.history_len,
-                    reason: KvFallbackReason::SystemToolsDigestMismatch,
-                }
-            }
-            Some(snap) => JointRecoveryPlan::KvSeeded {
-                fs_root,
-                kv_snapshot: snap.clone(),
-                history_len: self.history_len,
-            },
         };
 
         Ok((forked, plan))
@@ -258,24 +337,56 @@ mod tests {
         }
     }
 
+    fn sample_env(sandbox: &str, executor: &str, version: &str) -> EnvironmentFingerprint {
+        EnvironmentFingerprint::current(sandbox, executor, version)
+    }
+
     #[test]
-    fn capture_and_verify_delivery_passes_when_clean_and_env_matches() {
+    fn capture_and_verify_delivery_requires_all_kinds_and_uses_latest_outcome() {
         let dir = tempfile::tempdir().unwrap();
         fs::write(dir.path().join("lib.rs"), "pub fn ok() -> bool { true }\n").unwrap();
 
         let ws = LocalWorkspaceState::new(dir.path()).unwrap();
-        let env = EnvironmentFingerprint::current("linux_bwrap").with_label("bookworm");
-        let mut cp = JointCheckpoint::capture(&ws, None, 4).unwrap();
+        let env = sample_env("linux_bwrap", "local_harness", "bookworm-1");
+        let mut cp = JointCheckpoint::capture(&ws, None, 4, "hist-sha-1").unwrap();
 
         assert_eq!(
-            cp.verify_delivery(&ws, &env).unwrap(),
-            DeliveryVerificationStatus::Unverified
+            cp.verify_delivery(&ws, &["build", "unit_test"], &env)
+                .unwrap(),
+            DeliveryVerificationStatus::MissingChecks {
+                kinds: vec!["build".into(), "unit_test".into()]
+            }
         );
 
-        cp.record_verification("unit_test", env.clone(), VerificationOutcome::Passed, 100);
+        cp.record_verification("build", env.clone(), VerificationOutcome::Passed, 100);
+        cp.record_verification("unit_test", env.clone(), VerificationOutcome::Passed, 101);
         assert_eq!(
-            cp.verify_delivery(&ws, &env).unwrap(),
-            DeliveryVerificationStatus::Verified { evidence_count: 1 }
+            cp.verify_delivery(&ws, &["build", "unit_test"], &env)
+                .unwrap(),
+            DeliveryVerificationStatus::Verified { verified_kinds: 2 }
+        );
+
+        // Pass followed by Fail for the same check kind must NOT remain Verified.
+        cp.record_verification(
+            "unit_test",
+            env.clone(),
+            VerificationOutcome::Failed { exit_code: 1 },
+            102,
+        );
+        assert_eq!(
+            cp.verify_delivery(&ws, &["build", "unit_test"], &env)
+                .unwrap(),
+            DeliveryVerificationStatus::FailedChecks {
+                kinds: vec!["unit_test".into()]
+            }
+        );
+
+        // A subsequent Pass supersedes the earlier Fail.
+        cp.record_verification("unit_test", env.clone(), VerificationOutcome::Passed, 103);
+        assert_eq!(
+            cp.verify_delivery(&ws, &["build", "unit_test"], &env)
+                .unwrap(),
+            DeliveryVerificationStatus::Verified { verified_kinds: 2 }
         );
     }
 
@@ -285,14 +396,13 @@ mod tests {
         fs::write(dir.path().join("app.rs"), "v1").unwrap();
 
         let ws = LocalWorkspaceState::new(dir.path()).unwrap();
-        let env = EnvironmentFingerprint::current("linux_bwrap");
-        let mut cp = JointCheckpoint::capture(&ws, None, 2).unwrap();
+        let env = sample_env("linux_bwrap", "local_harness", "bookworm-1");
+        let mut cp = JointCheckpoint::capture(&ws, None, 2, "hist-sha-1").unwrap();
         cp.record_verification("unit_test", env.clone(), VerificationOutcome::Passed, 100);
 
-        // Mutate workspace after verification.
         fs::write(dir.path().join("app.rs"), "v2").unwrap();
 
-        match cp.verify_delivery(&ws, &env).unwrap() {
+        match cp.verify_delivery(&ws, &["unit_test"], &env).unwrap() {
             DeliveryVerificationStatus::StaleWorkspace { diff } => {
                 assert_eq!(diff.modified, vec![PathBuf::from("app.rs")]);
             }
@@ -301,59 +411,46 @@ mod tests {
     }
 
     #[test]
-    fn environment_mismatch_invalidates_delivery_verification() {
+    fn executor_or_env_version_mismatch_invalidates_delivery_verification() {
         let dir = tempfile::tempdir().unwrap();
         fs::write(dir.path().join("app.rs"), "v1").unwrap();
 
         let ws = LocalWorkspaceState::new(dir.path()).unwrap();
-        let dev_env = EnvironmentFingerprint::current("fallback_host");
-        let prod_env = EnvironmentFingerprint::current("linux_bwrap");
+        let env_v1 = sample_env("linux_bwrap", "local_harness", "bookworm-1");
+        let env_v2 = sample_env("linux_bwrap", "local_harness", "bookworm-2");
+        let env_other_exec = sample_env("linux_bwrap", "edgepod_worker", "bookworm-1");
 
-        let mut cp = JointCheckpoint::capture(&ws, None, 2).unwrap();
-        cp.record_verification("unit_test", dev_env, VerificationOutcome::Passed, 100);
+        let mut cp = JointCheckpoint::capture(&ws, None, 2, "hist-sha-1").unwrap();
+        cp.record_verification("unit_test", env_v1, VerificationOutcome::Passed, 100);
 
         assert_eq!(
-            cp.verify_delivery(&ws, &prod_env).unwrap(),
-            DeliveryVerificationStatus::EnvironmentMismatch
+            cp.verify_delivery(&ws, &["unit_test"], &env_v2).unwrap(),
+            DeliveryVerificationStatus::MissingChecks {
+                kinds: vec!["unit_test".into()]
+            }
+        );
+        assert_eq!(
+            cp.verify_delivery(&ws, &["unit_test"], &env_other_exec)
+                .unwrap(),
+            DeliveryVerificationStatus::MissingChecks {
+                kinds: vec!["unit_test".into()]
+            }
         );
     }
 
     #[test]
-    fn failed_verification_does_not_satisfy_delivery() {
-        let dir = tempfile::tempdir().unwrap();
-        fs::write(dir.path().join("app.rs"), "v1").unwrap();
-
-        let ws = LocalWorkspaceState::new(dir.path()).unwrap();
-        let env = EnvironmentFingerprint::current("linux_bwrap");
-
-        let mut cp = JointCheckpoint::capture(&ws, None, 2).unwrap();
-        cp.record_verification(
-            "unit_test",
-            env.clone(),
-            VerificationOutcome::Failed { exit_code: 1 },
-            100,
-        );
-
-        assert_eq!(
-            cp.verify_delivery(&ws, &env).unwrap(),
-            DeliveryVerificationStatus::Unverified
-        );
-    }
-
-    #[test]
-    fn recover_into_fork_seeds_kv_when_epoch_and_digest_match() {
+    fn recover_into_fork_returns_kv_seed_candidate_when_all_identities_match() {
         let dir = tempfile::tempdir().unwrap();
         fs::write(dir.path().join("main.rs"), "fn main() {}\n").unwrap();
 
         let ws = LocalWorkspaceState::new(dir.path()).unwrap();
         let kv = sample_kv_snapshot("ep-1", "sha-abc", 6);
-        let cp = JointCheckpoint::capture(&ws, Some(kv.clone()), 6).unwrap();
+        let cp = JointCheckpoint::capture(&ws, Some(kv.clone()), 6, "hist-sha-6").unwrap();
 
-        // Mutate original workspace; fork must still recover the checkpoint state.
         fs::write(dir.path().join("main.rs"), "dirty").unwrap();
 
         let (forked, plan) = cp
-            .recover_into_fork(&ws, Some("ep-1"), Some("sha-abc"))
+            .recover_into_fork(&ws, Some("ep-1"), Some("sha-abc"), Some("hist-sha-6"))
             .unwrap();
         assert_eq!(
             fs::read_to_string(forked.root().join("main.rs")).unwrap(),
@@ -361,7 +458,7 @@ mod tests {
         );
         assert_eq!(
             plan,
-            JointRecoveryPlan::KvSeeded {
+            JointRecoveryPlan::KvSeedCandidate {
                 fs_root: forked.root().to_path_buf(),
                 kv_snapshot: kv,
                 history_len: 6,
@@ -370,39 +467,52 @@ mod tests {
     }
 
     #[test]
-    fn recover_into_fork_degrades_to_history_replay_on_epoch_or_digest_mismatch() {
+    fn recover_into_fork_fails_closed_when_identity_missing_or_history_differs() {
         let dir = tempfile::tempdir().unwrap();
         fs::write(dir.path().join("main.rs"), "clean").unwrap();
 
         let ws = LocalWorkspaceState::new(dir.path()).unwrap();
         let kv = sample_kv_snapshot("ep-1", "sha-abc", 6);
-        let cp = JointCheckpoint::capture(&ws, Some(kv), 6).unwrap();
+        let cp = JointCheckpoint::capture(&ws, Some(kv), 6, "hist-sha-6").unwrap();
 
-        let (fork1, plan1) = cp
-            .recover_into_fork(&ws, Some("ep-2"), Some("sha-abc"))
-            .unwrap();
+        // Missing epoch/digest must force cold replay (fail-closed).
+        let (fork_none, plan_none) = cp.recover_into_fork(&ws, None, None, None).unwrap();
         assert_eq!(
-            fs::read_to_string(fork1.root().join("main.rs")).unwrap(),
+            fs::read_to_string(fork_none.root().join("main.rs")).unwrap(),
             "clean"
         );
         assert_eq!(
-            plan1,
+            plan_none,
             JointRecoveryPlan::HistoryReplay {
-                fs_root: fork1.root().to_path_buf(),
+                fs_root: fork_none.root().to_path_buf(),
                 history_len: 6,
-                reason: KvFallbackReason::EngineEpochMismatch,
+                reason: KvFallbackReason::MissingKvIdentity,
             }
         );
 
-        let (fork2, plan2) = cp
-            .recover_into_fork(&ws, Some("ep-1"), Some("sha-other"))
+        // Same history_len but different history content digest must force cold replay.
+        let (fork_hist, plan_hist) = cp
+            .recover_into_fork(&ws, Some("ep-1"), Some("sha-abc"), Some("hist-sha-OTHER"))
             .unwrap();
         assert_eq!(
-            plan2,
+            plan_hist,
             JointRecoveryPlan::HistoryReplay {
-                fs_root: fork2.root().to_path_buf(),
+                fs_root: fork_hist.root().to_path_buf(),
                 history_len: 6,
-                reason: KvFallbackReason::SystemToolsDigestMismatch,
+                reason: KvFallbackReason::HistoryDigestMismatch,
+            }
+        );
+
+        // Epoch mismatch must force cold replay.
+        let (fork_ep, plan_ep) = cp
+            .recover_into_fork(&ws, Some("ep-2"), Some("sha-abc"), Some("hist-sha-6"))
+            .unwrap();
+        assert_eq!(
+            plan_ep,
+            JointRecoveryPlan::HistoryReplay {
+                fs_root: fork_ep.root().to_path_buf(),
+                history_len: 6,
+                reason: KvFallbackReason::EngineEpochMismatch,
             }
         );
     }
