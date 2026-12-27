@@ -9,12 +9,13 @@
 //! not claim cross-subsystem atomicity. Recovery forks from the immutable FS
 //! snapshot (FS as source of truth) and produces a pre-flight
 //! [`JointRecoveryPlan`]—returning [`JointRecoveryPlan::KvSeedCandidate`]
-//! only when all KV identity fields and history content digest match, and
-//! failing closed to [`JointRecoveryPlan::HistoryReplay`] otherwise.
+//! only when all KV identity fields and history content digest are non-blank
+//! and match, and failing closed to [`JointRecoveryPlan::HistoryReplay`]
+//! otherwise.
 
 use std::path::PathBuf;
 
-use eyre::Result;
+use eyre::{Result, bail};
 use octos_llm::ContextSnapshot;
 use serde::{Deserialize, Serialize};
 
@@ -46,6 +47,15 @@ impl EnvironmentFingerprint {
             executor: executor.into(),
             env_version: env_version.into(),
         }
+    }
+
+    /// Returns `true` when all fingerprint fields are non-blank.
+    pub fn is_valid(&self) -> bool {
+        !self.os.trim().is_empty()
+            && !self.arch.trim().is_empty()
+            && !self.sandbox_mode.trim().is_empty()
+            && !self.executor.trim().is_empty()
+            && !self.env_version.trim().is_empty()
     }
 }
 
@@ -158,25 +168,35 @@ impl JointCheckpoint {
     }
 
     /// Attach verification evidence bound to this checkpoint's `fs_state_id`.
+    /// Rejects blank check kinds or environment fingerprints with blank fields.
     pub fn record_verification(
         &mut self,
         kind: impl Into<String>,
         environment: EnvironmentFingerprint,
         outcome: VerificationOutcome,
         recorded_at_epoch_secs: u64,
-    ) {
+    ) -> Result<()> {
+        let kind = kind.into();
+        if kind.trim().is_empty() {
+            bail!("verification check kind must not be blank");
+        }
+        if !environment.is_valid() {
+            bail!("verification environment fingerprint must not contain blank fields");
+        }
         self.evidence.push(VerificationEvidence {
             fs_state_id: self.fs_state_id.clone(),
             environment,
-            kind: kind.into(),
+            kind,
             outcome,
             recorded_at_epoch_secs,
         });
+        Ok(())
     }
 
     /// Check whether this checkpoint satisfies every check in `required_kinds`
     /// for the current workspace and `expected_env`.
     ///
+    /// Rejects blank `expected_env` fields or blank entries in `required_kinds`.
     /// For each required kind, only the latest recorded evidence (ordered by
     /// `(recorded_at_epoch_secs, insertion_index)`) matching `self.fs_state_id`
     /// and `expected_env` is considered, so a later failure supersedes an
@@ -187,6 +207,13 @@ impl JointCheckpoint {
         required_kinds: &[&str],
         expected_env: &EnvironmentFingerprint,
     ) -> Result<DeliveryVerificationStatus> {
+        if !expected_env.is_valid() {
+            bail!("expected environment fingerprint must not contain blank fields");
+        }
+        if required_kinds.iter().any(|k| k.trim().is_empty()) {
+            bail!("required check kinds must not be blank");
+        }
+
         let diff = workspace.diff(&self.fs_state_id)?;
         if !diff.is_empty() {
             return Ok(DeliveryVerificationStatus::StaleWorkspace { diff });
@@ -239,7 +266,7 @@ impl JointCheckpoint {
     ///
     /// FS is always the source of truth: the fork succeeds even if the OASP KV
     /// snapshot is absent, incomplete, or mismatched. KV eligibility fails
-    /// closed: any missing identity (`None` or empty string) or history content
+    /// closed: any missing or whitespace-only identity field or history content
     /// digest mismatch degrades to [`JointRecoveryPlan::HistoryReplay`].
     pub fn recover_into_fork(
         &self,
@@ -259,9 +286,9 @@ impl JointCheckpoint {
             },
             Some(snap) => {
                 let (Some(cur_epoch), Some(cur_sys_digest), Some(cur_hist_digest)) = (
-                    current_engine_epoch.filter(|s| !s.is_empty()),
-                    current_system_tools_sha256.filter(|s| !s.is_empty()),
-                    current_history_digest.filter(|s| !s.is_empty()),
+                    current_engine_epoch.filter(|s| !s.trim().is_empty()),
+                    current_system_tools_sha256.filter(|s| !s.trim().is_empty()),
+                    current_history_digest.filter(|s| !s.trim().is_empty()),
                 ) else {
                     return Ok((
                         forked,
@@ -273,10 +300,10 @@ impl JointCheckpoint {
                     ));
                 };
 
-                if snap.server_ctx_id.is_empty()
-                    || snap.engine_epoch_id.is_empty()
-                    || snap.system_tools_sha256.is_empty()
-                    || self.history_digest.is_empty()
+                if snap.server_ctx_id.trim().is_empty()
+                    || snap.engine_epoch_id.trim().is_empty()
+                    || snap.system_tools_sha256.trim().is_empty()
+                    || self.history_digest.trim().is_empty()
                 {
                     JointRecoveryPlan::HistoryReplay {
                         fs_root,
@@ -358,8 +385,10 @@ mod tests {
             }
         );
 
-        cp.record_verification("build", env.clone(), VerificationOutcome::Passed, 100);
-        cp.record_verification("unit_test", env.clone(), VerificationOutcome::Passed, 101);
+        cp.record_verification("build", env.clone(), VerificationOutcome::Passed, 100)
+            .unwrap();
+        cp.record_verification("unit_test", env.clone(), VerificationOutcome::Passed, 101)
+            .unwrap();
         assert_eq!(
             cp.verify_delivery(&ws, &["build", "unit_test"], &env)
                 .unwrap(),
@@ -372,7 +401,8 @@ mod tests {
             env.clone(),
             VerificationOutcome::Failed { exit_code: 1 },
             102,
-        );
+        )
+        .unwrap();
         assert_eq!(
             cp.verify_delivery(&ws, &["build", "unit_test"], &env)
                 .unwrap(),
@@ -382,7 +412,8 @@ mod tests {
         );
 
         // A subsequent Pass supersedes the earlier Fail.
-        cp.record_verification("unit_test", env.clone(), VerificationOutcome::Passed, 103);
+        cp.record_verification("unit_test", env.clone(), VerificationOutcome::Passed, 103)
+            .unwrap();
         assert_eq!(
             cp.verify_delivery(&ws, &["build", "unit_test"], &env)
                 .unwrap(),
@@ -398,7 +429,8 @@ mod tests {
         let ws = LocalWorkspaceState::new(dir.path()).unwrap();
         let env = sample_env("linux_bwrap", "local_harness", "bookworm-1");
         let mut cp = JointCheckpoint::capture(&ws, None, 2, "hist-sha-1").unwrap();
-        cp.record_verification("unit_test", env.clone(), VerificationOutcome::Passed, 100);
+        cp.record_verification("unit_test", env.clone(), VerificationOutcome::Passed, 100)
+            .unwrap();
 
         fs::write(dir.path().join("app.rs"), "v2").unwrap();
 
@@ -421,7 +453,8 @@ mod tests {
         let env_other_exec = sample_env("linux_bwrap", "edgepod_worker", "bookworm-1");
 
         let mut cp = JointCheckpoint::capture(&ws, None, 2, "hist-sha-1").unwrap();
-        cp.record_verification("unit_test", env_v1, VerificationOutcome::Passed, 100);
+        cp.record_verification("unit_test", env_v1, VerificationOutcome::Passed, 100)
+            .unwrap();
 
         assert_eq!(
             cp.verify_delivery(&ws, &["unit_test"], &env_v2).unwrap(),
@@ -436,6 +469,79 @@ mod tests {
                 kinds: vec!["unit_test".into()]
             }
         );
+    }
+
+    #[test]
+    fn blank_environment_check_kind_and_kv_identity_are_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("app.rs"), "v1").unwrap();
+
+        let ws = LocalWorkspaceState::new(dir.path()).unwrap();
+        let valid_env = sample_env("linux_bwrap", "local_harness", "bookworm-1");
+        let blank_exec = sample_env("linux_bwrap", "   ", "bookworm-1");
+        let blank_ver = sample_env("linux_bwrap", "local_harness", "\t");
+
+        let kv_blank_ctx = ContextSnapshot {
+            server_ctx_id: "   ".into(),
+            engine_epoch_id: "ep-1".into(),
+            known_messages: 2,
+            system_tools_sha256: "sha-abc".into(),
+        };
+        let mut cp = JointCheckpoint::capture(&ws, Some(kv_blank_ctx), 2, "hist-sha-2").unwrap();
+
+        assert!(
+            cp.record_verification("  ", valid_env.clone(), VerificationOutcome::Passed, 100)
+                .is_err()
+        );
+        assert!(
+            cp.record_verification(
+                "unit_test",
+                blank_exec.clone(),
+                VerificationOutcome::Passed,
+                100
+            )
+            .is_err()
+        );
+        assert!(
+            cp.record_verification(
+                "unit_test",
+                blank_ver.clone(),
+                VerificationOutcome::Passed,
+                100
+            )
+            .is_err()
+        );
+        assert!(cp.verify_delivery(&ws, &["  "], &valid_env).is_err());
+        assert!(
+            cp.verify_delivery(&ws, &["unit_test"], &blank_exec)
+                .is_err()
+        );
+        assert!(cp.verify_delivery(&ws, &["unit_test"], &blank_ver).is_err());
+
+        // Whitespace-only KV identity fields must fail closed to cold replay.
+        let (_, plan) = cp
+            .recover_into_fork(&ws, Some("ep-1"), Some("sha-abc"), Some("hist-sha-2"))
+            .unwrap();
+        assert!(matches!(
+            plan,
+            JointRecoveryPlan::HistoryReplay {
+                reason: KvFallbackReason::MissingKvIdentity,
+                ..
+            }
+        ));
+
+        let kv_ok = sample_kv_snapshot("ep-1", "sha-abc", 2);
+        let cp_ok = JointCheckpoint::capture(&ws, Some(kv_ok), 2, "hist-sha-2").unwrap();
+        let (_, plan_ws) = cp_ok
+            .recover_into_fork(&ws, Some("  "), Some("sha-abc"), Some("hist-sha-2"))
+            .unwrap();
+        assert!(matches!(
+            plan_ws,
+            JointRecoveryPlan::HistoryReplay {
+                reason: KvFallbackReason::MissingKvIdentity,
+                ..
+            }
+        ));
     }
 
     #[test]
