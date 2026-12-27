@@ -26,6 +26,8 @@ const MAX_FALLBACK_CONTEXTS: usize = 128;
 const EVICTION_DROP_MAX_ATTEMPTS: usize = 2;
 const EVICTION_DROP_RETRY_DELAY: Duration = Duration::from_millis(100);
 const EVICTION_DROP_TIMEOUT: Duration = Duration::from_secs(5);
+/// Wire/OASP fallback output budget when `Options::max_output_tokens == 0`.
+const DEFAULT_WIRE_MAX_OUTPUT_TOKENS: u32 = 8_192;
 
 struct PendingSeed {
     snapshot: ContextSnapshot,
@@ -394,10 +396,15 @@ impl FallbackProvider {
         for (pos, &idx) in order.iter().enumerate() {
             let entry = &self.providers[idx];
             let mut route_req = request.clone();
-            if let Some(limit) = entry.max_output_tokens.filter(|&n| n > 0)
-                && route_req.options.max_output_tokens > limit
-            {
-                route_req.options.max_output_tokens = limit;
+            if let Some(limit) = entry.max_output_tokens.filter(|&n| n > 0) {
+                let effective = if route_req.options.max_output_tokens == 0 {
+                    DEFAULT_WIRE_MAX_OUTPUT_TOKENS
+                } else {
+                    route_req.options.max_output_tokens
+                };
+                if effective > limit {
+                    route_req.options.max_output_tokens = limit;
+                }
             }
             if let Some(ref logical_id) = logical_context {
                 route_req.context_id = self.route_context_id(logical_id, idx).await;
@@ -1632,10 +1639,41 @@ mod tests {
         // Second call hits backup first while primary is on cooldown — still clamped to 65_536.
         let ev2: Vec<_> = fp_fail.stream(make_req(128_000)).collect().await;
         assert!(ev2.iter().all(Result::is_ok));
-        // Smaller request below backup limit passes through unchanged.
+        // Smaller request below backup limit passes through unchanged; 0 stays 0 when wire default (8192) <= limit.
         let ev3: Vec<_> = fp_fail.stream(make_req(16_384)).collect().await;
         assert!(ev3.iter().all(Result::is_ok));
+        let ev4: Vec<_> = fp_fail.stream(make_req(0)).collect().await;
+        assert!(ev4.iter().all(Result::is_ok));
         assert_eq!(*primary_fail_seen.lock().unwrap(), vec![128_000]);
-        assert_eq!(*backup_seen.lock().unwrap(), vec![65_536, 65_536, 16_384]);
+        assert_eq!(
+            *backup_seen.lock().unwrap(),
+            vec![65_536, 65_536, 16_384, 0]
+        );
+
+        // 3. When request omits max_output_tokens (0 -> wire default 8192), a small-output backup
+        //    (e.g. Claude 3 Haiku 4096) still clamps it down to 4096.
+        let haiku_seen = Arc::new(Mutex::new(Vec::new()));
+        let fp_haiku = FallbackProvider::new(
+            NamedProvider::new(
+                "primary/fail",
+                Arc::new(RecordingProvider {
+                    seen_max: Arc::new(Mutex::new(Vec::new())),
+                    fail: true,
+                }),
+            ),
+            vec![
+                NamedProvider::new(
+                    "backup/haiku3",
+                    Arc::new(RecordingProvider {
+                        seen_max: haiku_seen.clone(),
+                        fail: false,
+                    }),
+                )
+                .with_max_output_tokens(Some(4_096)),
+            ],
+        );
+        let ev5: Vec<_> = fp_haiku.stream(make_req(0)).collect().await;
+        assert!(ev5.iter().all(Result::is_ok));
+        assert_eq!(*haiku_seen.lock().unwrap(), vec![4_096]);
     }
 }

@@ -1660,9 +1660,12 @@ impl octos_kernel::Hook for Policy<'_> {
             let written = summary::write(
                 self.provider,
                 &history[..cut],
-                window,
-                budget,
-                summary_effort,
+                summary::WriteOptions {
+                    window,
+                    budget,
+                    effort: summary_effort,
+                    output_cap: self.config.max_output_tokens_cap,
+                },
                 self.budget,
                 self.cancel,
             );

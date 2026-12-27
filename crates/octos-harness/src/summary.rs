@@ -46,6 +46,14 @@ pub(crate) fn cut(history: &[Message], budget: usize) -> Option<usize> {
     None
 }
 
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct WriteOptions {
+    pub(crate) window: usize,
+    pub(crate) budget: usize,
+    pub(crate) effort: Option<Effort>,
+    pub(crate) output_cap: Option<u32>,
+}
+
 /// Ask the model for a summary of `older`. No summary comes back when the
 /// call fails, is cancelled, returns nothing or would leave the run no
 /// model call for the request it is making room for; the caller then trims
@@ -58,14 +66,20 @@ pub(crate) fn cut(history: &[Message], budget: usize) -> Option<usize> {
 pub(crate) async fn write(
     provider: &dyn LlmProvider,
     older: &[Message],
-    window: usize,
-    budget: usize,
-    caller_effort: Option<Effort>,
+    options: WriteOptions,
     spent: &Budget,
     cancel: &CancellationToken,
 ) -> (Option<String>, Usage) {
     use std::sync::atomic::Ordering::Relaxed;
+    let WriteOptions {
+        window,
+        budget,
+        effort: caller_effort,
+        output_cap,
+    } = options;
+    let model_cap = output_cap.filter(|&n| n > 0).unwrap_or(u32::MAX);
     let (_, mut length) = sizes(budget);
+    length = length.min(model_cap);
     let mut used = Usage::default();
     for last in [false, true] {
         let take = |calls: usize| (calls >= 2).then(|| calls - 1);
@@ -121,7 +135,11 @@ pub(crate) async fn write(
             spent.add(used);
             return (Some(text.to_string()), used);
         }
-        let larger = length.saturating_mul(4).min(16384).min((window / 8) as u32);
+        let larger = length
+            .saturating_mul(4)
+            .min(16384)
+            .min((window / 8) as u32)
+            .min(model_cap);
         if last || !cut_off || larger <= length || cancel.is_cancelled() {
             break;
         }
@@ -235,15 +253,30 @@ mod tests {
         let budget = Budget::new(10);
         let cancel = CancellationToken::new();
 
-        let (text1, _) = write(&*provider, &older, 65_536, 40_000, None, &budget, &cancel).await;
+        let (text1, _) = write(
+            &*provider,
+            &older,
+            WriteOptions {
+                window: 65_536,
+                budget: 40_000,
+                effort: None,
+                output_cap: None,
+            },
+            &budget,
+            &cancel,
+        )
+        .await;
         assert_eq!(text1.as_deref(), Some("concise summary"));
 
         let (text2, _) = write(
             &*provider,
             &older,
-            65_536,
-            40_000,
-            Some(Effort::High),
+            WriteOptions {
+                window: 65_536,
+                budget: 40_000,
+                effort: Some(Effort::High),
+                output_cap: None,
+            },
             &budget,
             &cancel,
         )
@@ -254,6 +287,52 @@ mod tests {
         assert_eq!(seen.len(), 2);
         assert_eq!(seen[0].effort, None);
         assert_eq!(seen[1].effort, Some(Effort::Off));
+    }
+
+    #[tokio::test]
+    async fn summary_write_respects_small_model_output_cap_on_truncation() {
+        struct TruncateProvider(Mutex<Vec<u32>>);
+
+        impl LlmProvider for TruncateProvider {
+            fn stream(
+                &self,
+                request: Request,
+            ) -> futures::stream::BoxStream<'static, Result<Event, octos_llm::Error>> {
+                self.0
+                    .lock()
+                    .unwrap()
+                    .push(request.options.max_output_tokens);
+                Box::pin(futures::stream::iter(vec![Ok(Event::Done {
+                    reason: StopReason::MaxTokens,
+                    blocks: Vec::new(),
+                })]))
+            }
+        }
+
+        let provider = Arc::new(TruncateProvider(Mutex::new(Vec::new())));
+        let older = vec![
+            Message::text(Role::User, "hello"),
+            Message::text(Role::Assistant, "world"),
+        ];
+        let budget = Budget::new(10);
+        let cancel = CancellationToken::new();
+
+        // Model capped at 4096 (e.g. Claude 3 Haiku): initial 4096 must not retry at 16384.
+        let (text, _) = write(
+            &*provider,
+            &older,
+            WriteOptions {
+                window: 200_000,
+                budget: 100_000,
+                effort: None,
+                output_cap: Some(4_096),
+            },
+            &budget,
+            &cancel,
+        )
+        .await;
+        assert_eq!(text, None);
+        assert_eq!(*provider.0.lock().unwrap(), vec![4_096]);
     }
 
     #[test]

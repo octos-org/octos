@@ -714,21 +714,84 @@ fn resolve_provider_env_key_with(
     resolve_env_key_for_protocol_with(protocol, env_keys, env)
 }
 
-/// Qualify router IDs for local limit lookup only. The upstream request keeps
-/// its original model ID, including any vendor prefix.
+/// Known provider endpoints mapped to their `model_catalog.json` namespace.
+/// Used for local limit lookup only; custom URLs remain unqualified so the
+/// upstream request keeps its original model ID untouched.
+fn catalog_provider_for_url(base_url: &str) -> Option<&'static str> {
+    let trimmed = base_url.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        return None;
+    }
+    const KNOWN_ENDPOINTS: &[(&str, &str)] = &[
+        ("https://api.anthropic.com", "anthropic"),
+        ("https://api.anthropic.com/v1", "anthropic"),
+        ("https://api.openai.com/v1", "openai"),
+        ("https://api.openai.com/v1/responses", "openai"),
+        ("https://generativelanguage.googleapis.com/v1beta", "gemini"),
+        (
+            "https://generativelanguage.googleapis.com/v1beta/openai",
+            "gemini",
+        ),
+        ("https://api.deepseek.com", "deepseek"),
+        ("https://api.deepseek.com/v1", "deepseek"),
+        ("https://api.groq.com/openai/v1", "groq"),
+        ("https://api.kimi.com/coding/v1", "moonshot-coding"),
+        ("https://api.moonshot.ai/v1", "moonshot"),
+        (
+            "https://dashscope.aliyuncs.com/compatible-mode/v1",
+            "dashscope",
+        ),
+        ("https://api.minimaxi.com/v1", "minimax-cn"),
+        ("https://api.minimax.io/v1", "minimax"),
+        ("https://api.z.ai/api/coding/paas/v4", "zai-coding"),
+        ("https://api.z.ai/api/paas/v4", "zai"),
+        ("https://open.bigmodel.cn/api/paas/v4", "zhipu"),
+        ("https://integrate.api.nvidia.com/v1", "nvidia"),
+        ("https://openrouter.ai/api/v1", "openrouter"),
+        ("https://api.orcarouter.ai/v1", "orcarouter"),
+        ("https://api.nodecode.ai/v1", "nodecode"),
+        ("https://api.hopscotchlabs.ai/v1", "hopscotch"),
+        ("https://api.martllm.com/v1", "martllm"),
+        ("https://api.trustedrouter.com/v1", "trustedrouter"),
+        ("https://api.scrokroad.com/v1", "scrokroad"),
+        ("https://infer.gaac.cloud", "gaac"),
+        ("https://infer.gaac.cloud/v1", "gaac"),
+        ("wss://infer.gaac.cloud/v1/oasp/ws", "gaac"),
+        ("https://api.r9s.ai/v1", "r9s"),
+    ];
+    if let Some((_, provider)) = KNOWN_ENDPOINTS
+        .iter()
+        .find(|(endpoint, _)| trimmed.eq_ignore_ascii_case(endpoint))
+    {
+        return Some(provider);
+    }
+    if url::Url::parse(trimmed).is_ok_and(|url| {
+        url.scheme() == "https"
+            && url.username().is_empty()
+            && url.password().is_none()
+            && url.port().is_none()
+            && url
+                .host_str()
+                .is_some_and(octos_llm::vertex::is_vertex_host)
+    }) {
+        return Some("vertex");
+    }
+    None
+}
+
+/// Qualify known provider/router IDs for local limit lookup only. The upstream
+/// request keeps its original model ID, including any vendor prefix.
 pub fn catalog_model_id<'a>(base_url: &str, model: &'a str) -> std::borrow::Cow<'a, str> {
     let id = model.trim();
-    for router in ["trustedrouter", "scrokroad"] {
-        if base_url
-            .trim()
-            .trim_end_matches('/')
-            .eq_ignore_ascii_case(parse_protocol(router).1)
-            && !id
-                .split_once('/')
-                .is_some_and(|(name, _)| name.eq_ignore_ascii_case(router))
-        {
-            return format!("{router}/{id}").into();
-        }
+    if id.is_empty() {
+        return model.into();
+    }
+    if let Some(provider) = catalog_provider_for_url(base_url)
+        && !id
+            .split_once('/')
+            .is_some_and(|(name, _)| name.eq_ignore_ascii_case(provider))
+    {
+        return format!("{provider}/{id}").into();
     }
     model.into()
 }
@@ -3182,6 +3245,51 @@ mod tests {
             ),
             "scrokroad/deepseek-v4.1-flash-uncensored"
         );
+        // OrcaRouter & NVIDIA endpoints resolve their own catalog caps instead of colliding leaves.
+        let orca_id = catalog_model_id("https://api.orcarouter.ai/v1", "kimi/kimi-k2.6");
+        assert_eq!(orca_id, "orcarouter/kimi/kimi-k2.6");
+        assert_eq!(
+            resolve_turn_limits(Some(&orca_id), None, None),
+            (262_144, 32_768)
+        );
+        assert_eq!(
+            octos_llm::model_limits(&orca_id).unwrap().max_output_tokens,
+            32_768
+        );
+        let nvidia_id = catalog_model_id(
+            "https://integrate.api.nvidia.com/v1",
+            "deepseek-ai/deepseek-v4-flash",
+        );
+        assert_eq!(nvidia_id, "nvidia/deepseek-ai/deepseek-v4-flash");
+        assert_eq!(
+            octos_llm::model_limits(&nvidia_id)
+                .unwrap()
+                .max_output_tokens,
+            384_000
+        );
+        let hopscotch_id = catalog_model_id("https://api.hopscotchlabs.ai/v1", "z-ai/glm-5.3");
+        let martllm_id = catalog_model_id("https://api.martllm.com/v1", "z-ai/glm-5.3");
+        assert_eq!(
+            octos_llm::model_limits(&hopscotch_id)
+                .unwrap()
+                .max_output_tokens,
+            128_000
+        );
+        assert_eq!(
+            octos_llm::model_limits(&martllm_id)
+                .unwrap()
+                .max_output_tokens,
+            131_072
+        );
+        // Already-qualified IDs and custom URLs are preserved without double-prefixing.
+        assert_eq!(
+            catalog_model_id("https://api.orcarouter.ai/v1", "orcarouter/kimi/kimi-k2.6"),
+            "orcarouter/kimi/kimi-k2.6"
+        );
+        assert_eq!(
+            catalog_model_id("https://custom.proxy.example/v1", "kimi/kimi-k2.6"),
+            "kimi/kimi-k2.6"
+        );
     }
 
     #[test]
@@ -4188,15 +4296,88 @@ mod tests {
             },
             context_id: None,
         };
-        let events: Vec<_> = provider.stream(req).collect().await;
+        let events1: Vec<_> = provider.stream(req.clone()).collect().await;
+        // Second call hits backup directly while primary is on cooldown — still clamped to 65_536.
+        let events2: Vec<_> = provider.stream(req).collect().await;
         server.abort();
 
         assert!(
-            events.iter().all(Result::is_ok),
-            "expected failover success, got: {events:?}"
+            events1.iter().all(Result::is_ok),
+            "expected initial failover success, got: {events1:?}"
+        );
+        assert!(
+            events2.iter().all(Result::is_ok),
+            "expected cooldown failover success, got: {events2:?}"
         );
         assert_eq!(*primary_seen.lock().unwrap(), vec![128_000]);
-        assert_eq!(*backup_seen.lock().unwrap(), vec![65_536]);
+        assert_eq!(*backup_seen.lock().unwrap(), vec![65_536, 65_536]);
+
+        // Also verify OrcaRouter kimi/kimi-k2.6 backup cap (32_768, not Moonshot's 98_304)
+        // on initial failover and cooldown-reordered subsequent call.
+        let orca_cap = octos_llm::model_limits(&catalog_model_id(
+            "https://api.orcarouter.ai/v1",
+            "kimi/kimi-k2.6",
+        ))
+        .map(|l| l.max_output_tokens);
+        assert_eq!(orca_cap, Some(32_768));
+
+        struct FailPrimary;
+        impl LlmProvider for FailPrimary {
+            fn stream(&self, _req: Request) -> BoxStream<'static, Result<Event, octos_llm::Error>> {
+                Box::pin(stream::iter(vec![Err(octos_llm::Error::Http {
+                    status: 429,
+                    message: "rate limited".into(),
+                })]))
+            }
+        }
+        struct RecordBackup(Arc<StdMutex<Vec<u32>>>);
+        impl LlmProvider for RecordBackup {
+            fn stream(&self, req: Request) -> BoxStream<'static, Result<Event, octos_llm::Error>> {
+                self.0.lock().unwrap().push(req.options.max_output_tokens);
+                Box::pin(stream::iter(vec![Ok(Event::Done {
+                    reason: StopReason::EndTurn,
+                    blocks: vec![Block::Text { text: "ok".into() }],
+                })]))
+            }
+        }
+        let orca_seen = Arc::new(StdMutex::new(Vec::new()));
+        let fp_orca = FallbackProvider::new(
+            NamedProvider::new("primary/opus", Arc::new(FailPrimary)),
+            vec![
+                NamedProvider::new(
+                    "orcarouter/kimi/kimi-k2.6",
+                    Arc::new(RecordBackup(orca_seen.clone())),
+                )
+                .with_max_output_tokens(orca_cap),
+            ],
+        );
+        let opus_req = Request {
+            system: String::new(),
+            messages: vec![octos_llm::Message::text(octos_llm::Role::User, "hi")],
+            tools: Vec::new(),
+            options: octos_llm::Options {
+                max_output_tokens: 128_000,
+                ..octos_llm::Options::default()
+            },
+            context_id: None,
+        };
+        assert!(
+            fp_orca
+                .stream(opus_req.clone())
+                .collect::<Vec<_>>()
+                .await
+                .iter()
+                .all(Result::is_ok)
+        );
+        assert!(
+            fp_orca
+                .stream(opus_req)
+                .collect::<Vec<_>>()
+                .await
+                .iter()
+                .all(Result::is_ok)
+        );
+        assert_eq!(*orca_seen.lock().unwrap(), vec![32_768, 32_768]);
     }
 
     #[tokio::test]
