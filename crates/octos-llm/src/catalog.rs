@@ -128,6 +128,20 @@ mod tests {
     use super::*;
 
     #[test]
+    fn router_model_limits_preserve_provider_specific_ids() {
+        let trusted = model_limits("trustedrouter/deepseek/deepseek-v4.1-flash").unwrap();
+        assert_eq!(trusted.max_output_tokens, 943_718);
+        let scrok = model_limits("scrokroad/deepseek-v4.1-flash-uncensored").unwrap();
+        assert_eq!(scrok.max_output_tokens, 131_072);
+        assert_eq!(
+            model_limits("deepseek-v4.1-flash")
+                .unwrap()
+                .max_output_tokens,
+            384_000
+        );
+    }
+
+    #[test]
     fn resolves_exact_leaf_dot_normalized_and_dated_snapshot_limits() {
         let opus46 = model_limits("anthropic/claude-opus-4-6").unwrap();
         assert_eq!(opus46.context_window, 1_000_000);

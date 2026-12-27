@@ -28,7 +28,8 @@ use octos_server::{
     backend::TurnBackend,
     goal::GoalRunner,
     harness_backend::{
-        convert_history, is_dedicated_env_provider, is_provider_default_url, parse_protocol,
+        catalog_model_id, convert_history, is_dedicated_env_provider, is_provider_default_url,
+        parse_protocol,
     },
 };
 use octos_store::Store;
@@ -1020,7 +1021,7 @@ async fn run_chat(data_dir: PathBuf, args: ChatArgs) -> Result<()> {
     let ask = interactive && !args.dangerously_bypass_approvals_and_sandbox;
     let console = ConsoleHook::new(args.json, ask, octos_harness::Record::from_env()?);
 
-    let catalog_limits = octos_llm::model_limits(&model);
+    let catalog_limits = octos_llm::model_limits(&catalog_model_id(&base_url, &model));
     let mut agent_config = AgentConfig::default();
     agent_config.sandbox = !args.dangerously_bypass_approvals_and_sandbox;
     agent_config.require_approval = !args.dangerously_bypass_approvals_and_sandbox;

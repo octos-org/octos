@@ -1454,6 +1454,7 @@ mod tests {
             ("gaac-oasp", None),
             ("gaac-oasp", Some("oasp")),
             ("trustedrouter", None),
+            ("scrokroad", None),
         ] {
             let r = route(
                 "test",
