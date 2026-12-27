@@ -12,6 +12,7 @@ mod summary;
 mod tools;
 mod workflow;
 mod workspace;
+mod workspace_state;
 
 pub use agent::{
     Agent, AgentConfig, ApprovalSink, Compaction, Hook, QuestionSink, Session, TurnError,
@@ -24,4 +25,8 @@ pub use record::Record;
 pub use tokio_util::sync::CancellationToken;
 pub use workspace::{
     bundled_skills_dir, instructions, instructions_without_memory_hint, skill_read_roots,
+};
+pub use workspace_state::{
+    DEFAULT_MAX_SNAPSHOT_BYTES, FsStateId, LocalWorkspaceState, WorkspaceDiff, WorkspaceState,
+    WorkspaceStateConfig,
 };
