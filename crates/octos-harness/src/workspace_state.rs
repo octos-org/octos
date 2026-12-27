@@ -1,15 +1,15 @@
-//! Lightweight local workspace state snapshots, diffs, restores, and forks.
-//!
-//! Provides the `WorkspaceState` abstraction for FS-as-State checkpoints without
-//! mutating the user's `.git` index or history.
+//! Local, regular-file checkpoints. Callers must keep the source tree and its
+//! ancestors stable during each operation. This is not a sandbox or a live
+//! filesystem snapshot. Empty directories, timestamps, ACLs and ownership are
+//! outside the diff contract. Symlinks and special files fail capture.
 
 use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use std::fs;
-use std::io;
-use std::path::{Component, Path, PathBuf};
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::io::{self, Read};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use tempfile::TempDir;
 
 use eyre::{Result, bail, eyre};
 use serde::{Deserialize, Serialize};
@@ -17,11 +17,9 @@ use serde::{Deserialize, Serialize};
 /// Default per-snapshot byte ceiling (256 MiB).
 pub const DEFAULT_MAX_SNAPSHOT_BYTES: u64 = 256 * 1024 * 1024;
 
-static NEXT_DIR_SEQ: AtomicU64 = AtomicU64::new(1);
-
 /// Opaque identifier for an immutable workspace filesystem snapshot.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub struct FsStateId(pub String);
+pub struct FsStateId(String);
 
 impl FsStateId {
     pub fn as_str(&self) -> &str {
@@ -56,7 +54,7 @@ impl WorkspaceDiff {
 /// Configuration for [`LocalWorkspaceState`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkspaceStateConfig {
-    /// Directory names excluded from snapshots, diffs, restores, and forks.
+    /// Directory basenames to omit. Git metadata (.git files or directories) is always excluded.
     pub excluded_dirs: Vec<String>,
     /// Maximum total bytes allowed in a single snapshot.
     pub max_snapshot_bytes: u64,
@@ -76,12 +74,12 @@ impl Default for WorkspaceStateConfig {
     }
 }
 
-/// FS-as-State abstraction supporting immutable snapshots, atomic restores,
-/// structural diffs, and isolated workspace forks.
+/// Caller-quiesced local snapshots. Recover by forking to a new directory.
+/// IDs belong to the creating instance and are invalidated by drop_snapshot.
+/// In-flight readers retain their lease until completion.
 pub trait WorkspaceState: Send + Sync {
     fn root(&self) -> &Path;
     fn snapshot(&self) -> Result<FsStateId>;
-    fn restore(&self, id: &FsStateId) -> Result<()>;
     fn diff(&self, from: &FsStateId) -> Result<WorkspaceDiff>;
     fn fork(&self, id: &FsStateId) -> Result<Box<dyn WorkspaceState>>;
     fn drop_snapshot(&self, id: &FsStateId) -> Result<()>;
@@ -94,12 +92,11 @@ pub trait WorkspaceState: Send + Sync {
 /// Forked instances own their temporary root directory and remove it on `Drop`.
 pub struct LocalWorkspaceState {
     root: PathBuf,
-    owned_root: bool,
-    store_dir: PathBuf,
+    _owned_root: Option<TempDir>,
+    store_dir: TempDir,
     config: WorkspaceStateConfig,
     excluded: HashSet<String>,
-    next_id: AtomicU64,
-    snapshots: Mutex<BTreeMap<String, PathBuf>>,
+    snapshots: Mutex<BTreeMap<String, Arc<TempDir>>>,
 }
 
 impl LocalWorkspaceState {
@@ -112,28 +109,27 @@ impl LocalWorkspaceState {
         if !root.is_dir() {
             bail!("workspace root is not a directory: {}", root.display());
         }
-        Self::from_canonical_root(root, false, config)
+        Self::from_canonical_root(root, None, config)
     }
 
     fn from_canonical_root(
         root: PathBuf,
-        owned_root: bool,
+        owned_root: Option<TempDir>,
         config: WorkspaceStateConfig,
     ) -> Result<Self> {
-        let store_dir = create_private_temp_dir("octos-ws-state")?;
+        let store_dir = private_dir(&root, "octos-ws-state-", &std::env::temp_dir())?;
         let excluded = config.excluded_dirs.iter().cloned().collect();
         Ok(Self {
             root,
-            owned_root,
+            _owned_root: owned_root,
             store_dir,
             config,
             excluded,
-            next_id: AtomicU64::new(1),
             snapshots: Mutex::new(BTreeMap::new()),
         })
     }
 
-    fn snapshot_dir(&self, id: &FsStateId) -> Result<PathBuf> {
+    fn snapshot_dir(&self, id: &FsStateId) -> Result<Arc<TempDir>> {
         let guard = self
             .snapshots
             .lock()
@@ -145,6 +141,9 @@ impl LocalWorkspaceState {
     }
 
     fn collect_files(&self, base: &Path) -> Result<BTreeMap<PathBuf, u64>> {
+        if !fs::symlink_metadata(base)?.is_dir() || fs::canonicalize(base)? != base {
+            bail!("workspace directory changed");
+        }
         let mut files = BTreeMap::new();
         self.walk_dir(base, Path::new(""), &mut files)?;
         Ok(files)
@@ -162,9 +161,11 @@ impl LocalWorkspaceState {
             let name = entry.file_name();
             let meta = fs::symlink_metadata(entry.path())?;
             let file_type = meta.file_type();
-            if file_type.is_symlink() {
-                // Never follow symlinks outside or inside the workspace root.
+            if name == ".git" {
                 continue;
+            }
+            if file_type.is_symlink() || !(file_type.is_file() || file_type.is_dir()) {
+                bail!("unsupported workspace entry: {}", entry.path().display());
             }
             let child_rel = if rel.as_os_str().is_empty() {
                 PathBuf::from(&name)
@@ -185,31 +186,21 @@ impl LocalWorkspaceState {
         Ok(())
     }
 
-    fn prune_empty_dirs(&self, dir: &Path, is_root: bool) -> Result<bool> {
-        let mut empty = true;
-        for entry in fs::read_dir(dir)? {
-            let entry = entry?;
-            let path = entry.path();
-            let meta = fs::symlink_metadata(&path)?;
-            let ft = meta.file_type();
-            if ft.is_dir() {
-                if let Some(s) = entry.file_name().to_str()
-                    && self.excluded.contains(s)
-                {
-                    empty = false;
-                    continue;
-                }
-                if !self.prune_empty_dirs(&path, false)? {
-                    empty = false;
-                }
-            } else {
-                empty = false;
+    fn copy_tree(&self, source: &Path, dest: &Path) -> Result<()> {
+        let mut remaining = self.config.max_snapshot_bytes;
+        for (rel, len) in self.collect_files(source)? {
+            remaining = remaining
+                .checked_sub(len)
+                .ok_or_else(|| eyre!("workspace exceeds max_snapshot_bytes"))?;
+            let target = dest.join(&rel);
+            if let Some(parent) = target.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            if fs::copy(source.join(rel), target)? != len {
+                bail!("workspace changed during copy");
             }
         }
-        if empty && !is_root {
-            fs::remove_dir(dir)?;
-        }
-        Ok(empty)
+        Ok(())
     }
 }
 
@@ -219,85 +210,24 @@ impl WorkspaceState for LocalWorkspaceState {
     }
 
     fn snapshot(&self) -> Result<FsStateId> {
-        let seq = self.next_id.fetch_add(1, Ordering::Relaxed);
-        let id = format!("snap-{seq:06}");
-        let snap_dir = self.store_dir.join(&id);
-        fs::create_dir_all(&snap_dir)?;
-
-        let result: Result<()> = (|| {
-            let files = self.collect_files(&self.root)?;
-            let mut total_bytes: u64 = 0;
-            for (rel, len) in files {
-                total_bytes = total_bytes.saturating_add(len);
-                if total_bytes > self.config.max_snapshot_bytes {
-                    bail!(
-                        "workspace snapshot exceeds max_snapshot_bytes ({} > {})",
-                        total_bytes,
-                        self.config.max_snapshot_bytes
-                    );
-                }
-                let src = self.root.join(&rel);
-                let dst = snap_dir.join(&rel);
-                if let Some(parent) = dst.parent() {
-                    fs::create_dir_all(parent)?;
-                }
-                fs::copy(&src, &dst)?;
-            }
-            Ok(())
-        })();
-
-        if let Err(err) = result {
-            let _ = fs::remove_dir_all(&snap_dir);
-            return Err(err);
-        }
-
-        let mut guard = self
-            .snapshots
+        let dir = private_dir(&self.root, "snap-", self.store_dir.path())?;
+        self.copy_tree(&self.root, dir.path())?;
+        let id = dir
+            .path()
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        self.snapshots
             .lock()
-            .map_err(|_| eyre!("workspace snapshot lock poisoned"))?;
-        guard.insert(id.clone(), snap_dir);
+            .map_err(|_| eyre!("workspace snapshot lock poisoned"))?
+            .insert(id.clone(), Arc::new(dir));
         Ok(FsStateId(id))
-    }
-
-    fn restore(&self, id: &FsStateId) -> Result<()> {
-        let snap_dir = self.snapshot_dir(id)?;
-        let snap_files = self.collect_files(&snap_dir)?;
-        let current_files = self.collect_files(&self.root)?;
-
-        // Remove files added since the snapshot.
-        for rel in current_files.keys() {
-            if !snap_files.contains_key(rel) {
-                let target = safe_join(&self.root, rel)?;
-                if let Ok(meta) = fs::symlink_metadata(&target)
-                    && meta.file_type().is_file()
-                {
-                    fs::remove_file(&target)?;
-                }
-            }
-        }
-        let _ = self.prune_empty_dirs(&self.root, true);
-
-        // Restore all files from the snapshot without following symlinks.
-        for rel in snap_files.keys() {
-            let src = snap_dir.join(rel);
-            let dst = safe_join(&self.root, rel)?;
-            ensure_no_symlink_ancestors(&self.root, rel)?;
-            if let Some(parent) = dst.parent() {
-                fs::create_dir_all(parent)?;
-            }
-            if let Ok(meta) = fs::symlink_metadata(&dst)
-                && meta.file_type().is_symlink()
-            {
-                fs::remove_file(&dst)?;
-            }
-            fs::copy(&src, &dst)?;
-        }
-        Ok(())
     }
 
     fn diff(&self, from: &FsStateId) -> Result<WorkspaceDiff> {
         let snap_dir = self.snapshot_dir(from)?;
-        let snap_files = self.collect_files(&snap_dir)?;
+        let snap_files = self.collect_files(snap_dir.path())?;
         let current_files = self.collect_files(&self.root)?;
 
         let mut diff = WorkspaceDiff::default();
@@ -306,7 +236,7 @@ impl WorkspaceState for LocalWorkspaceState {
                 None => diff.added.push(rel.clone()),
                 Some(&snap_len) => {
                     if cur_len != snap_len
-                        || !files_equal(&self.root.join(rel), &snap_dir.join(rel))?
+                        || !files_equal(&self.root.join(rel), &snap_dir.path().join(rel))?
                     {
                         diff.modified.push(rel.clone());
                     }
@@ -323,104 +253,63 @@ impl WorkspaceState for LocalWorkspaceState {
 
     fn fork(&self, id: &FsStateId) -> Result<Box<dyn WorkspaceState>> {
         let snap_dir = self.snapshot_dir(id)?;
-        let fork_root = create_private_temp_dir("octos-ws-fork")?;
-        let copy_res: Result<()> = (|| {
-            let snap_files = self.collect_files(&snap_dir)?;
-            for rel in snap_files.keys() {
-                let src = snap_dir.join(rel);
-                let dst = safe_join(&fork_root, rel)?;
-                if let Some(parent) = dst.parent() {
-                    fs::create_dir_all(parent)?;
-                }
-                fs::copy(&src, &dst)?;
-            }
-            Ok(())
-        })();
-        if let Err(err) = copy_res {
-            let _ = fs::remove_dir_all(&fork_root);
-            return Err(err);
-        }
-        let canonical_fork = fs::canonicalize(&fork_root)?;
-        let state = Self::from_canonical_root(canonical_fork, true, self.config.clone())?;
-        Ok(Box::new(state))
+        let dir = private_dir(&self.root, "octos-ws-fork-", &std::env::temp_dir())?;
+        self.copy_tree(snap_dir.path(), dir.path())?;
+        let root = fs::canonicalize(dir.path())?;
+        Ok(Box::new(Self::from_canonical_root(
+            root,
+            Some(dir),
+            self.config.clone(),
+        )?))
     }
 
     fn drop_snapshot(&self, id: &FsStateId) -> Result<()> {
-        let snap_dir = {
-            let mut guard = self
-                .snapshots
-                .lock()
-                .map_err(|_| eyre!("workspace snapshot lock poisoned"))?;
-            guard
-                .remove(id.as_str())
-                .ok_or_else(|| eyre!("unknown workspace snapshot: {id}"))?
-        };
-        if snap_dir.exists() {
-            fs::remove_dir_all(&snap_dir)?;
+        let dir = self
+            .snapshots
+            .lock()
+            .map_err(|_| eyre!("workspace snapshot lock poisoned"))?
+            .remove(id.as_str())
+            .ok_or_else(|| eyre!("unknown workspace snapshot: {id}"))?;
+        if let Ok(dir) = Arc::try_unwrap(dir) {
+            dir.close()?;
         }
         Ok(())
     }
 }
 
-impl Drop for LocalWorkspaceState {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.store_dir);
-        if self.owned_root {
-            let _ = fs::remove_dir_all(&self.root);
-        }
+fn private_dir(root: &Path, prefix: &str, parent: &Path) -> Result<TempDir> {
+    let parent = fs::canonicalize(parent)?;
+    if parent.starts_with(root) {
+        bail!("temporary storage overlaps workspace");
     }
-}
-
-fn create_private_temp_dir(prefix: &str) -> Result<PathBuf> {
-    let base = std::env::temp_dir();
-    let pid = std::process::id();
-    for _ in 0..64 {
-        let seq = NEXT_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
-        let candidate = base.join(format!("{prefix}-{pid}-{seq}"));
-        match fs::create_dir(&candidate) {
-            Ok(()) => return Ok(candidate),
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
-            Err(e) => return Err(e.into()),
-        }
+    let mut builder = tempfile::Builder::new();
+    builder.prefix(prefix).rand_bytes(24);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(fs::Permissions::from_mode(0o700));
     }
-    bail!("failed to allocate temporary directory for {prefix}");
-}
-
-fn safe_join(root: &Path, rel: &Path) -> Result<PathBuf> {
-    for comp in rel.components() {
-        match comp {
-            Component::Normal(_) => {}
-            _ => {
-                return Err(eyre!(
-                    "unsafe relative path in workspace state: {}",
-                    rel.display()
-                ));
-            }
-        }
-    }
-    Ok(root.join(rel))
-}
-
-fn ensure_no_symlink_ancestors(root: &Path, rel: &Path) -> Result<()> {
-    let mut cur = root.to_path_buf();
-    if let Some(parent) = rel.parent() {
-        for comp in parent.components() {
-            cur.push(comp);
-            if let Ok(meta) = fs::symlink_metadata(&cur)
-                && meta.file_type().is_symlink()
-            {
-                bail!(
-                    "refusing to traverse symlink inside workspace: {}",
-                    cur.display()
-                );
-            }
-        }
-    }
-    Ok(())
+    Ok(builder.tempdir_in(parent)?)
 }
 
 fn files_equal(a: &Path, b: &Path) -> Result<bool> {
-    Ok(fs::read(a)? == fs::read(b)?)
+    let mut a = fs::File::open(a)?;
+    let mut b = fs::File::open(b)?;
+    if a.metadata()?.permissions() != b.metadata()?.permissions() {
+        return Ok(false);
+    }
+    let mut left = [0; 8192];
+    let mut right = [0; 8192];
+    loop {
+        let n = a.read(&mut left)?;
+        if n == 0 {
+            return Ok(b.read(&mut right)? == 0);
+        }
+        b.read_exact(&mut right[..n])?;
+        if left[..n] != right[..n] {
+            return Ok(false);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -428,7 +317,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn snapshot_diff_and_restore_roundtrip() {
+    fn snapshot_diff_and_fork_roundtrip() {
         let dir = tempfile::tempdir().unwrap();
         fs::write(dir.path().join("keep.txt"), "v1").unwrap();
         fs::create_dir_all(dir.path().join("src")).unwrap();
@@ -450,24 +339,20 @@ mod tests {
         assert_eq!(diff.modified, vec![PathBuf::from("keep.txt")]);
         assert_eq!(diff.removed, vec![PathBuf::from("src/main.rs")]);
 
-        // Restore and verify clean state.
-        ws.restore(&snap).unwrap();
-        let after = ws.diff(&snap).unwrap();
-        assert!(after.is_empty());
-        assert_eq!(after.changed_count(), 0);
+        let child = ws.fork(&snap).unwrap();
+        ws.drop_snapshot(&snap).unwrap();
+        drop(ws);
+        assert_eq!(fs::read(child.root().join("keep.txt")).unwrap(), b"v1");
         assert_eq!(
-            fs::read_to_string(dir.path().join("keep.txt")).unwrap(),
-            "v1"
+            fs::read(child.root().join("src/main.rs")).unwrap(),
+            b"fn main() {}\n"
         );
-        assert_eq!(
-            fs::read_to_string(dir.path().join("src/main.rs")).unwrap(),
-            "fn main() {}\n"
-        );
-        assert!(!dir.path().join("new.txt").exists());
+        assert!(!child.root().join("new.txt").exists());
+        assert_eq!(fs::read(dir.path().join("keep.txt")).unwrap(), b"v2");
     }
 
     #[test]
-    fn excluded_dirs_are_preserved_across_snapshot_and_restore() {
+    fn excluded_dirs_are_omitted_from_forks() {
         let dir = tempfile::tempdir().unwrap();
         fs::create_dir_all(dir.path().join(".git")).unwrap();
         fs::write(dir.path().join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
@@ -485,11 +370,9 @@ mod tests {
         assert_eq!(diff.modified, vec![PathBuf::from("lib.rs")]);
         assert!(diff.added.is_empty());
 
-        ws.restore(&snap).unwrap();
-        assert_eq!(
-            fs::read_to_string(dir.path().join("lib.rs")).unwrap(),
-            "pub fn a() {}"
-        );
+        let child = ws.fork(&snap).unwrap();
+        assert!(!child.root().join(".git").exists());
+        assert!(!child.root().join("target").exists());
         assert!(dir.path().join(".git/HEAD").exists());
         assert!(dir.path().join("target/extra.bin").exists());
     }
@@ -497,6 +380,7 @@ mod tests {
     #[test]
     fn max_snapshot_bytes_enforced_and_cleans_up_partial_snapshot() {
         let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("a.txt"), "first").unwrap();
         fs::write(dir.path().join("big.bin"), vec![b'x'; 1024]).unwrap();
 
         let ws = LocalWorkspaceState::with_config(
@@ -509,7 +393,7 @@ mod tests {
         .unwrap();
         let err = ws.snapshot().unwrap_err();
         assert!(err.to_string().contains("max_snapshot_bytes"));
-        assert_eq!(fs::read_dir(&ws.store_dir).unwrap().count(), 0);
+        assert_eq!(fs::read_dir(ws.store_dir.path()).unwrap().count(), 0);
     }
 
     #[test]
@@ -546,7 +430,7 @@ mod tests {
         let ws = LocalWorkspaceState::new(dir.path()).unwrap();
         let snap = ws.snapshot().unwrap();
         ws.drop_snapshot(&snap).unwrap();
-        assert!(ws.restore(&snap).is_err());
+        assert!(ws.fork(&snap).is_err());
         assert!(ws.diff(&snap).is_err());
     }
 
@@ -564,12 +448,12 @@ mod tests {
         symlink(&secret, dir.path().join("escape.txt")).unwrap();
 
         let ws = LocalWorkspaceState::new(dir.path()).unwrap();
-        let snap = ws.snapshot().unwrap();
+        assert!(ws.snapshot().is_err());
         fs::write(dir.path().join("ok.txt"), "v2").unwrap();
-        ws.restore(&snap).unwrap();
+        assert!(private_dir(ws.root(), "test", ws.root()).is_err());
 
         assert_eq!(fs::read_to_string(&secret).unwrap(), "untouched");
-        assert_eq!(fs::read_to_string(dir.path().join("ok.txt")).unwrap(), "v1");
+        assert_eq!(fs::read_to_string(dir.path().join("ok.txt")).unwrap(), "v2");
     }
 
     #[test]
@@ -588,5 +472,65 @@ mod tests {
             serde_json::from_str::<WorkspaceDiff>(&json_diff).unwrap(),
             diff
         );
+    }
+}
+
+#[cfg(test)]
+mod ownership_tests {
+    use super::*;
+
+    #[test]
+    fn reject_foreign_live_id_even_at_same_sequence() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = LocalWorkspaceState::new(dir.path()).unwrap();
+        let b = LocalWorkspaceState::new(dir.path()).unwrap();
+        let x = a.snapshot().unwrap();
+        let y = b.snapshot().unwrap();
+        assert!(b.diff(&x).is_err());
+        assert!(b.fork(&x).is_err());
+        assert!(b.drop_snapshot(&x).is_err());
+        assert!(b.diff(&y).unwrap().is_empty());
+    }
+    #[cfg(unix)]
+    #[test]
+    fn fork_is_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let ws = LocalWorkspaceState::new(dir.path()).unwrap();
+        let child = ws.fork(&ws.snapshot().unwrap()).unwrap();
+        assert_eq!(
+            fs::metadata(child.root()).unwrap().permissions().mode() & 0o077,
+            0
+        );
+    }
+
+    #[test]
+    fn removal_invalidates_id_but_preserves_active_reader() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("data"), "original").unwrap();
+        let ws = LocalWorkspaceState::new(dir.path()).unwrap();
+        let id = ws.snapshot().unwrap();
+        let lease = ws.snapshot_dir(&id).unwrap();
+        let path = lease.path().to_owned();
+        ws.drop_snapshot(&id).unwrap();
+        assert!(ws.fork(&id).is_err());
+        assert_eq!(fs::read(path.join("data")).unwrap(), b"original");
+        drop(lease);
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn fork_excludes_git_pointer_and_breaks_hard_links() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join(".git"), "gitdir: ../metadata").unwrap();
+        fs::write(dir.path().join("data"), "original").unwrap();
+        fs::hard_link(dir.path().join("data"), dir.path().join("alias")).unwrap();
+        let ws = LocalWorkspaceState::new(dir.path()).unwrap();
+        let id = ws.snapshot().unwrap();
+        let child = ws.fork(&id).unwrap();
+        assert!(!child.root().join(".git").exists());
+        fs::write(child.root().join("alias"), "changed").unwrap();
+        assert_eq!(fs::read(child.root().join("data")).unwrap(), b"original");
+        assert!(ws.diff(&id).unwrap().is_empty());
     }
 }
