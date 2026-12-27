@@ -1034,6 +1034,8 @@ struct State {
     recovered_images: bool,
     context_retries: u8,
     recovered_tokens: bool,
+    /// Only valid for the terminal MaxTokens event of this request.
+    truncated_route: Option<(u32, Option<u32>)>,
     /// Consecutive empty replies without an intervening tool call or visible answer.
     consecutive_empty_retries: u8,
     /// Total empty replies recovered within this turn (hard ceiling).
@@ -1541,6 +1543,21 @@ impl RepeatTracker {
 #[async_trait]
 impl octos_kernel::Hook for Policy<'_> {
     fn event(&self, event: TurnEvent) {
+        if let TurnEvent::Telemetry { data } = &event
+            && data.get("phase").and_then(Value::as_str) == Some("route_truncation")
+        {
+            let positive = |key: &str| {
+                data.get(key)
+                    .and_then(Value::as_u64)
+                    .and_then(|n| u32::try_from(n).ok())
+                    .filter(|&n| n > 0)
+            };
+            self.state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .truncated_route =
+                positive("max_output_tokens").map(|sent| (sent, positive("next_route_limit")));
+        }
         if let TurnEvent::ModelResponse { usage, .. } = &event {
             let actual = usage.input_tokens.saturating_add(usage.cache_read_tokens) as usize;
             if actual > 0 {
@@ -1609,6 +1626,7 @@ impl octos_kernel::Hook for Policy<'_> {
         let est_history = context::estimate(history);
         let (budget, task, over, est_budget) = {
             let state = &mut *self.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.truncated_route = None;
             state.deadline_nudged_this_request = false;
             let divisor = if state.recovered_tokens { 2 } else { 4 };
             let reserve_cap = (self.config.context_window / divisor).max(OUTPUT_RESERVE_FLOOR);
@@ -1826,15 +1844,19 @@ impl octos_kernel::Hook for Policy<'_> {
             }
             return Recover::No;
         }
-        let said = |how, model: &Options| {
+        let (sent, next_limit) = state
+            .truncated_route
+            .take()
+            .unwrap_or((state.model.max_output_tokens, None));
+        let said = |how, model: &Options, max_output_tokens| {
             self.host.event(TurnEvent::Truncated {
                 how,
-                max_output_tokens: model.max_output_tokens,
+                max_output_tokens,
                 reasoning_off: model.effort == Some(Effort::Off),
             });
         };
         if state.recovered_tokens {
-            said("stop", &state.model);
+            said("stop", &state.model, sent);
             let message = "model output ran out of tokens after the recovery attempt";
             return Recover::Fail(("output_truncated", message.into()));
         }
@@ -1859,9 +1881,12 @@ impl octos_kernel::Hook for Policy<'_> {
             .saturating_mul(2)
             .min(cap.min(recovery_limit))
             .max(model.max_output_tokens);
+        // The provider reselects the route after compaction. Use the prediction
+        // to skip ineffective retries, never to constrain a recovered primary.
+        let projected = larger.min(next_limit.unwrap_or(u32::MAX));
         let can_disable_effort = model.effort.is_some_and(|e| e != Effort::Off);
-        if !can_disable_effort && larger == model.max_output_tokens {
-            said("stop", model);
+        if !can_disable_effort && projected <= sent {
+            said("stop", model, sent);
             let message = "model output ran out of tokens before completing";
             return Recover::Fail(("output_truncated", message.into()));
         }
@@ -1869,7 +1894,7 @@ impl octos_kernel::Hook for Policy<'_> {
             model.effort = Some(Effort::Off);
         }
         model.max_output_tokens = larger;
-        said("retry", model);
+        said("retry", model, projected);
         state.recovered_tokens = true;
         Recover::Retry
     }
@@ -5319,6 +5344,81 @@ mod tests {
         let err = agent.turn(&mut session, "hi", &hook, &cancel).await;
         assert!(err.is_err());
         assert!(captured.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn expired_cooldown_does_not_carry_backup_limit_to_primary() {
+        use octos_llm::{FallbackProvider, NamedProvider};
+        struct Route {
+            backup: bool,
+            seen: Mutex<Vec<u32>>,
+        }
+        impl LlmProvider for Route {
+            fn stream(
+                &self,
+                req: Request,
+            ) -> futures::stream::BoxStream<'static, Result<Event, octos_llm::Error>> {
+                let mut seen = self.seen.lock().unwrap();
+                seen.push(req.options.max_output_tokens);
+                let first = seen.len() == 1;
+                let backup = self.backup;
+                Box::pin(futures::stream::once(async move {
+                    if backup {
+                        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                        Ok(Event::Done {
+                            reason: StopReason::MaxTokens,
+                            blocks: vec![],
+                        })
+                    } else if first {
+                        Err(octos_llm::Error::Http {
+                            status: 503,
+                            message: "unavailable".into(),
+                        })
+                    } else {
+                        Ok(Event::Done {
+                            reason: StopReason::EndTurn,
+                            blocks: vec![Block::Text { text: "ok".into() }],
+                        })
+                    }
+                }))
+            }
+        }
+        for effort in [None, Some(Effort::Low)] {
+            let primary = Arc::new(Route {
+                backup: false,
+                seen: Mutex::default(),
+            });
+            let backup = Arc::new(Route {
+                backup: true,
+                seen: Mutex::default(),
+            });
+            let provider = FallbackProvider::new(
+                NamedProvider::new("primary", primary.clone()),
+                vec![
+                    NamedProvider::new("backup", backup.clone())
+                        .with_max_output_tokens(Some(65_536)),
+                ],
+            )
+            .with_cooldown(std::time::Duration::from_millis(1));
+            let config = AgentConfig {
+                context_window: 1_048_576,
+                max_output_tokens_cap: Some(384_000),
+                model: Options {
+                    max_output_tokens: 262_144,
+                    effort,
+                    ..Options::default()
+                },
+                ..AgentConfig::default()
+            };
+            let dir = tempfile::tempdir().unwrap();
+            let mut session = Session::new(dir.path()).unwrap();
+            Agent::new(Arc::new(provider), config)
+                .turn(&mut session, "test", &(), &CancellationToken::new())
+                .await
+                .unwrap();
+            assert_eq!(*primary.seen.lock().unwrap(), [262_144, 384_000]);
+            assert_eq!(*backup.seen.lock().unwrap(), [65_536]);
+        }
     }
 
     #[tokio::test]

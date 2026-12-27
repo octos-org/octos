@@ -409,6 +409,7 @@ impl FallbackProvider {
             if let Some(ref logical_id) = logical_context {
                 route_req.context_id = self.route_context_id(logical_id, idx).await;
             }
+            let sent = route_req.options.max_output_tokens;
             let mut stream = entry.provider.stream(route_req);
             let mut emitted_any = false;
             let mut failed: Option<Error> = None;
@@ -416,6 +417,30 @@ impl FallbackProvider {
             while let Some(item) = stream.next().await {
                 match item {
                     Ok(ev) => {
+                        if matches!(
+                            &ev,
+                            Event::Done {
+                                reason: crate::StopReason::MaxTokens,
+                                ..
+                            }
+                        ) && entry.max_output_tokens.is_some()
+                        {
+                            // A long generation can outlast the primary's cooldown.
+                            // Keep the observed budget separate from the next route's limit.
+                            self.clear_cooldown(idx);
+                            let next_limit = self
+                                .candidate_order()
+                                .first()
+                                .and_then(|&next| self.providers[next].max_output_tokens);
+                            let data = serde_json::json!({
+                                "phase": "route_truncation",
+                                "max_output_tokens": sent,
+                                "next_route_limit": next_limit,
+                            });
+                            if tx.send(Ok(Event::Telemetry(data))).await.is_err() {
+                                return;
+                            }
+                        }
                         emitted_any = true;
                         if tx.send(Ok(ev)).await.is_err() {
                             return;
@@ -798,6 +823,38 @@ mod tests {
             options: Options::default(),
             context_id: None,
         }
+    }
+
+    #[tokio::test]
+    async fn truncation_predicts_the_responding_backup_when_both_routes_were_cooling() {
+        let primary = StaticStreamProvider {
+            items: vec![Err(Error::Http {
+                status: 503,
+                message: "unavailable".into(),
+            })],
+        };
+        let backup = StaticStreamProvider {
+            items: vec![Ok(Event::Done {
+                reason: StopReason::MaxTokens,
+                blocks: vec![],
+            })],
+        };
+        let fp = FallbackProvider::new(
+            NamedProvider::new("primary", Arc::new(primary)),
+            vec![
+                NamedProvider::new("backup", Arc::new(backup)).with_max_output_tokens(Some(65_536)),
+            ],
+        );
+        fp.mark_cooldown(0);
+        fp.mark_cooldown(1);
+        let events: Vec<_> = fp.stream(dummy_request()).collect().await;
+        assert!(
+            events
+                .iter()
+                .any(|ev| matches!(ev,Ok(Event::Telemetry(data))
+            if data["phase"]=="route_truncation" && data["next_route_limit"]==65_536))
+        );
+        assert_eq!(fp.candidate_order()[0], 1);
     }
 
     #[tokio::test]
