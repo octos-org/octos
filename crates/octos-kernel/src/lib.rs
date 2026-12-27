@@ -83,6 +83,10 @@ pub trait Hook: Send + Sync {
         None
     }
 
+    /// Called right before `provider.stream(request)` after request assembly,
+    /// nudge resolution, cancellation checks, and call-budget acquisition.
+    fn before_stream(&self, _iteration: usize, _options: &Options) {}
+
     fn on_error(&self, _error: &Error, _history: &mut Vec<Message>) -> Recover {
         Recover::No
     }
@@ -358,6 +362,9 @@ impl Agent<'_> {
                 context_id: self.context.clone(),
             };
             iteration += 1;
+            for hook in &self.hooks {
+                hook.before_stream(iteration, &request.options);
+            }
             let asked = std::time::Instant::now();
             let mut pieces: Option<(u64, u64)> = None;
             let piece = |pieces: &mut Option<(u64, u64)>| {

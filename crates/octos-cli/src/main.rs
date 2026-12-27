@@ -534,6 +534,26 @@ impl Hook for ConsoleHook {
                             "LLM stream progress attempt={attempt} elapsed_ms={elapsed_ms} semantic_frames={semantic_frames} idle_frames={idle_frames} sse_bytes={sse_bytes}"
                         );
                     }
+                    Some("request_budget") => {
+                        let iteration = data["iteration"].as_u64().unwrap_or(0);
+                        let request_max_output_tokens =
+                            data["request_max_output_tokens"].as_u64().unwrap_or(0);
+                        let base_max_output_tokens =
+                            data["base_max_output_tokens"].as_u64().unwrap_or(0);
+                        let wrap_up_active = data["wrap_up_active"].as_bool().unwrap_or(false);
+                        let wrap_up_injected = data["wrap_up_injected"].as_bool().unwrap_or(false);
+                        let recovered_tokens = data["recovered_tokens"].as_bool().unwrap_or(false);
+                        let remaining_secs = data["remaining_secs"]
+                            .as_u64()
+                            .map_or_else(|| "-".to_owned(), |s| s.to_string());
+                        let deadline_secs = data["deadline_secs"]
+                            .as_u64()
+                            .map_or_else(|| "-".to_owned(), |s| s.to_string());
+                        let reasoning_off = data["reasoning_off"].as_bool().unwrap_or(false);
+                        eprintln!(
+                            "LLM request budget iteration={iteration} request_max_output_tokens={request_max_output_tokens} base_max_output_tokens={base_max_output_tokens} wrap_up_active={wrap_up_active} wrap_up_injected={wrap_up_injected} recovered_tokens={recovered_tokens} remaining_secs={remaining_secs} deadline_secs={deadline_secs} reasoning_off={reasoning_off}"
+                        );
+                    }
                     _ => {}
                 }
             }
