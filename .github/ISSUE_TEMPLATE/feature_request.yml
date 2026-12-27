@@ -8,9 +8,9 @@ body:
       value: |
         Please search existing issues first — this saves everyone time.
 
-        Large or wire-visible changes go through the process in
-        [docs/CI_POLICY.md](../../docs/CI_POLICY.md); UI Protocol changes
-        need a UPCR record (see `docs/OCTOS_UI_PROTOCOL_CHANGE_REQUEST_TEMPLATE.md`).
+        See [docs/CI_POLICY.md](../../docs/CI_POLICY.md) and
+        [docs/ARCHITECTURE.md](../../docs/ARCHITECTURE.md) before proposing
+        cross-layer or wire-visible changes.
   - type: textarea
     id: problem
     attributes:

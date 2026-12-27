@@ -250,24 +250,7 @@ impl HybridIndex {
 
         lowercase_into(text, lower_buf);
         token_spans.clear();
-        let bytes = lower_buf.as_bytes();
-        let mut start: Option<usize> = None;
-        for (i, ch) in lower_buf.char_indices() {
-            if ch.is_alphanumeric() {
-                if start.is_none() {
-                    start = Some(i);
-                }
-            } else if let Some(s) = start.take() {
-                if i - s >= 2 {
-                    token_spans.push((s, i));
-                }
-            }
-        }
-        if let Some(s) = start
-            && bytes.len() - s >= 2
-        {
-            token_spans.push((s, bytes.len()));
-        }
+        for_each_bm25_token(lower_buf, |s, e| token_spans.push((s, e)));
         let len = token_spans.len();
         self.doc_lengths.push(len);
         self.total_len += len;
@@ -743,15 +726,13 @@ impl HybridIndex {
         lowercase_into(query, &mut lower_buf);
         let mut postings_list: Vec<&[(usize, u32)]> = Vec::new();
         let mut matched_postings = 0usize;
-        for token in lower_buf
-            .split(|c: char| !c.is_alphanumeric())
-            .filter(|s| s.len() >= 2)
-        {
+        for_each_bm25_token(&lower_buf, |s, e| {
+            let token = &lower_buf[s..e];
             if let Some(postings) = self.inverted.get(token) {
                 matched_postings += postings.len();
                 postings_list.push(postings.as_slice());
             }
-        }
+        });
         if matched_postings == 0 {
             return Vec::new();
         }
@@ -839,9 +820,116 @@ fn lowercase_into(text: &str, buf: &mut String) {
     }
 }
 
+#[inline]
+fn is_cjk_char(c: char) -> bool {
+    matches!(
+        c as u32,
+        0x3040..=0x30FF // Hiragana & Katakana
+            | 0x3400..=0x4DBF // CJK Unified Ideographs Extension A
+            | 0x4E00..=0x9FFF // CJK Unified Ideographs
+            | 0xAC00..=0xD7AF // Hangul Syllables
+            | 0xF900..=0xFAFF // CJK Compatibility Ideographs
+    )
+}
+
+/// Tokenize already-lowercased text into `(start_byte, end_byte)` spans for BM25:
+/// - Non-CJK alphanumeric runs emit whole words of at least 2 bytes.
+/// - CJK runs emit overlapping 2-char bigrams (or the single char for a 1-char run)
+///   so unsegmented Chinese/Japanese/Korean phrases match natural sub-queries.
+fn for_each_bm25_token(lower: &str, mut emit: impl FnMut(usize, usize)) {
+    let mut word_start: Option<usize> = None;
+    let mut cjk_starts: Vec<usize> = Vec::new();
+    let flush_word = |start: &mut Option<usize>, end: usize, emit: &mut dyn FnMut(usize, usize)| {
+        if let Some(s) = start.take()
+            && end - s >= 2
+        {
+            emit(s, end);
+        }
+    };
+    let flush_cjk = |starts: &mut Vec<usize>, end: usize, emit: &mut dyn FnMut(usize, usize)| {
+        match starts.len() {
+            0 => {}
+            1 => emit(starts[0], end),
+            n => {
+                for i in 0..(n - 1) {
+                    let b_end = if i + 2 < n { starts[i + 2] } else { end };
+                    emit(starts[i], b_end);
+                }
+            }
+        }
+        starts.clear();
+    };
+    for (i, ch) in lower.char_indices() {
+        if !ch.is_alphanumeric() {
+            flush_word(&mut word_start, i, &mut emit);
+            flush_cjk(&mut cjk_starts, i, &mut emit);
+        } else if is_cjk_char(ch) {
+            flush_word(&mut word_start, i, &mut emit);
+            cjk_starts.push(i);
+        } else {
+            flush_cjk(&mut cjk_starts, i, &mut emit);
+            if word_start.is_none() {
+                word_start = Some(i);
+            }
+        }
+    }
+    let end = lower.len();
+    flush_word(&mut word_start, end, &mut emit);
+    flush_cjk(&mut cjk_starts, end, &mut emit);
+}
+
 /// L2-normalize a vector (required for cosine distance).
 /// Returns `None` for zero/near-zero vectors that cannot be meaningfully normalized.
 fn l2_normalize(v: &[f32]) -> Option<Vec<f32>> {
     let norm: f32 = v.iter().map(|x| x * x).sum::<f32>().sqrt();
     (norm >= f32::EPSILON).then(|| v.iter().map(|x| x / norm).collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bm25_matches_cjk_subqueries_and_mixed_ascii() {
+        let mut idx = HybridIndex::new(0);
+        idx.insert(
+            "ep:oasp",
+            "2026-12-12 OASP 长尾超时排查\n根因是 Nginx proxy_read_timeout 60s",
+            None,
+        );
+        idx.insert(
+            "bank:dr-lin",
+            "Dr. Lin (林博士)\n华为昇腾集群排错专用端口 18443",
+            None,
+        );
+        idx.insert(
+            "bank:xinglan",
+            "星澜出版 (Xinglan Press)\n强制印刷标准 PDF/X-4 出血 3.5mm",
+            None,
+        );
+
+        let hits_timeout = idx.search_scored("长尾超时", None, 5);
+        assert_eq!(
+            hits_timeout.first().map(|(id, _)| id.as_str()),
+            Some("ep:oasp")
+        );
+
+        let hits_lin = idx.search_scored("林博士 昇腾", None, 5);
+        assert_eq!(
+            hits_lin.first().map(|(id, _)| id.as_str()),
+            Some("bank:dr-lin")
+        );
+
+        let hits_xinglan = idx.search_scored("星澜出版", None, 5);
+        assert_eq!(
+            hits_xinglan.first().map(|(id, _)| id.as_str()),
+            Some("bank:xinglan")
+        );
+
+        let hits_port = idx.search_scored("18443", None, 5);
+        assert_eq!(
+            hits_port.first().map(|(id, _)| id.as_str()),
+            Some("bank:dr-lin")
+        );
+    }
 }

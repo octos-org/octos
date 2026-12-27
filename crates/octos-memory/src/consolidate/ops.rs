@@ -255,7 +255,7 @@ fn sanitize_text(kind: &str, text: &str) -> Result<String, String> {
     // consolidation model SYNTHESIZES entry text — a hostile note that
     // slipped a rephrase past ingress must still not reach MEMORY.md.
     // Every entry-text path (add/update) funnels through here.
-    if let Some(threat) = crate::guard::first_threat(text) {
+    if let Some(threat) = crate::screen::first_threat(text) {
         return Err(format!(
             "{kind} text rejected by the memory content guard ({threat}); \
              drop this content or restate it as a plain fact"

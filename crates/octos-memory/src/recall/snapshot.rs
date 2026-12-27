@@ -12,7 +12,7 @@ use crate::record::RecordKind;
 use super::{GRAPH_BASENAME, Meta, RecallState, RecallStore, SNAPSHOT_FILE};
 
 const SNAPSHOT_MAGIC: [u8; 8] = *b"OCTRCL01";
-const SNAPSHOT_VERSION: u32 = 1;
+const SNAPSHOT_VERSION: u32 = 2;
 /// Hard ceiling on the serialized snapshot header (normal header is <100 B).
 const MAX_SNAPSHOT_HEADER_BYTES: u64 = 64 * 1024;
 /// Hard ceiling on the persisted snapshot file size (15k × 2 KB records ≈ 12–15 MiB).

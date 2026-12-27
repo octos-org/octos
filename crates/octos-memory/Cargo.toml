@@ -4,35 +4,27 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "Episodic memory layer for octos, extends codex-state"
+publish = false
+description = "Core three-tier personal memory engine (Knowledge bank, Recall hybrid index, Episodic store, and consolidation) for Octos"
 
 [dependencies]
-regex = { workspace = true }
-octos-core = { workspace = true }
-octos-llm = { workspace = true }
-# codex-state = { workspace = true }  # Enable when codex builds
-redb = { workspace = true }
-rusqlite = { workspace = true }
-tokio = { workspace = true }
-serde = { workspace = true }
-serde_json = { workspace = true }
-chrono = { workspace = true }
-uuid = { workspace = true }
-eyre = { workspace = true }
-tracing = { workspace = true }
-sha2 = { workspace = true }
-fs2 = { workspace = true }
-hnsw_rs = { workspace = true }
-bincode = { workspace = true }
-tempfile = { workspace = true }
+bincode.workspace = true
+chrono.workspace = true
+eyre.workspace = true
+fs2.workspace = true
+futures.workspace = true
+hnsw_rs.workspace = true
+octos-llm.workspace = true
+redb.workspace = true
+regex.workspace = true
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tempfile.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+uuid.workspace = true
 
 [lints]
 workspace = true
-
-[dev-dependencies]
-tokio-test = { workspace = true }
-criterion = { workspace = true }
-
-[[bench]]
-name = "recall_open"
-harness = false

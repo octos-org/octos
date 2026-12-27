@@ -121,7 +121,7 @@ fn bounded_backup_name(file_name: &str, suffix: &str) -> String {
     if natural.len() <= MAX_FILENAME_BYTES {
         natural
     } else {
-        format!("{}{suffix}", octos_core::safe_filename(file_name))
+        format!("{}{suffix}", crate::util::safe_filename(file_name))
     }
 }
 
@@ -364,7 +364,7 @@ impl MemoryStore {
     /// memory-refresh consolidator (design PR-4); currently has no runtime
     /// callers but retained as public API for that integration.
     pub async fn write_long_term(&self, content: &str) -> Result<()> {
-        if let Some(threat) = crate::guard::first_threat(content) {
+        if let Some(threat) = crate::screen::first_threat(content) {
             eyre::bail!("MEMORY.md content rejected by the content guard ({threat})");
         }
         let path = self.memory_md_path();
@@ -390,7 +390,7 @@ impl MemoryStore {
     /// has no direct callers but retained as public API for planned tool integration.
     pub async fn append_today(&self, content: &str) -> Result<()> {
         use tokio::io::AsyncWriteExt;
-        if let Some(threat) = crate::guard::first_threat(content) {
+        if let Some(threat) = crate::screen::first_threat(content) {
             eyre::bail!("daily note rejected by the content guard ({threat})");
         }
         let path = self.today_note_path();
@@ -695,7 +695,7 @@ impl MemoryStore {
     /// recoverable (`save_memory`'s "merge, don't discard" is prompt-level
     /// guidance only — this is the mechanical safety net).
     pub async fn write_entity(&self, name: &str, content: &str) -> Result<()> {
-        if let Some(threat) = crate::guard::first_threat(content) {
+        if let Some(threat) = crate::screen::first_threat(content) {
             eyre::bail!("memory entity rejected by the content guard ({threat})");
         }
         if name.trim_matches(['-', '_', ' ']).is_empty() {
@@ -706,7 +706,7 @@ impl MemoryStore {
         }
         let rendered_name = name.replace(['/', '\\', '\0', '~', '.'], "_");
         let row = bank_summary_row(&rendered_name, &extract_abstract(content));
-        if let Some(threat) = crate::guard::first_threat(&row) {
+        if let Some(threat) = crate::screen::first_threat(&row) {
             eyre::bail!(
                 "memory entity rejected by the content guard ({threat}): the \
                  name+abstract summary row reads as an instruction"
@@ -760,7 +760,7 @@ impl MemoryStore {
         let mut joined = String::new();
         for (name, abstract_line) in &entities {
             let row = bank_summary_row(name, abstract_line);
-            if let Some(threat) = crate::guard::first_threat(&row) {
+            if let Some(threat) = crate::screen::first_threat(&row) {
                 tracing::warn!(
                     threat,
                     entity = %name,
@@ -773,7 +773,7 @@ impl MemoryStore {
                 joined.push_str(prev);
             }
             joined.push_str(&row);
-            if let Some(threat) = crate::guard::first_threat(&joined) {
+            if let Some(threat) = crate::screen::first_threat(&joined) {
                 tracing::warn!(
                     threat,
                     entity = %name,
@@ -824,7 +824,7 @@ impl MemoryStore {
         let path = dir.join(format!(
             "{}-{}.md",
             uuid::Uuid::now_v7().simple(),
-            octos_core::safe_filename(slug_source.trim())
+            crate::util::safe_filename(slug_source.trim())
         ));
         write_create_new(&path, note.render().as_bytes(), "staging note").await?;
         Ok(path)
@@ -914,7 +914,7 @@ pub struct StagingNote {
 impl StagingNote {
     pub(crate) fn checked(&self) -> Result<std::borrow::Cow<'_, Self>> {
         let mut forced = None;
-        if let Some(threat) = crate::guard::first_threat(&self.content) {
+        if let Some(threat) = crate::screen::first_threat(&self.content) {
             if self.kind == NoteKind::Forget && self.origin == NoteOrigin::Host {
                 if !self.sensitive {
                     let mut hardened = self.clone();
@@ -1003,7 +1003,7 @@ impl MemoryStore {
     ) -> Result<Option<PathBuf>> {
         let items: Vec<&ExtractionItem> = items
             .iter()
-            .filter(|item| match crate::guard::first_threat(&item.content) {
+            .filter(|item| match crate::screen::first_threat(&item.content) {
                 Some(threat) => {
                     tracing::warn!(
                         threat,
