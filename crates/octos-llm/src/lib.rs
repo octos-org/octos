@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{ops::AddAssign, sync::Arc, time::Duration};
 
-pub use catalog::{ModelLimits, model_limits};
+pub use catalog::{ModelLimits, catalog_model_id, model_limits};
 pub use embedding::{EmbedQueueFull, EmbeddingPriority, EmbeddingProvider, OpenAIEmbedder};
 pub use fallback::{FallbackEvent, FallbackProvider, NamedProvider};
 pub use http::{HttpProvider, build_http_client};
@@ -361,6 +361,11 @@ impl Error {
 
 pub trait LlmProvider: Send + Sync {
     fn stream(&self, request: Request) -> BoxStream<'static, Result<Event, Error>>;
+
+    /// Initial budget for an unset request on this route, before any failover ceiling.
+    fn default_max_output_tokens(&self) -> Option<u32> {
+        None
+    }
 
     /// Control over contexts the provider keeps on its side between
     /// requests. A provider that keeps none has none.
