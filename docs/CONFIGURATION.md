@@ -54,6 +54,8 @@ This example disables image attachments and limits each turn to 24 model calls. 
 
 `--context-window`, `--max-model-calls`, `--max-output-tokens`, `--temperature` and `--effort` override the corresponding file values. The context window is a top-level `context_window` field. Other gateway options include `llm_top_p`, `llm_top_k` and `system_prompt`. Providers differ in which sampling controls they accept. For OASP, `OASP_TEMPERATURE` overrides the request temperature.
 
+`max_output_tokens` is resolved in the order `--max-output-tokens`, `OCTOS_MAX_OUTPUT_TOKENS`, `config.json` `gateway.max_output_tokens`, then the catalog default. The server resolves `OCTOS_MAX_OUTPUT_TOKENS` over the catalog default. `OCTOS_WRAP_UP_MAX_OUTPUT_TOKENS` optionally caps the limit while the `OCTOS_DEADLINE_SECS` wrap-up window is active; by default the configured limit is kept.
+
 For catalogued models, the default output limit scales with the effective context window. For example, a 65,536-token window gives a default of at most 16,384 output tokens. A 262,144-token window allows up to 65,536, subject to the model limit. See [DeepSeek V4 recovery](GAAC.md#reasoning-effort-on-deepseek-v4) for an example with an explicit output budget.
 
 ## Interactive and scripted use
