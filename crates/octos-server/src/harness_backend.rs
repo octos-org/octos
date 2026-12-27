@@ -3179,13 +3179,13 @@ mod tests {
     fn turn_limits_respect_catalog_and_server_env_overrides() {
         let defaults = AgentConfig::default();
 
-        // Cataloged models pick up their catalog limits (clamped at 16K output).
+        // Cataloged models pick up their catalog limits (bounded by window/4).
         let (ctx, out) = resolve_turn_limits(Some("dashscope/qwen-long-latest"), None, None);
         assert_eq!(ctx, 10_000_000);
         assert_eq!(out, 8_192);
         let (ctx, out) = resolve_turn_limits(Some("anthropic/claude-opus-4-6"), None, None);
         assert_eq!(ctx, 1_000_000);
-        assert_eq!(out, 32_768);
+        assert_eq!(out, 128_000);
         assert_eq!(
             resolve_turn_limits(Some("anthropic/claude-opus-4-6"), Some("65536"), None),
             (65_536, 16_384)
