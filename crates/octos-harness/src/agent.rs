@@ -79,6 +79,9 @@ fn compose_system_prompt(
 pub struct AgentConfig {
     pub system_prompt: String,
     pub context_window: usize,
+    /// Optional cap on `max_output_tokens` while the deadline wrap-up window is
+    /// active (`OCTOS_WRAP_UP_MAX_OUTPUT_TOKENS`). `None` keeps the model limit.
+    pub wrap_up_max_output_tokens: Option<u32>,
     pub model: Options,
     pub max_model_calls: usize,
     pub max_images: usize,
@@ -123,6 +126,10 @@ impl Default for AgentConfig {
         Self {
             system_prompt: DEFAULT_PROMPT.into(),
             context_window: 65_536,
+            wrap_up_max_output_tokens: std::env::var("OCTOS_WRAP_UP_MAX_OUTPUT_TOKENS")
+                .ok()
+                .and_then(|v| v.trim().parse::<u32>().ok())
+                .filter(|&n| n > 0),
             model: Options {
                 max_output_tokens: 16_384,
                 ..Options::default()
@@ -1716,11 +1723,12 @@ impl octos_kernel::Hook for Policy<'_> {
             let left = std::time::Duration::from_secs(secs).saturating_sub(elapsed);
             (left <= deadline_warning_window(secs)).then_some(left)
         });
-        if state.wrap_up_remaining.is_some() {
+        if state.wrap_up_remaining.is_some()
+            && let Some(limit) = self.config.wrap_up_max_output_tokens
+        {
             // Latch both active and base limits so post-recovery restores never bounce back up.
-            state.base_model.max_output_tokens =
-                state.base_model.max_output_tokens.min(WRAP_UP_LIMIT);
-            state.model.max_output_tokens = state.model.max_output_tokens.min(WRAP_UP_LIMIT);
+            state.base_model.max_output_tokens = state.base_model.max_output_tokens.min(limit);
+            state.model.max_output_tokens = state.model.max_output_tokens.min(limit);
         }
         options.clone_from(&state.model);
         options.semantic_boundaries =
@@ -1821,7 +1829,7 @@ impl octos_kernel::Hook for Policy<'_> {
             return Recover::Fail(("output_truncated", message.into()));
         }
         let recovery_limit = if state.wrap_up_remaining.is_some() {
-            WRAP_UP_LIMIT
+            self.config.wrap_up_max_output_tokens.unwrap_or(u32::MAX)
         } else {
             u32::MAX
         };
@@ -1979,8 +1987,6 @@ fn canonical(value: &Value) -> Value {
 
 const MIN_HISTORY_BUDGET: usize = 768;
 const OUTPUT_RESERVE_FLOOR: usize = 16_384;
-
-const WRAP_UP_LIMIT: u32 = 8192;
 
 fn deadline_warning_window(deadline_secs: u64) -> std::time::Duration {
     let window_secs = (deadline_secs / 4).clamp(60, 240).min(deadline_secs);
@@ -4515,30 +4521,62 @@ mod tests {
                 })]))
             }
         }
-        for (deadline_secs, effort, limit, expected) in [
-            (Some(10), Effort::Off, 16384, vec![(8192, true)]),
+        for (deadline_secs, effort, limit, wrap_up_cap, expected) in [
+            (
+                Some(10),
+                Effort::Off,
+                16384,
+                None,
+                vec![(16384, true), (32768, false)],
+            ),
             (
                 Some(10),
                 Effort::High,
                 16384,
+                None,
+                vec![(16384, true), (32768, false)],
+            ),
+            (
+                Some(10),
+                Effort::Off,
+                2048,
+                None,
+                vec![(2048, true), (4096, false)],
+            ),
+            (Some(10), Effort::Off, 16384, Some(8192), vec![(8192, true)]),
+            (
+                Some(10),
+                Effort::High,
+                16384,
+                Some(8192),
                 vec![(8192, true), (8192, false)],
             ),
             (
                 Some(10),
                 Effort::Off,
                 2048,
+                Some(8192),
                 vec![(2048, true), (4096, false)],
             ),
             (
                 None,
                 Effort::Off,
                 16384,
+                None,
+                vec![(16384, false), (32768, false)],
+            ),
+            (
+                None,
+                Effort::Off,
+                16384,
+                Some(8192),
                 vec![(16384, false), (32768, false)],
             ),
             (
                 Some(900),
                 Effort::Off,
                 16384,
+                None,
                 vec![(16384, false), (32768, false)],
             ),
         ] {
@@ -4547,6 +4585,7 @@ mod tests {
             let provider = Arc::new(Probe::default());
             let config = AgentConfig {
                 deadline_secs,
+                wrap_up_max_output_tokens: wrap_up_cap,
                 context_window: 131072,
                 model: Options {
                     max_output_tokens: limit,
@@ -5226,6 +5265,7 @@ mod tests {
             sandbox: false,
             require_approval: false,
             deadline_secs: Some(61),
+            wrap_up_max_output_tokens: Some(8_192),
             ..AgentConfig::default()
         };
         config.model.max_output_tokens = 16_384;
@@ -5258,9 +5298,7 @@ mod tests {
         // Iteration 2: warning window active, but `pending_nudge` preempted `request_nudge`.
         assert_eq!(events[1]["wrap_up_active"], serde_json::json!(true));
         assert_eq!(events[1]["wrap_up_injected"], serde_json::json!(false));
-        assert!(
-            events[1]["request_max_output_tokens"].as_u64().unwrap() <= u64::from(WRAP_UP_LIMIT)
-        );
+        assert!(events[1]["request_max_output_tokens"].as_u64().unwrap() <= 8_192);
         // Iteration 3: `request_nudge` actually injected.
         assert_eq!(events[2]["wrap_up_active"], serde_json::json!(true));
         assert_eq!(events[2]["wrap_up_injected"], serde_json::json!(true));

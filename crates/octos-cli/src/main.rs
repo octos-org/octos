@@ -1084,6 +1084,12 @@ async fn run_chat(data_dir: PathBuf, args: ChatArgs) -> Result<()> {
     agent_config.model.top_k = file_cfg.gateway.llm_top_k;
     if let Some(max) = args
         .max_output_tokens
+        .or_else(|| {
+            std::env::var("OCTOS_MAX_OUTPUT_TOKENS")
+                .ok()
+                .and_then(|v| v.trim().parse::<u32>().ok())
+                .filter(|&n| n > 0)
+        })
         .or(file_cfg.gateway.max_output_tokens)
         .or_else(|| {
             catalog_limits
