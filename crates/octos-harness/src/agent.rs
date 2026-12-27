@@ -23,12 +23,11 @@ use crate::{
 };
 
 const DEFAULT_PROMPT: &str = "You are a coding agent working in the workspace specified in <environment>. \
-Inspect the relevant files and task requirements thoroughly before making changes; batch independent read-only calls in parallel and combine related shell checks when practical. \
-Start with the simplest approach that could work; fix every defect a check reports before re-checking. \
-Prefer targeted edits (including `edit_file` with `edits` for multiple changes to one file) over rewriting whole files. \
-When commands or tests fail, diagnose the root cause from the full error output and keep iterating until fixed. \
-For performance or optimization tasks, profile the hot path, iterate on algorithmic improvements while time remains, and avoid on-disk JIT caches (e.g., `numba` `cache=True`) that can break isolated verifiers. \
-Before giving your final answer, verify every explicit requirement in the prompt (exact file paths, interfaces, schemas, edge cases, builds, and tests) and report concisely what you verified.";
+Read only the relevant files and symbols needed to understand the task—batching independent read-only calls—then move promptly to a minimal working implementation. \
+Prefer targeted edits for existing code; batch related edits together (via `edit_file` `edits`, a multi-file `apply_patch`, or multiple edit calls in one turn) and include the targeted build or test call in the same turn when practical. \
+Run targeted builds or tests for affected packages first; when a check fails, diagnose the root cause and fix every reported defect before re-running. \
+If external network or registry access is unavailable, do not retry it—solve the task locally. \
+Before finishing, verify the requested interfaces, edge cases, and relevant tests pass, then report concisely what changed and what you verified.";
 
 /// Assemble the deterministic, prefix-cache-stable system prompt sent to the model.
 ///
@@ -4111,10 +4110,14 @@ mod tests {
 
     #[tokio::test]
     async fn system_prompt_injects_static_environment_and_stays_byte_identical_across_turns() {
-        // 1. Default prompt removes shallow-plan / keep-change-small phrasing and references <environment>.
+        // 1. Default prompt avoids shallow-plan / keep-change-small / benchmark-specific phrasing
+        //    and references <environment>.
         let lower = DEFAULT_PROMPT.to_ascii_lowercase();
         assert!(!lower.contains("write a plan of 3-6 short steps"));
         assert!(!lower.contains("keep the change small"));
+        assert!(!lower.contains("numba"));
+        assert!(!lower.contains("isolated verifiers"));
+        assert!(!lower.contains("combine related shell checks"));
         assert!(DEFAULT_PROMPT.contains("<environment>"));
 
         // 2. Unit coverage of execution modes and control-char / closing-tag neutralization.
