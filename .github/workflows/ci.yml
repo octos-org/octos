@@ -1,14 +1,15 @@
 name: CI
 on:
   push:
-    branches: [next]
+    branches: [main, next]
   pull_request:
-    branches: [next]
+    branches: [main, next]
+  merge_group:
   workflow_dispatch:
 
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}-${{ github.event_name }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name != 'merge_group' && github.ref != 'refs/heads/main' }}
 
 permissions:
   contents: read
@@ -88,3 +89,17 @@ jobs:
       - name: Workspace tests
         if: matrix.task == 'test'
         run: cargo test --workspace --locked
+
+  # Stable aggregator status required by main branch protection and merge queue.
+  ci-required:
+    name: CI required
+    if: always()
+    needs: [check]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Every required job succeeded
+        env:
+          RESULTS: ${{ toJSON(needs) }}
+        run: |
+          echo "$RESULTS" | jq -e 'to_entries | map(.value.result) | all(. == "success")'

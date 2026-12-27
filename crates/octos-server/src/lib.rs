@@ -518,7 +518,7 @@ mod tests {
             .header("Connection", "Upgrade")
             .header("Upgrade", "websocket")
             .header("Sec-WebSocket-Version", "13")
-            .header("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ==")
+            .header("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ==") // gitleaks:allow
             .header(
                 "Sec-WebSocket-Protocol",
                 format!("octos.bearer, {admin_sess}"),
@@ -705,7 +705,7 @@ mod tests {
             .header("Connection", "Upgrade")
             .header("Upgrade", "websocket")
             .header("Sec-WebSocket-Version", "13")
-            .header("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ==")
+            .header("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ==") // gitleaks:allow
             .header(
                 "Sec-WebSocket-Protocol",
                 format!("octos.bearer, {dev_sess}"),
@@ -1323,7 +1323,7 @@ mod tests {
             .header("Connection", "Upgrade")
             .header("Upgrade", "websocket")
             .header("Sec-WebSocket-Version", "13")
-            .header("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ==")
+            .header("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ==") // gitleaks:allow
             .header("Sec-WebSocket-Protocol", format!("octos.bearer, {bob_tok}"))
             .body(())
             .unwrap();
@@ -1345,7 +1345,7 @@ mod tests {
             .header("Connection", "Upgrade")
             .header("Upgrade", "websocket")
             .header("Sec-WebSocket-Version", "13")
-            .header("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ==")
+            .header("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ==") // gitleaks:allow
             .header("Sec-WebSocket-Protocol", format!("octos.bearer, {bob_tok}"))
             .body(())
             .unwrap();
@@ -1474,7 +1474,7 @@ mod tests {
             .header("Connection", "Upgrade")
             .header("Upgrade", "websocket")
             .header("Sec-WebSocket-Version", "13")
-            .header("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ==")
+            .header("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ==") // gitleaks:allow
             .header(
                 "Sec-WebSocket-Protocol",
                 format!("octos.bearer, {demoted_tok}"),
@@ -2200,7 +2200,7 @@ mod tests {
                 .header("Connection", "Upgrade")
                 .header("Upgrade", "websocket")
                 .header("Sec-WebSocket-Version", "13")
-                .header("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ==")
+                .header("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ==") // gitleaks:allow
                 .header("Sec-WebSocket-Protocol", format!("octos.bearer, {tok}"))
                 .body(())
                 .unwrap();

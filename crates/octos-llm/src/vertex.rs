@@ -903,9 +903,9 @@ mod tests {
             // Response 2: short-lived token (30s <= 60s skew) -> triggers immediate refresh on next call.
             // Response 3: refreshed token (3600s).
             let payloads = [
-                r#"{"access_token":"ya29.tok-1","expires_in":3600,"token_type":"Bearer"}"#,
-                r#"{"access_token":"ya29.tok-short","expires_in":30,"token_type":"Bearer"}"#,
-                r#"{"access_token":"ya29.tok-3","expires_in":3600,"token_type":"Bearer"}"#,
+                r#"{"access_token":"ya29.tok-1","expires_in":3600,"token_type":"Bearer"}"#, // gitleaks:allow
+                r#"{"access_token":"ya29.tok-short","expires_in":30,"token_type":"Bearer"}"#, // gitleaks:allow
+                r#"{"access_token":"ya29.tok-3","expires_in":3600,"token_type":"Bearer"}"#, // gitleaks:allow
             ];
             for body in payloads {
                 let Ok((mut socket, _)) = listener.accept().await else {

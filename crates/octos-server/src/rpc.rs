@@ -3090,7 +3090,7 @@ mod tests {
             "type": "service_account",
             "project_id": "octos-test-proj",
             "client_email": "bot@octos-test-proj.iam.gserviceaccount.com",
-            "private_key": "-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC\n-----END PRIVATE KEY-----\n",
+            "private_key": "-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC\n-----END PRIVATE KEY-----\n", // gitleaks:allow
             "token_uri": "https://oauth2.googleapis.com/token"
         })
         .to_string();
