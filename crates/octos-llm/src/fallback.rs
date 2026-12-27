@@ -45,11 +45,13 @@ struct FallbackContext {
     last_used: u64,
 }
 
-/// A provider paired with a human-readable label (e.g. `openai/gpt-4.1`).
+/// A provider paired with a human-readable label (e.g. `openai/gpt-4.1`) and an
+/// optional per-route `max_output_tokens` ceiling applied on cloned failover requests.
 #[derive(Clone)]
 pub struct NamedProvider {
     pub label: String,
     pub provider: Arc<dyn LlmProvider>,
+    pub max_output_tokens: Option<u32>,
 }
 
 impl NamedProvider {
@@ -57,7 +59,13 @@ impl NamedProvider {
         Self {
             label: label.into(),
             provider,
+            max_output_tokens: None,
         }
+    }
+
+    pub fn with_max_output_tokens(mut self, max_output_tokens: Option<u32>) -> Self {
+        self.max_output_tokens = max_output_tokens.filter(|&n| n > 0);
+        self
     }
 }
 
@@ -386,6 +394,11 @@ impl FallbackProvider {
         for (pos, &idx) in order.iter().enumerate() {
             let entry = &self.providers[idx];
             let mut route_req = request.clone();
+            if let Some(limit) = entry.max_output_tokens.filter(|&n| n > 0)
+                && route_req.options.max_output_tokens > limit
+            {
+                route_req.options.max_output_tokens = limit;
+            }
             if let Some(ref logical_id) = logical_context {
                 route_req.context_id = self.route_context_id(logical_id, idx).await;
             }
@@ -1528,5 +1541,101 @@ mod tests {
         });
         assert_eq!(*route.dropped.lock().unwrap(), vec!["flaky-root-1"]);
         assert_eq!(fp.eviction_drop_failures(), 0);
+    }
+
+    #[tokio::test]
+    async fn failover_clamps_backup_max_output_tokens_without_capping_primary() {
+        struct RecordingProvider {
+            seen_max: Arc<Mutex<Vec<u32>>>,
+            fail: bool,
+        }
+
+        impl LlmProvider for RecordingProvider {
+            fn stream(&self, req: Request) -> BoxStream<'static, Result<Event, Error>> {
+                self.seen_max
+                    .lock()
+                    .unwrap()
+                    .push(req.options.max_output_tokens);
+                if self.fail {
+                    Box::pin(futures::stream::iter(vec![Err(Error::Http {
+                        status: 429,
+                        message: "rate limited".into(),
+                    })]))
+                } else {
+                    Box::pin(futures::stream::iter(vec![Ok(Event::Done {
+                        reason: StopReason::EndTurn,
+                        blocks: vec![Block::Text { text: "ok".into() }],
+                    })]))
+                }
+            }
+        }
+
+        let make_req = |max_output_tokens: u32| Request {
+            options: Options {
+                max_output_tokens,
+                ..Options::default()
+            },
+            ..dummy_request()
+        };
+
+        // 1. Primary (e.g., Opus 128K) keeps its full limit when healthy; backup cap does not cap primary.
+        let primary_ok_seen = Arc::new(Mutex::new(Vec::new()));
+        let backup_unused_seen = Arc::new(Mutex::new(Vec::new()));
+        let fp_ok = FallbackProvider::new(
+            NamedProvider::new(
+                "primary/opus",
+                Arc::new(RecordingProvider {
+                    seen_max: primary_ok_seen.clone(),
+                    fail: false,
+                }),
+            ),
+            vec![
+                NamedProvider::new(
+                    "backup/gemini-flash",
+                    Arc::new(RecordingProvider {
+                        seen_max: backup_unused_seen.clone(),
+                        fail: false,
+                    }),
+                )
+                .with_max_output_tokens(Some(65_536)),
+            ],
+        );
+        let events: Vec<_> = fp_ok.stream(make_req(128_000)).collect().await;
+        assert!(events.iter().all(Result::is_ok));
+        assert_eq!(*primary_ok_seen.lock().unwrap(), vec![128_000]);
+        assert!(backup_unused_seen.lock().unwrap().is_empty());
+
+        // 2. When primary fails over to backup (and on subsequent cooldown turns), backup clamps to 65_536.
+        let primary_fail_seen = Arc::new(Mutex::new(Vec::new()));
+        let backup_seen = Arc::new(Mutex::new(Vec::new()));
+        let fp_fail = FallbackProvider::new(
+            NamedProvider::new(
+                "primary/opus",
+                Arc::new(RecordingProvider {
+                    seen_max: primary_fail_seen.clone(),
+                    fail: true,
+                }),
+            ),
+            vec![
+                NamedProvider::new(
+                    "backup/gemini-flash",
+                    Arc::new(RecordingProvider {
+                        seen_max: backup_seen.clone(),
+                        fail: false,
+                    }),
+                )
+                .with_max_output_tokens(Some(65_536)),
+            ],
+        );
+        let ev1: Vec<_> = fp_fail.stream(make_req(128_000)).collect().await;
+        assert!(ev1.iter().all(Result::is_ok));
+        // Second call hits backup first while primary is on cooldown — still clamped to 65_536.
+        let ev2: Vec<_> = fp_fail.stream(make_req(128_000)).collect().await;
+        assert!(ev2.iter().all(Result::is_ok));
+        // Smaller request below backup limit passes through unchanged.
+        let ev3: Vec<_> = fp_fail.stream(make_req(16_384)).collect().await;
+        assert!(ev3.iter().all(Result::is_ok));
+        assert_eq!(*primary_fail_seen.lock().unwrap(), vec![128_000]);
+        assert_eq!(*backup_seen.lock().unwrap(), vec![65_536, 65_536, 16_384]);
     }
 }
