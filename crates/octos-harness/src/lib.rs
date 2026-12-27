@@ -1,4 +1,5 @@
 mod agent;
+mod checkpoint;
 mod context;
 mod exec;
 mod fs_pool;
@@ -17,6 +18,10 @@ mod workspace_state;
 pub use agent::{
     Agent, AgentConfig, ApprovalSink, Compaction, Hook, QuestionSink, Session, TurnError,
     TurnEvent, TurnResult, UserQuestion, parse_effort,
+};
+pub use checkpoint::{
+    DeliveryVerificationStatus, EnvironmentFingerprint, JointCheckpoint, JointRecoveryPlan,
+    KvFallbackReason, VerificationEvidence, VerificationOutcome,
 };
 pub use mcp::{McpConfig, McpManager};
 pub use memory::{LoadedMemory, MEMORY_TOOL_NAMES, MemoryHandle};
