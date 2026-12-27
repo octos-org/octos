@@ -1580,6 +1580,7 @@ async fn handle_turn_start(
         notebook,
     };
 
+    let turn_started_at = std::time::SystemTime::now();
     let backend_handle = match state
         .backend
         .start_turn_with_handle(req, ev_tx, slot_handle.clone())
@@ -1859,6 +1860,50 @@ async fn handle_turn_start(
                             Some(streamed_reasoning.clone())
                         }
                     });
+                    for (rel, abs) in collect_turn_deliverables(
+                        Path::new(&sess_for_pump.workspace_root),
+                        &final_text,
+                        &tool_calls,
+                        turn_started_at,
+                    ) {
+                        if turn_deliverables.iter().any(|item| item.handle == rel) {
+                            continue;
+                        }
+                        let filename = abs
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or(&rel)
+                            .to_string();
+                        let ext = abs
+                            .extension()
+                            .and_then(|e| e.to_str())
+                            .map(str::to_ascii_lowercase)
+                            .unwrap_or_default();
+                        let mime_type = if ext.is_empty() {
+                            None
+                        } else {
+                            Some(crate::notebook_chunk::guess_mime(&ext).to_string())
+                        };
+                        let size_bytes = std::fs::metadata(&abs).ok().map(|m| m.len());
+                        st.hub.emit_session_event(
+                            &sid,
+                            Some(&tid),
+                            events::FILE_ATTACHED,
+                            json!({
+                                "handle": rel,
+                                "path": rel,
+                                "filename": filename,
+                                "mime_type": mime_type,
+                                "size_bytes": size_bytes,
+                            }),
+                        );
+                        turn_deliverables.push(octos_ui_protocol::MediaAttachment {
+                            handle: rel,
+                            filename,
+                            mime_type,
+                            size_bytes,
+                        });
+                    }
                     let _ = st
                         .store
                         .append_message_with_citations(octos_store::NewMessage {
@@ -1955,6 +2000,103 @@ async fn handle_turn_start(
         turn_id,
     })
     .unwrap_or(json!({})))
+}
+
+/// Discover user-facing deliverable files (`.html`, `.md`, `.pdf`, `.svg`, images,
+/// Office docs, audio/video) written during this turn either by `write_file`/`edit_file`
+/// or by scripts and explicitly referenced in the final reply.
+fn collect_turn_deliverables(
+    workspace_root: &Path,
+    reply: &str,
+    tool_calls: &[octos_ui_protocol::ToolCallRecord],
+    turn_started_at: std::time::SystemTime,
+) -> Vec<(String, std::path::PathBuf)> {
+    let mut found: Vec<(String, std::path::PathBuf)> = Vec::new();
+    let mut push_if_deliverable = |raw: &str, require_recent: bool| {
+        let Some((rel, abs)) =
+            crate::notebook_ingest::workspace_relative_deliverable(workspace_root, raw)
+        else {
+            return;
+        };
+        let ext = abs
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(str::to_ascii_lowercase)
+            .unwrap_or_default();
+        if !crate::notebook_ingest::is_previewable_deliverable_ext(&ext) {
+            return;
+        }
+        if require_recent {
+            let cutoff = turn_started_at
+                .checked_sub(std::time::Duration::from_secs(2))
+                .unwrap_or(std::time::UNIX_EPOCH);
+            let Ok(meta) = std::fs::metadata(&abs) else {
+                return;
+            };
+            let Ok(mtime) = meta.modified() else {
+                return;
+            };
+            if mtime < cutoff {
+                return;
+            }
+        }
+        if !found.iter().any(|(existing, _)| existing == &rel) {
+            found.push((rel, abs));
+        }
+    };
+
+    for call in tool_calls {
+        if call.is_error || !matches!(call.name.as_str(), "write_file" | "edit_file") {
+            continue;
+        }
+        for key in ["path", "file_path", "filepath", "filePath", "file"] {
+            if let Some(p) = call.arguments.get(key).and_then(Value::as_str) {
+                push_if_deliverable(p, false);
+                break;
+            }
+        }
+    }
+
+    for token in reply.split(|c: char| {
+        c.is_whitespace()
+            || matches!(
+                c,
+                '`' | '\''
+                    | '"'
+                    | '('
+                    | ')'
+                    | '['
+                    | ']'
+                    | '<'
+                    | '>'
+                    | ','
+                    | ';'
+                    | '*'
+                    | '（'
+                    | '）'
+                    | '，'
+                    | '。'
+                    | '：'
+                    | '；'
+                    | '、'
+                    | '「'
+                    | '」'
+                    | '『'
+                    | '』'
+            )
+    }) {
+        let candidate = token.trim_matches(|c: char| matches!(c, '.' | ':' | '!' | '?'));
+        if candidate.is_empty()
+            || candidate.starts_with("http://")
+            || candidate.starts_with("https://")
+            || !candidate.contains('.')
+        {
+            continue;
+        }
+        push_if_deliverable(candidate, true);
+    }
+
+    found
 }
 
 async fn auto_import_deliverable_to_notebook(
@@ -4022,5 +4164,39 @@ mod tests {
         assert_eq!(updated.len(), 1);
         assert_eq!(updated[0].id, sources[0].id);
         assert_eq!(updated[0].title, "ASML Supply Chain Deep Research (v2)");
+    }
+
+    #[test]
+    fn collect_turn_deliverables_finds_script_html_and_md_and_ignores_stale_or_code() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path();
+        std::fs::create_dir_all(ws.join("site")).unwrap();
+        std::fs::create_dir_all(ws.join("src")).unwrap();
+        std::fs::create_dir_all(ws.join(".octos/tmp")).unwrap();
+
+        let turn_start = std::time::SystemTime::now();
+        let html_path = ws.join("site/index.html");
+        std::fs::write(&html_path, "<!doctype html><h1>ASML</h1>").unwrap();
+        std::fs::write(ws.join("src/main.rs"), "fn main() {}").unwrap();
+        std::fs::write(ws.join(".octos/tmp/draft.md"), "# scratch").unwrap();
+
+        let reply = format!(
+            "交互式微站已构建完成：**`{}`**（同时忽略 `.octos/tmp/draft.md` 和 `src/main.rs`）。",
+            html_path.display()
+        );
+        let calls = vec![octos_ui_protocol::ToolCallRecord {
+            tool_call_id: "c1".into(),
+            name: "write_file".into(),
+            arguments: json!({ "path": "src/main.rs" }),
+            output: Some("ok".into()),
+            is_error: false,
+        }];
+        let found = collect_turn_deliverables(ws, &reply, &calls, turn_start);
+        let rels: Vec<&str> = found.iter().map(|(r, _)| r.as_str()).collect();
+        assert_eq!(rels, vec!["site/index.html"]);
+
+        // Future turn_start treats previously written file as stale when only mentioned in prose.
+        let future = std::time::SystemTime::now() + std::time::Duration::from_secs(60);
+        assert!(collect_turn_deliverables(ws, &reply, &[], future).is_empty());
     }
 }

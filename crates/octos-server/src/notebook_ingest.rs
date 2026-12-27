@@ -262,6 +262,35 @@ fn is_auto_indexable_deliverable_ext(ext: &str) -> bool {
     )
 }
 
+/// Extensions that represent user-facing deliverable artifacts suitable for
+/// side-panel preview/download (excludes source-code edits like `.rs`/`.ts`/`.py`).
+pub(crate) fn is_previewable_deliverable_ext(ext: &str) -> bool {
+    matches!(
+        ext,
+        "html"
+            | "htm"
+            | "md"
+            | "markdown"
+            | "pdf"
+            | "svg"
+            | "png"
+            | "jpg"
+            | "jpeg"
+            | "webp"
+            | "gif"
+            | "csv"
+            | "pptx"
+            | "docx"
+            | "xlsx"
+            | "mp3"
+            | "wav"
+            | "m4a"
+            | "ogg"
+            | "mp4"
+            | "webm"
+    )
+}
+
 fn extract_markdown_heading_title(raw: &str) -> Option<String> {
     let mut lines = raw.lines().peekable();
     if lines.peek().map(|l| l.trim()) == Some("---") {
