@@ -983,6 +983,9 @@ struct State {
     recovered_tokens: bool,
     empty_retries: u8,
     nudged_plan_only: bool,
+    /// One-shot temperature bump on the next model call after skipping a repeated
+    /// identical tool call, breaking greedy/low-temperature repetition attractors.
+    loop_nudge_temp: bool,
     repeats: RepeatTracker,
     stop: bool,
 }
@@ -1024,7 +1027,19 @@ impl RepeatTracker {
         (output.is_error, text)
     }
 
-    fn check(&mut self, call: &ToolCall, stop: &mut bool) -> Option<tools::Output> {
+    fn is_query_tool(name: &str) -> bool {
+        !matches!(
+            name,
+            "exec_command" | "write_file" | "edit_file" | "apply_patch"
+        )
+    }
+
+    fn check(
+        &mut self,
+        call: &ToolCall,
+        stop: &mut bool,
+        nudge_temp: &mut bool,
+    ) -> Option<tools::Output> {
         if *stop {
             return Some(tools::Output::error(
                 "turn stopped after repeated identical calls",
@@ -1052,15 +1067,25 @@ impl RepeatTracker {
                 .count(),
             None => 0,
         };
-        if no_progress >= 3 {
+        // Non-mutating lookup tools (such as live `web_search` / `web_fetch` calls) can
+        // return slightly shuffled snippets on each retry; repeating the exact same
+        // `(tool, args)` 3+ times inside the recent window is still a loop.
+        let repeat_count = if Self::is_query_tool(&call.name) {
+            let same_key = self.recent.iter().filter(|(k, _)| k == &key).count();
+            no_progress.max(same_key)
+        } else {
+            no_progress
+        };
+        if repeat_count >= 3 {
             let skip_count = self.skips.entry(key).or_insert(0);
             *skip_count += 1;
             if *skip_count >= 3 {
                 *stop = true;
                 Some(tools::Output::error("too many identical tool calls"))
             } else {
+                *nudge_temp = true;
                 Some(tools::Output::error(
-                    "repeated identical tool call skipped; use the previous result and change your approach",
+                    "repeated identical tool call skipped; do not call this tool with the same arguments again — change your query/approach or answer directly from the evidence already gathered",
                 ))
             }
         } else {
@@ -1094,7 +1119,7 @@ impl RepeatTracker {
             if self.seen_execs.len() > 12 {
                 self.seen_execs.pop_front();
             }
-        } else {
+        } else if !Self::is_query_tool(&call.name) {
             let prev_sig = self
                 .recent
                 .iter()
@@ -1244,6 +1269,9 @@ impl octos_kernel::Hook for Policy<'_> {
         }
         state.last_est_history = Some(context::estimate(history));
         options.clone_from(&state.model);
+        if std::mem::take(&mut state.loop_nudge_temp) {
+            options.temperature = Some(options.temperature.unwrap_or(0.0).max(0.7));
+        }
     }
 
     fn on_error(&self, error: &Error, history: &mut Vec<Message>) -> Recover {
@@ -1390,7 +1418,13 @@ impl octos_kernel::Hook for Policy<'_> {
 
     fn intercept(&self, call: &ToolCall) -> Option<Output> {
         let state = &mut *self.state.lock().unwrap_or_else(|e| e.into_inner());
-        state.repeats.check(call, &mut state.stop).map(Into::into)
+        let State {
+            repeats,
+            stop,
+            loop_nudge_temp,
+            ..
+        } = state;
+        repeats.check(call, stop, loop_nudge_temp).map(Into::into)
     }
 
     async fn permit(&self, call: &ToolCall, read_only: bool) -> bool {
@@ -1490,6 +1524,7 @@ mod tests {
     fn repeated_tool_arguments_receive_feedback_then_stop() {
         let mut tracker = RepeatTracker::default();
         let mut stop = false;
+        let mut nudge = false;
         let call = ToolCall {
             id: "c1".into(),
             name: "exec_command".into(),
@@ -1501,20 +1536,22 @@ mod tests {
         for i in 0..3 {
             let mut c = call.clone();
             c.id = format!("run_{i}");
-            assert!(tracker.check(&c, &mut stop).is_none());
+            assert!(tracker.check(&c, &mut stop, &mut nudge).is_none());
             tracker.record(&c, &same_err);
         }
-        // 4th and 5th calls are skipped with warning feedback; 6th trips `stop`.
+        // 4th and 5th calls are skipped with warning feedback + temp nudge; 6th trips `stop`.
         for i in 3..5 {
             let mut c = call.clone();
             c.id = format!("skip_{i}");
-            let out = tracker.check(&c, &mut stop).unwrap();
+            nudge = false;
+            let out = tracker.check(&c, &mut stop, &mut nudge).unwrap();
             assert!(out.is_error);
+            assert!(nudge);
             assert!(!stop);
         }
         let mut c6 = call.clone();
         c6.id = "skip_5".into();
-        assert!(tracker.check(&c6, &mut stop).unwrap().is_error);
+        assert!(tracker.check(&c6, &mut stop, &mut nudge).unwrap().is_error);
         assert!(stop);
     }
 
@@ -1523,6 +1560,7 @@ mod tests {
         // 1. Astra63a's 11-call counterexample: T, A1, T, A2, T, A3, T, A4, T, A5, T
         let mut tracker = RepeatTracker::default();
         let mut stop = false;
+        let mut nudge = false;
         let test_call = ToolCall {
             id: "t".into(),
             name: "exec_command".into(),
@@ -1534,7 +1572,7 @@ mod tests {
         for i in 0..5 {
             let mut tc = test_call.clone();
             tc.id = format!("t_{i}");
-            assert!(tracker.check(&tc, &mut stop).is_none());
+            assert!(tracker.check(&tc, &mut stop, &mut nudge).is_none());
             tracker.record(&tc, &fail_out);
 
             let edit_cmd = ToolCall {
@@ -1544,19 +1582,20 @@ mod tests {
                 signature: None,
                 invalid_arguments: false,
             };
-            assert!(tracker.check(&edit_cmd, &mut stop).is_none());
+            assert!(tracker.check(&edit_cmd, &mut stop, &mut nudge).is_none());
             tracker.record(&edit_cmd, &tools::Output::text("Exit: 0\n").into());
         }
-        assert!(tracker.check(&test_call, &mut stop).is_none());
+        assert!(tracker.check(&test_call, &mut stop, &mut nudge).is_none());
         assert!(!stop);
 
         // 2. Identical command whose output keeps changing (genuine progress) must NOT trip.
         let mut prog = RepeatTracker::default();
         let mut prog_stop = false;
+        let mut prog_nudge = false;
         for remaining in [5, 3, 2, 1, 0] {
             let mut tc = test_call.clone();
             tc.id = format!("p_{remaining}");
-            assert!(prog.check(&tc, &mut prog_stop).is_none());
+            assert!(prog.check(&tc, &mut prog_stop, &mut prog_nudge).is_none());
             prog.record(
                 &tc,
                 &tools::Output::text(format!("Exit: 1\n{remaining} failed")).into(),
@@ -1567,6 +1606,7 @@ mod tests {
         // 3. Two alternating fixed SUCCESSFUL commands (echo A / echo B) MUST still be caught!
         let mut alt = RepeatTracker::default();
         let mut alt_stop = false;
+        let mut alt_nudge = false;
         let cmd_a = ToolCall {
             id: "a".into(),
             name: "exec_command".into(),
@@ -1583,7 +1623,7 @@ mod tests {
         };
         let mut alt_skipped = false;
         for _ in 0..10 {
-            if alt.check(&cmd_a, &mut alt_stop).is_some() {
+            if alt.check(&cmd_a, &mut alt_stop, &mut alt_nudge).is_some() {
                 alt_skipped = true;
                 if alt_stop {
                     break;
@@ -1591,7 +1631,7 @@ mod tests {
             } else {
                 alt.record(&cmd_a, &tools::Output::text("Exit: 0\nA\n").into());
             }
-            if alt.check(&cmd_b, &mut alt_stop).is_some() {
+            if alt.check(&cmd_b, &mut alt_stop, &mut alt_nudge).is_some() {
                 alt_skipped = true;
                 if alt_stop {
                     break;
@@ -1608,12 +1648,25 @@ mod tests {
         // 4. Evicting a key from the 12-item window clears stale skip counts.
         let mut evict = RepeatTracker::default();
         let mut evict_stop = false;
+        let mut evict_nudge = false;
         for _ in 0..3 {
-            assert!(evict.check(&test_call, &mut evict_stop).is_none());
+            assert!(
+                evict
+                    .check(&test_call, &mut evict_stop, &mut evict_nudge)
+                    .is_none()
+            );
             evict.record(&test_call, &fail_out);
         }
-        assert!(evict.check(&test_call, &mut evict_stop).is_some());
-        assert!(evict.check(&test_call, &mut evict_stop).is_some());
+        assert!(
+            evict
+                .check(&test_call, &mut evict_stop, &mut evict_nudge)
+                .is_some()
+        );
+        assert!(
+            evict
+                .check(&test_call, &mut evict_stop, &mut evict_nudge)
+                .is_some()
+        );
         assert!(!evict_stop);
         for i in 0..12 {
             let rf = ToolCall {
@@ -1623,18 +1676,67 @@ mod tests {
                 signature: None,
                 invalid_arguments: false,
             };
-            assert!(evict.check(&rf, &mut evict_stop).is_none());
+            assert!(
+                evict
+                    .check(&rf, &mut evict_stop, &mut evict_nudge)
+                    .is_none()
+            );
             evict.record(&rf, &tools::Output::text("ok").into());
         }
         for _ in 0..3 {
-            assert!(evict.check(&test_call, &mut evict_stop).is_none());
+            assert!(
+                evict
+                    .check(&test_call, &mut evict_stop, &mut evict_nudge)
+                    .is_none()
+            );
             evict.record(&test_call, &fail_out);
         }
-        assert!(evict.check(&test_call, &mut evict_stop).is_some());
+        assert!(
+            evict
+                .check(&test_call, &mut evict_stop, &mut evict_nudge)
+                .is_some()
+        );
         assert!(
             !evict_stop,
             "stale skip count from evicted window must not cause immediate stop"
         );
+    }
+
+    #[test]
+    fn repeated_jittery_search_calls_trigger_temp_nudge_and_stop() {
+        let mut tracker = RepeatTracker::default();
+        let mut stop = false;
+        let mut nudge = false;
+        let call = ToolCall {
+            id: "s0".into(),
+            name: "mcp__web-tools__web_search".into(),
+            arguments: serde_json::json!({"query": "Northwestern NYT journalist", "limit": 10}),
+            signature: None,
+            invalid_arguments: false,
+        };
+        // Even when live search results rotate slightly across retries, 3 identical
+        // `(tool, args)` calls must trip skip + temperature nudge instead of looping endlessly.
+        for i in 0..3 {
+            let mut c = call.clone();
+            c.id = format!("s{i}");
+            assert!(tracker.check(&c, &mut stop, &mut nudge).is_none());
+            tracker.record(
+                &c,
+                &tools::Output::text(format!("Results variant {i}")).into(),
+            );
+        }
+        let skip1 = tracker.check(&call, &mut stop, &mut nudge).unwrap();
+        assert!(skip1.is_error);
+        assert!(nudge);
+        assert!(!stop);
+        nudge = false;
+        let skip2 = tracker.check(&call, &mut stop, &mut nudge).unwrap();
+        assert!(skip2.is_error);
+        assert!(nudge);
+        assert!(!stop);
+        let skip3 = tracker.check(&call, &mut stop, &mut nudge).unwrap();
+        assert!(skip3.is_error);
+        assert!(stop);
     }
 
     #[tokio::test]
