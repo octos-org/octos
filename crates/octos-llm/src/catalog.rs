@@ -46,6 +46,7 @@ struct RawCatalogModel {
 
 struct Entry {
     full_lower: String,
+    provider_lower: Option<String>,
     leaf_lower: String,
     leaf_norm: String,
     limits: ModelLimits,
@@ -62,6 +63,7 @@ fn catalog() -> &'static [Entry] {
             .filter(|m| m.context_window > 0 && m.max_output > 0)
             .map(|m| {
                 let full_lower = m.provider.trim().to_ascii_lowercase();
+                let provider_lower = full_lower.split_once('/').map(|(p, _)| p.to_string());
                 let leaf_lower = full_lower
                     .rsplit('/')
                     .next()
@@ -70,6 +72,7 @@ fn catalog() -> &'static [Entry] {
                 let leaf_norm = leaf_lower.replace('.', "-");
                 Entry {
                     full_lower,
+                    provider_lower,
                     leaf_lower,
                     leaf_norm,
                     limits: ModelLimits {
@@ -87,9 +90,10 @@ fn catalog() -> &'static [Entry] {
 ///
 /// Precedence:
 /// 1. Exact `provider/model` match (case-insensitive)
-/// 2. Exact leaf model ID match (ignoring leading `models/` or `<provider>/`)
-/// 3. Dot/hyphen-normalized leaf match (e.g. `claude-opus-4.6` -> `claude-opus-4-6`)
-/// 4. Longest boundary-delimited leaf prefix match (e.g. `claude-opus-4-6-20260501`)
+/// 2. Same-provider leaf match (exact, then dot/hyphen-normalized) when `model` carries `<provider>/`
+/// 3. Global exact leaf model ID match (ignoring leading `models/` or `<provider>/`)
+/// 4. Global dot/hyphen-normalized leaf match (e.g. `claude-opus-4.6` -> `claude-opus-4-6`)
+/// 5. Longest boundary-delimited leaf prefix match (preferring same provider on equal length)
 pub fn model_limits(model: &str) -> Option<ModelLimits> {
     let trimmed = model.trim();
     if trimmed.is_empty() {
@@ -99,12 +103,27 @@ pub fn model_limits(model: &str) -> Option<ModelLimits> {
         .strip_prefix("models/")
         .unwrap_or(trimmed)
         .to_ascii_lowercase();
+    let query_provider = query.split_once('/').map(|(p, _)| p);
     let query_leaf = query.rsplit('/').next().unwrap_or(&query);
     let query_norm = query_leaf.replace('.', "-");
 
     let entries = catalog();
     if let Some(hit) = entries.iter().find(|e| e.full_lower == query) {
         return Some(hit.limits);
+    }
+    if let Some(prov) = query_provider {
+        if let Some(hit) = entries
+            .iter()
+            .find(|e| e.provider_lower.as_deref() == Some(prov) && e.leaf_lower == query_leaf)
+        {
+            return Some(hit.limits);
+        }
+        if let Some(hit) = entries
+            .iter()
+            .find(|e| e.provider_lower.as_deref() == Some(prov) && e.leaf_norm == query_norm)
+        {
+            return Some(hit.limits);
+        }
     }
     if let Some(hit) = entries.iter().find(|e| e.leaf_lower == query_leaf) {
         return Some(hit.limits);
@@ -121,7 +140,14 @@ pub fn model_limits(model: &str) -> Option<ModelLimits> {
                     .next()
                     .is_some_and(|c| matches!(c, '-' | ':' | '@'))
         })
-        .max_by_key(|e| e.leaf_norm.len())
+        .max_by_key(|e| {
+            (
+                e.leaf_norm.len(),
+                usize::from(
+                    query_provider.is_some() && e.provider_lower.as_deref() == query_provider,
+                ),
+            )
+        })
         .map(|e| e.limits)
 }
 
@@ -142,6 +168,54 @@ mod tests {
                 .unwrap()
                 .max_output_tokens,
             384_000
+        );
+        // Provider-specific limits take precedence over colliding leaves from other providers.
+        let orca_kimi = model_limits("orcarouter/kimi/kimi-k2.6").unwrap();
+        assert_eq!(orca_kimi.max_output_tokens, 32_768);
+        assert_eq!(orca_kimi.default_max_output_tokens(), 32_768);
+        assert_eq!(
+            model_limits("moonshot/kimi-k2.6")
+                .unwrap()
+                .max_output_tokens,
+            98_304
+        );
+        assert_eq!(
+            model_limits("nvidia/deepseek-ai/deepseek-v4-flash")
+                .unwrap()
+                .max_output_tokens,
+            384_000
+        );
+        assert_eq!(
+            model_limits("deepseek/deepseek-v4-flash")
+                .unwrap()
+                .max_output_tokens,
+            393_216
+        );
+        assert_eq!(
+            model_limits("hopscotch/z-ai/glm-5.3")
+                .unwrap()
+                .max_output_tokens,
+            128_000
+        );
+        assert_eq!(
+            model_limits("martllm/z-ai/glm-5.3")
+                .unwrap()
+                .max_output_tokens,
+            131_072
+        );
+        // Same-provider dot/hyphen normalization matches OrcaRouter's 64K Sonnet 4.6 before r9s's 128K.
+        assert_eq!(
+            model_limits("orcarouter/anthropic/claude-sonnet-4-6")
+                .unwrap()
+                .max_output_tokens,
+            64_000
+        );
+        // Unlisted model on a qualified provider falls back cleanly to global exact leaf.
+        assert_eq!(
+            model_limits("orcarouter/claude-opus-4-6")
+                .unwrap()
+                .max_output_tokens,
+            128_000
         );
     }
 
