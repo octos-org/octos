@@ -974,7 +974,7 @@ async fn run_chat(data_dir: PathBuf, args: ChatArgs) -> Result<()> {
     {
         primary_provider = primary_provider.with_oasp_shared_ctx(ctx_id);
     }
-    let raw_backups: Vec<(String, HttpProvider)> = fallback_routes
+    let raw_backups: Vec<(String, HttpProvider, Option<u32>)> = fallback_routes
         .iter()
         .filter_map(|route| {
             let (fb_proto, fb_default_url, fb_env_keys) = parse_protocol(&route.config.provider);
@@ -991,8 +991,14 @@ async fn run_chat(data_dir: PathBuf, args: ChatArgs) -> Result<()> {
                 fb_env_keys,
                 route.api_key.as_deref(),
             );
+            let fb_max_output = octos_llm::model_limits(&catalog_model_id(fb_url, &fb_model))
+                .map(|l| l.max_output_tokens);
             let p = HttpProvider::new(fb_proto, fb_url, fb_key, fb_model.clone()).ok()?;
-            Some((format!("{}/{fb_model}", route.config.label), p))
+            Some((
+                format!("{}/{fb_model}", route.config.label),
+                p,
+                fb_max_output,
+            ))
         })
         .collect();
     let provider: Arc<dyn octos_llm::LlmProvider> = if raw_backups.is_empty() {
@@ -1007,13 +1013,14 @@ async fn run_chat(data_dir: PathBuf, args: ChatArgs) -> Result<()> {
         let backups: Vec<octos_llm::NamedProvider> = raw_backups
             .into_iter()
             .enumerate()
-            .map(|(idx, (label, p))| {
+            .map(|(idx, (label, p, fb_max_output))| {
                 let p = if idx + 1 == backup_count {
                     p
                 } else {
                     p.with_overload_retries(2)
                 };
                 octos_llm::NamedProvider::new(label, Arc::new(p))
+                    .with_max_output_tokens(fb_max_output)
             })
             .collect();
         Arc::new(
@@ -1053,6 +1060,7 @@ async fn run_chat(data_dir: PathBuf, args: ChatArgs) -> Result<()> {
         .or(file_cfg.context_window)
         .or_else(|| catalog_limits.map(|l| l.context_window))
         .unwrap_or(agent_config.context_window);
+    agent_config.max_output_tokens_cap = catalog_limits.map(|l| l.max_output_tokens);
     if let Some(images) = file_cfg.max_images {
         agent_config.max_images = images;
     }
