@@ -427,6 +427,7 @@ impl FallbackProvider {
                         {
                             // A long generation can outlast the primary's cooldown.
                             // Keep the observed budget separate from the next route's limit.
+                            self.clear_cooldown(idx);
                             let next_limit = self
                                 .candidate_order()
                                 .first()
@@ -822,6 +823,38 @@ mod tests {
             options: Options::default(),
             context_id: None,
         }
+    }
+
+    #[tokio::test]
+    async fn truncation_predicts_the_responding_backup_when_both_routes_were_cooling() {
+        let primary = StaticStreamProvider {
+            items: vec![Err(Error::Http {
+                status: 503,
+                message: "unavailable".into(),
+            })],
+        };
+        let backup = StaticStreamProvider {
+            items: vec![Ok(Event::Done {
+                reason: StopReason::MaxTokens,
+                blocks: vec![],
+            })],
+        };
+        let fp = FallbackProvider::new(
+            NamedProvider::new("primary", Arc::new(primary)),
+            vec![
+                NamedProvider::new("backup", Arc::new(backup)).with_max_output_tokens(Some(65_536)),
+            ],
+        );
+        fp.mark_cooldown(0);
+        fp.mark_cooldown(1);
+        let events: Vec<_> = fp.stream(dummy_request()).collect().await;
+        assert!(
+            events
+                .iter()
+                .any(|ev| matches!(ev,Ok(Event::Telemetry(data))
+            if data["phase"]=="route_truncation" && data["next_route_limit"]==65_536))
+        );
+        assert_eq!(fp.candidate_order()[0], 1);
     }
 
     #[tokio::test]
