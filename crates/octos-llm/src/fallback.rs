@@ -409,6 +409,7 @@ impl FallbackProvider {
             if let Some(ref logical_id) = logical_context {
                 route_req.context_id = self.route_context_id(logical_id, idx).await;
             }
+            let sent = route_req.options.max_output_tokens;
             let mut stream = entry.provider.stream(route_req);
             let mut emitted_any = false;
             let mut failed: Option<Error> = None;
@@ -416,6 +417,26 @@ impl FallbackProvider {
             while let Some(item) = stream.next().await {
                 match item {
                     Ok(ev) => {
+                        // Report the responding route only. Earlier attempts may have failed
+                        // over, and a shared provider can serve multiple turns concurrently.
+                        if matches!(
+                            &ev,
+                            Event::Done {
+                                reason: crate::StopReason::MaxTokens,
+                                ..
+                            }
+                        ) && let Some(limit) = entry.max_output_tokens.filter(|&n| n > 0)
+                            && tx
+                                .send(Ok(Event::Telemetry(serde_json::json!({
+                                    "phase": "route_truncation",
+                                    "max_output_tokens": sent,
+                                    "route_limit": limit,
+                                }))))
+                                .await
+                                .is_err()
+                        {
+                            return;
+                        }
                         emitted_any = true;
                         if tx.send(Ok(ev)).await.is_err() {
                             return;

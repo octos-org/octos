@@ -1034,6 +1034,8 @@ struct State {
     recovered_images: bool,
     context_retries: u8,
     recovered_tokens: bool,
+    /// Only valid for the terminal MaxTokens event of this request.
+    truncated_route_limit: Option<u32>,
     /// Consecutive empty replies without an intervening tool call or visible answer.
     consecutive_empty_retries: u8,
     /// Total empty replies recovered within this turn (hard ceiling).
@@ -1541,6 +1543,19 @@ impl RepeatTracker {
 #[async_trait]
 impl octos_kernel::Hook for Policy<'_> {
     fn event(&self, event: TurnEvent) {
+        if let TurnEvent::Telemetry { data } = &event
+            && data.get("phase").and_then(Value::as_str) == Some("route_truncation")
+            && let Some(limit) = data
+                .get("route_limit")
+                .and_then(Value::as_u64)
+                .and_then(|n| u32::try_from(n).ok())
+                .filter(|&n| n > 0)
+        {
+            self.state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .truncated_route_limit = Some(limit);
+        }
         if let TurnEvent::ModelResponse { usage, .. } = &event {
             let actual = usage.input_tokens.saturating_add(usage.cache_read_tokens) as usize;
             if actual > 0 {
@@ -1609,6 +1624,7 @@ impl octos_kernel::Hook for Policy<'_> {
         let est_history = context::estimate(history);
         let (budget, task, over, est_budget) = {
             let state = &mut *self.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.truncated_route_limit = None;
             state.deadline_nudged_this_request = false;
             let divisor = if state.recovered_tokens { 2 } else { 4 };
             let reserve_cap = (self.config.context_window / divisor).max(OUTPUT_RESERVE_FLOOR);
@@ -1826,6 +1842,10 @@ impl octos_kernel::Hook for Policy<'_> {
             }
             return Recover::No;
         }
+        // A larger primary budget may have been clipped on failover. Compare
+        // recovery against the actual route without changing future turns.
+        let route_limit = state.truncated_route_limit.take().unwrap_or(u32::MAX);
+        state.model.max_output_tokens = state.model.max_output_tokens.min(route_limit);
         let said = |how, model: &Options| {
             self.host.event(TurnEvent::Truncated {
                 how,
@@ -1857,7 +1877,7 @@ impl octos_kernel::Hook for Policy<'_> {
         let larger = model
             .max_output_tokens
             .saturating_mul(2)
-            .min(cap.min(recovery_limit))
+            .min(cap.min(recovery_limit).min(route_limit))
             .max(model.max_output_tokens);
         let can_disable_effort = model.effort.is_some_and(|e| e != Effort::Off);
         if !can_disable_effort && larger == model.max_output_tokens {
