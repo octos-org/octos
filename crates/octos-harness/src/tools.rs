@@ -67,7 +67,7 @@ pub(crate) fn specs(allowed: Option<&[String]>, child: bool) -> Vec<ToolSpec> {
     let mut tools = vec![
         spec(
             "exec_command",
-            "Run a shell command in the workspace and wait for it to finish (default 120s, up to 600s). Use timeout_ms for a hard deadline in milliseconds (minimum 1000, e.g. 60000 for 60s), yield_time_ms to yield early in milliseconds with job_id, background=true for a long-running daemon, or job_id (optionally cancel=true) to poll/stop an existing job.",
+            "Run a shell command in the workspace (default wait 120s, max 600s). Use timeout_ms (>=1000) for a hard deadline, yield_time_ms to yield early with job_id, background=true for daemons, or job_id (+ optional cancel=true) to poll/stop.",
             &[],
             json!({
                 "cmd": string,
@@ -75,12 +75,12 @@ pub(crate) fn specs(allowed: Option<&[String]>, child: bool) -> Vec<ToolSpec> {
                 "yield_time_ms": {
                     "type": "integer",
                     "minimum": 0,
-                    "description": "Optional early yield wait in milliseconds (e.g. 10000 for 10s)."
+                    "description": "Early yield wait in ms."
                 },
                 "timeout_ms": {
                     "type": "integer",
                     "minimum": 0,
-                    "description": "Hard deadline in milliseconds (minimum 1000 for new commands, e.g. 60000 for 60s, 300000 for 5m)."
+                    "description": "Hard deadline in ms (>=1000)."
                 },
                 "background": boolean,
                 "job_id": int,
@@ -89,7 +89,7 @@ pub(crate) fn specs(allowed: Option<&[String]>, child: bool) -> Vec<ToolSpec> {
         ),
         spec(
             "read_file",
-            "Read a UTF-8 file by line (default 1500 lines / ~48 KB) or list a directory. Use offset and limit to page through larger files.",
+            "Read a UTF-8 file (default 1500 lines / ~48 KB; use offset/limit to page) or list a directory.",
             &["path"],
             json!({"path":string,"offset":int,"limit":int}),
         ),
@@ -101,7 +101,7 @@ pub(crate) fn specs(allowed: Option<&[String]>, child: bool) -> Vec<ToolSpec> {
         ),
         spec(
             "edit_file",
-            "Replace exact text in a file. Pass either a single old_string/new_string pair or an atomic `edits` array of `{old_string, new_string, replace_all?}` objects to batch multiple edits to one file in a single call. Read the file first.",
+            "Replace exact text in a file using old_string/new_string or an atomic `edits` array. Read the file first.",
             &["path"],
             json!({
                 "path": string,
@@ -124,13 +124,13 @@ pub(crate) fn specs(allowed: Option<&[String]>, child: bool) -> Vec<ToolSpec> {
         ),
         spec(
             "apply_patch",
-            "Apply a Codex patch (*** Begin Patch, Add/Update/Delete File, @@ hunks, *** End Patch). For an individual file, pass path and a unified diff.",
+            "Apply a multi-file Codex patch (*** Begin Patch ... *** End Patch), or pass path + unified diff for one file.",
             &["patch"],
             json!({"path":string,"patch":string}),
         ),
         spec(
             "search",
-            "Search file contents with a regex pattern or find paths with a glob. Respects ignore files. Paths are relative to the search directory.",
+            "Search file contents (regex) or find paths (glob), respecting ignore files.",
             &[],
             json!({"pattern":string,"glob":string,"path":string,"limit":int,"literal":boolean}),
         ),
@@ -138,7 +138,7 @@ pub(crate) fn specs(allowed: Option<&[String]>, child: bool) -> Vec<ToolSpec> {
     if !child {
         tools.push(spec(
             "subagent",
-            "Delegate a focused task to a separate model context in this workspace. Optionally specify `role` (propagated to MCP servers as host-enforced identity) and `tools` (tool allowlist).",
+            "Delegate a focused task to a subagent in this workspace (optional `role` and `tools` allowlist).",
             &["task"],
             json!({
                 "task": string,
