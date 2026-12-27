@@ -4,6 +4,100 @@ use std::sync::OnceLock;
 
 use serde::Deserialize;
 
+/// Known provider endpoints mapped to their `model_catalog.json` namespace.
+/// Used for local limit lookup only; custom URLs remain unqualified so the
+/// upstream request keeps its original model ID untouched.
+fn catalog_provider_for_url(base_url: &str) -> Option<&'static str> {
+    let trimmed = base_url.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        return None;
+    }
+    const KNOWN_ENDPOINTS: &[(&str, &str)] = &[
+        ("https://api.anthropic.com", "anthropic"),
+        ("https://api.anthropic.com/v1", "anthropic"),
+        ("https://api.openai.com/v1", "openai"),
+        ("https://api.openai.com/v1/responses", "openai"),
+        ("https://generativelanguage.googleapis.com/v1beta", "gemini"),
+        (
+            "https://generativelanguage.googleapis.com/v1beta/openai",
+            "gemini",
+        ),
+        ("https://api.deepseek.com", "deepseek"),
+        ("https://api.deepseek.com/v1", "deepseek"),
+        ("https://api.groq.com/openai/v1", "groq"),
+        ("https://api.kimi.com/coding/v1", "moonshot-coding"),
+        ("https://api.moonshot.ai/v1", "moonshot"),
+        (
+            "https://dashscope.aliyuncs.com/compatible-mode/v1",
+            "dashscope",
+        ),
+        ("https://api.minimaxi.com/v1", "minimax-cn"),
+        ("https://api.minimax.io/v1", "minimax"),
+        ("https://api.z.ai/api/coding/paas/v4", "zai-coding"),
+        ("https://api.z.ai/api/paas/v4", "zai"),
+        ("https://open.bigmodel.cn/api/paas/v4", "zhipu"),
+        ("https://integrate.api.nvidia.com/v1", "nvidia"),
+        ("https://openrouter.ai/api/v1", "openrouter"),
+        ("https://api.orcarouter.ai/v1", "orcarouter"),
+        ("https://api.nodecode.ai/v1", "nodecode"),
+        ("https://api.hopscotchlabs.ai/v1", "hopscotch"),
+        ("https://api.martllm.com/v1", "martllm"),
+        ("https://api.trustedrouter.com/v1", "trustedrouter"),
+        ("https://api.scrokroad.com/v1", "scrokroad"),
+        ("https://infer.gaac.cloud", "gaac"),
+        ("https://infer.gaac.cloud/v1", "gaac"),
+        ("wss://infer.gaac.cloud/v1/oasp/ws", "gaac"),
+        ("https://api.r9s.ai/v1", "r9s"),
+    ];
+    let url = url::Url::parse(trimmed).ok()?;
+    if !url.username().is_empty() || url.password().is_some() || url.port().is_some() {
+        return None;
+    }
+    if url.scheme() == "https" && url.host_str().is_some_and(crate::vertex::is_vertex_host) {
+        return Some("vertex");
+    }
+    // Only normalize the exact protocol suffixes that HttpProvider appends.
+    // Keep proxy prefixes and non-default ports out of the provider namespace.
+    let origin = &url[..url::Position::BeforePath];
+    let path = url.path().trim_end_matches('/');
+    let base = ["/chat/completions", "/responses", "/messages"]
+        .iter()
+        .find_map(|suffix| path.strip_suffix(suffix))
+        .unwrap_or(path);
+    let base = if base.is_empty() && path.is_empty() {
+        if url.host_str() == Some("generativelanguage.googleapis.com") {
+            "/v1beta"
+        } else {
+            "/v1"
+        }
+    } else if base.starts_with("/v1beta/models/") && base.ends_with(":streamGenerateContent") {
+        "/v1beta"
+    } else {
+        base
+    };
+    KNOWN_ENDPOINTS.iter().find_map(|(endpoint, provider)| {
+        let expected = endpoint.strip_prefix(origin)?;
+        (expected == base || expected == path).then_some(*provider)
+    })
+}
+
+/// Qualify known provider/router IDs for local limit lookup only. The upstream
+/// request keeps its original model ID, including any vendor prefix.
+pub fn catalog_model_id<'a>(base_url: &str, model: &'a str) -> std::borrow::Cow<'a, str> {
+    let id = model.trim();
+    if id.is_empty() {
+        return model.into();
+    }
+    if let Some(provider) = catalog_provider_for_url(base_url)
+        && !id
+            .split_once('/')
+            .is_some_and(|(name, _)| name.eq_ignore_ascii_case(provider))
+    {
+        return format!("{provider}/{id}").into();
+    }
+    model.into()
+}
+
 const RAW_CATALOG: &str = include_str!("../../../model_catalog.json");
 
 /// Context window and output token limits for a cataloged model.

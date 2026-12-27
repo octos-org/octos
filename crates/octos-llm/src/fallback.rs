@@ -393,13 +393,18 @@ impl FallbackProvider {
         for (pos, &idx) in order.iter().enumerate() {
             let entry = &self.providers[idx];
             let mut route_req = request.clone();
-            // Resolve an unset budget on the backup itself. The primary wire
-            // default may exceed the backup limit or omit the field entirely.
-            if let Some(limit) = entry.max_output_tokens.filter(|&n| n > 0)
-                && (route_req.options.max_output_tokens == 0
-                    || route_req.options.max_output_tokens > limit)
-            {
-                route_req.options.max_output_tokens = limit;
+            if let Some(limit) = entry.max_output_tokens.filter(|&n| n > 0) {
+                let requested = route_req.options.max_output_tokens;
+                route_req.options.max_output_tokens = if requested == 0 {
+                    entry
+                        .provider
+                        .default_max_output_tokens()
+                        .filter(|&n| n > 0)
+                        .unwrap_or(limit)
+                        .min(limit)
+                } else {
+                    requested.min(limit)
+                };
             }
             if let Some(ref logical_id) = logical_context {
                 route_req.context_id = self.route_context_id(logical_id, idx).await;
@@ -1553,6 +1558,10 @@ mod tests {
         }
 
         impl LlmProvider for RecordingProvider {
+            fn default_max_output_tokens(&self) -> Option<u32> {
+                Some(32_768)
+            }
+
             fn stream(&self, req: Request) -> BoxStream<'static, Result<Event, Error>> {
                 self.seen_max
                     .lock()
@@ -1634,7 +1643,7 @@ mod tests {
         // Second call hits backup first while primary is on cooldown — still clamped to 65_536.
         let ev2: Vec<_> = fp_fail.stream(make_req(128_000)).collect().await;
         assert!(ev2.iter().all(Result::is_ok));
-        // Smaller request below backup limit passes through unchanged; an unset request takes the backup limit.
+        // Smaller request below backup limit passes through unchanged; an unset request takes the scaled default.
         let ev3: Vec<_> = fp_fail.stream(make_req(16_384)).collect().await;
         assert!(ev3.iter().all(Result::is_ok));
         let ev4: Vec<_> = fp_fail.stream(make_req(0)).collect().await;
@@ -1642,7 +1651,7 @@ mod tests {
         assert_eq!(*primary_fail_seen.lock().unwrap(), vec![128_000]);
         assert_eq!(
             *backup_seen.lock().unwrap(),
-            vec![65_536, 65_536, 16_384, 65_536]
+            vec![65_536, 65_536, 16_384, 32_768]
         );
 
         // 3. When request omits max_output_tokens, a small-output backup

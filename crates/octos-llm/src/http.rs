@@ -752,7 +752,14 @@ impl HttpProvider {
         }
     }
 
-    async fn run(&self, request: Request, tx: &mpsc::Sender<Result<Event, Error>>) {
+    fn resolve_output_budget(&self, options: &mut crate::Options) {
+        if options.max_output_tokens == 0 {
+            options.max_output_tokens = self.default_max_output_tokens().unwrap_or_default();
+        }
+    }
+
+    async fn run(&self, mut request: Request, tx: &mpsc::Sender<Result<Event, Error>>) {
+        self.resolve_output_budget(&mut request.options);
         if let Some(oasp) = &self.oasp {
             let mut n = 0usize;
             loop {
@@ -898,6 +905,11 @@ impl HttpProvider {
 }
 
 impl LlmProvider for HttpProvider {
+    fn default_max_output_tokens(&self) -> Option<u32> {
+        let id = crate::catalog_model_id(self.endpoint.as_str(), &self.model);
+        crate::model_limits(&id).map(crate::ModelLimits::default_max_output_tokens)
+    }
+
     fn stream(&self, request: Request) -> BoxStream<'static, Result<Event, Error>> {
         let provider = self.clone();
         let (send, receive) = mpsc::channel(64);
@@ -1232,6 +1244,52 @@ mod tests {
 
     use super::*;
     use crate::{Message, Options, Role, StopReason};
+
+    #[test]
+    fn direct_route_defaults_match_the_catalog_without_rewriting_model_ids() {
+        for suffix in [
+            "",
+            "/v1/",
+            "/v1/chat/completions",
+            "/v1/chat/completions?test=1",
+        ] {
+            let url = format!("https://api.orcarouter.ai{suffix}");
+            let model = "kimi/kimi-k2.6";
+            assert_eq!(
+                crate::catalog_model_id(&url, model),
+                "orcarouter/kimi/kimi-k2.6"
+            );
+            let provider = HttpProvider::new(Protocol::OpenAi, &url, None, model).unwrap();
+            let mut options = Options::default();
+            provider.resolve_output_budget(&mut options);
+            assert_eq!(options.max_output_tokens, 32_768);
+            assert_eq!(provider.model.as_ref(), model);
+            options.max_output_tokens = 12_345;
+            provider.resolve_output_budget(&mut options);
+            assert_eq!(options.max_output_tokens, 12_345);
+        }
+        for url in [
+            "https://api.orcarouter.ai/proxy/v1/chat/completions",
+            "https://api.orcarouter.ai:444/v1",
+            "https://api.orcarouter.ai.example.org/v1",
+        ] {
+            assert_eq!(
+                crate::catalog_model_id(url, "kimi/kimi-k2.6"),
+                "kimi/kimi-k2.6"
+            );
+        }
+        for (url, id) in [
+            ("https://api.anthropic.com/v1/messages", "anthropic/m"),
+            ("https://api.openai.com/v1/responses", "openai/m"),
+            ("wss://infer.gaac.cloud/v1/oasp/ws", "gaac/m"),
+            (
+                "https://openrouter.ai/api/v1/chat/completions",
+                "openrouter/m",
+            ),
+        ] {
+            assert_eq!(crate::catalog_model_id(url, "m"), id);
+        }
+    }
 
     #[test]
     fn parse_retry_after_and_max_retries_policy() {
