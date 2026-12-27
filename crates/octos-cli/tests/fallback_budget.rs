@@ -63,6 +63,10 @@ async fn stored_backup_retries_only_when_the_request_can_change() {
             .args(["chat", "--data-dir"])
             .arg(&data)
             .args(["--prompt", "test", "--json", "--max-output-tokens", budget]);
+        let measure = budget == "32768";
+        if measure {
+            cmd.env("OCTOS_REQUEST_SIZES", "1");
+        }
         if let Some(effort) = effort {
             cmd.args(["--effort", effort]);
         }
@@ -71,6 +75,17 @@ async fn stored_backup_retries_only_when_the_request_can_change() {
             .unwrap()
             .unwrap();
         let stderr = String::from_utf8_lossy(&out.stderr);
+        let sizes: Vec<_> = stderr
+            .lines()
+            .filter_map(|line| line.strip_prefix("LLM request sizes "))
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .collect();
+        assert_eq!(sizes.len(), if measure { expected.len() } else { 0 });
+        for entry in sizes {
+            assert!(entry["tool_count"].as_u64().unwrap() > 0);
+            assert!(entry.as_object().unwrap().values().all(Value::is_u64));
+        }
+        assert!(!String::from_utf8_lossy(&out.stdout).contains("LLM request sizes"));
         assert!(!out.status.success(), "{stderr}");
         assert!(
             stderr.contains("Output truncated how=stop max_output_tokens=65536 "),

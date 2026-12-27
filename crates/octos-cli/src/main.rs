@@ -4,6 +4,7 @@ mod ext;
 mod goal_cli;
 mod memory_cli;
 mod migrate;
+mod request_sizes;
 
 use std::collections::BTreeMap;
 use std::io::{self, IsTerminal, Read, Write};
@@ -1176,6 +1177,12 @@ async fn run_chat(data_dir: PathBuf, args: ChatArgs) -> Result<()> {
     // Validate/load embedder from env + <data_dir>/config.json (`file_cfg.embedding` already parsed above).
     let _ = &file_cfg.embedding;
     let embedder = default_embedder(&data_dir);
+    let provider: Arc<dyn octos_llm::LlmProvider> =
+        if std::env::var("OCTOS_REQUEST_SIZES").as_deref() == Ok("1") {
+            Arc::new(request_sizes::Measured(provider))
+        } else {
+            provider
+        };
     let mut agent = Agent::new(provider, agent_config).with_mcp(mcp);
     match MemoryHandle::open(&data_dir, embedder) {
         Ok(mem) => agent = agent.with_memory(mem),
