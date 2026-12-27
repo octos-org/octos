@@ -1677,7 +1677,9 @@ impl octos_kernel::Hook for Policy<'_> {
             (left <= deadline_warning_window(secs)).then_some(left)
         });
         if state.wrap_up_remaining.is_some() {
-            // Recovery and telemetry must use the same limit as the wire request.
+            // Latch both active and base limits so post-recovery restores never bounce back up.
+            state.base_model.max_output_tokens =
+                state.base_model.max_output_tokens.min(WRAP_UP_LIMIT);
             state.model.max_output_tokens = state.model.max_output_tokens.min(WRAP_UP_LIMIT);
         }
         options.clone_from(&state.model);
@@ -1785,7 +1787,7 @@ impl octos_kernel::Hook for Policy<'_> {
         };
         let model = &mut state.model;
         let cap = small_window_output_limit(self.config.context_window, self.fixed)
-            .unwrap_or_else(|| (self.config.context_window / 2).clamp(1024, 65_536) as u32);
+            .unwrap_or_else(|| (self.config.context_window / 2).clamp(1024, 32_768) as u32);
         let larger = model
             .max_output_tokens
             .saturating_mul(2)
@@ -1933,7 +1935,7 @@ const OUTPUT_RESERVE_FLOOR: usize = 16_384;
 const WRAP_UP_LIMIT: u32 = 8192;
 
 fn deadline_warning_window(deadline_secs: u64) -> std::time::Duration {
-    let window_secs = (deadline_secs / 5).clamp(30, 120).min(deadline_secs);
+    let window_secs = (deadline_secs / 4).clamp(60, 240).min(deadline_secs);
     std::time::Duration::from_secs(window_secs)
 }
 
