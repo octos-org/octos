@@ -1687,6 +1687,7 @@ name = "octos-cli"
 version = "3.0.0"
 dependencies = [
  "async-trait",
+ "axum",
  "cap-fs-ext",
  "cap-primitives",
  "clap",
