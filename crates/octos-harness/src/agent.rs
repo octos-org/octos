@@ -1000,6 +1000,7 @@ struct Policy<'a> {
 struct State {
     started_at: Option<std::time::Instant>,
     deadline_nudged: bool,
+    deadline_nudged_this_request: bool,
     wrap_up_remaining: Option<std::time::Duration>,
     /// Where the current task starts in the session; compaction keeps it.
     task: usize,
@@ -1554,16 +1555,51 @@ impl octos_kernel::Hook for Policy<'_> {
             return None;
         }
         state.deadline_nudged = true;
+        state.deadline_nudged_this_request = true;
         Some(format!(
             "[TIME BUDGET] About {}s remain in this turn's time budget. Finish and verify the requested work now. Avoid new exploration and large outputs.",
             remaining.as_secs()
         ))
     }
 
+    fn before_stream(&self, iteration: usize, options: &Options) {
+        let (
+            base_max_output_tokens,
+            wrap_up_active,
+            wrap_up_injected,
+            recovered_tokens,
+            remaining_secs,
+        ) = {
+            let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            (
+                state.base_model.max_output_tokens,
+                state.wrap_up_remaining.is_some(),
+                state.deadline_nudged_this_request,
+                state.recovered_tokens,
+                state.wrap_up_remaining.map(|d| d.as_secs()),
+            )
+        };
+        self.host.event(TurnEvent::Telemetry {
+            data: serde_json::json!({
+                "phase": "request_budget",
+                "iteration": iteration,
+                "request_max_output_tokens": options.max_output_tokens,
+                "base_max_output_tokens": base_max_output_tokens,
+                "wrap_up_active": wrap_up_active,
+                "wrap_up_injected": wrap_up_injected,
+                "recovered_tokens": recovered_tokens,
+                "remaining_secs": remaining_secs,
+                "deadline_secs": self.config.deadline_secs,
+                "reasoning_off": matches!(options.effort, Some(Effort::Off)),
+            }),
+        });
+    }
+
     async fn before_request(&self, history: &mut Vec<Message>, options: &mut Options) {
         let est_history = context::estimate(history);
         let (budget, task, over, est_budget) = {
             let state = &mut *self.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.deadline_nudged_this_request = false;
             let divisor = if state.recovered_tokens { 2 } else { 4 };
             let reserve_cap = (self.config.context_window / divisor).max(OUTPUT_RESERVE_FLOOR);
             let output_reserve = (state.model.max_output_tokens as usize).min(reserve_cap);
@@ -4852,5 +4888,272 @@ mod tests {
                 && b.kind == SemanticBoundaryKindHint::BranchPoint
                 && b.tier.as_deref() == Some("l1.5")
         }));
+    }
+
+    struct TelemetryCaptureHook {
+        events: Arc<Mutex<Vec<serde_json::Value>>>,
+    }
+
+    impl Hook for TelemetryCaptureHook {
+        fn event(&self, event: TurnEvent) {
+            if let TurnEvent::Telemetry { data } = event
+                && data.get("phase").and_then(serde_json::Value::as_str) == Some("request_budget")
+            {
+                self.events.lock().unwrap().push(data);
+            }
+        }
+    }
+
+    fn assert_request_budget_whitelist(data: &serde_json::Value) {
+        let obj = data
+            .as_object()
+            .expect("request_budget telemetry must be a JSON object");
+        let expected: std::collections::BTreeSet<&str> = [
+            "phase",
+            "iteration",
+            "request_max_output_tokens",
+            "base_max_output_tokens",
+            "wrap_up_active",
+            "wrap_up_injected",
+            "recovered_tokens",
+            "remaining_secs",
+            "deadline_secs",
+            "reasoning_off",
+        ]
+        .into_iter()
+        .collect();
+        let actual: std::collections::BTreeSet<&str> = obj.keys().map(String::as_str).collect();
+        assert_eq!(
+            actual, expected,
+            "request_budget telemetry keys must stay strictly within non-sensitive whitelist"
+        );
+        let serialized = data.to_string();
+        assert!(!serialized.contains("http://"));
+        assert!(!serialized.contains("https://"));
+        assert!(!serialized.contains("sk-"));
+    }
+
+    #[tokio::test]
+    async fn request_budget_telemetry_tracks_pending_nudge_preemption_and_whitelist() {
+        struct PreemptProvider {
+            seen_limits: Arc<Mutex<Vec<u32>>>,
+            step: AtomicUsize,
+        }
+        impl LlmProvider for PreemptProvider {
+            fn stream(
+                &self,
+                req: Request,
+            ) -> futures::stream::BoxStream<'static, Result<Event, octos_llm::Error>> {
+                self.seen_limits
+                    .lock()
+                    .unwrap()
+                    .push(req.options.max_output_tokens);
+                let step = self.step.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Box::pin(futures::stream::once(async move {
+                    match step {
+                        // Iteration 1: outside warning window (61s > 60s). Return empty reply so
+                        // kernel queues `pending_nudge` and wait 1.1s to enter warning window.
+                        0 => {
+                            tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+                            Ok(Event::Done {
+                                reason: StopReason::EndTurn,
+                                blocks: vec![],
+                            })
+                        }
+                        // Iteration 2: inside warning window, but `pending_nudge` preempts `request_nudge`.
+                        // Emit a read_file call so iteration 3 runs without `pending_nudge`.
+                        1 => Ok(Event::Done {
+                            reason: StopReason::ToolUse,
+                            blocks: vec![Block::ToolCall(ToolCall {
+                                id: "c_budget_1".into(),
+                                name: "read_file".into(),
+                                arguments: serde_json::json!({"path": "note.txt"}),
+                                signature: None,
+                                invalid_arguments: false,
+                            })],
+                        }),
+                        // Iteration 3: `request_nudge` injects wrap-up reminder. Emit another tool call.
+                        2 => Ok(Event::Done {
+                            reason: StopReason::ToolUse,
+                            blocks: vec![Block::ToolCall(ToolCall {
+                                id: "c_budget_2".into(),
+                                name: "read_file".into(),
+                                arguments: serde_json::json!({"path": "note.txt"}),
+                                signature: None,
+                                invalid_arguments: false,
+                            })],
+                        }),
+                        // Iteration 4: wrap-up already injected once; active=true, injected=false.
+                        _ => Ok(Event::Done {
+                            reason: StopReason::EndTurn,
+                            blocks: vec![Block::Text {
+                                text: "done".into(),
+                            }],
+                        }),
+                    }
+                }))
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("note.txt"), "ok\n").unwrap();
+        let seen_limits = Arc::new(Mutex::new(Vec::new()));
+        let provider = Arc::new(PreemptProvider {
+            seen_limits: seen_limits.clone(),
+            step: AtomicUsize::new(0),
+        });
+        let mut config = AgentConfig {
+            sandbox: false,
+            require_approval: false,
+            deadline_secs: Some(61),
+            ..AgentConfig::default()
+        };
+        config.model.max_output_tokens = 16_384;
+        let agent = Agent::new(provider, config);
+        let mut session = Session::new(dir.path()).unwrap();
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let hook = TelemetryCaptureHook {
+            events: captured.clone(),
+        };
+        let reply = agent
+            .turn(&mut session, "check note", &hook, &CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(reply.text, "done");
+
+        let events = captured.lock().unwrap();
+        let limits = seen_limits.lock().unwrap();
+        assert_eq!(events.len(), 4);
+        assert_eq!(limits.len(), 4);
+        for (ev, &seen_limit) in events.iter().zip(limits.iter()) {
+            assert_request_budget_whitelist(ev);
+            assert_eq!(
+                ev["request_max_output_tokens"].as_u64().unwrap(),
+                u64::from(seen_limit)
+            );
+        }
+        // Iteration 1: before warning window.
+        assert_eq!(events[0]["wrap_up_active"], serde_json::json!(false));
+        assert_eq!(events[0]["wrap_up_injected"], serde_json::json!(false));
+        // Iteration 2: warning window active, but `pending_nudge` preempted `request_nudge`.
+        assert_eq!(events[1]["wrap_up_active"], serde_json::json!(true));
+        assert_eq!(events[1]["wrap_up_injected"], serde_json::json!(false));
+        assert!(
+            events[1]["request_max_output_tokens"].as_u64().unwrap() <= u64::from(WRAP_UP_LIMIT)
+        );
+        // Iteration 3: `request_nudge` actually injected.
+        assert_eq!(events[2]["wrap_up_active"], serde_json::json!(true));
+        assert_eq!(events[2]["wrap_up_injected"], serde_json::json!(true));
+        // Iteration 4: one-shot reminder already sent; active stays true, injected is false.
+        assert_eq!(events[3]["wrap_up_active"], serde_json::json!(true));
+        assert_eq!(events[3]["wrap_up_injected"], serde_json::json!(false));
+    }
+
+    #[tokio::test]
+    async fn request_budget_telemetry_emits_nothing_when_cancelled() {
+        struct PanicProvider;
+        impl LlmProvider for PanicProvider {
+            fn stream(
+                &self,
+                _req: Request,
+            ) -> futures::stream::BoxStream<'static, Result<Event, octos_llm::Error>> {
+                panic!("provider must not be called when cancelled");
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let agent = Agent::new(Arc::new(PanicProvider), AgentConfig::default());
+        let mut session = Session::new(dir.path()).unwrap();
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let hook = TelemetryCaptureHook {
+            events: captured.clone(),
+        };
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        let err = agent.turn(&mut session, "hi", &hook, &cancel).await;
+        assert!(err.is_err());
+        assert!(captured.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn request_budget_telemetry_tracks_truncation_recovery_limit() {
+        struct TruncateProvider {
+            seen_limits: Arc<Mutex<Vec<u32>>>,
+            step: AtomicUsize,
+        }
+        impl LlmProvider for TruncateProvider {
+            fn stream(
+                &self,
+                req: Request,
+            ) -> futures::stream::BoxStream<'static, Result<Event, octos_llm::Error>> {
+                self.seen_limits
+                    .lock()
+                    .unwrap()
+                    .push(req.options.max_output_tokens);
+                let step = self.step.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Box::pin(futures::stream::once(async move {
+                    if step == 0 {
+                        Ok(Event::Done {
+                            reason: StopReason::MaxTokens,
+                            blocks: vec![Block::Text {
+                                text: "partial".into(),
+                            }],
+                        })
+                    } else {
+                        Ok(Event::Done {
+                            reason: StopReason::EndTurn,
+                            blocks: vec![Block::Text {
+                                text: "complete".into(),
+                            }],
+                        })
+                    }
+                }))
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let seen_limits = Arc::new(Mutex::new(Vec::new()));
+        let provider = Arc::new(TruncateProvider {
+            seen_limits: seen_limits.clone(),
+            step: AtomicUsize::new(0),
+        });
+        let mut config = AgentConfig {
+            sandbox: false,
+            require_approval: false,
+            ..AgentConfig::default()
+        };
+        config.model.max_output_tokens = 16_384;
+        config.model.effort = Some(Effort::High);
+        let agent = Agent::new(provider, config);
+        let mut session = Session::new(dir.path()).unwrap();
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let hook = TelemetryCaptureHook {
+            events: captured.clone(),
+        };
+        let reply = agent
+            .turn(
+                &mut session,
+                "write summary",
+                &hook,
+                &CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(reply.text, "complete");
+
+        let events = captured.lock().unwrap();
+        let limits = seen_limits.lock().unwrap();
+        assert_eq!(events.len(), 2);
+        assert_eq!(limits.len(), 2);
+        for (ev, &seen_limit) in events.iter().zip(limits.iter()) {
+            assert_request_budget_whitelist(ev);
+            assert_eq!(
+                ev["request_max_output_tokens"].as_u64().unwrap(),
+                u64::from(seen_limit)
+            );
+        }
+        assert_eq!(events[0]["recovered_tokens"], serde_json::json!(false));
+        assert_eq!(events[1]["recovered_tokens"], serde_json::json!(true));
+        assert_eq!(events[1]["reasoning_off"], serde_json::json!(true));
+        assert!(limits[1] > limits[0]);
     }
 }
