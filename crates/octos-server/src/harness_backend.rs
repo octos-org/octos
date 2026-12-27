@@ -971,6 +971,29 @@ impl Hook for HarnessHook {
                     output,
                 });
             }
+            HarnessEvent::Deliverable { path } => {
+                let p = Path::new(&path);
+                let filename = p
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or(&path)
+                    .to_string();
+                let ext = p
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .map(str::to_ascii_lowercase)
+                    .unwrap_or_default();
+                let mime_type = if ext.is_empty() {
+                    None
+                } else {
+                    Some(crate::notebook_chunk::guess_mime(&ext).to_string())
+                };
+                let _ = self.events.send(TurnEvent::FileAttached {
+                    handle: path,
+                    filename,
+                    mime_type,
+                });
+            }
             HarnessEvent::ToolFinished {
                 id,
                 name,

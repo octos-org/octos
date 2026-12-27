@@ -152,6 +152,10 @@ pub enum TurnEvent {
         id: String,
         output: String,
     },
+    /// A tool produced a workspace deliverable file (e.g. a completed workflow report).
+    Deliverable {
+        path: String,
+    },
     ToolFinished {
         id: String,
         name: String,

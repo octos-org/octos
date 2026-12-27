@@ -235,6 +235,136 @@ async fn ingest_workspace_file(
     ingest_local_path(&path, title, params.mime_type.clone()).await
 }
 
+fn is_internal_scratch_rel(rel: &str) -> bool {
+    let normalized = rel.replace('\\', "/");
+    let trimmed = normalized.trim_start_matches("./");
+    let segs: Vec<&str> = trimmed.split('/').filter(|s| !s.is_empty()).collect();
+    segs.iter().any(|s| matches!(*s, ".octos" | "__pycache__"))
+        || matches!(segs.first().copied(), Some("tmp" | ".tmp"))
+}
+
+fn is_auto_indexable_deliverable_ext(ext: &str) -> bool {
+    matches!(
+        ext,
+        "md" | "markdown"
+            | "txt"
+            | "html"
+            | "htm"
+            | "pdf"
+            | "docx"
+            | "pptx"
+            | "xlsx"
+            | "csv"
+            | "tsv"
+            | "json"
+            | "yaml"
+            | "yml"
+    )
+}
+
+fn extract_markdown_heading_title(raw: &str) -> Option<String> {
+    let mut lines = raw.lines().peekable();
+    if lines.peek().map(|l| l.trim()) == Some("---") {
+        lines.next();
+        for line in lines.by_ref() {
+            if line.trim() == "---" {
+                break;
+            }
+        }
+    }
+    for line in lines {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some(heading) = trimmed.strip_prefix('#') {
+            let clean = heading.trim_start_matches('#').trim();
+            if !clean.is_empty() {
+                let title: String = clean.chars().take(120).collect();
+                return Some(title);
+            }
+        }
+        break;
+    }
+    None
+}
+
+/// Normalize a deliverable path strictly inside `sess.workspace_root` into a
+/// workspace-relative forward-slash path, rejecting internal scratch paths.
+pub(crate) fn workspace_relative_deliverable(
+    workspace_root: &Path,
+    raw_path: &str,
+) -> Option<(String, PathBuf)> {
+    let trimmed = raw_path.trim();
+    if trimmed.is_empty() || trimmed.starts_with("up/") || trimmed.starts_with("pf/") {
+        return None;
+    }
+    let canon_root = workspace_root.canonicalize().ok()?;
+    let candidate = Path::new(trimmed);
+    let rel_input = if candidate.is_absolute() {
+        let canon = candidate.canonicalize().ok()?;
+        let rel = canon.strip_prefix(&canon_root).ok()?;
+        rel.to_string_lossy().replace('\\', "/")
+    } else {
+        trimmed.replace('\\', "/")
+    };
+    let resolved = resolve_under_root(workspace_root, Some(&rel_input)).ok()?;
+    if !resolved.is_file() {
+        return None;
+    }
+    let rel = resolved
+        .strip_prefix(&canon_root)
+        .ok()?
+        .to_string_lossy()
+        .replace('\\', "/");
+    if rel.is_empty() || is_internal_scratch_rel(&rel) {
+        return None;
+    }
+    Some((rel, resolved))
+}
+
+/// Auto-ingest a completed workspace deliverable (e.g. a `deep_research` Markdown report)
+/// into structured Notebook chunks. Returns `Ok(None)` for scratch paths, out-of-workspace
+/// paths, or non-indexable binary outputs (such as images/audio).
+pub(crate) async fn ingest_workspace_deliverable(
+    sess: &SessionSummary,
+    raw_path: &str,
+) -> Result<Option<(String, IngestedSource)>, RpcError> {
+    let Some((rel, resolved)) =
+        workspace_relative_deliverable(Path::new(&sess.workspace_root), raw_path)
+    else {
+        return Ok(None);
+    };
+    let ext = resolved
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+    if !is_auto_indexable_deliverable_ext(&ext) {
+        return Ok(None);
+    }
+    let fallback_title = resolved
+        .file_name()
+        .and_then(|s| s.to_str())
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| rel.clone());
+    let title = if matches!(ext.as_str(), "md" | "markdown") {
+        tokio::fs::read(&resolved)
+            .await
+            .ok()
+            .and_then(|bytes| {
+                let prefix_len = bytes.len().min(4096);
+                let head = String::from_utf8_lossy(&bytes[..prefix_len]);
+                extract_markdown_heading_title(&head)
+            })
+            .unwrap_or(fallback_title)
+    } else {
+        fallback_title
+    };
+    let ingested = ingest_local_path(&resolved, title, None).await?;
+    Ok(Some((rel, ingested)))
+}
+
 async fn ingest_local_path(
     path: &Path,
     title: String,

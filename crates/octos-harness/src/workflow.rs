@@ -579,20 +579,30 @@ impl WorkflowRunner<'_> {
 
         let finalized = if status == "completed" {
             self.emit_progress(call_id, "[finalize] Assembling final deliverable…");
-            Some(
-                coord_mcp
-                    .call_json(
-                        &driver_tool,
-                        json!({
-                            "op": "finalize",
-                            "workflow": workflow,
-                            "workflow_id": workflow_id,
-                            "coordinator": coordinator,
-                            "tool_prefix": tool_prefix
-                        }),
-                    )
-                    .await?,
-            )
+            let fin = coord_mcp
+                .call_json(
+                    &driver_tool,
+                    json!({
+                        "op": "finalize",
+                        "workflow": workflow,
+                        "workflow_id": workflow_id,
+                        "coordinator": coordinator,
+                        "tool_prefix": tool_prefix
+                    }),
+                )
+                .await?;
+            if let Some(deliverable) = fin
+                .get("deliverable")
+                .or_else(|| prepared.get("deliverable"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                self.host.event(TurnEvent::Deliverable {
+                    path: deliverable.to_string(),
+                });
+            }
+            Some(fin)
         } else {
             None
         };

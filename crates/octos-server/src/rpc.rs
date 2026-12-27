@@ -1595,12 +1595,14 @@ async fn handle_turn_start(
 
     // Pump TurnEvents -> WebSocket notifications + SQLite assistant message persistence.
     let st = state.clone();
+    let sess_for_pump = sess.clone();
     let sid = sess.session_id.clone();
     let tid = turn_id.clone();
     tokio::spawn(async move {
         let mut slot_guard = slot_guard;
         let mut streamed_text = String::new();
         let mut streamed_reasoning = String::new();
+        let mut turn_deliverables: Vec<octos_ui_protocol::MediaAttachment> = Vec::new();
         let mut completed = false;
         let mut forwarded_cancel = slot_handle.is_cancelled();
         if forwarded_cancel {
@@ -1758,12 +1760,42 @@ async fn handle_turn_start(
                     filename,
                     mime_type,
                 } => {
+                    let resolved_deliverable =
+                        crate::notebook_ingest::workspace_relative_deliverable(
+                            Path::new(&sess_for_pump.workspace_root),
+                            &handle,
+                        );
+                    let size_bytes = resolved_deliverable
+                        .as_ref()
+                        .and_then(|(_, abs)| std::fs::metadata(abs).ok().map(|m| m.len()));
+                    let deliverable_ref =
+                        resolved_deliverable.map(|(rel, _)| rel).unwrap_or(handle);
+                    if !deliverable_ref.is_empty()
+                        && !turn_deliverables
+                            .iter()
+                            .any(|item| item.handle == deliverable_ref)
+                    {
+                        turn_deliverables.push(octos_ui_protocol::MediaAttachment {
+                            handle: deliverable_ref.clone(),
+                            filename: filename.clone(),
+                            mime_type: mime_type.clone(),
+                            size_bytes,
+                        });
+                    }
                     st.hub.emit_session_event(
                         &sid,
                         Some(&tid),
                         events::FILE_ATTACHED,
-                        json!({ "handle": handle, "filename": filename, "mime_type": mime_type }),
+                        json!({
+                            "handle": deliverable_ref,
+                            "path": deliverable_ref,
+                            "filename": filename,
+                            "mime_type": mime_type,
+                            "size_bytes": size_bytes,
+                        }),
                     );
+                    auto_import_deliverable_to_notebook(&st, &sess_for_pump, &deliverable_ref)
+                        .await;
                 }
                 TurnEvent::PlanUpdated { steps } => {
                     st.hub.emit_session_event(
@@ -1836,7 +1868,7 @@ async fn handle_turn_start(
                             content: &final_text,
                             reasoning: final_reasoning.as_deref(),
                             tool_calls: &tool_calls,
-                            media: &[],
+                            media: &turn_deliverables,
                             usage: usage.as_ref(),
                             citations: &citations,
                         });
@@ -1851,11 +1883,19 @@ async fn handle_turn_start(
                     {
                         let _ = st.store.update_session_title(&sid, &refined);
                     }
+                    let mut done_payload = json!({ "usage": usage, "citations": citations });
+                    if !turn_deliverables.is_empty() {
+                        let handles: Vec<&str> = turn_deliverables
+                            .iter()
+                            .map(|item| item.handle.as_str())
+                            .collect();
+                        done_payload["media"] = json!(handles);
+                    }
                     st.hub.emit_session_event(
                         &sid,
                         Some(&tid),
                         events::TURN_COMPLETED,
-                        json!({ "usage": usage, "citations": citations }),
+                        done_payload,
                     );
                     break;
                 }
@@ -1915,6 +1955,91 @@ async fn handle_turn_start(
         turn_id,
     })
     .unwrap_or(json!({})))
+}
+
+async fn auto_import_deliverable_to_notebook(
+    state: &Arc<AppState>,
+    sess: &SessionSummary,
+    raw_path: &str,
+) {
+    let ingested = match crate::notebook_ingest::ingest_workspace_deliverable(sess, raw_path).await
+    {
+        Ok(Some(pair)) => pair,
+        Ok(None) => return,
+        Err(err) => {
+            tracing::warn!(
+                session_id = %sess.session_id,
+                path = %raw_path,
+                error = %err.message,
+                "auto-import of workflow deliverable into notebook sources skipped"
+            );
+            return;
+        }
+    };
+    let (rel_path, doc) = ingested;
+    let existing = state
+        .store
+        .list_notebook_sources(&sess.session_id)
+        .ok()
+        .and_then(|sources| {
+            sources.into_iter().find(|s| {
+                s.kind == octos_ui_protocol::NotebookSourceKind::WorkspaceFile
+                    && s.workspace_path.as_deref() == Some(rel_path.as_str())
+            })
+        });
+    let result = if let Some(prev) = existing {
+        state
+            .store
+            .replace_notebook_source_content(
+                &sess.session_id,
+                &prev.id,
+                &doc.title,
+                doc.word_count,
+                &doc.chunks,
+            )
+            .map(|opt| opt.map(|source| ("updated", source)))
+    } else {
+        state
+            .store
+            .create_notebook_source(
+                octos_store::NewNotebookSource {
+                    session_id: sess.session_id.clone(),
+                    title: doc.title,
+                    kind: octos_ui_protocol::NotebookSourceKind::WorkspaceFile,
+                    status: octos_ui_protocol::NotebookSourceStatus::Ready,
+                    selected: true,
+                    mime_type: doc.mime_type,
+                    file_handle: None,
+                    workspace_path: Some(rel_path.clone()),
+                    source_url: None,
+                    sensitivity_label: None,
+                    page_count: doc.page_count,
+                    word_count: doc.word_count,
+                    error_message: None,
+                },
+                &doc.chunks,
+            )
+            .map(|source| Some(("added", source)))
+    };
+    match result {
+        Ok(Some((action, source))) => {
+            state.hub.emit_session_event(
+                &sess.session_id,
+                None,
+                events::NOTEBOOK_SOURCE_UPDATED,
+                json!({ "action": action, "source": source }),
+            );
+        }
+        Ok(None) => {}
+        Err(err) => {
+            tracing::warn!(
+                session_id = %sess.session_id,
+                path = %rel_path,
+                error = %err,
+                "failed to persist auto-imported deliverable notebook source"
+            );
+        }
+    }
 }
 
 fn resolve_scoped_profile_id<'a>(
@@ -3829,5 +3954,73 @@ mod tests {
 
         // Release turn 1 cleanly.
         release.notify_one();
+    }
+
+    #[tokio::test]
+    async fn auto_import_deliverable_upserts_report_into_notebook_sources_and_skips_scratch() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        std::fs::create_dir_all(ws.join("research/asml")).unwrap();
+        std::fs::create_dir_all(ws.join(".octos/tmp")).unwrap();
+        let report_path = ws.join("research/asml/report.md");
+        std::fs::write(
+            &report_path,
+            "# ASML Supply Chain Deep Research\n\nZeiss SMT supplies EUV optics [1].\n",
+        )
+        .unwrap();
+        std::fs::write(ws.join(".octos/tmp/draft.md"), "# Scratch\n\ntemp").unwrap();
+
+        let store = Arc::new(octos_store::Store::open(dir.path()).unwrap());
+        let user = store
+            .ensure_user_with_id("local", "local@octos.local", "Local", UserRole::Admin)
+            .unwrap();
+        let ws_str = ws.to_string_lossy().to_string();
+        let (profile, _) = store
+            .upsert_profile(&user.id, "Local", Some(&ws_str))
+            .unwrap();
+        let (sess, _) = store
+            .open_or_create_session(None, &profile.id, &user.id, &ws_str, None, None)
+            .unwrap();
+        let cfg = crate::ServerConfig::new(
+            "127.0.0.1:0".parse().unwrap(),
+            true,
+            dir.path().to_path_buf(),
+        );
+        let state =
+            crate::AppState::new(cfg, store, Arc::new(crate::backend::StubTurnBackend::new()));
+
+        // 1. Scratch files under .octos/ are ignored.
+        auto_import_deliverable_to_notebook(&state, &sess, ".octos/tmp/draft.md").await;
+        assert!(
+            state
+                .store
+                .list_notebook_sources(&sess.session_id)
+                .unwrap()
+                .is_empty()
+        );
+
+        // 2. Real report deliverable is indexed with Markdown heading title and selected=true.
+        auto_import_deliverable_to_notebook(&state, &sess, "research/asml/report.md").await;
+        let sources = state.store.list_notebook_sources(&sess.session_id).unwrap();
+        assert_eq!(sources.len(), 1);
+        assert_eq!(sources[0].title, "ASML Supply Chain Deep Research");
+        assert_eq!(
+            sources[0].workspace_path.as_deref(),
+            Some("research/asml/report.md")
+        );
+        assert!(sources[0].selected);
+        assert!(sources[0].chunk_count >= 1);
+
+        // 3. Re-running on an updated report updates the same source in place (no duplicate).
+        std::fs::write(
+            &report_path,
+            "# ASML Supply Chain Deep Research (v2)\n\nZeiss SMT and Neways Electronics [1][2].\n",
+        )
+        .unwrap();
+        auto_import_deliverable_to_notebook(&state, &sess, "research/asml/report.md").await;
+        let updated = state.store.list_notebook_sources(&sess.session_id).unwrap();
+        assert_eq!(updated.len(), 1);
+        assert_eq!(updated[0].id, sources[0].id);
+        assert_eq!(updated[0].title, "ASML Supply Chain Deep Research (v2)");
     }
 }
