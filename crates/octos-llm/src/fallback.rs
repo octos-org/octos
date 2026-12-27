@@ -417,25 +417,28 @@ impl FallbackProvider {
             while let Some(item) = stream.next().await {
                 match item {
                     Ok(ev) => {
-                        // Report the responding route only. Earlier attempts may have failed
-                        // over, and a shared provider can serve multiple turns concurrently.
                         if matches!(
                             &ev,
                             Event::Done {
                                 reason: crate::StopReason::MaxTokens,
                                 ..
                             }
-                        ) && let Some(limit) = entry.max_output_tokens.filter(|&n| n > 0)
-                            && tx
-                                .send(Ok(Event::Telemetry(serde_json::json!({
-                                    "phase": "route_truncation",
-                                    "max_output_tokens": sent,
-                                    "route_limit": limit,
-                                }))))
-                                .await
-                                .is_err()
+                        ) && entry.max_output_tokens.is_some()
                         {
-                            return;
+                            // A long generation can outlast the primary's cooldown.
+                            // Keep the observed budget separate from the next route's limit.
+                            let next_limit = self
+                                .candidate_order()
+                                .first()
+                                .and_then(|&next| self.providers[next].max_output_tokens);
+                            let data = serde_json::json!({
+                                "phase": "route_truncation",
+                                "max_output_tokens": sent,
+                                "next_route_limit": next_limit,
+                            });
+                            if tx.send(Ok(Event::Telemetry(data))).await.is_err() {
+                                return;
+                            }
                         }
                         emitted_any = true;
                         if tx.send(Ok(ev)).await.is_err() {
