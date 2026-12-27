@@ -16,8 +16,8 @@ pub struct ModelLimits {
 impl ModelLimits {
     /// Per-turn default output limit scaled to the model's own context window:
     /// respects small-output models (e.g. 4096 on Claude 3 Haiku), keeps 32K–64K
-    /// windows at <= 16_384, and lifts large-window models (>= 128K) up to 32_768
-    /// to avoid single-turn runaway streams exhausting wall-clock budgets.
+    /// windows at <= 16_384, and scales large windows proportionally (`window / 4`)
+    /// up to the model's cataloged `max_output_tokens` without a fixed ceiling.
     pub fn default_max_output_tokens(self) -> u32 {
         self.default_max_output_tokens_for_window(self.context_window)
     }
@@ -26,7 +26,8 @@ impl ModelLimits {
     /// effective context window (e.g. `OCTOS_CONTEXT_WINDOW` / `--context-window`).
     pub fn default_max_output_tokens_for_window(self, effective_context_window: usize) -> u32 {
         let window = effective_context_window.min(self.context_window);
-        let window_cap = (window / 4).clamp(16_384, 32_768) as u32;
+        let floor = (window / 2).clamp(1, 16_384);
+        let window_cap = u32::try_from((window / 4).max(floor)).unwrap_or(u32::MAX);
         self.max_output_tokens.clamp(1, window_cap)
     }
 }
@@ -132,8 +133,10 @@ mod tests {
     fn router_model_limits_preserve_provider_specific_ids() {
         let trusted = model_limits("trustedrouter/deepseek/deepseek-v4.1-flash").unwrap();
         assert_eq!(trusted.max_output_tokens, 943_718);
+        assert_eq!(trusted.default_max_output_tokens(), 262_144);
         let scrok = model_limits("scrokroad/deepseek-v4.1-flash-uncensored").unwrap();
         assert_eq!(scrok.max_output_tokens, 131_072);
+        assert_eq!(scrok.default_max_output_tokens(), 131_072);
         assert_eq!(
             model_limits("deepseek-v4.1-flash")
                 .unwrap()
@@ -147,10 +150,13 @@ mod tests {
         let opus46 = model_limits("anthropic/claude-opus-4-6").unwrap();
         assert_eq!(opus46.context_window, 1_000_000);
         assert_eq!(opus46.max_output_tokens, 128_000);
-        assert_eq!(opus46.default_max_output_tokens(), 32_768);
+        assert_eq!(opus46.default_max_output_tokens(), 128_000);
+        assert_eq!(opus46.default_max_output_tokens_for_window(16_384), 8_192);
         assert_eq!(opus46.default_max_output_tokens_for_window(32_768), 16_384);
         assert_eq!(opus46.default_max_output_tokens_for_window(49_152), 16_384);
         assert_eq!(opus46.default_max_output_tokens_for_window(65_536), 16_384);
+        assert_eq!(opus46.default_max_output_tokens_for_window(131_072), 32_768);
+        assert_eq!(opus46.default_max_output_tokens_for_window(262_144), 65_536);
 
         // Dot-separated OpenRouter ID and dated snapshot resolve to claude-opus-4-6.
         assert_eq!(model_limits("anthropic/claude-opus-4.6"), Some(opus46));
@@ -165,11 +171,13 @@ mod tests {
         let gemini3 = model_limits("models/gemini-3-flash-preview").unwrap();
         assert_eq!(gemini3.context_window, 1_048_576);
         assert_eq!(gemini3.max_output_tokens, 65_536);
+        assert_eq!(gemini3.default_max_output_tokens(), 65_536);
 
-        // GAAC DeepSeek-V4.1-Flash catalog entry (1M ctx, 384K max output).
+        // GAAC DeepSeek-V4.1-Flash catalog entry (1M ctx, 384K max output -> 256K window/4 default).
         let ds41 = model_limits("gaac/deepseek-v4.1-flash").unwrap();
         assert_eq!(ds41.context_window, 1_048_576);
         assert_eq!(ds41.max_output_tokens, 384_000);
+        assert_eq!(ds41.default_max_output_tokens(), 262_144);
         assert_eq!(model_limits("deepseek-v4.1-flash"), Some(ds41));
 
         // Boundary check: unrelated prefix (e.g. gpt-50) must not match gpt-5.

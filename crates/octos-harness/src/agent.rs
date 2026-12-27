@@ -1821,8 +1821,9 @@ impl octos_kernel::Hook for Policy<'_> {
             u32::MAX
         };
         let model = &mut state.model;
-        let cap = small_window_output_limit(self.config.context_window, self.fixed)
-            .unwrap_or_else(|| (self.config.context_window / 2).clamp(1024, 32_768) as u32);
+        let cap = small_window_output_limit(self.config.context_window, self.fixed).unwrap_or_else(
+            || u32::try_from((self.config.context_window / 2).max(1024)).unwrap_or(u32::MAX),
+        );
         let larger = model
             .max_output_tokens
             .saturating_mul(2)
@@ -2791,11 +2792,49 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(res3.text, "recovered without effort");
-        let seen3 = non_reasoning.seen_options.lock().unwrap();
-        assert_eq!(seen3.len(), 2);
-        assert_eq!(seen3[0].effort, None);
-        assert_eq!(seen3[1].effort, None);
-        assert_eq!(seen3[1].max_output_tokens, 8192);
+        {
+            let seen3 = non_reasoning.seen_options.lock().unwrap();
+            assert_eq!(seen3.len(), 2);
+            assert_eq!(seen3[0].effort, None);
+            assert_eq!(seen3[1].effort, None);
+            assert_eq!(seen3[1].max_output_tokens, 8192);
+        }
+
+        // (d) Large windows scale MaxTokens recovery proportionally (context_window / 2)
+        //     instead of stopping at a fixed 32K ceiling.
+        let large = Arc::new(ReplyScript {
+            replies: Mutex::new(VecDeque::from([
+                (StopReason::MaxTokens, vec![]),
+                (
+                    StopReason::EndTurn,
+                    vec![Block::Text {
+                        text: "recovered above 32k".into(),
+                    }],
+                ),
+            ])),
+            seen_options: Mutex::new(Vec::new()),
+        });
+        let mut large_session = Session::new(dir.path()).unwrap();
+        let res4 = Agent::new(
+            large.clone(),
+            AgentConfig {
+                context_window: 262_144,
+                model: Options {
+                    effort: None,
+                    max_output_tokens: 32_768,
+                    ..Options::default()
+                },
+                ..AgentConfig::default()
+            },
+        )
+        .turn(&mut large_session, "long output", &(), &cancel)
+        .await
+        .unwrap();
+        assert_eq!(res4.text, "recovered above 32k");
+        let seen4 = large.seen_options.lock().unwrap();
+        assert_eq!(seen4.len(), 2);
+        assert_eq!(seen4[0].max_output_tokens, 32_768);
+        assert_eq!(seen4[1].max_output_tokens, 65_536);
     }
 
     #[tokio::test]
