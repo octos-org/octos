@@ -251,6 +251,7 @@ pub mod methods {
 pub mod events {
     pub const TURN_STARTED: &str = "turn/started";
     pub const TURN_COMPLETED: &str = "turn/completed";
+    pub const TURN_FOLLOWUP_SUGGESTED: &str = "turn/followup_suggested";
     pub const TURN_ERROR: &str = "turn/error";
     pub const MODEL_RESPONSE: &str = "model/response";
     pub const MESSAGE_DELTA: &str = "message/delta";
@@ -278,6 +279,7 @@ pub mod events {
     pub const ALL_BASE_EVENTS: &[&str] = &[
         TURN_STARTED,
         TURN_COMPLETED,
+        TURN_FOLLOWUP_SUGGESTED,
         TURN_ERROR,
         MODEL_RESPONSE,
         MESSAGE_DELTA,

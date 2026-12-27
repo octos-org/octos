@@ -1558,6 +1558,9 @@ async fn handle_turn_start(
         }
     };
 
+    let followup_input = p.input.clone();
+    let followup_route = llm_route.clone();
+    let followup_model = model.clone();
     let (ev_tx, mut ev_rx) = mpsc::channel::<TurnEvent>(128);
     let req = TurnRequest {
         session_id: sess.session_id.clone(),
@@ -1928,13 +1931,13 @@ async fn handle_turn_start(
                     {
                         let _ = st.store.update_session_title(&sid, &refined);
                     }
+                    let deliverable_handles: Vec<String> = turn_deliverables
+                        .iter()
+                        .map(|item| item.handle.clone())
+                        .collect();
                     let mut done_payload = json!({ "usage": usage, "citations": citations });
-                    if !turn_deliverables.is_empty() {
-                        let handles: Vec<&str> = turn_deliverables
-                            .iter()
-                            .map(|item| item.handle.as_str())
-                            .collect();
-                        done_payload["media"] = json!(handles);
+                    if !deliverable_handles.is_empty() {
+                        done_payload["media"] = json!(deliverable_handles);
                     }
                     st.hub.emit_session_event(
                         &sid,
@@ -1942,6 +1945,42 @@ async fn handle_turn_start(
                         events::TURN_COMPLETED,
                         done_payload,
                     );
+                    if followup_route.is_some() && final_text.trim().chars().count() >= 40 {
+                        let st_f = st.clone();
+                        let sid_f = sid.clone();
+                        let tid_f = tid.clone();
+                        let route_f = followup_route.clone();
+                        let model_f = followup_model.clone();
+                        let input_f = followup_input.clone();
+                        let reply_f = final_text.clone();
+                        tokio::spawn(async move {
+                            let Some(suggestion) =
+                                crate::harness_backend::generate_followup_suggestion(
+                                    route_f.as_ref(),
+                                    model_f.as_deref(),
+                                    allow_private,
+                                    &input_f,
+                                    &reply_f,
+                                    &deliverable_handles,
+                                )
+                                .await
+                            else {
+                                return;
+                            };
+                            if st_f.hub.turn_state(&sid_f).await.active_turn_id.is_some() {
+                                return;
+                            }
+                            st_f.hub.emit_session_event(
+                                &sid_f,
+                                Some(&tid_f),
+                                events::TURN_FOLLOWUP_SUGGESTED,
+                                json!({
+                                    "turn_id": tid_f,
+                                    "suggestion": suggestion,
+                                }),
+                            );
+                        });
+                    }
                     break;
                 }
                 TurnEvent::Error {

@@ -439,6 +439,141 @@ async fn build_provider(
     Ok((Arc::new(fp), primary_oasp))
 }
 
+const FOLLOWUP_SYSTEM_PROMPT: &str = "\
+You suggest ONE sharp, concrete follow-up research question the user is most likely to ask next, \
+based on the user's question and the assistant's reply. \
+Match the user's language (Chinese or English). \
+Pick the most insightful open thread, quantitative comparison, structural cause, or next investigative angle. \
+Output ONLY the single plain-text question (18-55 Chinese characters or 10-26 English words): \
+no quotes, no bullet, no numbering, no prefix, no explanation.";
+
+fn truncate_chars(text: &str, max_chars: usize) -> String {
+    text.chars().take(max_chars).collect()
+}
+
+fn tail_chars(text: &str, max_chars: usize) -> String {
+    let total = text.chars().count();
+    if total <= max_chars {
+        return text.to_string();
+    }
+    text.chars().skip(total - max_chars).collect()
+}
+
+pub(crate) fn sanitize_followup_suggestion(raw: &str) -> Option<String> {
+    let line = raw.lines().map(str::trim).find(|l| !l.is_empty())?;
+    let mut s = line.trim();
+    for prefix in [
+        "- ",
+        "* ",
+        "• ",
+        "1. ",
+        "1、",
+        "追问：",
+        "追问:",
+        "建议：",
+        "建议:",
+        "下一步：",
+        "下一步:",
+        "Follow-up:",
+        "Suggestion:",
+    ] {
+        if let Some(rest) = s.strip_prefix(prefix) {
+            s = rest.trim();
+        }
+    }
+    let s = s
+        .trim_matches(|c: char| matches!(c, '"' | '\'' | '`' | '“' | '”' | '‘' | '’' | '「' | '」'))
+        .trim();
+    let count = s.chars().count();
+    if !(6..=220).contains(&count) {
+        return None;
+    }
+    Some(s.to_string())
+}
+
+/// Generate a single contextual follow-up prompt using a fresh disposable,
+/// ephemeral one-shot provider call so the main session's OASP KV cache is
+/// completely untouched.
+pub(crate) async fn generate_followup_suggestion(
+    route: Option<&LlmRouteSecret>,
+    model_override: Option<&str>,
+    allow_private_urls: bool,
+    user_prompt: &str,
+    assistant_reply: &str,
+    deliverables: &[String],
+) -> Option<String> {
+    use futures::StreamExt as _;
+    use octos_llm::{
+        Event as LlmEvent, Message as LlmMessage, Options as LlmOptions, Request as LlmRequest,
+        Role as LlmRole,
+    };
+
+    if assistant_reply.trim().chars().count() < 40 {
+        return None;
+    }
+    let resolved = resolve_route(route, model_override).ok()?;
+    let provider = build_single_http_provider(&resolved, allow_private_urls)
+        .await
+        .ok()?;
+
+    let user_head = truncate_chars(user_prompt.trim(), 400);
+    let reply_excerpt = if assistant_reply.chars().count() <= 2400 {
+        assistant_reply.trim().to_string()
+    } else {
+        format!(
+            "{}\n...\n{}",
+            truncate_chars(assistant_reply.trim(), 900),
+            tail_chars(assistant_reply.trim(), 1400)
+        )
+    };
+    let mut prompt = format!("User question:\n{user_head}\n\nAssistant reply:\n{reply_excerpt}");
+    if !deliverables.is_empty() {
+        prompt.push_str(&format!("\n\nGenerated files: {}", deliverables.join(", ")));
+    }
+    let req = LlmRequest {
+        system: FOLLOWUP_SYSTEM_PROMPT.to_string(),
+        messages: vec![LlmMessage::text(LlmRole::User, prompt)],
+        tools: Vec::new(),
+        options: LlmOptions {
+            max_output_tokens: 120,
+            temperature: Some(0.45),
+            top_p: None,
+            top_k: None,
+            effort: Some(Effort::Off),
+            ephemeral: true,
+        },
+        context_id: None,
+    };
+
+    let collected = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        let mut stream = provider.stream(req);
+        let mut out = String::new();
+        while let Some(ev) = stream.next().await {
+            match ev {
+                Ok(LlmEvent::TextDelta(delta)) => out.push_str(&delta),
+                Ok(LlmEvent::Reset) => out.clear(),
+                Ok(LlmEvent::Done { blocks, .. }) => {
+                    if out.trim().is_empty() {
+                        for b in blocks {
+                            if let octos_llm::Block::Text { text } = b {
+                                out.push_str(&text);
+                            }
+                        }
+                    }
+                    break;
+                }
+                Err(_) => return None,
+                _ => {}
+            }
+        }
+        Some(out)
+    })
+    .await
+    .ok()??;
+
+    sanitize_followup_suggestion(&collected)
+}
+
 pub fn parse_protocol(provider: &str) -> (Protocol, &'static str, &'static [&'static str]) {
     match provider.trim().to_ascii_lowercase().as_str() {
         "openai-responses" | "openai_responses" | "responses" => (
@@ -4069,5 +4204,19 @@ mod tests {
             "pending_approvals must be empty after interrupt"
         );
         assert!(!ws.join("hello.txt").exists());
+    }
+
+    #[test]
+    fn sanitize_followup_suggestion_strips_wrappers_and_rejects_noise() {
+        assert_eq!(
+            sanitize_followup_suggestion("  “有没有研究过纽约时报记者的家庭背景？”  \n第二行忽略"),
+            Some("有没有研究过纽约时报记者的家庭背景？".to_string())
+        );
+        assert_eq!(
+            sanitize_followup_suggestion("- 追问：对比一下 ASML 与 Canon/Nikon 的供应链绑定模式"),
+            Some("对比一下 ASML 与 Canon/Nikon 的供应链绑定模式".to_string())
+        );
+        assert_eq!(sanitize_followup_suggestion("ok"), None);
+        assert_eq!(sanitize_followup_suggestion("   "), None);
     }
 }
