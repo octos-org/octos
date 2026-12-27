@@ -102,6 +102,10 @@ pub struct AgentConfig {
     /// When set, injects a one-time non-mutating wrap-up nudge and tightens
     /// per-turn output cap as the deadline approaches.
     pub deadline_secs: Option<u64>,
+    /// Optional model-level upper limit on `max_output_tokens` (e.g., from `model_catalog.json`).
+    /// Bounds automatic `MaxTokens` recovery growth so retries never overshoot a provider's API
+    /// limit, while preserving explicit caller overrides above the catalog cap.
+    pub max_output_tokens_cap: Option<u32>,
 }
 
 /// What is done about a session that no longer fits the context window.
@@ -141,6 +145,7 @@ impl Default for AgentConfig {
                 .ok()
                 .and_then(|v| v.trim().parse::<u64>().ok())
                 .filter(|&s| s > 0),
+            max_output_tokens_cap: None,
         }
     }
 }
@@ -1821,9 +1826,16 @@ impl octos_kernel::Hook for Policy<'_> {
             u32::MAX
         };
         let model = &mut state.model;
-        let cap = small_window_output_limit(self.config.context_window, self.fixed).unwrap_or_else(
-            || u32::try_from((self.config.context_window / 2).max(1024)).unwrap_or(u32::MAX),
-        );
+        let cap = small_window_output_limit(self.config.context_window, self.fixed)
+            .unwrap_or_else(|| {
+                u32::try_from((self.config.context_window / 2).max(1024)).unwrap_or(u32::MAX)
+            })
+            .min(
+                self.config
+                    .max_output_tokens_cap
+                    .filter(|&limit| limit > 0)
+                    .unwrap_or(u32::MAX),
+            );
         let larger = model
             .max_output_tokens
             .saturating_mul(2)
@@ -2831,10 +2843,179 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(res4.text, "recovered above 32k");
-        let seen4 = large.seen_options.lock().unwrap();
-        assert_eq!(seen4.len(), 2);
-        assert_eq!(seen4[0].max_output_tokens, 32_768);
-        assert_eq!(seen4[1].max_output_tokens, 65_536);
+        {
+            let seen4 = large.seen_options.lock().unwrap();
+            assert_eq!(seen4.len(), 2);
+            assert_eq!(seen4[0].max_output_tokens, 32_768);
+            assert_eq!(seen4[1].max_output_tokens, 65_536);
+        }
+
+        // (e) Model already at its catalog ceiling (e.g., Opus 4.6 128K):
+        //     - with reasoning enabled, retries once at 128K with Effort::Off (never 256K);
+        //     - with reasoning disabled/None, stops cleanly with output_truncated (never 256K).
+        let opus_reasoning = Arc::new(ReplyScript {
+            replies: Mutex::new(VecDeque::from([
+                (StopReason::MaxTokens, vec![]),
+                (
+                    StopReason::EndTurn,
+                    vec![Block::Text {
+                        text: "recovered at 128k off".into(),
+                    }],
+                ),
+            ])),
+            seen_options: Mutex::new(Vec::new()),
+        });
+        let mut opus_session = Session::new(dir.path()).unwrap();
+        let opus_res = Agent::new(
+            opus_reasoning.clone(),
+            AgentConfig {
+                context_window: 1_000_000,
+                max_output_tokens_cap: Some(128_000),
+                model: Options {
+                    effort: Some(Effort::High),
+                    max_output_tokens: 128_000,
+                    ..Options::default()
+                },
+                ..AgentConfig::default()
+            },
+        )
+        .turn(&mut opus_session, "opus reasoning", &(), &cancel)
+        .await
+        .unwrap();
+        assert_eq!(opus_res.text, "recovered at 128k off");
+        {
+            let seen = opus_reasoning.seen_options.lock().unwrap();
+            assert_eq!(seen.len(), 2);
+            assert_eq!(seen[0].max_output_tokens, 128_000);
+            assert_eq!(seen[1].max_output_tokens, 128_000);
+            assert_eq!(seen[1].effort, Some(Effort::Off));
+        }
+
+        let opus_plain = Arc::new(ReplyScript {
+            replies: Mutex::new(VecDeque::from([(StopReason::MaxTokens, vec![])])),
+            seen_options: Mutex::new(Vec::new()),
+        });
+        let mut opus_plain_session = Session::new(dir.path()).unwrap();
+        let opus_err = Agent::new(
+            opus_plain.clone(),
+            AgentConfig {
+                context_window: 1_000_000,
+                max_output_tokens_cap: Some(128_000),
+                model: Options {
+                    effort: None,
+                    max_output_tokens: 128_000,
+                    ..Options::default()
+                },
+                ..AgentConfig::default()
+            },
+        )
+        .turn(&mut opus_plain_session, "opus plain", &(), &cancel)
+        .await
+        .unwrap_err();
+        assert_eq!(opus_err.code, "output_truncated");
+        assert_eq!(opus_plain.seen_options.lock().unwrap().len(), 1);
+
+        // (f) Partial growth up to catalog cap (e.g., GAAC DeepSeek 262_144 -> 384_000, not 524_288).
+        let ds_partial = Arc::new(ReplyScript {
+            replies: Mutex::new(VecDeque::from([
+                (StopReason::MaxTokens, vec![]),
+                (
+                    StopReason::EndTurn,
+                    vec![Block::Text {
+                        text: "recovered at 384k".into(),
+                    }],
+                ),
+            ])),
+            seen_options: Mutex::new(Vec::new()),
+        });
+        let mut ds_session = Session::new(dir.path()).unwrap();
+        let ds_res = Agent::new(
+            ds_partial.clone(),
+            AgentConfig {
+                context_window: 1_048_576,
+                max_output_tokens_cap: Some(384_000),
+                model: Options {
+                    effort: None,
+                    max_output_tokens: 262_144,
+                    ..Options::default()
+                },
+                ..AgentConfig::default()
+            },
+        )
+        .turn(&mut ds_session, "ds partial", &(), &cancel)
+        .await
+        .unwrap();
+        assert_eq!(ds_res.text, "recovered at 384k");
+        {
+            let seen = ds_partial.seen_options.lock().unwrap();
+            assert_eq!(seen.len(), 2);
+            assert_eq!(seen[0].max_output_tokens, 262_144);
+            assert_eq!(seen[1].max_output_tokens, 384_000);
+        }
+
+        // (g) Explicit caller override above catalog cap is preserved (never shrunk),
+        //     and does not grow further.
+        let explicit_high = Arc::new(ReplyScript {
+            replies: Mutex::new(VecDeque::from([
+                (StopReason::MaxTokens, vec![]),
+                (
+                    StopReason::EndTurn,
+                    vec![Block::Text {
+                        text: "preserved override".into(),
+                    }],
+                ),
+            ])),
+            seen_options: Mutex::new(Vec::new()),
+        });
+        let mut explicit_session = Session::new(dir.path()).unwrap();
+        let explicit_res = Agent::new(
+            explicit_high.clone(),
+            AgentConfig {
+                context_window: 1_000_000,
+                max_output_tokens_cap: Some(128_000),
+                model: Options {
+                    effort: Some(Effort::High),
+                    max_output_tokens: 200_000,
+                    ..Options::default()
+                },
+                ..AgentConfig::default()
+            },
+        )
+        .turn(&mut explicit_session, "explicit override", &(), &cancel)
+        .await
+        .unwrap();
+        assert_eq!(explicit_res.text, "preserved override");
+        {
+            let seen = explicit_high.seen_options.lock().unwrap();
+            assert_eq!(seen.len(), 2);
+            assert_eq!(seen[0].max_output_tokens, 200_000);
+            assert_eq!(seen[1].max_output_tokens, 200_000);
+            assert_eq!(seen[1].effort, Some(Effort::Off));
+        }
+
+        let explicit_plain = Arc::new(ReplyScript {
+            replies: Mutex::new(VecDeque::from([(StopReason::MaxTokens, vec![])])),
+            seen_options: Mutex::new(Vec::new()),
+        });
+        let mut explicit_plain_session = Session::new(dir.path()).unwrap();
+        let explicit_err = Agent::new(
+            explicit_plain.clone(),
+            AgentConfig {
+                context_window: 1_000_000,
+                max_output_tokens_cap: Some(128_000),
+                model: Options {
+                    effort: None,
+                    max_output_tokens: 200_000,
+                    ..Options::default()
+                },
+                ..AgentConfig::default()
+            },
+        )
+        .turn(&mut explicit_plain_session, "explicit plain", &(), &cancel)
+        .await
+        .unwrap_err();
+        assert_eq!(explicit_err.code, "output_truncated");
+        assert_eq!(explicit_plain.seen_options.lock().unwrap().len(), 1);
     }
 
     #[tokio::test]
