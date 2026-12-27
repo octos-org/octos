@@ -1848,19 +1848,15 @@ impl octos_kernel::Hook for Policy<'_> {
             .truncated_route
             .take()
             .unwrap_or((state.model.max_output_tokens, None));
-        let said = |how, model: &Options| {
+        let said = |how, model: &Options, max_output_tokens| {
             self.host.event(TurnEvent::Truncated {
                 how,
-                max_output_tokens: if how == "stop" {
-                    sent
-                } else {
-                    model.max_output_tokens
-                },
+                max_output_tokens,
                 reasoning_off: model.effort == Some(Effort::Off),
             });
         };
         if state.recovered_tokens {
-            said("stop", &state.model);
+            said("stop", &state.model, sent);
             let message = "model output ran out of tokens after the recovery attempt";
             return Recover::Fail(("output_truncated", message.into()));
         }
@@ -1884,11 +1880,13 @@ impl octos_kernel::Hook for Policy<'_> {
             .max_output_tokens
             .saturating_mul(2)
             .min(cap.min(recovery_limit))
-            .max(model.max_output_tokens)
-            .min(next_limit.unwrap_or(u32::MAX));
+            .max(model.max_output_tokens);
+        // The provider reselects the route after compaction. Use the prediction
+        // to skip ineffective retries, never to constrain a recovered primary.
+        let projected = larger.min(next_limit.unwrap_or(u32::MAX));
         let can_disable_effort = model.effort.is_some_and(|e| e != Effort::Off);
-        if !can_disable_effort && larger == sent {
-            said("stop", model);
+        if !can_disable_effort && projected <= sent {
+            said("stop", model, sent);
             let message = "model output ran out of tokens before completing";
             return Recover::Fail(("output_truncated", message.into()));
         }
@@ -1896,7 +1894,7 @@ impl octos_kernel::Hook for Policy<'_> {
             model.effort = Some(Effort::Off);
         }
         model.max_output_tokens = larger;
-        said("retry", model);
+        said("retry", model, projected);
         state.recovered_tokens = true;
         Recover::Retry
     }
