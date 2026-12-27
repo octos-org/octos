@@ -232,7 +232,7 @@ fn build_submit_params_typed(
     idempotency_key: Option<String>,
     semantic_v1: bool,
 ) -> TaskSubmitParams {
-    let max_out = input.options.max_output_tokens;
+    let max_out = input.options.output_budget(model);
     let delta_slice = match reuse {
         Some(Reuse::Held(_, known)) => &input.messages[*known..],
         Some(Reuse::Shared(_)) | None => &input.messages[..],
@@ -251,7 +251,7 @@ fn build_submit_params_typed(
     });
     let tools = encode_tools(&input.tools);
     let generation = GenerationParams {
-        max_output_tokens: Some(if max_out == 0 { 8192 } else { max_out }),
+        max_output_tokens: max_out,
         temperature: overrides.temperature.or(input.options.temperature),
         top_p: input.options.top_p,
         top_k: input.options.top_k,
@@ -2400,6 +2400,21 @@ mod tests {
         let base = format!("http://{address}");
         let provider = HttpProvider::with(Protocol::Oasp, &base, None, "qwen4".into(), set);
         (provider.unwrap(), calls)
+    }
+
+    #[test]
+    fn oasp_output_budget_uses_catalog_or_explicit_request() {
+        let mut req = ask(None, &[(USER, "test")]);
+        for (model, requested, expected) in [
+            ("gaac/deepseek-v4.1-flash", 0, Some(262_144)),
+            ("custom-unknown", 0, None),
+            ("custom-unknown", 131_072, Some(131_072)),
+        ] {
+            req.options.max_output_tokens = requested;
+            let params =
+                build_submit_params_typed(model, &req, &Overrides::default(), None, None, false);
+            assert_eq!(params.generation.unwrap().max_output_tokens, expected);
+        }
     }
 
     fn ask(context: Option<&str>, messages: &[(Role, &str)]) -> Request {
