@@ -1656,18 +1656,29 @@ impl octos_kernel::Hook for Policy<'_> {
         let mut compacted_now = false;
         if let Some(cut) = cut {
             let window = self.config.context_window;
-            let summary_effort = self
+            let summary_model = self
                 .state
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .base_model
-                .effort;
+                .clone();
+            let output_cap = [
+                self.config.max_output_tokens_cap,
+                Some(summary_model.max_output_tokens),
+            ]
+            .into_iter()
+            .flatten()
+            .filter(|&n| n > 0)
+            .min();
             let written = summary::write(
                 self.provider,
                 &history[..cut],
-                window,
-                budget,
-                summary_effort,
+                summary::WriteOptions {
+                    window,
+                    budget,
+                    effort: summary_model.effort,
+                    output_cap,
+                },
                 self.budget,
                 self.cancel,
             );
