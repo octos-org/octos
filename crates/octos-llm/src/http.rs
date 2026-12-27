@@ -1268,6 +1268,11 @@ mod tests {
             provider.resolve_output_budget(&mut options);
             assert_eq!(options.max_output_tokens, 12_345);
         }
+        let id = crate::catalog_model_id(
+            "https://openrouter.ai/api/v1/chat/completions",
+            "minimax/minimax-m4",
+        );
+        assert_eq!(crate::model_limits(&id).unwrap().max_output_tokens, 524_288);
         for url in [
             "https://api.orcarouter.ai/proxy/v1/chat/completions",
             "https://api.orcarouter.ai:444/v1",
