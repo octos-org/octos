@@ -70,6 +70,22 @@ pub struct ConsolidateParams {
     pub now: DateTime<Utc>,
 }
 
+// Preserve the conservative background default unless explicitly configured.
+fn consolidation_budget(value: Option<&str>) -> u32 {
+    value
+        .and_then(|raw| raw.trim().parse().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or(4096)
+}
+
+#[test]
+fn consolidation_budget_accepts_large_overrides() {
+    assert_eq!(consolidation_budget(Some(" 100000 ")), 100000);
+    for invalid in [None, Some("0"), Some("-1"), Some("invalid")] {
+        assert_eq!(consolidation_budget(invalid), 4096);
+    }
+}
+
 impl ConsolidateParams {
     pub fn new(memory_dir: PathBuf) -> Self {
         Self {
@@ -1014,7 +1030,11 @@ pub async fn run_consolidation(
         init_mode,
     });
     let options = Options {
-        max_output_tokens: 4096,
+        max_output_tokens: consolidation_budget(
+            std::env::var("OCTOS_MEMORY_MAX_OUTPUT_TOKENS")
+                .ok()
+                .as_deref(),
+        ),
         ..Default::default()
     };
     let mut messages = vec![Message::text(Role::User, user_message)];
