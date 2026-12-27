@@ -292,7 +292,7 @@ impl HarnessTurnBackend {
             });
         }
         let primary = resolve_route(req.llm_route.as_ref(), req.model.as_deref())?;
-        let resolved_model = primary.model.clone();
+        let resolved_model = catalog_model_id(&primary.base_url, &primary.model).into_owned();
         let backups: Vec<Route> = req
             .fallback_routes
             .iter()
@@ -707,6 +707,25 @@ fn resolve_provider_env_key_with(
             .find_map(|k| env(k).filter(|v| !v.trim().is_empty()));
     }
     resolve_env_key_for_protocol_with(protocol, env_keys, env)
+}
+
+/// Qualify router IDs for local limit lookup only. The upstream request keeps
+/// its original model ID, including any vendor prefix.
+pub fn catalog_model_id<'a>(base_url: &str, model: &'a str) -> std::borrow::Cow<'a, str> {
+    let id = model.trim();
+    for router in ["trustedrouter", "scrokroad"] {
+        if base_url
+            .trim()
+            .trim_end_matches('/')
+            .eq_ignore_ascii_case(parse_protocol(router).1)
+            && !id
+                .split_once('/')
+                .is_some_and(|(name, _)| name.eq_ignore_ascii_case(router))
+        {
+            return format!("{router}/{id}").into();
+        }
+    }
+    model.into()
 }
 
 /// Resolve per-turn `(context_window, max_output_tokens)` from `AgentConfig` defaults,
@@ -3136,6 +3155,24 @@ mod tests {
         assert!(!cached.contains_key(&alice_sess.session_id));
         assert!(cached.contains_key("ses_2"));
         assert!(cached.contains_key("ses_3"));
+    }
+
+    #[test]
+    fn router_limits_use_the_endpoint_without_changing_other_routes() {
+        let model = "minimax/minimax-m4";
+        let url = parse_protocol("trustedrouter").1;
+        let id = catalog_model_id(url, model);
+        assert_eq!(resolve_turn_limits(Some(&id), None, None).0, 1_048_576);
+        assert_eq!(catalog_model_id(url, &id), id);
+        assert_eq!(catalog_model_id("", model), model);
+        assert_eq!(catalog_model_id("https://example.org/v1", model), model);
+        assert_eq!(
+            catalog_model_id(
+                parse_protocol("scrokroad").1,
+                "deepseek-v4.1-flash-uncensored"
+            ),
+            "scrokroad/deepseek-v4.1-flash-uncensored"
+        );
     }
 
     #[test]
