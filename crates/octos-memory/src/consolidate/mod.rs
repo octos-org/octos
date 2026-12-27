@@ -35,8 +35,8 @@ use std::sync::Arc;
 
 use chrono::{DateTime, Duration, FixedOffset, NaiveDate, Utc};
 use eyre::{Result, WrapErr};
-use octos_core::Message;
-use octos_llm::{ChatConfig, LlmProvider, TokenUsage};
+use futures::StreamExt;
+use octos_llm::{Block, Event, LlmProvider, Message, Options, Request, Role, Usage};
 
 use apply::{ApplyPlan, ScrubTarget, find_archive_block_by_hash};
 use entry::{Entry, ParsedMemory, estimate_tokens, render_memory_md};
@@ -123,7 +123,7 @@ pub struct ConsolidateOutcome {
     pub quarantine_candidates: Vec<PathBuf>,
     pub failed_asks: Vec<PathBuf>,
     pub held_back_asks: usize,
-    pub token_usage: TokenUsage,
+    pub token_usage: Usage,
     pub provider_attempts: u32,
     pub errors: Vec<String>,
 }
@@ -639,20 +639,42 @@ impl<'a> Consolidator<'a> {
     async fn call_chat(
         &mut self,
         provider: &Arc<dyn LlmProvider>,
+        system: &str,
         messages: &[Message],
-        config: &ChatConfig,
+        options: &Options,
     ) -> std::result::Result<String, MergeFailure> {
         self.outcome.provider_attempts += 1;
-        let resp = provider
-            .chat(messages, &[], config)
-            .await
-            .map_err(|e| MergeFailure::CallFailed(format!("memory model call failed: {e}")))?;
-        self.outcome.token_usage.input_tokens += resp.usage.input_tokens;
-        self.outcome.token_usage.output_tokens += resp.usage.output_tokens;
-        self.outcome.token_usage.reasoning_tokens += resp.usage.reasoning_tokens;
-        self.outcome.token_usage.cache_read_tokens += resp.usage.cache_read_tokens;
-        self.outcome.token_usage.cache_write_tokens += resp.usage.cache_write_tokens;
-        Ok(resp.content.unwrap_or_default())
+        let req = Request {
+            system: system.to_string(),
+            messages: messages.to_vec(),
+            tools: Vec::new(),
+            options: options.clone(),
+            context_id: None,
+        };
+        let mut stream = provider.stream(req);
+        let mut text = String::new();
+        let mut usage = Usage::default();
+        while let Some(item) = stream.next().await {
+            match item
+                .map_err(|e| MergeFailure::CallFailed(format!("memory model call failed: {e}")))?
+            {
+                Event::TextDelta(delta) => text.push_str(&delta),
+                Event::Reset => text.clear(),
+                Event::Usage(u) => usage = u,
+                Event::Done { blocks, .. } => {
+                    if text.is_empty() {
+                        for block in blocks {
+                            if let Block::Text { text: t } = block {
+                                text.push_str(&t);
+                            }
+                        }
+                    }
+                }
+                Event::ReasoningDelta(_) | Event::ToolCall(_) | Event::Telemetry(_) => {}
+            }
+        }
+        self.outcome.token_usage += usage;
+        Ok(text)
     }
 
     /// Common tail for every rejected merge: record the failure for quarantine
@@ -991,13 +1013,21 @@ pub async fn run_consolidation(
         max_memory_file_tokens: params.max_memory_file_tokens,
         init_mode,
     });
-    let config = ChatConfig::default();
-    let mut messages = vec![
-        Message::system(prompt::MEMORY_CONSOLIDATION_PROMPT),
-        Message::user(user_message),
-    ];
+    let options = Options {
+        max_output_tokens: 4096,
+        ..Default::default()
+    };
+    let mut messages = vec![Message::text(Role::User, user_message)];
 
-    let content = match c.call_chat(&provider, &messages, &config).await {
+    let content = match c
+        .call_chat(
+            &provider,
+            prompt::MEMORY_CONSOLIDATION_PROMPT,
+            &messages,
+            &options,
+        )
+        .await
+    {
         Ok(s) => s,
         Err(f) => {
             c.finish_failed(f, None)?;
@@ -1007,9 +1037,20 @@ pub async fn run_consolidation(
     let output = match ops::parse_model_output(&content) {
         Ok(o) => o,
         Err(first_err) => {
-            messages.push(Message::assistant(content));
-            messages.push(Message::user(prompt::corrective_message(&first_err)));
-            let retry = match c.call_chat(&provider, &messages, &config).await {
+            messages.push(Message::text(Role::Assistant, content));
+            messages.push(Message::text(
+                Role::User,
+                prompt::corrective_message(&first_err),
+            ));
+            let retry = match c
+                .call_chat(
+                    &provider,
+                    prompt::MEMORY_CONSOLIDATION_PROMPT,
+                    &messages,
+                    &options,
+                )
+                .await
+            {
                 Ok(s) => s,
                 Err(f) => {
                     c.finish_failed(f, None)?;

@@ -13,17 +13,11 @@ let
       {
         programs.octos = {
           enable = true;
-          # enableExtraPackages = true;
-          enableAppSkills = true;
-          channels = [
-            "telegram"
-            "discord"
-          ];
           service = {
             enable = true;
             port = 50080;
             dataDir = "/var/lib/octos-test";
-            authToken = "test-token";
+            adminToken = "test-token";
           };
         };
 

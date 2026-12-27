@@ -10,14 +10,15 @@ repository setting is unavailable.
 
 ## Supported versions
 
-Security fixes are prepared for the latest published release and the current
-`main` branch. Older releases may be asked to upgrade rather than receive a
-backport. Pre-release builds and unreleased commits are evaluated case by case.
+Security fixes are prepared for the latest published release, the current
+`next` (3.0) branch, and `main`. Older releases may be asked to upgrade rather
+than receive a backport. Pre-release builds and unreleased commits are evaluated
+case by case.
 
 | Version | Security updates |
 | --- | --- |
 | Latest published release | Supported |
-| Current `main` | Evaluated for the next release |
+| Current `next` (3.0) & `main` | Evaluated for the next release |
 | Older releases | Not normally supported |
 
 ## Reporting a vulnerability
@@ -61,7 +62,7 @@ non-security, or out-of-scope reports may be closed with an explanation.
 In scope:
 
 - the Octos server kernel, the `octos` CLI, and official release artifacts,
-  including the serve, bus, and agent runtime surfaces;
+  including the `serve`, `chat`, MCP, sandbox, and agent runtime surfaces;
 - credential or token exposure caused by Octos;
 - command execution, path traversal, permission-boundary, update, archive, or
   dependency-integrity vulnerabilities; and

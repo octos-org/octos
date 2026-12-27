@@ -1,2 +1,0 @@
-Presentation project "{project_name}" lives in slides/{slug}/. Deliver the final editable deck at slides/{slug}/output/deck.pptx.
-Load the installed pptx skill and use its pptx_tool operations for authoring and review. For an editable reconstruction from existing page references, submit the full page set once with workflow_start when the installed runtime exposes it. Follow the skill's review and delivery gates and report the actual artifact path.

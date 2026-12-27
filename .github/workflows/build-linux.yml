@@ -37,16 +37,12 @@ jobs:
           fi
           echo "RUSTFLAGS=${RUSTFLAGS:+$RUSTFLAGS }--remap-path-prefix=${home_dir}=~ --remap-path-prefix=${cargo_dir}=/cargo --remap-path-prefix=${ws_dir}=." >> "$GITHUB_ENV"
 
-      - name: Build octos CLI and sandbox helper
-        run: |
-          cargo build --release -p octos-cli --features "api,telegram,discord,feishu,wecom,wecom-bot,audio_mp3"
-          cargo build --release -p octos-sandbox
+      - name: Build octos
+        run: cargo build --release --locked --bin octos
 
       - name: Upload artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: octos-linux-x86_64
-          path: |
-            target/release/octos
-            target/release/octos-sandbox
+          path: target/release/octos
           retention-days: 7
