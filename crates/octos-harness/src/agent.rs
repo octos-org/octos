@@ -99,9 +99,10 @@ pub struct AgentConfig {
     /// only where the next turn runs on the same provider.
     pub keep_between_turns: bool,
     /// Optional soft time budget per turn in seconds (`OCTOS_DEADLINE_SECS`).
-    /// When set, injects a one-time non-mutating wrap-up nudge and tightens
-    /// per-turn output cap as the deadline approaches.
+    /// Inject a one-time reminder without changing the output budget by default.
     pub deadline_secs: Option<u64>,
+    /// Optional per-request limit during wrap-up (OCTOS_WRAP_UP_MAX_OUTPUT_TOKENS).
+    pub wrap_up_max_output_tokens: Option<u32>,
     /// Optional model-level upper limit on `max_output_tokens` (e.g., from `model_catalog.json`).
     /// Bounds automatic `MaxTokens` recovery growth so retries never overshoot a provider's API
     /// limit, while preserving explicit caller overrides above the catalog cap.
@@ -145,6 +146,10 @@ impl Default for AgentConfig {
                 .ok()
                 .and_then(|v| v.trim().parse::<u64>().ok())
                 .filter(|&s| s > 0),
+            wrap_up_max_output_tokens: std::env::var("OCTOS_WRAP_UP_MAX_OUTPUT_TOKENS")
+                .ok()
+                .and_then(|s| s.trim().parse().ok())
+                .filter(|&n| n > 0),
             max_output_tokens_cap: None,
         }
     }
@@ -1727,11 +1732,13 @@ impl octos_kernel::Hook for Policy<'_> {
             let left = std::time::Duration::from_secs(secs).saturating_sub(elapsed);
             (left <= deadline_warning_window(secs)).then_some(left)
         });
-        if state.wrap_up_remaining.is_some() {
-            // Latch both active and base limits so post-recovery restores never bounce back up.
-            state.base_model.max_output_tokens =
-                state.base_model.max_output_tokens.min(WRAP_UP_LIMIT);
-            state.model.max_output_tokens = state.model.max_output_tokens.min(WRAP_UP_LIMIT);
+        if let Some(limit) = state
+            .wrap_up_remaining
+            .and(self.config.wrap_up_max_output_tokens)
+            .filter(|&n| n > 0)
+        {
+            state.base_model.max_output_tokens = state.base_model.max_output_tokens.min(limit);
+            state.model.max_output_tokens = state.model.max_output_tokens.min(limit);
         }
         options.clone_from(&state.model);
         options.semantic_boundaries =
@@ -1831,11 +1838,11 @@ impl octos_kernel::Hook for Policy<'_> {
             let message = "model output ran out of tokens after the recovery attempt";
             return Recover::Fail(("output_truncated", message.into()));
         }
-        let recovery_limit = if state.wrap_up_remaining.is_some() {
-            WRAP_UP_LIMIT
-        } else {
-            u32::MAX
-        };
+        let recovery_limit = state
+            .wrap_up_remaining
+            .and(self.config.wrap_up_max_output_tokens)
+            .filter(|&n| n > 0)
+            .unwrap_or(u32::MAX);
         let model = &mut state.model;
         let cap = small_window_output_limit(self.config.context_window, self.fixed)
             .unwrap_or_else(|| {
@@ -1990,8 +1997,6 @@ fn canonical(value: &Value) -> Value {
 
 const MIN_HISTORY_BUDGET: usize = 768;
 const OUTPUT_RESERVE_FLOOR: usize = 16_384;
-
-const WRAP_UP_LIMIT: u32 = 8192;
 
 fn deadline_warning_window(deadline_secs: u64) -> std::time::Duration {
     let window_secs = (deadline_secs / 4).clamp(60, 240).min(deadline_secs);
@@ -4526,28 +4531,39 @@ mod tests {
                 })]))
             }
         }
-        for (deadline_secs, effort, limit, expected) in [
-            (Some(10), Effort::Off, 16384, vec![(8192, true)]),
+        for (deadline_secs, wrap_up_max_output_tokens, effort, limit, expected) in [
             (
                 Some(10),
+                None,
+                Effort::Off,
+                40_000,
+                vec![(40_000, true), (65_536, false)],
+            ),
+            (Some(10), Some(8192), Effort::Off, 16384, vec![(8192, true)]),
+            (
+                Some(10),
+                Some(12000),
                 Effort::High,
                 16384,
-                vec![(8192, true), (8192, false)],
+                vec![(12000, true), (12000, false)],
             ),
             (
                 Some(10),
+                Some(8192),
                 Effort::Off,
                 2048,
                 vec![(2048, true), (4096, false)],
             ),
             (
                 None,
+                Some(8192),
                 Effort::Off,
                 16384,
                 vec![(16384, false), (32768, false)],
             ),
             (
                 Some(900),
+                Some(8192),
                 Effort::Off,
                 16384,
                 vec![(16384, false), (32768, false)],
@@ -4558,6 +4574,7 @@ mod tests {
             let provider = Arc::new(Probe::default());
             let config = AgentConfig {
                 deadline_secs,
+                wrap_up_max_output_tokens,
                 context_window: 131072,
                 model: Options {
                     max_output_tokens: limit,
@@ -5237,6 +5254,7 @@ mod tests {
             sandbox: false,
             require_approval: false,
             deadline_secs: Some(61),
+            wrap_up_max_output_tokens: Some(8192),
             ..AgentConfig::default()
         };
         config.model.max_output_tokens = 16_384;
@@ -5269,9 +5287,7 @@ mod tests {
         // Iteration 2: warning window active, but `pending_nudge` preempted `request_nudge`.
         assert_eq!(events[1]["wrap_up_active"], serde_json::json!(true));
         assert_eq!(events[1]["wrap_up_injected"], serde_json::json!(false));
-        assert!(
-            events[1]["request_max_output_tokens"].as_u64().unwrap() <= u64::from(WRAP_UP_LIMIT)
-        );
+        assert!(events[1]["request_max_output_tokens"].as_u64().unwrap() <= 8192);
         // Iteration 3: `request_nudge` actually injected.
         assert_eq!(events[2]["wrap_up_active"], serde_json::json!(true));
         assert_eq!(events[2]["wrap_up_injected"], serde_json::json!(true));
