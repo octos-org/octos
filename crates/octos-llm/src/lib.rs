@@ -11,7 +11,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{ops::AddAssign, sync::Arc, time::Duration};
 
-pub use catalog::{ModelLimits, catalog_model_id, model_limits};
+pub use catalog::{
+    ModelLimits, catalog_model_id, default_effort_for_model, fit_output_cap, model_limits,
+};
 pub use embedding::{EmbedQueueFull, EmbeddingPriority, EmbeddingProvider, OpenAIEmbedder};
 pub use fallback::{FallbackEvent, FallbackProvider, NamedProvider};
 pub use http::{HttpProvider, build_http_client};
@@ -38,6 +40,83 @@ pub enum Effort {
     High,
     #[serde(alias = "xhigh")]
     Max,
+}
+
+/// Scheduling workload class hint for native OASP engines (`oasp.sched.v1`).
+/// Providers without native scheduling ignore this field.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkloadClass {
+    Interactive,
+    Control,
+    #[default]
+    Agent,
+    Batch,
+    Background,
+}
+
+/// Correlated work-group completion policy (`oasp.group.v1`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkGroupPolicy {
+    All,
+    Race,
+    Quorum(usize),
+}
+
+/// Parameters for creating a correlated server-side work group (`group.create`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkGroupSpec {
+    pub policy: WorkGroupPolicy,
+    pub expected_members: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shared_ctx_id: Option<String>,
+    pub straggler_boost: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_concurrency: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deadline_ms: Option<u64>,
+    #[serde(default)]
+    pub cancel_on_fail: bool,
+}
+
+impl WorkGroupSpec {
+    pub fn all(expected_members: usize, straggler_boost: bool) -> Self {
+        Self {
+            policy: WorkGroupPolicy::All,
+            expected_members,
+            shared_ctx_id: None,
+            straggler_boost,
+            max_concurrency: None,
+            deadline_ms: None,
+            cancel_on_fail: false,
+        }
+    }
+}
+
+/// Normalized engine-load telemetry reported by `engine/state.get`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct EngineLoadSnapshot {
+    pub active_slots: u64,
+    pub max_slots: u64,
+    pub waiting_count: u64,
+    pub prefill_queue_tokens: u64,
+    pub l1_occupancy_pct: Option<f64>,
+    pub overload: bool,
+}
+
+/// Provider-agnostic summary of a materialized semantic KV anchor (`oasp.semantic.v1`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AnchorInfo {
+    pub boundary_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ctx_id: Option<String>,
+    pub token_pos: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tier: Option<String>,
+    pub has_state: bool,
 }
 
 /// Semantic role of a message boundary for KV-cache tiering and recurrent/SWA
@@ -88,6 +167,9 @@ pub struct Options {
     /// semantic-KV providers skip L2 RAM / L3 SSD spillover.
     #[serde(default)]
     pub ephemeral: bool,
+    /// Optional scheduling class hint (`interactive`, `agent`, `batch`, `background`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workload_class: Option<WorkloadClass>,
     /// Optional message-level semantic KV-cache boundaries populated by the harness.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub semantic_boundaries: Vec<SemanticBoundaryHint>,
@@ -491,6 +573,11 @@ pub trait SessionControl: Send + Sync {
     /// Keep the context ready for this long although nothing uses it.
     fn pin_context<'a>(&'a self, id: &'a str, ttl: Duration) -> BoxFuture<'a, Result<(), Error>>;
 
+    /// Release an explicit pin on `id` so the engine may tier or evict its KV blocks.
+    fn unpin_context<'a>(&'a self, _id: &'a str) -> BoxFuture<'a, Result<(), Error>> {
+        Box::pin(async { Ok(()) })
+    }
+
     /// The context will be used again once the tools of the last reply
     /// have run, in about `eta`.
     fn hint_tool_wait<'a>(&'a self, id: &'a str, eta: Duration)
@@ -500,6 +587,55 @@ pub trait SessionControl: Send + Sync {
     /// back into L1 device memory so the next turn resumes with minimal TTFT.
     fn prefetch_context<'a>(&'a self, _id: &'a str) -> BoxFuture<'a, Result<(), Error>> {
         Box::pin(async { Ok(()) })
+    }
+
+    /// Fork a new logical context directly from a registered semantic anchor
+    /// (`boundary_id`) so peers and subagents can share KV state without recompute.
+    fn fork_from_anchor<'a>(
+        &'a self,
+        _boundary_id: &'a str,
+        _system: String,
+        _tools: Vec<ToolSpec>,
+        _sent: Vec<Message>,
+    ) -> BoxFuture<'a, Result<Option<String>, Error>> {
+        Box::pin(async { Ok(None) })
+    }
+
+    /// List registered semantic anchors on the engine, optionally scoped to `id`.
+    fn list_anchors<'a>(
+        &'a self,
+        _id: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<Vec<AnchorInfo>, Error>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+
+    /// Proactively promote a specific semantic anchor (`boundary_id`) to L1 HBM.
+    fn prefetch_anchor<'a>(&'a self, _boundary_id: &'a str) -> BoxFuture<'a, Result<(), Error>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    /// Drop (and optionally unpin) a semantic anchor by `boundary_id`.
+    fn drop_anchor<'a>(
+        &'a self,
+        _boundary_id: &'a str,
+        _unpin: bool,
+    ) -> BoxFuture<'a, Result<(), Error>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    /// Return the latest materialized semantic anchors cached locally for `id`.
+    fn context_anchors(&self, _id: &str) -> Vec<AnchorInfo> {
+        Vec::new()
+    }
+
+    /// Query live engine queue depth, slot occupancy, and KV pressure (`engine/state.get`).
+    fn engine_load(&self) -> BoxFuture<'_, Result<Option<EngineLoadSnapshot>, Error>> {
+        Box::pin(async { Ok(None) })
+    }
+
+    /// Whether this provider negotiated `oasp.semantic.v1` semantic KV boundaries.
+    fn supports_semantic_v1(&self) -> bool {
+        false
     }
 
     /// Snapshot the server-side continuation state of `id`, if available.
@@ -524,8 +660,16 @@ pub trait SessionControl: Send + Sync {
     /// `straggler_boost` to tail tasks. Returns `Ok(None)` when unsupported.
     fn create_work_group<'a>(
         &'a self,
-        _expected_members: usize,
-        _straggler_boost: bool,
+        expected_members: usize,
+        straggler_boost: bool,
+    ) -> BoxFuture<'a, Result<Option<String>, Error>> {
+        self.create_work_group_with_spec(WorkGroupSpec::all(expected_members, straggler_boost))
+    }
+
+    /// Create a correlated server-side work group supporting `all`, `race`, or `quorum(k)`.
+    fn create_work_group_with_spec<'a>(
+        &'a self,
+        _spec: WorkGroupSpec,
     ) -> BoxFuture<'a, Result<Option<String>, Error>> {
         Box::pin(async { Ok(None) })
     }
@@ -536,6 +680,33 @@ pub trait SessionControl: Send + Sync {
 
     /// Seal a previously created work group so no further members can join.
     fn seal_work_group<'a>(&'a self, _group_id: &'a str) -> BoxFuture<'a, Result<(), Error>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    /// Cancel all active tasks in a work group.
+    fn cancel_work_group<'a>(
+        &'a self,
+        _group_id: &'a str,
+        _reason: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<(), Error>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    /// Query the current status of a server-side work group.
+    fn work_group_status<'a>(
+        &'a self,
+        _group_id: &'a str,
+    ) -> BoxFuture<'a, Result<Option<Value>, Error>> {
+        Box::pin(async { Ok(None) })
+    }
+
+    /// Reprioritize an in-flight task (`task.reprioritize`).
+    fn reprioritize_task<'a>(
+        &'a self,
+        _task_id: &'a str,
+        _class: Option<WorkloadClass>,
+        _priority: Option<u8>,
+    ) -> BoxFuture<'a, Result<(), Error>> {
         Box::pin(async { Ok(()) })
     }
 }

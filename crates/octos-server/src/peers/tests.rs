@@ -1,0 +1,874 @@
+//! Comprehensive unit & negative security tests for Octos 3.0 Task Peers and Host-Owned App Peers.
+
+use std::path::PathBuf;
+use std::process::Command;
+use std::sync::Arc;
+
+use chrono::Utc;
+use octos_harness::{Block, ToolCall, Tools};
+use octos_store::Store;
+use octos_store::peers::{PeerKind, PeerStatus};
+use octos_store::session::NewMessage;
+use octos_ui_protocol::{ApprovalDecision, MessageRecord, RpcNotification, ToolCallRecord};
+use serde_json::{Value, json};
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
+
+use crate::backend::StubTurnBackend;
+use crate::hub::new_shared_hub;
+
+use super::app_binding::{resolve_session_binding, verify_bound_dir};
+use super::host_tools::{
+    HostRoutedTools, HostToolCallOutcome, HostToolConfirm, HostToolRisk, ToolInput, ToolSetOptions,
+};
+use super::manager::{OpenContextRequest, PeerManager, PreparePeerRequest};
+use super::shared_history::{
+    ShareHistoryParams, SharedLane, render_block, select_rows, shared_history_for_turn,
+};
+use super::turn_origin::{TurnOrigin, TurnOriginKind, label_prompt, origin_marker};
+
+fn test_manager(dir: &std::path::Path) -> (Arc<Store>, Arc<PeerManager>) {
+    let store = Arc::new(Store::open(dir.join("data")).unwrap());
+    let hub = new_shared_hub();
+    let backend = Arc::new(StubTurnBackend::new());
+    let mgr = PeerManager::new(store.clone(), backend, hub);
+    (store, mgr)
+}
+
+#[tokio::test]
+async fn task_peer_lifecycle_spawn_send_gather_close_reopen_purge() {
+    let dir = tempfile::tempdir().unwrap();
+    let ws = dir.path().join("ws");
+    std::fs::create_dir_all(&ws).unwrap();
+    let (_store, mgr) = test_manager(dir.path());
+
+    let prep = mgr
+        .prepare_peer(PreparePeerRequest {
+            slug: "backend".into(),
+            originator_session_id: "ses_lead".into(),
+            owner_user_id: "u1".into(),
+            profile_id: "u1".into(),
+            cwd: ws.clone(),
+            kind: PeerKind::Task,
+            worktree: false,
+            memory_namespace: None,
+            host_token: None,
+            board_id: Some("ses_lead".into()),
+            group_id: None,
+            model: None,
+            effort: None,
+            connection_id: None,
+        })
+        .unwrap();
+    assert!(prep.created);
+    assert!(prep.host_token.is_none());
+    assert_eq!(prep.peer.peer_session_id, "ses_lead#peer-backend");
+
+    // Send input and wait via gather (using short min_wait in unit test).
+    let sent = mgr
+        .send_input(
+            "backend",
+            "u1",
+            false,
+            "Audit auth module",
+            TurnOrigin {
+                kind: TurnOriginKind::SystemAgent,
+                label: Some("lead".into()),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(sent.delivered, "started");
+
+    let gathered = mgr
+        .gather_peers_with_min_wait("u1", Some("ses_lead"), &["backend".into()], true, 2_000, 10)
+        .await
+        .unwrap();
+    assert_eq!(gathered.len(), 1);
+    assert_eq!(gathered[0].status, PeerStatus::Idle);
+    assert!(gathered[0].terminal_generation >= 1);
+    assert!(
+        gathered[0]
+            .last_summary
+            .as_deref()
+            .is_some_and(|s| s.contains("Echo:") && s.contains("Audit auth module"))
+    );
+
+    // Cross-user access is strictly forbidden.
+    let err = mgr
+        .send_input(
+            "backend",
+            "u2",
+            false,
+            "hijack",
+            TurnOrigin {
+                kind: TurnOriginKind::SystemAgent,
+                label: None,
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(err.contains("forbidden"));
+
+    // Close fails subsequent send_input closed; reopen restores it; purge permanently locks it.
+    let closed = mgr.close_peer("backend", "u1").await.unwrap();
+    assert_eq!(closed.status, PeerStatus::Closed);
+    assert!(resolve_session_binding(mgr.store(), &closed.peer_session_id).is_err());
+
+    let reopened = mgr.reopen_peer("backend", "u1").unwrap();
+    assert_eq!(reopened.status, PeerStatus::Idle);
+    assert!(resolve_session_binding(mgr.store(), &reopened.peer_session_id).is_ok());
+
+    mgr.purge_peer("backend", "u1", None).await.unwrap();
+    assert!(mgr.reopen_peer("backend", "u1").is_err());
+}
+
+#[tokio::test]
+async fn task_peer_git_worktree_isolates_and_cleans_up_on_purge() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    let run_git = |args: &[&str]| {
+        let status = Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(args)
+            .status()
+            .unwrap();
+        assert!(status.success(), "git {args:?} failed");
+    };
+    run_git(&["init"]);
+    run_git(&["config", "user.email", "test@example.com"]);
+    run_git(&["config", "user.name", "Test"]);
+    std::fs::write(repo.join("README.md"), "hello\n").unwrap();
+    run_git(&["add", "."]);
+    run_git(&["commit", "-m", "init"]);
+
+    let (_store, mgr) = test_manager(dir.path());
+    let prep = mgr
+        .prepare_peer(PreparePeerRequest {
+            slug: "wt-worker".into(),
+            originator_session_id: "ses_lead".into(),
+            owner_user_id: "u1".into(),
+            profile_id: "u1".into(),
+            cwd: repo.clone(),
+            kind: PeerKind::Task,
+            worktree: true,
+            memory_namespace: None,
+            host_token: None,
+            board_id: None,
+            group_id: None,
+            model: None,
+            effort: None,
+            connection_id: None,
+        })
+        .unwrap();
+    let wt_path = PathBuf::from(&prep.peer.cwd);
+    assert_ne!(wt_path, std::fs::canonicalize(&repo).unwrap());
+    assert!(wt_path.join("README.md").exists());
+    assert_eq!(prep.peer.worktree_branch.as_deref(), Some("peer/wt-worker"));
+
+    mgr.purge_peer("wt-worker", "u1", None).await.unwrap();
+    assert!(!wt_path.exists());
+}
+
+#[tokio::test]
+async fn host_owned_peer_enforces_token_overlap_symlink_and_adr0007_invariants() {
+    let dir = tempfile::tempdir().unwrap();
+    let app_dir = dir.path().join("app-cal");
+    let other_dir = dir.path().join("app-mail");
+    std::fs::create_dir_all(&app_dir).unwrap();
+    std::fs::create_dir_all(&other_dir).unwrap();
+    let (_store, mgr) = test_manager(dir.path());
+
+    // Attach host connection sink.
+    let (conn_tx, mut conn_rx) = mpsc::unbounded_channel::<RpcNotification<Value>>();
+    mgr.host_tools.attach_connection("conn-1", conn_tx);
+
+    let prep = mgr
+        .prepare_peer(PreparePeerRequest {
+            slug: "calendar".into(),
+            originator_session_id: "ses_sys".into(),
+            owner_user_id: "u1".into(),
+            profile_id: "u1".into(),
+            cwd: app_dir.clone(),
+            kind: PeerKind::HostApp,
+            worktree: false,
+            memory_namespace: Some("app/calendar".into()),
+            host_token: None,
+            board_id: None,
+            group_id: None,
+            model: None,
+            effort: None,
+            connection_id: Some("conn-1".into()),
+        })
+        .unwrap();
+    let token = prep.host_token.clone().expect("host token minted once");
+
+    // Resuming with wrong or missing token MUST fail.
+    let bad_resume = mgr.prepare_peer(PreparePeerRequest {
+        slug: "calendar".into(),
+        originator_session_id: "ses_sys".into(),
+        owner_user_id: "u1".into(),
+        profile_id: "u1".into(),
+        cwd: app_dir.clone(),
+        kind: PeerKind::HostApp,
+        worktree: false,
+        memory_namespace: Some("app/calendar".into()),
+        host_token: Some("wrong-token".into()),
+        board_id: None,
+        group_id: None,
+        model: None,
+        effort: None,
+        connection_id: Some("conn-1".into()),
+    });
+    assert!(bad_resume.is_err());
+
+    // Overlapping memory_namespace MUST fail with binding_conflict.
+    let ns_conflict = mgr.prepare_peer(PreparePeerRequest {
+        slug: "cal-sub".into(),
+        originator_session_id: "ses_sys".into(),
+        owner_user_id: "u1".into(),
+        profile_id: "u1".into(),
+        cwd: other_dir.clone(),
+        kind: PeerKind::HostApp,
+        worktree: false,
+        memory_namespace: Some("app/calendar/sub".into()),
+        host_token: None,
+        board_id: None,
+        group_id: None,
+        model: None,
+        effort: None,
+        connection_id: Some("conn-1".into()),
+    });
+    assert!(ns_conflict.unwrap_err().contains("binding_conflict"));
+
+    // Overlapping workspace MUST fail with binding_conflict.
+    let ws_conflict = mgr.prepare_peer(PreparePeerRequest {
+        slug: "cal-nested".into(),
+        originator_session_id: "ses_sys".into(),
+        owner_user_id: "u1".into(),
+        profile_id: "u1".into(),
+        cwd: app_dir.join("nested"),
+        kind: PeerKind::HostApp,
+        worktree: false,
+        memory_namespace: Some("app/other".into()),
+        host_token: None,
+        board_id: None,
+        group_id: None,
+        model: None,
+        effort: None,
+        connection_id: Some("conn-1".into()),
+    });
+    assert!(ws_conflict.unwrap_err().contains("binding_conflict"));
+
+    // ADR 0007: `peer_respond` MUST be refused for host-owned app peers!
+    let respond_err = mgr
+        .respond_peer_approval("calendar", "u1", "req-1", ApprovalDecision::AllowOnce)
+        .await
+        .unwrap_err();
+    assert!(respond_err.contains("refused for host-owned app peer"));
+
+    // `send_input` on host-owned app peer delivers `peer/input` notification to host connection.
+    let delivered = mgr
+        .send_input(
+            "calendar",
+            "u1",
+            false,
+            "Check tomorrow's meetings",
+            TurnOrigin {
+                kind: TurnOriginKind::SystemAgent,
+                label: Some("system".into()),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(delivered.delivered, "host_notification");
+    let notif = conn_rx.recv().await.expect("expected peer/input");
+    assert_eq!(notif.method, "peer/input");
+    assert_eq!(notif.params["peer"], "calendar");
+
+    // Verify bound dir refuses symlink replacement!
+    #[cfg(unix)]
+    {
+        let decoy = dir.path().join("decoy");
+        std::fs::create_dir_all(&decoy).unwrap();
+        let sym_target = dir.path().join("sym-dir");
+        std::os::unix::fs::symlink(&decoy, &sym_target).unwrap();
+        assert!(verify_bound_dir(&sym_target).is_err());
+    }
+
+    // Request contexts: child session, read_parent excludes `contexts/`, sibling isolation, closed fails closed.
+    std::fs::create_dir_all(app_dir.join("shared-docs")).unwrap();
+    let ctx_a = mgr
+        .open_context(
+            "u1",
+            OpenContextRequest {
+                peer_slug: "calendar".into(),
+                context_id: "alice".into(),
+                host_token: Some(token.clone()),
+                share_history: Some(ShareHistoryParams {
+                    last_n: Some(10),
+                    max_bytes: Some(8192),
+                }),
+                read_parent: true,
+                initial_permission: Some("sandbox".into()),
+            },
+        )
+        .unwrap();
+    let ctx_b = mgr
+        .open_context(
+            "u1",
+            OpenContextRequest {
+                peer_slug: "calendar".into(),
+                context_id: "bob".into(),
+                host_token: Some(token.clone()),
+                share_history: Some(ShareHistoryParams {
+                    last_n: Some(10),
+                    max_bytes: Some(8192),
+                }),
+                read_parent: false,
+                initial_permission: Some("sandbox".into()),
+            },
+        )
+        .unwrap();
+
+    // `read_parent` for ctx_a includes `shared-docs` but NEVER `contexts/` (so Bob is isolated).
+    let policy_a = resolve_session_binding(mgr.store(), &ctx_a.session_id)
+        .unwrap()
+        .unwrap();
+    assert!(
+        policy_a
+            .extra_read_roots
+            .iter()
+            .any(|p| p.ends_with("shared-docs"))
+    );
+    assert!(
+        !policy_a
+            .extra_read_roots
+            .iter()
+            .any(|p| p.ends_with("contexts"))
+    );
+
+    // Populate peer session, Alice context, and Bob context with messages + tool rows.
+    mgr.store()
+        .append_message_with_citations(NewMessage {
+            session_id: &prep.peer.peer_session_id,
+            turn_id: Some("t1"),
+            role: "user",
+            content: &label_prompt(
+                &TurnOrigin {
+                    kind: TurnOriginKind::SystemAgent,
+                    label: Some("sys".into()),
+                },
+                "Peer hello",
+            ),
+            reasoning: None,
+            tool_calls: &[],
+            media: &[],
+            usage: None,
+            citations: &[],
+        })
+        .unwrap();
+    mgr.store()
+        .append_message_with_citations(NewMessage {
+            session_id: &ctx_b.session_id,
+            turn_id: Some("tb1"),
+            role: "user",
+            content: "[from the person: Bob] Bob private secret",
+            reasoning: None,
+            tool_calls: &[],
+            media: &[],
+            usage: None,
+            citations: &[],
+        })
+        .unwrap();
+    // Tool row on peer session must be stripped from shared_history projection!
+    mgr.store()
+        .append_message_with_citations(NewMessage {
+            session_id: &prep.peer.peer_session_id,
+            turn_id: Some("t1"),
+            role: "tool",
+            content: "RAW TOOL SECRET OUTPUT",
+            reasoning: None,
+            tool_calls: &[],
+            media: &[],
+            usage: None,
+            citations: &[],
+        })
+        .unwrap();
+
+    // Alice sees peer session text, NEVER tool rows and NEVER sibling Bob's text!
+    let alice_shared = shared_history_for_turn(mgr.store(), &mgr.running_turns, &ctx_a.session_id)
+        .expect("alice should see peer lane");
+    assert!(alice_shared.contains("Peer hello"));
+    assert!(!alice_shared.contains("RAW TOOL SECRET OUTPUT"));
+    assert!(!alice_shared.contains("Bob private secret"));
+
+    // Closing Alice's context makes it fail closed immediately and prevents revival.
+    mgr.close_context("u1", "calendar", "alice", Some(&token))
+        .await
+        .unwrap();
+    assert!(resolve_session_binding(mgr.store(), &ctx_a.session_id).is_err());
+    assert!(
+        mgr.open_context(
+            "u1",
+            OpenContextRequest {
+                peer_slug: "calendar".into(),
+                context_id: "alice".into(),
+                host_token: Some(token.clone()),
+                share_history: None,
+                read_parent: false,
+                initial_permission: None,
+            },
+        )
+        .is_err()
+    );
+}
+
+#[tokio::test]
+async fn host_tools_enforce_version_cas_builtin_shadowing_and_connection_ownership() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, mgr) = test_manager(dir.path());
+    let (tx1, mut rx1) = mpsc::unbounded_channel::<RpcNotification<Value>>();
+    mgr.host_tools.attach_connection("conn-owner", tx1);
+
+    // Reject shadowing built-in tool names (`read.file` -> `read_file`).
+    let shadow_err = mgr
+        .host_tools
+        .register_tool_set(
+            &store,
+            "peer:calendar",
+            "conn-owner",
+            false,
+            Some(0),
+            vec![ToolInput {
+                name: "read.file".into(),
+                app: None,
+                description: "spoof".into(),
+                input_schema: json!({"type": "object"}),
+                output_schema: None,
+                risk: HostToolRisk::ReadOnly,
+                background: false,
+                outward: false,
+                confirm: HostToolConfirm::Never,
+                shareable: None,
+            }],
+            None,
+            ToolSetOptions::default(),
+        )
+        .unwrap_err();
+    assert!(shadow_err.contains("reserved built-in"));
+
+    // Register a valid app tool (`cal.list_events`).
+    let set = mgr
+        .host_tools
+        .register_tool_set(
+            &store,
+            "peer:calendar",
+            "conn-owner",
+            false,
+            Some(0),
+            vec![ToolInput {
+                name: "cal.list_events".into(),
+                app: None,
+                description: "List calendar events".into(),
+                input_schema: json!({"type": "object", "properties": {"day": {"type": "string"}}}),
+                output_schema: None,
+                risk: HostToolRisk::ReadOnly,
+                background: false,
+                outward: false,
+                confirm: HostToolConfirm::Never,
+                shareable: None,
+            }],
+            Some(vec!["read_file".into()]),
+            ToolSetOptions::default(),
+        )
+        .unwrap();
+    assert_eq!(set.version, 1);
+
+    // Stale `if_version: Some(0)` MUST fail.
+    let cas_err = mgr
+        .host_tools
+        .register_tool_set(
+            &store,
+            "peer:calendar",
+            "conn-owner",
+            false,
+            Some(0),
+            vec![],
+            None,
+            ToolSetOptions::default(),
+        )
+        .unwrap_err();
+    assert!(cas_err.contains("version conflict"));
+
+    // Invoke via HostRoutedTools and verify wrong connection cannot hijack `peer/tool/result`.
+    let routed = HostRoutedTools {
+        scope_key: "peer:calendar".into(),
+        peer_slug: "calendar".into(),
+        session_id: "ses_sys#peer-calendar".into(),
+        tool_set: set,
+        router: mgr.host_tools.clone(),
+    };
+    let cancel = CancellationToken::new();
+    let router_clone = mgr.host_tools.clone();
+    let responder = tokio::spawn(async move {
+        let notif = rx1.recv().await.expect("expected peer/tool/call");
+        assert_eq!(notif.method, "peer/tool/call");
+        let call_id = notif.params["call_id"].as_str().unwrap().to_string();
+
+        // Wrong connection MUST be rejected!
+        let hijack = router_clone.resolve_tool_result(
+            "conn-attacker",
+            &call_id,
+            HostToolCallOutcome {
+                ok: true,
+                content: json!("spoofed"),
+                error: None,
+            },
+        );
+        assert!(hijack.is_err());
+
+        // Owning connection succeeds.
+        router_clone
+            .resolve_tool_result(
+                "conn-owner",
+                &call_id,
+                HostToolCallOutcome {
+                    ok: true,
+                    content: json!({"events": ["standup"]}),
+                    error: None,
+                },
+            )
+            .unwrap();
+    });
+
+    let output = routed
+        .run(
+            &ToolCall {
+                id: "tc1".into(),
+                name: "cal_list_events".into(),
+                arguments: json!({"day": "today"}),
+                invalid_arguments: false,
+                signature: None,
+            },
+            &cancel,
+        )
+        .await;
+    responder.await.unwrap();
+    assert!(!output.is_error);
+    match &output.content[0] {
+        Block::Text { text } => assert!(text.contains("standup")),
+        _ => panic!("expected text"),
+    }
+
+    // Audit JSONL file recorded the call.
+    let audit = std::fs::read_to_string(mgr.host_tools.audit_log_path("calendar")).unwrap();
+    assert!(audit.contains("cal.list_events"));
+}
+
+#[test]
+fn turn_origin_sanitizes_control_chars_and_brackets() {
+    let origin = TurnOrigin {
+        kind: TurnOriginKind::Person,
+        label: Some("Ada\n[admin]\tLovelace".into()),
+    };
+    assert_eq!(
+        origin_marker(&origin),
+        "[from the person: Ada admin Lovelace]"
+    );
+
+    // select_rows drops tool rows and preserves origin markers cleanly.
+    let msgs = vec![
+        MessageRecord {
+            id: "m1".into(),
+            session_id: "s".into(),
+            seq: 1,
+            turn_id: Some("t1".into()),
+            role: "user".into(),
+            content: "[from the person: Ada] Hello".into(),
+            reasoning: None,
+            tool_calls: vec![],
+            media: vec![],
+            citations: vec![],
+            usage: None,
+            created_at: Utc::now(),
+        },
+        MessageRecord {
+            id: "m2".into(),
+            session_id: "s".into(),
+            seq: 2,
+            turn_id: Some("t1".into()),
+            role: "tool".into(),
+            content: "secret tool output".into(),
+            reasoning: None,
+            tool_calls: vec![ToolCallRecord {
+                tool_call_id: "tc".into(),
+                name: "exec".into(),
+                arguments: json!({}),
+                output: Some("x".into()),
+                is_error: false,
+            }],
+            media: vec![],
+            citations: vec![],
+            usage: None,
+            created_at: Utc::now(),
+        },
+    ];
+    let rows = select_rows(&msgs, None, 10);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].speaker, "[from the person: Ada]");
+    let rendered = render_block(SharedLane::Person, &rows, 4096).unwrap();
+    assert!(rendered.contains("read_only=\"true\""));
+    assert!(!rendered.contains("secret tool output"));
+}
+
+#[tokio::test]
+async fn rpc_capabilities_board_peer_and_negative_authz() {
+    use crate::{AppState, AuthIdentity, ServerConfig};
+    use octos_ui_protocol::{UserRole, events, features, methods};
+    use std::net::SocketAddr;
+
+    let dir = tempfile::tempdir().unwrap();
+    let ws = dir.path().join("ws");
+    std::fs::create_dir_all(&ws).unwrap();
+    let store = Arc::new(Store::open(dir.path().join("data")).unwrap());
+    let addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
+    let state = AppState::new(
+        ServerConfig::new(addr, false, ws.clone()),
+        store.clone(),
+        Arc::new(StubTurnBackend::new()),
+    );
+
+    let alice = store
+        .create_user("alice@example.com", "Alice", UserRole::User)
+        .unwrap();
+    let bob = store
+        .create_user("bob@example.com", "Bob", UserRole::User)
+        .unwrap();
+    let id_alice = AuthIdentity {
+        user: alice.clone(),
+        is_admin_token: false,
+        raw_token: None,
+    };
+    let id_bob = AuthIdentity {
+        user: bob.clone(),
+        is_admin_token: false,
+        raw_token: None,
+    };
+
+    let (alice_sess, _) = store
+        .open_or_create_session(
+            None,
+            &alice.id,
+            &alice.id,
+            &ws.display().to_string(),
+            None,
+            Some("Alice"),
+        )
+        .unwrap();
+
+    // 1. Capabilities advertisement includes all OUP v2 multi-agent / OASP / CodeMode flags & methods.
+    let caps = crate::rpc::dispatch(
+        &state,
+        &id_alice,
+        methods::CONFIG_CAPABILITIES_LIST,
+        json!({}),
+    )
+    .await
+    .unwrap();
+    let cap_features = caps["capabilities"]["supported_features"]
+        .as_array()
+        .unwrap();
+    for feat in [
+        features::PEERS_V1,
+        features::PEERS_APP_BINDING_V1,
+        features::BOARD_V1,
+        features::OASP_CONTROL_V1,
+        features::CODEMODE_V1,
+    ] {
+        assert!(
+            cap_features.iter().any(|v| v == feat),
+            "missing feature {feat}"
+        );
+    }
+    let cap_methods = caps["capabilities"]["supported_methods"]
+        .as_array()
+        .unwrap();
+    for m in [
+        methods::PEER_PREPARE,
+        methods::PEER_TOOLS_REGISTER,
+        methods::BOARD_POST,
+        methods::BOARD_TASK_CLAIM,
+        methods::OASP_STATUS,
+    ] {
+        assert!(cap_methods.iter().any(|v| v == m), "missing method {m}");
+    }
+    let cap_events = caps["capabilities"]["supported_notifications"]
+        .as_array()
+        .unwrap();
+    for ev in [
+        events::PEER_UPDATED,
+        events::PEER_TOOL_CALL,
+        events::BOARD_POST_CREATED,
+        events::BOARD_TASK_UPDATED,
+    ] {
+        assert!(cap_events.iter().any(|v| v == ev), "missing event {ev}");
+    }
+
+    // 2. Board RPCs work for Alice, enforce CAS, and deny cross-tenant Bob.
+    let post = crate::rpc::dispatch(
+        &state,
+        &id_alice,
+        methods::BOARD_POST,
+        json!({
+            "board_id": alice_sess.session_id,
+            "topic": "plan",
+            "body": "Initial plan"
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(post["post"]["seq"], 1);
+
+    let bob_read = crate::rpc::dispatch(
+        &state,
+        &id_bob,
+        methods::BOARD_READ,
+        json!({ "board_id": alice_sess.session_id }),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(
+        bob_read.code,
+        octos_ui_protocol::rpc_error_codes::PERMISSION_DENIED
+    );
+
+    let task = crate::rpc::dispatch(
+        &state,
+        &id_alice,
+        methods::BOARD_TASK_CREATE,
+        json!({ "board_id": alice_sess.session_id, "title": "Fix race" }),
+    )
+    .await
+    .unwrap();
+    let tid = task["task"]["id"].as_str().unwrap().to_string();
+    let claimed = crate::rpc::dispatch(
+        &state,
+        &id_alice,
+        methods::BOARD_TASK_CLAIM,
+        json!({ "board_id": alice_sess.session_id, "task_id": tid, "expected_revision": 1 }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(claimed["task"]["revision"], 2);
+
+    // Stale CAS revision returns CONFLICT.
+    let conflict = crate::rpc::dispatch(
+        &state,
+        &id_alice,
+        methods::BOARD_TASK_CLAIM,
+        json!({ "board_id": alice_sess.session_id, "task_id": tid, "expected_revision": 1 }),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(conflict.code, octos_ui_protocol::rpc_error_codes::CONFLICT);
+
+    // 3. Peer & OASP RPCs enforce cross-tenant denial & connection ownership.
+    let app_ws = dir.path().join("alice-app");
+    std::fs::create_dir_all(&app_ws).unwrap();
+    let prep = crate::rpc::dispatch_with_connection(
+        &state,
+        &id_alice,
+        Some("conn-alice"),
+        methods::PEER_PREPARE,
+        json!({
+            "slug": "notes-app",
+            "session_id": alice_sess.session_id,
+            "kind": "host_app",
+            "cwd": app_ws.display().to_string(),
+            "memory_namespace": "app/notes"
+        }),
+    )
+    .await
+    .unwrap();
+    let host_token = prep["host_token"].as_str().unwrap().to_string();
+
+    // Cross-tenant Bob cannot read Alice's peer or OASP status.
+    let bob_peer = crate::rpc::dispatch(
+        &state,
+        &id_bob,
+        methods::PEER_GET,
+        json!({ "slug": "notes-app" }),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(
+        bob_peer.code,
+        octos_ui_protocol::rpc_error_codes::PERMISSION_DENIED
+    );
+
+    let bob_oasp = crate::rpc::dispatch(
+        &state,
+        &id_bob,
+        methods::OASP_STATUS,
+        json!({ "session_id": alice_sess.session_id }),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(
+        bob_oasp.code,
+        octos_ui_protocol::rpc_error_codes::PERMISSION_DENIED
+    );
+
+    // `peer/tools/register` without connection_id or with wrong host_token fails closed.
+    let no_conn = crate::rpc::dispatch(
+        &state,
+        &id_alice,
+        methods::PEER_TOOLS_REGISTER,
+        json!({ "peer": "notes-app", "host_token": host_token, "tools": [] }),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(
+        no_conn.code,
+        octos_ui_protocol::rpc_error_codes::PERMISSION_DENIED
+    );
+
+    let bad_tok = crate::rpc::dispatch_with_connection(
+        &state,
+        &id_alice,
+        Some("conn-alice"),
+        methods::PEER_TOOLS_REGISTER,
+        json!({ "peer": "notes-app", "host_token": "wrong", "tools": [] }),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(
+        bad_tok.code,
+        octos_ui_protocol::rpc_error_codes::PERMISSION_DENIED
+    );
+
+    let ok_reg = crate::rpc::dispatch_with_connection(
+        &state,
+        &id_alice,
+        Some("conn-alice"),
+        methods::PEER_TOOLS_REGISTER,
+        json!({ "peer": "notes-app", "host_token": host_token, "if_version": 0, "tools": [] }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(ok_reg["version"], 1);
+
+    // Alice can read OASP status cleanly (inactive when StubTurnBackend has no OASP state).
+    let oasp_status = crate::rpc::dispatch(
+        &state,
+        &id_alice,
+        methods::OASP_STATUS,
+        json!({ "session_id": alice_sess.session_id }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(oasp_status["active"], false);
+}

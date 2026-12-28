@@ -2,11 +2,17 @@
 //!
 //! Aligned with the `v3-slim` minimal API surface for `octos` <-> `octoscode-web`.
 
+pub mod board;
 pub mod notebook;
+pub mod oasp;
+pub mod peers;
 pub mod rpc;
 pub mod types;
 
+pub use board::*;
 pub use notebook::*;
+pub use oasp::*;
+pub use peers::*;
 pub use rpc::*;
 pub use types::*;
 
@@ -50,6 +56,11 @@ pub mod features {
     pub const GOALS_V1: &str = "goals.v1";
     pub const NOTEBOOK_V1: &str = "notebook.v1";
     pub const MEMORY_V1: &str = "memory.v1";
+    pub const PEERS_V1: &str = "peers.v1";
+    pub const PEERS_APP_BINDING_V1: &str = "peers.app_binding.v1";
+    pub const BOARD_V1: &str = "board.v1";
+    pub const OASP_CONTROL_V1: &str = "oasp.control.v1";
+    pub const CODEMODE_V1: &str = "codemode.v1";
     pub const TEAM_WORKSPACES_V1: &str = "team.workspaces.v1";
     pub const TEAM_CONDITIONAL_WRITES_V1: &str = "team.conditional-writes.v1";
 
@@ -68,6 +79,11 @@ pub mod features {
         GOALS_V1,
         NOTEBOOK_V1,
         MEMORY_V1,
+        PEERS_V1,
+        PEERS_APP_BINDING_V1,
+        BOARD_V1,
+        OASP_CONTROL_V1,
+        CODEMODE_V1,
     ];
 }
 
@@ -168,6 +184,35 @@ pub mod methods {
     pub const MEMORY_INGEST: &str = "memory/ingest";
     pub const MEMORY_CONSOLIDATE: &str = "memory/consolidate";
 
+    // Peers & host-owned app bindings (peers.v1 / peers.app_binding.v1)
+    pub const PEER_PREPARE: &str = "peer/prepare";
+    pub const PEER_LIST: &str = "peer/list";
+    pub const PEER_GET: &str = "peer/get";
+    pub const PEER_SEND_INPUT: &str = "peer/send_input";
+    pub const PEER_FORK: &str = "peer/fork";
+    pub const PEER_GATHER: &str = "peer/gather";
+    pub const PEER_CLOSE: &str = "peer/close";
+    pub const PEER_REOPEN: &str = "peer/reopen";
+    pub const PEER_PURGE: &str = "peer/purge";
+    pub const PEER_CONTEXT_OPEN: &str = "peer/context/open";
+    pub const PEER_CONTEXT_CLOSE: &str = "peer/context/close";
+    pub const PEER_TOOLS_REGISTER: &str = "peer/tools/register";
+    pub const PEER_TOOL_RESULT: &str = "peer/tool/result";
+
+    // Agent blackboard (board.v1)
+    pub const BOARD_POST: &str = "board/post";
+    pub const BOARD_READ: &str = "board/read";
+    pub const BOARD_TASK_CREATE: &str = "board/task/create";
+    pub const BOARD_TASK_LIST: &str = "board/task/list";
+    pub const BOARD_TASK_CLAIM: &str = "board/task/claim";
+    pub const BOARD_TASK_UPDATE: &str = "board/task/update";
+
+    // Native OASP control (oasp.control.v1)
+    pub const OASP_STATUS: &str = "oasp/status";
+    pub const OASP_ANCHORS_LIST: &str = "oasp/anchors/list";
+    pub const OASP_ANCHOR_PREFETCH: &str = "oasp/anchor/prefetch";
+    pub const OASP_ANCHOR_DROP: &str = "oasp/anchor/drop";
+
     // Team workspaces
     pub const TEAM_OWNER_SET: &str = "team/owner/set";
     pub const TEAM_WORKSPACE_CREATE: &str = "team/workspace/create";
@@ -260,6 +305,29 @@ pub mod methods {
         MEMORY_RECORD_DELETE,
         MEMORY_INGEST,
         MEMORY_CONSOLIDATE,
+        PEER_PREPARE,
+        PEER_LIST,
+        PEER_GET,
+        PEER_SEND_INPUT,
+        PEER_FORK,
+        PEER_GATHER,
+        PEER_CLOSE,
+        PEER_REOPEN,
+        PEER_PURGE,
+        PEER_CONTEXT_OPEN,
+        PEER_CONTEXT_CLOSE,
+        PEER_TOOLS_REGISTER,
+        PEER_TOOL_RESULT,
+        BOARD_POST,
+        BOARD_READ,
+        BOARD_TASK_CREATE,
+        BOARD_TASK_LIST,
+        BOARD_TASK_CLAIM,
+        BOARD_TASK_UPDATE,
+        OASP_STATUS,
+        OASP_ANCHORS_LIST,
+        OASP_ANCHOR_PREFETCH,
+        OASP_ANCHOR_DROP,
     ];
 
     pub const TEAM_METHODS: &[&str] = &[
@@ -310,6 +378,14 @@ pub mod events {
     pub const GOAL_UPDATED: &str = "goal/updated";
     pub const NOTEBOOK_SOURCE_UPDATED: &str = "notebook/source/updated";
     pub const NOTEBOOK_NOTE_UPDATED: &str = "notebook/note/updated";
+    pub const PEER_UPDATED: &str = "peer/updated";
+    pub const PEER_INPUT: &str = "peer/input";
+    pub const PEER_TOOL_CALL: &str = "peer/tool/call";
+    pub const PEER_TOOL_CANCEL: &str = "peer/tool/cancel";
+    pub const BOARD_POST_CREATED: &str = "board/post/created";
+    pub const BOARD_TASK_UPDATED: &str = "board/task/updated";
+    pub const BUDGET_WARNING: &str = "budget/warning";
+    pub const SUBAGENT_UPDATED: &str = "subagent/updated";
 
     pub const ALL_BASE_EVENTS: &[&str] = &[
         TURN_STARTED,
@@ -337,6 +413,14 @@ pub mod events {
         GOAL_UPDATED,
         NOTEBOOK_SOURCE_UPDATED,
         NOTEBOOK_NOTE_UPDATED,
+        PEER_UPDATED,
+        PEER_INPUT,
+        PEER_TOOL_CALL,
+        PEER_TOOL_CANCEL,
+        BOARD_POST_CREATED,
+        BOARD_TASK_UPDATED,
+        BUDGET_WARNING,
+        SUBAGENT_UPDATED,
     ];
 
     pub const TEAM_EVENTS: &[&str] = &[TEAM_GRANT_REVOKED];

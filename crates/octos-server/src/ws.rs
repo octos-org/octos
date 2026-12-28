@@ -152,12 +152,42 @@ pub(crate) fn update_subscriptions_from_rpc(
             }
         }
     }
+    if let Some(sid) = result
+        .get("peer")
+        .and_then(|p| p.get("peer_session_id"))
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+    {
+        subs.insert(sid.to_string());
+    }
+    if let Some(sid) = result
+        .get("context")
+        .and_then(|c| c.get("session_id"))
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+    {
+        subs.insert(sid.to_string());
+    }
+    if let Some(bid) = result
+        .get("board_id")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+    {
+        subs.insert(bid.to_string());
+    }
 }
 
 async fn handle_socket(socket: WebSocket, state: Arc<AppState>, identity: AuthIdentity) {
     let (mut ws_tx, mut ws_rx) = socket.split();
     let (out_tx, mut out_rx) = mpsc::channel::<String>(256);
     let subscribed_sessions: Arc<RwLock<HashSet<String>>> = Arc::new(RwLock::new(HashSet::new()));
+    let connection_id = format!("ws_{}", uuid::Uuid::now_v7().simple());
+    let (direct_tx, mut direct_rx) =
+        mpsc::unbounded_channel::<RpcNotification<serde_json::Value>>();
+    state
+        .peers
+        .host_tools
+        .attach_connection(&connection_id, direct_tx);
 
     // Writer task: serialize outgoing frames to the WebSocket sink.
     let writer = tokio::spawn(async move {
@@ -182,6 +212,18 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>, identity: AuthId
         let mut last_auth_ok: Option<std::time::Instant> = None;
         loop {
             tokio::select! {
+                direct = direct_rx.recv() => {
+                    match direct {
+                        Some(notif) => {
+                            if let Ok(text) = to_compact_json(&notif)
+                                && out_for_events.send(text).await.is_err()
+                            {
+                                break;
+                            }
+                        }
+                        None => break,
+                    }
+                }
                 ev = event_rx.recv() => {
                     match ev {
                         Ok(be) => {
@@ -300,6 +342,7 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>, identity: AuthId
         let id_cl = identity.clone();
         let out_cl = out_tx.clone();
         let subs_cl = subscribed_sessions.clone();
+        let conn_cl = connection_id.clone();
         let Ok(permit) = inflight_sem.clone().try_acquire_owned() else {
             let err = RpcError::new(
                 octos_ui_protocol::rpc_error_codes::UNAVAILABLE,
@@ -323,22 +366,30 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>, identity: AuthId
                     return;
                 }
             };
-            let reply_text =
-                match crate::rpc::dispatch(&state_cl, &fresh_identity, &method, params).await {
-                    Ok(result) => {
-                        let mut subs = subs_cl.write().await;
-                        update_subscriptions_from_rpc(&mut subs, &method, req_sid, &result);
-                        drop(subs);
-                        to_compact_json(&RpcResponse::new(req_id, result)).ok()
-                    }
-                    Err(err) => to_compact_json(&RpcErrorResponse::new(Some(req_id), err)).ok(),
-                };
+            let reply_text = match crate::rpc::dispatch_with_connection(
+                &state_cl,
+                &fresh_identity,
+                Some(&conn_cl),
+                &method,
+                params,
+            )
+            .await
+            {
+                Ok(result) => {
+                    let mut subs = subs_cl.write().await;
+                    update_subscriptions_from_rpc(&mut subs, &method, req_sid, &result);
+                    drop(subs);
+                    to_compact_json(&RpcResponse::new(req_id, result)).ok()
+                }
+                Err(err) => to_compact_json(&RpcErrorResponse::new(Some(req_id), err)).ok(),
+            };
             if let Some(raw) = reply_text {
                 let _ = out_cl.send(raw).await;
             }
         });
     }
 
+    state.peers.host_tools.detach_connection(&connection_id);
     forwarder.abort();
     drop(out_tx);
     let _ = writer.await;

@@ -13,13 +13,24 @@ use octos_llm::{
 use crate::context;
 
 const SYSTEM: &str = "You summarize a conversation between a user and an AI agent so the agent \
-can continue the work without the original messages. Write a structured summary covering: the \
-user's goal and constraints; decisions made; work completed and its results; files, commands and \
-identifiers that matter; what is in progress and the next steps. Be specific. Do not address the \
-user and do not continue the conversation.";
+can continue the work without re-reading already inspected sources or losing findings. Write a \
+structured summary with these sections:\n\
+1. Goal & Constraints: the user's request, latest revisions, and hard requirements.\n\
+2. Key Findings & Evidence: concrete facts, bug locations, metrics, and citations gathered.\n\
+3. Decisions Made: architectural or analytical decisions already settled.\n\
+4. Files Read & Modified: exact file paths, line ranges, and symbols inspected or changed.\n\
+5. Completed Deliverables: artifacts or verifications already finished.\n\
+6. In Progress & Next Steps: remaining work and exact immediate next action.\n\
+Be dense and specific. Preserve exact file paths, identifiers, and error strings. Do not address \
+the user and do not continue the conversation.";
+const TURN_PREFIX_SYSTEM: &str = "Summarize the dropped prefix of the CURRENT in-progress turn \
+so the agent retains every tool finding, failed check, and partial conclusion before the recent \
+messages that remain verbatim. Be concise and preserve exact paths, symbols, and numbers.";
 const PREFIX: &str = "The conversation so far was compacted. Summary of the earlier part:\n\n";
 /// Longest slice of one text, call or result quoted to the summarizer, in bytes.
 const QUOTE: usize = 4000;
+/// Maximum recent tail budget preserved verbatim alongside the summary.
+const MAX_RECENT_TAIL_TOKENS: usize = 32_000;
 
 /// Leave room for the transcript and scale retries with the active model budget.
 fn summary_limits(window: usize, budget: usize, caller: u32) -> (u32, u32) {
@@ -35,11 +46,12 @@ fn summary_limits(window: usize, budget: usize, caller: u32) -> (u32, u32) {
 }
 
 /// Where the part that stays begins: the newest messages worth the kept
-/// size, starting on a message of the assistant. Tool results so stay with
-/// their calls, and the summary, a user message, is not followed by another
-/// user message. None when less than two messages would be summarized.
+/// size (up to `min(32_000, budget / 4)` tokens), starting on a message of
+/// the assistant. Tool results so stay with their calls, and the summary, a
+/// user message, is not followed by another user message. None when less
+/// than two messages would be summarized.
 pub(crate) fn cut(history: &[Message], budget: usize) -> Option<usize> {
-    let keep = (budget / 4).min(20_000);
+    let keep = (budget / 4).min(MAX_RECENT_TAIL_TOKENS);
     let mut kept = 0;
     for index in (0..history.len()).rev() {
         kept += context::estimate(&history[index..=index]);
@@ -67,8 +79,78 @@ pub(crate) struct WriteOptions {
 /// still fit the request beside it.
 /// Each call is one of the run's and its tokens count; they are returned,
 /// summary or not.
+#[cfg(test)]
 pub(crate) async fn write(
     provider: &dyn LlmProvider,
+    older: &[Message],
+    options: WriteOptions,
+    spent: &Budget,
+    cancel: &CancellationToken,
+) -> (Option<String>, Usage) {
+    write_with_system(provider, SYSTEM, older, options, spent, cancel).await
+}
+
+/// Write an anti-amnesia summary for `older`, performing split-turn dual
+/// summarization when `cut` divides an in-progress turn (`0 < task < older.len()`),
+/// and appending deterministic `<read-files>` / `<modified-files>` tags verbatim.
+pub(crate) async fn write_anti_amnesia(
+    provider: &dyn LlmProvider,
+    older: &[Message],
+    task_index: usize,
+    file_tags: &str,
+    options: WriteOptions,
+    spent: &Budget,
+    cancel: &CancellationToken,
+) -> (Option<String>, Usage) {
+    let (summary_opt, mut total_usage) = if task_index > 0 && task_index < older.len() {
+        let (earlier_opt, u1) = write_with_system(
+            provider,
+            SYSTEM,
+            &older[..task_index],
+            options,
+            spent,
+            cancel,
+        )
+        .await;
+        let (prefix_opt, u2) = write_with_system(
+            provider,
+            TURN_PREFIX_SYSTEM,
+            &older[task_index..],
+            options,
+            spent,
+            cancel,
+        )
+        .await;
+        let mut combined_usage = u1;
+        combined_usage += u2;
+        let combined = match (earlier_opt, prefix_opt) {
+            (Some(earlier), Some(prefix)) => Some(format!(
+                "<earlier-history-summary>\n{earlier}\n</earlier-history-summary>\n\n<turn-prefix-summary>\n{prefix}\n</turn-prefix-summary>"
+            )),
+            (Some(earlier), None) => Some(earlier),
+            (None, Some(prefix)) => Some(prefix),
+            (None, None) => None,
+        };
+        (combined, combined_usage)
+    } else {
+        write_with_system(provider, SYSTEM, older, options, spent, cancel).await
+    };
+
+    let enriched = summary_opt.map(|mut body| {
+        if !file_tags.is_empty() {
+            body.push('\n');
+            body.push_str(file_tags);
+        }
+        body
+    });
+    // Keep total_usage mut unused-free.
+    let _ = &mut total_usage;
+    (enriched, total_usage)
+}
+
+async fn write_with_system(
+    provider: &dyn LlmProvider,
+    system_prompt: &str,
     older: &[Message],
     options: WriteOptions,
     spent: &Budget,
@@ -89,9 +171,9 @@ pub(crate) async fn write(
             break;
         }
         // The summary request has to fit the window like any other.
-        let fixed = length as usize + context::estimate_text(SYSTEM) + 1000;
+        let fixed = length as usize + context::estimate_text(system_prompt) + 1000;
         let request = Request {
-            system: SYSTEM.into(),
+            system: system_prompt.into(),
             messages: vec![Message::text(
                 Role::User,
                 transcript(older, window.saturating_sub(fixed)),
@@ -102,8 +184,10 @@ pub(crate) async fn write(
                 // Only disable reasoning when the caller configured an effort level;
                 // non-reasoning endpoints (caller_effort == None) reject reasoning_effort.
                 effort: caller_effort.map(|_| Effort::Off),
-                // One-shot compaction summaries are never reused as KV prefixes.
+                // One-shot compaction summaries are never reused as KV prefixes
+                // and run at background priority on OASP engines.
                 ephemeral: true,
+                workload_class: Some(octos_llm::WorkloadClass::Background),
                 ..Options::default()
             },
             context_id: None,
@@ -151,6 +235,35 @@ pub(crate) async fn write(
 
 /// Put `summary` in place of the first `cut` messages. When the task of the
 /// run is among them, it goes above the summary as it was first given.
+/// Returns `true` when the spliced history strictly shrank in estimated tokens;
+/// returns `false` and leaves `history` untouched otherwise (shrink check).
+pub(crate) fn apply_if_shrunk(
+    history: &mut Vec<Message>,
+    cut: usize,
+    task: Option<&str>,
+    summary: &str,
+) -> bool {
+    if cut == 0 || cut > history.len() {
+        return false;
+    }
+    let before = context::estimate(&history[..cut]);
+    let text = match task {
+        Some(task) => format!("{task}\n\n{PREFIX}{summary}"),
+        None => format!("{PREFIX}{summary}"),
+    };
+    let replacement = Message::text(Role::User, text);
+    let after = context::estimate(std::slice::from_ref(&replacement));
+    if after >= before {
+        return false;
+    }
+    history.splice(..cut, [replacement]);
+    true
+}
+
+/// Put `summary` in place of the first `cut` messages. When the task of the
+/// run is among them, it goes above the summary as it was first given.
+#[cfg(test)]
+#[allow(dead_code)]
 pub(crate) fn apply(history: &mut Vec<Message>, cut: usize, task: Option<&str>, summary: &str) {
     let text = match task {
         Some(task) => format!("{task}\n\n{PREFIX}{summary}"),

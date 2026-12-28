@@ -156,12 +156,17 @@ impl Workspace {
 
 impl Location {
     pub(crate) fn read(&self) -> Result<Vec<u8>> {
+        self.read_with_metadata().map(|(bytes, _)| bytes)
+    }
+
+    pub(crate) fn read_with_metadata(&self) -> Result<(Vec<u8>, std::fs::Metadata)> {
         let mut options = cap::OpenOptions::new();
         options.read(true);
         #[cfg(unix)]
         cap::OpenOptionsExt::custom_flags(&mut options, libc::O_NONBLOCK);
         let file = cap::open(&self.dir, &self.relative, &options)?;
-        if !file.metadata()?.is_file() {
+        let meta = file.metadata()?;
+        if !meta.is_file() {
             bail!("path is not a regular file");
         }
         let mut bytes = Vec::new();
@@ -169,7 +174,21 @@ impl Location {
         if bytes.len() as u64 > MAX_FILE {
             bail!("file exceeds 8 MiB; inspect a range with exec_command");
         }
-        Ok(bytes)
+        Ok((bytes, meta))
+    }
+
+    pub(crate) fn file_metadata(&self) -> Result<Option<std::fs::Metadata>> {
+        let mut options = cap::OpenOptions::new();
+        options.read(true);
+        #[cfg(unix)]
+        cap::OpenOptionsExt::custom_flags(&mut options, libc::O_NONBLOCK);
+        match cap::open(&self.dir, &self.relative, &options) {
+            Ok(file) => {
+                let meta = file.metadata()?;
+                Ok(meta.is_file().then_some(meta))
+            }
+            Err(_) => Ok(None),
+        }
     }
 
     pub(crate) fn text(&self) -> Result<String> {

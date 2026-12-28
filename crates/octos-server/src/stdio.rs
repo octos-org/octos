@@ -201,8 +201,15 @@ where
         .wrap_err("failed to spawn octos-stdio-reader thread")?;
 
     let subscribed_sessions: Arc<RwLock<HashSet<String>>> = Arc::new(RwLock::new(HashSet::new()));
+    let connection_id = format!("stdio_{}", uuid::Uuid::now_v7().simple());
+    let (direct_tx, mut direct_rx) =
+        mpsc::unbounded_channel::<RpcNotification<serde_json::Value>>();
+    state
+        .peers
+        .host_tools
+        .attach_connection(&connection_id, direct_tx);
 
-    // Event forwarder: forward subscribed session events as compact NDJSON notifications.
+    // Event forwarder: forward subscribed session events and direct host-tool pushes as NDJSON.
     let mut event_rx = state.hub.subscribe_events();
     let subs_for_events = subscribed_sessions.clone();
     let out_for_events = out_tx.clone();
@@ -211,32 +218,46 @@ where
 
     let forwarder = tokio::spawn(async move {
         loop {
-            match event_rx.recv().await {
-                Ok(be) => {
-                    if subs_for_events.read().await.contains(&be.session_id) {
-                        if load_stdio_identity(&state_for_events, &user_id_for_events).is_err() {
-                            subs_for_events.write().await.clear();
-                            continue;
+            tokio::select! {
+                direct = direct_rx.recv() => {
+                    match direct {
+                        Some(notif) => {
+                            if let Ok(text) = to_compact_json(&notif)
+                                && out_for_events.send(text).await.is_err()
+                            {
+                                break;
+                            }
                         }
-                        if let Ok(text) = to_compact_json(&be.notification)
+                        None => break,
+                    }
+                }
+                ev = event_rx.recv() => match ev {
+                    Ok(be) => {
+                        if subs_for_events.read().await.contains(&be.session_id) {
+                            if load_stdio_identity(&state_for_events, &user_id_for_events).is_err() {
+                                subs_for_events.write().await.clear();
+                                continue;
+                            }
+                            if let Ok(text) = to_compact_json(&be.notification)
+                                && out_for_events.send(text).await.is_err()
+                            {
+                                break;
+                            }
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                        let notif = RpcNotification::new(
+                            events::PROTOCOL_REPLAY_LOSSY,
+                            json!({ "skipped": skipped, "action": "session/hydrate" }),
+                        );
+                        if let Ok(text) = to_compact_json(&notif)
                             && out_for_events.send(text).await.is_err()
                         {
                             break;
                         }
                     }
+                    Err(broadcast::error::RecvError::Closed) => break,
                 }
-                Err(broadcast::error::RecvError::Lagged(skipped)) => {
-                    let notif = RpcNotification::new(
-                        events::PROTOCOL_REPLAY_LOSSY,
-                        json!({ "skipped": skipped, "action": "session/hydrate" }),
-                    );
-                    if let Ok(text) = to_compact_json(&notif)
-                        && out_for_events.send(text).await.is_err()
-                    {
-                        break;
-                    }
-                }
-                Err(broadcast::error::RecvError::Closed) => break,
             }
         }
     });
@@ -351,6 +372,7 @@ where
         let user_id_cl = identity.user.id.clone();
         let out_cl = out_tx.clone();
         let subs_cl = subscribed_sessions.clone();
+        let conn_cl = connection_id.clone();
 
         in_flight.spawn(async move {
             let fresh_identity = match load_stdio_identity(&state_cl, &user_id_cl) {
@@ -363,8 +385,14 @@ where
                     return;
                 }
             };
-            let reply_text = match crate::rpc::dispatch(&state_cl, &fresh_identity, &method, params)
-                .await
+            let reply_text = match crate::rpc::dispatch_with_connection(
+                &state_cl,
+                &fresh_identity,
+                Some(&conn_cl),
+                &method,
+                params,
+            )
+            .await
             {
                 Ok(result) => {
                     let mut subs = subs_cl.write().await;
@@ -401,6 +429,7 @@ where
     in_flight.abort_all();
     while in_flight.join_next().await.is_some() {}
 
+    state.peers.host_tools.detach_connection(&connection_id);
     state.hub.interrupt_all_turns().await;
     forwarder.abort();
     let _ = forwarder.await;

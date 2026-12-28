@@ -7,6 +7,7 @@
 //! - Minimal team workspaces, invitations, and per-workspace seat grants (`team`)
 
 pub mod auth;
+pub mod board;
 pub mod config;
 pub mod crypto;
 pub mod goal;
@@ -14,6 +15,7 @@ pub mod notebook;
 mod notebook_fork;
 pub mod notebook_notes;
 pub mod notebook_search;
+pub mod peers;
 pub mod session;
 pub mod team;
 
@@ -407,6 +409,99 @@ fn run_migrations(conn: &Connection) -> Result<()> {
         );
         CREATE INDEX IF NOT EXISTS idx_notebook_notes_session
             ON notebook_notes(session_id, updated_at_ms DESC);
+
+        CREATE TABLE IF NOT EXISTS board_posts (
+            id TEXT PRIMARY KEY,
+            board_id TEXT NOT NULL,
+            seq INTEGER NOT NULL,
+            author TEXT NOT NULL,
+            topic TEXT NOT NULL,
+            body TEXT NOT NULL,
+            mentions_json TEXT NOT NULL DEFAULT '[]',
+            oasp_anchor_id TEXT,
+            created_at_ms INTEGER NOT NULL,
+            UNIQUE (board_id, seq)
+        );
+        CREATE INDEX IF NOT EXISTS idx_board_posts_board_seq
+            ON board_posts(board_id, seq ASC);
+        CREATE INDEX IF NOT EXISTS idx_board_posts_board_topic
+            ON board_posts(board_id, topic, seq ASC);
+
+        CREATE TABLE IF NOT EXISTS board_tasks (
+            id TEXT PRIMARY KEY,
+            board_id TEXT NOT NULL,
+            title TEXT NOT NULL,
+            description TEXT NOT NULL,
+            status TEXT NOT NULL,
+            owner TEXT,
+            created_by TEXT NOT NULL,
+            blocked_by_json TEXT NOT NULL DEFAULT '[]',
+            write_scopes_json TEXT NOT NULL DEFAULT '[]',
+            result_summary TEXT,
+            revision INTEGER NOT NULL DEFAULT 1,
+            created_at_ms INTEGER NOT NULL,
+            updated_at_ms INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_board_tasks_board_status
+            ON board_tasks(board_id, status, updated_at_ms DESC);
+
+        CREATE TABLE IF NOT EXISTS peers (
+            slug TEXT PRIMARY KEY,
+            originator_session_id TEXT NOT NULL,
+            owner_user_id TEXT NOT NULL,
+            profile_id TEXT NOT NULL,
+            peer_session_id TEXT NOT NULL UNIQUE,
+            kind TEXT NOT NULL,
+            status TEXT NOT NULL,
+            cwd TEXT NOT NULL,
+            worktree_branch TEXT,
+            parent_repo_root TEXT,
+            memory_namespace TEXT,
+            host_token_sha256 TEXT,
+            board_id TEXT NOT NULL,
+            group_id TEXT,
+            model TEXT,
+            effort TEXT,
+            last_summary TEXT,
+            last_error TEXT,
+            created_at_ms INTEGER NOT NULL,
+            updated_at_ms INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_peers_originator
+            ON peers(originator_session_id, updated_at_ms DESC);
+        CREATE INDEX IF NOT EXISTS idx_peers_owner
+            ON peers(owner_user_id, updated_at_ms DESC);
+        CREATE INDEX IF NOT EXISTS idx_peers_board
+            ON peers(board_id);
+
+        CREATE TABLE IF NOT EXISTS peer_contexts (
+            peer_slug TEXT NOT NULL,
+            context_id TEXT NOT NULL,
+            session_id TEXT NOT NULL UNIQUE,
+            cwd TEXT NOT NULL,
+            memory_namespace TEXT NOT NULL,
+            closed INTEGER NOT NULL DEFAULT 0,
+            share_history_json TEXT,
+            read_parent INTEGER NOT NULL DEFAULT 0,
+            initial_permission TEXT,
+            created_at_ms INTEGER NOT NULL,
+            updated_at_ms INTEGER NOT NULL,
+            PRIMARY KEY (peer_slug, context_id),
+            FOREIGN KEY (peer_slug) REFERENCES peers(slug) ON DELETE CASCADE
+        );
+        CREATE INDEX IF NOT EXISTS idx_peer_contexts_session
+            ON peer_contexts(session_id);
+
+        CREATE TABLE IF NOT EXISTS peer_host_tools (
+            scope_key TEXT PRIMARY KEY,
+            version INTEGER NOT NULL DEFAULT 1,
+            tools_json TEXT NOT NULL,
+            generic_tools_json TEXT,
+            call_timeout_ms INTEGER NOT NULL,
+            approval_ttl_secs INTEGER NOT NULL,
+            max_result_bytes INTEGER NOT NULL,
+            updated_at_ms INTEGER NOT NULL
+        );
         ",
     )?;
     ensure_column(conn, "sessions", "work_mode", "TEXT")?;

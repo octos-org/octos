@@ -104,14 +104,19 @@ pub fn validate_session_id(session_id: &str) -> Result<()> {
     if session_id.is_empty() || session_id.len() > 128 {
         eyre::bail!("session_id must be 1..=128 characters long");
     }
+    if session_id.starts_with('.') || session_id.ends_with('.') || session_id.contains("..") {
+        eyre::bail!("session_id may not contain `..` or leading/trailing `.`");
+    }
     let mut encoded_len = 0usize;
     for b in session_id.bytes() {
         if b.is_ascii_alphanumeric() || b == b'-' || b == b'_' {
             encoded_len += 1;
-        } else if b == b':' || b == b'#' {
+        } else if b == b':' || b == b'#' || b == b'.' {
             encoded_len += 3;
         } else {
-            eyre::bail!("session_id may contain only ASCII letters, digits, '-', '_', ':' and '#'");
+            eyre::bail!(
+                "session_id may contain only ASCII letters, digits, '-', '_', ':', '#' and '.'"
+            );
         }
     }
     if encoded_len > 240 {

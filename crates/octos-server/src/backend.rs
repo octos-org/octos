@@ -248,6 +248,15 @@ pub trait TurnBackend: Send + Sync + 'static {
     /// Advertise built-in tools supported by this backend for `tool/status/list`.
     async fn list_builtin_tools(&self) -> Vec<ToolStatusItem>;
 
+    /// Attach server-managed blackboard & peer runtime handles (called once from `AppState::with_memory`).
+    fn attach_peer_runtime(
+        &self,
+        _store: Arc<octos_store::Store>,
+        _hub: Arc<crate::hub::SessionHub>,
+        _peers: std::sync::Weak<crate::peers::PeerManager>,
+    ) {
+    }
+
     /// Return live OASP provider and semantic KV telemetry for `session_id`, if active.
     fn session_oasp_state(&self, _session_id: &str) -> Option<SessionOaspState> {
         None

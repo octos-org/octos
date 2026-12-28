@@ -1,6 +1,9 @@
 mod agent;
+pub mod board;
 mod checkpoint;
+pub mod codemode;
 mod context;
+mod context_aging;
 mod exec;
 mod fs_pool;
 mod mcp;
@@ -20,10 +23,15 @@ pub use agent::{
     Agent, AgentConfig, ApprovalSink, Compaction, Hook, QuestionSink, Session, TurnError,
     TurnEvent, TurnResult, UserQuestion, parse_effort,
 };
+pub use board::{
+    BoardBackend, BoardClaimOutcome, BoardError, BoardHandle, BoardNotifier, BoardPost, BoardTask,
+    BoardTaskStatus, InMemoryBoard, ScopeOverlap, tools::BOARD_TOOL_NAMES,
+};
 pub use checkpoint::{
     DeliveryVerificationStatus, EnvironmentFingerprint, JointCheckpoint, JointRecoveryPlan,
     KvFallbackReason, VerificationEvidence, VerificationOutcome,
 };
+pub use codemode::CodeModeStore;
 pub use mcp::{McpConfig, McpManager};
 pub use memory::{LoadedMemory, MEMORY_TOOL_NAMES, MemoryHandle};
 pub use octos_kernel::{Output, PendingInput, Tools};

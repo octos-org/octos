@@ -149,6 +149,56 @@ impl ModelLimits {
     }
 }
 
+/// Recommended default thinking effort for a model when the user did not choose
+/// an explicit level. Caps DeepSeek reasoning deployments at `High` (never `Max`)
+/// to prevent runaway 65K monologue loops while preserving strong reasoning quality.
+pub fn default_effort_for_model(model: &str) -> Option<crate::Effort> {
+    let lower = model.trim().to_ascii_lowercase();
+    let leaf = lower.rsplit('/').next().unwrap_or(&lower);
+    if leaf.is_empty() {
+        return None;
+    }
+    if leaf.starts_with("deepseek-v4")
+        || leaf.starts_with("deepseek-reasoner")
+        || leaf.starts_with("deepseek-r1")
+    {
+        return Some(crate::Effort::High);
+    }
+    if leaf.starts_with("claude-opus-4")
+        || leaf.starts_with("claude-sonnet-4")
+        || leaf.starts_with("claude-opus-5")
+        || leaf.starts_with("gpt-5")
+        || leaf.starts_with("o3")
+        || leaf.starts_with("o4")
+        || leaf.starts_with("gemini-3")
+        || leaf.starts_with("qwen4")
+        || leaf.starts_with("glm-5")
+    {
+        return Some(crate::Effort::Medium);
+    }
+    None
+}
+
+/// Dynamically fit `configured_max_output` into the remaining room of
+/// `context_window` after accounting for `est_input_tokens` plus a small safety
+/// margin. Returns `(effective_output_cap, was_lowered)`.
+pub fn fit_output_cap(
+    context_window: usize,
+    est_input_tokens: usize,
+    configured_max_output: u32,
+) -> (u32, bool) {
+    if configured_max_output == 0 || context_window == 0 {
+        return (configured_max_output, false);
+    }
+    let margin = (context_window / 64).clamp(256, 2_048);
+    let remaining = context_window.saturating_sub(est_input_tokens.saturating_add(margin));
+    let floor = (context_window / 8).clamp(256, 1_024);
+    let fitted = u32::try_from(remaining.max(floor))
+        .unwrap_or(u32::MAX)
+        .min(configured_max_output);
+    (fitted, fitted < configured_max_output)
+}
+
 #[derive(Deserialize)]
 struct CatalogFile {
     models: Vec<RawCatalogModel>,
@@ -390,5 +440,32 @@ mod tests {
         // Boundary check: unrelated prefix (e.g. gpt-50) must not match gpt-5.
         assert_eq!(model_limits("gpt-50-custom"), None);
         assert_eq!(model_limits(""), None);
+    }
+
+    #[test]
+    fn default_effort_caps_deepseek_at_high_and_fit_output_cap_tracks_lowering() {
+        assert_eq!(
+            default_effort_for_model("gaac/DeepSeek-V4.1-Flash"),
+            Some(crate::Effort::High)
+        );
+        assert_eq!(
+            default_effort_for_model("deepseek-reasoner"),
+            Some(crate::Effort::High)
+        );
+        assert_eq!(
+            default_effort_for_model("anthropic/claude-opus-4-6"),
+            Some(crate::Effort::Medium)
+        );
+        assert_eq!(default_effort_for_model("custom-small-model"), None);
+
+        // Plenty of room -> unchanged, not lowered.
+        assert_eq!(fit_output_cap(262_144, 50_000, 65_536), (65_536, false));
+        // Context nearly full -> lowered dynamically while retaining floor >= 1024.
+        let (cap, lowered) = fit_output_cap(131_072, 120_000, 65_536);
+        assert!(lowered);
+        assert!((1_024..65_536).contains(&cap));
+        let (floor_cap, floor_lowered) = fit_output_cap(131_072, 131_000, 65_536);
+        assert!(floor_lowered);
+        assert_eq!(floor_cap, 1_024);
     }
 }
