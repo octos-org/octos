@@ -5,6 +5,7 @@ mod fs_pool;
 mod mcp;
 pub mod net_guard;
 mod patch;
+mod reasoning;
 mod record;
 pub mod sandbox;
 mod summary;
@@ -17,7 +18,7 @@ pub use agent::{
     TurnEvent, TurnResult, UserQuestion, parse_effort,
 };
 pub use mcp::{McpConfig, McpManager};
-pub use octos_kernel::{Output, Tools};
+pub use octos_kernel::{Output, PendingInput, Tools};
 pub use octos_llm::{
     Block, ContextSnapshot, Effort, Message, Options, Role, ToolCall, ToolSpec, Usage,
 };

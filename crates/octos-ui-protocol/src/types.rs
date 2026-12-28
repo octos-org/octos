@@ -431,18 +431,48 @@ pub struct TurnStartParams {
     pub permission_profile: Option<PermissionProfile>,
     #[serde(default)]
     pub model: Option<String>,
+    /// Omit to keep the session selection. With `turn.effort_default.v1`,
+    /// "default" clears it and applies the profile to this turn.
     #[serde(default)]
     pub effort: Option<String>,
     #[serde(default)]
     pub grounding_mode: Option<crate::GroundingMode>,
-    #[serde(default)]
-    pub source_ids: Vec<String>,
+    /// Omitted uses the session selection. An explicit empty selection stays empty.
+    #[serde(
+        default,
+        deserialize_with = "crate::notebook::deserialize_source_ids",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub source_ids: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TurnStartResult {
     pub session_id: String,
     pub turn_id: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum TurnSteerInput {
+    Text { text: String },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TurnSteerParams {
+    pub session_id: String,
+    #[serde(default)]
+    pub expected_turn_id: Option<String>,
+    #[serde(default)]
+    pub require_active: bool,
+    pub input: Vec<TurnSteerInput>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TurnSteerResult {
+    pub turn_id: String,
+    pub steered: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -512,6 +542,9 @@ pub struct FileEntry {
     pub kind: String, // "file" | "dir" | "symlink"
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub size_bytes: Option<u64>,
+    /// The file's own modification time, when provided by the filesystem.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub modified_at: Option<DateTime<Utc>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

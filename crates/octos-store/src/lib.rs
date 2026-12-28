@@ -551,6 +551,17 @@ mod tests {
             .open_or_create_session(None, &alice.id, "default", "/tmp/ws", None, Some("Test"))
             .unwrap();
         assert!(created);
+        store
+            .update_session_model(&sess.session_id, Some("model"), Some("high"))
+            .unwrap();
+        let selected = store.get_session(&sess.session_id).unwrap().unwrap();
+        assert_eq!(selected.effort.as_deref(), Some("high"));
+        store
+            .update_session_model(&sess.session_id, None, None)
+            .unwrap();
+        let reset = store.get_session(&sess.session_id).unwrap().unwrap();
+        assert_eq!(reset.model.as_deref(), Some("model"));
+        assert_eq!(reset.effort, None);
         let m1 = store
             .append_message(
                 &sess.session_id,
@@ -794,6 +805,67 @@ mod tests {
         assert_eq!(mask_secret("sk-1234567890abcd"), "sk-1…abcd");
         assert_eq!(mask_secret("密钥测试abcdef尾缀结束"), "密钥测试…尾缀结束");
         assert_eq!(mask_secret("🔑🔐🔒🔓12345🎉🎊🎈🎁"), "🔑🔐🔒🔓…🎉🎊🎈🎁");
+    }
+
+    #[test]
+    fn profile_model_tracks_the_active_route_when_models_are_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        store.upsert_profile("alice", "Alice", None).unwrap();
+        let save = |id: &str, names: &[&str], primary: bool| {
+            let models = names.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+            store
+                .upsert_llm_route(
+                    Some(id),
+                    "alice",
+                    "openai",
+                    id,
+                    "https://api.openai.com/v1",
+                    None,
+                    &models,
+                    primary,
+                )
+                .unwrap();
+        };
+        let active = || store.get_profile("alice").unwrap().unwrap().default_model;
+        save("main", &["gpt-5", "gpt-4.1"], true);
+        save("backup", &["gpt-4o"], false);
+        assert_eq!(active().as_deref(), Some("gpt-5"));
+        store
+            .set_profile_default_model("alice", "custom", Some("medium"))
+            .unwrap();
+        save("main", &["gpt-5", "gpt-4.1"], true);
+        assert_eq!(active().as_deref(), Some("custom"));
+        store
+            .set_profile_default_model("alice", "gpt-4.1", None)
+            .unwrap();
+        save("main", &["gpt-5"], true);
+        assert_eq!(active().as_deref(), Some("gpt-5"));
+        assert!(store.delete_llm_route_for_profile("main", "alice").unwrap());
+        assert_eq!(active().as_deref(), Some("gpt-4o"));
+        assert!(
+            store
+                .get_llm_route("backup")
+                .unwrap()
+                .unwrap()
+                .config
+                .is_default
+        );
+        assert!(
+            store
+                .delete_llm_route_for_profile("backup", "alice")
+                .unwrap()
+        );
+        assert_eq!(active(), None);
+        assert_eq!(
+            store
+                .get_profile("alice")
+                .unwrap()
+                .unwrap()
+                .default_effort
+                .as_deref(),
+            Some("medium")
+        );
     }
 
     #[test]

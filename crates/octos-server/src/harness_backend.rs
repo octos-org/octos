@@ -38,8 +38,40 @@ const MAX_INLINE_IMAGE_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_INLINE_IMAGES_PER_TURN: usize = 4;
 
 struct CachedSession {
-    session: Arc<AsyncMutex<HarnessSession>>,
+    session: Arc<AsyncMutex<SessionState>>,
     last_used: u64,
+}
+
+struct SessionState {
+    harness: HarnessSession,
+    strict_sources: Option<HashSet<String>>,
+}
+
+impl SessionState {
+    /// Keep the provider's prefix when all previous strict sources are still
+    /// in scope. Neither unrestricted turns nor removed passages may be
+    /// replayed into a strict turn, even as tool results or compacted text.
+    fn select_history(
+        &mut self,
+        sources: Option<HashSet<String>>,
+        history: &[MessageRecord],
+    ) -> bool {
+        let reset = match (&self.strict_sources, &sources) {
+            (None, None) => return false,
+            (Some(previous), Some(current)) => !previous.is_subset(current),
+            _ => true,
+        };
+        if reset {
+            let messages = if sources.is_some() {
+                Vec::new()
+            } else {
+                convert_history(history)
+            };
+            self.harness.replace_history(messages);
+        }
+        self.strict_sources = sources;
+        reset
+    }
 }
 
 type PendingApprovalMap =
@@ -192,7 +224,7 @@ impl HarnessTurnBackend {
             && let Ok(session) =
                 tokio::time::timeout(std::time::Duration::from_secs(3), arc.lock()).await
         {
-            session.stop_all_commands_and_wait().await;
+            session.harness.stop_all_commands_and_wait().await;
         }
     }
 
@@ -201,7 +233,7 @@ impl HarnessTurnBackend {
         session_id: &str,
         workspace_root: &str,
         history: &[MessageRecord],
-    ) -> Result<Arc<AsyncMutex<HarnessSession>>> {
+    ) -> Result<Arc<AsyncMutex<SessionState>>> {
         let mut evicted = Vec::new();
         let arc = {
             let mut pool = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
@@ -216,7 +248,10 @@ impl HarnessTurnBackend {
                 .with_read_roots(skill_read_roots(&ws, self.data_dir.as_deref()))
                 .with_history(converted)
                 .with_instructions(inst);
-            let arc = Arc::new(AsyncMutex::new(session));
+            let arc = Arc::new(AsyncMutex::new(SessionState {
+                harness: session,
+                strict_sources: None,
+            }));
             let active = self
                 .active_cancels
                 .lock()
@@ -261,7 +296,7 @@ impl HarnessTurnBackend {
                         )
                         .await
                         {
-                            s.stop_all_commands_and_wait().await;
+                            s.harness.stop_all_commands_and_wait().await;
                         }
                     });
                 }
@@ -270,24 +305,15 @@ impl HarnessTurnBackend {
         Ok(arc)
     }
 
-    /// The provider of this turn, where its failover warnings go (when the
-    /// session keeps it), and the resolved model name for limit lookup.
+    /// The provider of this turn and where its failover warnings go.
     async fn resolve_provider(&self, req: &TurnRequest) -> Result<ResolvedProvider> {
         if let Some(ref p) = self.provider_override {
-            let model = req
-                .model
-                .as_deref()
-                .map(str::trim)
-                .filter(|m| !m.is_empty())
-                .map(ToOwned::to_owned);
             return Ok(ResolvedProvider {
                 provider: p.clone(),
                 warnings: None,
-                model,
             });
         }
         let primary = resolve_route(req.llm_route.as_ref(), req.model.as_deref())?;
-        let resolved_model = primary.model.clone();
         let backups: Vec<Route> = req
             .fallback_routes
             .iter()
@@ -308,7 +334,6 @@ impl HarnessTurnBackend {
                 return Ok(ResolvedProvider {
                     provider: kept.provider.clone(),
                     warnings: Some(kept.warnings.clone()),
-                    model: Some(resolved_model),
                 });
             }
         }
@@ -320,22 +345,22 @@ impl HarnessTurnBackend {
             self.allow_private_mcp_urls,
         )
         .await?;
-        if let Some(oasp_provider) = oasp.as_ref() {
+        // The retained provider returned above already owns its cache. A new
+        // route must not inherit the old connection's context or checkpoints.
+        {
             let mut states = self.oasp_states.lock().unwrap_or_else(|e| e.into_inner());
-            let entry = states
-                .entry(req.session_id.clone())
-                .or_insert_with(|| SessionOaspState {
-                    provider: oasp_provider.clone(),
-                    server_ctx_id: None,
-                    restored_boundary_id: None,
-                    restored_prefix_tokens: None,
-                    re_prefill_tokens: None,
-                    anchor_count: None,
-                    tok_per_s: None,
-                    cache_read_tokens: 0,
-                    input_tokens: 0,
-                });
-            entry.provider = oasp_provider.clone();
+            if let Some(provider) = oasp.as_ref() {
+                let label = req
+                    .llm_route
+                    .as_ref()
+                    .map(|route| route.config.label.clone());
+                states.insert(
+                    req.session_id.clone(),
+                    SessionOaspState::new(provider.clone(), label),
+                );
+            } else {
+                states.remove(&req.session_id);
+            }
         }
         let kept = Kept {
             primary,
@@ -351,7 +376,6 @@ impl HarnessTurnBackend {
         Ok(ResolvedProvider {
             provider,
             warnings: Some(warnings),
-            model: Some(resolved_model),
         })
     }
 }
@@ -359,7 +383,6 @@ impl HarnessTurnBackend {
 struct ResolvedProvider {
     provider: Arc<dyn LlmProvider>,
     warnings: Option<Warnings>,
-    model: Option<String>,
 }
 
 async fn build_single_http_provider(
@@ -742,45 +765,24 @@ fn resolve_env_key_for_protocol(protocol: Protocol, env_keys: &[&str]) -> Option
     }
 }
 
-/// Resolve per-turn `(context_window, max_output_tokens)` from `AgentConfig` defaults,
-/// compiled `model_catalog.json` limits (scaled by thinking `effort` without exceeding
-/// the model's real upper limit), and optional `OCTOS_CONTEXT_WINDOW` /
-/// `OCTOS_MAX_OUTPUT_TOKENS` server overrides.
-fn resolve_turn_limits(
-    resolved_model: Option<&str>,
+/// Resolve the deployment before the harness budgets or trims the first prompt.
+/// Embedded providers can leave model selection to the caller.
+async fn turn_config(
+    provider: &dyn LlmProvider,
+    model: Option<&str>,
     effort: Option<Effort>,
-    env_context_window: Option<&str>,
-    env_max_output_tokens: Option<&str>,
-) -> (usize, u32) {
-    let defaults = AgentConfig::default();
-    let (mut context_window, mut max_output_tokens) =
-        (defaults.context_window, defaults.model.max_output_tokens);
-    if let Some(limits) = resolved_model.and_then(octos_llm::model_limits) {
-        context_window = limits.context_window;
-        max_output_tokens = limits.max_output_for_effort(effort);
-    }
-    if let Some(raw) = env_context_window.map(str::trim).filter(|s| !s.is_empty()) {
-        match raw.parse::<usize>() {
-            Ok(v) if v > 0 => context_window = v,
-            _ => tracing::warn!(
-                value = raw,
-                "ignoring invalid OCTOS_CONTEXT_WINDOW; expected positive integer"
-            ),
-        }
-    }
-    if let Some(raw) = env_max_output_tokens
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        match raw.parse::<u32>() {
-            Ok(v) if v > 0 => max_output_tokens = v,
-            _ => tracing::warn!(
-                value = raw,
-                "ignoring invalid OCTOS_MAX_OUTPUT_TOKENS; expected positive integer"
-            ),
-        }
-    }
-    (context_window, max_output_tokens)
+) -> AgentConfig {
+    let limits = match provider.model_limits().await {
+        Some(limits) => limits,
+        None => model.and_then(octos_llm::model_limits).unwrap_or_default(),
+    };
+    let mut config = AgentConfig {
+        context_window: limits.context_window,
+        ..AgentConfig::default()
+    };
+    config.model.max_output_tokens = limits.max_output_for_effort(effort);
+    config.model.effort = effort;
+    config
 }
 
 /// The history a session resumes with, from the messages stored for it.
@@ -876,9 +878,35 @@ async fn connect_mcp_connectors(
     manager
 }
 
+/// Reasoning is returned with the completed turn. Track the start of each
+/// attempt so a retry removes only the uncommitted tail from both streams.
+#[derive(Default)]
+struct StreamedReply {
+    reasoning: String,
+    committed_reasoning: usize,
+    draft_text_bytes: usize,
+}
+
+impl StreamedReply {
+    fn commit(&mut self) {
+        self.committed_reasoning = self.reasoning.len();
+        self.draft_text_bytes = 0;
+    }
+
+    fn discard_draft(&mut self) -> TurnEvent {
+        let reasoning_bytes = self.reasoning.len() - self.committed_reasoning;
+        self.reasoning.truncate(self.committed_reasoning);
+        TurnEvent::DraftReset {
+            text_bytes: std::mem::take(&mut self.draft_text_bytes),
+            reasoning_bytes,
+        }
+    }
+}
+
 struct HarnessHook {
     session_id: String,
     turn_id: String,
+    input: Arc<std::sync::OnceLock<octos_harness::PendingInput>>,
     events: mpsc::UnboundedSender<TurnEvent>,
     pending_approvals: PendingApprovalMap,
     pending_questions: PendingQuestionMap,
@@ -886,7 +914,7 @@ struct HarnessHook {
     allow_saved_approval_scopes: bool,
     allow_user_questions: bool,
     cancel: CancellationToken,
-    reasoning: StdMutex<String>,
+    reply: StdMutex<StreamedReply>,
     tool_calls: StdMutex<Vec<ToolCallRecord>>,
     recorded_citations: Option<crate::notebook::RecordedCitations>,
     oasp_states: OaspStateMap,
@@ -1056,6 +1084,20 @@ impl QuestionSink for HarnessHook {
 }
 
 impl Hook for HarnessHook {
+    fn pending_input(&self) -> Option<&octos_harness::PendingInput> {
+        self.input.get()
+    }
+
+    fn on_input(&self, text: &str) {
+        self.reply
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .commit();
+        let _ = self.events.send(TurnEvent::SteerApplied {
+            text: text.to_owned(),
+        });
+    }
+
     fn approvals(&self) -> Option<&dyn ApprovalSink> {
         Some(self)
     }
@@ -1068,23 +1110,40 @@ impl Hook for HarnessHook {
         match event {
             HarnessEvent::Text { text } => {
                 if !text.is_empty() {
+                    self.reply
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .draft_text_bytes += text.len();
                     let _ = self.events.send(TurnEvent::MessageDelta { delta: text });
                 }
             }
             HarnessEvent::Reasoning { text } => {
                 if !text.is_empty() {
-                    if let Ok(mut buf) = self.reasoning.lock() {
-                        buf.push_str(&text);
-                    }
+                    self.reply
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .reasoning
+                        .push_str(&text);
                     let _ = self.events.send(TurnEvent::ReasoningDelta { delta: text });
                 }
             }
             HarnessEvent::Reset => {
-                if let Ok(mut buf) = self.reasoning.lock() {
-                    buf.clear();
-                }
+                let reset = self
+                    .reply
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .discard_draft();
+                let _ = self.events.send(reset);
+            }
+            HarnessEvent::Warning { message } => {
+                tracing::warn!(session_id = %self.session_id, turn_id = %self.turn_id, %message);
+                let _ = self.events.send(TurnEvent::Warning { message });
             }
             HarnessEvent::ToolStarted { call } => {
+                self.reply
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .commit();
                 if let Ok(mut list) = self.tool_calls.lock() {
                     list.push(ToolCallRecord {
                         tool_call_id: call.id.clone(),
@@ -1203,6 +1262,12 @@ impl Hook for HarnessHook {
                 if let Ok(mut states) = self.oasp_states.lock()
                     && let Some(st) = states.get_mut(&self.session_id)
                 {
+                    if data.get("model").and_then(Value::as_str) == Some(st.provider.model()) {
+                        st.last_max_output_tokens = data
+                            .get("max_output_tokens")
+                            .and_then(Value::as_u64)
+                            .and_then(|value| u32::try_from(value).ok());
+                    }
                     if server_ctx_id.is_some() {
                         st.server_ctx_id = server_ctx_id;
                     }
@@ -1309,11 +1374,12 @@ impl Hook for HarnessHook {
             HarnessEvent::Terminal { result } => match result {
                 Ok(mut res) => {
                     let reasoning = self
-                        .reasoning
+                        .reply
                         .lock()
-                        .ok()
-                        .map(|s| s.clone())
-                        .filter(|s| !s.is_empty());
+                        .unwrap_or_else(|e| e.into_inner())
+                        .reasoning
+                        .clone();
+                    let reasoning = (!reasoning.is_empty()).then_some(reasoning);
                     let tool_calls = self
                         .tool_calls
                         .lock()
@@ -1381,6 +1447,10 @@ impl Hook for HarnessHook {
 
 #[async_trait]
 impl TurnBackend for HarnessTurnBackend {
+    fn supports_steering(&self) -> bool {
+        true
+    }
+
     async fn start_turn(
         &self,
         req: TurnRequest,
@@ -1417,8 +1487,12 @@ impl TurnBackend for HarnessTurnBackend {
         });
 
         let provider_res = self.resolve_provider(&req).await;
-        let session_res =
-            self.get_or_open_session(&req.session_id, &req.workspace_root, &req.history);
+        let strict = crate::notebook::is_strict_notebook_turn(&req);
+        let session_res = self.get_or_open_session(
+            &req.session_id,
+            &req.workspace_root,
+            if strict { &[] } else { &req.history },
+        );
         let pending_approvals = self.pending_approvals.clone();
         let pending_questions = self.pending_questions.clone();
         let session_allowed_tools = self.session_allowed_tools.clone();
@@ -1447,15 +1521,33 @@ impl TurnBackend for HarnessTurnBackend {
                 (req.turn_id.clone(), cancel.clone()),
             );
 
+        // The session slot is reserved before admission. Open it for input
+        // only once this backend owns the turn and will emit its terminal.
+        let input = handle.input.clone();
+        input.get_or_init(Default::default);
         tokio::spawn(async move {
             let _ = raw_tx.send(TurnEvent::Started);
 
-            let ResolvedProvider {
-                provider,
-                warnings,
-                model: resolved_model,
-            } = match provider_res {
-                Ok(p) => p,
+            let prepare = async {
+                let resolved = provider_res?;
+                let session =
+                    session_res.map_err(|err| eyre!("failed to open workspace session: {err}"))?;
+                let config = turn_config(
+                    resolved.provider.as_ref(),
+                    req.model.as_deref(),
+                    parse_effort(req.effort.as_deref()),
+                )
+                .await;
+                Ok::<_, eyre::Report>((resolved, session, config))
+            };
+            let prepared = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => Err(eyre!("[cancelled] turn cancelled")),
+                result = prepare => result,
+            };
+            let (ResolvedProvider { provider, warnings }, session_arc, mut config) = match prepared
+            {
+                Ok(ready) => ready,
                 Err(err) => {
                     clear_active_cancel(&active_cancels, &req.session_id, &req.turn_id);
                     let _ = raw_tx.send(TurnEvent::Error {
@@ -1468,32 +1560,6 @@ impl TurnBackend for HarnessTurnBackend {
                     return;
                 }
             };
-            let session_arc = match session_res {
-                Ok(s) => s,
-                Err(err) => {
-                    clear_active_cancel(&active_cancels, &req.session_id, &req.turn_id);
-                    let _ = raw_tx.send(TurnEvent::Error {
-                        message: format!("failed to open workspace session: {err}"),
-                        tool_calls: Vec::new(),
-                        usage: None,
-                    });
-                    drop(raw_tx);
-                    let _ = forwarder.await;
-                    return;
-                }
-            };
-
-            let mut config = AgentConfig::default();
-            let effort = parse_effort(req.effort.as_deref());
-            let (context_window, max_output_tokens) = resolve_turn_limits(
-                resolved_model.as_deref(),
-                effort,
-                std::env::var("OCTOS_CONTEXT_WINDOW").ok().as_deref(),
-                std::env::var("OCTOS_MAX_OUTPUT_TOKENS").ok().as_deref(),
-            );
-            config.context_window = context_window;
-            config.model.max_output_tokens = max_output_tokens;
-            config.model.effort = effort;
             match req.permission_profile {
                 PermissionProfile::ReadOnly => {
                     config.sandbox = true;
@@ -1511,7 +1577,7 @@ impl TurnBackend for HarnessTurnBackend {
             }
 
             let ws_path = PathBuf::from(&req.workspace_root);
-            let mcp = if crate::notebook::is_strict_notebook_turn(&req) {
+            let mcp = if strict {
                 McpManager::default()
             } else {
                 connect_mcp_connectors(
@@ -1526,6 +1592,7 @@ impl TurnBackend for HarnessTurnBackend {
                 crate::notebook::build_turn_agent(store.as_ref(), &req, provider, config, mcp);
 
             let hook = HarnessHook {
+                input,
                 session_id: req.session_id.clone(),
                 turn_id: req.turn_id.clone(),
                 events: raw_tx.clone(),
@@ -1535,7 +1602,7 @@ impl TurnBackend for HarnessTurnBackend {
                 allow_saved_approval_scopes: req.allow_saved_approval_scopes,
                 allow_user_questions: req.allow_user_questions,
                 cancel: cancel.clone(),
-                reasoning: StdMutex::new(String::new()),
+                reply: StdMutex::default(),
                 tool_calls: StdMutex::new(Vec::new()),
                 recorded_citations,
                 oasp_states,
@@ -1554,13 +1621,26 @@ impl TurnBackend for HarnessTurnBackend {
             .await;
 
             let mut session = session_arc.lock().await;
+            let sources = req
+                .notebook
+                .filter(|_| strict)
+                .map(|nb| nb.source_ids.into_iter().collect());
+            if session.select_history(sources, &req.history)
+                && let Some(state) = hook
+                    .oasp_states
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get_mut(&req.session_id)
+            {
+                *state = SessionOaspState::new(state.provider.clone(), state.route_label.take());
+            }
             // The session's provider now serves this turn: its failover
             // warnings go to this turn's events for as long as they are open.
             if let Some(warnings) = warnings {
                 *warnings.lock().unwrap_or_else(|e| e.into_inner()) = Some(raw_tx.downgrade());
             }
             let _ = agent
-                .turn_blocks(&mut session, prompt_blocks, &hook, &cancel)
+                .turn_blocks(&mut session.harness, prompt_blocks, &hook, &cancel)
                 .await;
             drop(session);
             clear_active_cancel(&active_cancels, &req.session_id, &req.turn_id);
@@ -1696,17 +1776,7 @@ impl TurnBackend for HarnessTurnBackend {
             .unwrap_or_else(|e| e.into_inner())
             .get(session_id)
             .and_then(|kept| kept.oasp.clone())?;
-        Some(SessionOaspState {
-            provider,
-            server_ctx_id: None,
-            restored_boundary_id: None,
-            restored_prefix_tokens: None,
-            re_prefill_tokens: None,
-            anchor_count: None,
-            tok_per_s: None,
-            cache_read_tokens: 0,
-            input_tokens: 0,
-        })
+        Some(SessionOaspState::new(provider, None))
     }
 
     async fn close_session(&self, session_id: &str) {
@@ -1764,7 +1834,7 @@ impl TurnBackend for HarnessTurnBackend {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clear();
-        let sessions: Vec<Arc<AsyncMutex<HarnessSession>>> = {
+        let sessions: Vec<_> = {
             let mut pool = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
             pool.drain().map(|(_, entry)| entry.session).collect()
         };
@@ -1772,7 +1842,7 @@ impl TurnBackend for HarnessTurnBackend {
             if let Ok(session) =
                 tokio::time::timeout(std::time::Duration::from_secs(3), arc.lock()).await
             {
-                session.stop_all_commands_and_wait().await;
+                session.harness.stop_all_commands_and_wait().await;
             }
         }
     }
@@ -1972,6 +2042,58 @@ mod tests {
     use octos_llm::{Block, Event, Request, StopReason, ToolCall, Usage};
     use serde_json::json;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn retry_discards_only_the_current_draft_after_a_tool_or_steer() {
+        let mut reply = StreamedReply {
+            reasoning: "已完成".into(),
+            draft_text_bytes: "进度".len(),
+            ..StreamedReply::default()
+        };
+        reply.commit();
+        reply.reasoning.push_str("草稿");
+        reply.draft_text_bytes += "abc".len();
+        assert!(matches!(
+            reply.discard_draft(),
+            TurnEvent::DraftReset {
+                text_bytes: 3,
+                reasoning_bytes: 6
+            }
+        ));
+        assert_eq!(reply.reasoning, "已完成");
+        assert_eq!(reply.draft_text_bytes, 0);
+    }
+
+    #[test]
+    fn strict_notebook_history_only_survives_compatible_selections() {
+        let dir = tempfile::tempdir().unwrap();
+        let transcript: Vec<MessageRecord> = serde_json::from_value(json!([{
+            "id": "m1", "session_id": "s", "seq": 1, "role": "assistant",
+            "content": "The tag says Saffron.", "created_at": "2026-12-27T00:00:00Z"
+        }]))
+        .unwrap();
+        let mut session = SessionState {
+            harness: HarnessSession::new(dir.path())
+                .unwrap()
+                .with_history(convert_history(&transcript)),
+            strict_sources: None,
+        };
+        let ridge = HashSet::from(["ridge".to_string()]);
+        let both = HashSet::from(["lagoon".to_string(), "ridge".to_string()]);
+        assert!(session.select_history(Some(ridge.clone()), &transcript));
+        assert!(session.harness.history().is_empty());
+        session
+            .harness
+            .replace_history(convert_history(&transcript));
+        assert!(!session.select_history(Some(ridge), &transcript));
+        assert!(!session.select_history(Some(both), &transcript));
+        assert_eq!(session.harness.history().len(), 1);
+        let lagoon = HashSet::from(["lagoon".to_string()]);
+        assert!(session.select_history(Some(lagoon), &transcript));
+        assert!(session.harness.history().is_empty());
+        assert!(session.select_history(None, &transcript));
+        assert_eq!(session.harness.history().len(), 1);
+    }
 
     struct ScriptedProvider {
         step: AtomicUsize,
@@ -3246,78 +3368,27 @@ mod tests {
         assert!(cached.contains_key("ses_3"));
     }
 
-    #[test]
-    fn turn_limits_respect_catalog_and_server_env_overrides() {
-        let defaults = AgentConfig::default();
-
-        // Cataloged models pick up their catalog limits and scale output budget with effort
-        // while never exceeding the model's real max_output_tokens.
-        let (ctx, out) = resolve_turn_limits(Some("dashscope/qwen-long-latest"), None, None, None);
-        assert_eq!(ctx, 10_000_000);
-        assert_eq!(out, 8_192);
-        let (ctx, out_low) = resolve_turn_limits(
-            Some("anthropic/claude-opus-4-6"),
-            Some(Effort::Low),
-            None,
-            None,
-        );
-        assert_eq!(ctx, 1_000_000);
-        assert_eq!(out_low, 16_384);
-        assert_eq!(
-            resolve_turn_limits(
-                Some("anthropic/claude-opus-4-6"),
-                Some(Effort::Medium),
-                None,
-                None,
-            ),
-            (1_000_000, 32_768)
-        );
-        assert_eq!(
-            resolve_turn_limits(
-                Some("nvidia/deepseek-ai/deepseek-v4.1-flash"),
-                Some(Effort::High),
-                None,
-                None,
-            ),
-            (1_048_576, 65_536)
-        );
-
-        // Uncataloged model falls back to AgentConfig defaults.
-        assert_eq!(
-            resolve_turn_limits(Some("custom-local-model"), None, None, None),
-            (defaults.context_window, defaults.model.max_output_tokens)
-        );
-
-        // Server env overrides cap paid models or match self-hosted deployment windows.
-        assert_eq!(
-            resolve_turn_limits(
-                Some("dashscope/qwen-long-latest"),
-                Some(Effort::High),
-                Some("131072"),
-                Some("8192")
-            ),
-            (131_072, 8_192)
-        );
-        assert_eq!(
-            resolve_turn_limits(
-                Some("custom-local-model"),
-                None,
-                Some("32768"),
-                Some("4096")
-            ),
-            (32_768, 4_096)
-        );
-
-        // Zero, blank, or unparseable overrides are ignored safely.
-        assert_eq!(
-            resolve_turn_limits(
-                Some("claude-3-haiku-20240307"),
-                Some(Effort::Max),
-                Some("0"),
-                Some("nope")
-            ),
-            (200_000, 4_096)
-        );
+    #[tokio::test]
+    async fn turn_limits_follow_provider_model_and_current_effort() {
+        let route = |model: &str| {
+            HttpProvider::new(Protocol::OpenAi, "http://127.0.0.1:8000/v1", None, model).unwrap()
+        };
+        let short_output = route("dashscope/qwen-long-latest");
+        let deepseek = route("DeepSeek-V4.1-Flash");
+        let custom = route("custom-local-model");
+        for (provider, effort, context, output) in [
+            (&short_output, None, 10_000_000, 8_192),
+            (&deepseek, Some(Effort::Low), 1_048_576, 16_384),
+            (&deepseek, Some(Effort::Medium), 1_048_576, 32_768),
+            (&deepseek, Some(Effort::High), 1_048_576, 65_536),
+            (&custom, None, 65_536, 16_384),
+            (&short_output, Some(Effort::Max), 10_000_000, 8_192),
+        ] {
+            let config = turn_config(provider, None, effort).await;
+            assert_eq!(config.context_window, context);
+            assert_eq!(config.model.max_output_tokens, output);
+            assert_eq!(config.model.effort, effort);
+        }
     }
 
     #[tokio::test]

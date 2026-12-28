@@ -729,6 +729,13 @@ impl SessionControl for FallbackProvider {
 }
 
 impl LlmProvider for FallbackProvider {
+    fn model_limits(&self) -> BoxFuture<'_, Option<crate::ModelLimits>> {
+        // Use the same cooldown order as the stream without opening standby routes.
+        self.providers[self.candidate_order()[0]]
+            .provider
+            .model_limits()
+    }
+
     fn stream(&self, request: Request) -> BoxStream<'static, Result<Event, Error>> {
         let runner = self.clone();
         let (tx, rx) = mpsc::channel(64);
@@ -794,6 +801,28 @@ mod tests {
             options: Options::default(),
             context_id: None,
         }
+    }
+
+    #[tokio::test]
+    async fn model_limits_follow_route_cooldown() {
+        let route = |model: &str| {
+            let http = crate::HttpProvider::new(
+                crate::Protocol::OpenAi,
+                "http://127.0.0.1:8000/v1",
+                None,
+                model,
+            )
+            .unwrap();
+            NamedProvider::new(model, Arc::new(http))
+        };
+        let primary = "DeepSeek-V4.1-Flash";
+        let backup = "claude-3-haiku-20240307";
+        let routes = FallbackProvider::new(route(primary), vec![route(backup)]);
+        assert_eq!(routes.model_limits().await, crate::model_limits(primary));
+        routes.mark_cooldown(0);
+        assert_eq!(routes.model_limits().await, crate::model_limits(backup));
+        routes.clear_cooldown(0);
+        assert_eq!(routes.model_limits().await, crate::model_limits(primary));
     }
 
     #[tokio::test]

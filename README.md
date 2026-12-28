@@ -70,6 +70,8 @@ docker compose --profile chat run --rm octos-chat --prompt "Inspect this repo"
 
 The server uses `OCTOS_ADMIN_TOKEN` for a static administrator token and `GET /healthz` for health checks. Use the installer from the same release as the binary.
 
+At the start of each turn, `octos serve` gets the context window and output limit for the selected model. On OASP, the matching entry in `oasp/hello` supplies the deployment limits. [The model catalog](model_catalog.json) supplies defaults for fields the engine omits. With neither source, Octos uses a 65,536-token window and a 16,384-token output limit. Reasoning effort sets the initial output budget within those limits. The server ignores `OCTOS_CONTEXT_WINDOW` and `OCTOS_MAX_OUTPUT_TOKENS`. For a single CLI run, `octos chat` still accepts `--context-window` and `--max-output-tokens`.
+
 ## Official Extensions (Migrated Peripheral Features)
 
 3.0 release bundles (`install.sh`, `install.ps1`, Docker, and Homebrew once `3.0.0` is tagged — `Formula/octos.rb` tracks the latest published stable release tag) ship **`office`** (`octos-office` + `office`, `pptx`, and `designcraft-editorial` skills) pre-bundled and auto-registered out of the box; all other extensions install on demand via `octos ext install`:

@@ -73,7 +73,7 @@ pub(crate) fn sanitize_and_extract_citations(
         };
 
         if let Some((start, end, open_ch, close_ch, close_len)) = bracket_match {
-            let after = end + close_len;
+            let mut after = end + close_len;
             if bytes.get(after) == Some(&b'(') {
                 out.push_str(&reply_text[i..after]);
                 i = after;
@@ -96,9 +96,17 @@ pub(crate) fn sanitize_and_extract_citations(
                 if had_invalid {
                     stripped_any = true;
                     if valid.is_empty() {
+                        // Strip an emphasis pair only when removing its last
+                        // citation. Leave ordinary Markdown and code untouched.
+                        if let Some(marker) = ["**", "__", "~~"].into_iter().find(|marker| {
+                            out.ends_with(marker) && reply_text[after..].starts_with(marker)
+                        }) {
+                            out.truncate(out.len() - marker.len());
+                            after += marker.len();
+                        }
                         if out.ends_with(' ')
                             && reply_text[after..].chars().next().is_some_and(|c| {
-                                matches!(c, '.' | ',' | ';' | ':' | '!' | '?' | '。' | '，')
+                                matches!(c, ' ' | '.' | ',' | ';' | ':' | '!' | '?' | '。' | '，')
                             })
                         {
                             out.pop();
@@ -172,24 +180,80 @@ fn parse_citation_numbers(inner: &str) -> Option<Vec<u32>> {
 }
 
 pub(crate) fn looks_like_source_refusal(text: &str) -> bool {
-    let lower = text.to_ascii_lowercase();
-    [
-        "not found in the selected sources",
-        "not mentioned in the selected sources",
-        "no notebook sources",
-        "do not contain enough information",
-        "does not contain",
-        "未在所选来源",
-        "没有找到",
-        "未提及",
-    ]
-    .iter()
-    .any(|needle| lower.contains(needle) || text.contains(needle))
+    // A refusal cannot exempt an additional uncited answer. Keep filename
+    // extensions intact when separating sentences such as "See Lagoon.md".
+    let lower = text.trim().to_ascii_lowercase().replace("n't ", " not ");
+    let mut sentences = lower
+        .split(". ")
+        .flat_map(|part| part.split(['\n', '!', '?', '。', '！', '？', ';', '；']))
+        .flat_map(|part| part.split(" but "))
+        .map(|part| part.trim().trim_end_matches('.'))
+        .filter(|part| !part.is_empty());
+    let refusal = |sentence: &str| {
+        [
+            "not found",
+            "not find",
+            "not list",
+            "not include",
+            "not in the selected source",
+            "not specified",
+            "not available",
+            "no notebook sources",
+            "not contain",
+            "not mention",
+            "not provide",
+            "not specify",
+            "未在所选来源",
+            "没有找到",
+            "未找到",
+            "未提及",
+            "未列出",
+            "未提供",
+        ]
+        .iter()
+        .any(|phrase| sentence.contains(phrase))
+            || (sentence.starts_with("no ")
+                && [" listed", " mentioned", " provided", " found", " available"]
+                    .iter()
+                    .any(|word| sentence.contains(word)))
+    };
+    sentences.next().is_some_and(refusal)
+        && sentences.all(|s| {
+            refusal(s)
+                || ((s.contains("source") || s.contains("passage"))
+                    && s.ends_with("no longer active"))
+        })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn missing_information_is_distinct_from_an_uncited_answer() {
+        for reply in [
+            "The information is not found in the currently selected source (\"Marsh.md\"). The relevant passage was in \"Orchard.pdf\", which is no longer active.",
+            "No permit number is listed in Lagoon.md.",
+            "No, wildlife permit number not listed.",
+            "The active document does not mention a permit.",
+            "I couldn't find the permit number in the selected source.",
+            "Not found.",
+            "The selected sources do not contain enough information.",
+            "所选来源中未提及许可证编号。",
+            "文档中未列出野生动物许可证编号。",
+        ] {
+            assert!(looks_like_source_refusal(reply), "{reply}");
+        }
+        for reply in [
+            "The canoe was indigo.",
+            "The source does not contain that detail. The canoe was indigo.",
+            "The source does not mention this, but the canoe was indigo.",
+            "The tag said Saffron. The active source does not contain it.",
+            "未在所选来源中找到。标签上写着 Saffron。",
+        ] {
+            assert!(!looks_like_source_refusal(reply), "{reply}");
+        }
+    }
 
     #[test]
     fn citation_parser_supports_ranges_cjk_sanitizes_hallucinated_and_ignores_code_links() {
@@ -225,5 +289,12 @@ mod tests {
             clean,
             "ARR grew [1] and see. Keep `arr[99]` and [99](https://example.com)."
         );
+        let (clean, used, stripped) = sanitize_and_extract_citations(
+            "保留 **[98][99]** 三条来源。**[1][99]** \n\n****\n\n`**[99]**`",
+            &refs,
+        );
+        assert!(stripped);
+        assert_eq!(used.len(), 1);
+        assert_eq!(clean, "保留 三条来源。**[1]** \n\n****\n\n`**[99]**`");
     }
 }

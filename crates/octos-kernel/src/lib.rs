@@ -39,6 +39,72 @@ impl Output {
 /// How a run that did not produce an answer ended: a stable code and a message.
 pub type Failure = (&'static str, String);
 
+/// Text for one running turn. Closing and accepting input share the same lock,
+/// so a final answer cannot race a successful send and lose the new message.
+#[derive(Debug)]
+pub struct PendingInput {
+    entries: Mutex<Option<Vec<String>>>,
+    ready: tokio::sync::Notify,
+}
+
+impl Default for PendingInput {
+    fn default() -> Self {
+        Self {
+            entries: Mutex::new(Some(Vec::new())),
+            ready: tokio::sync::Notify::new(),
+        }
+    }
+}
+
+impl PendingInput {
+    pub fn push(&self, message: String) -> bool {
+        let mut entries = self.entries.lock().unwrap();
+        let Some(entries) = entries.as_mut() else {
+            return false;
+        };
+        entries.push(message);
+        self.ready.notify_one();
+        true
+    }
+
+    fn has_pending(&self) -> bool {
+        self.entries
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|v| !v.is_empty())
+    }
+
+    async fn wait(&self) {
+        while !self.has_pending() {
+            self.ready.notified().await;
+        }
+    }
+
+    fn drain(&self) -> Vec<String> {
+        self.entries
+            .lock()
+            .unwrap()
+            .as_mut()
+            .map(std::mem::take)
+            .unwrap_or_default()
+    }
+
+    fn finish_if_empty(&self) -> bool {
+        let mut entries = self.entries.lock().unwrap();
+        if entries.as_ref().is_some_and(|v| !v.is_empty()) {
+            return false;
+        }
+        *entries = None;
+        true
+    }
+
+    /// Return undelivered input on cancellation or failure.
+    pub fn close(&self) -> Vec<String> {
+        self.entries.lock().unwrap().take().unwrap_or_default()
+    }
+}
+
 /// A set of tools the model can call: the built-in ones, those of a
 /// connected server, one an extension adds.
 #[async_trait]
@@ -74,6 +140,18 @@ pub enum Recover {
 pub trait Hook: Send + Sync {
     fn event(&self, _event: TurnEvent) {}
 
+    fn pending_input(&self) -> Option<&PendingInput> {
+        None
+    }
+
+    fn on_input(&self, _text: &str) {}
+
+    /// When set, finish with a tool-free response. These instructions apply only
+    /// to this request and do not become part of the session transcript.
+    fn reply_instructions(&self) -> Option<&str> {
+        None
+    }
+
     /// Before each request: trim the session, set the options of this request.
     async fn before_request(&self, _history: &mut Vec<Message>, _options: &mut Options) {}
 
@@ -81,8 +159,20 @@ pub trait Hook: Send + Sync {
         Recover::No
     }
 
+    /// Inspect an in-flight reasoning fragment before forwarding it. Retrying
+    /// drops the stream and any partial tool arguments, preserving the transcript.
+    fn on_reasoning_delta(&self, _text: &str) -> Recover {
+        Recover::No
+    }
+
     fn on_reply(&self, _reason: StopReason, _calls: &[ToolCall]) -> Recover {
         Recover::No
+    }
+
+    /// A reply containing only reasoning, including providers that report
+    /// reasoning in the final blocks instead of streaming it.
+    fn on_reasoning_only(&self, reason: StopReason) -> Recover {
+        self.on_reply(reason, &[])
     }
 
     /// The model returned no visible text and no tool calls (after `Refused`
@@ -145,6 +235,9 @@ pub enum TurnEvent {
         text: String,
     },
     Reset,
+    Warning {
+        message: String,
+    },
     ToolStarted {
         call: ToolCall,
     },
@@ -303,7 +396,7 @@ impl Agent<'_> {
             table.extend(tools.specs().into_iter().map(|spec| (spec, *tools)));
         }
         let specs: Vec<ToolSpec> = table.iter().map(|(spec, _)| spec.clone()).collect();
-        let owner = |call: &ToolCall| {
+        let default_owner = |call: &ToolCall| {
             let found = table.iter().find(|(spec, _)| spec.name == call.name);
             let named = found.map(|(_, tools)| *tools);
             named.or_else(|| {
@@ -313,14 +406,23 @@ impl Agent<'_> {
                     .find(|tools| tools.accepts(&call.name))
             })
         };
-        let reads = |call: &ToolCall| owner(call).is_some_and(|tools| tools.read_only(call));
         let mut options = self.options.clone();
         let mut tools_run = 0;
         let mut iteration = 0;
         let mut pending_nudge: Option<String> = None;
-        while budget.calls.load(Ordering::Acquire) > 0 {
+        let input = self.hooks.iter().find_map(|hook| hook.pending_input());
+        'turn: while budget.calls.load(Ordering::Acquire) > 0 {
             if cancel.is_cancelled() {
                 return Err(cancelled());
+            }
+            if let Some(input) = input {
+                for text in input.drain() {
+                    pending_nudge = None;
+                    for hook in &self.hooks {
+                        hook.on_input(&text);
+                    }
+                    history.push(Message::text(Role::User, text));
+                }
             }
             for hook in &self.hooks {
                 hook.before_request(history, &mut options).await;
@@ -349,10 +451,27 @@ impl Agent<'_> {
                     req_messages.push(Message::text(Role::User, nudge));
                 }
             }
+            let reply_instructions = self.hooks.iter().find_map(|hook| hook.reply_instructions());
+            if let Some(instructions) = reply_instructions {
+                req_messages.push(Message::text(Role::User, instructions));
+            }
+            let reply_only = reply_instructions.is_some();
+            let owner = |call: &ToolCall| {
+                if reply_only {
+                    None
+                } else {
+                    default_owner(call)
+                }
+            };
+            let reads = |call: &ToolCall| owner(call).is_some_and(|tools| tools.read_only(call));
             let request = Request {
                 system: self.system.clone(),
                 messages: req_messages,
-                tools: specs.clone(),
+                tools: if reply_only {
+                    Vec::new()
+                } else {
+                    specs.clone()
+                },
                 options: options.clone(),
                 context_id: self.context.clone(),
             };
@@ -368,18 +487,50 @@ impl Agent<'_> {
             let mut attempt = Usage::default();
             let mut streamed = false;
             let mut saw_reasoning = false;
+            let mut visible = String::new();
+            let pending = async {
+                match input {
+                    Some(input) => input.wait().await,
+                    None => std::future::pending().await,
+                }
+            };
+            tokio::pin!(pending);
             let resolved = loop {
                 let next = tokio::select! {
+                    biased;
                     _ = cancel.cancelled() => { budget.add(attempt); return Err(cancelled()); }
+                    _ = &mut pending => {
+                        budget.add(attempt);
+                        if !visible.trim().is_empty() {
+                            history.push(Message::text(Role::Assistant, visible));
+                        }
+                        // Drop the unfinished request, including partial tool arguments.
+                        continue 'turn;
+                    }
                     next = stream.next() => next,
                 };
                 match next {
                     Some(Ok(Event::TextDelta(text))) => {
+                        if input.is_some() {
+                            visible.push_str(&text);
+                        }
                         streamed = true;
                         piece(&mut pieces);
                         self.emit(TurnEvent::Text { text });
                     }
                     Some(Ok(Event::ReasoningDelta(text))) => {
+                        match self.recover(|hook| hook.on_reasoning_delta(&text)) {
+                            Recover::No => {}
+                            action => {
+                                drop(stream);
+                                budget.add(attempt);
+                                self.reset(&mut streamed);
+                                if let Recover::Fail(failure) = action {
+                                    return Err(failure);
+                                }
+                                continue 'turn;
+                            }
+                        }
                         streamed = true;
                         saw_reasoning = true;
                         piece(&mut pieces);
@@ -387,6 +538,7 @@ impl Agent<'_> {
                     }
                     Some(Ok(Event::Usage(next))) => attempt = next,
                     Some(Ok(Event::Reset)) => {
+                        visible.clear();
                         budget.add(std::mem::take(&mut attempt));
                         self.reset(&mut streamed);
                         pieces = None;
@@ -459,7 +611,15 @@ impl Agent<'_> {
                 };
                 return Err(("model_refused", message));
             }
-            match self.recover(|hook| hook.on_reply(reason, &calls)) {
+            let empty = calls.is_empty() && text.trim().is_empty();
+            let recovery = self.recover(|hook| {
+                if empty && had_reasoning {
+                    hook.on_reasoning_only(reason)
+                } else {
+                    hook.on_reply(reason, &calls)
+                }
+            });
+            match recovery {
                 Recover::Retry => {
                     self.reset(&mut streamed);
                     continue;
@@ -468,7 +628,7 @@ impl Agent<'_> {
                 Recover::No => {}
             }
             if calls.is_empty() {
-                if text.trim().is_empty() {
+                if empty {
                     let remaining = budget.calls.load(Ordering::Acquire);
                     if remaining > 0
                         && let Some(nudge) = self
@@ -489,14 +649,18 @@ impl Agent<'_> {
                     role: Role::Assistant,
                     blocks,
                 });
-                let go_on = (!specs.is_empty() && budget.calls.load(Ordering::Relaxed) > 0)
-                    .then(|| {
-                        self.hooks
-                            .iter()
-                            .find_map(|h| h.on_answer(&text, tools_run))
-                    })
-                    .flatten();
+                let go_on =
+                    (!reply_only && !specs.is_empty() && budget.calls.load(Ordering::Relaxed) > 0)
+                        .then(|| {
+                            self.hooks
+                                .iter()
+                                .find_map(|h| h.on_answer(&text, tools_run))
+                        })
+                        .flatten();
                 let Some(go_on) = go_on else {
+                    if input.is_some_and(|input| !input.finish_if_empty()) {
+                        continue;
+                    }
                     return Ok(text);
                 };
                 history.push(Message::text(Role::User, go_on));
@@ -521,9 +685,16 @@ impl Agent<'_> {
             let mut results = Vec::with_capacity(calls.len());
             let mut at = 0;
             while at < calls.len() {
-                if cancel.is_cancelled() {
+                let skipped = if cancel.is_cancelled() {
+                    Some("turn cancelled")
+                } else if input.is_some_and(PendingInput::has_pending) {
+                    Some("not executed: new user input arrived before this call")
+                } else {
+                    None
+                };
+                if let Some(reason) = skipped {
                     for call in &calls[at..] {
-                        results.push(result(call, Output::error("turn cancelled")));
+                        results.push(result(call, Output::error(reason)));
                     }
                     break;
                 }
@@ -673,6 +844,33 @@ mod tests {
     use std::sync::Arc;
 
     use super::*;
+
+    #[tokio::test]
+    async fn accepted_input_wakes_the_turn_and_prevents_finalization_until_drained() {
+        let input = PendingInput::default();
+        let wait = input.wait();
+        tokio::pin!(wait);
+        assert!(futures::poll!(&mut wait).is_pending());
+        assert!(input.push("first".into()));
+        assert!(input.push("second".into()));
+        assert!(futures::poll!(&mut wait).is_ready());
+        assert!(!input.finish_if_empty());
+        assert_eq!(input.drain(), ["first", "second"]);
+        assert!(input.finish_if_empty());
+        assert!(!input.push("late".into()));
+        assert!(input.close().is_empty());
+    }
+
+    #[test]
+    fn closing_returns_only_pending_input_once() {
+        let input = PendingInput::default();
+        assert!(input.push("read".into()));
+        assert_eq!(input.drain(), ["read"]);
+        assert!(input.push("pending".into()));
+        assert_eq!(input.close(), ["pending"]);
+        assert!(input.close().is_empty());
+        assert!(!input.push("closed".into()));
+    }
 
     #[tokio::test]
     async fn budget_take_call_is_atomic_and_never_underflows() {

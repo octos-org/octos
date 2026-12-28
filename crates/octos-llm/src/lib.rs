@@ -193,6 +193,10 @@ pub enum Error {
     Http { status: u16, message: String },
     #[error("provider stream interrupted: {0}")]
     Interrupted(String),
+    /// An accepted draft went idle after producing output. Leave recovery
+    /// to the caller so the transport does not silently replay that draft.
+    #[error("the model stream timed out after partial output")]
+    StreamIdle,
     #[error("provider protocol error: {0}")]
     Protocol(String),
 }
@@ -313,6 +317,12 @@ impl Error {
 
 pub trait LlmProvider: Send + Sync {
     fn stream(&self, request: Request) -> BoxStream<'static, Result<Event, Error>>;
+
+    /// Limits of the model selected for the next request. A provider that
+    /// does not own the model selection leaves it to its caller.
+    fn model_limits(&self) -> BoxFuture<'_, Option<ModelLimits>> {
+        Box::pin(async { None })
+    }
 
     /// Control over contexts the provider keeps on its side between
     /// requests. A provider that keeps none has none.
@@ -525,6 +535,7 @@ pub(crate) fn redact_error(endpoint: &url::Url, api_key: Option<&str>, error: Er
         Error::Interrupted(message) => {
             Error::Interrupted(redact_secrets(endpoint, api_key, &message))
         }
+        Error::StreamIdle => Error::StreamIdle,
         Error::Protocol(message) => Error::Protocol(redact_secrets(endpoint, api_key, &message)),
     }
 }
@@ -532,6 +543,13 @@ pub(crate) fn redact_error(endpoint: &url::Url, api_key: Option<&str>, error: Er
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn idle_drafts_are_not_replayed_by_the_transport() {
+        assert!(!Error::StreamIdle.is_retryable());
+        assert!(!Error::StreamIdle.should_failover());
+        assert!(Error::Interrupted("connection closed".into()).is_retryable());
+    }
 
     #[test]
     fn bare_http_413_is_payload_too_large_and_context_overflow() {

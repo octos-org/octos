@@ -70,6 +70,8 @@ docker compose --profile chat run --rm octos-chat --prompt "Inspect this repo"
 
 服务端使用 `OCTOS_ADMIN_TOKEN` 配置静态管理员令牌，使用 `GET /healthz` 检查服务状态。安装脚本应与二进制文件来自同一发布版本。
 
+每轮开始时，`octos serve` 都会按当前模型确定上下文窗口和输出上限。使用 OASP 时，Octos 读取 `oasp/hello` 中与模型 ID 匹配的部署参数。引擎未报告的字段采用[模型目录](model_catalog.json)中的默认值。两处都没有提供时，默认上下文窗口为 65,536 词元，输出上限为 16,384 词元。思考强度决定上限内的初始输出预算。服务端忽略 `OCTOS_CONTEXT_WINDOW` 和 `OCTOS_MAX_OUTPUT_TOKENS`。单次运行 `octos chat` 时仍可显式指定 `--context-window` 和 `--max-output-tokens`。
+
 ## 官方扩展（原外围功能迁移）
 
 3.0 发行包（`install.sh`、`install.ps1`、Docker，以及 `3.0.0` 打标发布后的 Homebrew——仓库根目录 `Formula/octos.rb` 始终跟踪最新已发布稳定版本）已**随包预装 `office`**（包含 `octos-office` 二进制与 `office`、`pptx`、`designcraft-editorial` skills，首次启动自动注册、开箱即用）；其余扩展通过 `octos ext install` 按需安装：

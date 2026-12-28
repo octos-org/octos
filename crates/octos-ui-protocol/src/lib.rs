@@ -38,6 +38,9 @@ pub mod features {
     pub const SESSION_WORKSPACE_CWD_V1: &str = "session.workspace_cwd.v1";
     pub const STATE_SESSION_HYDRATE_V1: &str = "state.session_hydrate.v1";
     pub const STATE_TURN_STATE_GET_V1: &str = "state.turn_state_get.v1";
+    pub const TURN_EFFORT_DEFAULT_V1: &str = "turn.effort_default.v1";
+    pub const TURN_STEER_ACTIVE_ONLY_V1: &str = "turn.steer_active_only.v1";
+    pub const EVENT_TURN_STEER_DROPPED_V1: &str = "event.turn_steer_dropped.v1";
     pub const SESSION_FILES_READ_V1: &str = "session.files.read.v1";
     pub const EVENT_FILE_ATTACHED_V1: &str = "event.file_attached.v1";
     pub const USER_QUESTION_V1: &str = "user_question.v1";
@@ -54,6 +57,7 @@ pub mod features {
         SESSION_WORKSPACE_CWD_V1,
         STATE_SESSION_HYDRATE_V1,
         STATE_TURN_STATE_GET_V1,
+        TURN_EFFORT_DEFAULT_V1,
         SESSION_FILES_READ_V1,
         EVENT_FILE_ATTACHED_V1,
         USER_QUESTION_V1,
@@ -86,6 +90,7 @@ pub mod methods {
     pub const SESSION_SEARCH: &str = "session/search";
     pub const USAGE_SUMMARY: &str = "usage/summary";
     pub const TURN_START: &str = "turn/start";
+    pub const TURN_STEER: &str = "turn/steer";
     pub const TURN_INTERRUPT: &str = "turn/interrupt";
     pub const TURN_STATE_GET: &str = "turn/state/get";
 
@@ -250,6 +255,8 @@ pub mod methods {
 /// Server -> client push notification method names.
 pub mod events {
     pub const TURN_STARTED: &str = "turn/started";
+    pub const TURN_STEER_APPLIED: &str = "turn/steer_applied";
+    pub const TURN_STEER_DROPPED: &str = "turn/steer_dropped";
     pub const TURN_COMPLETED: &str = "turn/completed";
     pub const TURN_FOLLOWUP_SUGGESTED: &str = "turn/followup_suggested";
     pub const TURN_ERROR: &str = "turn/error";

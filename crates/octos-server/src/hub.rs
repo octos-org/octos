@@ -6,8 +6,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use chrono::{DateTime, Utc};
 use octos_ui_protocol::{
-    EventEnvelope, PendingApproval, PendingUserQuestion, RpcNotification, TeamGrantRevokedPayload,
-    TurnStateSnapshot, events,
+    EventEnvelope, PendingApproval, PendingUserQuestion, RpcError, RpcNotification,
+    TeamGrantRevokedPayload, TurnStateSnapshot, events,
 };
 use serde_json::{Value, json};
 use tokio::sync::{RwLock, broadcast};
@@ -122,6 +122,40 @@ impl SessionHub {
         }) {
             map.remove(session_id);
         }
+    }
+
+    pub async fn steer_turn(
+        &self,
+        session_id: &str,
+        actor: &str,
+        expected: Option<&str>,
+        text: &str,
+    ) -> Result<Option<String>, RpcError> {
+        let map = self.sessions.read().await;
+        let Some(st) = map.get(session_id) else {
+            return Ok(None);
+        };
+        let Some(handle) = &st.active_turn else {
+            return Ok(None);
+        };
+        if st.owner_user_id != actor {
+            return Err(RpcError::permission_denied(
+                "only the user who started this turn can steer it",
+            ));
+        }
+        if expected.is_some_and(|id| id != handle.turn_id) {
+            return Err(RpcError::invalid_params(
+                "expected_turn_id does not match the active turn",
+            ));
+        }
+        let input = handle
+            .input
+            .get()
+            .ok_or_else(|| RpcError::invalid_request("this turn cannot receive input"))?;
+        if handle.is_cancelled() || !input.push(text.to_owned()) {
+            return Err(RpcError::invalid_request("this turn is already ending"));
+        }
+        Ok(Some(handle.turn_id.clone()))
     }
 
     pub async fn interrupt_turn(&self, session_id: &str, turn_id: Option<&str>) -> bool {
@@ -256,6 +290,43 @@ pub fn new_shared_hub() -> Arc<SessionHub> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use octos_ui_protocol::rpc_error_codes::{INVALID_PARAMS, INVALID_REQUEST, PERMISSION_DENIED};
+
+    #[tokio::test]
+    async fn steering_requires_the_live_actors_admitted_turn() {
+        let hub = SessionHub::new();
+        let active = TurnHandle::new("current");
+        hub.register_turn("s", "owner", None, active.clone())
+            .await
+            .unwrap();
+        let send = |actor, expected| hub.steer_turn("s", actor, Some(expected), "clarification");
+        assert_eq!(
+            send("owner", "current").await.unwrap_err().code,
+            INVALID_REQUEST
+        );
+        let input = active.input.get_or_init(Default::default);
+        assert_eq!(
+            send("other", "current").await.unwrap_err().code,
+            PERMISSION_DENIED
+        );
+        assert_eq!(
+            send("owner", "previous").await.unwrap_err().code,
+            INVALID_PARAMS
+        );
+        assert_eq!(
+            send("owner", "current").await.unwrap().as_deref(),
+            Some("current")
+        );
+        assert!(!active.is_cancelled());
+        active.cancel();
+        assert_eq!(
+            send("owner", "current").await.unwrap_err().code,
+            INVALID_REQUEST
+        );
+        assert_eq!(input.close(), ["clarification"]);
+        hub.finish_turn("s", "current").await;
+        assert!(send("owner", "current").await.unwrap().is_none());
+    }
 
     #[tokio::test]
     async fn late_interrupt_does_not_cancel_the_next_turn() {

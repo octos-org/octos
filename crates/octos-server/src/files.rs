@@ -126,11 +126,8 @@ pub fn list_dir_entries(
             name,
             path: rel_path,
             kind: kind.to_string(),
-            size_bytes: if meta.is_file() {
-                Some(meta.len())
-            } else {
-                None
-            },
+            size_bytes: meta.is_file().then_some(meta.len()),
+            modified_at: meta.modified().ok().map(Into::into),
         });
     }
 
@@ -568,6 +565,7 @@ pub fn browse_host_directory(requested: Option<&str>) -> eyre::Result<WorkspaceL
                 path: entry.path().to_string_lossy().to_string(),
                 kind: "dir".to_string(),
                 size_bytes: None,
+                modified_at: None,
             });
         }
     }
@@ -1051,6 +1049,25 @@ mod tests {
         .unwrap();
         let big = git_diff_workspace(&repo, None).await.unwrap();
         assert_eq!(big.diff.len(), MAX_GIT_DIFF_BYTES);
+    }
+
+    #[test]
+    fn listing_pages_report_file_times_under_the_session_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = dir.path().join("workspace");
+        std::fs::create_dir(&workspace).unwrap();
+        std::fs::write(workspace.join("a.md"), b"report").unwrap();
+        let site = workspace.join("index.html");
+        std::fs::write(&site, b"site").unwrap();
+        let first = list_dir_entries(&workspace, None, None, 1).unwrap();
+        let page = list_dir_entries(&workspace, None, first.next_cursor.as_deref(), 1).unwrap();
+        assert_eq!(page.entries[0].path, "index.html");
+        assert_eq!(page.entries[0].size_bytes, Some(4));
+        assert_eq!(
+            page.entries[0].modified_at,
+            Some(site.metadata().unwrap().modified().unwrap().into())
+        );
+        assert!(list_dir_entries(&workspace, Some(".."), None, 1).is_err());
     }
 
     #[test]

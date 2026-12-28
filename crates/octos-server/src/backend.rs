@@ -22,6 +22,7 @@ use tokio_util::sync::CancellationToken;
 pub struct TurnHandle {
     pub turn_id: String,
     cancel: CancellationToken,
+    pub(crate) input: Arc<std::sync::OnceLock<octos_harness::PendingInput>>,
 }
 
 impl TurnHandle {
@@ -29,6 +30,7 @@ impl TurnHandle {
         Self {
             turn_id: turn_id.into(),
             cancel: CancellationToken::new(),
+            input: Arc::default(),
         }
     }
 
@@ -76,11 +78,19 @@ pub struct TurnRequest {
 #[derive(Debug, Clone)]
 pub enum TurnEvent {
     Started,
+    SteerApplied {
+        text: String,
+    },
     MessageDelta {
         delta: String,
     },
     ReasoningDelta {
         delta: String,
+    },
+    /// Discard only the pending model request. Completed tool steps stay intact.
+    DraftReset {
+        text_bytes: usize,
+        reasoning_bytes: usize,
     },
     ToolStarted {
         tool_call_id: String,
@@ -157,6 +167,9 @@ pub enum TurnEvent {
 #[derive(Clone)]
 pub struct SessionOaspState {
     pub provider: Arc<octos_llm::oasp::OaspProvider>,
+    pub route_label: Option<String>,
+    /// Generation cap sent to this model on the last completed request.
+    pub last_max_output_tokens: Option<u32>,
     pub server_ctx_id: Option<String>,
     pub restored_boundary_id: Option<String>,
     pub restored_prefix_tokens: Option<u64>,
@@ -167,9 +180,34 @@ pub struct SessionOaspState {
     pub input_tokens: u64,
 }
 
+impl SessionOaspState {
+    pub(crate) fn new(
+        provider: Arc<octos_llm::oasp::OaspProvider>,
+        route_label: Option<String>,
+    ) -> Self {
+        Self {
+            provider,
+            route_label,
+            last_max_output_tokens: None,
+            server_ctx_id: None,
+            restored_boundary_id: None,
+            restored_prefix_tokens: None,
+            re_prefill_tokens: None,
+            anchor_count: None,
+            tok_per_s: None,
+            cache_read_tokens: 0,
+            input_tokens: 0,
+        }
+    }
+}
+
 /// Minimal execution boundary between the thin server/CLI and an agent harness (`octos-harness`).
 #[async_trait]
 pub trait TurnBackend: Send + Sync + 'static {
+    fn supports_steering(&self) -> bool {
+        false
+    }
+
     /// Start executing a turn asynchronously, streaming [`TurnEvent`]s into `events`.
     async fn start_turn(
         &self,

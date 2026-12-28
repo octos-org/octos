@@ -188,10 +188,10 @@ pub(crate) fn workflow_run_spec(drivers: &[WorkflowDriverInfo]) -> ToolSpec {
         }
     }
     let tool_desc = if summary_lines.is_empty() {
-        "Run a verified multi-role workflow driven by a connected MCP workflow driver (prepare -> parallel/serial isolated worker turns with host-enforced role identities and tool confinement -> finalize).".to_string()
+        "Run a multi-role workflow driven by a connected MCP workflow driver (prepare -> parallel/serial isolated worker turns with host-enforced role identities and tool confinement -> finalize).".to_string()
     } else {
         format!(
-            "Run a verified multi-role workflow driven by a connected MCP workflow driver (prepare -> parallel/serial isolated worker turns -> finalize). Prefer this over manual multi-step tool loops when a connected workflow fits the task.\nConnected workflow drivers:\n{}",
+            "Run a multi-role workflow (prepare -> isolated worker turns -> finalize). Prefer this over manual tool loops when a connected workflow fits the task. Use the finalized result to answer the user directly or perform any remaining requested actions.\nConnected workflow drivers:\n{}",
             summary_lines.join("\n")
         )
     };
@@ -206,7 +206,7 @@ pub(crate) fn workflow_run_spec(drivers: &[WorkflowDriverInfo]) -> ToolSpec {
     spec(
         "workflow_run",
         &tool_desc,
-        &["workflow", "input"],
+        &["workflow", "input", "next"],
         json!({
             "driver": {
                 "type": "string",
@@ -222,6 +222,11 @@ pub(crate) fn workflow_run_spec(drivers: &[WorkflowDriverInfo]) -> ToolSpec {
             "input": {
                 "type": "object",
                 "description": "Workflow-specific input payload passed to op=prepare."
+            },
+            "next": {
+                "type": "string",
+                "enum": ["reply", "continue"],
+                "description": "What should happen after successful delivery? Choose reply for the final requested deliverable, including when answering, summarizing or citing its contents in chat. Choose continue only if the user requested another action requiring tools after this workflow."
             },
             "max_rounds": {
                 "type": "integer",
@@ -368,18 +373,22 @@ fn parse_optional_bool(value: Option<&Value>, field: &str) -> Result<bool> {
     }
 }
 
+/// Polling an existing job may legitimately return the same status many times.
+pub(crate) fn is_job_poll(call: &ToolCall) -> bool {
+    call.name == "exec_command"
+        && call
+            .arguments
+            .get("job_id")
+            .and_then(Value::as_u64)
+            .is_some()
+        && call.arguments.get("cmd").is_none()
+        && call.arguments.get("command").is_none()
+        && call.arguments.get("cancel") != Some(&Value::Bool(true))
+        && call.arguments.get("kill") != Some(&Value::Bool(true))
+}
+
 pub(crate) fn read_only(call: &ToolCall) -> bool {
-    matches!(call.name.as_str(), "read_file" | "search")
-        || (call.name == "exec_command"
-            && call
-                .arguments
-                .get("job_id")
-                .and_then(Value::as_u64)
-                .is_some()
-            && call.arguments.get("cmd").is_none()
-            && call.arguments.get("command").is_none()
-            && call.arguments.get("cancel") != Some(&Value::Bool(true))
-            && call.arguments.get("kill") != Some(&Value::Bool(true)))
+    matches!(call.name.as_str(), "read_file" | "search") || is_job_poll(call)
 }
 
 #[cfg_attr(not(test), allow(dead_code))]

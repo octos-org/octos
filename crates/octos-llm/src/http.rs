@@ -7,7 +7,7 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use futures::{StreamExt, stream::BoxStream};
+use futures::{StreamExt, future::BoxFuture, stream::BoxStream};
 use reqwest::{
     Certificate, Client, ClientBuilder, Url,
     header::{HeaderMap, RETRY_AFTER},
@@ -732,6 +732,7 @@ impl HttpProvider {
             Error::Interrupted(message) => {
                 Error::Interrupted(self.redact_with_token(&message, token))
             }
+            Error::StreamIdle => Error::StreamIdle,
             Error::Protocol(message) => Error::Protocol(self.redact_with_token(&message, token)),
         }
     }
@@ -882,6 +883,15 @@ impl HttpProvider {
 }
 
 impl LlmProvider for HttpProvider {
+    fn model_limits(&self) -> BoxFuture<'_, Option<crate::ModelLimits>> {
+        Box::pin(async move {
+            Some(match self.oasp.as_deref() {
+                Some(oasp) => oasp.model_limits().await,
+                None => crate::model_limits(&self.model).unwrap_or_default(),
+            })
+        })
+    }
+
     fn stream(&self, request: Request) -> BoxStream<'static, Result<Event, Error>> {
         let provider = self.clone();
         let (send, receive) = mpsc::channel(64);
@@ -1057,6 +1067,7 @@ fn error_kind(error: &Error) -> &'static str {
         } => "http_4xx",
         Error::Http { .. } => "http",
         Error::Protocol(_) => "protocol",
+        Error::StreamIdle => "timeout",
         Error::Interrupted(msg) => {
             if msg.starts_with("timeout:") || msg.contains("timed out") {
                 "timeout"
@@ -2492,38 +2503,42 @@ mod tests {
             return;
         }
 
-        let exe = std::env::current_exe().unwrap();
-        let test_name =
-            "http::tests::tls_rootless_fallback_enterprise_ca_bad_cert_and_oasp_no_http_client";
-        let dir = tempfile::tempdir().unwrap();
-        let missing_file = dir.path().join("does-not-exist.pem");
-        let missing_dir = dir.path().join("does-not-exist-dir");
+        // Compile the platform verifier cases everywhere. Only run them on
+        // platforms that honor SSL_CERT_FILE instead of the system keychain.
+        if cfg!(all(
+            unix,
+            not(target_os = "macos"),
+            not(target_os = "android")
+        )) {
+            let exe = std::env::current_exe().unwrap();
+            let test_name =
+                "http::tests::tls_rootless_fallback_enterprise_ca_bad_cert_and_oasp_no_http_client";
+            let dir = tempfile::tempdir().unwrap();
+            let missing_file = dir.path().join("does-not-exist.pem");
+            let missing_dir = dir.path().join("does-not-exist-dir");
 
-        // 1-3: Linux-only platform-verifier env behavior (macOS/Windows use Keychain/CertStore).
-        #[cfg(all(unix, not(target_os = "macos"), not(target_os = "android")))]
-        for mode in [
-            "rootless_fallback",
-            "explicit_broken_env_fails_closed",
-            "oasp_skips_http_client",
-        ] {
-            let output = std::process::Command::new(&exe)
-                .args(["--exact", test_name, "--nocapture"])
-                .env("OCTOS_TLS_CHILD_MODE", mode)
-                .env("SSL_CERT_FILE", &missing_file)
-                .env("SSL_CERT_DIR", &missing_dir)
-                .output()
-                .unwrap();
-            assert!(
-                output.status.success(),
-                "child mode `{mode}` failed:\nstdout: {}\nstderr: {}",
-                String::from_utf8_lossy(&output.stdout),
-                String::from_utf8_lossy(&output.stderr)
-            );
-        }
+            // 1-3: Linux-only platform-verifier env behavior (macOS/Windows use Keychain/CertStore).
+            for mode in [
+                "rootless_fallback",
+                "explicit_broken_env_fails_closed",
+                "oasp_skips_http_client",
+            ] {
+                let output = std::process::Command::new(&exe)
+                    .args(["--exact", test_name, "--nocapture"])
+                    .env("OCTOS_TLS_CHILD_MODE", mode)
+                    .env("SSL_CERT_FILE", &missing_file)
+                    .env("SSL_CERT_DIR", &missing_dir)
+                    .output()
+                    .unwrap();
+                assert!(
+                    output.status.success(),
+                    "child mode `{mode}` failed:\nstdout: {}\nstderr: {}",
+                    String::from_utf8_lossy(&output.stdout),
+                    String::from_utf8_lossy(&output.stderr)
+                );
+            }
 
-        // 4: Enterprise CA trust & untrusted CA rejection (Unix platforms honoring SSL_CERT_FILE).
-        #[cfg(all(unix, not(target_os = "macos"), not(target_os = "android")))]
-        {
+            // 4: Enterprise CA trust & untrusted CA rejection (Unix platforms honoring SSL_CERT_FILE).
             let corp = generate_ephemeral_pki("Octos Enterprise Test CA");
             let other = generate_ephemeral_pki("Octos Untrusted Other CA");
             let ca_path = dir.path().join("corp-ca.pem");

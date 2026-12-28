@@ -35,8 +35,8 @@ use tokio::sync::{Mutex as AsyncMutex, broadcast, mpsc};
 use url::Url;
 
 use crate::{
-    Block, ContextSnapshot, Effort, Error, Event, Message, Request, Role, SessionControl,
-    StopReason, ToolCall, ToolSpec, Usage,
+    Block, ContextSnapshot, Effort, Error, Event, Message, ModelLimits, Request, Role,
+    SessionControl, StopReason, ToolCall, ToolSpec, Usage,
 };
 
 pub const OASP_CODE_PERMISSION_DENIED: i64 = -32003;
@@ -996,6 +996,46 @@ impl Overrides {
     }
 }
 
+// Model IDs are scoped to this connection. A different deployment of the
+// same model can have a smaller context than the model's catalog entry.
+fn advertised_model<'a>(
+    hello: &'a oasp_sdk::HelloResult,
+    model: &str,
+) -> Option<&'a oasp_sdk::ModelInfo> {
+    hello
+        .models
+        .iter()
+        .find(|entry| entry.id.eq_ignore_ascii_case(model))
+}
+
+fn advertised_output(entry: &oasp_sdk::ModelInfo) -> Option<u32> {
+    entry
+        .max_output_tokens
+        .and_then(|n| u32::try_from(n).ok())
+        .filter(|&n| n > 0)
+}
+
+fn limits_from_hello(
+    hello: &oasp_sdk::HelloResult,
+    model: &str,
+    mut limits: ModelLimits,
+) -> ModelLimits {
+    let Some(entry) = advertised_model(hello, model) else {
+        return limits;
+    };
+    if let Some(window) = entry
+        .context_window
+        .and_then(|n| usize::try_from(n).ok())
+        .filter(|&n| n > 0)
+    {
+        limits.context_window = window;
+    }
+    if let Some(output) = advertised_output(entry) {
+        limits.max_output_tokens = output;
+    }
+    limits
+}
+
 /// OASP over one long-lived `oasp-sdk` connection (WebSocket or Unix Domain Socket):
 /// tasks, contexts ([`SessionControl`]), and correlated task groups (`all`/`race`/`quorum`).
 /// [`HttpProvider`](crate::HttpProvider) owns one for `Protocol::Oasp` and adds its retries
@@ -1078,6 +1118,21 @@ impl OaspProvider {
                 entry.line.clear();
             }
         }
+    }
+
+    /// The model requested on this OASP connection.
+    pub fn model(&self) -> &str {
+        &self.model
+    }
+
+    /// Use the same connection for capability negotiation and generation.
+    /// The stream owns transport errors, retries and route failover.
+    pub async fn model_limits(&self) -> ModelLimits {
+        let catalog = crate::model_limits(&self.model).unwrap_or_default();
+        let Ok(client) = self.client().await else {
+            return catalog;
+        };
+        limits_from_hello(client.hello(), &self.model, catalog)
     }
 
     /// Return the current engine epoch ID negotiated on `oasp/hello`, if known.
@@ -1414,6 +1469,16 @@ impl OaspProvider {
             Some(next_idempotency_key()),
             self.supports_semantic_v1(),
         );
+        // A truncation retry can raise the request budget, and a failover
+        // can switch deployments after the caller chose its turn budget.
+        if let Some(cap) = advertised_model(client.hello(), &self.model).and_then(advertised_output)
+            && let Some(max) = params
+                .generation
+                .as_mut()
+                .and_then(|g| g.max_output_tokens.as_mut())
+        {
+            *max = (*max).min(cap);
+        }
         if let Some(ctx_group) = request.context_id.as_deref().and_then(|id| {
             self.held
                 .lock()
@@ -1466,7 +1531,11 @@ impl OaspProvider {
             let next = tokio::time::timeout(RPC_TIMEOUT, incoming.next_event()).await;
             let event = match next {
                 Err(_) => {
-                    let error = Error::Interrupted("OASP stream read timed out".into());
+                    let error = if forwarded {
+                        Error::StreamIdle
+                    } else {
+                        Error::Interrupted("OASP stream read timed out".into())
+                    };
                     return Err((error, None, forwarded));
                 }
                 Ok(Some(event)) => event,
@@ -1528,6 +1597,7 @@ impl OaspProvider {
             }
             let done = pushed.map_err(|e| (e, None, forwarded))?;
             if done {
+                // Telemetry is sent only after the remote task has ended.
                 let context = event.output_ctx_id.as_deref();
                 left = context.map(str::to_string);
                 let checkpoint = event
@@ -1549,6 +1619,8 @@ impl OaspProvider {
                     "output_ctx_id": context,
                     "continued_ctx_id": reuse.as_ref().map(Reuse::ctx_id),
                     "messages_sent": request.messages.len() - reuse.as_ref().map_or(0, Reuse::known),
+                    "max_output_tokens": requested_max_output,
+                    "model": self.model(),
                     "reattached": attached,
                     "request_bytes": sent,
                     "timing": timing_val,
@@ -1602,6 +1674,8 @@ impl OaspProvider {
                 }
                 forwarded = true;
                 if tx.send(Ok(item)).await.is_err() {
+                    // This return and the outer send.closed() branch both drop
+                    // Running. It cancels a live task exactly once.
                     return Ok(());
                 }
             }
@@ -2112,6 +2186,51 @@ mod tests {
                 .as_str(),
             "ws://localhost:9000/v1/oasp/ws"
         );
+    }
+
+    #[test]
+    fn hello_limits_belong_to_the_selected_deployment() {
+        let hello: oasp_sdk::HelloResult = serde_json::from_value(json!({
+            "models": [
+                { "id": "small", "context_window": 32768, "max_output_tokens": 8192 },
+                { "id": "DeepSeek-V4.1-Flash", "context_window": 1048576 },
+                { "id": "partial", "context_window": 0, "max_output_tokens": 2048 }
+            ]
+        }))
+        .unwrap();
+        let base = ModelLimits {
+            context_window: 131_072,
+            max_output_tokens: 128_000,
+        };
+        let small = limits_from_hello(&hello, "small", base);
+        assert_eq!(
+            (
+                small.context_window,
+                small.max_output_for_effort(Some(Effort::High))
+            ),
+            (32_768, 8_192)
+        );
+        let large = limits_from_hello(&hello, "deepseek-v4.1-flash", base);
+        assert_eq!(large.context_window, 1_048_576);
+        assert_eq!(large.max_output_tokens, base.max_output_tokens);
+        assert_eq!(large.max_output_for_effort(Some(Effort::Medium)), 32_768);
+        assert_eq!(
+            limits_from_hello(&hello, "partial", base),
+            ModelLimits {
+                max_output_tokens: 2_048,
+                ..base
+            }
+        );
+        assert_eq!(limits_from_hello(&hello, "other", base), base);
+        // A reconnect can change limits even when the model ID stays the same.
+        let restarted: oasp_sdk::HelloResult = serde_json::from_value(json!({
+            "models": [{ "id": "small", "context_window": 8192 }]
+        }))
+        .unwrap();
+        let small = limits_from_hello(&restarted, "small", base);
+        assert_eq!(small.context_window, 8_192);
+        assert_eq!(small.max_output_for_effort(None), 8_192);
+        assert_eq!(small.max_output_tokens, base.max_output_tokens);
     }
 
     #[test]

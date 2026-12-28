@@ -24,6 +24,12 @@ When a client supplies `turn_id`, the server cancels only the matching active
 turn. A stale ID returns `interrupted: false` and leaves the current turn
 running. Omitting the ID targets the session's current turn.
 
+On `turn/start`, omitting `effort` keeps the session's reasoning selection.
+An explicit `none`, `low`, `medium`, `high` or `max` sets the override for this
+turn and future turns. Servers advertising `turn.effort_default.v1` also accept
+`effort: "default"` to clear that override. The same turn uses the profile's
+default effort, or the model's default when the profile leaves it unset.
+
 In Octos 3.0, `session/hydrate` and `session/messages_page` can return an
 attachment with the exact handle `v2-ref:` and a display filename. Its original
 path stays in local history. Clients display the unavailable name as plain
@@ -39,6 +45,13 @@ and `notebook/note/{list,upsert,delete,promote_to_source}`), push notifications
 `turn/start`), and verified inline `citations[]` on `turn/completed` and
 `MessageRecord`. In `strict_sources` mode, turns are restricted exclusively to
 the read-only `notebook_retrieve` tool over the session's selected sources.
+For `turn/start`, omitting `source_ids` uses the session's current selection.
+For `notebook/source/search`, omitting it searches all sources in that session.
+On either method, an explicit `source_ids: []` selects no sources. Search then
+returns no hits and a strict turn declines to answer without calling the model.
+When supplied, the filter must be an array of IDs belonging to the requested
+session. A queued prompt keeps the grounding mode and source selection it had
+when submitted.
 
 Sprint: `coding-green`
 
@@ -623,6 +636,10 @@ Session, turn, and approval core:
   replacement turn, even if completion races the request. Omitting the flag
   retains the legacy idle fallback. Clients must negotiate this capability
   before relying on the precondition; older servers ignore unknown fields.
+  The slim WebSocket server accepts text items only. Use the server-issued
+  `trn_<32 hex digits>` from `turn/start` or the active turn snapshot. The
+  caller must have session write access and own the admitted turn. The turn
+  keeps its original tools, permissions, sources and model settings.
 - `runtime.host_scoped_profile.v1` (`UPCR-2026-RB85220B5`): `serve --stdio --host-scoped-profile ID`
   reports this capability only when its profile bootstrap is restricted to ID
   and automatic hooks, MCP, plugins, and saved background work are disabled.
@@ -1129,6 +1146,13 @@ opt-out.
 Turn, message, and tool lifecycle (raw source records are projected as v2; §14):
 
 - `turn/started`, `turn/completed`, `turn/error`
+- `turn/steer_applied` (slim server, advertised in `supported_notifications`)
+  carries `{session_id, turn_id, text}` in the standard event envelope, with
+  `text` in `payload`. It records the point at which the loop appends the
+  accepted text as a user message for its next model call. The earlier
+  `steered: true` response only confirms admission. Each application retains
+  the same turn id and starts a new text segment. Full projection clients
+  receive the existing `user_message` envelope instead.
 - `turn/steer_dropped` (accepted `UPCR-2026-033`) — returned unconsumed steer
   inputs, emitted at turn end after the turn can no longer accept steers and
   BEFORE its terminal frame. `params` carry the `session_id`, `turn_id`,
@@ -2861,6 +2885,15 @@ JSON result shapes specified below directly.
 - Errors: `unknown_session` on REST 404.
 
 #### `session/files.list`
+
+Octos 3.0 uses `{ session_id, path?, cursor?, limit? }` to list one
+directory under the authorized session root. It returns `{ entries, next_cursor? }`.
+Each entry has a workspace-relative `path`, a `name` and a `kind` of
+`file`, `dir` or `symlink`. Files may include `size_bytes`. The optional
+`modified_at` is the filesystem modification time in RFC 3339 UTC. Clients
+must tolerate missing timestamps. Listing a symlink describes the link itself.
+
+The earlier tree interface uses the following fields.
 
 - Gate: `auxiliary.rest_to_ws.v1`
 - Replaces: `GET /api/sessions/{id}/files`

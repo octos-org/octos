@@ -21,10 +21,10 @@ use octos_ui_protocol::{
     TeamMemberLoginLinkParams, TeamMemberRemoveParams, TeamMemberSeatSetParams, TeamOwnerSetParams,
     TeamPreviewSignParams, TeamPreviewSignResult, TeamSeat, TeamTokenParams,
     TeamWorkspaceCreateParams, TeamWorkspaceFilesListParams, ToolStatusItem, TurnInterruptParams,
-    TurnStartParams, TurnStartResult, UI_PROTOCOL_CAPABILITIES_SCHEMA_VERSION, UI_PROTOCOL_V2,
-    UI_PROTOCOL_V2_SCHEMA_VERSION, UiProtocolVersion, UsageSummaryParams,
-    UserQuestionRespondParams, UserRole, WorkspaceCreateParams, WorkspaceListParams, events,
-    features, methods,
+    TurnStartParams, TurnStartResult, TurnSteerInput, TurnSteerParams, TurnSteerResult,
+    UI_PROTOCOL_CAPABILITIES_SCHEMA_VERSION, UI_PROTOCOL_V2, UI_PROTOCOL_V2_SCHEMA_VERSION,
+    UiProtocolVersion, UsageSummaryParams, UserQuestionRespondParams, UserRole,
+    WorkspaceCreateParams, WorkspaceListParams, events, features, methods,
 };
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -207,6 +207,13 @@ pub async fn dispatch(
                 .iter()
                 .map(|s| (*s).to_string())
                 .collect();
+            if state.backend.supports_steering() {
+                supported_methods.push(methods::TURN_STEER.to_owned());
+                supported_notifications.push(events::TURN_STEER_APPLIED.to_owned());
+                supported_notifications.push(events::TURN_STEER_DROPPED.to_owned());
+                supported_features.push(features::TURN_STEER_ACTIVE_ONLY_V1.to_owned());
+                supported_features.push(features::EVENT_TURN_STEER_DROPPED_V1.to_owned());
+            }
             if state.config.solo_mode {
                 supported_methods.push(methods::SERVER_SHUTDOWN.to_string());
             } else {
@@ -499,7 +506,12 @@ pub async fn dispatch(
                 .map_err(map_store_err)?;
             Ok(serde_json::to_value(summary).unwrap_or(json!({})))
         }
-        methods::TURN_START => handle_turn_start(state, identity, parse_params(params)?).await,
+        methods::TURN_START => Ok(json!(
+            handle_turn_start(state, identity, parse_params(params)?).await?
+        )),
+        methods::TURN_STEER if state.backend.supports_steering() => Ok(json!(
+            handle_turn_steer(state, identity, parse_params(params)?).await?
+        )),
         methods::TURN_INTERRUPT => {
             let p: TurnInterruptParams = parse_params(params)?;
             let _ = load_session_for_write(state, identity, &p.session_id)?;
@@ -700,14 +712,11 @@ pub async fn dispatch(
                 identity,
                 params.get("profile_id").and_then(Value::as_str),
             )?;
-            let routes: Vec<_> = state
+            let (profile, routes) = state
                 .store
-                .list_llm_routes(profile_id)
-                .map_err(map_store_err)?
-                .into_iter()
-                .map(|r| r.config)
-                .collect();
-            let profile = state.store.get_profile(profile_id).map_err(map_store_err)?;
+                .profile_llm_settings(profile_id)
+                .map_err(map_store_err)?;
+            let routes: Vec<_> = routes.into_iter().map(|r| r.config).collect();
             Ok(json!({
                 "routes": routes,
                 "default_model": profile.as_ref().and_then(|p| p.default_model.clone()),
@@ -833,14 +842,13 @@ pub async fn dispatch(
             };
             let profile = state
                 .store
-                .set_profile_default_model(profile_id, model_trimmed, p.effort.as_deref())
+                .select_profile_model(
+                    profile_id,
+                    model_trimmed,
+                    p.effort.as_deref(),
+                    target_route_id.as_deref(),
+                )
                 .map_err(map_store_err)?;
-            if let Some(route_id) = target_route_id.as_deref() {
-                state
-                    .store
-                    .select_llm_route(route_id, profile_id)
-                    .map_err(map_store_err)?;
-            }
             Ok(json!({ "profile": profile }))
         }
         methods::PROFILE_LLM_FETCH_MODELS | methods::PROFILE_LLM_TEST => {
@@ -1363,11 +1371,74 @@ impl Drop for TurnSlotClear {
     }
 }
 
+async fn handle_turn_steer(
+    state: &Arc<AppState>,
+    identity: &AuthIdentity,
+    p: TurnSteerParams,
+) -> Result<TurnSteerResult, RpcError> {
+    load_session_for_write(state, identity, &p.session_id)?;
+    if p.require_active && p.expected_turn_id.is_none() {
+        return Err(RpcError::invalid_params(
+            "require_active needs expected_turn_id",
+        ));
+    }
+    let input = p
+        .input
+        .into_iter()
+        .map(|TurnSteerInput::Text { text }| text)
+        .collect::<Vec<_>>()
+        .join("\n");
+    if input.trim().is_empty() {
+        return Err(RpcError::invalid_params(
+            "turn/steer requires nonempty text",
+        ));
+    }
+    if let Some(turn_id) = state
+        .hub
+        .steer_turn(
+            &p.session_id,
+            &identity.user.id,
+            p.expected_turn_id.as_deref(),
+            &input,
+        )
+        .await?
+    {
+        return Ok(TurnSteerResult {
+            turn_id,
+            steered: true,
+        });
+    }
+    if p.require_active {
+        return Err(RpcError::invalid_request(
+            "the expected turn is no longer active",
+        ));
+    }
+    let started = handle_turn_start(
+        state,
+        identity,
+        TurnStartParams {
+            session_id: p.session_id,
+            input,
+            media: Vec::new(),
+            permission_profile: None,
+            model: None,
+            effort: None,
+            grounding_mode: None,
+            source_ids: None,
+        },
+    )
+    .await?;
+    Ok(TurnSteerResult {
+        turn_id: started.turn_id,
+        steered: false,
+    })
+}
+
 async fn handle_turn_start(
     state: &Arc<AppState>,
     identity: &AuthIdentity,
     p: TurnStartParams,
-) -> Result<Value, RpcError> {
+) -> Result<TurnStartResult, RpcError> {
     let sess = load_session_for_write(state, identity, &p.session_id)?;
     let perm = p.permission_profile.unwrap_or(sess.permission_profile);
     if perm == PermissionProfile::Full && !state.config.solo_mode && !identity.is_admin() {
@@ -1399,8 +1470,12 @@ async fn handle_turn_start(
             }
         }
     }
-    let notebook =
-        crate::notebook::build_turn_context(state, &sess, p.grounding_mode, &p.source_ids)?;
+    let notebook = crate::notebook::build_turn_context(
+        state,
+        &sess,
+        p.grounding_mode,
+        p.source_ids.as_deref(),
+    )?;
 
     // Reserve the active turn slot BEFORE mutating session config/history or starting the
     // backend so concurrent turn conflicts fail cleanly with zero SQLite pollution or
@@ -1426,12 +1501,16 @@ async fn handle_turn_start(
             .store
             .update_session_permission(&sess.session_id, perm);
     }
+    let session_effort = p
+        .effort
+        .as_deref()
+        .or(sess.effort.as_deref())
+        .filter(|&level| level != "default");
     if p.model.is_some() || p.effort.is_some() {
-        let _ = state.store.update_session_model(
-            &sess.session_id,
-            p.model.as_deref(),
-            p.effort.as_deref(),
-        );
+        state
+            .store
+            .update_session_model(&sess.session_id, p.model.as_deref(), session_effort)
+            .map_err(map_store_err)?;
     }
 
     let history = match state.store.list_messages_after(&sess.session_id, 0) {
@@ -1496,11 +1575,10 @@ async fn handle_turn_start(
         Ok(true) => {
             state.hub.finish_turn(&sess.session_id, &turn_id).await;
             slot_guard.disarm();
-            return Ok(serde_json::to_value(TurnStartResult {
+            return Ok(TurnStartResult {
                 turn_id,
                 session_id: sess.session_id,
-            })
-            .unwrap_or(json!({})));
+            });
         }
         Ok(false) => {}
         Err(err) => {
@@ -1510,8 +1588,8 @@ async fn handle_turn_start(
         }
     }
 
-    let profile = match state.store.get_profile(&sess.profile_id) {
-        Ok(pr) => pr,
+    let (profile, routes) = match state.store.profile_llm_settings(&sess.profile_id) {
+        Ok(settings) => settings,
         Err(err) => {
             state.hub.finish_turn(&sess.session_id, &turn_id).await;
             slot_guard.disarm();
@@ -1522,21 +1600,13 @@ async fn handle_turn_start(
         .model
         .or(sess.model.clone())
         .or_else(|| profile.as_ref().and_then(|pr| pr.default_model.clone()));
-    let effort = p
-        .effort
-        .or(sess.effort.clone())
+    let effort = session_effort
+        .map(str::to_owned)
         .or_else(|| profile.as_ref().and_then(|pr| pr.default_effort.clone()));
 
-    let mut routes = state
-        .store
-        .list_llm_routes(&sess.profile_id)
-        .unwrap_or_default();
-    let llm_route = if routes.is_empty() {
-        None
-    } else {
-        Some(routes.remove(0))
-    };
-    let fallback_routes = routes;
+    let mut routes = routes.into_iter();
+    let llm_route = routes.next();
+    let fallback_routes = routes.collect();
     let allow_private = allow_private_urls(state.config.solo_mode);
     let mcp_connectors: Vec<_> = state
         .store
@@ -1608,6 +1678,24 @@ async fn handle_turn_start(
         let mut streamed_reasoning = String::new();
         let mut turn_deliverables: Vec<octos_ui_protocol::MediaAttachment> = Vec::new();
         let mut completed = false;
+        let close_input = || {
+            if let Some(input) = slot_handle.input.get() {
+                let inputs = input.close();
+                if !inputs.is_empty() {
+                    let reason = if slot_handle.is_cancelled() {
+                        "interrupted"
+                    } else {
+                        "turn_ended"
+                    };
+                    st.hub.emit_session_event(
+                        &sid,
+                        Some(&tid),
+                        events::TURN_STEER_DROPPED,
+                        json!({ "inputs": inputs, "reason": reason }),
+                    );
+                }
+            }
+        };
         let mut forwarded_cancel = slot_handle.is_cancelled();
         if forwarded_cancel {
             backend_handle.cancel();
@@ -1629,6 +1717,43 @@ async fn handle_turn_start(
                 TurnEvent::Started => {
                     st.hub
                         .emit_session_event(&sid, Some(&tid), events::TURN_STARTED, json!({}));
+                }
+                TurnEvent::SteerApplied { text } => {
+                    // Finish any text already shown before the new user message.
+                    // Tool records and usage belong to the turn's terminal reply.
+                    let partial = std::mem::take(&mut streamed_text);
+                    for (role, content) in [("assistant", &partial), ("user", &text)] {
+                        if !content.trim().is_empty()
+                            && let Err(err) = st.store.append_message(
+                                &sid,
+                                Some(&tid),
+                                role,
+                                content,
+                                None,
+                                &[],
+                                &[],
+                                None,
+                            )
+                        {
+                            st.hub.emit_session_event(
+                                &sid, Some(&tid), events::WARNING,
+                                json!({ "message": format!("Could not save {role} message: {err}") }),
+                            );
+                        }
+                    }
+                    st.hub.emit_session_event(
+                        &sid,
+                        Some(&tid),
+                        events::TURN_STEER_APPLIED,
+                        json!({ "text": text }),
+                    );
+                }
+                TurnEvent::DraftReset {
+                    text_bytes,
+                    reasoning_bytes,
+                } => {
+                    streamed_text.truncate(streamed_text.len() - text_bytes);
+                    streamed_reasoning.truncate(streamed_reasoning.len() - reasoning_bytes);
                 }
                 TurnEvent::MessageDelta { delta } => {
                     streamed_text.push_str(&delta);
@@ -1798,8 +1923,6 @@ async fn handle_turn_start(
                             "size_bytes": size_bytes,
                         }),
                     );
-                    auto_import_deliverable_to_notebook(&st, &sess_for_pump, &deliverable_ref)
-                        .await;
                 }
                 TurnEvent::PlanUpdated { steps } => {
                     st.hub.emit_session_event(
@@ -1851,6 +1974,7 @@ async fn handle_turn_start(
                     usage,
                 } => {
                     completed = true;
+                    close_input();
                     let final_text = if content.is_empty() {
                         streamed_text.clone()
                     } else {
@@ -1863,12 +1987,24 @@ async fn handle_turn_start(
                             Some(streamed_reasoning.clone())
                         }
                     });
-                    for (rel, abs) in collect_turn_deliverables(
-                        Path::new(&sess_for_pump.workspace_root),
-                        &final_text,
-                        &tool_calls,
-                        turn_started_at,
-                    ) {
+                    // The preview is available at delivery. Index the finished
+                    // version once, after any remaining tool edits in this turn.
+                    let root = Path::new(&sess_for_pump.workspace_root);
+                    for item in &mut turn_deliverables {
+                        if let Some((_, path)) =
+                            crate::notebook_ingest::workspace_relative_deliverable(
+                                root,
+                                &item.handle,
+                            )
+                        {
+                            item.size_bytes = std::fs::metadata(path).ok().map(|meta| meta.len());
+                            auto_import_deliverable_to_notebook(&st, &sess_for_pump, &item.handle)
+                                .await;
+                        }
+                    }
+                    for (rel, abs) in
+                        collect_turn_deliverables(root, &final_text, &tool_calls, turn_started_at)
+                    {
                         if turn_deliverables.iter().any(|item| item.handle == rel) {
                             continue;
                         }
@@ -1989,6 +2125,7 @@ async fn handle_turn_start(
                     usage,
                 } => {
                     completed = true;
+                    close_input();
                     let has_partial = !tool_calls.is_empty()
                         || !streamed_text.trim().is_empty()
                         || !streamed_reasoning.trim().is_empty();
@@ -2023,6 +2160,7 @@ async fn handle_turn_start(
         }
 
         if !completed {
+            close_input();
             st.hub.emit_session_event(
                 &sid,
                 Some(&tid),
@@ -2034,11 +2172,10 @@ async fn handle_turn_start(
         slot_guard.disarm();
     });
 
-    Ok(serde_json::to_value(TurnStartResult {
+    Ok(TurnStartResult {
         session_id: sess.session_id,
         turn_id,
     })
-    .unwrap_or(json!({})))
 }
 
 /// Discover user-facing deliverable files (`.html`, `.md`, `.pdf`, `.svg`, images,

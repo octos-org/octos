@@ -56,7 +56,9 @@ pub async fn dispatch(
                         mime_type: ingested.mime_type,
                         file_handle: p.file_handle,
                         workspace_path: p.workspace_path,
-                        source_url: p.url,
+                        source_url: matches!(p.kind, NotebookSourceKind::Url)
+                            .then_some(p.url)
+                            .flatten(),
                         sensitivity_label: p.sensitivity_label,
                         page_count: ingested.page_count,
                         word_count: ingested.word_count,
@@ -123,10 +125,10 @@ pub async fn dispatch(
         methods::NOTEBOOK_SOURCE_SEARCH => {
             let p: NotebookSourceSearchParams = parse_params(params)?;
             let _ = load_session_for_read(state, identity, &p.session_id)?;
-            let allowed_ids = if !p.source_ids.is_empty() {
+            let allowed_ids = if let Some(ids) = &p.source_ids {
                 state
                     .store
-                    .validate_session_source_ids(&p.session_id, &p.source_ids)
+                    .validate_session_source_ids(&p.session_id, ids)
                     .map_err(|e| RpcError::permission_denied(e.to_string()))?
             } else {
                 state

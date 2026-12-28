@@ -389,19 +389,12 @@ async fn run_registered_goal_turn(
         )
         .map_err(store_err)?;
 
-    let profile = state
+    let (profile, routes) = state
         .store
-        .get_profile(&sess.profile_id)
+        .profile_llm_settings(&sess.profile_id)
         .map_err(store_err)?;
-    let mut routes = state
-        .store
-        .list_llm_routes(&sess.profile_id)
-        .unwrap_or_default();
-    let llm_route = if routes.is_empty() {
-        None
-    } else {
-        Some(routes.remove(0))
-    };
+    let mut routes = routes.into_iter();
+    let llm_route = routes.next();
     // Re-check the owner's LIVE role on every scheduled goal turn so a demoted admin
     // cannot retain Stdio MCP connectors (Full permission is already blocked & marked
     // Failed before append_message in `check_goal_owner_access`).
@@ -442,7 +435,7 @@ async fn run_registered_goal_turn(
             .clone()
             .or_else(|| profile.as_ref().and_then(|p| p.default_effort.clone())),
         llm_route,
-        fallback_routes: routes,
+        fallback_routes: routes.collect(),
         mcp_connectors,
         notebook: None,
     };
@@ -496,6 +489,13 @@ async fn run_registered_goal_turn(
                 Some(turn_id),
                 events::TURN_STARTED,
                 json!({ "turn_id": turn_id, "goal_id": goal.id }),
+            ),
+            TurnEvent::DraftReset { text_bytes, .. } => acc.truncate(acc.len() - text_bytes),
+            TurnEvent::Warning { message } => state.hub.emit_session_event(
+                &sess.session_id,
+                Some(turn_id),
+                events::WARNING,
+                json!({ "message": message }),
             ),
             TurnEvent::MessageDelta { delta } => {
                 acc.push_str(&delta);

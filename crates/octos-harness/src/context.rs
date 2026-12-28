@@ -2,7 +2,8 @@ use octos_llm::{Block, Message, Role};
 
 /// Cumulative decoded image-byte cap retained in model context (12 MiB raw ≈ 16 MiB base64).
 pub const MAX_RETAINED_IMAGE_BYTES: usize = 12 * 1024 * 1024;
-pub(crate) const EARLIER_CONTEXT_PREFIX: &str = "Earlier context, most recent first:\n";
+// Providers can concatenate text blocks without inserting a separator.
+pub(crate) const EARLIER_CONTEXT_PREFIX: &str = "\n\nEarlier context, most recent first:\n";
 const TRUNCATE_MARKER: &str = "\n[… output shortened …]\n";
 
 pub(crate) fn image(message: &Message) -> bool {
@@ -167,13 +168,14 @@ pub(crate) fn compact(
     let mut task = messages[*task_index].clone();
     // Strip only trailing internally-appended compaction summary blocks (preserving
     // multimodal blocks and even a user prompt that happens to start with the prefix).
+    let mut previous_summary = None;
     while task.blocks.len() > 1
         && matches!(
             task.blocks.last(),
             Some(Block::Text { text }) if text.starts_with(EARLIER_CONTEXT_PREFIX)
         )
     {
-        task.blocks.pop();
+        previous_summary = task.blocks.pop();
     }
     let reserved = 12 + cost(&task.blocks) + (keep / 8).min(1500);
     let mut tail = messages.len();
@@ -221,6 +223,9 @@ pub(crate) fn compact(
     let mut summary = String::new();
     let summary_limit = (keep / 3).clamp(128, 3600);
     for previous in messages[..summarize_end].iter().rev() {
+        if summary.len() >= summary_limit {
+            break;
+        }
         if std::ptr::eq(previous, &messages[*task_index]) {
             continue;
         }
@@ -242,10 +247,20 @@ pub(crate) fn compact(
             })
             .collect::<Vec<_>>()
             .join(" ");
-        if !line.is_empty() && summary.len() < summary_limit {
-            summary.push_str(shorten(&line, summary_limit - summary.len()));
+        if !line.is_empty() {
+            summary.push_str(shorten(&line, summary_limit - summary.len() - 1));
             summary.push('\n');
         }
+    }
+    // Keep the earlier excerpt in any space left after the newly removed
+    // messages. Repeated cuts still produce a single bounded summary.
+    if let Some(Block::Text { text }) = previous_summary
+        && summary.len() < summary_limit
+    {
+        summary.push_str(shorten(
+            &text[EARLIER_CONTEXT_PREFIX.len()..],
+            summary_limit - summary.len(),
+        ));
     }
     let mut kept = Vec::new();
     let new_task_index = if preserve_prev_assistant && !summary.is_empty() {
@@ -405,7 +420,7 @@ mod tests {
                 Block::ToolCall(octos_llm::ToolCall {
                     id: id.into(),
                     name: "read_file".into(),
-                    arguments: serde_json::json!({"path":"a"}),
+                    arguments: serde_json::json!({"path":format!("notes-{id}")}),
                     signature: None,
                     invalid_arguments: false,
                 }),
@@ -445,6 +460,38 @@ mod tests {
             matches!(&messages[messages.len()-2].blocks[0], Block::ToolCall(call) if call.id == "2")
         );
         assert!(is_results(&messages[messages.len() - 1]));
+
+        // Two cuts in the same task must leave a single, separated excerpt and
+        // the most recent live tool pair in the next full OASP request.
+        let mut history = vec![
+            Message::text(Role::User, "原始问题"),
+            call("1"),
+            result("1"),
+        ];
+        let mut task = 0;
+        for id in ["2", "3"] {
+            history.extend([call(id), result(id)]);
+            assert!(compact(&mut history, &mut task, 4000, 2400));
+        }
+        let request = octos_llm::Request {
+            system: String::new(),
+            messages: history,
+            options: Default::default(),
+            tools: vec![],
+            context_id: None,
+        };
+        let params = octos_llm::oasp::build_submit_params("DeepSeek-V4.1-Flash", &request);
+        let delta = params["delta"].as_array().unwrap();
+        let prompt = delta[0]["content"].as_str().unwrap();
+        assert!(prompt.starts_with("原始问题\n\n"));
+        assert_eq!(prompt.matches(EARLIER_CONTEXT_PREFIX).count(), 1);
+        assert!(prompt.find("notes-2").unwrap() < prompt.find("notes-1").unwrap());
+        assert!(!prompt.contains("notes-3"));
+        assert_eq!(delta.len(), 4);
+        assert_eq!(delta[2]["type"], "function_call");
+        assert_eq!(delta[2]["call_id"], "3");
+        assert_eq!(delta[3]["type"], "function_call_output");
+        assert_eq!(delta[3]["call_id"], "3");
     }
 
     #[test]

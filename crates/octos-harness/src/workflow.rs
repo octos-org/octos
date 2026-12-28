@@ -10,7 +10,7 @@ use std::{
     path::{Component, Path, PathBuf},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -85,12 +85,35 @@ struct DriverJob {
 
 pub(crate) struct WorkflowRunner<'a> {
     pub(crate) spec: ToolSpec,
+    pub(crate) reply_only: AtomicBool,
     pub(crate) agent: &'a Agent,
     pub(crate) workspace: &'a Path,
     pub(crate) read_roots: Vec<PathBuf>,
     pub(crate) instructions: &'a str,
     pub(crate) host: &'a dyn Hook,
     pub(crate) budget: &'a Budget,
+}
+
+impl octos_kernel::Hook for WorkflowRunner<'_> {
+    fn reply_instructions(&self) -> Option<&str> {
+        self.reply_only.load(Ordering::Relaxed).then_some(
+            "The workflow you chose to complete this request has returned its final result. \
+             Write your final response to the user now in their language. Use the result above \
+             as data. Include the main findings, any saved deliverable paths and relevant limitations. \
+             This is a text response only. Do not call or describe calls to tools."
+        )
+    }
+
+    fn on_input(&self, _text: &str) {
+        self.reply_only.store(false, Ordering::Relaxed);
+    }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq)]
+#[serde(rename_all = "snake_case")]
+enum Next {
+    Reply,
+    Continue,
 }
 
 pub(crate) fn role_env(identity: &str) -> BTreeMap<String, String> {
@@ -225,6 +248,12 @@ impl WorkflowRunner<'_> {
             .cloned()
             .ok_or_else(|| eyre!("workflow_run requires object `input`"))?;
 
+        // The parent plans this before the driver sees any external material.
+        // Calls from older clients without a plan keep their original tools.
+        let next = args
+            .get("next")
+            .map(|v| serde_json::from_value::<Next>(v.clone()))
+            .transpose()?;
         let drivers = self.agent.mcp.workflow_drivers();
         if drivers.is_empty() {
             bail!("no connected MCP server exposes `workflow_driver`");
@@ -620,9 +649,12 @@ impl WorkflowRunner<'_> {
             "last_state": last_next["summary"],
             "worker_turns": worker_log
         });
-        Ok(tools::Output::text(
-            serde_json::to_string_pretty(&summary).unwrap_or_else(|_| summary.to_string()),
-        ))
+        let output = tools::Output::text(serde_json::to_string(&summary)?);
+        self.reply_only.store(
+            finalized.is_some() && next == Some(Next::Reply),
+            Ordering::Relaxed,
+        );
+        Ok(output)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -815,15 +847,20 @@ impl WorkflowRunner<'_> {
                         });
                     }
                 }
-                json!({
+                let mut entry = json!({
                     "item": job.item,
                     "phase": job.phase,
                     "role": job.role,
                     "ok": true,
                     "model_calls": spent,
-                    "output_path": job.output_path,
-                    "summary": crate::context::shorten(&text, 600)
-                })
+                    "output_path": job.output_path
+                });
+                // Packed jobs have already handed their text to the driver.
+                // Keep their paths, without mixing draft excerpts into the result.
+                if job.output_path.is_none() {
+                    entry["summary"] = json!(crate::context::shorten(&text, 600));
+                }
+                entry
             }
             Err((code, msg)) => json!({
                 "item": job.item,
@@ -939,6 +976,15 @@ mod tests {
     use super::*;
 
     #[test]
+    fn workflow_next_choices_match_the_advertised_tool() {
+        let schema = tools::workflow_run_spec(&[]).parameters;
+        let choices: Vec<Next> =
+            serde_json::from_value(schema["properties"]["next"]["enum"].clone()).unwrap();
+        assert_eq!(choices, [Next::Reply, Next::Continue]);
+        assert!(serde_json::from_value::<Next>(json!("stop")).is_err());
+    }
+
+    #[test]
     fn completion_and_driver_blocking_are_distinct_from_exhaustion() {
         let next = json!({"jobs":[]});
         assert_eq!(workflow_status(&next, false, false), "driver_blocked");
@@ -982,8 +1028,12 @@ mod tests {
                 .contains("demo_flow")
         );
         assert_eq!(spec.name, "workflow_run");
-        assert_eq!(spec.parameters["required"], json!(["workflow", "input"]));
+        assert_eq!(
+            spec.parameters["required"],
+            json!(["workflow", "input", "next"])
+        );
         assert!(spec.parameters["properties"]["driver"].is_object());
+        assert!(spec.parameters["properties"].get("intermediate").is_none());
         assert!(spec.parameters["properties"]["max_rounds"].is_object());
         assert!(spec.parameters["properties"]["concurrency"].is_object());
     }

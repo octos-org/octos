@@ -81,6 +81,13 @@ impl MediaProxyError {
         }
     }
 
+    pub fn forbidden(msg: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::FORBIDDEN,
+            message: msg.into(),
+        }
+    }
+
     pub fn payload_too_large(msg: impl Into<String>) -> Self {
         Self {
             status: StatusCode::PAYLOAD_TOO_LARGE,
@@ -380,7 +387,16 @@ pub async fn list_voices() -> Result<Json<Value>, MediaProxyError> {
 }
 
 /// `POST /api/audio/voices/register` — register a cloned voice reference sample (WAV/MP3/M4A/WebM).
-pub async fn register_voice(mut multipart: Multipart) -> Result<Json<Value>, MediaProxyError> {
+pub async fn register_voice(
+    State(state): State<Arc<AppState>>,
+    axum::Extension(identity): axum::Extension<AuthIdentity>,
+    mut multipart: Multipart,
+) -> Result<Json<Value>, MediaProxyError> {
+    if !state.config.solo_mode && !identity.is_admin() {
+        return Err(MediaProxyError::forbidden(
+            "only administrators can register shared voices",
+        ));
+    }
     let Some(base) = MediaEndpoints::from_env().tts_url else {
         return Err(MediaProxyError::unavailable(
             "TTS service is not configured (set OCTOS_TTS_URL)",
@@ -480,7 +496,16 @@ pub async fn register_voice(mut multipart: Multipart) -> Result<Json<Value>, Med
 }
 
 /// `DELETE /api/audio/voices/{id}` — remove a user-registered cloned voice.
-pub async fn delete_voice(AxumPath(id): AxumPath<String>) -> Result<Json<Value>, MediaProxyError> {
+pub async fn delete_voice(
+    State(state): State<Arc<AppState>>,
+    axum::Extension(identity): axum::Extension<AuthIdentity>,
+    AxumPath(id): AxumPath<String>,
+) -> Result<Json<Value>, MediaProxyError> {
+    if !state.config.solo_mode && !identity.is_admin() {
+        return Err(MediaProxyError::forbidden(
+            "only administrators can delete shared voices",
+        ));
+    }
     let voice_id = validate_voice_id(&id)?;
     let Some(base) = MediaEndpoints::from_env().tts_url else {
         return Err(MediaProxyError::unavailable(

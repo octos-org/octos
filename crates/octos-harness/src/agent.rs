@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, HashMap, VecDeque},
+    collections::{BTreeMap, VecDeque},
     path::{Path, PathBuf},
     sync::{Arc, Mutex, atomic::Ordering},
     time::Duration,
@@ -16,11 +16,14 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{McpManager, context, exec::Commands, summary, tools, workflow, workspace::Workspace};
 
-const DEFAULT_PROMPT: &str = "You are a coding agent working in the workspace specified in <environment>. \
-Inspect the relevant files and task requirements thoroughly before making changes; batch independent read-only calls in parallel and combine related shell checks when practical. \
+const DEFAULT_PROMPT: &str = "You are an agent working in the workspace specified in <environment>. \
+When the user selects a skill, read its instructions first and use its workflow for the requested work. \
+When the user revises the task, follow the latest instruction where it conflicts with earlier requests. Preserve completed deliverables. Continue only for outstanding user requirements. \
+When starting a workflow, decide whether success will satisfy the request. Plan follow-up actions only for additional user requirements. Reuse completed deliverables directly and report any limitations. \
+For coding tasks, inspect the relevant files and requirements before making changes. Batch independent read-only calls in parallel and combine related shell checks when practical. \
 Prefer targeted edits (including `edit_file` with `edits` for multiple changes to one file) over rewriting whole files. \
-When commands or tests fail, diagnose the root cause from the full error output and keep iterating until fixed. \
-Before giving your final answer, verify every explicit requirement in the prompt (exact file paths, interfaces, schemas, edge cases, builds, and tests) and report concisely what you verified.";
+When a required build or test fails, diagnose the root cause from its error output and fix it. \
+For code changes, verify the requested paths, interfaces, schemas, edge cases, builds, and tests. Report concisely what you verified.";
 
 /// Assemble the deterministic, prefix-cache-stable system prompt sent to the model.
 ///
@@ -108,11 +111,12 @@ pub enum Compaction {
 
 impl Default for AgentConfig {
     fn default() -> Self {
+        let limits = octos_llm::ModelLimits::default();
         Self {
             system_prompt: DEFAULT_PROMPT.into(),
-            context_window: 65_536,
+            context_window: limits.context_window,
             model: Options {
-                max_output_tokens: 16_384,
+                max_output_tokens: limits.max_output_tokens,
                 ..Options::default()
             },
             max_model_calls: 512,
@@ -154,6 +158,10 @@ pub trait QuestionSink: Send + Sync {
 
 pub trait Hook: Send + Sync {
     fn event(&self, _event: TurnEvent) {}
+    fn pending_input(&self) -> Option<&crate::PendingInput> {
+        None
+    }
+    fn on_input(&self, _text: &str) {}
     fn approvals(&self) -> Option<&dyn ApprovalSink> {
         None
     }
@@ -340,6 +348,14 @@ impl Session {
         self
     }
 
+    /// Replace model-visible messages and retire any provider context built
+    /// from the old messages. Workspace and running commands stay attached.
+    pub fn replace_history(&mut self, history: Vec<Message>) {
+        self.context = None;
+        self.pending_snapshot = None;
+        self.history = history;
+    }
+
     pub fn with_instructions(mut self, instructions: impl Into<String>) -> Self {
         self.instructions = instructions.into();
         self
@@ -519,6 +535,7 @@ impl Agent {
             .filter(|&allowed| allowed)
             .map(|_| workflow::WorkflowRunner {
                 spec: tools::workflow_run_spec(&driver_infos),
+                reply_only: Default::default(),
                 agent: self,
                 workspace: workspace.root(),
                 read_roots: workspace.read_root_paths(),
@@ -638,12 +655,16 @@ impl Agent {
                 ..State::default()
             }),
         };
+        let mut hooks: Vec<&dyn octos_kernel::Hook> = vec![&policy];
+        if let Some(runner) = &workflow_runner {
+            hooks.push(runner);
+        }
         let kernel = octos_kernel::Agent {
             provider: &*self.provider,
             system,
             options: active_model,
             tools,
-            hooks: vec![&policy],
+            hooks,
             context: context.as_ref().map(|context| context.id.clone()),
         };
         kernel.run_blocks(history, blocks, cancel, budget).await
@@ -819,10 +840,11 @@ impl<'a> BudgetShare<'a> {
         parent
             .calls
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |avail| {
-                if avail == 0 {
+                // The parent must be able to read the returned work and answer the user.
+                if avail <= 1 {
                     return None;
                 }
-                let take = avail.min(cap);
+                let take = (avail - 1).min(cap);
                 reserved = take;
                 Some(avail - take)
             })
@@ -981,6 +1003,11 @@ struct State {
     recovered_images: bool,
     context_retries: u8,
     recovered_tokens: bool,
+    /// Only the uninterrupted reasoning suffix of the current request.
+    reasoning: Vec<u8>,
+    /// A successful tool call must not switch a stalled model straight back
+    /// into the same reasoning mode. A new instruction restores the baseline.
+    recovery_mode: RecoveryMode,
     empty_retries: u8,
     nudged_plan_only: bool,
     /// One-shot temperature bump on the next model call after skipping a repeated
@@ -990,30 +1017,112 @@ struct State {
     stop: bool,
 }
 
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
+enum RecoveryMode {
+    #[default]
+    Requested,
+    Direct,
+    Final,
+}
+
+impl State {
+    fn new_instruction(&mut self) {
+        self.repeats = RepeatTracker::default();
+        self.loop_nudge_temp = false;
+        self.empty_retries = 0;
+        self.recovery_mode = RecoveryMode::Requested;
+        self.restore_model();
+    }
+
+    fn restore_model(&mut self) {
+        self.model.clone_from(&self.base_model);
+        if self.recovery_mode != RecoveryMode::Requested {
+            self.model.effort = Some(Effort::Off);
+        }
+        self.recovered_tokens = false;
+    }
+
+    fn stalled_reasoning(&mut self, host: &dyn Hook) -> Recover {
+        match self.recovery_mode {
+            RecoveryMode::Requested if self.model.effort != Some(Effort::Off) => self.retry_as(
+                host,
+                RecoveryMode::Direct,
+                "Model reasoning stalled. Continuing this turn with reasoning disabled.",
+            ),
+            RecoveryMode::Requested | RecoveryMode::Direct => self.retry_as(
+                host,
+                RecoveryMode::Final,
+                "The model is still reasoning. Requesting a final answer using the results so far.",
+            ),
+            RecoveryMode::Final => Recover::Fail((
+                "reasoning_loop",
+                "The model could not finish a final answer after reasoning was disabled.".into(),
+            )),
+        }
+    }
+
+    fn retry_as(&mut self, host: &dyn Hook, mode: RecoveryMode, message: &str) -> Recover {
+        self.recovery_mode = mode;
+        self.restore_model();
+        host.event(TurnEvent::Warning {
+            message: message.into(),
+        });
+        Recover::Retry
+    }
+}
+
+const REPEAT_WINDOW: usize = 12;
+const REPEAT_THRESHOLD: u8 = 3;
+
+struct RecentCall {
+    key: (String, Value),
+    outcome: (bool, String),
+    executions: u8,
+    skips: u8,
+}
+
 #[derive(Default)]
 struct RepeatTracker {
-    /// Recent executed tool calls with their observed outcome digest (never unexecuted calls).
-    recent: VecDeque<((String, Value), (bool, String))>,
-    /// Separate bounded window of recently seen successful mutating `exec_command`
+    /// Each execution carries forward its count while the previous occurrence
+    /// is still in the window. A six-step cycle only fits twice in 12 entries.
+    recent: VecDeque<RecentCall>,
+    /// Separate bounded window of recently seen successful `exec_command`
     /// `(key, outcome)` pairs so alternating two fixed successful commands (A, B, A, B...)
     /// cannot endlessly reset novelty. Cleared only on explicit file writes.
     seen_execs: VecDeque<((String, Value), (bool, String))>,
-    /// Per-call skip counts while stuck on the same no-progress key; cleared on progress or eviction.
-    skips: HashMap<(String, Value), u8>,
 }
 
 impl RepeatTracker {
-    fn clear_progress(&mut self) {
-        self.recent.clear();
-        self.skips.clear();
+    // Separate from permission checks. Shell commands participate in loop
+    // detection regardless of the access they require to run.
+    fn tracks_query_progress(call: &ToolCall) -> bool {
+        matches!(call.name.as_str(), "read_file" | "search")
+            || (call.name == "exec_command" && call.arguments.get("job_id").is_none())
     }
 
-    fn clear_all(&mut self) {
-        self.clear_progress();
-        self.seen_execs.clear();
+    /// Use the same command and directory for both supported spellings.
+    /// The original call still goes to authorization and execution unchanged.
+    fn arguments(call: &ToolCall) -> Value {
+        let mut args = canonical(&call.arguments);
+        if call.name == "exec_command"
+            && let Some(fields) = args.as_object_mut()
+            && !fields.contains_key("job_id")
+        {
+            for (name, alias) in [("cmd", "command"), ("cwd", "workdir")] {
+                if let Some(value) = fields.remove(alias)
+                    && !fields.get(name).is_some_and(Value::is_string)
+                {
+                    fields.insert(name.into(), value);
+                }
+            }
+            if fields.get("cwd").and_then(Value::as_str) == Some(".") {
+                fields.remove("cwd");
+            }
+        }
+        args
     }
 
-    fn outcome_digest(output: &Output) -> (bool, String) {
+    fn observed_output(call: &ToolCall, output: &Output) -> (bool, String) {
         let mut text = String::new();
         for block in &output.content {
             if let octos_llm::Block::Text { text: chunk } = block {
@@ -1023,8 +1132,41 @@ impl RepeatTracker {
                 text.push_str(chunk);
             }
         }
-        context::truncate(&mut text, 512);
+        // File reads, searches and command output already have byte limits.
+        // A change in the middle is progress even if both ends are unchanged.
+        if !Self::tracks_query_progress(call) {
+            context::truncate(&mut text, 512);
+        }
         (output.is_error, text)
+    }
+
+    /// Consecutive successes with the same result can stall in two ways:
+    /// repeated extensions of old text, or an identical proposal that ignores
+    /// the feedback from a skipped call.
+    fn stalled_query(&self, call: &ToolCall) -> bool {
+        if !Self::tracks_query_progress(call) || call.invalid_arguments {
+            return false;
+        }
+        let Some(last) = self.recent.back() else {
+            return false;
+        };
+        let count = usize::from(REPEAT_THRESHOLD);
+        if self.recent.len() < count || last.outcome.0 || last.outcome.1.is_empty() {
+            return false;
+        }
+        let args = Self::arguments(call);
+        let mut next = &args;
+        for prev in self.recent.iter().rev().take(count) {
+            let ignored_feedback = last.skips > 0 && prev.key.1 == *next;
+            if prev.key.0 != call.name
+                || prev.outcome != last.outcome
+                || !(ignored_feedback || appends_old_text(&call.name, &prev.key.1, next))
+            {
+                return false;
+            }
+            next = &prev.key.1;
+        }
+        true
     }
 
     fn is_query_tool(name: &str) -> bool {
@@ -1045,41 +1187,14 @@ impl RepeatTracker {
                 "turn stopped after repeated identical calls",
             ));
         }
-        if call.name == "exec_command" && tools::read_only(call) {
+        if tools::is_job_poll(call) {
             return None;
         }
-        let key = (call.name.clone(), canonical(&call.arguments));
-        // Count how many consecutive times the latest executed result for `key` repeated
-        // without changing its observed output/exit status.
-        let latest_outcome = self
-            .recent
-            .iter()
-            .rev()
-            .find(|(past_key, _)| past_key == &key)
-            .map(|(_, sig)| sig);
-        let no_progress = match latest_outcome {
-            Some(target_sig) => self
-                .recent
-                .iter()
-                .rev()
-                .filter(|(past_key, _)| past_key == &key)
-                .take_while(|(_, sig)| sig == target_sig)
-                .count(),
-            None => 0,
-        };
-        // Non-mutating lookup tools (such as live `web_search` / `web_fetch` calls) can
-        // return slightly shuffled snippets on each retry; repeating the exact same
-        // `(tool, args)` 3+ times inside the recent window is still a loop.
-        let repeat_count = if Self::is_query_tool(&call.name) {
-            let same_key = self.recent.iter().filter(|(k, _)| k == &key).count();
-            no_progress.max(same_key)
-        } else {
-            no_progress
-        };
-        if repeat_count >= 3 {
-            let skip_count = self.skips.entry(key).or_insert(0);
-            *skip_count += 1;
-            if *skip_count >= 3 {
+        let key = (call.name.clone(), Self::arguments(call));
+        let previous = self.recent.iter_mut().rev().find(|prev| prev.key == key)?;
+        if previous.executions >= REPEAT_THRESHOLD {
+            previous.skips += 1;
+            if previous.skips >= 3 {
                 *stop = true;
                 Some(tools::Output::error("too many identical tool calls"))
             } else {
@@ -1094,55 +1209,123 @@ impl RepeatTracker {
     }
 
     fn record(&mut self, call: &ToolCall, output: &Output) {
-        if call.name == "exec_command" && tools::read_only(call) {
+        if tools::is_job_poll(call) {
             return;
         }
-        let key = (call.name.clone(), canonical(&call.arguments));
-        let sig = Self::outcome_digest(output);
         let wrote = matches!(
             call.name.as_str(),
             "write_file" | "edit_file" | "apply_patch"
         );
         if wrote && !output.is_error {
-            self.clear_all();
+            self.recent.clear();
+            self.seen_execs.clear();
             return;
         }
-        // A novel successful mutating `exec_command` (whose exact `(args, outcome)` was not
-        // seen in `seen_execs`) resets the no-progress window while keeping `seen_execs`
-        // intact so two alternating fixed successful commands still trigger loop detection.
+        let key = (call.name.clone(), Self::arguments(call));
+        let outcome = Self::observed_output(call, output);
+        // A successful new command can change the workspace. Keep the window
+        // when the model only appended old text and got the same result.
         let novel_exec = call.name == "exec_command"
             && !output.is_error
-            && !self.seen_execs.iter().any(|(k, s)| k == &key && s == &sig);
+            && !self
+                .seen_execs
+                .iter()
+                .any(|(k, s)| k == &key && s == &outcome);
         if novel_exec {
-            self.clear_progress();
-            self.seen_execs.push_back((key.clone(), sig.clone()));
-            if self.seen_execs.len() > 12 {
+            let repeated_extension = self.recent.back().is_some_and(|prev| {
+                prev.key.0 == call.name
+                    && prev.outcome == outcome
+                    && appends_old_text(&call.name, &prev.key.1, &key.1)
+            });
+            if !repeated_extension {
+                self.recent.clear();
+            }
+            self.seen_execs.push_back((key.clone(), outcome.clone()));
+            if self.seen_execs.len() > REPEAT_WINDOW {
                 self.seen_execs.pop_front();
             }
-        } else if !Self::is_query_tool(&call.name) {
-            let prev_sig = self
-                .recent
-                .iter()
-                .rev()
-                .find(|(k, _)| k == &key)
-                .map(|(_, s)| s);
-            if prev_sig != Some(&sig) {
-                self.skips.remove(&key);
-            }
         }
-        self.recent.push_back((key, sig));
-        if self.recent.len() > 12
-            && let Some((evicted_key, _)) = self.recent.pop_front()
-            && !self.recent.iter().any(|(k, _)| k == &evicted_key)
-        {
-            self.skips.remove(&evicted_key);
+        // Live search results can shuffle on an unchanged query. For shell commands
+        // and file mutations a changed result starts a new run.
+        let executions = self
+            .recent
+            .iter()
+            .rev()
+            .find(|prev| prev.key == key)
+            .filter(|prev| Self::is_query_tool(&call.name) || prev.outcome == outcome)
+            .map_or(1, |prev| prev.executions.saturating_add(1));
+        self.recent.push_back(RecentCall {
+            key,
+            outcome,
+            executions,
+            skips: 0,
+        });
+        if self.recent.len() > REPEAT_WINDOW {
+            self.recent.pop_front();
         }
     }
 }
 
+/// Exactly one string argument grew by repeating text it already contained.
+fn appends_old_text(tool: &str, previous: &Value, next: &Value) -> bool {
+    let (Some(previous), Some(next)) = (previous.as_object(), next.as_object()) else {
+        return false;
+    };
+    if previous.len() != next.len() {
+        return false;
+    }
+    let mut changed = false;
+    for (key, old) in previous {
+        let Some(new) = next.get(key) else {
+            return false;
+        };
+        if old == new {
+            continue;
+        }
+        let (Some(old), Some(new)) = (old.as_str(), new.as_str()) else {
+            return false;
+        };
+        if changed
+            || (tool == "exec_command" && key != "cmd")
+            || !new
+                .strip_prefix(old)
+                .is_some_and(|suffix| old.contains(suffix))
+        {
+            return false;
+        }
+        changed = true;
+    }
+    changed
+}
+
 #[async_trait]
 impl octos_kernel::Hook for Policy<'_> {
+    fn pending_input(&self) -> Option<&crate::PendingInput> {
+        self.host.pending_input()
+    }
+
+    fn on_input(&self, text: &str) {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .new_instruction();
+        self.host.on_input(text);
+    }
+
+    fn reply_instructions(&self) -> Option<&str> {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        (state.recovery_mode == RecoveryMode::Final).then_some(
+            "Give a concise final answer in the user's language using the results already obtained. \
+             Clearly identify anything unfinished or unverified. Do not claim work was completed \
+             unless the results show it. No tools are available for this response."
+        )
+    }
+
     fn event(&self, event: TurnEvent) {
+        if matches!(&event, TurnEvent::Reset | TurnEvent::Text { .. }) {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.reasoning.clear();
+        }
         if let TurnEvent::ModelResponse { usage, .. } = &event {
             let actual = usage.input_tokens.saturating_add(usage.cache_read_tokens) as usize;
             if actual > 0 {
@@ -1164,6 +1347,7 @@ impl octos_kernel::Hook for Policy<'_> {
         let est_history = context::estimate(history);
         let (budget, task, over, est_budget) = {
             let state = &mut *self.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.reasoning.clear();
             let reserve_cap = if state.recovered_tokens {
                 (self.config.context_window / 2).max(16_384)
             } else {
@@ -1213,7 +1397,7 @@ impl octos_kernel::Hook for Policy<'_> {
                 .state
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .base_model
+                .model
                 .effort;
             let written = summary::write(
                 self.provider,
@@ -1276,6 +1460,16 @@ impl octos_kernel::Hook for Policy<'_> {
 
     fn on_error(&self, error: &Error, history: &mut Vec<Message>) -> Recover {
         let state = &mut *self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if matches!(error, Error::StreamIdle) {
+            if state.model.effort == Some(Effort::Off) {
+                return Recover::Fail(("stream_idle", error.to_string()));
+            }
+            return state.retry_as(
+                self.host,
+                RecoveryMode::Direct,
+                "The model stream timed out after partial output. Retrying with reasoning disabled.",
+            );
+        }
         // Bare HTTP 413 with images in history drops older images first, then all images,
         // without latching `self.vision = Some(0)` so vision remains enabled on future turns.
         if error.is_payload_too_large() && history.iter().any(context::image) {
@@ -1339,16 +1533,46 @@ impl octos_kernel::Hook for Policy<'_> {
         Recover::No
     }
 
-    /// A reply cut off before it said anything usable gets one more try, with
-    /// more room and no reasoning.
+    fn on_reasoning_delta(&self, text: &str) -> Recover {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if crate::reasoning::repeating(&mut state.reasoning, text) {
+            return state.stalled_reasoning(self.host);
+        }
+        Recover::No
+    }
+
+    fn on_reasoning_only(&self, reason: StopReason) -> Recover {
+        // A non-periodic monologue can also exhaust the entire allowance.
+        if reason == StopReason::MaxTokens {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            return state.stalled_reasoning(self.host);
+        }
+        self.on_reply(reason, &[])
+    }
+
+    /// Other truncated replies get one more try with more room and no reasoning.
     fn on_reply(&self, reason: StopReason, calls: &[ToolCall]) -> Recover {
         let state = &mut *self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.recovery_mode == RecoveryMode::Final && !calls.is_empty() {
+            return Recover::Fail((
+                "tool_loop",
+                "The model requested more tools instead of returning a final answer.".into(),
+            ));
+        }
+        if let [call] = calls
+            && state.repeats.stalled_query(call)
+        {
+            return state.retry_as(
+                self.host,
+                RecoveryMode::Final,
+                "Repeated queries returned the same result. Requesting a final answer using the results so far.",
+            );
+        }
         if reason != StopReason::MaxTokens
             || !(calls.is_empty() || calls.iter().any(|c| c.invalid_arguments))
         {
             if state.recovered_tokens {
-                state.recovered_tokens = false;
-                state.model = state.base_model.clone();
+                state.restore_model();
             }
             return Recover::No;
         }
@@ -1378,6 +1602,8 @@ impl octos_kernel::Hook for Policy<'_> {
             return Recover::Fail(("output_truncated", message.into()));
         }
         if can_disable_effort {
+            // Only the larger output allowance expires on the next successful reply.
+            state.recovery_mode = RecoveryMode::Direct;
             model.effort = Some(Effort::Off);
         }
         model.max_output_tokens = larger;
@@ -1518,6 +1744,161 @@ mod tests {
             assert_eq!(parse_effort(Some(name)), Some(Effort::Max));
         }
         assert_eq!(parse_effort(Some("unknown")), None);
+    }
+
+    #[test]
+    fn stalled_reasoning_stays_off_until_the_next_instruction() {
+        let model = Options {
+            effort: Some(Effort::Max),
+            max_output_tokens: 8192,
+            temperature: Some(0.2),
+            ..Options::default()
+        };
+        let mut state = State {
+            base_model: model.clone(),
+            model,
+            ..State::default()
+        };
+        assert!(matches!(state.stalled_reasoning(&()), Recover::Retry));
+        assert!(state.recovery_mode == RecoveryMode::Direct);
+        assert_eq!(state.model.effort, Some(Effort::Off));
+
+        // Restoring a temporary output allowance after a successful call must
+        // preserve the reduced effort. It is still the same user instruction.
+        state.recovered_tokens = true;
+        state.model.max_output_tokens *= 2;
+        state.restore_model();
+        assert_eq!(state.model.max_output_tokens, 8192);
+        assert_eq!(state.model.temperature, Some(0.2));
+        assert_eq!(state.model.effort, Some(Effort::Off));
+        assert!(!state.recovered_tokens);
+
+        assert!(matches!(state.stalled_reasoning(&()), Recover::Retry));
+        assert!(state.recovery_mode == RecoveryMode::Final);
+        assert!(matches!(
+            state.stalled_reasoning(&()),
+            Recover::Fail(("reasoning_loop", _))
+        ));
+        state.new_instruction();
+        assert!(state.recovery_mode == RecoveryMode::Requested);
+        assert_eq!(state.model.effort, Some(Effort::Max));
+    }
+
+    #[test]
+    fn stalled_reasoning_already_disabled_does_not_repeat_the_same_request() {
+        let mut state = State::default();
+        state.base_model.effort = Some(Effort::Off);
+        state.restore_model();
+        assert!(matches!(state.stalled_reasoning(&()), Recover::Retry));
+        assert!(state.recovery_mode == RecoveryMode::Final);
+    }
+
+    #[test]
+    fn growing_queries_require_reused_text_and_identical_complete_results() {
+        let query = |pattern: &str| ToolCall {
+            id: "s".into(),
+            name: "search".into(),
+            arguments: serde_json::json!({"path": "src", "pattern": pattern}),
+            signature: None,
+            invalid_arguments: false,
+        };
+        let mut repeated = RepeatTracker::default();
+        let mut progress = RepeatTracker::default();
+        let mut errors = RepeatTracker::default();
+        let padding = "a".repeat(600);
+        for (i, pattern) in ["x|y|z", "x|y|z|y", "x|y|z|y|z"].iter().enumerate() {
+            let call = query(pattern);
+            assert!(!repeated.stalled_query(&call));
+            repeated.record(&call, &tools::Output::text("src/lib.rs:15: x").into());
+            // Identical head and tail with a changing match in the middle.
+            let changed = format!("{padding}{i}{padding}");
+            progress.record(&call, &tools::Output::text(changed).into());
+            errors.record(&call, &Output::error("denied"));
+        }
+        let mut next = query("x|y|z|y|z|y");
+        assert!(repeated.stalled_query(&next));
+        assert!(!progress.stalled_query(&next));
+        assert!(!errors.stalled_query(&next));
+        assert!(!repeated.stalled_query(&query("x|y|z|y|z|new")));
+        assert!(!repeated.stalled_query(&query("x|y|z|y|z")));
+        next.arguments["path"] = serde_json::json!("tests");
+        assert!(!repeated.stalled_query(&next));
+    }
+
+    #[test]
+    fn command_aliases_share_repeat_counts_but_job_polls_do_not() {
+        let exec = |arguments| ToolCall {
+            id: "shell".into(),
+            name: "exec_command".into(),
+            arguments,
+            signature: None,
+            invalid_arguments: false,
+        };
+        let poll = exec(serde_json::json!({"job_id": 7}));
+        // A repeated path component can select a different workspace directory.
+        assert!(!appends_old_text(
+            "exec_command",
+            &serde_json::json!({"cmd": "git status", "cwd": "src/"}),
+            &serde_json::json!({"cmd": "git status", "cwd": "src/src/"}),
+        ));
+        for cmd in ["rg topic src", "cat README.md", "git status --short"] {
+            let mut tracker = RepeatTracker::default();
+            let (mut stop, mut nudge) = (false, false);
+            let call = exec(serde_json::json!({"cmd": cmd}));
+            assert!(!tools::read_only(&call));
+            for args in [
+                serde_json::json!({"cmd": cmd}),
+                serde_json::json!({"command": cmd, "workdir": "."}),
+                serde_json::json!({"cmd": cmd, "cwd": "."}),
+            ] {
+                let current = exec(args);
+                assert!(tracker.check(&current, &mut stop, &mut nudge).is_none());
+                tracker.record(&current, &tools::Output::text("Exit: 0\nunchanged").into());
+                tracker.record(&poll, &tools::Output::text("running").into());
+            }
+            assert!(tracker.check(&poll, &mut stop, &mut nudge).is_none());
+            let other_dir = exec(serde_json::json!({"cmd": cmd, "cwd": "examples"}));
+            assert!(tracker.check(&other_dir, &mut stop, &mut nudge).is_none());
+            assert!(!tracker.stalled_query(&call));
+            assert!(tracker.check(&call, &mut stop, &mut nudge).is_some());
+            assert!(nudge && !stop);
+            assert!(tracker.stalled_query(&call));
+            assert!(!tracker.stalled_query(&other_dir));
+            assert!(!tracker.stalled_query(&poll));
+        }
+    }
+
+    #[test]
+    fn growing_commands_compare_the_whole_result_and_keep_shell_permissions() {
+        let query = |cmd| ToolCall {
+            id: "shell".into(),
+            name: "exec_command".into(),
+            arguments: serde_json::json!({"cmd": cmd}),
+            signature: None,
+            invalid_arguments: false,
+        };
+        let mut repeated = RepeatTracker::default();
+        let mut progress = RepeatTracker::default();
+        let padding = "x".repeat(600);
+        for (i, cmd) in [
+            "rg -e a -e b",
+            "rg -e a -e b -e a",
+            "rg -e a -e b -e a -e b",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let call = query(cmd);
+            assert!(!repeated.stalled_query(&call));
+            repeated.record(&call, &tools::Output::text("Exit: 0\nabc").into());
+            let changed = format!("Exit: 0\n{padding}{i}{padding}");
+            progress.record(&call, &tools::Output::text(changed).into());
+        }
+        let next = query("rg -e a -e b -e a -e b -e a");
+        assert!(!tools::read_only(&next));
+        assert!(repeated.stalled_query(&next));
+        assert!(!progress.stalled_query(&next));
+        assert!(!repeated.stalled_query(&query("rg -e a -e b -e a -e b -e new")));
     }
 
     #[test]
@@ -1700,6 +2081,54 @@ mod tests {
             !evict_stop,
             "stale skip count from evicted window must not cause immediate stop"
         );
+    }
+
+    #[test]
+    fn repeated_six_command_cycle_is_detected_without_blocking_progress_or_job_polls() {
+        let exec = |args| ToolCall {
+            id: String::new(),
+            name: "exec_command".into(),
+            arguments: args,
+            signature: None,
+            invalid_arguments: false,
+        };
+        let reads: Vec<_> = (1..=6)
+            .map(|line| exec(serde_json::json!({"cmd": format!("sed -n '{line}p' notes.txt")})))
+            .collect();
+        let poll = exec(serde_json::json!({"job_id": 7}));
+        let mut tracker = RepeatTracker::default();
+        let (mut stop, mut nudge) = (false, false);
+        for line in 7..=30 {
+            let read = exec(serde_json::json!({"cmd": format!("sed -n '{line}p' notes.txt")}));
+            assert!(tracker.check(&read, &mut stop, &mut nudge).is_none());
+            tracker.record(&read, &tools::Output::text("same text").into());
+        }
+        for pass in 0..6 {
+            for (i, read) in reads.iter().enumerate() {
+                assert!(tracker.check(read, &mut stop, &mut nudge).is_none());
+                tracker.record(
+                    read,
+                    &tools::Output::text(format!("revision {pass}, line {i}")).into(),
+                );
+            }
+        }
+        let mut warnings = 0;
+        for read in reads.iter().cycle().take(6 * 7) {
+            assert!(tracker.check(&poll, &mut stop, &mut nudge).is_none());
+            tracker.record(&poll, &tools::Output::text("running").into());
+            nudge = false;
+            if let Some(skipped) = tracker.check(read, &mut stop, &mut nudge) {
+                assert!(skipped.is_error);
+                if stop {
+                    break;
+                }
+                assert!(nudge);
+                warnings += 1;
+            } else {
+                tracker.record(read, &tools::Output::text("unchanged text").into());
+            }
+        }
+        assert!(warnings >= 2 && stop);
     }
 
     #[test]
@@ -2218,7 +2647,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn max_tokens_recovery_resets_after_normal_reply_and_stops_on_consecutive_truncation() {
+    async fn truncation_restores_only_the_token_limit_and_stops_on_consecutive_truncation() {
         struct ReplyScript {
             replies: Mutex<VecDeque<(StopReason, Vec<Block>)>>,
             seen_options: Mutex<Vec<Options>>,
@@ -2243,9 +2672,8 @@ mod tests {
         std::fs::write(dir.path().join("b.txt"), "beta").unwrap();
         let cancel = CancellationToken::new();
 
-        // (a) Iter 1 hits MaxTokens -> retries with Effort::Off -> succeeds with tool call ->
-        //     Iter 2 restores original Effort::High -> succeeds with tool call ->
-        //     Iter 3 hits MaxTokens again -> allowed 1 retry with Effort::Off -> final answer.
+        // (a) Tool success restores the original output budget while reasoning
+        // stays disabled for this instruction, even across another truncation.
         let read_a = ToolCall {
             id: "c1".into(),
             name: "read_file".into(),
@@ -2260,12 +2688,21 @@ mod tests {
             signature: None,
             invalid_arguments: false,
         };
+        let partial_call = ToolCall {
+            id: "partial".into(),
+            invalid_arguments: true,
+            arguments: serde_json::json!({}),
+            ..read_a.clone()
+        };
         let script = Arc::new(ReplyScript {
             replies: Mutex::new(VecDeque::from([
-                (StopReason::MaxTokens, vec![]),
+                (
+                    StopReason::MaxTokens,
+                    vec![Block::Text { text: "A".into() }],
+                ),
                 (StopReason::ToolUse, vec![Block::ToolCall(read_a)]),
                 (StopReason::ToolUse, vec![Block::ToolCall(read_b)]),
-                (StopReason::MaxTokens, vec![]),
+                (StopReason::MaxTokens, vec![Block::ToolCall(partial_call)]),
                 (
                     StopReason::EndTurn,
                     vec![Block::Text {
@@ -2302,11 +2739,10 @@ mod tests {
             // Call 1 (iter 1 retry): Off, 16384
             assert_eq!(seen[1].effort, Some(Effort::Off));
             assert_eq!(seen[1].max_output_tokens, 16384);
-            // Call 2 (iter 2 after normal reply): restored to High, 8192
-            assert_eq!(seen[2].effort, Some(Effort::High));
+            // A successful tool call restores the budget only.
+            assert_eq!(seen[2].effort, Some(Effort::Off));
             assert_eq!(seen[2].max_output_tokens, 8192);
-            // Call 3 (iter 3 initial): still High, 8192
-            assert_eq!(seen[3].effort, Some(Effort::High));
+            assert_eq!(seen[3].effort, Some(Effort::Off));
             assert_eq!(seen[3].max_output_tokens, 8192);
             // Call 4 (iter 3 retry): Off, 16384
             assert_eq!(seen[4].effort, Some(Effort::Off));
@@ -3648,15 +4084,15 @@ mod tests {
             .unwrap();
         assert_eq!(text, "done");
 
-        // On Turn 3 (after Turn 1 MaxTokens + Turn 2 retry), `on_reply` must restore
-        // `worker_override` (High, 2048, temp 0.7), NOT `config.model` (Low, 1024, temp 0.1).
+        // After the retry, the worker's output limit and temperature are
+        // restored. The disabled effort lasts until the next user instruction.
         let seen = provider.seen_options.lock().unwrap();
         assert_eq!(seen.len(), 5);
         assert_eq!(seen[0].effort, Some(Effort::High));
         assert_eq!(seen[0].max_output_tokens, 2048);
         assert_eq!(seen[0].temperature, Some(0.7));
         assert_eq!(seen[2].effort, Some(Effort::Off)); // retry
-        assert_eq!(seen[3].effort, Some(Effort::High)); // restored worker override!
+        assert_eq!(seen[3].effort, Some(Effort::Off));
         assert_eq!(seen[3].max_output_tokens, 2048);
         assert_eq!(seen[3].temperature, Some(0.7));
 
@@ -3686,7 +4122,7 @@ mod tests {
         assert!(BudgetShare::reserve(&empty, 16).is_none());
         assert_eq!(empty.calls.load(Ordering::SeqCst), 0);
 
-        // Concurrent reservations against parent=10 with cap=4 grant at most 10 total calls.
+        // Even when all workers are busy, the parent retains its next request.
         let parent = Arc::new(Budget::new(10));
         let mut guards = Vec::new();
         for _ in 0..8 {
@@ -3698,10 +4134,11 @@ mod tests {
             .iter()
             .map(|g| g.child.calls.load(Ordering::SeqCst))
             .sum();
-        assert_eq!(total_reserved, 10);
-        assert_eq!(parent.calls.load(Ordering::SeqCst), 0);
+        assert_eq!(total_reserved, 9);
+        assert_eq!(parent.calls.load(Ordering::SeqCst), 1);
+        assert!(BudgetShare::reserve(&parent, 1).is_none());
 
-        // Spend 3 calls across the guards; dropping refunds the remaining 7 atomically.
+        // After three worker requests the parent can still use all seven remaining calls.
         assert!(guards[0].child.take_call());
         assert!(guards[0].child.take_call());
         assert!(guards[1].child.take_call());

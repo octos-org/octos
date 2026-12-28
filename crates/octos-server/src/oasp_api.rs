@@ -20,7 +20,7 @@ use crate::AppState;
 use crate::auth::AuthIdentity;
 use crate::backend::SessionOaspState;
 use crate::mcp::{allow_private_urls, validate_oasp_endpoint};
-use crate::rpc::{load_session_for_read, load_session_for_write};
+use crate::rpc::{load_session_for_read, load_session_for_write, map_store_err};
 
 #[derive(Debug)]
 pub(crate) struct ApiError {
@@ -45,6 +45,13 @@ impl ApiError {
     fn bad_request(msg: impl Into<String>) -> Self {
         Self {
             status: StatusCode::BAD_REQUEST,
+            message: msg.into(),
+        }
+    }
+
+    fn forbidden(msg: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::FORBIDDEN,
             message: msg.into(),
         }
     }
@@ -91,6 +98,16 @@ struct SessionAnchorsResponse {
     available: bool,
     semantic_v1: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
+    model: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    context_window: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    last_max_output_tokens: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    route_label: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    anchor_scope: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     engine_epoch_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     server_ctx_id: Option<String>,
@@ -109,11 +126,12 @@ async fn resolve_session_oasp(
     if let Some(live) = state.backend.session_oasp_state(&sess.session_id) {
         return Ok(Some(live));
     }
-    let routes = state
+    let (profile, routes) = state
         .store
-        .list_llm_routes(&sess.profile_id)
-        .unwrap_or_default();
-    let Some(oasp_route) = routes.into_iter().find(|r| {
+        .profile_llm_settings(&sess.profile_id)
+        .map_err(|e| ApiError::from_rpc(map_store_err(e)))?;
+    // A backup OASP route cannot describe the active model's cache or window.
+    let Some(oasp_route) = routes.into_iter().next().filter(|r| {
         let p = r.config.provider.trim();
         let u = r.config.base_url.trim();
         p.eq_ignore_ascii_case("oasp")
@@ -136,24 +154,19 @@ async fn resolve_session_oasp(
     let model = sess
         .model
         .clone()
+        .or_else(|| profile.and_then(|p| p.default_model))
+        .filter(|m| !m.trim().is_empty())
         .or_else(|| oasp_route.config.models.first().cloned())
-        .unwrap_or_else(|| "default".into());
+        .ok_or_else(|| ApiError::unavailable("no model configured for OASP route"))?;
     let http = HttpProvider::new(Protocol::Oasp, &safe_url, oasp_route.api_key, model)
         .map_err(|e| ApiError::bad_gateway(e.to_string()))?;
     let Some(provider) = http.oasp().cloned() else {
         return Ok(None);
     };
-    Ok(Some(SessionOaspState {
+    Ok(Some(SessionOaspState::new(
         provider,
-        server_ctx_id: None,
-        restored_boundary_id: None,
-        restored_prefix_tokens: None,
-        re_prefill_tokens: None,
-        anchor_count: None,
-        tok_per_s: None,
-        cache_read_tokens: 0,
-        input_tokens: 0,
-    }))
+        Some(oasp_route.config.label),
+    )))
 }
 
 fn build_checkpoint_summary(st: &SessionOaspState) -> Option<CheckpointSummary> {
@@ -176,6 +189,46 @@ fn build_checkpoint_summary(st: &SessionOaspState) -> Option<CheckpointSummary> 
     })
 }
 
+/// Verify in multi-user mode that `boundary_id` (and optional `ctx_id`) belongs
+/// to this session's `server_ctx_id`, preventing cross-user anchor inspection or
+/// mutation on a shared inference engine.
+async fn verify_anchor_ownership(
+    state: &AppState,
+    oasp_state: &SessionOaspState,
+    boundary_id: Option<&str>,
+    requested_ctx_id: Option<&str>,
+) -> Result<(), ApiError> {
+    if state.config.solo_mode {
+        return Ok(());
+    }
+    let session_ctx = oasp_state.server_ctx_id.as_deref().ok_or_else(|| {
+        ApiError::forbidden("session has no active OASP context for anchor mutation")
+    })?;
+    if let Some(req_ctx) = requested_ctx_id
+        && req_ctx != session_ctx
+    {
+        return Err(ApiError::forbidden(
+            "OASP context does not belong to this session",
+        ));
+    }
+    if let Some(bid) = boundary_id {
+        let owned = oasp_state
+            .provider
+            .list_anchors(Some(session_ctx))
+            .await
+            .map_err(|e| ApiError::bad_gateway(format!("failed to verify OASP anchor: {e}")))?
+            .anchors
+            .iter()
+            .any(|anchor| anchor.boundary_id == bid);
+        if !owned {
+            return Err(ApiError::forbidden(
+                "OASP anchor does not belong to this session",
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// `GET /api/sessions/{id}/oasp/anchors`
 pub(crate) async fn list_session_anchors(
     State(state): State<Arc<AppState>>,
@@ -188,6 +241,11 @@ pub(crate) async fn list_session_anchors(
             serde_json::to_value(SessionAnchorsResponse {
                 available: false,
                 semantic_v1: false,
+                model: None,
+                context_window: None,
+                last_max_output_tokens: None,
+                route_label: None,
+                anchor_scope: None,
                 engine_epoch_id: None,
                 server_ctx_id: None,
                 latest_checkpoint: None,
@@ -197,9 +255,9 @@ pub(crate) async fn list_session_anchors(
         ));
     };
 
-    // Scope to this session's server context first; if empty (e.g. reopened session or
-    // freshly restarted server), fall back to engine-wide anchors so users can still
-    // inspect and prefetch persisted L2/L3 anchors.
+    // Scope strictly to this session's server context; only fall back to
+    // engine-wide anchors in solo mode so multi-user sessions never see other
+    // tenants' KV checkpoints.
     let scoped = match oasp_state.server_ctx_id.as_deref() {
         Some(ctx_id) => oasp_state
             .provider
@@ -209,15 +267,16 @@ pub(crate) async fn list_session_anchors(
             .unwrap_or_default(),
         None => Vec::new(),
     };
-    let anchors = if !scoped.is_empty() {
-        scoped
+    let (anchors, scope) = if !scoped.is_empty() || !state.config.solo_mode {
+        (scoped, "session")
     } else {
-        oasp_state
+        let anchors = oasp_state
             .provider
             .list_anchors(None)
             .await
             .map(|r| r.anchors)
-            .map_err(|e| ApiError::bad_gateway(format!("failed to list OASP anchors: {e}")))?
+            .map_err(|e| ApiError::bad_gateway(format!("failed to list OASP anchors: {e}")))?;
+        (anchors, "server")
     };
 
     let latest_checkpoint = build_checkpoint_summary(&oasp_state).or_else(|| {
@@ -246,9 +305,15 @@ pub(crate) async fn list_session_anchors(
             })
     });
 
+    let limits = oasp_state.provider.model_limits().await;
     let resp = SessionAnchorsResponse {
         available: true,
         semantic_v1: oasp_state.provider.supports_semantic_v1(),
+        model: Some(oasp_state.provider.model().to_owned()),
+        context_window: Some(limits.context_window),
+        last_max_output_tokens: oasp_state.last_max_output_tokens,
+        route_label: oasp_state.route_label,
+        anchor_scope: Some(scope),
         engine_epoch_id: oasp_state.provider.engine_epoch_id(),
         server_ctx_id: oasp_state.server_ctx_id.clone(),
         latest_checkpoint,
@@ -286,12 +351,19 @@ pub(crate) async fn prefetch_session_anchor(
         .ctx_id
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
-        .or(oasp_state.server_ctx_id);
+        .or_else(|| oasp_state.server_ctx_id.clone());
     if boundary_id.is_none() && ctx_id.is_none() {
         return Err(ApiError::bad_request(
             "boundary_id or ctx_id is required to prefetch",
         ));
     }
+    verify_anchor_ownership(
+        &state,
+        &oasp_state,
+        boundary_id.as_deref(),
+        ctx_id.as_deref(),
+    )
+    .await?;
     let result = oasp_state
         .provider
         .prefetch_anchor(CtxAnchorPrefetchParams {
@@ -330,6 +402,7 @@ pub(crate) async fn drop_session_anchor(
     let oasp_state = resolve_session_oasp(&state, &sess)
         .await?
         .ok_or_else(|| ApiError::unavailable("OASP semantic KV route is not active"))?;
+    verify_anchor_ownership(&state, &oasp_state, Some(&boundary_id), None).await?;
     let result = oasp_state
         .provider
         .drop_anchor(CtxAnchorDropParams {
@@ -367,6 +440,7 @@ pub(crate) async fn fork_session_from_anchor(
     let oasp_state = resolve_session_oasp(&state, &sess)
         .await?
         .ok_or_else(|| ApiError::unavailable("OASP semantic KV route is not active"))?;
+    verify_anchor_ownership(&state, &oasp_state, Some(&boundary_id), None).await?;
     let engine_fork_ctx = fork_anchor_on_engine(&oasp_state.provider, &boundary_id).await?;
 
     let derived_title = body
@@ -425,20 +499,76 @@ mod tests {
     use crate::backend::StubTurnBackend;
     use crate::{AppState, ServerConfig, build_router};
 
-    fn test_state() -> (Arc<AppState>, tempfile::TempDir) {
+    fn test_state(solo_mode: bool) -> (Arc<AppState>, tempfile::TempDir) {
         let dir = tempfile::tempdir().unwrap();
         let ws = dir.path().join("workspace");
         std::fs::create_dir_all(&ws).unwrap();
         let store = Arc::new(octos_store::Store::open(dir.path()).unwrap());
-        let mut cfg = ServerConfig::new("127.0.0.1:0".parse().unwrap(), false, ws);
+        let mut cfg = ServerConfig::new("127.0.0.1:0".parse().unwrap(), solo_mode, ws);
         cfg.allow_missing_connect_info_for_tests = true;
         let state = AppState::new(cfg, store, Arc::new(StubTurnBackend::new()));
         (state, dir)
     }
 
     #[tokio::test]
+    async fn historical_session_uses_selected_model_and_primary_route() {
+        let (state, _dir) = test_state(true);
+        let store = &state.store;
+        let models = ["qwen3.5-27b".to_string(), "DeepSeek-V4.1-Flash".to_string()];
+        store
+            .set_profile_default_model("local", &models[1], None)
+            .unwrap();
+        store
+            .upsert_llm_route(
+                None,
+                "local",
+                "oasp",
+                "cluster",
+                "ws://127.0.0.1:8000/v1/oasp/ws",
+                None,
+                &models,
+                true,
+            )
+            .unwrap();
+        let (mut sess, _) = store
+            .open_or_create_session(None, "local", "local", "/tmp", None, None)
+            .unwrap();
+        let selected = super::resolve_session_oasp(&state, &sess)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(selected.provider.model(), models[1]);
+        assert_eq!(selected.last_max_output_tokens, None);
+        sess.model = Some(models[0].clone());
+        let pinned = super::resolve_session_oasp(&state, &sess)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(pinned.provider.model(), models[0]);
+
+        store
+            .upsert_llm_route(
+                None,
+                "local",
+                "openai",
+                "local",
+                "http://127.0.0.1:8001/v1",
+                None,
+                &models,
+                true,
+            )
+            .unwrap();
+        assert!(
+            super::resolve_session_oasp(&state, &sess)
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
     async fn oasp_anchors_requires_auth_and_reports_unavailable_without_oasp_route() {
-        let (state, _dir) = test_state();
+        let (state, _dir) = test_state(false);
         let alice = state
             .store
             .create_user("alice@example.com", "Alice", UserRole::User)
@@ -507,6 +637,8 @@ mod tests {
             .unwrap();
         let body: Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(body["available"], false);
+        assert!(body.get("context_window").is_none());
+        assert!(body.get("last_max_output_tokens").is_none());
         assert_eq!(body["anchors"].as_array().unwrap().len(), 0);
 
         // Drop with blank boundary_id -> 400

@@ -4,6 +4,14 @@
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
+// Only an omitted field may use the session default. A supplied filter must
+// be an array, so a malformed null cannot widen the requested scope.
+pub(crate) fn deserialize_source_ids<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Vec<String>>, D::Error> {
+    Vec::<String>::deserialize(deserializer).map(Some)
+}
+
 /// Session work mode advertised to OUP clients.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
@@ -289,8 +297,13 @@ pub struct NotebookSourceRemoveResult {
 pub struct NotebookSourceSearchParams {
     pub session_id: String,
     pub query: String,
-    #[serde(default)]
-    pub source_ids: Vec<String>,
+    /// Omitted searches all session sources. An empty filter matches no passages.
+    #[serde(
+        default,
+        deserialize_with = "deserialize_source_ids",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub source_ids: Option<Vec<String>>,
     #[serde(default)]
     pub limit: Option<usize>,
 }
@@ -379,4 +392,40 @@ pub struct NotebookNotePromoteParams {
 pub struct NotebookNotePromoteResult {
     pub note: NotebookNoteRecord,
     pub source: NotebookSourceRecord,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::TurnStartParams;
+    use serde_json::json;
+
+    #[test]
+    fn notebook_source_scope_distinguishes_omission_from_an_empty_list() {
+        let mut turn =
+            json!({"session_id":"s", "input":"question", "grounding_mode":"strict_sources"});
+        let mut search = json!({"session_id":"s", "query":"term"});
+        for ids in [None, Some(vec![]), Some(vec!["a".to_string()])] {
+            if let Some(selected) = &ids {
+                turn["source_ids"] = json!(selected);
+                search["source_ids"] = json!(selected);
+            }
+            let prompt: TurnStartParams = serde_json::from_value(turn.clone()).unwrap();
+            let query: NotebookSourceSearchParams = serde_json::from_value(search.clone()).unwrap();
+            assert_eq!(prompt.source_ids, ids);
+            assert_eq!(query.source_ids, ids);
+            assert_eq!(
+                serde_json::to_value(prompt).unwrap().get("source_ids"),
+                turn.get("source_ids")
+            );
+            assert_eq!(
+                serde_json::to_value(query).unwrap().get("source_ids"),
+                search.get("source_ids")
+            );
+        }
+        turn["source_ids"] = json!(null);
+        search["source_ids"] = json!(null);
+        assert!(serde_json::from_value::<TurnStartParams>(turn).is_err());
+        assert!(serde_json::from_value::<NotebookSourceSearchParams>(search).is_err());
+    }
 }

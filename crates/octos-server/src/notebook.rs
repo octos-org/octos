@@ -39,15 +39,17 @@ pub struct TurnCitations {
 }
 
 impl TurnCitations {
-    /// Seed monotonic citation indices from prior turns so Turn N+1 never collides with
-    /// Turn 1..N `[1]` markers and can cleanly re-cite verified passages from history.
-    pub fn from_history(history: &[MessageRecord], strict_with_sources: bool) -> Self {
+    /// Reserve every previous index, but only re-use citations within the current selection.
+    pub fn from_history(history: &[MessageRecord], notebook: &NotebookTurnConfig) -> Self {
         let mut by_index = HashMap::new();
         let mut by_chunk = HashMap::new();
         let mut max_idx = 0u32;
         for msg in history {
             for cite in &msg.citations {
                 max_idx = max_idx.max(cite.index);
+                if !notebook.source_ids.contains(&cite.source_id) {
+                    continue;
+                }
                 by_index.entry(cite.index).or_insert_with(|| cite.clone());
                 by_chunk.entry(cite.chunk_id.clone()).or_insert(cite.index);
             }
@@ -70,7 +72,8 @@ impl TurnCitations {
             by_index,
             by_chunk,
             next_index: max_idx + 1,
-            strict_with_sources,
+            strict_with_sources: notebook.grounding_mode == GroundingMode::StrictSources
+                && !notebook.source_ids.is_empty(),
         }
     }
 
@@ -123,7 +126,7 @@ pub fn build_turn_context(
     state: &AppState,
     sess: &SessionSummary,
     requested_mode: Option<GroundingMode>,
-    requested_source_ids: &[String],
+    requested_source_ids: Option<&[String]>,
 ) -> Result<Option<NotebookTurnConfig>, RpcError> {
     let effective_mode = match requested_mode {
         Some(GroundingMode::Open) => return Ok(None),
@@ -132,10 +135,10 @@ pub fn build_turn_context(
         None => return Ok(None),
     };
 
-    let source_ids = if !requested_source_ids.is_empty() {
+    let source_ids = if let Some(ids) = requested_source_ids {
         state
             .store
-            .validate_session_source_ids(&sess.session_id, requested_source_ids)
+            .validate_session_source_ids(&sess.session_id, ids)
             .map_err(|e| RpcError::permission_denied(e.to_string()))?
     } else {
         state
@@ -422,8 +425,8 @@ pub fn is_strict_notebook_turn(req: &TurnRequest) -> bool {
 }
 
 /// Prepend live active source inventory to the turn prompt instead of `system_prompt` so
-/// OASP server-side KV contexts (`ctx_id`) stay warm even when sources are added, renamed,
-/// toggled, or promoted between turns.
+/// OASP server-side KV contexts (`ctx_id`) stay warm when sources are added,
+/// renamed or promoted. Narrowing the strict selection retires the old context.
 pub fn decorate_turn_input(store: Option<&Arc<Store>>, req: &TurnRequest) -> String {
     let (Some(store), Some(nb)) = (store, req.notebook.as_ref()) else {
         return req.input.clone();
@@ -476,12 +479,7 @@ pub fn prepare_notebook_turn(
         };
     };
 
-    let strict_with_sources =
-        nb.grounding_mode == GroundingMode::StrictSources && !nb.source_ids.is_empty();
-    let recorded = Arc::new(StdMutex::new(TurnCitations::from_history(
-        &req.history,
-        strict_with_sources,
-    )));
+    let recorded = Arc::new(StdMutex::new(TurnCitations::from_history(&req.history, nb)));
     let tool: Arc<dyn Tools> = Arc::new(NotebookRetrieveTool::new(
         store.clone(),
         req.session_id.clone(),
@@ -515,7 +513,10 @@ pub fn prepare_notebook_turn(
 
     PreparedNotebookTurn {
         tool: Some(tool),
-        recorded: Some(recorded),
+        // An empty Hybrid selection has no Notebook passage numbers. A web
+        // report can have its own bibliography, which stays plain text.
+        recorded: (nb.grounding_mode == GroundingMode::StrictSources || !nb.source_ids.is_empty())
+            .then_some(recorded),
     }
 }
 
@@ -576,15 +577,16 @@ const STRICT_GROUNDING_PROMPT: &str = "\
 You are an enterprise Notebook research assistant operating in STRICT SOURCES-ONLY mode.\n\
 The active notebook sources for each turn are listed in the `[Active notebook sources]` header.\n\n\
 Mandatory grounding rules:\n\
-1. Always call `notebook_retrieve` to inspect relevant passages before answering. Use `source_ids` when comparing specific documents, or `around_chunk_id` to inspect neighboring chunks.\n\
+1. Always call `notebook_retrieve` to inspect relevant passages before answering. Use `source_ids` when comparing specific documents, or `around_chunk_id` to inspect neighboring chunks. Retrieve again only for a distinct missing fact. When the relevant passages answer the question or another search returns the same evidence, stop retrieving and reply.\n\
 2. Answer ONLY using facts explicitly supported by passages returned by `notebook_retrieve`.\n\
 3. Cite every factual claim inline using the exact bracketed passage index returned by `notebook_retrieve`, such as [1] or [2].\n\
-4. If the selected sources do not contain enough information to answer the question, explicitly state that the information is not found in the selected sources instead of guessing or using outside knowledge.\n\
+4. If the passages do not answer the question, reply only that the information is not found in the selected sources. Do not repeat facts from prior answers, inactive sources or outside knowledge.\n\
 5. Do not fabricate citations, page numbers, or quotes.";
 
 const HYBRID_GROUNDING_PROMPT: &str = "\
 Notebook context (Hybrid mode): The active notebook sources for each turn are listed in `[Active notebook sources]`. \
-Call `notebook_retrieve` when answering questions about these sources, and cite returned passages inline using [1], [2], etc.";
+Call `notebook_retrieve` when answering questions about these sources, and cite returned passages inline using [1], [2], etc. \
+Use Markdown links for public web sources in your reply so they stay distinct from Notebook passage numbers.";
 
 fn trim_quote(raw: &str, max_chars: usize) -> String {
     let compact: String = raw.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -594,5 +596,40 @@ fn trim_quote(raw: &str, max_chars: usize) -> String {
     } else {
         let prefix: String = chars.into_iter().take(max_chars).collect();
         format!("{prefix}…")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn inactive_citations_are_reserved_but_cannot_verify_a_new_claim() {
+        let history: Vec<MessageRecord> = serde_json::from_value(json!([{
+            "id": "m1", "session_id": "s", "seq": 1, "role": "assistant",
+            "content": "Canoe [1]. Tag [2].", "created_at": "2026-12-27T00:00:00Z",
+            "citations": [
+                {"index":1, "source_id":"lagoon", "source_title":"Lagoon", "chunk_id":"c1", "quote":"Canoe"},
+                {"index":2, "source_id":"ridge", "source_title":"Ridge", "chunk_id":"c2", "quote":"Tag"}
+            ]
+        }])).unwrap();
+        let config = NotebookTurnConfig {
+            grounding_mode: GroundingMode::StrictSources,
+            source_ids: vec!["lagoon".into()],
+        };
+        let mut citations = TurnCitations::from_history(&history, &config);
+        let hit: NotebookChunkHit = serde_json::from_value(json!({
+            "source_id":"lagoon", "source_title":"Lagoon", "chunk_id":"c3", "chunk_index":1,
+            "text":"Pelicans", "snippet":"Pelicans", "score":1.0
+        }))
+        .unwrap();
+        assert_eq!(citations.record_hit(&hit), 3);
+        let (cleaned, used, stripped) = sanitize_and_extract_citations(
+            "Canoe [1]. Tag [2]. Pelicans [3].",
+            &citations.all_citations(),
+        );
+        assert!(stripped);
+        assert_eq!(cleaned, "Canoe [1]. Tag. Pelicans [3].");
+        assert_eq!(used.iter().map(|c| c.index).collect::<Vec<_>>(), [1, 3]);
     }
 }

@@ -6,11 +6,20 @@ use serde::Deserialize;
 
 const RAW_CATALOG: &str = include_str!("../../../model_catalog.json");
 
-/// Context window and output token limits for a cataloged model.
+/// Context window and output token limits for one model deployment.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ModelLimits {
     pub context_window: usize,
     pub max_output_tokens: u32,
+}
+
+impl Default for ModelLimits {
+    fn default() -> Self {
+        Self {
+            context_window: 65_536,
+            max_output_tokens: 16_384,
+        }
+    }
 }
 
 impl ModelLimits {
@@ -24,7 +33,8 @@ impl ModelLimits {
             Some(crate::Effort::Medium) => 32_768,
             Some(crate::Effort::High | crate::Effort::Max) | None => 65_536,
         };
-        self.max_output_tokens.clamp(1, ceiling)
+        let window = u32::try_from(self.context_window).unwrap_or(u32::MAX);
+        self.max_output_tokens.min(ceiling).min(window).max(1)
     }
 
     /// Default per-turn output limit when no explicit thinking effort is set.

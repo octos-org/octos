@@ -305,6 +305,8 @@ impl Store {
         Ok(changed > 0)
     }
 
+    /// Keep the model when omitted. The caller supplies the resolved session
+    /// effort override, including `None` to resume following the profile.
     pub fn update_session_model(
         &self,
         session_id: &str,
@@ -313,7 +315,7 @@ impl Store {
     ) -> Result<bool> {
         let conn = self.lock_conn();
         let changed = conn.execute(
-            "UPDATE sessions SET model = COALESCE(?2, model), effort = COALESCE(?3, effort), updated_at_ms = ?4 WHERE id = ?1",
+            "UPDATE sessions SET model = COALESCE(?2, model), effort = ?3, updated_at_ms = ?4 WHERE id = ?1",
             params![session_id, model, effort, now_ms()],
         )?;
         Ok(changed > 0)
