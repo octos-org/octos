@@ -20,8 +20,8 @@ use std::{
 use futures::future::BoxFuture;
 use oasp_sdk::{
     CachePolicy, ClientInfo, CtxForkParams, CtxHintParams, CtxHintState, CtxPinParams,
-    GenerationParams, HelloParams, Modality, OaspClient, OaspError, OaspErrorCode, ReasoningEffort,
-    Schedule, TaskEvent, TaskSubmitParams, TaskUsage, WarmMode, WorkloadClass,
+    GenerationParams, HelloParams, Modality, OaspClient, OaspError, OaspErrorCode,
+    ReasoningEffort, Schedule, TaskEvent, TaskSubmitParams, TaskUsage, WarmMode, WorkloadClass,
 };
 pub use oasp_sdk::{
     CtxAnchorDropParams, CtxAnchorDropResult, CtxAnchorListResult, CtxAnchorPrefetchParams,
@@ -36,7 +36,7 @@ use url::Url;
 
 use crate::{
     Block, ContextSnapshot, Effort, Error, Event, Message, ModelLimits, Request, Role,
-    SessionControl, StopReason, ToolCall, ToolSpec, Usage,
+    SemanticBoundaryKindHint, SessionControl, StopReason, ToolCall, ToolSpec, Usage,
 };
 
 pub const OASP_CODE_PERMISSION_DENIED: i64 = -32003;
@@ -150,6 +150,119 @@ fn has_tool_result(messages: &[Message]) -> bool {
     })
 }
 
+fn parse_kv_tier_hint(raw: &str) -> Option<KvTier> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "none" | "ephemeral" | "skip" => Some(KvTier::None),
+        "l1" | "hbm" => Some(KvTier::L1),
+        "l1.5" | "l15" | "ram" | "l2_ram" => Some(KvTier::L15),
+        "l2" | "ssd" | "nvme" | "l3" => Some(KvTier::L2),
+        "cold" => Some(KvTier::Cold),
+        _ => None,
+    }
+}
+
+/// Count how many OpenAI Chat messages `OminiX-API`'s `responses_input_to_messages`
+/// emits for one `octos_llm::Message` encoded via [`encode_message`].
+fn chat_messages_for(msg: &Message) -> usize {
+    match msg.role {
+        Role::User => {
+            let mut tool_results = 0usize;
+            let mut has_user_item = false;
+            for block in &msg.blocks {
+                match block {
+                    Block::Text { text } if !text.is_empty() => has_user_item = true,
+                    Block::Image { .. } => has_user_item = true,
+                    Block::ToolResult { content, .. } => {
+                        tool_results += 1;
+                        if content.iter().any(|b| matches!(b, Block::Image { .. })) {
+                            has_user_item = true;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            tool_results + usize::from(has_user_item)
+        }
+        Role::Assistant => {
+            let has_visible = msg.blocks.iter().any(|b| match b {
+                Block::Text { text } => !text.is_empty(),
+                Block::ToolCall(_) => true,
+                _ => false,
+            });
+            usize::from(has_visible)
+        }
+    }
+}
+
+/// Map `input.options.semantic_boundaries` onto chat-message-aligned `oasp_sdk::SemanticBoundary`
+/// entries matching the full reconstructed engine `messages` array (`[system?, ...chat_messages]`).
+fn map_semantic_boundaries(input: &Request) -> Vec<SemanticBoundary> {
+    if input.options.semantic_boundaries.is_empty() {
+        return Vec::new();
+    }
+    let mut chat_cursor = 0usize;
+    let system_idx = if !input.system.is_empty() {
+        chat_cursor = 1;
+        Some(0usize)
+    } else {
+        None
+    };
+    let mut end_indices: Vec<Option<usize>> = Vec::with_capacity(input.messages.len());
+    for msg in &input.messages {
+        let count = chat_messages_for(msg);
+        if count > 0 {
+            end_indices.push(Some(chat_cursor + count - 1));
+            chat_cursor += count;
+        } else {
+            end_indices.push(None);
+        }
+    }
+
+    let mut out = Vec::with_capacity(input.options.semantic_boundaries.len());
+    for hint in &input.options.semantic_boundaries {
+        if hint.boundary_id.trim().is_empty() {
+            continue;
+        }
+        let resolved_idx = match hint.message_index {
+            None => system_idx,
+            Some(i) => end_indices.get(i).copied().flatten(),
+        };
+        let Some(chat_idx) = resolved_idx else {
+            continue;
+        };
+        let kind = match hint.kind {
+            SemanticBoundaryKindHint::ImmutablePrefix => SemanticBoundaryKind::ImmutablePrefix,
+            SemanticBoundaryKindHint::BranchPoint => SemanticBoundaryKind::BranchPoint,
+            SemanticBoundaryKindHint::ToolTurn => SemanticBoundaryKind::ToolTurn,
+            SemanticBoundaryKindHint::Ephemeral => SemanticBoundaryKind::Ephemeral,
+        };
+        let tier = hint
+            .tier
+            .as_deref()
+            .and_then(parse_kv_tier_hint)
+            .or(Some(match hint.kind {
+                SemanticBoundaryKindHint::ImmutablePrefix => KvTier::L2,
+                SemanticBoundaryKindHint::BranchPoint => KvTier::L15,
+                SemanticBoundaryKindHint::ToolTurn => KvTier::L1,
+                SemanticBoundaryKindHint::Ephemeral => KvTier::None,
+            }));
+        let keep_state = hint.keep_state.or(Some(!matches!(
+            hint.kind,
+            SemanticBoundaryKindHint::Ephemeral
+        )));
+        out.push(SemanticBoundary {
+            boundary_id: hint.boundary_id.clone(),
+            message_index: Some(chat_idx),
+            kind: Some(kind),
+            tier,
+            keep_state,
+            pin_ttl_ms: hint.pin_ttl_ms,
+            ..Default::default()
+        });
+    }
+    out
+}
+
 fn build_cache_policy(
     input: &Request,
     reuse: Option<&Reuse>,
@@ -177,41 +290,47 @@ fn build_cache_policy(
         };
     }
 
-    let mut boundaries = Vec::new();
-    let total_est = estimate_system_tools_tokens(&input.system, &input.tools)
-        + estimate_messages_tokens(&input.messages);
-    match reuse {
-        None => {
-            if let Some(ctx_tag) = input.context_id.as_deref()
-                && (!input.system.is_empty() || !input.tools.is_empty())
-            {
-                let sys_est = estimate_system_tools_tokens(&input.system, &input.tools);
-                boundaries.push(
-                    SemanticBoundary::immutable_prefix(format!("sys_{ctx_tag}"), sys_est)
-                        .with_message_index(0),
-                );
+    let explicit = map_semantic_boundaries(input);
+    let boundaries = if !explicit.is_empty() {
+        explicit
+    } else {
+        let mut auto_bounds = Vec::new();
+        let total_est = estimate_system_tools_tokens(&input.system, &input.tools)
+            + estimate_messages_tokens(&input.messages);
+        match reuse {
+            None => {
+                if let Some(ctx_tag) = input.context_id.as_deref()
+                    && (!input.system.is_empty() || !input.tools.is_empty())
+                {
+                    let sys_est = estimate_system_tools_tokens(&input.system, &input.tools);
+                    auto_bounds.push(
+                        SemanticBoundary::immutable_prefix(format!("sys_{ctx_tag}"), sys_est)
+                            .with_message_index(0),
+                    );
+                }
             }
-        }
-        Some(_) => {
-            if let Some(ctx_tag) = input.context_id.as_deref() {
-                let msg_count = input.messages.len();
-                if has_tool_result(delta_slice) {
-                    boundaries.push(SemanticBoundary::tool_turn(
-                        format!("tool_{ctx_tag}_{msg_count}"),
-                        total_est,
-                    ));
-                } else {
-                    boundaries.push(SemanticBoundary {
-                        boundary_id: format!("turn_{ctx_tag}_{msg_count}"),
-                        prefix_token_estimate: Some(total_est),
-                        kind: Some(SemanticBoundaryKind::TurnEnd),
-                        keep_state: Some(true),
-                        ..Default::default()
-                    });
+            Some(_) => {
+                if let Some(ctx_tag) = input.context_id.as_deref() {
+                    let msg_count = input.messages.len();
+                    if has_tool_result(delta_slice) {
+                        auto_bounds.push(SemanticBoundary::tool_turn(
+                            format!("tool_{ctx_tag}_{msg_count}"),
+                            total_est,
+                        ));
+                    } else {
+                        auto_bounds.push(SemanticBoundary {
+                            boundary_id: format!("turn_{ctx_tag}_{msg_count}"),
+                            prefix_token_estimate: Some(total_est),
+                            kind: Some(SemanticBoundaryKind::TurnEnd),
+                            keep_state: Some(true),
+                            ..Default::default()
+                        });
+                    }
                 }
             }
         }
-    }
+        auto_bounds
+    };
 
     CachePolicy {
         read: Some(true),
@@ -221,7 +340,6 @@ fn build_cache_policy(
         ..Default::default()
     }
 }
-
 fn build_submit_params_typed(
     model: &str,
     input: &Request,
@@ -230,7 +348,7 @@ fn build_submit_params_typed(
     idempotency_key: Option<String>,
     semantic_v1: bool,
 ) -> TaskSubmitParams {
-    let max_out = input.options.max_output_tokens;
+    let max_out = input.options.output_budget(model);
     let delta_slice = match reuse {
         Some(Reuse::Held(_, known)) => &input.messages[*known..],
         Some(Reuse::Shared(_)) | None => &input.messages[..],
@@ -249,7 +367,7 @@ fn build_submit_params_typed(
     });
     let tools = encode_tools(&input.tools);
     let generation = GenerationParams {
-        max_output_tokens: Some(if max_out == 0 { 8192 } else { max_out }),
+        max_output_tokens: max_out,
         temperature: overrides.temperature.or(input.options.temperature),
         top_p: input.options.top_p,
         top_k: input.options.top_k,
@@ -299,6 +417,18 @@ fn build_submit_params_typed(
 /// Encode an `octos_llm::Request` into OASP `task.submit` params JSON.
 pub fn build_submit_params(model: &str, input: &Request) -> Value {
     let typed = build_submit_params_typed(model, input, &Overrides::default(), None, None, false);
+    serde_json::to_value(typed).expect("TaskSubmitParams always serializes to JSON")
+}
+
+/// Encode an `octos_llm::Request` into OASP `task.submit` params JSON with explicit
+/// `oasp.semantic.v1` profile negotiation state.
+pub fn build_submit_params_with_semantics(
+    model: &str,
+    input: &Request,
+    semantic_v1: bool,
+) -> Value {
+    let typed =
+        build_submit_params_typed(model, input, &Overrides::default(), None, None, semantic_v1);
     serde_json::to_value(typed).expect("TaskSubmitParams always serializes to JSON")
 }
 
@@ -1334,6 +1464,12 @@ impl OaspProvider {
         Ok(client.subscribe_group_events())
     }
 
+    /// Return the negotiated OASP capability profiles from `oasp/hello`.
+    pub async fn accepted_profiles(&self) -> Result<Vec<String>, Error> {
+        let client = self.client().await.map_err(|(e, _)| e)?;
+        Ok(client.hello().accepted_profiles.clone())
+    }
+
     /// The server context this request continues: either one this provider
     /// already holds (with the count of messages already on the server), or an
     /// externally pre-warmed root context (`OASP_SHARED_CTX_ID`) on Turn 1.
@@ -1461,13 +1597,18 @@ impl OaspProvider {
     ) -> Result<(), (Error, Option<Duration>, bool)> {
         let before = |(error, retry)| (error, retry, false);
         let submit_epoch = client.engine_epoch_id().to_string();
+        let semantic_v1 = client
+            .hello()
+            .accepted_profiles
+            .iter()
+            .any(|p| p == PROFILE_SEMANTIC_V1);
         let mut params = build_submit_params_typed(
             &self.model,
             request,
             &self.set,
             reuse.as_ref(),
             Some(next_idempotency_key()),
-            self.supports_semantic_v1(),
+            semantic_v1 || self.supports_semantic_v1(),
         );
         // A truncation retry can raise the request budget, and a failover
         // can switch deployments after the caller chose its turn budget.
@@ -1809,14 +1950,22 @@ impl SessionControl for OaspProvider {
             }) = parent
             {
                 let client = self.client().await.map_err(|(e, _)| e)?;
-                let sem = self.supports_semantic_v1();
+                let sem = self.supports_semantic_v1()
+                    || client
+                        .hello()
+                        .accepted_profiles
+                        .iter()
+                        .any(|p| p == PROFILE_SEMANTIC_V1);
                 let est =
                     estimate_system_tools_tokens(&system, &tools) + estimate_messages_tokens(&sent);
                 let forked = client
                     .ctx_fork(CtxForkParams {
                         parent_ctx_id: Some(server),
                         semantic_boundaries: sem.then(|| {
-                            vec![SemanticBoundary::branch_point(format!("branch_{id}"), est)]
+                            vec![SemanticBoundary::branch_point(
+                                format!("octos_branch_{id}"),
+                                est,
+                            )]
                         }),
                         semantic_auto: sem.then(SemanticAutoConfig::default_agentic),
                         ..Default::default()
@@ -1880,8 +2029,14 @@ impl SessionControl for OaspProvider {
                     (root_ctx_id, anchors)
                 }
                 None => {
+                    let semantic_v1 = sem
+                        || client
+                            .hello()
+                            .accepted_profiles
+                            .iter()
+                            .any(|p| p == PROFILE_SEMANTIC_V1);
                     let tick = self.next_held_tick();
-                    let declared_boundary = sem.then(|| format!("octos_sys_root_{tick}"));
+                    let declared_boundary = semantic_v1.then(|| format!("octos_sys_root_{tick}"));
                     let sys_est = estimate_system_tools_tokens(system, tools);
                     let forked = client
                         .ctx_fork(CtxForkParams {
@@ -1895,7 +2050,7 @@ impl SessionControl for OaspProvider {
                                         .with_message_index(0),
                                 ]
                             }),
-                            semantic_auto: sem.then(SemanticAutoConfig::default_agentic),
+                            semantic_auto: semantic_v1.then(SemanticAutoConfig::default_agentic),
                             ..Default::default()
                         })
                         .await
@@ -2642,6 +2797,21 @@ mod tests {
         let base = format!("http://{address}");
         let provider = HttpProvider::with(Protocol::Oasp, &base, None, "qwen4".into(), set);
         (provider.unwrap(), calls)
+    }
+
+    #[test]
+    fn oasp_output_budget_uses_catalog_or_explicit_request() {
+        let mut req = ask(None, &[(USER, "test")]);
+        for (model, requested, expected) in [
+            ("gaac/deepseek-v4.1-flash", 0, Some(262_144)),
+            ("custom-unknown", 0, None),
+            ("custom-unknown", 131_072, Some(131_072)),
+        ] {
+            req.options.max_output_tokens = requested;
+            let params =
+                build_submit_params_typed(model, &req, &Overrides::default(), None, None, false);
+            assert_eq!(params.generation.unwrap().max_output_tokens, expected);
+        }
     }
 
     fn ask(context: Option<&str>, messages: &[(Role, &str)]) -> Request {
@@ -4276,6 +4446,179 @@ mod tests {
         assert_eq!(submits.len(), 1);
         assert_eq!(submits[0].1["ctx_id"], "cli-root-ctx");
         assert!(submits[0].1.get("instructions").is_none());
+    }
+
+    #[test]
+    fn semantic_boundaries_align_chat_message_indices_and_gate_on_profile() {
+        use crate::{SemanticBoundaryHint, SemanticBoundaryKindHint};
+
+        let mut req = Request {
+            system: "fixed system prompt".into(),
+            messages: vec![
+                Message::text(Role::User, "inspect the repo"),
+                Message {
+                    role: Role::Assistant,
+                    blocks: vec![
+                        Block::Reasoning {
+                            text: "let me read two files".into(),
+                            signature: None,
+                        },
+                        Block::ToolCall(ToolCall {
+                            id: "c1".into(),
+                            name: "read_file".into(),
+                            arguments: json!({"path": "a.rs"}),
+                            signature: None,
+                            invalid_arguments: false,
+                        }),
+                        Block::ToolCall(ToolCall {
+                            id: "c2".into(),
+                            name: "read_file".into(),
+                            arguments: json!({"path": "b.rs"}),
+                            signature: None,
+                            invalid_arguments: false,
+                        }),
+                    ],
+                },
+                Message {
+                    role: Role::User,
+                    blocks: vec![
+                        Block::ToolResult {
+                            id: "c1".into(),
+                            name: "read_file".into(),
+                            content: vec![Block::Text {
+                                text: "fn a() {}".into(),
+                            }],
+                            is_error: false,
+                        },
+                        Block::ToolResult {
+                            id: "c2".into(),
+                            name: "read_file".into(),
+                            content: vec![Block::Text {
+                                text: "fn b() {}".into(),
+                            }],
+                            is_error: false,
+                        },
+                    ],
+                },
+                Message {
+                    role: Role::Assistant,
+                    blocks: vec![Block::ToolCall(ToolCall {
+                        id: "c3".into(),
+                        name: "exec_command".into(),
+                        arguments: json!({"cmd": "cargo test"}),
+                        signature: None,
+                        invalid_arguments: false,
+                    })],
+                },
+                Message {
+                    role: Role::User,
+                    blocks: vec![Block::ToolResult {
+                        id: "c3".into(),
+                        name: "exec_command".into(),
+                        content: vec![Block::Text {
+                            text: "error: compile failed".into(),
+                        }],
+                        is_error: true,
+                    }],
+                },
+            ],
+            tools: Vec::new(),
+            options: crate::Options {
+                semantic_boundaries: vec![
+                    SemanticBoundaryHint {
+                        boundary_id: "sys_prefix".into(),
+                        message_index: None,
+                        kind: SemanticBoundaryKindHint::ImmutablePrefix,
+                        tier: Some("l2".into()),
+                        keep_state: Some(true),
+                        pin_ttl_ms: None,
+                    },
+                    SemanticBoundaryHint {
+                        boundary_id: "repo_read_2".into(),
+                        message_index: Some(2),
+                        kind: SemanticBoundaryKindHint::ImmutablePrefix,
+                        tier: Some("l2".into()),
+                        keep_state: Some(true),
+                        pin_ttl_ms: None,
+                    },
+                    SemanticBoundaryHint {
+                        boundary_id: "pre_ephemeral_3".into(),
+                        message_index: Some(3),
+                        kind: SemanticBoundaryKindHint::BranchPoint,
+                        tier: Some("l1.5".into()),
+                        keep_state: Some(true),
+                        pin_ttl_ms: None,
+                    },
+                    SemanticBoundaryHint {
+                        boundary_id: "ephemeral_err_4".into(),
+                        message_index: Some(4),
+                        kind: SemanticBoundaryKindHint::Ephemeral,
+                        tier: Some("none".into()),
+                        keep_state: Some(false),
+                        pin_ttl_ms: None,
+                    },
+                ],
+                ..crate::Options::default()
+            },
+            context_id: None,
+        };
+
+        // Without negotiated oasp.semantic.v1 profile, semantic fields stay omitted.
+        let off = build_submit_params_with_semantics("ds4f", &req, false);
+        assert!(off["cache"].get("semantic_boundaries").is_none());
+        assert!(off["cache"].get("semantic_auto").is_none());
+
+        // With oasp.semantic.v1 negotiated, chat indices account for:
+        // [0]=system, [1]=user, [2]=assistant(2 calls), [3]=tool(c1), [4]=tool(c2),
+        // [5]=assistant(c3), [6]=tool(c3).
+        let on = build_submit_params_with_semantics("ds4f", &req, true);
+        let bounds = on["cache"]["semantic_boundaries"].as_array().unwrap();
+        assert_eq!(bounds.len(), 4);
+        assert_eq!(bounds[0]["boundary_id"], "sys_prefix");
+        assert_eq!(bounds[0]["message_index"], 0);
+        assert_eq!(bounds[0]["kind"], "immutable_prefix");
+        assert_eq!(bounds[0]["tier"], "l2");
+        assert_eq!(bounds[0]["keep_state"], true);
+
+        assert_eq!(bounds[1]["boundary_id"], "repo_read_2");
+        assert_eq!(bounds[1]["message_index"], 4);
+        assert_eq!(bounds[1]["kind"], "immutable_prefix");
+        assert_eq!(bounds[1]["tier"], "l2");
+
+        assert_eq!(bounds[2]["boundary_id"], "pre_ephemeral_3");
+        assert_eq!(bounds[2]["message_index"], 5);
+        assert_eq!(bounds[2]["kind"], "branch_point");
+        assert_eq!(bounds[2]["tier"], "l1.5");
+        assert_eq!(bounds[2]["keep_state"], true);
+
+        assert_eq!(bounds[3]["boundary_id"], "ephemeral_err_4");
+        assert_eq!(bounds[3]["message_index"], 6);
+        assert_eq!(bounds[3]["kind"], "ephemeral");
+        assert_eq!(bounds[3]["tier"], "none");
+        assert_eq!(bounds[3]["keep_state"], false);
+
+        // Even under delta continuation (`Reuse::Held`), indices remain aligned to full history.
+        let reuse = Reuse::Held("srv_ctx_1".into(), 3);
+        let cont = build_submit_params_typed(
+            "ds4f",
+            &req,
+            &Overrides::default(),
+            Some(&reuse),
+            None,
+            true,
+        );
+        let cont_val = serde_json::to_value(cont).unwrap();
+        let cont_bounds = cont_val["cache"]["semantic_boundaries"].as_array().unwrap();
+        assert_eq!(cont_bounds[3]["message_index"], 6);
+        assert_eq!(cont_bounds[3]["kind"], "ephemeral");
+
+        // Without system prompt, indices shift cleanly by -1 and system boundary is omitted.
+        req.system.clear();
+        let no_sys = build_submit_params_with_semantics("ds4f", &req, true);
+        let no_sys_bounds = no_sys["cache"]["semantic_boundaries"].as_array().unwrap();
+        assert_eq!(no_sys_bounds.len(), 3);
+        assert_eq!(no_sys_bounds[0]["boundary_id"], "repo_read_2");
+        assert_eq!(no_sys_bounds[0]["message_index"], 3);
     }
 
     #[test]

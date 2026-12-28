@@ -6,6 +6,8 @@ license.workspace = true
 publish = false
 
 [dependencies]
+async-trait.workspace = true
+eyre.workspace = true
 futures = "0.3"
 jsonwebtoken.workspace = true
 oasp-sdk.workspace = true

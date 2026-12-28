@@ -1,25 +1,39 @@
 # Octos
 
-[中文](README-zh.md)
+[中文](README-zh.md) · [Architecture](docs/ARCHITECTURE.md) · [Configuration and usage](docs/CONFIGURATION.md) · [GAAC and OASP](docs/GAAC.md) · [Extensions](docs/EXTENSIONS.md)
 
-> **Looking for legacy modules (`octos-bus`, `browser`, `research`, `office`, `voice`)?**
-> They were extracted into standalone opt-in repos or simplified. See **[`docs/EXTENSIONS.md`](docs/EXTENSIONS.md)** for the full accounting and one-line `octos ext install`. The previous server is preserved on [`release/v2`](https://github.com/octos-org/octos/tree/release/v2).
+The `next` branch contains Octos 3.0, a Rust coding agent with a terminal client and an HTTP/WebSocket server. The CLI and server share the same agent loop, coding tools and workspace policies.
 
-Minimal, fast Rust coding agent harness, thin WebSocket/HTTP server, and CLI.
+## Quick start
 
-Octos 3.0 consists of **7 crates** with a policy-free L1 kernel loop, L0/L1/L2 separation, minimal multi-user auth, and opt-in external extensions over MCP / OUP.
+From a checkout of `next` with the [Rust toolchain used by CI](docs/TESTING.md), install the CLI. For the GAAC example, provide `GAAC_API_KEY` through your secret manager and set `GAAC_MODEL` to a model ID available to your account.
 
-## Architecture (7 crates)
+```bash
+cargo install --locked --path crates/octos-cli
+OCTOS_DATA_DIR="$HOME/.octos-gaac-http" \
+  octos chat --provider gaac \
+  --model "${GAAC_MODEL:?}" --prompt 'Explain the layout of this repository.'
+```
+
+For native OASP, use `--provider gaac-oasp`. See [both examples](docs/GAAC.md) and [other providers](docs/CONFIGURATION.md). Omit `--prompt` in a terminal for an interactive session.
+
+After configuring a profile, use `octos serve --solo --port 8080` for a local Web client. See [server setup](docs/CONFIGURATION.md#serving-clients) for shared deployments and [sandbox behavior](docs/SANDBOX.md) for command execution.
+
+Octos 3.0 consists of **9 crates** with a policy-free L1 kernel loop, L0/L1/L2 separation, built-in three-tier core memory + pure-Rust local embedding engine, minimal multi-user auth, and opt-in external extensions over MCP / OUP.
+
+## Architecture (9 crates)
 
 | Crate | Role |
 |---|---|
-| `crates/octos-llm` | L0 streaming client for OpenAI, OpenAI Responses, Anthropic, Gemini, Vertex AI, and OASP with retry, failover, prompt caching (`cache_read_tokens`), and `effort` passthrough. |
+| `crates/octos-llm` | L0 streaming client for OpenAI, OpenAI Responses, Anthropic, Gemini, Vertex AI, and OASP with retry, failover, prompt caching (`cache_read_tokens`), `effort` passthrough, and pure-Rust HTTP `EmbeddingProvider`. |
+| `crates/octos-embed` | Pure-Rust in-process GGUF embedding inference engine (`EmbeddingGemma-300M`, Q8_0/F16/F32, SentencePiece BPE, Matryoshka 256d, zero C++/CMake, `deny(unsafe_code)`). |
 | `crates/octos-kernel` | L1 policy-free agent loop (`Agent::run`), `Tools` trait, `Hook` policy/telemetry interface, and `Budget`. |
-| `crates/octos-harness` | L2 harness policy hooks, context compaction, core coding tools (`exec_command`, `read_file`, `write_file`, `edit_file`, `apply_patch`, `search`, `subagent`, `workflow_run`), cross-platform sandbox (Linux `bwrap` / Landlock+seccomp, macOS Seatbelt, Windows AppContainer), and MCP client (`stdio` + Streamable HTTP). |
+| `crates/octos-memory` | Built-in three-tier personal memory engine: hot-tier `MEMORY.md`, warm knowledge bank (`bank/`), hybrid BM25 + HNSW `RecallStore`, `EpisodeStore`, injection screening, and locked LLM consolidation (`consolidate`). |
+| `crates/octos-harness` | L2 harness policy hooks, context compaction, core coding & memory tools (`exec_command`, `read_file`, `write_file`, `edit_file`, `apply_patch`, `search`, `subagent`, `workflow_run`, `memory_search`, `memory_load`, `memory_note`, `record_memory_use`), cross-platform sandbox (Linux `bwrap` / Landlock+seccomp, macOS Seatbelt, Windows AppContainer), and MCP client (`stdio` + Streamable HTTP). |
 | `crates/octos-ui-protocol` | Minimal Octos UI Protocol (OUP) JSON-RPC 2.0 wire types and frame codec. |
 | `crates/octos-store` | Unified SQLite + JSONL persistence for sessions, messages, users, one-time login links, team workspace grants, goals/cron, LLM routes, and MCP connectors. |
-| `crates/octos-server` | Thin Axum HTTP + `/api/ui-protocol/ws` server driving `octos-harness` via `HarnessTurnBackend`, supporting solo loopback mode and minimal multi-user / team workspaces. |
-| `crates/octos-cli` | Thin `octos` binary: `chat`, `serve`, `init`, `ext`, `skill`, `mcp`, `goal`, `cron`, `user`, `migrate`. |
+| `crates/octos-server` | Thin Axum HTTP + `/api/ui-protocol/ws` server driving `octos-harness` via `HarnessTurnBackend`, supporting solo loopback mode, profile-isolated `memory/*` RPCs, and minimal multi-user / team workspaces. |
+| `crates/octos-cli` | Thin `octos` binary: `chat`, `serve`, `init`, `ext`, `skill`, `memory`, `mcp`, `goal`, `cron`, `user`, `migrate`. |
 
 ## Upgrading from 2.x
 
@@ -33,48 +47,11 @@ export OCTOS_DATA_DIR="$HOME/.octos-v3"
 ./target/debug/octos migrate --from "$HOME/.octos"
 ```
 
-The import reads profiles, routes, MCP connectors and transcripts, including root sessions without `config.json`. It backs up the configuration and existing destination database before writing. Review keychain warnings and re-enter those secrets. Regular files under each source's `media/` up to 50 MiB can be copied. Missing, external or linked files remain references. Keep the original data for rollback with the [2.x server](https://github.com/octos-org/octos/tree/release/v2) and [matching Web](https://github.com/octos-org/octoscode-web/tree/release/v2). New 3.0 conversations stay in the new directory.
+The import reads profiles, routes, MCP connectors and transcripts, including root sessions without `config.json`. It backs up the configuration and existing destination database before writing. Review keychain warnings and re-enter those secrets. Regular files under each source's `media/` up to 50 MiB can be copied. Missing, external or linked files remain references. For rollback, keep the original data and the matching 2.x server and Web versions. New 3.0 conversations stay in the new directory.
 
-## Quick Start
+## Extensions
 
-```bash
-# Build and test the workspace
-cargo test --workspace --locked
-cargo install --locked --path crates/octos-cli
-
-# Initialize local profile & default LLM route
-octos init --provider openai --base-url https://api.openai.com/v1 --model gpt-5
-
-# Install official on-demand extensions (builds binary, registers MCP, installs SKILL.md)
-octos ext list
-octos ext install web-tools office voice
-
-# Optional: set encrypted env vars (e.g. search API keys) on a stdio MCP connector
-octos mcp env web-tools TAVILY_API_KEY=... BRAVE_API_KEY=...
-
-# Terminal coding agent (interactive or single-shot)
-octos chat --prompt "Inspect this repo and run tests"
-
-# Start local solo server for octoscode-web
-octos serve --solo --port 8080
-
-# Minimal multi-user server + one-time passwordless login link
-octos user create alice@example.com --name "Alice" --admin
-octos user create-login-link alice@example.com --base-url https://octos.example.com
-octos serve --host 0.0.0.0 --port 8080
-
-# Alternatively, use Docker Compose for the server or a single CLI turn
-docker compose up -d
-docker compose --profile chat run --rm octos-chat --prompt "Inspect this repo"
-```
-
-The server uses `OCTOS_ADMIN_TOKEN` for a static administrator token and `GET /healthz` for health checks. Use the installer from the same release as the binary.
-
-At the start of each turn, `octos serve` gets the context window and output limit for the selected model. On OASP, the matching entry in `oasp/hello` supplies the deployment limits. [The model catalog](model_catalog.json) supplies defaults for fields the engine omits. With neither source, Octos uses a 65,536-token window and a 16,384-token output limit. Reasoning effort sets the initial output budget within those limits. The server ignores `OCTOS_CONTEXT_WINDOW` and `OCTOS_MAX_OUTPUT_TOKENS`. For a single CLI run, `octos chat` still accepts `--context-window` and `--max-output-tokens`.
-
-## Official Extensions (Migrated Peripheral Features)
-
-3.0 release bundles (`install.sh`, `install.ps1`, Docker, and Homebrew once `3.0.0` is tagged — `Formula/octos.rb` tracks the latest published stable release tag) ship **`office`** (`octos-office` + `office`, `pptx`, and `designcraft-editorial` skills) pre-bundled and auto-registered out of the box; all other extensions install on demand via `octos ext install`:
+Use `octos ext list` to check the extensions installed with your build. The CLI can install missing extensions on demand.
 
 | Extension | Replaces (2.x) | Standalone Repo | Install / Upgrade |
 |---|---|---|---|

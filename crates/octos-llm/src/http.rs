@@ -26,6 +26,22 @@ const TRANSIENT_MAX_RETRIES: usize = 3;
 const OVERLOAD_MAX_BACKOFF_FACTOR: u32 = 20;
 const STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 const CHAT_FINISH_TAIL_TIMEOUT: Duration = Duration::from_secs(15);
+const MAX_CHAT_FINISH_TAIL_TIMEOUT_SECS: u64 = 300;
+
+fn parse_chat_finish_tail_timeout(raw: Option<&str>) -> Duration {
+    raw.and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|&secs| (1..=MAX_CHAT_FINISH_TAIL_TIMEOUT_SECS).contains(&secs))
+        .map(Duration::from_secs)
+        .unwrap_or(CHAT_FINISH_TAIL_TIMEOUT)
+}
+
+fn default_chat_finish_tail_timeout() -> Duration {
+    parse_chat_finish_tail_timeout(
+        std::env::var("OCTOS_CHAT_TAIL_TIMEOUT_SECS")
+            .ok()
+            .as_deref(),
+    )
+}
 const STREAM_PROGRESS_INTERVAL: Duration = Duration::from_secs(60);
 const MAX_SSE_LINE_BYTES: usize = 1024 * 1024;
 const MAX_SSE_EVENT_BYTES: usize = 4 * 1024 * 1024;
@@ -208,7 +224,7 @@ impl HttpProvider {
                 overload_retries: OVERLOAD_MAX_RETRIES,
                 retry_base_delay: Duration::from_secs(1),
                 stream_idle_timeout: STREAM_IDLE_TIMEOUT,
-                chat_finish_tail_timeout: CHAT_FINISH_TAIL_TIMEOUT,
+                chat_finish_tail_timeout: default_chat_finish_tail_timeout(),
                 progress_report_interval: STREAM_PROGRESS_INTERVAL,
                 oasp: Some(Arc::new(oasp)),
                 vertex_auth: None,
@@ -305,7 +321,7 @@ impl HttpProvider {
             overload_retries: OVERLOAD_MAX_RETRIES,
             retry_base_delay: Duration::from_secs(1),
             stream_idle_timeout: STREAM_IDLE_TIMEOUT,
-            chat_finish_tail_timeout: CHAT_FINISH_TAIL_TIMEOUT,
+            chat_finish_tail_timeout: default_chat_finish_tail_timeout(),
             progress_report_interval: STREAM_PROGRESS_INTERVAL,
             oasp: None,
             vertex_auth: None,
@@ -339,7 +355,7 @@ impl HttpProvider {
             overload_retries: OVERLOAD_MAX_RETRIES,
             retry_base_delay: Duration::from_secs(1),
             stream_idle_timeout: STREAM_IDLE_TIMEOUT,
-            chat_finish_tail_timeout: CHAT_FINISH_TAIL_TIMEOUT,
+            chat_finish_tail_timeout: default_chat_finish_tail_timeout(),
             progress_report_interval: STREAM_PROGRESS_INTERVAL,
             oasp: None,
             vertex_auth: Some(vertex_auth),
@@ -737,7 +753,14 @@ impl HttpProvider {
         }
     }
 
-    async fn run(&self, request: Request, tx: &mpsc::Sender<Result<Event, Error>>) {
+    fn resolve_output_budget(&self, options: &mut crate::Options) {
+        if options.max_output_tokens == 0 {
+            options.max_output_tokens = self.default_max_output_tokens().unwrap_or_default();
+        }
+    }
+
+    async fn run(&self, mut request: Request, tx: &mpsc::Sender<Result<Event, Error>>) {
+        self.resolve_output_budget(&mut request.options);
         if let Some(oasp) = &self.oasp {
             let mut n = 0usize;
             loop {
@@ -887,9 +910,17 @@ impl LlmProvider for HttpProvider {
         Box::pin(async move {
             Some(match self.oasp.as_deref() {
                 Some(oasp) => oasp.model_limits().await,
-                None => crate::model_limits(&self.model).unwrap_or_default(),
+                None => {
+                    let id = crate::catalog_model_id(self.endpoint.as_str(), &self.model);
+                    crate::model_limits(&id).unwrap_or_default()
+                }
             })
         })
+    }
+
+    fn default_max_output_tokens(&self) -> Option<u32> {
+        let id = crate::catalog_model_id(self.endpoint.as_str(), &self.model);
+        crate::model_limits(&id).map(crate::ModelLimits::default_max_output_tokens)
     }
 
     fn stream(&self, request: Request) -> BoxStream<'static, Result<Event, Error>> {
@@ -1227,6 +1258,57 @@ mod tests {
 
     use super::*;
     use crate::{Message, Options, Role, StopReason};
+
+    #[test]
+    fn direct_route_defaults_match_the_catalog_without_rewriting_model_ids() {
+        for suffix in [
+            "",
+            "/v1/",
+            "/v1/chat/completions",
+            "/v1/chat/completions?test=1",
+        ] {
+            let url = format!("https://api.orcarouter.ai{suffix}");
+            let model = "kimi/kimi-k2.6";
+            assert_eq!(
+                crate::catalog_model_id(&url, model),
+                "orcarouter/kimi/kimi-k2.6"
+            );
+            let provider = HttpProvider::new(Protocol::OpenAi, &url, None, model).unwrap();
+            let mut options = Options::default();
+            provider.resolve_output_budget(&mut options);
+            assert_eq!(options.max_output_tokens, 32_768);
+            assert_eq!(provider.model.as_ref(), model);
+            options.max_output_tokens = 12_345;
+            provider.resolve_output_budget(&mut options);
+            assert_eq!(options.max_output_tokens, 12_345);
+        }
+        let id = crate::catalog_model_id(
+            "https://openrouter.ai/api/v1/chat/completions",
+            "minimax/minimax-m4",
+        );
+        assert_eq!(crate::model_limits(&id).unwrap().max_output_tokens, 524_288);
+        for url in [
+            "https://api.orcarouter.ai/proxy/v1/chat/completions",
+            "https://api.orcarouter.ai:444/v1",
+            "https://api.orcarouter.ai.example.org/v1",
+        ] {
+            assert_eq!(
+                crate::catalog_model_id(url, "kimi/kimi-k2.6"),
+                "kimi/kimi-k2.6"
+            );
+        }
+        for (url, id) in [
+            ("https://api.anthropic.com/v1/messages", "anthropic/m"),
+            ("https://api.openai.com/v1/responses", "openai/m"),
+            ("wss://infer.gaac.cloud/v1/oasp/ws", "gaac/m"),
+            (
+                "https://openrouter.ai/api/v1/chat/completions",
+                "openrouter/m",
+            ),
+        ] {
+            assert_eq!(crate::catalog_model_id(url, "m"), id);
+        }
+    }
 
     #[test]
     fn parse_retry_after_and_max_retries_policy() {
@@ -2995,6 +3077,46 @@ mod tests {
             d_gem.block_count(),
             b_gem,
             "consecutive identical pure thoughtSignature must not append duplicate empty Reasoning block"
+        );
+    }
+
+    #[test]
+    fn chat_finish_tail_timeout_bounds() {
+        assert_eq!(
+            parse_chat_finish_tail_timeout(None),
+            Duration::from_secs(15)
+        );
+        assert_eq!(
+            parse_chat_finish_tail_timeout(Some("")),
+            Duration::from_secs(15)
+        );
+        assert_eq!(
+            parse_chat_finish_tail_timeout(Some("0")),
+            Duration::from_secs(15)
+        );
+        assert_eq!(
+            parse_chat_finish_tail_timeout(Some("1")),
+            Duration::from_secs(1)
+        );
+        assert_eq!(
+            parse_chat_finish_tail_timeout(Some(" 30 ")),
+            Duration::from_secs(30)
+        );
+        assert_eq!(
+            parse_chat_finish_tail_timeout(Some("300")),
+            Duration::from_secs(300)
+        );
+        assert_eq!(
+            parse_chat_finish_tail_timeout(Some("301")),
+            Duration::from_secs(15)
+        );
+        assert_eq!(
+            parse_chat_finish_tail_timeout(Some("18446744073709551615")),
+            Duration::from_secs(15)
+        );
+        assert_eq!(
+            parse_chat_finish_tail_timeout(Some("abc")),
+            Duration::from_secs(15)
         );
     }
 }

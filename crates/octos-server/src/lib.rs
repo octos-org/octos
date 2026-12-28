@@ -9,6 +9,7 @@ pub mod harness_backend;
 pub mod hub;
 pub mod mcp;
 pub mod media_proxy;
+pub mod memory;
 pub mod notebook;
 mod notebook_chunk;
 mod notebook_citations;
@@ -51,6 +52,7 @@ use crate::files::MAX_UPLOAD_BYTES;
 use crate::goal::GoalRunner;
 use crate::hub::{SessionHub, new_shared_hub};
 use crate::mcp::{McpManager, new_shared_mcp_manager};
+use crate::memory::{MemoryManager, new_shared_memory_manager};
 
 /// Minimal server runtime configuration.
 #[derive(Debug, Clone)]
@@ -82,6 +84,7 @@ pub struct AppState {
     pub store: Arc<Store>,
     pub backend: Arc<dyn TurnBackend>,
     pub mcp: Arc<McpManager>,
+    pub memory: Arc<MemoryManager>,
     pub hub: Arc<SessionHub>,
     pub goals: Arc<GoalRunner>,
     pub shutdown_tx: Option<watch::Sender<bool>>,
@@ -93,20 +96,8 @@ impl AppState {
         store: Arc<Store>,
         backend: Arc<dyn TurnBackend>,
     ) -> Arc<Self> {
-        let backfilled = session_title::backfill_placeholder_titles(&store);
-        if backfilled > 0 {
-            tracing::info!(count = backfilled, "backfilled placeholder session titles");
-        }
-        Arc::new(Self {
-            instance_id: format!("srv_{}", Uuid::now_v7().simple()),
-            config,
-            store,
-            backend,
-            mcp: new_shared_mcp_manager(),
-            hub: new_shared_hub(),
-            goals: Arc::new(GoalRunner::new()),
-            shutdown_tx: None,
-        })
+        let memory = new_shared_memory_manager(store.data_dir().to_path_buf());
+        Self::with_memory(config, store, backend, memory, None)
     }
 
     pub fn with_shutdown(
@@ -114,6 +105,17 @@ impl AppState {
         store: Arc<Store>,
         backend: Arc<dyn TurnBackend>,
         shutdown_tx: watch::Sender<bool>,
+    ) -> Arc<Self> {
+        let memory = new_shared_memory_manager(store.data_dir().to_path_buf());
+        Self::with_memory(config, store, backend, memory, Some(shutdown_tx))
+    }
+
+    pub fn with_memory(
+        config: ServerConfig,
+        store: Arc<Store>,
+        backend: Arc<dyn TurnBackend>,
+        memory: Arc<MemoryManager>,
+        shutdown_tx: Option<watch::Sender<bool>>,
     ) -> Arc<Self> {
         let backfilled = session_title::backfill_placeholder_titles(&store);
         if backfilled > 0 {
@@ -125,9 +127,10 @@ impl AppState {
             store,
             backend,
             mcp: new_shared_mcp_manager(),
+            memory,
             hub: new_shared_hub(),
             goals: Arc::new(GoalRunner::new()),
-            shutdown_tx: Some(shutdown_tx),
+            shutdown_tx,
         })
     }
 }
@@ -284,9 +287,20 @@ pub async fn serve(
     store: Arc<Store>,
     backend: Arc<dyn TurnBackend>,
 ) -> Result<()> {
+    let memory = new_shared_memory_manager(store.data_dir().to_path_buf());
+    serve_with_memory(config, store, backend, memory).await
+}
+
+/// Bind and run the Axum server sharing a pre-constructed [`MemoryManager`] with the backend.
+pub async fn serve_with_memory(
+    config: ServerConfig,
+    store: Arc<Store>,
+    backend: Arc<dyn TurnBackend>,
+    memory: Arc<MemoryManager>,
+) -> Result<()> {
     let bind = config.bind_addr;
     let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
-    let state = AppState::with_shutdown(config, store, backend, shutdown_tx.clone());
+    let state = AppState::with_memory(config, store, backend, memory, Some(shutdown_tx.clone()));
     GoalRunner::spawn(state.clone(), shutdown_rx.clone());
     let app = build_router(state.clone());
 
@@ -561,7 +575,7 @@ mod tests {
             .header("Connection", "Upgrade")
             .header("Upgrade", "websocket")
             .header("Sec-WebSocket-Version", "13")
-            .header("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ==")
+            .header("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ==") // gitleaks:allow
             .header(
                 "Sec-WebSocket-Protocol",
                 format!("octos.bearer, {admin_sess}"),
@@ -748,7 +762,7 @@ mod tests {
             .header("Connection", "Upgrade")
             .header("Upgrade", "websocket")
             .header("Sec-WebSocket-Version", "13")
-            .header("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ==")
+            .header("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ==") // gitleaks:allow
             .header(
                 "Sec-WebSocket-Protocol",
                 format!("octos.bearer, {dev_sess}"),
@@ -1368,7 +1382,7 @@ mod tests {
             .header("Connection", "Upgrade")
             .header("Upgrade", "websocket")
             .header("Sec-WebSocket-Version", "13")
-            .header("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ==")
+            .header("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ==") // gitleaks:allow
             .header("Sec-WebSocket-Protocol", format!("octos.bearer, {bob_tok}"))
             .body(())
             .unwrap();
@@ -1390,7 +1404,7 @@ mod tests {
             .header("Connection", "Upgrade")
             .header("Upgrade", "websocket")
             .header("Sec-WebSocket-Version", "13")
-            .header("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ==")
+            .header("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ==") // gitleaks:allow
             .header("Sec-WebSocket-Protocol", format!("octos.bearer, {bob_tok}"))
             .body(())
             .unwrap();
@@ -1519,7 +1533,7 @@ mod tests {
             .header("Connection", "Upgrade")
             .header("Upgrade", "websocket")
             .header("Sec-WebSocket-Version", "13")
-            .header("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ==")
+            .header("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ==") // gitleaks:allow
             .header(
                 "Sec-WebSocket-Protocol",
                 format!("octos.bearer, {demoted_tok}"),
@@ -2245,7 +2259,7 @@ mod tests {
                 .header("Connection", "Upgrade")
                 .header("Upgrade", "websocket")
                 .header("Sec-WebSocket-Version", "13")
-                .header("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ==")
+                .header("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ==") // gitleaks:allow
                 .header("Sec-WebSocket-Protocol", format!("octos.bearer, {tok}"))
                 .body(())
                 .unwrap();

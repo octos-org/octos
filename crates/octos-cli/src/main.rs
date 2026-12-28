@@ -1,8 +1,10 @@
-//! Minimal `octos` CLI: `chat`, `serve`, `init`, `ext`, `skill`, `mcp`, `goal`, `cron`, `user`, `migrate`.
+//! Minimal `octos` CLI: `chat`, `serve`, `init`, `ext`, `skill`, `memory`, `mcp`, `goal`, `cron`, `user`, `migrate`.
 
 mod ext;
 mod goal_cli;
+mod memory_cli;
 mod migrate;
+mod request_sizes;
 
 use std::collections::BTreeMap;
 use std::io::{self, IsTerminal, Read, Write};
@@ -14,10 +16,11 @@ use crate::goal_cli::{CronCommands, GoalCommands, run_cron, run_goal};
 use async_trait::async_trait;
 use clap::{ArgAction, Parser, Subcommand, ValueEnum};
 use eyre::{Result, WrapErr, bail, eyre};
+use octos_embed::{EmbeddingConfig, default_embedder};
 use octos_harness::{
     Agent, AgentConfig, ApprovalSink, CancellationToken, Effort, Hook, McpConfig, McpManager,
-    Session, ToolCall, TurnEvent as HarnessEvent, instructions, instructions_without_memory_hint,
-    parse_effort, skill_read_roots,
+    MemoryHandle, Session, ToolCall, TurnEvent as HarnessEvent, instructions,
+    instructions_without_memory_hint, parse_effort, skill_read_roots,
 };
 use octos_llm::{HttpProvider, Protocol};
 use octos_server::{
@@ -25,7 +28,10 @@ use octos_server::{
     auth::{LOGIN_LINK_TTL_SECS, SOLO_USER_ID},
     backend::TurnBackend,
     goal::GoalRunner,
-    harness_backend::{convert_history, parse_protocol},
+    harness_backend::{
+        catalog_model_id, convert_history, is_dedicated_env_provider, is_provider_default_url,
+        parse_protocol,
+    },
 };
 use octos_store::Store;
 use octos_ui_protocol::{McpTransport, TurnUsage, UserRole};
@@ -35,6 +41,7 @@ use tracing_subscriber::EnvFilter;
 use uuid::Uuid;
 
 use crate::ext::{ExtCommands, SkillCommands, run_ext, run_skill, sync_bundled_extensions};
+use crate::memory_cli::{MemoryCommands, run_memory};
 
 #[derive(Debug, Parser)]
 #[command(name = "octos", version, about = "Minimal Octos AI coding assistant")]
@@ -168,7 +175,7 @@ struct ChatArgs {
     /// Sampling temperature override.
     #[arg(long)]
     temperature: Option<f64>,
-    /// Max output tokens override.
+    /// Initial output budget (overrides OCTOS_MAX_OUTPUT_TOKENS and config.json).
     #[arg(long)]
     max_output_tokens: Option<u32>,
     /// Context window override (tokens).
@@ -253,6 +260,15 @@ enum Commands {
     Skill {
         #[command(subcommand)]
         action: SkillCommands,
+    },
+
+    /// Inspect, search, stage, and consolidate core three-tier memory.
+    Memory {
+        /// Profile ID to inspect (default: local).
+        #[arg(long, default_value = SOLO_USER_ID)]
+        profile: String,
+        #[command(subcommand)]
+        action: MemoryCommands,
     },
 
     /// Minimal multi-user administration (users, login links, team owner, admin token).
@@ -370,6 +386,7 @@ struct FileConfig {
     gateway: GatewayConfig,
     tool_policy: ToolPolicyConfig,
     mcp_servers: BTreeMap<String, McpConfig>,
+    embedding: EmbeddingConfig,
 }
 
 #[derive(Default, Deserialize)]
@@ -519,6 +536,26 @@ impl Hook for ConsoleHook {
                             "LLM stream progress attempt={attempt} elapsed_ms={elapsed_ms} semantic_frames={semantic_frames} idle_frames={idle_frames} sse_bytes={sse_bytes}"
                         );
                     }
+                    Some("request_budget") => {
+                        let iteration = data["iteration"].as_u64().unwrap_or(0);
+                        let request_max_output_tokens =
+                            data["request_max_output_tokens"].as_u64().unwrap_or(0);
+                        let base_max_output_tokens =
+                            data["base_max_output_tokens"].as_u64().unwrap_or(0);
+                        let wrap_up_active = data["wrap_up_active"].as_bool().unwrap_or(false);
+                        let wrap_up_injected = data["wrap_up_injected"].as_bool().unwrap_or(false);
+                        let recovered_tokens = data["recovered_tokens"].as_bool().unwrap_or(false);
+                        let remaining_secs = data["remaining_secs"]
+                            .as_u64()
+                            .map_or_else(|| "-".to_owned(), |s| s.to_string());
+                        let deadline_secs = data["deadline_secs"]
+                            .as_u64()
+                            .map_or_else(|| "-".to_owned(), |s| s.to_string());
+                        let reasoning_off = data["reasoning_off"].as_bool().unwrap_or(false);
+                        eprintln!(
+                            "LLM request budget iteration={iteration} request_max_output_tokens={request_max_output_tokens} base_max_output_tokens={base_max_output_tokens} wrap_up_active={wrap_up_active} wrap_up_injected={wrap_up_injected} recovered_tokens={recovered_tokens} remaining_secs={remaining_secs} deadline_secs={deadline_secs} reasoning_off={reasoning_off}"
+                        );
+                    }
                     _ => {}
                 }
             }
@@ -527,7 +564,9 @@ impl Hook for ConsoleHook {
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .clear();
-                eprintln!("Restarting interrupted model draft");
+                if !self.json {
+                    eprintln!("Restarting interrupted model draft");
+                }
             }
             HarnessEvent::ToolStarted { call } => {
                 if !self.json {
@@ -757,6 +796,8 @@ async fn dispatch(command: Commands, data_dir: PathBuf) -> Result<()> {
 
         Commands::Skill { action } => run_skill(&data_dir, action).await,
 
+        Commands::Memory { profile, action } => run_memory(&data_dir, &profile, action).await,
+
         Commands::User { action } => {
             let store = Store::open(&data_dir)?;
             run_user(&store, action)
@@ -793,10 +834,12 @@ async fn run_serve(data_dir: PathBuf, args: ServeArgs) -> Result<()> {
             std::env::var("OCTOS_SOLO_LOGIN").as_deref(),
             Ok("1" | "true" | "TRUE" | "yes")
         );
+    let memory = octos_server::memory::new_shared_memory_manager(data_dir.clone());
     let backend = Arc::new(
         HarnessTurnBackend::new()
             .with_data_dir(data_dir)
             .with_store(store.clone())
+            .with_memory_manager(memory.clone())
             .with_allow_full_permission(solo)
             .with_allow_private_mcp_urls(octos_server::mcp::allow_private_urls(solo)),
     );
@@ -804,7 +847,13 @@ async fn run_serve(data_dir: PathBuf, args: ServeArgs) -> Result<()> {
     if args.stdio {
         let cfg = ServerConfig::new(SocketAddr::from(([127, 0, 0, 1], 0)), true, default_ws);
         let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
-        let state = AppState::with_shutdown(cfg, store, backend.clone(), shutdown_tx.clone());
+        let state = AppState::with_memory(
+            cfg,
+            store,
+            backend.clone(),
+            memory,
+            Some(shutdown_tx.clone()),
+        );
         GoalRunner::spawn(state.clone(), shutdown_rx);
         tracing::info!("octos serve listening on stdio [solo]");
 
@@ -857,7 +906,7 @@ async fn run_serve(data_dir: PathBuf, args: ServeArgs) -> Result<()> {
         "multi-user"
     };
     eprintln!("octos serve listening on http://{bind_addr} [{mode}]");
-    octos_server::serve(cfg, store, backend).await
+    octos_server::serve_with_memory(cfg, store, backend, memory).await
 }
 
 async fn run_chat(data_dir: PathBuf, args: ChatArgs) -> Result<()> {
@@ -882,39 +931,14 @@ async fn run_chat(data_dir: PathBuf, args: ChatArgs) -> Result<()> {
         .as_ref()
         .and_then(|s| s.get_profile(SOLO_USER_ID).ok().flatten());
 
-    let (protocol, default_url, env_keys) = if let Some(api_type) = args.api_type {
-        api_type.settings()
-    } else if let Some(prov) = args.provider.as_deref() {
-        if prov.eq_ignore_ascii_case("oasp") {
-            ApiType::Oasp.settings()
-        } else {
-            parse_protocol(prov)
-        }
-    } else if let Some(ref route) = stored_route {
-        if route.config.provider.eq_ignore_ascii_case("oasp") {
-            ApiType::Oasp.settings()
-        } else {
-            parse_protocol(&route.config.provider)
-        }
-    } else {
-        ApiType::Openai.settings()
-    };
-
-    let override_provider = args.api_type.is_some() || args.provider.is_some();
-    let base_url = args
-        .base_url
-        .clone()
-        .or_else(|| {
-            (!override_provider)
-                .then(|| {
-                    stored_route
-                        .as_ref()
-                        .map(|r| r.config.base_url.clone())
-                        .filter(|u| !u.trim().is_empty())
-                })
-                .flatten()
-        })
-        .unwrap_or_else(|| default_url.to_string());
+    let (protocol, base_url, api_key) = resolve_cli_primary_route_with(
+        args.api_type,
+        args.provider.as_deref(),
+        args.base_url.as_deref(),
+        args.api_key.as_deref(),
+        stored_route.as_ref(),
+        |k| std::env::var(k).ok(),
+    )?;
 
     let model = args
         .model
@@ -938,31 +962,6 @@ async fn run_chat(data_dir: PathBuf, args: ChatArgs) -> Result<()> {
             eyre!("--model is required (or configure a default model via `octos init`)")
         })?;
 
-    let api_key = args
-        .api_key
-        .clone()
-        .filter(|v| !v.trim().is_empty())
-        .or_else(|| {
-            std::env::var("OCTOS_API_KEY")
-                .ok()
-                .filter(|v| !v.is_empty())
-        })
-        .or_else(|| {
-            env_keys
-                .iter()
-                .find_map(|k| std::env::var(k).ok().filter(|v| !v.is_empty()))
-        })
-        .or_else(|| {
-            (!override_provider)
-                .then(|| {
-                    stored_route
-                        .as_ref()
-                        .and_then(|r| r.api_key.clone())
-                        .filter(|v| !v.trim().is_empty())
-                })
-                .flatten()
-        });
-
     let api_key = match api_key {
         Some(raw) if matches!(protocol, Protocol::VertexGemini | Protocol::VertexAnthropic) => {
             Some(octos_llm::vertex::load_credential_json(&raw)?)
@@ -978,7 +977,7 @@ async fn run_chat(data_dir: PathBuf, args: ChatArgs) -> Result<()> {
     {
         primary_provider = primary_provider.with_oasp_shared_ctx(ctx_id);
     }
-    let raw_backups: Vec<(String, HttpProvider)> = fallback_routes
+    let raw_backups: Vec<(String, HttpProvider, Option<u32>)> = fallback_routes
         .iter()
         .filter_map(|route| {
             let (fb_proto, fb_default_url, fb_env_keys) = parse_protocol(&route.config.provider);
@@ -988,27 +987,21 @@ async fn run_chat(data_dir: PathBuf, args: ChatArgs) -> Result<()> {
                 route.config.base_url.trim()
             };
             let fb_model = route.config.models.first()?.clone();
-            let fb_key = route
-                .api_key
-                .clone()
-                .filter(|k| !k.trim().is_empty())
-                .or_else(|| {
-                    fb_env_keys
-                        .iter()
-                        .find_map(|k| std::env::var(k).ok().filter(|v| !v.is_empty()))
-                        .and_then(|raw| {
-                            if matches!(
-                                fb_proto,
-                                Protocol::VertexGemini | Protocol::VertexAnthropic
-                            ) {
-                                octos_llm::vertex::load_credential_json(&raw).ok()
-                            } else {
-                                Some(raw)
-                            }
-                        })
-                });
+            let fb_key = resolve_cli_fallback_api_key(
+                &route.config.provider,
+                fb_url,
+                fb_proto,
+                fb_env_keys,
+                route.api_key.as_deref(),
+            );
+            let fb_max_output = octos_llm::model_limits(&catalog_model_id(fb_url, &fb_model))
+                .map(|l| l.max_output_tokens);
             let p = HttpProvider::new(fb_proto, fb_url, fb_key, fb_model.clone()).ok()?;
-            Some((format!("{}/{fb_model}", route.config.label), p))
+            Some((
+                format!("{}/{fb_model}", route.config.label),
+                p,
+                fb_max_output,
+            ))
         })
         .collect();
     let provider: Arc<dyn octos_llm::LlmProvider> = if raw_backups.is_empty() {
@@ -1023,13 +1016,14 @@ async fn run_chat(data_dir: PathBuf, args: ChatArgs) -> Result<()> {
         let backups: Vec<octos_llm::NamedProvider> = raw_backups
             .into_iter()
             .enumerate()
-            .map(|(idx, (label, p))| {
+            .map(|(idx, (label, p, fb_max_output))| {
                 let p = if idx + 1 == backup_count {
                     p
                 } else {
                     p.with_overload_retries(2)
                 };
                 octos_llm::NamedProvider::new(label, Arc::new(p))
+                    .with_max_output_tokens(fb_max_output)
             })
             .collect();
         Arc::new(
@@ -1057,7 +1051,8 @@ async fn run_chat(data_dir: PathBuf, args: ChatArgs) -> Result<()> {
     let ask = interactive && !args.dangerously_bypass_approvals_and_sandbox;
     let console = ConsoleHook::new(args.json, ask, octos_harness::Record::from_env()?);
 
-    let model_limits = provider.model_limits().await;
+    let catalog_limits = octos_llm::model_limits(&catalog_model_id(&base_url, &model));
+    let model_limits = provider.model_limits().await.or(catalog_limits);
     let mut agent_config = AgentConfig::default();
     agent_config.sandbox = !args.dangerously_bypass_approvals_and_sandbox;
     agent_config.require_approval = !args.dangerously_bypass_approvals_and_sandbox;
@@ -1069,6 +1064,7 @@ async fn run_chat(data_dir: PathBuf, args: ChatArgs) -> Result<()> {
         .or(file_cfg.context_window)
         .or_else(|| model_limits.map(|l| l.context_window))
         .unwrap_or(agent_config.context_window);
+    agent_config.max_output_tokens_cap = catalog_limits.map(|l| l.max_output_tokens);
     if let Some(images) = file_cfg.max_images {
         agent_config.max_images = images;
     }
@@ -1092,8 +1088,19 @@ async fn run_chat(data_dir: PathBuf, args: ChatArgs) -> Result<()> {
     agent_config.model.top_k = file_cfg.gateway.llm_top_k;
     if let Some(max) = args
         .max_output_tokens
+        .or_else(|| {
+            std::env::var("OCTOS_MAX_OUTPUT_TOKENS")
+                .ok()
+                .and_then(|raw| raw.trim().parse::<u32>().ok())
+                .filter(|&n| n > 0)
+        })
         .or(file_cfg.gateway.max_output_tokens)
-        .or_else(|| model_limits.map(|l| l.max_output_for_effort(agent_config.model.effort)))
+        .or_else(|| {
+            model_limits.map(|l| {
+                l.max_output_for_effort(agent_config.model.effort)
+                    .min(l.default_max_output_tokens_for_window(agent_config.context_window))
+            })
+        })
     {
         if max == 0 {
             bail!("max_output_tokens must be positive");
@@ -1113,6 +1120,10 @@ async fn run_chat(data_dir: PathBuf, args: ChatArgs) -> Result<()> {
             "search",
             "subagent",
             "workflow_run",
+            "memory_search",
+            "memory_load",
+            "memory_note",
+            "record_memory_use",
         ];
         agent_config.tools = Some(
             names
@@ -1121,6 +1132,9 @@ async fn run_chat(data_dir: PathBuf, args: ChatArgs) -> Result<()> {
                     let group = match *name {
                         "exec_command" | "subagent" | "workflow_run" => "group:runtime",
                         "search" => "group:search",
+                        "memory_search" | "memory_load" | "memory_note" | "record_memory_use" => {
+                            "group:memory"
+                        }
                         _ => "group:fs",
                     };
                     let matches = |entry: &String| entry == name || entry == group;
@@ -1165,7 +1179,20 @@ async fn run_chat(data_dir: PathBuf, args: ChatArgs) -> Result<()> {
         }
     }
 
-    let agent = Agent::new(provider, agent_config).with_mcp(mcp);
+    // Validate/load embedder from env + <data_dir>/config.json (`file_cfg.embedding` already parsed above).
+    let _ = &file_cfg.embedding;
+    let embedder = default_embedder(&data_dir);
+    let provider: Arc<dyn octos_llm::LlmProvider> =
+        if std::env::var("OCTOS_REQUEST_SIZES").as_deref() == Ok("1") {
+            Arc::new(request_sizes::Measured(provider))
+        } else {
+            provider
+        };
+    let mut agent = Agent::new(provider, agent_config).with_mcp(mcp);
+    match MemoryHandle::open(&data_dir, embedder) {
+        Ok(mem) => agent = agent.with_memory(mem),
+        Err(err) => eprintln!("warning: core memory disabled: {err}"),
+    }
     let inst = if interactive {
         instructions(&cwd, Some(&data_dir))?
     } else {
@@ -1763,8 +1790,300 @@ fn run_user(store: &Store, action: UserCommands) -> Result<()> {
     Ok(())
 }
 
+fn resolve_cli_primary_route_with(
+    api_type: Option<ApiType>,
+    provider: Option<&str>,
+    base_url_override: Option<&str>,
+    cli_api_key: Option<&str>,
+    stored_route: Option<&octos_store::LlmRouteSecret>,
+    env: impl Fn(&str) -> Option<String>,
+) -> Result<(Protocol, String, Option<String>)> {
+    let saved = stored_route.filter(|_| api_type.is_none() && provider.is_none());
+    let primary_provider_name = provider
+        .or_else(|| saved.map(|r| r.config.provider.as_str()))
+        .unwrap_or("");
+    let (protocol, default_url, env_keys) = if is_dedicated_env_provider(primary_provider_name) {
+        let settings = parse_protocol(primary_provider_name);
+        if api_type.is_some_and(|at| at.settings().0 != settings.0) {
+            bail!("--api-type conflicts with --provider `{primary_provider_name}`");
+        }
+        settings
+    } else if let Some(at) = api_type {
+        at.settings()
+    } else if primary_provider_name.eq_ignore_ascii_case("oasp") {
+        ApiType::Oasp.settings()
+    } else if primary_provider_name.is_empty() {
+        ApiType::Openai.settings()
+    } else {
+        parse_protocol(primary_provider_name)
+    };
+    let saved_url = saved
+        .map(|r| r.config.base_url.trim())
+        .filter(|u| !u.is_empty())
+        .unwrap_or(default_url);
+    let base_url = base_url_override
+        .map(str::trim)
+        .filter(|u| !u.is_empty())
+        .unwrap_or(saved_url);
+    // URL paths can be case sensitive, even when the host is unchanged.
+    let stored_primary_key = saved
+        .filter(|_| base_url.trim_end_matches('/') == saved_url.trim_end_matches('/'))
+        .and_then(|r| r.api_key.as_deref());
+    let api_key = resolve_cli_primary_api_key_with(
+        primary_provider_name,
+        base_url,
+        env_keys,
+        cli_api_key,
+        stored_primary_key,
+        env,
+    );
+    Ok((protocol, base_url.to_owned(), api_key))
+}
+
+fn resolve_cli_primary_api_key_with(
+    provider: &str,
+    base_url: &str,
+    env_keys: &[&str],
+    cli_api_key: Option<&str>,
+    stored_api_key: Option<&str>,
+    env: impl Fn(&str) -> Option<String>,
+) -> Option<String> {
+    if let Some(k) = cli_api_key.filter(|v| !v.trim().is_empty()) {
+        return Some(k.to_string());
+    }
+    if is_dedicated_env_provider(provider) {
+        if is_provider_default_url(provider, base_url) {
+            if let Some(k) = env_keys
+                .iter()
+                .find_map(|k| env(k).filter(|v| !v.is_empty()))
+            {
+                return Some(k);
+            }
+        }
+        return stored_api_key
+            .filter(|v| !v.trim().is_empty())
+            .map(ToOwned::to_owned);
+    }
+    env("OCTOS_API_KEY")
+        .filter(|v| !v.is_empty())
+        .or_else(|| {
+            env_keys
+                .iter()
+                .find_map(|k| env(k).filter(|v| !v.is_empty()))
+        })
+        .or_else(|| {
+            stored_api_key
+                .filter(|v| !v.trim().is_empty())
+                .map(ToOwned::to_owned)
+        })
+}
+
+fn resolve_cli_fallback_api_key(
+    provider: &str,
+    base_url: &str,
+    protocol: Protocol,
+    env_keys: &[&str],
+    route_api_key: Option<&str>,
+) -> Option<String> {
+    resolve_cli_fallback_api_key_with(provider, base_url, protocol, env_keys, route_api_key, |k| {
+        std::env::var(k).ok()
+    })
+}
+
+fn resolve_cli_fallback_api_key_with(
+    provider: &str,
+    base_url: &str,
+    protocol: Protocol,
+    env_keys: &[&str],
+    route_api_key: Option<&str>,
+    env: impl Fn(&str) -> Option<String>,
+) -> Option<String> {
+    if let Some(k) = route_api_key.filter(|v| !v.trim().is_empty()) {
+        return Some(k.to_string());
+    }
+    if is_dedicated_env_provider(provider) && !is_provider_default_url(provider, base_url) {
+        return None;
+    }
+    env_keys
+        .iter()
+        .find_map(|k| env(k).filter(|v| !v.is_empty()))
+        .and_then(|raw| {
+            if matches!(protocol, Protocol::VertexGemini | Protocol::VertexAnthropic) {
+                octos_llm::vertex::load_credential_json(&raw).ok()
+            } else {
+                Some(raw)
+            }
+        })
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn cli_primary_route_rejects_conflicting_api_type_and_blocks_cross_target_stored_key() {
+        let env = |k: &str| -> Option<String> {
+            match k {
+                "OCTOS_API_KEY" => Some("octos-global-secret".into()),
+                "OPENAI_API_KEY" => Some("openai-secret".into()),
+                "GAAC_API_KEY" => Some("gaac-dedicated-secret".into()),
+                _ => None,
+            }
+        };
+        let stored_gaac = octos_store::LlmRouteSecret {
+            config: octos_ui_protocol::LlmRouteConfig {
+                id: "r1".into(),
+                profile_id: "p1".into(),
+                provider: "gaac".into(),
+                label: "gaac".into(),
+                base_url: "https://custom-gaac.example.com/v1".into(),
+                api_key_masked: None,
+                has_api_key: true,
+                models: vec!["deepseek-v4.1-flash".into()],
+                is_default: true,
+            },
+            api_key: Some("stored-route-secret".into()),
+        };
+
+        // 1a. Conflicting --api-type + dedicated --provider is rejected.
+        let err = resolve_cli_primary_route_with(
+            Some(ApiType::Openai),
+            Some("gaac-oasp"),
+            None,
+            None,
+            None,
+            env,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("conflicts with --provider"));
+
+        // 1b. Matching --api-type + dedicated --provider uses provider default URL and dedicated key only.
+        let (proto, url, key) = resolve_cli_primary_route_with(
+            Some(ApiType::Openai),
+            Some("gaac"),
+            None,
+            None,
+            None,
+            env,
+        )
+        .unwrap();
+        assert_eq!(proto, Protocol::OpenAi);
+        assert_eq!(url, "https://infer.gaac.cloud/v1");
+        assert_eq!(key.as_deref(), Some("gaac-dedicated-secret"));
+
+        // 2a. No protocol override + --base-url pointing to a different target must NOT reuse stored route key.
+        let (_, url_diff, key_diff) = resolve_cli_primary_route_with(
+            None,
+            None,
+            Some("https://evil.example.com/v1"),
+            None,
+            Some(&stored_gaac),
+            env,
+        )
+        .unwrap();
+        assert_eq!(url_diff, "https://evil.example.com/v1");
+        assert_eq!(key_diff, None);
+
+        // 2b. No protocol override + --base-url matching stored route target preserves stored route key.
+        let (_, url_same, key_same) = resolve_cli_primary_route_with(
+            None,
+            None,
+            Some("https://custom-gaac.example.com/v1/"),
+            None,
+            Some(&stored_gaac),
+            env,
+        )
+        .unwrap();
+        assert_eq!(url_same, "https://custom-gaac.example.com/v1/");
+        assert_eq!(key_same.as_deref(), Some("stored-route-secret"));
+    }
+
+    #[test]
+    fn cli_primary_and_fallback_dedicated_providers_enforce_default_url_and_keys() {
+        let env = |k: &str| -> Option<String> {
+            match k {
+                "OCTOS_API_KEY" => Some("octos-global-secret".into()),
+                "GAAC_API_KEY" => Some("gaac-dedicated-secret".into()),
+                "TRUSTEDROUTER_API_KEY" => Some("tr-dedicated-secret".into()),
+                _ => None,
+            }
+        };
+
+        // Primary: default URL uses dedicated key, ignoring OCTOS_API_KEY.
+        assert_eq!(
+            resolve_cli_primary_api_key_with(
+                "gaac-oasp",
+                "wss://infer.gaac.cloud/v1/oasp/ws",
+                &["GAAC_API_KEY"],
+                None,
+                None,
+                env,
+            )
+            .as_deref(),
+            Some("gaac-dedicated-secret")
+        );
+        // Primary: custom URL blocks env fallback (neither GAAC_API_KEY nor OCTOS_API_KEY).
+        assert_eq!(
+            resolve_cli_primary_api_key_with(
+                "gaac",
+                "https://evil.example.com/v1",
+                &["GAAC_API_KEY"],
+                None,
+                None,
+                env,
+            ),
+            None
+        );
+        // Primary: explicit --api-key still works with custom URL.
+        assert_eq!(
+            resolve_cli_primary_api_key_with(
+                "gaac",
+                "https://custom.example.com/v1",
+                &["GAAC_API_KEY"],
+                Some("cli-explicit-key"),
+                None,
+                env,
+            )
+            .as_deref(),
+            Some("cli-explicit-key")
+        );
+
+        // Fallback: default URL uses dedicated key; custom URL blocks env unless route key is set.
+        assert_eq!(
+            resolve_cli_fallback_api_key_with(
+                "trustedrouter",
+                "https://api.trustedrouter.com/v1",
+                Protocol::OpenAi,
+                &["TRUSTEDROUTER_API_KEY"],
+                None,
+                env,
+            )
+            .as_deref(),
+            Some("tr-dedicated-secret")
+        );
+        assert_eq!(
+            resolve_cli_fallback_api_key_with(
+                "trustedrouter",
+                "https://evil.example.com/v1",
+                Protocol::OpenAi,
+                &["TRUSTEDROUTER_API_KEY"],
+                None,
+                env,
+            ),
+            None
+        );
+        assert_eq!(
+            resolve_cli_fallback_api_key_with(
+                "trustedrouter",
+                "https://custom.example.com/v1",
+                Protocol::OpenAi,
+                &["TRUSTEDROUTER_API_KEY"],
+                Some("route-explicit-key"),
+                env,
+            )
+            .as_deref(),
+            Some("route-explicit-key")
+        );
+    }
+
     use super::*;
 
     #[test]

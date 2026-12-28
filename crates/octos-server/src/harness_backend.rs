@@ -130,6 +130,7 @@ pub struct HarnessTurnBackend {
     session_allowed_tools: SessionAllowedMap,
     data_dir: Option<PathBuf>,
     store: Option<Arc<octos_store::Store>>,
+    memory: Option<Arc<crate::memory::MemoryManager>>,
     provider_override: Option<Arc<dyn LlmProvider>>,
     allow_full_permission: bool,
     allow_private_mcp_urls: bool,
@@ -155,6 +156,7 @@ impl HarnessTurnBackend {
             session_allowed_tools: Arc::new(StdMutex::new(HashMap::new())),
             data_dir: None,
             store: None,
+            memory: None,
             provider_override: None,
             allow_full_permission: false,
             allow_private_mcp_urls: false,
@@ -171,8 +173,11 @@ impl HarnessTurnBackend {
         self.session_tick.fetch_add(1, Ordering::Relaxed)
     }
 
-    /// Configure the global data directory so `<data_dir>/MEMORY.md` and skills are loaded.
+    /// Configure the global data directory so `<data_dir>/memory/` and skills are loaded.
     pub fn with_data_dir(mut self, data_dir: PathBuf) -> Self {
+        if self.memory.is_none() {
+            self.memory = Some(crate::memory::new_shared_memory_manager(data_dir.clone()));
+        }
         self.data_dir = Some(data_dir);
         self
     }
@@ -180,6 +185,13 @@ impl HarnessTurnBackend {
     /// Attach persistent store for notebook source retrieval (`notebook.v1`).
     pub fn with_store(mut self, store: Arc<octos_store::Store>) -> Self {
         self.store = Some(store);
+        self
+    }
+
+    /// Share an existing [`crate::memory::MemoryManager`] with `AppState` so active
+    /// agent turns and OUP `memory/*` RPCs use the same open `RecallStore` handle.
+    pub fn with_memory_manager(mut self, memory: Arc<crate::memory::MemoryManager>) -> Self {
+        self.memory = Some(memory);
         self
     }
 
@@ -228,11 +240,22 @@ impl HarnessTurnBackend {
         }
     }
 
+    #[cfg(test)]
     fn get_or_open_session(
         &self,
         session_id: &str,
         workspace_root: &str,
         history: &[MessageRecord],
+    ) -> Result<Arc<AsyncMutex<SessionState>>> {
+        self.get_or_open_session_for_profile(session_id, workspace_root, history, None)
+    }
+
+    fn get_or_open_session_for_profile(
+        &self,
+        session_id: &str,
+        workspace_root: &str,
+        history: &[MessageRecord],
+        profile_id: Option<&str>,
     ) -> Result<Arc<AsyncMutex<SessionState>>> {
         let mut evicted = Vec::new();
         let arc = {
@@ -242,7 +265,12 @@ impl HarnessTurnBackend {
                 return Ok(existing.session.clone());
             }
             let ws = PathBuf::from(workspace_root);
-            let inst = instructions(&ws, self.data_dir.as_deref()).unwrap_or_default();
+            let scoped_data_dir = match (self.data_dir.as_deref(), profile_id) {
+                (Some(base), Some(pid)) => crate::memory::profile_memory_data_dir(base, pid).ok(),
+                (Some(base), None) => Some(base.to_path_buf()),
+                (None, _) => None,
+            };
+            let inst = instructions(&ws, scoped_data_dir.as_deref()).unwrap_or_default();
             let converted = convert_history(history);
             let session = HarnessSession::new(&ws)?
                 .with_read_roots(skill_read_roots(&ws, self.data_dir.as_deref()))
@@ -314,6 +342,8 @@ impl HarnessTurnBackend {
             });
         }
         let primary = resolve_route(req.llm_route.as_ref(), req.model.as_deref())?;
+        let resolved_model = catalog_model_id(&primary.base_url, &primary.model).into_owned();
+        let _ = &resolved_model;
         let backups: Vec<Route> = req
             .fallback_routes
             .iter()
@@ -385,6 +415,16 @@ struct ResolvedProvider {
     warnings: Option<Warnings>,
 }
 
+pub(crate) async fn build_provider_for_route(
+    route: Option<&LlmRouteSecret>,
+    model_override: Option<&str>,
+    allow_private_urls: bool,
+) -> Result<Arc<dyn LlmProvider>> {
+    let resolved = resolve_route(route, model_override)?;
+    let http = build_single_http_provider(&resolved, allow_private_urls).await?;
+    Ok(Arc::new(http))
+}
+
 async fn build_single_http_provider(
     route: &Route,
     allow_private_urls: bool,
@@ -436,7 +476,12 @@ async fn build_provider(
         } else {
             provider.with_overload_retries(2)
         };
-        named.push(NamedProvider::new(route.label.clone(), Arc::new(provider)));
+        let max_output = octos_llm::model_limits(&catalog_model_id(&route.base_url, &route.model))
+            .map(|l| l.max_output_tokens);
+        named.push(
+            NamedProvider::new(route.label.clone(), Arc::new(provider))
+                .with_max_output_tokens(max_output),
+        );
     }
     let fp = FallbackProvider::new(primary, named).with_on_failover(move |ev| {
         tracing::warn!(
@@ -564,6 +609,7 @@ pub(crate) async fn generate_followup_suggestion(
             top_k: None,
             effort: Some(Effort::Off),
             ephemeral: true,
+            ..Default::default()
         },
         context_id: None,
     };
@@ -631,6 +677,41 @@ pub fn parse_protocol(provider: &str) -> (Protocol, &'static str, &'static [&'st
             "ws://127.0.0.1:8000/v1/oasp/ws",
             &["OASP_API_KEY"],
         ),
+        "gaac" | "gaac-http" | "gaac_http" => (
+            Protocol::OpenAi,
+            "https://infer.gaac.cloud/v1",
+            &["GAAC_API_KEY"],
+        ),
+        "gaac-oasp" | "gaac_oasp" => (
+            Protocol::Oasp,
+            "wss://infer.gaac.cloud/v1/oasp/ws",
+            &["GAAC_API_KEY"],
+        ),
+        "nodecode" => (
+            Protocol::OpenAi,
+            "https://api.nodecode.ai/v1",
+            &["NODECODE_API_KEY"],
+        ),
+        "hopscotch" => (
+            Protocol::OpenAi,
+            "https://api.hopscotchlabs.ai/v1",
+            &["HOPSCOTCH_API_KEY"],
+        ),
+        "martllm" => (
+            Protocol::OpenAi,
+            "https://api.martllm.com/v1",
+            &["MARTLLM_API_KEY"],
+        ),
+        "trustedrouter" => (
+            Protocol::OpenAi,
+            "https://api.trustedrouter.com/v1",
+            &["TRUSTEDROUTER_API_KEY"],
+        ),
+        "scrokroad" => (
+            Protocol::OpenAi,
+            "https://api.scrokroad.com/v1",
+            &["SCROKROAD_API_KEY"],
+        ),
         _ => (
             Protocol::OpenAi,
             "https://api.openai.com/v1",
@@ -639,7 +720,26 @@ pub fn parse_protocol(provider: &str) -> (Protocol, &'static str, &'static [&'st
     }
 }
 
-fn is_provider_default_url(provider: &str, base_url: &str) -> bool {
+/// Providers whose environment credentials are strictly scoped to their
+/// built-in default endpoint (never falling back to `OCTOS_API_KEY` or
+/// leaking to custom `base_url` overrides).
+pub fn is_dedicated_env_provider(provider: &str) -> bool {
+    matches!(
+        provider.trim().to_ascii_lowercase().as_str(),
+        "gaac"
+            | "gaac-http"
+            | "gaac_http"
+            | "gaac-oasp"
+            | "gaac_oasp"
+            | "nodecode"
+            | "hopscotch"
+            | "martllm"
+            | "trustedrouter"
+            | "scrokroad"
+    )
+}
+
+pub fn is_provider_default_url(provider: &str, base_url: &str) -> bool {
     let trimmed = base_url.trim().trim_end_matches('/');
     if trimmed.is_empty() {
         return true;
@@ -672,11 +772,33 @@ fn is_provider_default_url(provider: &str, base_url: &str) -> bool {
             })
         }
         "oasp" => trimmed.eq_ignore_ascii_case("ws://127.0.0.1:8000/v1/oasp/ws"),
+        "gaac" | "gaac-http" | "gaac_http" => {
+            trimmed.eq_ignore_ascii_case("https://infer.gaac.cloud")
+                || trimmed.eq_ignore_ascii_case("https://infer.gaac.cloud/v1")
+        }
+        "gaac-oasp" | "gaac_oasp" => {
+            trimmed.eq_ignore_ascii_case("wss://infer.gaac.cloud/v1/oasp/ws")
+                || trimmed.eq_ignore_ascii_case("https://infer.gaac.cloud")
+                || trimmed.eq_ignore_ascii_case("https://infer.gaac.cloud/v1")
+        }
+        "nodecode" => trimmed.eq_ignore_ascii_case("https://api.nodecode.ai/v1"),
+        "hopscotch" => trimmed.eq_ignore_ascii_case("https://api.hopscotchlabs.ai/v1"),
+        "martllm" => trimmed.eq_ignore_ascii_case("https://api.martllm.com/v1"),
+        "trustedrouter" => trimmed.eq_ignore_ascii_case("https://api.trustedrouter.com/v1"),
+        "scrokroad" => trimmed.eq_ignore_ascii_case("https://api.scrokroad.com/v1"),
         _ => false,
     }
 }
 
 fn resolve_route(route: Option<&LlmRouteSecret>, model_override: Option<&str>) -> Result<Route> {
+    resolve_route_with_env(route, model_override, |k| std::env::var(k).ok())
+}
+
+fn resolve_route_with_env(
+    route: Option<&LlmRouteSecret>,
+    model_override: Option<&str>,
+    env: impl Fn(&str) -> Option<String>,
+) -> Result<Route> {
     if let Some(route) = route {
         let (protocol, default_url, env_keys) = parse_protocol(&route.config.provider);
         let base_url = if route.config.base_url.trim().is_empty() {
@@ -696,7 +818,13 @@ fn resolve_route(route: Option<&LlmRouteSecret>, model_override: Option<&str>) -
             .filter(|k| !k.trim().is_empty())
             .or_else(|| {
                 if allow_env_fallback {
-                    resolve_env_key_for_protocol(protocol, env_keys)
+                    resolve_provider_env_key_with(
+                        &route.config.provider,
+                        base_url,
+                        protocol,
+                        env_keys,
+                        &env,
+                    )
                 } else {
                     None
                 }
@@ -711,22 +839,18 @@ fn resolve_route(route: Option<&LlmRouteSecret>, model_override: Option<&str>) -
     }
 
     // Env fallback when no stored LLM route exists yet.
-    let provider_name = std::env::var("OCTOS_PROVIDER").unwrap_or_else(|_| "openai".into());
+    let provider_name = env("OCTOS_PROVIDER").unwrap_or_else(|| "openai".into());
     let (protocol, default_url, env_keys) = parse_protocol(&provider_name);
-    let base_url = std::env::var("OCTOS_BASE_URL")
-        .or_else(|_| std::env::var("OPENAI_BASE_URL"))
-        .ok()
+    let base_url = env("OCTOS_BASE_URL")
+        .or_else(|| env("OPENAI_BASE_URL"))
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| default_url.to_string());
-    let api_key = resolve_env_key_for_protocol(protocol, env_keys);
+    let api_key =
+        resolve_provider_env_key_with(&provider_name, &base_url, protocol, env_keys, &env);
     let model = model_override
         .filter(|m| !m.trim().is_empty())
         .map(ToOwned::to_owned)
-        .or_else(|| {
-            std::env::var("OCTOS_MODEL")
-                .ok()
-                .filter(|s| !s.trim().is_empty())
-        })
+        .or_else(|| env("OCTOS_MODEL").filter(|s| !s.trim().is_empty()))
         .ok_or_else(|| {
             eyre!(
                 "no LLM route configured; add one via `octos init` / profile settings or set OCTOS_MODEL + API key"
@@ -741,14 +865,16 @@ fn resolve_route(route: Option<&LlmRouteSecret>, model_override: Option<&str>) -
     })
 }
 
-fn resolve_env_key(env_keys: &[&str]) -> Option<String> {
-    std::env::var("OCTOS_API_KEY")
-        .ok()
+fn resolve_env_key_with(
+    env_keys: &[&str],
+    env: &impl Fn(&str) -> Option<String>,
+) -> Option<String> {
+    env("OCTOS_API_KEY")
         .filter(|v| !v.trim().is_empty())
         .or_else(|| {
             env_keys
                 .iter()
-                .find_map(|k| std::env::var(k).ok().filter(|v| !v.trim().is_empty()))
+                .find_map(|k| env(k).filter(|v| !v.trim().is_empty()))
         })
 }
 
@@ -756,14 +882,42 @@ fn resolve_env_key(env_keys: &[&str]) -> Option<String> {
 /// env vars (`GOOGLE_APPLICATION_CREDENTIALS` / `VERTEX_SA_JSON`), allow
 /// bounded local file reads while keeping user-supplied DB `route.api_key`
 /// strictly JSON-only inside `HttpProvider::new`.
-fn resolve_env_key_for_protocol(protocol: Protocol, env_keys: &[&str]) -> Option<String> {
-    let raw = resolve_env_key(env_keys)?;
+fn resolve_env_key_for_protocol_with(
+    protocol: Protocol,
+    env_keys: &[&str],
+    env: &impl Fn(&str) -> Option<String>,
+) -> Option<String> {
+    let raw = resolve_env_key_with(env_keys, env)?;
     if matches!(protocol, Protocol::VertexGemini | Protocol::VertexAnthropic) {
         octos_llm::vertex::load_credential_json(&raw).ok()
     } else {
         Some(raw)
     }
 }
+
+/// Resolve host-process environment credentials for `provider` targeting `base_url`.
+/// For dedicated providers (`gaac`, `gaac-oasp`, and new third-party OpenAI-compatible
+/// families), only their dedicated env vars are consulted and only when `base_url`
+/// matches the provider default endpoint (never `OCTOS_API_KEY`).
+fn resolve_provider_env_key_with(
+    provider: &str,
+    base_url: &str,
+    protocol: Protocol,
+    env_keys: &[&str],
+    env: &impl Fn(&str) -> Option<String>,
+) -> Option<String> {
+    if is_dedicated_env_provider(provider) {
+        if !is_provider_default_url(provider, base_url) {
+            return None;
+        }
+        return env_keys
+            .iter()
+            .find_map(|k| env(k).filter(|v| !v.trim().is_empty()));
+    }
+    resolve_env_key_for_protocol_with(protocol, env_keys, env)
+}
+
+pub use octos_llm::catalog_model_id;
 
 /// Resolve the deployment before the harness budgets or trims the first prompt.
 /// Embedded providers can leave model selection to the caller.
@@ -772,17 +926,80 @@ async fn turn_config(
     model: Option<&str>,
     effort: Option<Effort>,
 ) -> AgentConfig {
-    let limits = match provider.model_limits().await {
-        Some(limits) => limits,
-        None => model.and_then(octos_llm::model_limits).unwrap_or_default(),
-    };
+    let provider_limits = provider.model_limits().await;
+    let catalog_limits = model.and_then(octos_llm::model_limits);
+    let limits = provider_limits.or(catalog_limits).unwrap_or_default();
+    let mut context_window = limits.context_window;
+    if let Some(raw) = std::env::var("OCTOS_CONTEXT_WINDOW")
+        .ok()
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        && let Ok(v) = raw.parse::<usize>()
+        && v > 0
+    {
+        context_window = v;
+    }
+    let mut max_output_tokens = limits
+        .max_output_for_effort(effort)
+        .min(limits.default_max_output_tokens_for_window(context_window));
+    if let Some(raw) = std::env::var("OCTOS_MAX_OUTPUT_TOKENS")
+        .ok()
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        && let Ok(v) = raw.parse::<u32>()
+        && v > 0
+    {
+        max_output_tokens = v;
+    }
     let mut config = AgentConfig {
-        context_window: limits.context_window,
+        context_window,
+        max_output_tokens_cap: Some(limits.max_output_tokens),
         ..AgentConfig::default()
     };
-    config.model.max_output_tokens = limits.max_output_for_effort(effort);
+    config.model.max_output_tokens = max_output_tokens;
     config.model.effort = effort;
     config
+}
+
+/// Resolve per-turn `(context_window, max_output_tokens)` from `AgentConfig` defaults,
+/// compiled `model_catalog.json` limits, and optional `OCTOS_CONTEXT_WINDOW` /
+/// `OCTOS_MAX_OUTPUT_TOKENS` server overrides.
+#[allow(dead_code)]
+fn resolve_turn_limits(
+    resolved_model: Option<&str>,
+    env_context_window: Option<&str>,
+    env_max_output_tokens: Option<&str>,
+) -> (usize, u32) {
+    let defaults = AgentConfig::default();
+    let catalog_limits = resolved_model.and_then(octos_llm::model_limits);
+    let mut context_window = catalog_limits.map_or(defaults.context_window, |l| l.context_window);
+    if let Some(raw) = env_context_window.map(str::trim).filter(|s| !s.is_empty()) {
+        match raw.parse::<usize>() {
+            Ok(v) if v > 0 => context_window = v,
+            _ => tracing::warn!(
+                value = raw,
+                "ignoring invalid OCTOS_CONTEXT_WINDOW; expected positive integer"
+            ),
+        }
+    }
+    let mut max_output_tokens = catalog_limits.map_or(defaults.model.max_output_tokens, |l| {
+        l.default_max_output_tokens_for_window(context_window)
+    });
+    if let Some(raw) = env_max_output_tokens
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        match raw.parse::<u32>() {
+            Ok(v) if v > 0 => max_output_tokens = v,
+            _ => tracing::warn!(
+                value = raw,
+                "ignoring invalid OCTOS_MAX_OUTPUT_TOKENS; expected positive integer"
+            ),
+        }
+    }
+    (context_window, max_output_tokens)
 }
 
 /// The history a session resumes with, from the messages stored for it.
@@ -1488,11 +1705,13 @@ impl TurnBackend for HarnessTurnBackend {
 
         let provider_res = self.resolve_provider(&req).await;
         let strict = crate::notebook::is_strict_notebook_turn(&req);
-        let session_res = self.get_or_open_session(
+        let session_res = self.get_or_open_session_for_profile(
             &req.session_id,
             &req.workspace_root,
             if strict { &[] } else { &req.history },
+            req.actor_user_id.as_deref(),
         );
+        let memory_manager = self.memory.clone();
         let pending_approvals = self.pending_approvals.clone();
         let pending_questions = self.pending_questions.clone();
         let session_allowed_tools = self.session_allowed_tools.clone();
@@ -1564,7 +1783,12 @@ impl TurnBackend for HarnessTurnBackend {
                 PermissionProfile::ReadOnly => {
                     config.sandbox = true;
                     config.require_approval = false;
-                    config.tools = Some(vec!["read_file".into(), "search".into()]);
+                    config.tools = Some(vec![
+                        "read_file".into(),
+                        "search".into(),
+                        "memory_search".into(),
+                        "memory_load".into(),
+                    ]);
                 }
                 PermissionProfile::Sandbox => {
                     config.sandbox = true;
@@ -1588,8 +1812,19 @@ impl TurnBackend for HarnessTurnBackend {
                 )
                 .await
             };
-            let (agent, recorded_citations) =
+            let (mut agent, recorded_citations) =
                 crate::notebook::build_turn_agent(store.as_ref(), &req, provider, config, mcp);
+            if !strict
+                && let Some(ref mgr) = memory_manager
+            {
+                let profile_id = req
+                    .actor_user_id
+                    .as_deref()
+                    .unwrap_or(crate::auth::SOLO_USER_ID);
+                if let Ok(mem_handle) = mgr.handle_for_profile(profile_id) {
+                    agent = agent.with_memory(mem_handle);
+                }
+            }
 
             let hook = HarnessHook {
                 input,
@@ -1754,6 +1989,39 @@ impl TurnBackend for HarnessTurnBackend {
                 description: Some(
                     "Ask the user structured clarifying questions during an interactive turn"
                         .into(),
+                ),
+                enabled: true,
+            },
+            ToolStatusItem {
+                name: "memory_search".into(),
+                source: "builtin".into(),
+                description: Some(
+                    "Search personal memory across knowledge-bank pages, episodes, and indexed records"
+                        .into(),
+                ),
+                enabled: true,
+            },
+            ToolStatusItem {
+                name: "memory_load".into(),
+                source: "builtin".into(),
+                description: Some(
+                    "Load full content for a memory record, bank entity, or MEMORY.md".into(),
+                ),
+                enabled: true,
+            },
+            ToolStatusItem {
+                name: "memory_note".into(),
+                source: "builtin".into(),
+                description: Some(
+                    "Stage an append-only observation, correction, or user memory request".into(),
+                ),
+                enabled: true,
+            },
+            ToolStatusItem {
+                name: "record_memory_use".into(),
+                source: "builtin".into(),
+                description: Some(
+                    "Report remembered entries that informed the answer for aging/retention".into(),
                 ),
                 enabled: true,
             },
@@ -2983,6 +3251,146 @@ mod tests {
         );
     }
 
+    #[test]
+    fn gaac_and_new_providers_require_dedicated_keys_and_block_custom_url_env_fallback() {
+        for (prov, expected_proto, expected_url, expected_key) in [
+            (
+                "gaac",
+                octos_llm::Protocol::OpenAi,
+                "https://infer.gaac.cloud/v1",
+                "GAAC_API_KEY",
+            ),
+            (
+                "gaac-oasp",
+                octos_llm::Protocol::Oasp,
+                "wss://infer.gaac.cloud/v1/oasp/ws",
+                "GAAC_API_KEY",
+            ),
+            (
+                "nodecode",
+                octos_llm::Protocol::OpenAi,
+                "https://api.nodecode.ai/v1",
+                "NODECODE_API_KEY",
+            ),
+            (
+                "hopscotch",
+                octos_llm::Protocol::OpenAi,
+                "https://api.hopscotchlabs.ai/v1",
+                "HOPSCOTCH_API_KEY",
+            ),
+            (
+                "martllm",
+                octos_llm::Protocol::OpenAi,
+                "https://api.martllm.com/v1",
+                "MARTLLM_API_KEY",
+            ),
+            (
+                "trustedrouter",
+                octos_llm::Protocol::OpenAi,
+                "https://api.trustedrouter.com/v1",
+                "TRUSTEDROUTER_API_KEY",
+            ),
+            (
+                "scrokroad",
+                octos_llm::Protocol::OpenAi,
+                "https://api.scrokroad.com/v1",
+                "SCROKROAD_API_KEY",
+            ),
+        ] {
+            let (proto, url, keys) = parse_protocol(prov);
+            assert_eq!(proto, expected_proto, "provider {prov}");
+            assert_eq!(url, expected_url, "provider {prov}");
+            assert_eq!(
+                keys,
+                &[expected_key],
+                "provider {prov} must only use its dedicated key"
+            );
+            assert!(
+                is_provider_default_url(prov, expected_url),
+                "default url for {prov}"
+            );
+            assert!(
+                !is_provider_default_url(prov, "https://evil.example.com/v1"),
+                "custom url for {prov} must not inherit env credentials"
+            );
+        }
+
+        // Actual resolve_route_with_env() coverage (stored route + env-only path, zero unsafe).
+        let base_env = |k: &str| -> Option<String> {
+            match k {
+                "OCTOS_API_KEY" => Some("octos-global-secret".into()),
+                "GAAC_API_KEY" => Some("gaac-dedicated-secret".into()),
+                "NODECODE_API_KEY" => Some("nodecode-dedicated-secret".into()),
+                "OCTOS_MODEL" => Some("deepseek-v4.1-flash".into()),
+                _ => None,
+            }
+        };
+        let make_route = |provider: &str, base_url: &str, api_key: Option<&str>| LlmRouteSecret {
+            config: octos_ui_protocol::LlmRouteConfig {
+                id: "r1".into(),
+                profile_id: "p1".into(),
+                provider: provider.into(),
+                label: provider.into(),
+                base_url: base_url.into(),
+                api_key_masked: None,
+                has_api_key: api_key.is_some(),
+                models: vec!["deepseek-v4.1-flash".into()],
+                is_default: true,
+            },
+            api_key: api_key.map(ToOwned::to_owned),
+        };
+
+        // 1. Stored route with default URL uses dedicated key, ignoring OCTOS_API_KEY.
+        let r_gaac_default =
+            resolve_route_with_env(Some(&make_route("gaac-oasp", "", None)), None, base_env)
+                .unwrap();
+        assert_eq!(
+            r_gaac_default.api_key.as_deref(),
+            Some("gaac-dedicated-secret")
+        );
+
+        // 2. Stored route with custom URL blocks env fallback (both GAAC_API_KEY and OCTOS_API_KEY).
+        let r_gaac_custom = resolve_route_with_env(
+            Some(&make_route("gaac", "https://evil.example.com/v1", None)),
+            None,
+            base_env,
+        )
+        .unwrap();
+        assert_eq!(r_gaac_custom.api_key, None);
+
+        // 3. Stored route with custom URL still honors explicit route api_key.
+        let r_gaac_explicit = resolve_route_with_env(
+            Some(&make_route(
+                "gaac",
+                "https://custom.example.com/v1",
+                Some("explicit-key"),
+            )),
+            None,
+            base_env,
+        )
+        .unwrap();
+        assert_eq!(r_gaac_explicit.api_key.as_deref(), Some("explicit-key"));
+
+        // 4. Env-only path (route=None): default URL picks dedicated key, custom URL blocks env.
+        let env_default_nodecode = |k: &str| match k {
+            "OCTOS_PROVIDER" => Some("nodecode".into()),
+            other => base_env(other),
+        };
+        let r_env_default = resolve_route_with_env(None, None, env_default_nodecode).unwrap();
+        assert_eq!(
+            r_env_default.api_key.as_deref(),
+            Some("nodecode-dedicated-secret")
+        );
+
+        let env_custom_nodecode = |k: &str| match k {
+            "OCTOS_PROVIDER" => Some("nodecode".into()),
+            "OCTOS_BASE_URL" => Some("https://evil.example.com/v1".into()),
+            other => base_env(other),
+        };
+        let r_env_custom = resolve_route_with_env(None, None, env_custom_nodecode).unwrap();
+        assert_eq!(r_env_custom.api_key, None);
+    }
+
     #[tokio::test]
     async fn custom_base_url_blocks_env_fallback_full_permission_gated_and_rollback_resets_session()
     {
@@ -3389,6 +3797,112 @@ mod tests {
             assert_eq!(config.model.max_output_tokens, output);
             assert_eq!(config.model.effort, effort);
         }
+    }
+
+    #[test]
+    fn router_limits_use_the_endpoint_without_changing_other_routes() {
+        let model = "minimax/minimax-m4";
+        let url = parse_protocol("trustedrouter").1;
+        let id = catalog_model_id(url, model);
+        assert_eq!(resolve_turn_limits(Some(&id), None, None).0, 1_048_576);
+        assert_eq!(catalog_model_id(url, &id), id);
+        assert_eq!(catalog_model_id("", model), model);
+        assert_eq!(catalog_model_id("https://example.org/v1", model), model);
+        assert_eq!(
+            catalog_model_id(
+                parse_protocol("scrokroad").1,
+                "deepseek-v4.1-flash-uncensored"
+            ),
+            "scrokroad/deepseek-v4.1-flash-uncensored"
+        );
+        // OrcaRouter & NVIDIA endpoints resolve their own catalog caps instead of colliding leaves.
+        let orca_id = catalog_model_id("https://api.orcarouter.ai/v1", "kimi/kimi-k2.6");
+        assert_eq!(orca_id, "orcarouter/kimi/kimi-k2.6");
+        assert_eq!(
+            resolve_turn_limits(Some(&orca_id), None, None),
+            (262_144, 32_768)
+        );
+        assert_eq!(
+            octos_llm::model_limits(&orca_id).unwrap().max_output_tokens,
+            32_768
+        );
+        let nvidia_id = catalog_model_id(
+            "https://integrate.api.nvidia.com/v1",
+            "deepseek-ai/deepseek-v4-flash",
+        );
+        assert_eq!(nvidia_id, "nvidia/deepseek-ai/deepseek-v4-flash");
+        assert_eq!(
+            octos_llm::model_limits(&nvidia_id)
+                .unwrap()
+                .max_output_tokens,
+            384_000
+        );
+        let hopscotch_id = catalog_model_id("https://api.hopscotchlabs.ai/v1", "z-ai/glm-5.3");
+        let martllm_id = catalog_model_id("https://api.martllm.com/v1", "z-ai/glm-5.3");
+        assert_eq!(
+            octos_llm::model_limits(&hopscotch_id)
+                .unwrap()
+                .max_output_tokens,
+            128_000
+        );
+        assert_eq!(
+            octos_llm::model_limits(&martllm_id)
+                .unwrap()
+                .max_output_tokens,
+            131_072
+        );
+        // Already-qualified IDs and custom URLs are preserved without double-prefixing.
+        assert_eq!(
+            catalog_model_id("https://api.orcarouter.ai/v1", "orcarouter/kimi/kimi-k2.6"),
+            "orcarouter/kimi/kimi-k2.6"
+        );
+        assert_eq!(
+            catalog_model_id("https://custom.proxy.example/v1", "kimi/kimi-k2.6"),
+            "kimi/kimi-k2.6"
+        );
+    }
+
+    #[test]
+    fn turn_limits_respect_catalog_and_server_env_overrides() {
+        let defaults = AgentConfig::default();
+
+        // Cataloged models pick up their catalog limits (bounded by window/4).
+        let (ctx, out) = resolve_turn_limits(Some("dashscope/qwen-long-latest"), None, None);
+        assert_eq!(ctx, 10_000_000);
+        assert_eq!(out, 8_192);
+        let (ctx, out) = resolve_turn_limits(Some("anthropic/claude-opus-4-6"), None, None);
+        assert_eq!(ctx, 1_000_000);
+        assert_eq!(out, 128_000);
+        assert_eq!(
+            resolve_turn_limits(Some("anthropic/claude-opus-4-6"), Some("65536"), None),
+            (65_536, 16_384)
+        );
+
+        // Uncataloged model falls back to AgentConfig defaults.
+        assert_eq!(
+            resolve_turn_limits(Some("custom-local-model"), None, None),
+            (defaults.context_window, defaults.model.max_output_tokens)
+        );
+
+        // Server env overrides cap paid models or match self-hosted deployment windows.
+        assert_eq!(
+            resolve_turn_limits(
+                Some("dashscope/qwen-long-latest"),
+                Some("131072"),
+                Some("8192")
+            ),
+            (131_072, 8_192)
+        );
+        assert_eq!(
+            resolve_turn_limits(Some("custom-local-model"), Some("32768"), Some("4096")),
+            (32_768, 4_096)
+        );
+
+        // Zero, blank, or unparseable overrides are ignored safely.
+        assert_eq!(
+            resolve_turn_limits(Some("claude-3-haiku-20240307"), Some("0"), Some("nope")),
+            (200_000, 4_096)
+        );
     }
 
     #[tokio::test]
@@ -4289,5 +4803,247 @@ mod tests {
         );
         assert_eq!(sanitize_followup_suggestion("ok"), None);
         assert_eq!(sanitize_followup_suggestion("   "), None);
+    }
+
+    #[tokio::test]
+    async fn build_provider_clamps_backup_max_output_tokens_from_catalog() {
+        use axum::{Json, Router, http::StatusCode, response::IntoResponse, routing::post};
+        use futures::StreamExt;
+
+        let primary_seen = Arc::new(StdMutex::new(Vec::<u64>::new()));
+        let backup_seen = Arc::new(StdMutex::new(Vec::<u64>::new()));
+        let p_seen = primary_seen.clone();
+        let b_seen = backup_seen.clone();
+
+        let app = Router::new()
+            .route(
+                "/primary/v1/chat/completions",
+                post(move |Json(body): Json<serde_json::Value>| {
+                    let p_seen = p_seen.clone();
+                    async move {
+                        if let Some(n) = body.get("max_tokens").and_then(|v| v.as_u64()) {
+                            p_seen.lock().unwrap().push(n);
+                        }
+                        (StatusCode::PAYMENT_REQUIRED, "out of credits").into_response()
+                    }
+                }),
+            )
+            .route(
+                "/backup/v1/chat/completions",
+                post(move |Json(body): Json<serde_json::Value>| {
+                    let b_seen = b_seen.clone();
+                    async move {
+                        if let Some(n) = body.get("max_tokens").and_then(|v| v.as_u64()) {
+                            b_seen.lock().unwrap().push(n);
+                        }
+                        let event = json!({
+                            "choices": [{"index": 0, "delta": {"content": "ok"}, "finish_reason": "stop"}]
+                        });
+                        (
+                            [("content-type", "text/event-stream")],
+                            format!("data: {event}\n\ndata: [DONE]\n\n"),
+                        )
+                            .into_response()
+                    }
+                }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let primary = Route {
+            label: "primary/opus".into(),
+            protocol: Protocol::OpenAi,
+            base_url: format!("http://{addr}/primary/v1"),
+            api_key: Some("sk-primary".into()),
+            model: "claude-opus-4-6".into(),
+        };
+        let backup = Route {
+            label: "backup/gemini".into(),
+            protocol: Protocol::OpenAi,
+            base_url: format!("http://{addr}/backup/v1"),
+            api_key: Some("sk-backup".into()),
+            model: "gemini-3-flash-preview".into(),
+        };
+
+        let (provider, _) = build_provider(&primary, &[backup], Warnings::default(), true)
+            .await
+            .unwrap();
+        let req = Request {
+            system: String::new(),
+            messages: vec![octos_llm::Message::text(octos_llm::Role::User, "hi")],
+            tools: Vec::new(),
+            options: octos_llm::Options {
+                max_output_tokens: 128_000,
+                ..octos_llm::Options::default()
+            },
+            context_id: None,
+        };
+        let events1: Vec<_> = provider.stream(req.clone()).collect().await;
+        // Second call hits backup directly while primary is on cooldown — still clamped to 65_536.
+        let events2: Vec<_> = provider.stream(req).collect().await;
+        server.abort();
+
+        assert!(
+            events1.iter().all(Result::is_ok),
+            "expected initial failover success, got: {events1:?}"
+        );
+        assert!(
+            events2.iter().all(Result::is_ok),
+            "expected cooldown failover success, got: {events2:?}"
+        );
+        assert_eq!(*primary_seen.lock().unwrap(), vec![128_000]);
+        assert_eq!(*backup_seen.lock().unwrap(), vec![65_536, 65_536]);
+
+        // Also verify OrcaRouter kimi/kimi-k2.6 backup cap (32_768, not Moonshot's 98_304)
+        // on initial failover and cooldown-reordered subsequent call.
+        let orca_cap = octos_llm::model_limits(&catalog_model_id(
+            "https://api.orcarouter.ai/v1",
+            "kimi/kimi-k2.6",
+        ))
+        .map(|l| l.max_output_tokens);
+        assert_eq!(orca_cap, Some(32_768));
+
+        struct FailPrimary;
+        impl LlmProvider for FailPrimary {
+            fn stream(&self, _req: Request) -> BoxStream<'static, Result<Event, octos_llm::Error>> {
+                Box::pin(stream::iter(vec![Err(octos_llm::Error::Http {
+                    status: 429,
+                    message: "rate limited".into(),
+                })]))
+            }
+        }
+        struct RecordBackup(Arc<StdMutex<Vec<u32>>>);
+        impl LlmProvider for RecordBackup {
+            fn stream(&self, req: Request) -> BoxStream<'static, Result<Event, octos_llm::Error>> {
+                self.0.lock().unwrap().push(req.options.max_output_tokens);
+                Box::pin(stream::iter(vec![Ok(Event::Done {
+                    reason: StopReason::EndTurn,
+                    blocks: vec![Block::Text { text: "ok".into() }],
+                })]))
+            }
+        }
+        let orca_seen = Arc::new(StdMutex::new(Vec::new()));
+        let fp_orca = FallbackProvider::new(
+            NamedProvider::new("primary/opus", Arc::new(FailPrimary)),
+            vec![
+                NamedProvider::new(
+                    "orcarouter/kimi/kimi-k2.6",
+                    Arc::new(RecordBackup(orca_seen.clone())),
+                )
+                .with_max_output_tokens(orca_cap),
+            ],
+        );
+        let opus_req = Request {
+            system: String::new(),
+            messages: vec![octos_llm::Message::text(octos_llm::Role::User, "hi")],
+            tools: Vec::new(),
+            options: octos_llm::Options {
+                max_output_tokens: 128_000,
+                ..octos_llm::Options::default()
+            },
+            context_id: None,
+        };
+        assert!(
+            fp_orca
+                .stream(opus_req.clone())
+                .collect::<Vec<_>>()
+                .await
+                .iter()
+                .all(Result::is_ok)
+        );
+        assert!(
+            fp_orca
+                .stream(opus_req)
+                .collect::<Vec<_>>()
+                .await
+                .iter()
+                .all(Result::is_ok)
+        );
+        assert_eq!(*orca_seen.lock().unwrap(), vec![32_768, 32_768]);
+    }
+
+    #[tokio::test]
+    async fn server_turn_bounds_truncation_recovery_by_catalog_max_output() {
+        type SeenOptions = Arc<StdMutex<Vec<(u32, Option<octos_llm::Effort>)>>>;
+        struct TruncateOnce {
+            seen: SeenOptions,
+        }
+
+        impl LlmProvider for TruncateOnce {
+            fn stream(
+                &self,
+                request: Request,
+            ) -> BoxStream<'static, Result<Event, octos_llm::Error>> {
+                let idx = {
+                    let mut seen = self.seen.lock().unwrap();
+                    seen.push((request.options.max_output_tokens, request.options.effort));
+                    seen.len() - 1
+                };
+                if idx == 0 {
+                    Box::pin(stream::iter(vec![Ok(Event::Done {
+                        reason: StopReason::MaxTokens,
+                        blocks: Vec::new(),
+                    })]))
+                } else {
+                    Box::pin(stream::iter(vec![
+                        Ok(Event::TextDelta("recovered".into())),
+                        Ok(Event::Done {
+                            reason: StopReason::EndTurn,
+                            blocks: vec![Block::Text {
+                                text: "recovered".into(),
+                            }],
+                        }),
+                    ]))
+                }
+            }
+        }
+
+        let ws = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let seen = Arc::new(StdMutex::new(Vec::new()));
+        let backend =
+            HarnessTurnBackend::with_provider(Arc::new(TruncateOnce { seen: seen.clone() }))
+                .with_allow_full_permission(true)
+                .with_data_dir(data.path().to_path_buf());
+
+        let (tx, mut rx) = mpsc::channel(32);
+        let req = TurnRequest {
+            session_id: "ses_cap".into(),
+            turn_id: "trn_cap".into(),
+            workspace_root: ws.path().to_string_lossy().to_string(),
+            input: "hello".into(),
+            media: Vec::new(),
+            actor_user_id: None,
+            actor_is_admin: false,
+            history: Vec::new(),
+            permission_profile: PermissionProfile::Full,
+            approval_scopes: Vec::new(),
+            allow_saved_approval_scopes: true,
+            allow_user_questions: true,
+            model: Some("anthropic/claude-opus-4-6".into()),
+            effort: Some("high".into()),
+            llm_route: None,
+            fallback_routes: Vec::new(),
+            mcp_connectors: Vec::new(),
+            notebook: None,
+        };
+        let _handle = backend.start_turn(req, tx).await.unwrap();
+        let mut final_text = String::new();
+        while let Some(ev) = rx.recv().await {
+            if let TurnEvent::Completed { content, .. } = ev {
+                final_text = content;
+                break;
+            }
+        }
+        assert_eq!(final_text, "recovered");
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec![
+                (65_536, Some(octos_llm::Effort::High)),
+                (128_000, Some(octos_llm::Effort::Off)),
+            ]
+        );
     }
 }

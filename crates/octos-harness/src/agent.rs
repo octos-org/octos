@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::{BTreeMap, HashMap, VecDeque},
     path::{Path, PathBuf},
     sync::{Arc, Mutex, atomic::Ordering},
     time::Duration,
@@ -14,16 +14,23 @@ use octos_llm::{
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
-use crate::{McpManager, context, exec::Commands, summary, tools, workflow, workspace::Workspace};
+use crate::{
+    McpManager, context,
+    exec::Commands,
+    memory::{MemoryHandle, MemoryTools},
+    summary, tools, workflow,
+    workspace::Workspace,
+};
 
 const DEFAULT_PROMPT: &str = "You are an agent working in the workspace specified in <environment>. \
 When the user selects a skill, read its instructions first and use its workflow for the requested work. \
 When the user revises the task, follow the latest instruction where it conflicts with earlier requests. Preserve completed deliverables. Continue only for outstanding user requirements. \
 When starting a workflow, decide whether success will satisfy the request. Plan follow-up actions only for additional user requirements. Reuse completed deliverables directly and report any limitations. \
-For coding tasks, inspect the relevant files and requirements before making changes. Batch independent read-only calls in parallel and combine related shell checks when practical. \
-Prefer targeted edits (including `edit_file` with `edits` for multiple changes to one file) over rewriting whole files. \
-When a required build or test fails, diagnose the root cause from its error output and fix it. \
-For code changes, verify the requested paths, interfaces, schemas, edge cases, builds, and tests. Report concisely what you verified.";
+For coding tasks, inspect only the relevant files and symbols needed to understand the task—batching independent read-only calls—then move promptly to a minimal working implementation. \
+Prefer targeted edits for existing code; batch related edits together (via `edit_file` `edits`, a multi-file `apply_patch`, or multiple edit calls in one turn) and include the targeted build or test call in the same turn when practical—check that every edit succeeded before relying on a passing test. \
+Run targeted builds or tests for affected packages first; when a check fails, diagnose the root cause and fix every reported defect before re-running. \
+If external network or registry access is unavailable, do not retry it—solve the task locally. \
+Before finishing, verify the final deliverables through their real entry points from a clean state (checking edge cases, relevant tests, and reference outputs when available). When optimization is explicitly requested, measure baseline and updated performance on the same inputs while preserving correctness, and stop once requirements are met; then report concisely what changed and what you verified.";
 
 /// Assemble the deterministic, prefix-cache-stable system prompt sent to the model.
 ///
@@ -97,6 +104,15 @@ pub struct AgentConfig {
     /// Whether to append workspace/user session instructions (`AGENTS.md`,
     /// `MEMORY.md`, skills) onto `system_prompt`. Disabled in strict notebook mode.
     pub include_session_instructions: bool,
+    /// Optional soft time budget per turn in seconds (`OCTOS_DEADLINE_SECS`).
+    /// Inject a one-time reminder without changing the output budget by default.
+    pub deadline_secs: Option<u64>,
+    /// Optional per-request limit during wrap-up (OCTOS_WRAP_UP_MAX_OUTPUT_TOKENS).
+    pub wrap_up_max_output_tokens: Option<u32>,
+    /// Optional model-level upper limit on `max_output_tokens` (e.g., from `model_catalog.json`).
+    /// Bounds automatic `MaxTokens` recovery growth so retries never overshoot a provider's API
+    /// limit, while preserving explicit caller overrides above the catalog cap.
+    pub max_output_tokens_cap: Option<u32>,
 }
 
 /// What is done about a session that no longer fits the context window.
@@ -120,7 +136,7 @@ impl Default for AgentConfig {
                 ..Options::default()
             },
             max_model_calls: 512,
-            max_images: 12,
+            max_images: 20,
             sandbox: true,
             require_approval: true,
             unrestricted_host: false,
@@ -134,6 +150,15 @@ impl Default for AgentConfig {
             contexts: std::env::var("OCTOS_CONTEXTS").as_deref() != Ok("0"),
             keep_between_turns: true,
             include_session_instructions: true,
+            deadline_secs: std::env::var("OCTOS_DEADLINE_SECS")
+                .ok()
+                .and_then(|v| v.trim().parse::<u64>().ok())
+                .filter(|&s| s > 0),
+            wrap_up_max_output_tokens: std::env::var("OCTOS_WRAP_UP_MAX_OUTPUT_TOKENS")
+                .ok()
+                .and_then(|s| s.trim().parse().ok())
+                .filter(|&n| n > 0),
+            max_output_tokens_cap: None,
         }
     }
 }
@@ -185,6 +210,9 @@ pub struct Session {
     pending_snapshot: Option<octos_llm::ContextSnapshot>,
     /// Optional provider work-group id (e.g. OASP correlated group with straggler_boost).
     group_id: Option<String>,
+    /// History message indices created by [`Session::fork`] that should be pinned as
+    /// OASP semantic `branch_point` anchors (`l1.5` RAM).
+    fork_points: Vec<usize>,
 }
 
 /// A context a provider keeps for a session. The provider is told to drop
@@ -249,6 +277,7 @@ impl Session {
             context: None,
             pending_snapshot: None,
             group_id: None,
+            fork_points: Vec::new(),
         })
     }
 
@@ -322,6 +351,12 @@ impl Session {
         } else {
             None
         };
+        let mut fork_points = self.fork_points.clone();
+        if let Some(last_idx) = self.history.len().checked_sub(1)
+            && !fork_points.contains(&last_idx)
+        {
+            fork_points.push(last_idx);
+        }
         Ok(Self {
             workspace: Workspace::new(self.workspace.root())?
                 .with_read_roots(self.workspace.read_root_paths()),
@@ -333,6 +368,7 @@ impl Session {
             context,
             pending_snapshot: None,
             group_id: self.group_id.clone(),
+            fork_points,
         })
     }
 
@@ -384,6 +420,7 @@ pub struct Agent {
     pub(crate) config: AgentConfig,
     pub(crate) mcp: McpManager,
     pub(crate) extra_tools: Vec<Arc<dyn Tools>>,
+    pub(crate) memory: Option<MemoryHandle>,
 }
 
 impl Agent {
@@ -393,6 +430,7 @@ impl Agent {
             config,
             mcp: McpManager::default(),
             extra_tools: Vec::new(),
+            memory: None,
         }
     }
 
@@ -403,6 +441,11 @@ impl Agent {
 
     pub fn with_tools(mut self, tools: Arc<dyn Tools>) -> Self {
         self.extra_tools.push(tools);
+        self
+    }
+
+    pub fn with_memory(mut self, memory: MemoryHandle) -> Self {
+        self.memory = Some(memory);
         self
     }
 
@@ -498,6 +541,7 @@ impl Agent {
             context,
             pending_snapshot,
             group_id,
+            fork_points,
             ..
         } = session;
         let vision = &*vision;
@@ -561,11 +605,16 @@ impl Agent {
             config: &self.config,
             allow_unknown: active_tools.is_none(),
         };
+        let memory_tools = self.memory.as_ref().map(|handle| MemoryTools {
+            handle,
+            allowed: active_tools,
+        });
         let mcp = McpTools {
             mcp: active_mcp,
             allowed: active_tools,
         };
         let mut tools: Vec<&dyn Tools> = vec![&builtin];
+        tools.extend(memory_tools.as_ref().map(|m| m as &dyn Tools));
         tools.extend(subagent.as_ref().map(|subagent| subagent as &dyn Tools));
         tools.extend(workflow_runner.as_ref().map(|runner| runner as &dyn Tools));
         tools.extend(ask_user.as_ref().map(|ask_user| ask_user as &dyn Tools));
@@ -633,11 +682,16 @@ impl Agent {
                 .iter()
                 .map(|s| context::estimate_text(&s.parameters.to_string()) + 24)
                 .sum::<usize>();
-        let active_model = model_override.unwrap_or_else(|| self.config.model.clone());
+        let mut active_model = model_override.unwrap_or_else(|| self.config.model.clone());
+        // Small windows must bound the actual request as well as the history reserve.
+        if let Some(limit) = small_window_output_limit(self.config.context_window, fixed) {
+            active_model.max_output_tokens = active_model.max_output_tokens.min(limit);
+        }
         let policy = Policy {
             config: &self.config,
             host: hook,
             workspace: workspace.root(),
+            system: &system,
             vision,
             fixed,
             provider: &*self.provider,
@@ -652,6 +706,9 @@ impl Agent {
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .unwrap_or(self.config.max_images),
+                started_at: Some(std::time::Instant::now()),
+                deadline_nudged: false,
+                fork_points: fork_points.clone(),
                 ..State::default()
             }),
         };
@@ -661,13 +718,20 @@ impl Agent {
         }
         let kernel = octos_kernel::Agent {
             provider: &*self.provider,
-            system,
+            system: system.clone(),
             options: active_model,
             tools,
             hooks,
             context: context.as_ref().map(|context| context.id.clone()),
         };
-        kernel.run_blocks(history, blocks, cancel, budget).await
+        let result = kernel.run_blocks(history, blocks, cancel, budget).await;
+        *fork_points = policy
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .fork_points
+            .clone();
+        result
     }
 }
 
@@ -709,7 +773,17 @@ impl Tools for Builtin<'_> {
     /// With no tool list configured, a name nothing declares is still asked
     /// about and then reported as unknown, as it was before the split.
     fn accepts(&self, name: &str) -> bool {
-        self.allow_unknown && !matches!(name, "subagent" | "ask_user" | "workflow_run")
+        self.allow_unknown
+            && !matches!(
+                name,
+                "subagent"
+                    | "ask_user"
+                    | "workflow_run"
+                    | "memory_search"
+                    | "memory_load"
+                    | "memory_note"
+                    | "record_memory_use"
+            )
     }
 
     fn read_only(&self, call: &ToolCall) -> bool {
@@ -968,6 +1042,7 @@ struct Policy<'a> {
     config: &'a AgentConfig,
     host: &'a dyn Hook,
     workspace: &'a Path,
+    system: &'a str,
     vision: &'a Mutex<Option<usize>>,
     /// Estimated tokens of the system prompt and the tool declarations.
     fixed: usize,
@@ -981,6 +1056,10 @@ struct Policy<'a> {
 
 #[derive(Default)]
 struct State {
+    started_at: Option<std::time::Instant>,
+    deadline_nudged: bool,
+    deadline_nudged_this_request: bool,
+    wrap_up_remaining: Option<std::time::Duration>,
     /// Where the current task starts in the session; compaction keeps it.
     task: usize,
     /// The task as first given, once a summary has taken its message's place.
@@ -1008,12 +1087,18 @@ struct State {
     /// A successful tool call must not switch a stalled model straight back
     /// into the same reasoning mode. A new instruction restores the baseline.
     recovery_mode: RecoveryMode,
-    empty_retries: u8,
+    /// Only valid for the terminal MaxTokens event of this request.
+    truncated_route: Option<(u32, Option<u32>)>,
+    /// Consecutive empty replies without an intervening tool call or visible answer.
+    consecutive_empty_retries: u8,
+    /// Total empty replies recovered within this turn (hard ceiling).
+    total_empty_retries: u8,
     nudged_plan_only: bool,
     /// One-shot temperature bump on the next model call after skipping a repeated
     /// identical tool call, breaking greedy/low-temperature repetition attractors.
     loop_nudge_temp: bool,
     repeats: RepeatTracker,
+    fork_points: Vec<usize>,
     stop: bool,
 }
 
@@ -1029,7 +1114,8 @@ impl State {
     fn new_instruction(&mut self) {
         self.repeats = RepeatTracker::default();
         self.loop_nudge_temp = false;
-        self.empty_retries = 0;
+        self.consecutive_empty_retries = 0;
+        self.total_empty_retries = 0;
         self.recovery_mode = RecoveryMode::Requested;
         self.restore_model();
     }
@@ -1071,14 +1157,236 @@ impl State {
     }
 }
 
+const MAX_CONSECUTIVE_EMPTY_RETRIES: u8 = 1;
+const MAX_TOTAL_EMPTY_RETRIES: u8 = 6;
 const REPEAT_WINDOW: usize = 12;
 const REPEAT_THRESHOLD: u8 = 3;
+const MAX_MARKER_OUTPUT_BYTES: usize = 512;
+
+/// Conservatively check that a shell prefix consists solely of read-only inspection
+/// commands with no redirections, command substitutions, or backgrounding.
+pub(crate) fn is_read_only_shell_prefix(prefix: &str) -> bool {
+    let bytes = prefix.as_bytes();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escape = false;
+    let mut segments: Vec<&str> = Vec::new();
+    let mut seg_start = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if matches!(b, b'\n' | b'\r') {
+            return false;
+        }
+        if escape {
+            escape = false;
+            i += 1;
+            continue;
+        }
+        if !in_single && b == b'\\' {
+            escape = true;
+            i += 1;
+            continue;
+        }
+        if !in_double && b == b'\'' {
+            in_single = !in_single;
+            i += 1;
+            continue;
+        }
+        if !in_single && b == b'"' {
+            in_double = !in_double;
+            i += 1;
+            continue;
+        }
+        if !in_single && (b == b'`' || (b == b'$' && i + 1 < bytes.len() && bytes[i + 1] == b'(')) {
+            return false;
+        }
+        if !in_single && !in_double {
+            if matches!(b, b'>' | b'<' | b'(' | b')') {
+                return false;
+            }
+            if b == b';' {
+                segments.push(&prefix[seg_start..i]);
+                seg_start = i + 1;
+            } else if b == b'&' {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'&' {
+                    segments.push(&prefix[seg_start..i]);
+                    seg_start = i + 2;
+                    i += 2;
+                    continue;
+                }
+                return false;
+            } else if b == b'|' {
+                segments.push(&prefix[seg_start..i]);
+                if i + 1 < bytes.len() && bytes[i + 1] == b'|' {
+                    seg_start = i + 2;
+                    i += 2;
+                    continue;
+                }
+                seg_start = i + 1;
+            }
+        }
+        i += 1;
+    }
+    if in_single || in_double || escape {
+        return false;
+    }
+    segments.push(&prefix[seg_start..]);
+    if segments.is_empty() {
+        return false;
+    }
+    for seg in segments {
+        let seg = seg.trim();
+        let Some(word) = seg.split_ascii_whitespace().next() else {
+            return false;
+        };
+        if !matches!(
+            word,
+            "cd" | "pwd"
+                | "ls"
+                | "cat"
+                | "head"
+                | "tail"
+                | "grep"
+                | "egrep"
+                | "fgrep"
+                | "wc"
+                | "cut"
+                | "tr"
+                | "stat"
+                | "which"
+                | "nl"
+                | "dirname"
+                | "basename"
+                | "realpath"
+                | "readlink"
+                | "echo"
+                | "printf"
+                | "test"
+                | "["
+        ) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Strip a trailing bare static-literal marker `echo` clause (e.g. `; echo END97`,
+/// `&& echo "DONE 1"`) from a conservatively read-only shell command.
+/// Rejects mutating prefixes, flags (`-n`, `'-n'`), globs/expansions, and multi-token args.
+fn strip_trailing_marker_echo(cmd: &str) -> Option<(&str, String)> {
+    let trimmed = cmd.trim_end().trim_end_matches(';').trim_end();
+    let bytes = trimmed.as_bytes();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escape = false;
+    let mut last_sep: Option<(usize, usize)> = None;
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if escape {
+            escape = false;
+            i += 1;
+            continue;
+        }
+        if !in_single && b == b'\\' {
+            escape = true;
+            i += 1;
+            continue;
+        }
+        if !in_double && b == b'\'' {
+            in_single = !in_single;
+            i += 1;
+            continue;
+        }
+        if !in_single && b == b'"' {
+            in_double = !in_double;
+            i += 1;
+            continue;
+        }
+        if !in_single && !in_double {
+            if b == b';' {
+                last_sep = Some((i, i + 1));
+            } else if b == b'&' && i + 1 < bytes.len() && bytes[i + 1] == b'&' {
+                last_sep = Some((i, i + 2));
+                i += 2;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    if in_single || in_double || escape {
+        return None;
+    }
+    let (sep_start, sep_end) = last_sep?;
+    let prefix = trimmed[..sep_start].trim();
+    let tail = trimmed[sep_end..].trim();
+    if prefix.is_empty() || !is_read_only_shell_prefix(prefix) {
+        return None;
+    }
+    let rest = tail.strip_prefix("echo")?;
+    if !rest.starts_with([' ', '\t']) {
+        return None;
+    }
+    let arg_raw = rest.trim();
+    if arg_raw.is_empty() || arg_raw.contains(['\n', '\r']) {
+        return None;
+    }
+    let marker = if arg_raw.len() >= 2 && arg_raw.starts_with('\'') && arg_raw.ends_with('\'') {
+        let inner = &arg_raw[1..arg_raw.len() - 1];
+        if inner.contains('\'') {
+            return None;
+        }
+        inner.to_owned()
+    } else if arg_raw.len() >= 2 && arg_raw.starts_with('"') && arg_raw.ends_with('"') {
+        let inner = &arg_raw[1..arg_raw.len() - 1];
+        if inner.contains(['"', '\\', '$', '`']) {
+            return None;
+        }
+        inner.to_owned()
+    } else {
+        // Unquoted marker must be a single static token without shell metacharacters or globs.
+        if arg_raw.chars().any(|ch| {
+            ch.is_ascii_whitespace()
+                || matches!(
+                    ch,
+                    '\'' | '"'
+                        | '\\'
+                        | '$'
+                        | '`'
+                        | '>'
+                        | '<'
+                        | '|'
+                        | '&'
+                        | ';'
+                        | '('
+                        | ')'
+                        | '*'
+                        | '?'
+                        | '['
+                        | ']'
+                        | '~'
+                        | '{'
+                        | '}'
+                        | '#'
+                )
+        }) {
+            return None;
+        }
+        arg_raw.to_owned()
+    };
+    if marker.is_empty() || marker.starts_with('-') {
+        return None;
+    }
+    Some((prefix, marker))
+}
 
 struct RecentCall {
     key: (String, Value),
     outcome: (bool, String),
     executions: u8,
     skips: u8,
+    marker: Option<(Value, (bool, String))>,
 }
 
 #[derive(Default)]
@@ -1090,9 +1398,23 @@ struct RepeatTracker {
     /// `(key, outcome)` pairs so alternating two fixed successful commands (A, B, A, B...)
     /// cannot endlessly reset novelty. Cleared only on explicit file writes.
     seen_execs: VecDeque<((String, Value), (bool, String))>,
+    /// Separate bounded window of recently seen verified `(skeleton, outcome)` pairs so
+    /// interleaved already-seen commands cannot reset marker-echo stagnation. Cleared only
+    /// on explicit file writes; never resurrects evicted `marker_skips`.
+    seen_markers: VecDeque<(Value, (bool, String))>,
+    /// Skip counts for marker-echo stagnation loops; cleared on progress, changed output, or eviction.
+    marker_skips: HashMap<Value, u8>,
 }
 
 impl RepeatTracker {
+    #[cfg(test)]
+    fn clear_all(&mut self) {
+        self.recent.clear();
+        self.seen_execs.clear();
+        self.seen_markers.clear();
+        self.marker_skips.clear();
+    }
+
     // Separate from permission checks. Shell commands participate in loop
     // detection regardless of the access they require to run.
     fn tracks_query_progress(call: &ToolCall) -> bool {
@@ -1122,7 +1444,7 @@ impl RepeatTracker {
         args
     }
 
-    fn observed_output(call: &ToolCall, output: &Output) -> (bool, String) {
+    fn raw_output_text(output: &Output) -> String {
         let mut text = String::new();
         for block in &output.content {
             if let octos_llm::Block::Text { text: chunk } = block {
@@ -1132,12 +1454,67 @@ impl RepeatTracker {
                 text.push_str(chunk);
             }
         }
+        text
+    }
+
+    fn observed_output(call: &ToolCall, output: &Output) -> (bool, String) {
+        let mut text = Self::raw_output_text(output);
+        // Spill files have a new name for every execution. Normalize only the
+        // generated header in the digest, leaving the actual tool output intact.
+        if call.name == "exec_command"
+            && text.starts_with("Exit: ")
+            && let Some((status, rest)) = text.split_once('\n')
+            && let Some(header) = rest.lines().next()
+            && header.starts_with("[output truncated (showing tail of ")
+            && header.ends_with(" — inspect with read_file/search]")
+        {
+            static SPILL_NAME: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+                regex::Regex::new(r"octos-cmd-[0-9]+-[0-9]+\.log").unwrap()
+            });
+            if let Some(name) = SPILL_NAME.find(header) {
+                let start = status.len() + 1;
+                text.replace_range(start + name.start()..start + name.end(), "octos-cmd.log");
+            }
+        }
         // File reads, searches and command output already have byte limits.
         // A change in the middle is progress even if both ends are unchanged.
         if !Self::tracks_query_progress(call) {
             context::truncate(&mut text, 512);
         }
         (output.is_error, text)
+    }
+
+    fn marker_skeleton(call: &ToolCall) -> Option<(Value, String)> {
+        if call.name != "exec_command" || tools::read_only(call) {
+            return None;
+        }
+        let cmd = call
+            .arguments
+            .get("cmd")
+            .and_then(Value::as_str)
+            .or_else(|| call.arguments.get("command").and_then(Value::as_str))?;
+        let (prefix, marker) = strip_trailing_marker_echo(cmd)?;
+        let mut args = Self::arguments(call);
+        if let Some(obj) = args.as_object_mut() {
+            obj.insert("cmd".into(), Value::String(prefix.to_owned()));
+        }
+        Some((args, marker))
+    }
+
+    /// Return the exact, un-truncated underlying output ONLY when the trailing non-empty line
+    /// matches `marker` and the remaining output fits completely within `MAX_MARKER_OUTPUT_BYTES`.
+    fn marker_outcome_digest(output: &Output, marker: &str) -> Option<(bool, String)> {
+        let raw = Self::raw_output_text(output);
+        let trimmed = raw.trim_end_matches(['\r', '\n']);
+        let stripped = match trimmed.rsplit_once('\n') {
+            Some((head, last)) if last == marker => head,
+            None if trimmed == marker => "",
+            _ => return None,
+        };
+        if stripped.len() > MAX_MARKER_OUTPUT_BYTES {
+            return None;
+        }
+        Some((output.is_error, stripped.to_owned()))
     }
 
     /// Consecutive successes with the same result can stall in two ways:
@@ -1191,21 +1568,54 @@ impl RepeatTracker {
             return None;
         }
         let key = (call.name.clone(), Self::arguments(call));
-        let previous = self.recent.iter_mut().rev().find(|prev| prev.key == key)?;
-        if previous.executions >= REPEAT_THRESHOLD {
+        if let Some(previous) = self.recent.iter_mut().rev().find(|prev| prev.key == key)
+            && previous.executions >= REPEAT_THRESHOLD
+        {
             previous.skips += 1;
             if previous.skips >= 3 {
                 *stop = true;
-                Some(tools::Output::error("too many identical tool calls"))
-            } else {
-                *nudge_temp = true;
-                Some(tools::Output::error(
-                    "repeated identical tool call skipped; do not call this tool with the same arguments again — change your query/approach or answer directly from the evidence already gathered",
-                ))
+                return Some(tools::Output::error("too many identical tool calls"));
             }
-        } else {
-            None
+            *nudge_temp = true;
+            return Some(tools::Output::error(
+                "repeated identical tool call skipped; do not call this tool with the same arguments again — change your query/approach or answer directly from the evidence already gathered",
+            ));
         }
+        if let Some((skeleton_key, _)) = Self::marker_skeleton(call) {
+            let latest_marker = self
+                .recent
+                .iter()
+                .rev()
+                .filter_map(|entry| entry.marker.as_ref())
+                .find(|(past_key, _)| past_key == &skeleton_key)
+                .map(|(_, sig)| sig);
+            let marker_no_progress = match latest_marker {
+                Some(target_sig) => self
+                    .recent
+                    .iter()
+                    .rev()
+                    .filter_map(|entry| entry.marker.as_ref())
+                    .filter(|(past_key, _)| past_key == &skeleton_key)
+                    .take_while(|(_, sig)| sig == target_sig)
+                    .count(),
+                None => 0,
+            };
+            if marker_no_progress >= 4 {
+                let skip_count = self.marker_skips.entry(skeleton_key).or_insert(0);
+                *skip_count += 1;
+                if *skip_count >= 3 {
+                    *stop = true;
+                    return Some(tools::Output::error(
+                        "too many equivalent shell calls with unchanged output",
+                    ));
+                }
+                *nudge_temp = true;
+                return Some(tools::Output::error(
+                    "repeated equivalent shell command skipped (differs only by trailing echo marker with unchanged output); use the previous result and change your approach",
+                ));
+            }
+        }
+        None
     }
 
     fn record(&mut self, call: &ToolCall, output: &Output) {
@@ -1219,14 +1629,24 @@ impl RepeatTracker {
         if wrote && !output.is_error {
             self.recent.clear();
             self.seen_execs.clear();
+            self.seen_markers.clear();
+            self.marker_skips.clear();
             return;
         }
         let key = (call.name.clone(), Self::arguments(call));
         let outcome = Self::observed_output(call, output);
+        let marker_entry = Self::marker_skeleton(call).and_then(|(sk, marker)| {
+            Self::marker_outcome_digest(output, &marker).map(|ss| (sk, ss))
+        });
+        let repeated_marker = marker_entry
+            .as_ref()
+            .is_some_and(|(sk, ss)| self.seen_markers.iter().any(|(k, s)| k == sk && s == ss));
         // A successful new command can change the workspace. Keep the window
-        // when the model only appended old text and got the same result.
+        // when the model only appended old text or changed a trailing echo marker
+        // and got the same result.
         let novel_exec = call.name == "exec_command"
             && !output.is_error
+            && !repeated_marker
             && !self
                 .seen_execs
                 .iter()
@@ -1239,10 +1659,28 @@ impl RepeatTracker {
             });
             if !repeated_extension {
                 self.recent.clear();
+                self.marker_skips.clear();
             }
             self.seen_execs.push_back((key.clone(), outcome.clone()));
             if self.seen_execs.len() > REPEAT_WINDOW {
                 self.seen_execs.pop_front();
+            }
+            if let Some((sk, ss)) = marker_entry.as_ref() {
+                self.seen_markers.push_back((sk.clone(), ss.clone()));
+                if self.seen_markers.len() > REPEAT_WINDOW {
+                    self.seen_markers.pop_front();
+                }
+            }
+        } else if let Some((sk, ss)) = marker_entry.as_ref() {
+            let prev_marker_sig = self
+                .recent
+                .iter()
+                .rev()
+                .filter_map(|entry| entry.marker.as_ref())
+                .find(|(k, _)| k == sk)
+                .map(|(_, s)| s);
+            if prev_marker_sig != Some(ss) {
+                self.marker_skips.remove(sk);
             }
         }
         // Live search results can shuffle on an unchanged query. For shell commands
@@ -1259,9 +1697,19 @@ impl RepeatTracker {
             outcome,
             executions,
             skips: 0,
+            marker: marker_entry,
         });
-        if self.recent.len() > REPEAT_WINDOW {
-            self.recent.pop_front();
+        if self.recent.len() > REPEAT_WINDOW
+            && let Some(evicted) = self.recent.pop_front()
+            && let Some((evicted_marker_key, _)) = evicted.marker
+            && !self.recent.iter().any(|entry| {
+                entry
+                    .marker
+                    .as_ref()
+                    .is_some_and(|(k, _)| k == &evicted_marker_key)
+            })
+        {
+            self.marker_skips.remove(&evicted_marker_key);
         }
     }
 }
@@ -1326,6 +1774,21 @@ impl octos_kernel::Hook for Policy<'_> {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
             state.reasoning.clear();
         }
+        if let TurnEvent::Telemetry { data } = &event
+            && data.get("phase").and_then(Value::as_str) == Some("route_truncation")
+        {
+            let positive = |key: &str| {
+                data.get(key)
+                    .and_then(Value::as_u64)
+                    .and_then(|n| u32::try_from(n).ok())
+                    .filter(|&n| n > 0)
+            };
+            self.state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .truncated_route =
+                positive("max_output_tokens").map(|sent| (sent, positive("next_route_limit")));
+        }
         if let TurnEvent::ModelResponse { usage, .. } = &event {
             let actual = usage.input_tokens.saturating_add(usage.cache_read_tokens) as usize;
             if actual > 0 {
@@ -1343,19 +1806,69 @@ impl octos_kernel::Hook for Policy<'_> {
         }
     }
 
+    fn request_nudge(&self) -> Option<String> {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let remaining = state.wrap_up_remaining?;
+        if state.deadline_nudged {
+            return None;
+        }
+        state.deadline_nudged = true;
+        state.deadline_nudged_this_request = true;
+        Some(format!(
+            "[TIME BUDGET] About {}s remain in this turn's time budget. Finish and verify the requested work now. Avoid new exploration and large outputs.",
+            remaining.as_secs()
+        ))
+    }
+
+    fn before_stream(&self, iteration: usize, options: &Options) {
+        let (
+            base_max_output_tokens,
+            wrap_up_active,
+            wrap_up_injected,
+            recovered_tokens,
+            remaining_secs,
+        ) = {
+            let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            (
+                state.base_model.max_output_tokens,
+                state.wrap_up_remaining.is_some(),
+                state.deadline_nudged_this_request,
+                state.recovered_tokens,
+                state.wrap_up_remaining.map(|d| d.as_secs()),
+            )
+        };
+        self.host.event(TurnEvent::Telemetry {
+            data: serde_json::json!({
+                "phase": "request_budget",
+                "iteration": iteration,
+                "request_max_output_tokens": options.max_output_tokens,
+                "base_max_output_tokens": base_max_output_tokens,
+                "wrap_up_active": wrap_up_active,
+                "wrap_up_injected": wrap_up_injected,
+                "recovered_tokens": recovered_tokens,
+                "remaining_secs": remaining_secs,
+                "deadline_secs": self.config.deadline_secs,
+                "reasoning_off": matches!(options.effort, Some(Effort::Off)),
+            }),
+        });
+    }
+
     async fn before_request(&self, history: &mut Vec<Message>, options: &mut Options) {
         let est_history = context::estimate(history);
         let (budget, task, over, est_budget) = {
             let state = &mut *self.state.lock().unwrap_or_else(|e| e.into_inner());
             state.reasoning.clear();
-            let reserve_cap = if state.recovered_tokens {
-                (self.config.context_window / 2).max(16_384)
-            } else {
-                (self.config.context_window / 4).max(16_384)
-            };
+            state.truncated_route = None;
+            state.deadline_nudged_this_request = false;
+            let divisor = if state.recovered_tokens { 2 } else { 4 };
+            let reserve_cap = (self.config.context_window / divisor).max(OUTPUT_RESERVE_FLOOR);
             let output_reserve = (state.model.max_output_tokens as usize).min(reserve_cap);
             let reserved = self.fixed + output_reserve;
-            let mut budget = self.config.context_window.saturating_sub(reserved).max(768);
+            let mut budget = self
+                .config
+                .context_window
+                .saturating_sub(reserved)
+                .max(MIN_HISTORY_BUDGET);
             if let Some(cap) = state.overflow_budget {
                 budget = budget.min(cap);
             }
@@ -1393,18 +1906,29 @@ impl octos_kernel::Hook for Policy<'_> {
         let mut compacted_now = false;
         if let Some(cut) = cut {
             let window = self.config.context_window;
-            let summary_effort = self
+            let summary_model = self
                 .state
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .model
-                .effort;
+                .base_model
+                .clone();
+            let output_cap = [
+                self.config.max_output_tokens_cap,
+                Some(summary_model.max_output_tokens),
+            ]
+            .into_iter()
+            .flatten()
+            .filter(|&n| n > 0)
+            .min();
             let written = summary::write(
                 self.provider,
                 &history[..cut],
-                window,
-                budget,
-                summary_effort,
+                summary::WriteOptions {
+                    window,
+                    budget,
+                    effort: summary_model.effort,
+                    output_cap,
+                },
                 self.budget,
                 self.cancel,
             );
@@ -1450,12 +1974,28 @@ impl octos_kernel::Hook for Policy<'_> {
         context::limit_images(history, state.image_limit);
         if compacted_now {
             state.last_actual_prompt = None;
+            state.fork_points.clear();
         }
         state.last_est_history = Some(context::estimate(history));
+        state.wrap_up_remaining = self.config.deadline_secs.and_then(|secs| {
+            let elapsed = state.started_at?.elapsed();
+            let left = std::time::Duration::from_secs(secs).saturating_sub(elapsed);
+            (left <= deadline_warning_window(secs)).then_some(left)
+        });
+        if let Some(limit) = state
+            .wrap_up_remaining
+            .and(self.config.wrap_up_max_output_tokens)
+            .filter(|&n| n > 0)
+        {
+            state.base_model.max_output_tokens = state.base_model.max_output_tokens.min(limit);
+            state.model.max_output_tokens = state.model.max_output_tokens.min(limit);
+        }
         options.clone_from(&state.model);
         if std::mem::take(&mut state.loop_nudge_temp) {
             options.temperature = Some(options.temperature.unwrap_or(0.0).max(0.7));
         }
+        options.semantic_boundaries =
+            context::classify_semantic_boundaries(self.system, history, &state.fork_points);
     }
 
     fn on_error(&self, error: &Error, history: &mut Vec<Message>) -> Recover {
@@ -1571,33 +2111,57 @@ impl octos_kernel::Hook for Policy<'_> {
         if reason != StopReason::MaxTokens
             || !(calls.is_empty() || calls.iter().any(|c| c.invalid_arguments))
         {
+            if !calls.is_empty() {
+                state.consecutive_empty_retries = 0;
+            }
             if state.recovered_tokens {
                 state.restore_model();
             }
             return Recover::No;
         }
-        let said = |how, model: &Options| {
+        let (sent, next_limit) = state
+            .truncated_route
+            .take()
+            .unwrap_or((state.model.max_output_tokens, None));
+        let said = |how, model: &Options, max_output_tokens| {
             self.host.event(TurnEvent::Truncated {
                 how,
-                max_output_tokens: model.max_output_tokens,
+                max_output_tokens,
                 reasoning_off: model.effort == Some(Effort::Off),
             });
         };
         if state.recovered_tokens {
-            said("stop", &state.model);
+            said("stop", &state.model, sent);
             let message = "model output ran out of tokens after the recovery attempt";
             return Recover::Fail(("output_truncated", message.into()));
         }
+        let recovery_limit = state
+            .wrap_up_remaining
+            .and(self.config.wrap_up_max_output_tokens)
+            .filter(|&n| n > 0)
+            .unwrap_or(u32::MAX);
         let model = &mut state.model;
-        let cap = (self.config.context_window / 2).clamp(1024, 65_536) as u32;
+        let cap = small_window_output_limit(self.config.context_window, self.fixed)
+            .unwrap_or_else(|| {
+                u32::try_from((self.config.context_window / 2).max(1024)).unwrap_or(u32::MAX)
+            })
+            .min(
+                self.config
+                    .max_output_tokens_cap
+                    .filter(|&limit| limit > 0)
+                    .unwrap_or(u32::MAX),
+            );
         let larger = model
             .max_output_tokens
             .saturating_mul(2)
-            .min(cap)
+            .min(cap.min(recovery_limit))
             .max(model.max_output_tokens);
+        // The provider reselects the route after compaction. Use the prediction
+        // to skip ineffective retries, never to constrain a recovered primary.
+        let projected = larger.min(next_limit.unwrap_or(u32::MAX));
         let can_disable_effort = model.effort.is_some_and(|e| e != Effort::Off);
-        if !can_disable_effort && larger == model.max_output_tokens {
-            said("stop", model);
+        if !can_disable_effort && projected <= sent {
+            said("stop", model, sent);
             let message = "model output ran out of tokens before completing";
             return Recover::Fail(("output_truncated", message.into()));
         }
@@ -1607,7 +2171,7 @@ impl octos_kernel::Hook for Policy<'_> {
             model.effort = Some(Effort::Off);
         }
         model.max_output_tokens = larger;
-        said("retry", model);
+        said("retry", model, projected);
         state.recovered_tokens = true;
         Recover::Retry
     }
@@ -1622,10 +2186,13 @@ impl octos_kernel::Hook for Policy<'_> {
             return None;
         }
         let state = &mut *self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if state.empty_retries >= 1 {
+        if state.consecutive_empty_retries >= MAX_CONSECUTIVE_EMPTY_RETRIES
+            || state.total_empty_retries >= MAX_TOTAL_EMPTY_RETRIES
+        {
             return None;
         }
-        state.empty_retries += 1;
+        state.consecutive_empty_retries += 1;
+        state.total_empty_retries += 1;
         Some(if had_reasoning {
             "Your previous reply contained only internal reasoning and no visible response or tool call. Either invoke the next required tool or provide your concise final answer directly.".into()
         } else {
@@ -1635,6 +2202,7 @@ impl octos_kernel::Hook for Policy<'_> {
 
     fn on_answer(&self, text: &str, tools_run: usize) -> Option<String> {
         let state = &mut *self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.consecutive_empty_retries = 0;
         if state.nudged_plan_only || tools_run > 0 || !looks_like_unexecuted_plan(text) {
             return None;
         }
@@ -1656,7 +2224,10 @@ impl octos_kernel::Hook for Policy<'_> {
     async fn permit(&self, call: &ToolCall, read_only: bool) -> bool {
         if !self.config.require_approval
             || read_only
-            || matches!(call.name.as_str(), "subagent" | "ask_user" | "workflow_run")
+            || matches!(
+                call.name.as_str(),
+                "subagent" | "ask_user" | "workflow_run" | "memory_note" | "record_memory_use"
+            )
         {
             return true;
         }
@@ -1730,6 +2301,23 @@ fn canonical(value: &Value) -> Value {
         Value::Array(values) => Value::Array(values.iter().map(canonical).collect()),
         value => value.clone(),
     }
+}
+
+const MIN_HISTORY_BUDGET: usize = 768;
+const OUTPUT_RESERVE_FLOOR: usize = 16_384;
+
+fn deadline_warning_window(deadline_secs: u64) -> std::time::Duration {
+    let window_secs = (deadline_secs / 4).clamp(60, 240).min(deadline_secs);
+    std::time::Duration::from_secs(window_secs)
+}
+
+fn small_window_output_limit(window: usize, fixed: usize) -> Option<u32> {
+    (window < 2 * OUTPUT_RESERVE_FLOOR).then(|| {
+        let available = window
+            .saturating_sub(fixed)
+            .saturating_sub(MIN_HISTORY_BUDGET);
+        available.min(window / 2).max(1) as u32
+    })
 }
 
 #[cfg(test)]
@@ -2454,30 +3042,26 @@ mod tests {
             .turn(&mut session, "read it", &(), &cancel)
             .await
             .unwrap();
+        // Context::tell spawns independent tasks. A fast file read can finish
+        // before the tool-wait hint runs, so check the first turn as a group.
+        asked_until(&asked, "hint kept").await;
+        asked_until(&asked, "pin kept").await;
+        let request = "request Some(\"kept\")";
+        let mut first = std::mem::take(&mut *asked.lock().unwrap());
+        assert_eq!(&first[..2], ["create None", request]);
+        first[2..].sort();
+        assert_eq!(&first[2..], ["hint kept", "pin kept", request]);
+
         agent
             .turn(&mut session, "again", &(), &cancel)
             .await
             .unwrap();
+        assert_eq!(asked_until(&asked, "pin kept").await, [request, "pin kept"]);
         drop(session);
-        let asked = asked_until(&asked, "drop kept").await;
-        // Created once, named in every request of both turns, hinted at
-        // while the tool ran, kept ready after each turn, dropped at the end.
-        // What the provider is told happens in the background, when the
-        // session next waits: the first turn's pin follows the second's
-        // request. That order is the one of this test's single-threaded
-        // runtime, with nothing to wait for before a turn's first request.
-        let request = "request Some(\"kept\")";
-        let all = [
-            "create None",
-            request,
-            "hint kept",
-            request,
-            request,
-            "pin kept",
-            "pin kept",
-            "drop kept",
-        ];
-        assert_eq!(asked, all);
+        assert_eq!(
+            asked_until(&asked, "drop kept").await,
+            [request, "pin kept", "drop kept"]
+        );
 
         // Switched off, the provider is asked for nothing but replies.
         let (agent, asked) = run(false);
@@ -2778,6 +3362,36 @@ mod tests {
             ])),
             seen_options: Mutex::new(Vec::new()),
         });
+        // The recovery request must also leave room for input in a small window.
+        let small = Arc::new(ReplyScript {
+            replies: Mutex::new(VecDeque::from([
+                (StopReason::MaxTokens, vec![]),
+                (
+                    StopReason::EndTurn,
+                    vec![Block::Text {
+                        text: "done".into(),
+                    }],
+                ),
+            ])),
+            seen_options: Mutex::new(Vec::new()),
+        });
+        let mut short_session = Session::new(dir.path()).unwrap();
+        Agent::new(
+            small.clone(),
+            AgentConfig {
+                context_window: 24_576,
+                ..config.clone()
+            },
+        )
+        .turn(&mut short_session, "continue", &(), &cancel)
+        .await
+        .unwrap();
+        {
+            let seen = small.seen_options.lock().unwrap();
+            assert_eq!(seen[0].max_output_tokens, 8192);
+            assert_eq!(seen[1].max_output_tokens, 12_288);
+        }
+
         let no_effort_config = AgentConfig {
             model: Options {
                 effort: None,
@@ -2792,11 +3406,218 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(res3.text, "recovered without effort");
-        let seen3 = non_reasoning.seen_options.lock().unwrap();
-        assert_eq!(seen3.len(), 2);
-        assert_eq!(seen3[0].effort, None);
-        assert_eq!(seen3[1].effort, None);
-        assert_eq!(seen3[1].max_output_tokens, 8192);
+        {
+            let seen3 = non_reasoning.seen_options.lock().unwrap();
+            assert_eq!(seen3.len(), 2);
+            assert_eq!(seen3[0].effort, None);
+            assert_eq!(seen3[1].effort, None);
+            assert_eq!(seen3[1].max_output_tokens, 8192);
+        }
+
+        // (d) Large windows scale MaxTokens recovery proportionally (context_window / 2)
+        //     instead of stopping at a fixed 32K ceiling.
+        let large = Arc::new(ReplyScript {
+            replies: Mutex::new(VecDeque::from([
+                (StopReason::MaxTokens, vec![]),
+                (
+                    StopReason::EndTurn,
+                    vec![Block::Text {
+                        text: "recovered above 32k".into(),
+                    }],
+                ),
+            ])),
+            seen_options: Mutex::new(Vec::new()),
+        });
+        let mut large_session = Session::new(dir.path()).unwrap();
+        let res4 = Agent::new(
+            large.clone(),
+            AgentConfig {
+                context_window: 262_144,
+                model: Options {
+                    effort: None,
+                    max_output_tokens: 32_768,
+                    ..Options::default()
+                },
+                ..AgentConfig::default()
+            },
+        )
+        .turn(&mut large_session, "long output", &(), &cancel)
+        .await
+        .unwrap();
+        assert_eq!(res4.text, "recovered above 32k");
+        {
+            let seen4 = large.seen_options.lock().unwrap();
+            assert_eq!(seen4.len(), 2);
+            assert_eq!(seen4[0].max_output_tokens, 32_768);
+            assert_eq!(seen4[1].max_output_tokens, 65_536);
+        }
+
+        // (e) Model already at its catalog ceiling (e.g., Opus 4.6 128K):
+        //     - with reasoning enabled, retries once at 128K with Effort::Off (never 256K);
+        //     - with reasoning disabled/None, stops cleanly with output_truncated (never 256K).
+        let opus_reasoning = Arc::new(ReplyScript {
+            replies: Mutex::new(VecDeque::from([
+                (StopReason::MaxTokens, vec![]),
+                (
+                    StopReason::EndTurn,
+                    vec![Block::Text {
+                        text: "recovered at 128k off".into(),
+                    }],
+                ),
+            ])),
+            seen_options: Mutex::new(Vec::new()),
+        });
+        let mut opus_session = Session::new(dir.path()).unwrap();
+        let opus_res = Agent::new(
+            opus_reasoning.clone(),
+            AgentConfig {
+                context_window: 1_000_000,
+                max_output_tokens_cap: Some(128_000),
+                model: Options {
+                    effort: Some(Effort::High),
+                    max_output_tokens: 128_000,
+                    ..Options::default()
+                },
+                ..AgentConfig::default()
+            },
+        )
+        .turn(&mut opus_session, "opus reasoning", &(), &cancel)
+        .await
+        .unwrap();
+        assert_eq!(opus_res.text, "recovered at 128k off");
+        {
+            let seen = opus_reasoning.seen_options.lock().unwrap();
+            assert_eq!(seen.len(), 2);
+            assert_eq!(seen[0].max_output_tokens, 128_000);
+            assert_eq!(seen[1].max_output_tokens, 128_000);
+            assert_eq!(seen[1].effort, Some(Effort::Off));
+        }
+
+        let opus_plain = Arc::new(ReplyScript {
+            replies: Mutex::new(VecDeque::from([(StopReason::MaxTokens, vec![])])),
+            seen_options: Mutex::new(Vec::new()),
+        });
+        let mut opus_plain_session = Session::new(dir.path()).unwrap();
+        let opus_err = Agent::new(
+            opus_plain.clone(),
+            AgentConfig {
+                context_window: 1_000_000,
+                max_output_tokens_cap: Some(128_000),
+                model: Options {
+                    effort: None,
+                    max_output_tokens: 128_000,
+                    ..Options::default()
+                },
+                ..AgentConfig::default()
+            },
+        )
+        .turn(&mut opus_plain_session, "opus plain", &(), &cancel)
+        .await
+        .unwrap_err();
+        assert_eq!(opus_err.code, "output_truncated");
+        assert_eq!(opus_plain.seen_options.lock().unwrap().len(), 1);
+
+        // (f) Partial growth up to catalog cap (e.g., GAAC DeepSeek 262_144 -> 384_000, not 524_288).
+        let ds_partial = Arc::new(ReplyScript {
+            replies: Mutex::new(VecDeque::from([
+                (StopReason::MaxTokens, vec![]),
+                (
+                    StopReason::EndTurn,
+                    vec![Block::Text {
+                        text: "recovered at 384k".into(),
+                    }],
+                ),
+            ])),
+            seen_options: Mutex::new(Vec::new()),
+        });
+        let mut ds_session = Session::new(dir.path()).unwrap();
+        let ds_res = Agent::new(
+            ds_partial.clone(),
+            AgentConfig {
+                context_window: 1_048_576,
+                max_output_tokens_cap: Some(384_000),
+                model: Options {
+                    effort: None,
+                    max_output_tokens: 262_144,
+                    ..Options::default()
+                },
+                ..AgentConfig::default()
+            },
+        )
+        .turn(&mut ds_session, "ds partial", &(), &cancel)
+        .await
+        .unwrap();
+        assert_eq!(ds_res.text, "recovered at 384k");
+        {
+            let seen = ds_partial.seen_options.lock().unwrap();
+            assert_eq!(seen.len(), 2);
+            assert_eq!(seen[0].max_output_tokens, 262_144);
+            assert_eq!(seen[1].max_output_tokens, 384_000);
+        }
+
+        // (g) Explicit caller override above catalog cap is preserved (never shrunk),
+        //     and does not grow further.
+        let explicit_high = Arc::new(ReplyScript {
+            replies: Mutex::new(VecDeque::from([
+                (StopReason::MaxTokens, vec![]),
+                (
+                    StopReason::EndTurn,
+                    vec![Block::Text {
+                        text: "preserved override".into(),
+                    }],
+                ),
+            ])),
+            seen_options: Mutex::new(Vec::new()),
+        });
+        let mut explicit_session = Session::new(dir.path()).unwrap();
+        let explicit_res = Agent::new(
+            explicit_high.clone(),
+            AgentConfig {
+                context_window: 1_000_000,
+                max_output_tokens_cap: Some(128_000),
+                model: Options {
+                    effort: Some(Effort::High),
+                    max_output_tokens: 200_000,
+                    ..Options::default()
+                },
+                ..AgentConfig::default()
+            },
+        )
+        .turn(&mut explicit_session, "explicit override", &(), &cancel)
+        .await
+        .unwrap();
+        assert_eq!(explicit_res.text, "preserved override");
+        {
+            let seen = explicit_high.seen_options.lock().unwrap();
+            assert_eq!(seen.len(), 2);
+            assert_eq!(seen[0].max_output_tokens, 200_000);
+            assert_eq!(seen[1].max_output_tokens, 200_000);
+            assert_eq!(seen[1].effort, Some(Effort::Off));
+        }
+
+        let explicit_plain = Arc::new(ReplyScript {
+            replies: Mutex::new(VecDeque::from([(StopReason::MaxTokens, vec![])])),
+            seen_options: Mutex::new(Vec::new()),
+        });
+        let mut explicit_plain_session = Session::new(dir.path()).unwrap();
+        let explicit_err = Agent::new(
+            explicit_plain.clone(),
+            AgentConfig {
+                context_window: 1_000_000,
+                max_output_tokens_cap: Some(128_000),
+                model: Options {
+                    effort: None,
+                    max_output_tokens: 200_000,
+                    ..Options::default()
+                },
+                ..AgentConfig::default()
+            },
+        )
+        .turn(&mut explicit_plain_session, "explicit plain", &(), &cancel)
+        .await
+        .unwrap_err();
+        assert_eq!(explicit_err.code, "output_truncated");
+        assert_eq!(explicit_plain.seen_options.lock().unwrap().len(), 1);
     }
 
     #[tokio::test]
@@ -4148,11 +4969,22 @@ mod tests {
 
     #[tokio::test]
     async fn system_prompt_injects_static_environment_and_stays_byte_identical_across_turns() {
-        // 1. Default prompt removes shallow-plan / keep-change-small phrasing and references <environment>.
+        // 1. Default prompt avoids shallow-plan / keep-change-small / benchmark-specific phrasing
+        //    and references <environment>.
         let lower = DEFAULT_PROMPT.to_ascii_lowercase();
         assert!(!lower.contains("write a plan of 3-6 short steps"));
         assert!(!lower.contains("keep the change small"));
+        assert!(!lower.contains("numba"));
+        assert!(!lower.contains("isolated verifiers"));
+        assert!(!lower.contains("combine related shell checks"));
         assert!(DEFAULT_PROMPT.contains("<environment>"));
+        let exec_desc = tools::specs(None, false)
+            .into_iter()
+            .find(|t| t.name == "exec_command")
+            .expect("exec_command spec")
+            .description
+            .to_ascii_lowercase();
+        assert!(!exec_desc.contains("combine related read-only checks"));
 
         // 2. Unit coverage of execution modes and control-char / closing-tag neutralization.
         let s_confined = compose_system_prompt("base", Path::new("/app"), true, false, "mem");
@@ -4255,5 +5087,1004 @@ mod tests {
         );
         assert_eq!(systems[0], systems[1], "system prompt drifted Turn 1 -> 2");
         assert_eq!(systems[1], systems[2], "system prompt drifted Turn 2 -> 3");
+    }
+
+    #[tokio::test]
+    async fn deadline_nudge_is_transient_and_recovery_respects_the_request_cap() {
+        #[derive(Default)]
+        struct Probe(Mutex<Vec<(u32, bool)>>);
+        impl LlmProvider for Probe {
+            fn stream(
+                &self,
+                request: Request,
+            ) -> futures::stream::BoxStream<'static, Result<Event, octos_llm::Error>> {
+                let mut seen = self.0.lock().unwrap();
+                let nudged = request
+                    .messages
+                    .iter()
+                    .flat_map(|m| &m.blocks)
+                    .any(|b| matches!(b, Block::Text {text} if text.contains("[TIME BUDGET]")));
+                seen.push((request.options.max_output_tokens, nudged));
+                let reason = if seen.len() == 1 {
+                    StopReason::MaxTokens
+                } else {
+                    StopReason::EndTurn
+                };
+                Box::pin(futures::stream::iter([Ok(Event::Done {
+                    reason,
+                    blocks: vec![Block::Text {
+                        text: "done".into(),
+                    }],
+                })]))
+            }
+        }
+        for (deadline_secs, wrap_up_max_output_tokens, effort, limit, expected) in [
+            (
+                Some(10),
+                None,
+                Effort::Off,
+                40_000,
+                vec![(40_000, true), (65_536, false)],
+            ),
+            (Some(10), Some(8192), Effort::Off, 16384, vec![(8192, true)]),
+            (
+                Some(10),
+                Some(12000),
+                Effort::High,
+                16384,
+                vec![(12000, true), (12000, false)],
+            ),
+            (
+                Some(10),
+                Some(8192),
+                Effort::Off,
+                2048,
+                vec![(2048, true), (4096, false)],
+            ),
+            (
+                None,
+                Some(8192),
+                Effort::Off,
+                16384,
+                vec![(16384, false), (32768, false)],
+            ),
+            (
+                Some(900),
+                Some(8192),
+                Effort::Off,
+                16384,
+                vec![(16384, false), (32768, false)],
+            ),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut session = Session::new(dir.path()).unwrap();
+            let provider = Arc::new(Probe::default());
+            let config = AgentConfig {
+                deadline_secs,
+                wrap_up_max_output_tokens,
+                context_window: 131072,
+                model: Options {
+                    max_output_tokens: limit,
+                    effort: Some(effort),
+                    ..Options::default()
+                },
+                ..AgentConfig::default()
+            };
+            let result = Agent::new(provider.clone(), config)
+                .turn(&mut session, "continue", &(), &CancellationToken::new())
+                .await;
+            assert_eq!(*provider.0.lock().unwrap(), expected);
+            if expected.len() == 1 {
+                assert_eq!(result.unwrap_err().code, "output_truncated");
+            } else {
+                result.unwrap();
+            }
+            assert!(
+                !session
+                    .history()
+                    .iter()
+                    .flat_map(|m| &m.blocks)
+                    .any(|b| matches!(b, Block::Text {text} if text.contains("[TIME BUDGET]")))
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn small_windows_bound_the_request_and_keep_room_for_history() {
+        struct InspectRequest(usize, u32);
+
+        impl LlmProvider for InspectRequest {
+            fn stream(
+                &self,
+                request: Request,
+            ) -> futures::stream::BoxStream<'static, Result<Event, octos_llm::Error>> {
+                let Self(window, expected) = *self;
+                assert_eq!(request.options.max_output_tokens, expected);
+                let fixed = context::estimate_text(&request.system)
+                    + request
+                        .tools
+                        .iter()
+                        .map(|t| context::estimate_text(&t.parameters.to_string()) + 24)
+                        .sum::<usize>();
+                let history = context::estimate(&request.messages);
+                assert!(history > 768, "history was prematurely trimmed");
+                assert!(fixed + history + expected as usize <= window);
+                Box::pin(futures::stream::once(async {
+                    Ok(Event::Done {
+                        reason: StopReason::EndTurn,
+                        blocks: vec![Block::Text {
+                            text: "done".into(),
+                        }],
+                    })
+                }))
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        for (window, requested, expected) in [
+            (8_192, 16_384, 4_096),
+            (16_384, 16_384, 8_192),
+            (24_576, 16_384, 12_288),
+            (24_576, 2_048, 2_048),
+            (32_768, 16_384, 16_384),
+            (131_072, 65_536, 65_536),
+        ] {
+            let config = AgentConfig {
+                context_window: window,
+                model: Options {
+                    max_output_tokens: requested,
+                    ..Options::default()
+                },
+                ..AgentConfig::default()
+            };
+            let history = vec![
+                Message::text(octos_llm::Role::User, "a".repeat(1_500)),
+                Message::text(octos_llm::Role::Assistant, "b".repeat(1_500)),
+            ];
+            let mut session = Session::new(dir.path()).unwrap().with_history(history);
+            Agent::new(Arc::new(InspectRequest(window, expected)), config)
+                .turn(&mut session, "continue", &(), &CancellationToken::new())
+                .await
+                .unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn isolated_empty_replies_reset_after_tool_progress_and_respect_total_cap() {
+        struct ScriptedProvider {
+            replies: Mutex<VecDeque<(StopReason, Vec<Block>)>>,
+        }
+        impl LlmProvider for ScriptedProvider {
+            fn stream(
+                &self,
+                _request: Request,
+            ) -> futures::stream::BoxStream<'static, Result<Event, octos_llm::Error>> {
+                let (reason, blocks) = self.replies.lock().unwrap().pop_front().unwrap();
+                Box::pin(futures::stream::iter(vec![Ok(Event::Done {
+                    reason,
+                    blocks,
+                })]))
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let cancel = CancellationToken::new();
+        std::fs::write(dir.path().join("note.txt"), "hello\n").unwrap();
+        let read_call = |id: &str, limit: usize| {
+            Block::ToolCall(ToolCall {
+                id: id.into(),
+                name: "read_file".into(),
+                arguments: serde_json::json!({"path": "note.txt", "limit": limit}),
+                signature: None,
+                invalid_arguments: false,
+            })
+        };
+
+        // 1. Two isolated empty replies separated by productive tool turns both recover.
+        let p_recover = Arc::new(ScriptedProvider {
+            replies: Mutex::new(VecDeque::from([
+                (StopReason::EndTurn, vec![]),
+                (StopReason::ToolUse, vec![read_call("r1", 1)]),
+                (StopReason::EndTurn, vec![]),
+                (
+                    StopReason::EndTurn,
+                    vec![Block::Text {
+                        text: "finished cleanly".into(),
+                    }],
+                ),
+            ])),
+        });
+        let mut s1 = Session::new(dir.path()).unwrap();
+        let res = Agent::new(
+            p_recover,
+            AgentConfig {
+                require_approval: false,
+                ..AgentConfig::default()
+            },
+        )
+        .turn(&mut s1, "check note", &(), &cancel)
+        .await
+        .unwrap();
+        assert_eq!(res.text, "finished cleanly");
+
+        // 2. Total empty-reply cap (MAX_TOTAL_EMPTY_RETRIES = 6) still halts oscillating turns.
+        let mut replies = VecDeque::new();
+        for i in 0..MAX_TOTAL_EMPTY_RETRIES {
+            replies.push_back((StopReason::EndTurn, vec![]));
+            replies.push_back((
+                StopReason::ToolUse,
+                vec![read_call(&format!("t{i}"), usize::from(i) + 1)],
+            ));
+        }
+        // 7th empty reply exceeds total cap and fails cleanly.
+        replies.push_back((StopReason::EndTurn, vec![]));
+        let p_cap = Arc::new(ScriptedProvider {
+            replies: Mutex::new(replies),
+        });
+        let mut s2 = Session::new(dir.path()).unwrap();
+        let err = Agent::new(
+            p_cap,
+            AgentConfig {
+                require_approval: false,
+                ..AgentConfig::default()
+            },
+        )
+        .turn(&mut s2, "check note", &(), &cancel)
+        .await
+        .unwrap_err();
+        assert_eq!(err.code, "empty_response");
+    }
+
+    #[test]
+    fn repeated_exec_ignores_only_generated_spill_names() {
+        let mut tracker = RepeatTracker::default();
+        let call = ToolCall {
+            id: "c".into(),
+            name: "exec_command".into(),
+            arguments: serde_json::json!({"cmd":"cat large.txt"}),
+            signature: None,
+            invalid_arguments: false,
+        };
+        let output = |id, tail: &str| {
+            Output::from(tools::Output::text(format!(
+                "Exit: 0\n[output truncated (showing tail of 30000 bytes); full output saved to /tmp/octos-cmd-42-{id}.log — inspect with read_file/search]\n{}{tail}",
+                "x".repeat(23_990)
+            )))
+        };
+        let mut stop = false;
+        let mut nudge = false;
+        for id in 1..=3 {
+            assert!(tracker.check(&call, &mut stop, &mut nudge).is_none());
+            tracker.record(&call, &output(id, "same"));
+        }
+        assert!(tracker.check(&call, &mut stop, &mut nudge).is_some());
+        tracker.record(&call, &output(4, "changed"));
+        assert!(tracker.check(&call, &mut stop, &mut nudge).is_none());
+        let ordinary = |id| {
+            Output::from(tools::Output::text(format!(
+                "Exit: 0\n/tmp/octos-cmd-42-{id}.log"
+            )))
+        };
+        tracker.clear_all();
+        for id in 1..=4 {
+            tracker.record(&call, &ordinary(id));
+        }
+        assert!(tracker.check(&call, &mut stop, &mut nudge).is_none());
+    }
+
+    #[test]
+    fn repeat_tracker_catches_trailing_marker_echo_loops_without_false_positives() {
+        let mut tracker = RepeatTracker::default();
+        let mut stop = false;
+        let mut nudge = false;
+        let exec_call = |cmd: &str| ToolCall {
+            id: "c".into(),
+            name: "exec_command".into(),
+            arguments: serde_json::json!({"command": cmd}),
+            signature: None,
+            invalid_arguments: false,
+        };
+        let out = |text: &str| Output::from(tools::Output::text(text.to_owned()));
+
+        // 1. Counter-suffix `; echo END1..END7` with identical underlying grep output gets caught.
+        for i in 1..=4 {
+            let call = exec_call(&format!("grep -n foo a.go; echo END{i}"));
+            assert!(
+                tracker.check(&call, &mut stop, &mut nudge).is_none(),
+                "call {i} runs"
+            );
+            tracker.record(&call, &out(&format!("Exit: 0\n18: foo\nEND{i}\n")));
+        }
+        for i in 5..=6 {
+            let call = exec_call(&format!("grep -n foo a.go; echo END{i}"));
+            let skipped = tracker
+                .check(&call, &mut stop, &mut nudge)
+                .expect("should skip repeated marker-echo call");
+            assert!(skipped.is_error);
+            assert!(!stop, "soft skip on attempt {i}");
+        }
+        let call7 = exec_call("grep -n foo a.go; echo END7");
+        let halted = tracker
+            .check(&call7, &mut stop, &mut nudge)
+            .expect("should halt");
+        assert!(halted.is_error);
+        assert!(stop, "hard stop after 3 marker-echo skips");
+
+        // 2. Novel non-marker shell mutation resets stagnation so verification re-runs.
+        let mut tracker2 = RepeatTracker::default();
+        let mut stop2 = false;
+        let mut nudge2 = false;
+        for i in 1..=4 {
+            let call = exec_call(&format!("grep -n foo a.go && echo CHECK{i}"));
+            assert!(tracker2.check(&call, &mut stop2, &mut nudge2).is_none());
+            tracker2.record(&call, &out(&format!("Exit: 0\n18: foo\nCHECK{i}\n")));
+        }
+        let mutate = exec_call("python3 fix.py");
+        assert!(tracker2.check(&mutate, &mut stop2, &mut nudge2).is_none());
+        tracker2.record(&mutate, &out("Exit: 0\npatched\n"));
+        let verify = exec_call("grep -n foo a.go && echo CHECK5");
+        assert!(
+            tracker2.check(&verify, &mut stop2, &mut nudge2).is_none(),
+            "novel mutating command must allow re-checking"
+        );
+
+        // 3. Redirections, mutating prefixes, flags (including quoted), globs/tilde/vars,
+        // error fallbacks (||), unmatched trailing lines, and >512B outputs are never falsely merged.
+        assert_eq!(
+            strip_trailing_marker_echo("cd /app && grep -n foo a.go; echo END1"),
+            Some(("cd /app && grep -n foo a.go", "END1".into()))
+        );
+        assert_eq!(
+            strip_trailing_marker_echo("grep -n 'a;b' a.go && echo \"DONE 2\""),
+            Some(("grep -n 'a;b' a.go", "DONE 2".into()))
+        );
+        assert!(strip_trailing_marker_echo("printf 'x\\n' >> log; echo END1").is_none());
+        assert!(strip_trailing_marker_echo("python3 script.py; echo END1").is_none());
+        assert!(strip_trailing_marker_echo("file -C -m magic; echo END1").is_none());
+        assert!(strip_trailing_marker_echo("rg --pre=./render pattern input; echo END1").is_none());
+        assert!(strip_trailing_marker_echo("FOO=a\\ grep foo a.go; echo END1").is_none());
+        assert!(strip_trailing_marker_echo("grep foo \\\na.go; echo END1").is_none());
+        assert!(strip_trailing_marker_echo("grep foo a.go || echo MISSING").is_none());
+        assert!(strip_trailing_marker_echo("grep foo a.go; echo hi > /tmp/out").is_none());
+        assert!(strip_trailing_marker_echo("grep foo a.go; echo $STATUS").is_none());
+        assert!(strip_trailing_marker_echo("grep foo a.go; echo -n END1").is_none());
+        assert!(strip_trailing_marker_echo("grep foo a.go; echo '-n'").is_none());
+        assert!(strip_trailing_marker_echo("grep foo a.go; echo *.go").is_none());
+        assert!(strip_trailing_marker_echo("grep foo a.go; echo ~").is_none());
+        assert!(strip_trailing_marker_echo("grep foo a.go; echo").is_none());
+        assert!(strip_trailing_marker_echo("grep foo a.go; echo A B").is_none());
+
+        // 4. Unmatched trailing marker (e.g. failed prefix with `&& echo`) & >512B middle-varying
+        // outputs do not merge under marker skeleton.
+        let mut tracker3 = RepeatTracker::default();
+        let mut stop3 = false;
+        let mut nudge3 = false;
+        for i in 1..=6 {
+            let call = exec_call(&format!("grep -n missing a.go && echo END{i}"));
+            assert!(tracker3.check(&call, &mut stop3, &mut nudge3).is_none());
+            let mut fail_out = Output::from(tools::Output::text("Exit: 1\n"));
+            fail_out.is_error = true;
+            tracker3.record(&call, &fail_out);
+        }
+        for i in 1..=6 {
+            let call = exec_call(&format!("cat big.txt; echo BIG{i}"));
+            assert!(tracker3.check(&call, &mut stop3, &mut nudge3).is_none());
+            let body = format!(
+                "Exit: 0\n{}MID{i}{}\nBIG{i}\n",
+                "a".repeat(300),
+                "b".repeat(300)
+            );
+            tracker3.record(&call, &out(&body));
+        }
+
+        // 5. Eviction across 12 non-marker calls clears stale `marker_skips` (never resurrected by `seen_markers`).
+        let mut tracker4 = RepeatTracker::default();
+        let mut stop4 = false;
+        let mut nudge4 = false;
+        for i in 1..=4 {
+            let call = exec_call(&format!("grep -n foo a.go; echo EV{i}"));
+            assert!(tracker4.check(&call, &mut stop4, &mut nudge4).is_none());
+            tracker4.record(&call, &out(&format!("Exit: 0\n18: foo\nEV{i}\n")));
+        }
+        assert!(
+            tracker4
+                .check(
+                    &exec_call("grep -n foo a.go; echo EV5"),
+                    &mut stop4,
+                    &mut nudge4
+                )
+                .is_some()
+        );
+        assert!(
+            tracker4
+                .check(
+                    &exec_call("grep -n foo a.go; echo EV6"),
+                    &mut stop4,
+                    &mut nudge4
+                )
+                .is_some()
+        );
+        assert!(!stop4);
+        for i in 0..12 {
+            let read = ToolCall {
+                id: format!("r{i}"),
+                name: "read_file".into(),
+                arguments: serde_json::json!({"path": format!("file_{i}.go")}),
+                signature: None,
+                invalid_arguments: false,
+            };
+            assert!(tracker4.check(&read, &mut stop4, &mut nudge4).is_none());
+            tracker4.record(&read, &out(&format!("content {i}")));
+        }
+        // After eviction, 4 more runs are allowed and the 5th starts fresh at skip #1 (not immediate stop).
+        for i in 7..=10 {
+            let call = exec_call(&format!("grep -n foo a.go; echo EV{i}"));
+            assert!(
+                tracker4.check(&call, &mut stop4, &mut nudge4).is_none(),
+                "call EV{i} should run after eviction"
+            );
+            tracker4.record(&call, &out(&format!("Exit: 0\n18: foo\nEV{i}\n")));
+        }
+        assert!(
+            tracker4
+                .check(
+                    &exec_call("grep -n foo a.go; echo EV11"),
+                    &mut stop4,
+                    &mut nudge4
+                )
+                .is_some(),
+            "5th run after eviction should soft-skip"
+        );
+        assert!(
+            !stop4,
+            "stale marker_skips from before eviction must not trigger immediate hard stop"
+        );
+    }
+
+    #[tokio::test]
+    async fn memory_tools_run_under_default_approval_policy() {
+        struct Scripted(Mutex<VecDeque<Vec<Block>>>);
+        impl LlmProvider for Scripted {
+            fn stream(
+                &self,
+                _request: Request,
+            ) -> futures::stream::BoxStream<'static, Result<Event, octos_llm::Error>> {
+                let blocks = self.0.lock().unwrap().pop_front().unwrap();
+                let reason = if blocks.iter().any(|b| matches!(b, Block::ToolCall(_))) {
+                    StopReason::ToolUse
+                } else {
+                    StopReason::EndTurn
+                };
+                Box::pin(futures::stream::once(async move {
+                    Ok(Event::Done { reason, blocks })
+                }))
+            }
+        }
+
+        let ws = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let handle = MemoryHandle::open(data.path(), None).unwrap();
+        let provider = Arc::new(Scripted(Mutex::new(VecDeque::from([
+            vec![
+                Block::ToolCall(ToolCall {
+                    id: "m1".into(),
+                    name: "memory_note".into(),
+                    arguments: serde_json::json!({
+                        "kind": "fact",
+                        "content": "Prefer medium effort on 910B."
+                    }),
+                    signature: None,
+                    invalid_arguments: false,
+                }),
+                Block::ToolCall(ToolCall {
+                    id: "m2".into(),
+                    name: "record_memory_use".into(),
+                    arguments: serde_json::json!({"ids": ["^m2a3b4c"]}),
+                    signature: None,
+                    invalid_arguments: false,
+                }),
+            ],
+            vec![Block::Text {
+                text: "saved".into(),
+            }],
+        ]))));
+
+        // Default AgentConfig has require_approval=true and &() hook has approvals()=None.
+        let agent = Agent::new(provider, AgentConfig::default()).with_memory(handle.clone());
+        let mut session = Session::new(ws.path()).unwrap();
+        let out = agent
+            .turn(
+                &mut session,
+                "remember preference",
+                &(),
+                &CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(out.text, "saved");
+        assert_eq!(handle.store().count_staging_notes().await, 1);
+        assert!(
+            handle
+                .store()
+                .load_usage()
+                .await
+                .entries
+                .contains_key("^m2a3b4c")
+        );
+    }
+
+    #[tokio::test]
+    async fn harness_populates_message_level_oasp_boundaries_across_tools_and_fork() {
+        use octos_llm::SemanticBoundaryKindHint;
+
+        struct CaptureProvider {
+            replies: Mutex<VecDeque<Vec<Block>>>,
+            captured: Mutex<Vec<Vec<octos_llm::SemanticBoundaryHint>>>,
+        }
+
+        impl LlmProvider for CaptureProvider {
+            fn stream(
+                &self,
+                request: Request,
+            ) -> futures::stream::BoxStream<'static, Result<Event, octos_llm::Error>> {
+                self.captured
+                    .lock()
+                    .unwrap()
+                    .push(request.options.semantic_boundaries.clone());
+                let blocks = self.replies.lock().unwrap().pop_front().unwrap();
+                let reason = if blocks.iter().any(|b| matches!(b, Block::ToolCall(_))) {
+                    StopReason::ToolUse
+                } else {
+                    StopReason::EndTurn
+                };
+                Box::pin(futures::stream::once(async move {
+                    Ok(Event::Done { reason, blocks })
+                }))
+            }
+        }
+
+        let ws = tempfile::tempdir().unwrap();
+        std::fs::write(
+            ws.path().join("repo.rs"),
+            "pub fn important_codebase_fn() -> usize { 42 }\n".repeat(40),
+        )
+        .unwrap();
+
+        let provider = Arc::new(CaptureProvider {
+            replies: Mutex::new(VecDeque::from([
+                // Turn 1 step 1: read codebase file
+                vec![Block::ToolCall(ToolCall {
+                    id: "c1".into(),
+                    name: "read_file".into(),
+                    arguments: serde_json::json!({"path": "repo.rs"}),
+                    signature: None,
+                    invalid_arguments: false,
+                })],
+                // Turn 1 step 2: run a failing command (unknown/non-zero exit)
+                vec![Block::ToolCall(ToolCall {
+                    id: "c2".into(),
+                    name: "exec_command".into(),
+                    arguments: serde_json::json!({"cmd": "false"}),
+                    signature: None,
+                    invalid_arguments: false,
+                })],
+                // Turn 1 step 3: finish turn 1
+                vec![Block::Text {
+                    text: "inspected repo and saw failure".into(),
+                }],
+                // Forked session turn 2: finish immediately
+                vec![Block::Text {
+                    text: "forked answer".into(),
+                }],
+            ])),
+            captured: Mutex::new(Vec::new()),
+        });
+
+        let config = AgentConfig {
+            require_approval: false,
+            sandbox: false,
+            ..AgentConfig::default()
+        };
+        let agent = Agent::new(provider.clone(), config);
+        let mut session = Session::new(ws.path()).unwrap();
+        let out1 = agent
+            .turn(
+                &mut session,
+                "analyze repo.rs",
+                &(),
+                &CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(out1.text, "inspected repo and saw failure");
+
+        let mut forked = session.fork().await.unwrap();
+        let out2 = agent
+            .turn(
+                &mut forked,
+                "explore branch B",
+                &(),
+                &CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(out2.text, "forked answer");
+
+        let caps = provider.captured.lock().unwrap();
+        assert_eq!(caps.len(), 4);
+
+        // Request 3 (after read_file + failing exec_command):
+        // must contain system immutable_prefix, repo immutable_prefix, pre-ephemeral branch_point, and ephemeral error!
+        let r3 = &caps[2];
+        assert!(r3.iter().any(|b| {
+            b.message_index.is_none()
+                && b.kind == SemanticBoundaryKindHint::ImmutablePrefix
+                && b.tier.as_deref() == Some("l2")
+        }));
+        assert!(r3.iter().any(|b| {
+            b.boundary_id.starts_with("repo_prefix_")
+                && b.kind == SemanticBoundaryKindHint::ImmutablePrefix
+                && b.tier.as_deref() == Some("l2")
+        }));
+        assert!(r3.iter().any(|b| {
+            b.boundary_id.starts_with("pre_ephemeral_")
+                && b.kind == SemanticBoundaryKindHint::BranchPoint
+                && b.tier.as_deref() == Some("l1.5")
+        }));
+        assert!(r3.iter().any(|b| {
+            b.boundary_id.starts_with("ephemeral_")
+                && b.kind == SemanticBoundaryKindHint::Ephemeral
+                && b.tier.as_deref() == Some("none")
+                && b.keep_state == Some(false)
+        }));
+
+        // Request 4 (after Session::fork()): must carry explicit `session_fork_*` branch_point!
+        let r4 = &caps[3];
+        assert!(r4.iter().any(|b| {
+            b.boundary_id.starts_with("session_fork_")
+                && b.kind == SemanticBoundaryKindHint::BranchPoint
+                && b.tier.as_deref() == Some("l1.5")
+        }));
+    }
+
+    struct TelemetryCaptureHook {
+        events: Arc<Mutex<Vec<serde_json::Value>>>,
+    }
+
+    impl Hook for TelemetryCaptureHook {
+        fn event(&self, event: TurnEvent) {
+            if let TurnEvent::Telemetry { data } = event
+                && data.get("phase").and_then(serde_json::Value::as_str) == Some("request_budget")
+            {
+                self.events.lock().unwrap().push(data);
+            }
+        }
+    }
+
+    fn assert_request_budget_whitelist(data: &serde_json::Value) {
+        let obj = data
+            .as_object()
+            .expect("request_budget telemetry must be a JSON object");
+        let expected: std::collections::BTreeSet<&str> = [
+            "phase",
+            "iteration",
+            "request_max_output_tokens",
+            "base_max_output_tokens",
+            "wrap_up_active",
+            "wrap_up_injected",
+            "recovered_tokens",
+            "remaining_secs",
+            "deadline_secs",
+            "reasoning_off",
+        ]
+        .into_iter()
+        .collect();
+        let actual: std::collections::BTreeSet<&str> = obj.keys().map(String::as_str).collect();
+        assert_eq!(
+            actual, expected,
+            "request_budget telemetry keys must stay strictly within non-sensitive whitelist"
+        );
+        let serialized = data.to_string();
+        assert!(!serialized.contains("http://"));
+        assert!(!serialized.contains("https://"));
+        assert!(!serialized.contains("sk-"));
+    }
+
+    #[tokio::test]
+    async fn request_budget_telemetry_tracks_pending_nudge_preemption_and_whitelist() {
+        struct PreemptProvider {
+            seen_limits: Arc<Mutex<Vec<u32>>>,
+            step: AtomicUsize,
+        }
+        impl LlmProvider for PreemptProvider {
+            fn stream(
+                &self,
+                req: Request,
+            ) -> futures::stream::BoxStream<'static, Result<Event, octos_llm::Error>> {
+                self.seen_limits
+                    .lock()
+                    .unwrap()
+                    .push(req.options.max_output_tokens);
+                let step = self.step.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Box::pin(futures::stream::once(async move {
+                    match step {
+                        // Iteration 1: outside warning window (61s > 60s). Return empty reply so
+                        // kernel queues `pending_nudge` and wait 1.1s to enter warning window.
+                        0 => {
+                            tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+                            Ok(Event::Done {
+                                reason: StopReason::EndTurn,
+                                blocks: vec![],
+                            })
+                        }
+                        // Iteration 2: inside warning window, but `pending_nudge` preempts `request_nudge`.
+                        // Emit a read_file call so iteration 3 runs without `pending_nudge`.
+                        1 => Ok(Event::Done {
+                            reason: StopReason::ToolUse,
+                            blocks: vec![Block::ToolCall(ToolCall {
+                                id: "c_budget_1".into(),
+                                name: "read_file".into(),
+                                arguments: serde_json::json!({"path": "note.txt"}),
+                                signature: None,
+                                invalid_arguments: false,
+                            })],
+                        }),
+                        // Iteration 3: `request_nudge` injects wrap-up reminder. Emit another tool call.
+                        2 => Ok(Event::Done {
+                            reason: StopReason::ToolUse,
+                            blocks: vec![Block::ToolCall(ToolCall {
+                                id: "c_budget_2".into(),
+                                name: "read_file".into(),
+                                arguments: serde_json::json!({"path": "note.txt"}),
+                                signature: None,
+                                invalid_arguments: false,
+                            })],
+                        }),
+                        // Iteration 4: wrap-up already injected once; active=true, injected=false.
+                        _ => Ok(Event::Done {
+                            reason: StopReason::EndTurn,
+                            blocks: vec![Block::Text {
+                                text: "done".into(),
+                            }],
+                        }),
+                    }
+                }))
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("note.txt"), "ok\n").unwrap();
+        let seen_limits = Arc::new(Mutex::new(Vec::new()));
+        let provider = Arc::new(PreemptProvider {
+            seen_limits: seen_limits.clone(),
+            step: AtomicUsize::new(0),
+        });
+        let mut config = AgentConfig {
+            sandbox: false,
+            require_approval: false,
+            deadline_secs: Some(61),
+            wrap_up_max_output_tokens: Some(8192),
+            ..AgentConfig::default()
+        };
+        config.model.max_output_tokens = 16_384;
+        let agent = Agent::new(provider, config);
+        let mut session = Session::new(dir.path()).unwrap();
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let hook = TelemetryCaptureHook {
+            events: captured.clone(),
+        };
+        let reply = agent
+            .turn(&mut session, "check note", &hook, &CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(reply.text, "done");
+
+        let events = captured.lock().unwrap();
+        let limits = seen_limits.lock().unwrap();
+        assert_eq!(events.len(), 4);
+        assert_eq!(limits.len(), 4);
+        for (ev, &seen_limit) in events.iter().zip(limits.iter()) {
+            assert_request_budget_whitelist(ev);
+            assert_eq!(
+                ev["request_max_output_tokens"].as_u64().unwrap(),
+                u64::from(seen_limit)
+            );
+        }
+        // Iteration 1: before warning window.
+        assert_eq!(events[0]["wrap_up_active"], serde_json::json!(false));
+        assert_eq!(events[0]["wrap_up_injected"], serde_json::json!(false));
+        // Iteration 2: warning window active, but `pending_nudge` preempted `request_nudge`.
+        assert_eq!(events[1]["wrap_up_active"], serde_json::json!(true));
+        assert_eq!(events[1]["wrap_up_injected"], serde_json::json!(false));
+        assert!(events[1]["request_max_output_tokens"].as_u64().unwrap() <= 8192);
+        // Iteration 3: `request_nudge` actually injected.
+        assert_eq!(events[2]["wrap_up_active"], serde_json::json!(true));
+        assert_eq!(events[2]["wrap_up_injected"], serde_json::json!(true));
+        // Iteration 4: one-shot reminder already sent; active stays true, injected is false.
+        assert_eq!(events[3]["wrap_up_active"], serde_json::json!(true));
+        assert_eq!(events[3]["wrap_up_injected"], serde_json::json!(false));
+    }
+
+    #[tokio::test]
+    async fn request_budget_telemetry_emits_nothing_when_cancelled() {
+        struct PanicProvider;
+        impl LlmProvider for PanicProvider {
+            fn stream(
+                &self,
+                _req: Request,
+            ) -> futures::stream::BoxStream<'static, Result<Event, octos_llm::Error>> {
+                panic!("provider must not be called when cancelled");
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let agent = Agent::new(Arc::new(PanicProvider), AgentConfig::default());
+        let mut session = Session::new(dir.path()).unwrap();
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let hook = TelemetryCaptureHook {
+            events: captured.clone(),
+        };
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        let err = agent.turn(&mut session, "hi", &hook, &cancel).await;
+        assert!(err.is_err());
+        assert!(captured.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn expired_cooldown_does_not_carry_backup_limit_to_primary() {
+        use octos_llm::{FallbackProvider, NamedProvider};
+        struct Route {
+            backup: bool,
+            seen: Mutex<Vec<u32>>,
+        }
+        impl LlmProvider for Route {
+            fn stream(
+                &self,
+                req: Request,
+            ) -> futures::stream::BoxStream<'static, Result<Event, octos_llm::Error>> {
+                let mut seen = self.seen.lock().unwrap();
+                seen.push(req.options.max_output_tokens);
+                let first = seen.len() == 1;
+                let backup = self.backup;
+                Box::pin(futures::stream::once(async move {
+                    if backup {
+                        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                        Ok(Event::Done {
+                            reason: StopReason::MaxTokens,
+                            blocks: vec![],
+                        })
+                    } else if first {
+                        Err(octos_llm::Error::Http {
+                            status: 503,
+                            message: "unavailable".into(),
+                        })
+                    } else {
+                        Ok(Event::Done {
+                            reason: StopReason::EndTurn,
+                            blocks: vec![Block::Text { text: "ok".into() }],
+                        })
+                    }
+                }))
+            }
+        }
+        for effort in [None, Some(Effort::Low)] {
+            let primary = Arc::new(Route {
+                backup: false,
+                seen: Mutex::default(),
+            });
+            let backup = Arc::new(Route {
+                backup: true,
+                seen: Mutex::default(),
+            });
+            let provider = FallbackProvider::new(
+                NamedProvider::new("primary", primary.clone()),
+                vec![
+                    NamedProvider::new("backup", backup.clone())
+                        .with_max_output_tokens(Some(65_536)),
+                ],
+            )
+            .with_cooldown(std::time::Duration::from_millis(1));
+            let config = AgentConfig {
+                context_window: 1_048_576,
+                max_output_tokens_cap: Some(384_000),
+                model: Options {
+                    max_output_tokens: 262_144,
+                    effort,
+                    ..Options::default()
+                },
+                ..AgentConfig::default()
+            };
+            let dir = tempfile::tempdir().unwrap();
+            let mut session = Session::new(dir.path()).unwrap();
+            Agent::new(Arc::new(provider), config)
+                .turn(&mut session, "test", &(), &CancellationToken::new())
+                .await
+                .unwrap();
+            assert_eq!(*primary.seen.lock().unwrap(), [262_144, 384_000]);
+            assert_eq!(*backup.seen.lock().unwrap(), [65_536]);
+        }
+    }
+
+    #[tokio::test]
+    async fn request_budget_telemetry_tracks_truncation_recovery_limit() {
+        struct TruncateProvider {
+            seen_limits: Arc<Mutex<Vec<u32>>>,
+            step: AtomicUsize,
+        }
+        impl LlmProvider for TruncateProvider {
+            fn stream(
+                &self,
+                req: Request,
+            ) -> futures::stream::BoxStream<'static, Result<Event, octos_llm::Error>> {
+                self.seen_limits
+                    .lock()
+                    .unwrap()
+                    .push(req.options.max_output_tokens);
+                let step = self.step.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Box::pin(futures::stream::once(async move {
+                    if step == 0 {
+                        Ok(Event::Done {
+                            reason: StopReason::MaxTokens,
+                            blocks: vec![Block::Text {
+                                text: "partial".into(),
+                            }],
+                        })
+                    } else {
+                        Ok(Event::Done {
+                            reason: StopReason::EndTurn,
+                            blocks: vec![Block::Text {
+                                text: "complete".into(),
+                            }],
+                        })
+                    }
+                }))
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let seen_limits = Arc::new(Mutex::new(Vec::new()));
+        let provider = Arc::new(TruncateProvider {
+            seen_limits: seen_limits.clone(),
+            step: AtomicUsize::new(0),
+        });
+        let mut config = AgentConfig {
+            sandbox: false,
+            require_approval: false,
+            ..AgentConfig::default()
+        };
+        config.model.max_output_tokens = 16_384;
+        config.model.effort = Some(Effort::High);
+        let agent = Agent::new(provider, config);
+        let mut session = Session::new(dir.path()).unwrap();
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let hook = TelemetryCaptureHook {
+            events: captured.clone(),
+        };
+        let reply = agent
+            .turn(
+                &mut session,
+                "write summary",
+                &hook,
+                &CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(reply.text, "complete");
+
+        let events = captured.lock().unwrap();
+        let limits = seen_limits.lock().unwrap();
+        assert_eq!(events.len(), 2);
+        assert_eq!(limits.len(), 2);
+        for (ev, &seen_limit) in events.iter().zip(limits.iter()) {
+            assert_request_budget_whitelist(ev);
+            assert_eq!(
+                ev["request_max_output_tokens"].as_u64().unwrap(),
+                u64::from(seen_limit)
+            );
+        }
+        assert_eq!(events[0]["recovered_tokens"], serde_json::json!(false));
+        assert_eq!(events[1]["recovered_tokens"], serde_json::json!(true));
+        assert_eq!(events[1]["reasoning_off"], serde_json::json!(true));
+        assert!(limits[1] > limits[0]);
     }
 }

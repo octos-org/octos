@@ -1134,6 +1134,42 @@ pub async fn dispatch(
         methods::GOAL_DELETE => handle_goal_delete(state, identity, parse_params(params)?).await,
 
         // -------------------------------------------------------------------
+        // 2.6c Core three-tier memory & recall index
+        // -------------------------------------------------------------------
+        methods::MEMORY_OVERVIEW => {
+            crate::memory::handle_memory_overview(state, identity, params).await
+        }
+        methods::MEMORY_ENTRIES => {
+            crate::memory::handle_memory_entries(state, identity, params).await
+        }
+        methods::MEMORY_EDIT => crate::memory::handle_memory_edit(state, identity, params).await,
+        methods::MEMORY_DELETE => {
+            crate::memory::handle_memory_delete(state, identity, params).await
+        }
+        methods::MEMORY_SEARCH => {
+            crate::memory::handle_memory_search(state, identity, params).await
+        }
+        methods::MEMORY_LOAD => crate::memory::handle_memory_load(state, identity, params).await,
+        methods::MEMORY_REQUEST => {
+            crate::memory::handle_memory_request(state, identity, params).await
+        }
+        methods::MEMORY_RECORDS => {
+            crate::memory::handle_memory_records(state, identity, params).await
+        }
+        methods::MEMORY_RECORD_SOURCES => {
+            crate::memory::handle_memory_record_sources(state, identity, params).await
+        }
+        methods::MEMORY_RECORD_DELETE => {
+            crate::memory::handle_memory_record_delete(state, identity, params).await
+        }
+        methods::MEMORY_INGEST => {
+            crate::memory::handle_memory_ingest(state, identity, params).await
+        }
+        methods::MEMORY_CONSOLIDATE => {
+            crate::memory::handle_memory_consolidate(state, identity, params).await
+        }
+
+        // -------------------------------------------------------------------
         // 2.7 Minimal team workspaces & RBAC
         // -------------------------------------------------------------------
         methods::TEAM_OWNER_SET => {
@@ -2360,7 +2396,7 @@ async fn auto_import_deliverable_to_notebook(
     }
 }
 
-fn resolve_scoped_profile_id<'a>(
+pub(crate) fn resolve_scoped_profile_id<'a>(
     identity: &'a AuthIdentity,
     requested: Option<&'a str>,
 ) -> Result<&'a str, RpcError> {
@@ -2610,6 +2646,13 @@ fn default_base_url_for_provider(provider: &str) -> &'static str {
             "https://aiplatform.googleapis.com"
         }
         "oasp" => "ws://127.0.0.1:8000/v1/oasp/ws",
+        "gaac" | "gaac-http" | "gaac_http" => "https://infer.gaac.cloud/v1",
+        "gaac-oasp" | "gaac_oasp" => "wss://infer.gaac.cloud/v1/oasp/ws",
+        "nodecode" => "https://api.nodecode.ai/v1",
+        "hopscotch" => "https://api.hopscotchlabs.ai/v1",
+        "martllm" => "https://api.martllm.com/v1",
+        "trustedrouter" => "https://api.trustedrouter.com/v1",
+        "scrokroad" => "https://api.scrokroad.com/v1",
         _ => "http://127.0.0.1:8000/v1",
     }
 }
@@ -2641,7 +2684,7 @@ fn classify_llm_probe(provider: &str) -> LlmProbeKind {
                 catalog_provider: "vertex-anthropic",
             }
         }
-        "oasp" => LlmProbeKind::Oasp,
+        "oasp" | "gaac-oasp" | "gaac_oasp" => LlmProbeKind::Oasp,
         _ => LlmProbeKind::OpenAi,
     }
 }
@@ -3430,7 +3473,7 @@ mod tests {
             "type": "service_account",
             "project_id": "octos-test-proj",
             "client_email": "bot@octos-test-proj.iam.gserviceaccount.com",
-            "private_key": "-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC\n-----END PRIVATE KEY-----\n",
+            "private_key": "-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC\n-----END PRIVATE KEY-----\n", // gitleaks:allow
             "token_uri": "https://oauth2.googleapis.com/token"
         })
         .to_string();

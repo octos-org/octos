@@ -1023,7 +1023,7 @@ mod tests {
             assert_eq!(mode, 0o600, "master.key should have 0600 permissions");
         }
 
-        let secret_key = "sk-live-secret-api-key-99887766";
+        let secret_key = "sk-live-secret-api-key-99887766"; // gitleaks:allow
         let route = store
             .upsert_llm_route(
                 None,

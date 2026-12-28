@@ -26,7 +26,6 @@ const MAX_FALLBACK_CONTEXTS: usize = 128;
 const EVICTION_DROP_MAX_ATTEMPTS: usize = 2;
 const EVICTION_DROP_RETRY_DELAY: Duration = Duration::from_millis(100);
 const EVICTION_DROP_TIMEOUT: Duration = Duration::from_secs(5);
-
 struct PendingSeed {
     snapshot: ContextSnapshot,
     system: String,
@@ -45,11 +44,13 @@ struct FallbackContext {
     last_used: u64,
 }
 
-/// A provider paired with a human-readable label (e.g. `openai/gpt-4.1`).
+/// A provider paired with a human-readable label (e.g. `openai/gpt-4.1`) and an
+/// optional per-route `max_output_tokens` ceiling applied on cloned failover requests.
 #[derive(Clone)]
 pub struct NamedProvider {
     pub label: String,
     pub provider: Arc<dyn LlmProvider>,
+    pub max_output_tokens: Option<u32>,
 }
 
 impl NamedProvider {
@@ -57,7 +58,13 @@ impl NamedProvider {
         Self {
             label: label.into(),
             provider,
+            max_output_tokens: None,
         }
+    }
+
+    pub fn with_max_output_tokens(mut self, max_output_tokens: Option<u32>) -> Self {
+        self.max_output_tokens = max_output_tokens.filter(|&n| n > 0);
+        self
     }
 }
 
@@ -386,9 +393,23 @@ impl FallbackProvider {
         for (pos, &idx) in order.iter().enumerate() {
             let entry = &self.providers[idx];
             let mut route_req = request.clone();
+            if let Some(limit) = entry.max_output_tokens.filter(|&n| n > 0) {
+                let requested = route_req.options.max_output_tokens;
+                route_req.options.max_output_tokens = if requested == 0 {
+                    entry
+                        .provider
+                        .default_max_output_tokens()
+                        .filter(|&n| n > 0)
+                        .unwrap_or(limit)
+                        .min(limit)
+                } else {
+                    requested.min(limit)
+                };
+            }
             if let Some(ref logical_id) = logical_context {
                 route_req.context_id = self.route_context_id(logical_id, idx).await;
             }
+            let sent = route_req.options.max_output_tokens;
             let mut stream = entry.provider.stream(route_req);
             let mut emitted_any = false;
             let mut failed: Option<Error> = None;
@@ -396,6 +417,30 @@ impl FallbackProvider {
             while let Some(item) = stream.next().await {
                 match item {
                     Ok(ev) => {
+                        if matches!(
+                            &ev,
+                            Event::Done {
+                                reason: crate::StopReason::MaxTokens,
+                                ..
+                            }
+                        ) && entry.max_output_tokens.is_some()
+                        {
+                            // A long generation can outlast the primary's cooldown.
+                            // Keep the observed budget separate from the next route's limit.
+                            self.clear_cooldown(idx);
+                            let next_limit = self
+                                .candidate_order()
+                                .first()
+                                .and_then(|&next| self.providers[next].max_output_tokens);
+                            let data = serde_json::json!({
+                                "phase": "route_truncation",
+                                "max_output_tokens": sent,
+                                "next_route_limit": next_limit,
+                            });
+                            if tx.send(Ok(Event::Telemetry(data))).await.is_err() {
+                                return;
+                            }
+                        }
                         emitted_any = true;
                         if tx.send(Ok(ev)).await.is_err() {
                             return;
@@ -823,6 +868,38 @@ mod tests {
         assert_eq!(routes.model_limits().await, crate::model_limits(backup));
         routes.clear_cooldown(0);
         assert_eq!(routes.model_limits().await, crate::model_limits(primary));
+    }
+
+    #[tokio::test]
+    async fn truncation_predicts_the_responding_backup_when_both_routes_were_cooling() {
+        let primary = StaticStreamProvider {
+            items: vec![Err(Error::Http {
+                status: 503,
+                message: "unavailable".into(),
+            })],
+        };
+        let backup = StaticStreamProvider {
+            items: vec![Ok(Event::Done {
+                reason: StopReason::MaxTokens,
+                blocks: vec![],
+            })],
+        };
+        let fp = FallbackProvider::new(
+            NamedProvider::new("primary", Arc::new(primary)),
+            vec![
+                NamedProvider::new("backup", Arc::new(backup)).with_max_output_tokens(Some(65_536)),
+            ],
+        );
+        fp.mark_cooldown(0);
+        fp.mark_cooldown(1);
+        let events: Vec<_> = fp.stream(dummy_request()).collect().await;
+        assert!(
+            events
+                .iter()
+                .any(|ev| matches!(ev,Ok(Event::Telemetry(data))
+            if data["phase"]=="route_truncation" && data["next_route_limit"]==65_536))
+        );
+        assert_eq!(fp.candidate_order()[0], 1);
     }
 
     #[tokio::test]
@@ -1573,5 +1650,136 @@ mod tests {
         });
         assert_eq!(*route.dropped.lock().unwrap(), vec!["flaky-root-1"]);
         assert_eq!(fp.eviction_drop_failures(), 0);
+    }
+
+    #[tokio::test]
+    async fn failover_clamps_backup_max_output_tokens_without_capping_primary() {
+        struct RecordingProvider {
+            seen_max: Arc<Mutex<Vec<u32>>>,
+            fail: bool,
+        }
+
+        impl LlmProvider for RecordingProvider {
+            fn default_max_output_tokens(&self) -> Option<u32> {
+                Some(32_768)
+            }
+
+            fn stream(&self, req: Request) -> BoxStream<'static, Result<Event, Error>> {
+                self.seen_max
+                    .lock()
+                    .unwrap()
+                    .push(req.options.max_output_tokens);
+                if self.fail {
+                    Box::pin(futures::stream::iter(vec![Err(Error::Http {
+                        status: 429,
+                        message: "rate limited".into(),
+                    })]))
+                } else {
+                    Box::pin(futures::stream::iter(vec![Ok(Event::Done {
+                        reason: StopReason::EndTurn,
+                        blocks: vec![Block::Text { text: "ok".into() }],
+                    })]))
+                }
+            }
+        }
+
+        let make_req = |max_output_tokens: u32| Request {
+            options: Options {
+                max_output_tokens,
+                ..Options::default()
+            },
+            ..dummy_request()
+        };
+
+        // 1. Primary (e.g., Opus 128K) keeps its full limit when healthy; backup cap does not cap primary.
+        let primary_ok_seen = Arc::new(Mutex::new(Vec::new()));
+        let backup_unused_seen = Arc::new(Mutex::new(Vec::new()));
+        let fp_ok = FallbackProvider::new(
+            NamedProvider::new(
+                "primary/opus",
+                Arc::new(RecordingProvider {
+                    seen_max: primary_ok_seen.clone(),
+                    fail: false,
+                }),
+            ),
+            vec![
+                NamedProvider::new(
+                    "backup/gemini-flash",
+                    Arc::new(RecordingProvider {
+                        seen_max: backup_unused_seen.clone(),
+                        fail: false,
+                    }),
+                )
+                .with_max_output_tokens(Some(65_536)),
+            ],
+        );
+        let events: Vec<_> = fp_ok.stream(make_req(128_000)).collect().await;
+        assert!(events.iter().all(Result::is_ok));
+        assert_eq!(*primary_ok_seen.lock().unwrap(), vec![128_000]);
+        assert!(backup_unused_seen.lock().unwrap().is_empty());
+
+        // 2. When primary fails over to backup (and on subsequent cooldown turns), backup clamps to 65_536.
+        let primary_fail_seen = Arc::new(Mutex::new(Vec::new()));
+        let backup_seen = Arc::new(Mutex::new(Vec::new()));
+        let fp_fail = FallbackProvider::new(
+            NamedProvider::new(
+                "primary/opus",
+                Arc::new(RecordingProvider {
+                    seen_max: primary_fail_seen.clone(),
+                    fail: true,
+                }),
+            ),
+            vec![
+                NamedProvider::new(
+                    "backup/gemini-flash",
+                    Arc::new(RecordingProvider {
+                        seen_max: backup_seen.clone(),
+                        fail: false,
+                    }),
+                )
+                .with_max_output_tokens(Some(65_536)),
+            ],
+        );
+        let ev1: Vec<_> = fp_fail.stream(make_req(128_000)).collect().await;
+        assert!(ev1.iter().all(Result::is_ok));
+        // Second call hits backup first while primary is on cooldown — still clamped to 65_536.
+        let ev2: Vec<_> = fp_fail.stream(make_req(128_000)).collect().await;
+        assert!(ev2.iter().all(Result::is_ok));
+        // Smaller request below backup limit passes through unchanged; an unset request takes the scaled default.
+        let ev3: Vec<_> = fp_fail.stream(make_req(16_384)).collect().await;
+        assert!(ev3.iter().all(Result::is_ok));
+        let ev4: Vec<_> = fp_fail.stream(make_req(0)).collect().await;
+        assert!(ev4.iter().all(Result::is_ok));
+        assert_eq!(*primary_fail_seen.lock().unwrap(), vec![128_000]);
+        assert_eq!(
+            *backup_seen.lock().unwrap(),
+            vec![65_536, 65_536, 16_384, 32_768]
+        );
+
+        // 3. When request omits max_output_tokens, a small-output backup
+        //    (e.g. Claude 3 Haiku 4096) still clamps it down to 4096.
+        let haiku_seen = Arc::new(Mutex::new(Vec::new()));
+        let fp_haiku = FallbackProvider::new(
+            NamedProvider::new(
+                "primary/fail",
+                Arc::new(RecordingProvider {
+                    seen_max: Arc::new(Mutex::new(Vec::new())),
+                    fail: true,
+                }),
+            ),
+            vec![
+                NamedProvider::new(
+                    "backup/haiku3",
+                    Arc::new(RecordingProvider {
+                        seen_max: haiku_seen.clone(),
+                        fail: false,
+                    }),
+                )
+                .with_max_output_tokens(Some(4_096)),
+            ],
+        );
+        let ev5: Vec<_> = fp_haiku.stream(make_req(0)).collect().await;
+        assert!(ev5.iter().all(Result::is_ok));
+        assert_eq!(*haiku_seen.lock().unwrap(), vec![4_096]);
     }
 }

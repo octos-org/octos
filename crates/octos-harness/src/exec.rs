@@ -18,14 +18,16 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 
-const OUTPUT_BYTES: usize = 48_000;
+const OUTPUT_BYTES: usize = 24_000;
+// Without a spill file this buffer is the only copy available to the caller.
+const NO_SPILL_OUTPUT_BYTES: usize = 48_000;
 const MAX_SPILL_BYTES: usize = 8 * 1024 * 1024;
 const SPILL_QUEUE_CAPACITY: usize = 64;
 const TERMINAL_REPLAY: Duration = Duration::from_secs(2);
 const MAX_JOBS: usize = 64;
 const MAX_LIVE_JOBS: usize = 16;
 const COMPLETED_JOB_TTL: Duration = Duration::from_secs(600);
-pub(crate) const DEFAULT_WAIT: Duration = Duration::from_secs(60);
+pub(crate) const DEFAULT_WAIT: Duration = Duration::from_secs(120);
 pub(crate) const MAX_WAIT: Duration = Duration::from_secs(600);
 pub(crate) const DEFAULT_DEADLINE: Duration = Duration::from_secs(1800);
 pub(crate) const MAX_DEADLINE: Duration = Duration::from_secs(3600);
@@ -717,7 +719,12 @@ impl Buffer {
         }
         self.end += bytes.len() as u64;
         self.bytes.extend(bytes);
-        let discard = self.bytes.len().saturating_sub(OUTPUT_BYTES);
+        let limit = if self.spill_enabled {
+            OUTPUT_BYTES
+        } else {
+            NO_SPILL_OUTPUT_BYTES
+        };
+        let discard = self.bytes.len().saturating_sub(limit);
         if discard > 0 {
             self.truncated = true;
             self.bytes.drain(..discard);
@@ -1061,7 +1068,13 @@ impl Commands {
                     )
                 }
                 _ = cancel.cancelled() => ("cancelled".into(), false),
-                _ = tokio::time::sleep(deadline) => ("time limit exceeded".into(), false),
+                _ = tokio::time::sleep(deadline) => {
+                    let mut status = format!("time limit exceeded (timeout_ms={})", deadline.as_millis());
+                    if deadline < Duration::from_secs(5) {
+                        status.push_str(". timeout_ms is in milliseconds (60000 for 60 seconds).");
+                    }
+                    (status, false)
+                },
             };
             if !reaped_now {
                 stop_group(child_id);
@@ -1384,15 +1397,32 @@ mod tests {
     }
 
     #[test]
+    fn restricted_output_preserves_the_only_copy_up_to_48kb() {
+        let mut buffer = Buffer::default();
+        let payload = "a".repeat(48_000);
+        buffer.append(payload.as_bytes());
+        assert_eq!(buffer.snapshot(0, false).len(), payload.len());
+        assert_eq!(buffer.snapshot(0, false), payload);
+        buffer.append(b"z");
+        assert!(buffer.snapshot(0, false).starts_with("[output truncated]"));
+    }
+
+    #[test]
     fn truncated_tail_starts_at_a_scalar_boundary() {
         let mut buffer = Buffer::default();
         buffer.append("🐙".as_bytes());
-        buffer.append(&vec![b'a'; OUTPUT_BYTES - 3]);
+        buffer.append(&vec![b'a'; NO_SPILL_OUTPUT_BYTES - 3]);
         assert_eq!(
             buffer.snapshot(0, false),
-            format!("[output truncated]\n{}", "a".repeat(OUTPUT_BYTES - 3))
+            format!(
+                "[output truncated]\n{}",
+                "a".repeat(NO_SPILL_OUTPUT_BYTES - 3)
+            )
         );
-        assert_eq!(buffer.snapshot(4, false), "a".repeat(OUTPUT_BYTES - 3));
+        assert_eq!(
+            buffer.snapshot(4, false),
+            "a".repeat(NO_SPILL_OUTPUT_BYTES - 3)
+        );
     }
 
     #[tokio::test]
@@ -1739,6 +1769,8 @@ mod tests {
             .unwrap();
         assert!(err, "deadline expiry must return is_error=true: {out}");
         assert!(out.contains("Exit: time limit exceeded"), "{out}");
+        assert!(out.contains("timeout_ms=120"), "{out}");
+        assert!(out.contains("milliseconds"), "{out}");
         assert!(out.contains("started"), "{out}");
         assert!(commands.jobs.lock().unwrap().is_empty());
     }

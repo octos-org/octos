@@ -4,6 +4,100 @@ use std::sync::OnceLock;
 
 use serde::Deserialize;
 
+/// Known provider endpoints mapped to their `model_catalog.json` namespace.
+/// Used for local limit lookup only; custom URLs remain unqualified so the
+/// upstream request keeps its original model ID untouched.
+fn catalog_provider_for_url(base_url: &str) -> Option<&'static str> {
+    let trimmed = base_url.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        return None;
+    }
+    const KNOWN_ENDPOINTS: &[(&str, &str)] = &[
+        ("https://api.anthropic.com", "anthropic"),
+        ("https://api.anthropic.com/v1", "anthropic"),
+        ("https://api.openai.com/v1", "openai"),
+        ("https://api.openai.com/v1/responses", "openai"),
+        ("https://generativelanguage.googleapis.com/v1beta", "gemini"),
+        (
+            "https://generativelanguage.googleapis.com/v1beta/openai",
+            "gemini",
+        ),
+        ("https://api.deepseek.com", "deepseek"),
+        ("https://api.deepseek.com/v1", "deepseek"),
+        ("https://api.groq.com/openai/v1", "groq"),
+        ("https://api.kimi.com/coding/v1", "moonshot-coding"),
+        ("https://api.moonshot.ai/v1", "moonshot"),
+        (
+            "https://dashscope.aliyuncs.com/compatible-mode/v1",
+            "dashscope",
+        ),
+        ("https://api.minimaxi.com/v1", "minimax-cn"),
+        ("https://api.minimax.io/v1", "minimax"),
+        ("https://api.z.ai/api/coding/paas/v4", "zai-coding"),
+        ("https://api.z.ai/api/paas/v4", "zai"),
+        ("https://open.bigmodel.cn/api/paas/v4", "zhipu"),
+        ("https://integrate.api.nvidia.com/v1", "nvidia"),
+        ("https://openrouter.ai/api/v1", "openrouter"),
+        ("https://api.orcarouter.ai/v1", "orcarouter"),
+        ("https://api.nodecode.ai/v1", "nodecode"),
+        ("https://api.hopscotchlabs.ai/v1", "hopscotch"),
+        ("https://api.martllm.com/v1", "martllm"),
+        ("https://api.trustedrouter.com/v1", "trustedrouter"),
+        ("https://api.scrokroad.com/v1", "scrokroad"),
+        ("https://infer.gaac.cloud", "gaac"),
+        ("https://infer.gaac.cloud/v1", "gaac"),
+        ("wss://infer.gaac.cloud/v1/oasp/ws", "gaac"),
+        ("https://api.r9s.ai/v1", "r9s"),
+    ];
+    let url = url::Url::parse(trimmed).ok()?;
+    if !url.username().is_empty() || url.password().is_some() || url.port().is_some() {
+        return None;
+    }
+    if url.scheme() == "https" && url.host_str().is_some_and(crate::vertex::is_vertex_host) {
+        return Some("vertex");
+    }
+    // Only normalize the exact protocol suffixes that HttpProvider appends.
+    // Keep proxy prefixes and non-default ports out of the provider namespace.
+    let origin = &url[..url::Position::BeforePath];
+    let path = url.path().trim_end_matches('/');
+    let base = ["/chat/completions", "/responses", "/messages"]
+        .iter()
+        .find_map(|suffix| path.strip_suffix(suffix))
+        .unwrap_or(path);
+    let base = if base.is_empty() && path.is_empty() {
+        if url.host_str() == Some("generativelanguage.googleapis.com") {
+            "/v1beta"
+        } else {
+            "/v1"
+        }
+    } else if base.starts_with("/v1beta/models/") && base.ends_with(":streamGenerateContent") {
+        "/v1beta"
+    } else {
+        base
+    };
+    KNOWN_ENDPOINTS.iter().find_map(|(endpoint, provider)| {
+        let expected = endpoint.strip_prefix(origin)?;
+        (expected == base || expected == path).then_some(*provider)
+    })
+}
+
+/// Qualify known provider/router IDs for local limit lookup only. The upstream
+/// request keeps its original model ID, including any vendor prefix.
+pub fn catalog_model_id<'a>(base_url: &str, model: &'a str) -> std::borrow::Cow<'a, str> {
+    let id = model.trim();
+    if id.is_empty() {
+        return model.into();
+    }
+    if let Some(provider) = catalog_provider_for_url(base_url)
+        && !id
+            .split_once('/')
+            .is_some_and(|(name, _)| name.eq_ignore_ascii_case(provider))
+    {
+        return format!("{provider}/{id}").into();
+    }
+    model.into()
+}
+
 const RAW_CATALOG: &str = include_str!("../../../model_catalog.json");
 
 /// Context window and output token limits for one model deployment.
@@ -37,9 +131,21 @@ impl ModelLimits {
         self.max_output_tokens.min(ceiling).min(window).max(1)
     }
 
-    /// Default per-turn output limit when no explicit thinking effort is set.
+    /// Per-turn default output limit scaled to the model's own context window:
+    /// respects small-output models (e.g. 4096 on Claude 3 Haiku), keeps 32K–64K
+    /// windows at <= 16_384, and scales large windows proportionally (`window / 4`)
+    /// up to the model's cataloged `max_output_tokens` without a fixed ceiling.
     pub fn default_max_output_tokens(self) -> u32 {
-        self.max_output_for_effort(None)
+        self.default_max_output_tokens_for_window(self.context_window)
+    }
+
+    /// Same as [`Self::default_max_output_tokens`], bounded by an explicit
+    /// effective context window (e.g. `OCTOS_CONTEXT_WINDOW` / `--context-window`).
+    pub fn default_max_output_tokens_for_window(self, effective_context_window: usize) -> u32 {
+        let window = effective_context_window.min(self.context_window);
+        let floor = (window / 2).clamp(1, 16_384);
+        let window_cap = u32::try_from((window / 4).max(floor)).unwrap_or(u32::MAX);
+        self.max_output_tokens.clamp(1, window_cap)
     }
 }
 
@@ -57,6 +163,7 @@ struct RawCatalogModel {
 
 struct Entry {
     full_lower: String,
+    provider_lower: Option<String>,
     leaf_lower: String,
     leaf_norm: String,
     limits: ModelLimits,
@@ -73,6 +180,7 @@ fn catalog() -> &'static [Entry] {
             .filter(|m| m.context_window > 0 && m.max_output > 0)
             .map(|m| {
                 let full_lower = m.provider.trim().to_ascii_lowercase();
+                let provider_lower = full_lower.split_once('/').map(|(p, _)| p.to_string());
                 let leaf_lower = full_lower
                     .rsplit('/')
                     .next()
@@ -81,6 +189,7 @@ fn catalog() -> &'static [Entry] {
                 let leaf_norm = leaf_lower.replace('.', "-");
                 Entry {
                     full_lower,
+                    provider_lower,
                     leaf_lower,
                     leaf_norm,
                     limits: ModelLimits {
@@ -98,9 +207,10 @@ fn catalog() -> &'static [Entry] {
 ///
 /// Precedence:
 /// 1. Exact `provider/model` match (case-insensitive)
-/// 2. Exact leaf model ID match (ignoring leading `models/` or `<provider>/`)
-/// 3. Dot/hyphen-normalized leaf match (e.g. `claude-opus-4.6` -> `claude-opus-4-6`)
-/// 4. Longest boundary-delimited leaf prefix match (e.g. `claude-opus-4-6-20260501`)
+/// 2. Same-provider leaf match (exact, then dot/hyphen-normalized) when `model` carries `<provider>/`
+/// 3. Global exact leaf model ID match (ignoring leading `models/` or `<provider>/`)
+/// 4. Global dot/hyphen-normalized leaf match (e.g. `claude-opus-4.6` -> `claude-opus-4-6`)
+/// 5. Longest boundary-delimited leaf prefix match (preferring same provider on equal length)
 pub fn model_limits(model: &str) -> Option<ModelLimits> {
     let trimmed = model.trim();
     if trimmed.is_empty() {
@@ -110,12 +220,27 @@ pub fn model_limits(model: &str) -> Option<ModelLimits> {
         .strip_prefix("models/")
         .unwrap_or(trimmed)
         .to_ascii_lowercase();
+    let query_provider = query.split_once('/').map(|(p, _)| p);
     let query_leaf = query.rsplit('/').next().unwrap_or(&query);
     let query_norm = query_leaf.replace('.', "-");
 
     let entries = catalog();
     if let Some(hit) = entries.iter().find(|e| e.full_lower == query) {
         return Some(hit.limits);
+    }
+    if let Some(prov) = query_provider {
+        if let Some(hit) = entries
+            .iter()
+            .find(|e| e.provider_lower.as_deref() == Some(prov) && e.leaf_lower == query_leaf)
+        {
+            return Some(hit.limits);
+        }
+        if let Some(hit) = entries
+            .iter()
+            .find(|e| e.provider_lower.as_deref() == Some(prov) && e.leaf_norm == query_norm)
+        {
+            return Some(hit.limits);
+        }
     }
     if let Some(hit) = entries.iter().find(|e| e.leaf_lower == query_leaf) {
         return Some(hit.limits);
@@ -132,7 +257,14 @@ pub fn model_limits(model: &str) -> Option<ModelLimits> {
                     .next()
                     .is_some_and(|c| matches!(c, '-' | ':' | '@'))
         })
-        .max_by_key(|e| e.leaf_norm.len())
+        .max_by_key(|e| {
+            (
+                e.leaf_norm.len(),
+                usize::from(
+                    query_provider.is_some() && e.provider_lower.as_deref() == query_provider,
+                ),
+            )
+        })
         .map(|e| e.limits)
 }
 
@@ -141,11 +273,81 @@ mod tests {
     use super::*;
 
     #[test]
+    fn router_model_limits_preserve_provider_specific_ids() {
+        let trusted = model_limits("trustedrouter/deepseek/deepseek-v4.1-flash").unwrap();
+        assert_eq!(trusted.max_output_tokens, 943_718);
+        assert_eq!(trusted.default_max_output_tokens(), 262_144);
+        let scrok = model_limits("scrokroad/deepseek-v4.1-flash-uncensored").unwrap();
+        assert_eq!(scrok.max_output_tokens, 131_072);
+        assert_eq!(scrok.default_max_output_tokens(), 131_072);
+        assert_eq!(
+            model_limits("deepseek-v4.1-flash")
+                .unwrap()
+                .max_output_tokens,
+            384_000
+        );
+        // Provider-specific limits take precedence over colliding leaves from other providers.
+        let orca_kimi = model_limits("orcarouter/kimi/kimi-k2.6").unwrap();
+        assert_eq!(orca_kimi.max_output_tokens, 32_768);
+        assert_eq!(orca_kimi.default_max_output_tokens(), 32_768);
+        assert_eq!(
+            model_limits("moonshot/kimi-k2.6")
+                .unwrap()
+                .max_output_tokens,
+            98_304
+        );
+        assert_eq!(
+            model_limits("nvidia/deepseek-ai/deepseek-v4-flash")
+                .unwrap()
+                .max_output_tokens,
+            384_000
+        );
+        assert_eq!(
+            model_limits("deepseek/deepseek-v4-flash")
+                .unwrap()
+                .max_output_tokens,
+            393_216
+        );
+        assert_eq!(
+            model_limits("hopscotch/z-ai/glm-5.3")
+                .unwrap()
+                .max_output_tokens,
+            128_000
+        );
+        assert_eq!(
+            model_limits("martllm/z-ai/glm-5.3")
+                .unwrap()
+                .max_output_tokens,
+            131_072
+        );
+        // Same-provider dot/hyphen normalization matches OrcaRouter's 64K Sonnet 4.6 before r9s's 128K.
+        assert_eq!(
+            model_limits("orcarouter/anthropic/claude-sonnet-4-6")
+                .unwrap()
+                .max_output_tokens,
+            64_000
+        );
+        // Unlisted model on a qualified provider falls back cleanly to global exact leaf.
+        assert_eq!(
+            model_limits("orcarouter/claude-opus-4-6")
+                .unwrap()
+                .max_output_tokens,
+            128_000
+        );
+    }
+
+    #[test]
     fn resolves_exact_leaf_dot_normalized_and_dated_snapshot_limits() {
         let opus46 = model_limits("anthropic/claude-opus-4-6").unwrap();
         assert_eq!(opus46.context_window, 1_000_000);
         assert_eq!(opus46.max_output_tokens, 128_000);
-        assert_eq!(opus46.default_max_output_tokens(), 65_536);
+        assert_eq!(opus46.default_max_output_tokens(), 128_000);
+        assert_eq!(opus46.default_max_output_tokens_for_window(16_384), 8_192);
+        assert_eq!(opus46.default_max_output_tokens_for_window(32_768), 16_384);
+        assert_eq!(opus46.default_max_output_tokens_for_window(49_152), 16_384);
+        assert_eq!(opus46.default_max_output_tokens_for_window(65_536), 16_384);
+        assert_eq!(opus46.default_max_output_tokens_for_window(131_072), 32_768);
+        assert_eq!(opus46.default_max_output_tokens_for_window(262_144), 65_536);
         assert_eq!(
             opus46.max_output_for_effort(Some(crate::Effort::Low)),
             16_384
@@ -176,6 +378,14 @@ mod tests {
         let gemini3 = model_limits("models/gemini-3-flash-preview").unwrap();
         assert_eq!(gemini3.context_window, 1_048_576);
         assert_eq!(gemini3.max_output_tokens, 65_536);
+        assert_eq!(gemini3.default_max_output_tokens(), 65_536);
+
+        // GAAC DeepSeek-V4.1-Flash catalog entry (1M ctx, 384K max output -> 256K window/4 default).
+        let ds41 = model_limits("gaac/deepseek-v4.1-flash").unwrap();
+        assert_eq!(ds41.context_window, 1_048_576);
+        assert_eq!(ds41.max_output_tokens, 384_000);
+        assert_eq!(ds41.default_max_output_tokens(), 262_144);
+        assert_eq!(model_limits("deepseek-v4.1-flash"), Some(ds41));
 
         // Boundary check: unrelated prefix (e.g. gpt-50) must not match gpt-5.
         assert_eq!(model_limits("gpt-50-custom"), None);

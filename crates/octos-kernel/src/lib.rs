@@ -155,6 +155,16 @@ pub trait Hook: Send + Sync {
     /// Before each request: trim the session, set the options of this request.
     async fn before_request(&self, _history: &mut Vec<Message>, _options: &mut Options) {}
 
+    /// Optional one-shot reminder injected into the outgoing request only,
+    /// without mutating session history or tool results.
+    fn request_nudge(&self) -> Option<String> {
+        None
+    }
+
+    /// Called right before `provider.stream(request)` after request assembly,
+    /// nudge resolution, cancellation checks, and call-budget acquisition.
+    fn before_stream(&self, _iteration: usize, _options: &Options) {}
+
     fn on_error(&self, _error: &Error, _history: &mut Vec<Message>) -> Recover {
         Recover::No
     }
@@ -434,7 +444,10 @@ impl Agent<'_> {
                 break;
             }
             let mut req_messages = history.clone();
-            if let Some(nudge) = pending_nudge.take() {
+            let nudge = pending_nudge
+                .take()
+                .or_else(|| self.hooks.iter().find_map(|h| h.request_nudge()));
+            if let Some(nudge) = nudge {
                 let append_inline = req_messages.last().is_some_and(|m| {
                     m.role == Role::User
                         && !matches!(m.blocks.first(), Some(Block::ToolResult { .. }))
@@ -476,6 +489,9 @@ impl Agent<'_> {
                 context_id: self.context.clone(),
             };
             iteration += 1;
+            for hook in &self.hooks {
+                hook.before_stream(iteration, &request.options);
+            }
             let asked = std::time::Instant::now();
             let mut pieces: Option<(u64, u64)> = None;
             let piece = |pieces: &mut Option<(u64, u64)>| {

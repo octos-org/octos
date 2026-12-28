@@ -2,7 +2,9 @@
 resolver = "2"
 members = [
     "crates/octos-llm",
+    "crates/octos-embed",
     "crates/octos-kernel",
+    "crates/octos-memory",
     "crates/octos-harness",
     "crates/octos-ui-protocol",
     "crates/octos-store",
@@ -27,7 +29,9 @@ double_must_use = "allow"
 [workspace.dependencies]
 # Internal crates
 octos-llm = { path = "crates/octos-llm" }
+octos-embed = { path = "crates/octos-embed" }
 octos-kernel = { path = "crates/octos-kernel" }
+octos-memory = { path = "crates/octos-memory" }
 octos-harness = { path = "crates/octos-harness" }
 octos-ui-protocol = { path = "crates/octos-ui-protocol" }
 octos-store = { path = "crates/octos-store" }
@@ -58,11 +62,15 @@ tower-http = { version = "0.6", features = ["cors", "trace"] }
 reqwest = { version = "0.13", default-features = false, features = ["json", "stream", "rustls", "http2"] }
 tokio-tungstenite = { version = "0.26", default-features = false, features = ["connect", "rustls-tls-native-roots", "rustls-tls-webpki-roots"] }
 webpki-root-certs = "1"
-oasp-sdk = { git = "https://github.com/OminiX-ai/oasp-sdk-rs.git", rev = "e0924672a92b3ee12e7db1442dd493721091f350", default-features = false }
+oasp-sdk = { git = "https://github.com/OminiX-ai/oasp-sdk-rs.git", tag = "v0.3.0", default-features = false }
 url = "2"
 
 # Storage & crypto
 rusqlite = { version = "0.40.1", features = ["bundled", "fallible_uint"] }
+redb = "2"
+bincode = "1"
+hnsw_rs = "0.3"
+fs2 = "0.4"
 aws-lc-rs = "1"
 jsonwebtoken = { version = "10.3", default-features = false, features = ["aws_lc_rs", "use_pem"] }
 sha2 = "0.10"

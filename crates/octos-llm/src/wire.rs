@@ -120,7 +120,7 @@ fn anthropic_accepts_sampling(model: &str, official: bool, thinking_enabled: boo
 
 fn openai_effort(leaf: &str, effort: Effort, official: bool, responses: bool) -> &'static str {
     match effort {
-        Effort::Off if official || responses => "none",
+        Effort::Off if official || responses || leaf.starts_with("deepseek-v4") => "none",
         Effort::Off => "off",
         Effort::Low => "low",
         Effort::Medium => "medium",
@@ -153,11 +153,7 @@ pub(crate) fn request_on_route(
 ) -> Value {
     let model = &*route;
     let options = &input.options;
-    let max = if options.max_output_tokens == 0 {
-        8192
-    } else {
-        options.max_output_tokens
-    };
+    let max = options.output_budget(model);
     match protocol {
         Protocol::OpenAi => {
             let leaf = model_leaf(model);
@@ -173,11 +169,13 @@ pub(crate) fn request_on_route(
                 "stream_options":{"include_usage":true},"messages":messages});
             // Reasoning/new OpenAI families require max_completion_tokens even behind proxies;
             // local Chat Completions adapters for other models accept max_tokens.
-            body[if openai_uses_completion_tokens(model, official) {
-                "max_completion_tokens"
-            } else {
-                "max_tokens"
-            }] = json!(max);
+            if let Some(max) = max {
+                body[if openai_uses_completion_tokens(model, official) {
+                    "max_completion_tokens"
+                } else {
+                    "max_tokens"
+                }] = json!(max);
+            }
             if !openai_fixed_temperature(model) {
                 if let Some(temperature) = options.temperature {
                     body["temperature"] = json!(temperature);
@@ -203,6 +201,8 @@ pub(crate) fn request_on_route(
         }
         Protocol::OpenAiResponses => openai_responses_request(&route, input, max, official),
         Protocol::Anthropic | Protocol::VertexAnthropic => {
+            // Messages requires a positive max_tokens even for unknown models.
+            let max = max.unwrap_or(8192);
             let mut messages: Vec<Value> = Vec::new();
             for m in &input.messages {
                 let content: Vec<_> = m
@@ -321,7 +321,10 @@ pub(crate) fn request_on_route(
                     push_or_merge_gemini(&mut contents, msg_role, parts);
                 }
             }
-            let mut generation = json!({"maxOutputTokens":max});
+            let mut generation = json!({});
+            if let Some(max) = max {
+                generation["maxOutputTokens"] = json!(max);
+            }
             if let Some(temperature) = options.temperature {
                 generation["temperature"] = json!(temperature);
             }
@@ -637,7 +640,12 @@ fn push_or_merge_responses_user(items: &mut Vec<Value>, parts: Vec<Value>) {
     items.push(json!({"role": "user", "content": parts}));
 }
 
-fn openai_responses_request(route: &Arc<str>, input: &Request, max: u32, official: bool) -> Value {
+fn openai_responses_request(
+    route: &Arc<str>,
+    input: &Request,
+    max: Option<u32>,
+    official: bool,
+) -> Value {
     let model = route.as_ref();
     let options = &input.options;
     let mut items = Vec::new();
@@ -754,8 +762,10 @@ fn openai_responses_request(route: &Arc<str>, input: &Request, max: u32, officia
         "model": model,
         "stream": true,
         "input": items,
-        "max_output_tokens": max,
     });
+    if let Some(max) = max {
+        body["max_output_tokens"] = json!(max);
+    }
     if !input.system.is_empty() {
         body["instructions"] = json!(input.system);
     }
@@ -2208,6 +2218,64 @@ mod tests {
     }
 
     #[test]
+    fn deepseek_v4_maps_effort_off_to_none_and_keeps_low_high() {
+        for (effort, expected) in [
+            (Effort::Off, "none"),
+            (Effort::Low, "low"),
+            (Effort::High, "high"),
+        ] {
+            let req = Request {
+                system: "sys".into(),
+                messages: vec![Message::text(Role::User, "hi")],
+                tools: Vec::new(),
+                options: crate::Options {
+                    effort: Some(effort),
+                    ..Default::default()
+                },
+                context_id: None,
+            };
+            let body = request(Protocol::OpenAi, "deepseek-v4.1-flash", &req, false);
+            assert_eq!(body["reasoning_effort"], expected);
+        }
+    }
+
+    #[test]
+    fn output_budget_tracks_model_and_preserves_large_explicit_requests() {
+        let mut input = Request {
+            system: String::new(),
+            messages: vec![],
+            tools: vec![],
+            options: Default::default(),
+            context_id: None,
+        };
+        for (protocol, field) in [
+            (Protocol::OpenAi, "/max_tokens"),
+            (Protocol::OpenAiResponses, "/max_output_tokens"),
+            (Protocol::Gemini, "/generationConfig/maxOutputTokens"),
+            (Protocol::VertexGemini, "/generationConfig/maxOutputTokens"),
+            (Protocol::Anthropic, "/max_tokens"),
+            (Protocol::VertexAnthropic, "/max_tokens"),
+        ] {
+            input.options.max_output_tokens = 0;
+            let known = request(protocol, "gaac/deepseek-v4.1-flash", &input, false);
+            assert_eq!(known.pointer(field), Some(&json!(262144)));
+            let unknown = request(protocol, "custom-unknown", &input, false);
+            if matches!(protocol, Protocol::Anthropic | Protocol::VertexAnthropic) {
+                assert!(unknown.pointer(field).unwrap().as_u64().unwrap() > 0);
+            } else {
+                assert!(unknown.pointer(field).is_none());
+            }
+            input.options.max_output_tokens = 131072;
+            let explicit = request(protocol, "custom-unknown", &input, false);
+            assert_eq!(explicit.pointer(field), Some(&json!(131072)));
+        }
+        assert_eq!(
+            request(Protocol::OpenAi, "gpt-5", &input, true)["max_completion_tokens"],
+            131072
+        );
+    }
+
+    #[test]
     fn compatible_requests_keep_sampling_and_effort() {
         let mut input = Request {
             system: "system".into(),
@@ -2219,7 +2287,7 @@ mod tests {
                 top_p: Some(0.8),
                 top_k: Some(24),
                 effort: Some(Effort::Off),
-                ..Default::default()
+                ..crate::Options::default()
             },
             context_id: None,
         };
@@ -2265,7 +2333,7 @@ mod tests {
                 top_p: Some(0.8),
                 top_k: Some(24),
                 effort: None,
-                ..Default::default()
+                ..crate::Options::default()
             },
             context_id: None,
         };
@@ -2454,7 +2522,7 @@ mod tests {
                 top_p: Some(0.9),
                 top_k: Some(40),
                 effort: Some(Effort::Medium),
-                ..Default::default()
+                ..crate::Options::default()
             },
             context_id: None,
         };
@@ -2532,7 +2600,7 @@ mod tests {
                 top_p: Some(0.9),
                 top_k: Some(10),
                 effort: Some(Effort::High),
-                ..Default::default()
+                ..crate::Options::default()
             },
             context_id: None,
         };
@@ -2812,7 +2880,7 @@ mod tests {
                 top_p: Some(0.85),
                 top_k: Some(40),
                 effort: Some(Effort::Max),
-                ..Default::default()
+                ..crate::Options::default()
             },
             context_id: None,
         };

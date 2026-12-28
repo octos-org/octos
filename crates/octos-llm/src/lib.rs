@@ -1,4 +1,5 @@
 mod catalog;
+mod embedding;
 mod fallback;
 mod http;
 pub mod oasp;
@@ -10,7 +11,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{ops::AddAssign, sync::Arc, time::Duration};
 
-pub use catalog::{ModelLimits, model_limits};
+pub use catalog::{ModelLimits, catalog_model_id, model_limits};
+pub use embedding::{EmbedQueueFull, EmbeddingPriority, EmbeddingProvider, OpenAIEmbedder};
 pub use fallback::{FallbackEvent, FallbackProvider, NamedProvider};
 pub use http::{HttpProvider, build_http_client};
 pub use vertex::ServiceAccount;
@@ -38,8 +40,45 @@ pub enum Effort {
     Max,
 }
 
+/// Semantic role of a message boundary for KV-cache tiering and recurrent/SWA
+/// state checkpointing (`oasp.semantic.v1`). Providers without semantic support
+/// ignore these hints.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SemanticBoundaryKindHint {
+    /// Fixed system prompt, tool schemas, or read-only repository / codebase context
+    /// (`tier = "l2"`, `keep_state = true`).
+    ImmutablePrefix,
+    /// Multi-turn user checkpoint, planning milestone, or subagent fork point
+    /// (`tier = "l1.5"`, `keep_state = true`, stays in Host RAM without SSD churn).
+    BranchPoint,
+    /// Normal tool-call / tool-result turn boundary (`keep_state = true`).
+    ToolTurn,
+    /// Transient / failed command output, verbose test dump, or scratch retry
+    /// (`tier = "none"`, `keep_state = false`, skipped on L2/L3 spill).
+    Ephemeral,
+}
+
+/// Message-level semantic boundary hint attached to [`Options::semantic_boundaries`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SemanticBoundaryHint {
+    pub boundary_id: String,
+    /// `None` targets the system prompt + tool schema prefix; `Some(i)` targets
+    /// the inclusive end of `Request::messages[i]`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message_index: Option<usize>,
+    pub kind: SemanticBoundaryKindHint,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tier: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keep_state: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pin_ttl_ms: Option<u64>,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Options {
+    /// Positive values are sent unchanged. Zero selects the model default.
     pub max_output_tokens: u32,
     pub temperature: Option<f64>,
     pub top_p: Option<f64>,
@@ -49,6 +88,19 @@ pub struct Options {
     /// semantic-KV providers skip L2 RAM / L3 SSD spillover.
     #[serde(default)]
     pub ephemeral: bool,
+    /// Optional message-level semantic KV-cache boundaries populated by the harness.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub semantic_boundaries: Vec<SemanticBoundaryHint>,
+}
+
+impl Options {
+    /// A missing limit delegates to the provider for uncataloged models.
+    pub(crate) fn output_budget(&self, model: &str) -> Option<u32> {
+        match self.max_output_tokens {
+            0 => model_limits(model).map(ModelLimits::default_max_output_tokens),
+            n => Some(n),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -322,6 +374,11 @@ pub trait LlmProvider: Send + Sync {
     /// does not own the model selection leaves it to its caller.
     fn model_limits(&self) -> BoxFuture<'_, Option<ModelLimits>> {
         Box::pin(async { None })
+    }
+
+    /// Initial budget for an unset request on this route, before any failover ceiling.
+    fn default_max_output_tokens(&self) -> Option<u32> {
+        None
     }
 
     /// Control over contexts the provider keeps on its side between
