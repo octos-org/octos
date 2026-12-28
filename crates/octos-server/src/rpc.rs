@@ -34,7 +34,7 @@ use uuid::Uuid;
 
 use crate::AppState;
 use crate::auth::{AuthIdentity, LOGIN_LINK_TTL_SECS, ensure_solo_user};
-use crate::backend::{TurnEvent, TurnRequest};
+use crate::backend::{TurnBackend, TurnEvent, TurnRequest};
 use crate::files::{
     browse_host_directory, create_host_workspace, git_diff_workspace, list_dir_entries,
     read_text_file, resolve_under_root, sign_team_preview,
@@ -495,7 +495,16 @@ pub async fn dispatch(
                 .map_err(map_store_err)?;
             Ok(serde_json::to_value(summary).unwrap_or(json!({})))
         }
-        methods::TURN_START => handle_turn_start(state, identity, parse_params(params)?).await,
+        methods::TURN_START => {
+            let started = start_turn_with_backend(
+                state,
+                identity,
+                parse_params(params)?,
+                state.backend.clone(),
+            )
+            .await?;
+            Ok(serde_json::to_value(started).unwrap_or(json!({})))
+        }
         methods::TURN_INTERRUPT => {
             let p: TurnInterruptParams = parse_params(params)?;
             let _ = load_session_for_write(state, identity, &p.session_id)?;
@@ -1352,7 +1361,7 @@ pub async fn dispatch(
 }
 
 /// RAII guard that guarantees a reserved hub turn slot is released even if
-/// `handle_turn_start` is cancelled/aborted mid-await or the event pump panics.
+/// `start_turn_with_backend` is cancelled/aborted mid-await or the event pump panics.
 struct TurnSlotClear {
     state: Arc<AppState>,
     session_id: String,
@@ -1390,11 +1399,24 @@ impl Drop for TurnSlotClear {
     }
 }
 
-async fn handle_turn_start(
+/// Run one turn on a trusted host-selected backend using the regular session,
+/// authorization, history, event and cancellation paths of `turn/start`.
+///
+/// Only the embedding host may choose the backend. It receives the full
+/// [TurnRequest], including route credentials, and must enforce its permissions.
+/// Keep host-specific inputs on the backend, outside the transcript.
+///
+/// This does not replace the session backend. Approval and question responses,
+/// session teardown and shutdown still go to `state.backend`. Use a self-contained
+/// backend that honors cancellation and needs no interactive responses, or
+/// arrange for the default backend to forward those calls. Hosts mixing backends
+/// are responsible for synchronizing any private conversation caches.
+pub async fn start_turn_with_backend(
     state: &Arc<AppState>,
     identity: &AuthIdentity,
     p: TurnStartParams,
-) -> Result<Value, RpcError> {
+    backend: Arc<dyn TurnBackend>,
+) -> Result<TurnStartResult, RpcError> {
     let sess = load_session_for_write(state, identity, &p.session_id)?;
     let perm = p.permission_profile.unwrap_or(sess.permission_profile);
     if perm == PermissionProfile::Full && !state.config.solo_mode && !identity.is_admin() {
@@ -1552,8 +1574,7 @@ async fn handle_turn_start(
         mcp_connectors,
     };
 
-    let backend_handle = match state
-        .backend
+    let backend_handle = match backend
         .start_turn_with_handle(req, ev_tx, slot_handle.clone())
         .await
     {
@@ -1570,6 +1591,8 @@ async fn handle_turn_start(
     let sid = sess.session_id.clone();
     let tid = turn_id.clone();
     tokio::spawn(async move {
+        // A host may pass the only reference to a per-turn backend.
+        let _backend = backend;
         let mut slot_guard = slot_guard;
         let mut streamed_text = String::new();
         let mut streamed_reasoning = String::new();
@@ -1867,11 +1890,10 @@ async fn handle_turn_start(
         slot_guard.disarm();
     });
 
-    Ok(serde_json::to_value(TurnStartResult {
+    Ok(TurnStartResult {
         session_id: sess.session_id,
         turn_id,
     })
-    .unwrap_or(json!({})))
 }
 
 pub(crate) fn resolve_scoped_profile_id<'a>(
@@ -3910,5 +3932,76 @@ mod tests {
 
         // Release turn 1 cleanly.
         release.notify_one();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while state.hub.turn_state(&sess.session_id).await.running {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+
+        // An embedded host can select another backend for just one turn.
+        let selected = Arc::new(CountingBlockingBackend {
+            starts: Arc::new(AtomicUsize::new(0)),
+            release: Arc::new(Notify::new()),
+        });
+        let params: TurnStartParams = serde_json::from_value(json!({
+            "session_id": sess.session_id, "input": "host turn"
+        }))
+        .unwrap();
+        let other = AuthIdentity {
+            user: store
+                .create_user("other@example.invalid", "Other", UserRole::User)
+                .unwrap(),
+            is_admin_token: false,
+            raw_token: None,
+        };
+        let denied = start_turn_with_backend(&state, &other, params.clone(), selected.clone())
+            .await
+            .unwrap_err();
+        assert_eq!(denied.code, RpcError::permission_denied("").code);
+        assert_eq!(selected.starts.load(Ordering::SeqCst), 0);
+        let mut events = state.hub.subscribe_events();
+        let turn = start_turn_with_backend(&state, &id, params, selected.clone())
+            .await
+            .unwrap();
+        assert_eq!(selected.starts.load(Ordering::SeqCst), 1);
+        assert_eq!(starts.load(Ordering::SeqCst), 1);
+        let live_backend = Arc::downgrade(&selected);
+        drop(selected);
+        assert!(live_backend.upgrade().is_some());
+        let conflict = dispatch(
+            &state,
+            &id,
+            methods::TURN_START,
+            json!({"session_id": sess.session_id, "input":"busy"}),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(conflict.code, RpcError::conflict("").code);
+        let interrupted = dispatch(
+            &state,
+            &id,
+            methods::TURN_INTERRUPT,
+            json!({"session_id": sess.session_id, "turn_id":turn.turn_id}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(interrupted["interrupted"], true);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let event = events.recv().await.unwrap().notification;
+                if event.method == events::TURN_ERROR {
+                    assert_eq!(event.params["turn_id"], turn.turn_id);
+                    assert_eq!(event.params["payload"]["message"], "cancelled");
+                    break;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        let messages = store.list_messages_after(&sess.session_id, 0).unwrap();
+        assert_eq!(messages.len(), 3);
+        assert_eq!(messages[2].turn_id.as_ref(), Some(&turn.turn_id));
     }
 }
