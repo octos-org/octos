@@ -9,6 +9,7 @@
 pub mod auth;
 pub mod config;
 pub mod crypto;
+mod extension_credentials;
 pub mod goal;
 pub mod session;
 pub mod team;
@@ -202,6 +203,17 @@ fn run_migrations(conn: &Connection) -> Result<()> {
             workspace_root TEXT,
             created_at_ms INTEGER NOT NULL,
             updated_at_ms INTEGER NOT NULL
+        );
+
+        -- Personal profiles share their user ID. Removing either owner revokes the credential.
+        CREATE TABLE IF NOT EXISTS extension_credentials (
+            profile_id TEXT NOT NULL,
+            extension TEXT NOT NULL,
+            purpose TEXT NOT NULL,
+            ciphertext TEXT NOT NULL,
+            PRIMARY KEY (profile_id, extension, purpose),
+            FOREIGN KEY (profile_id) REFERENCES profiles(id) ON DELETE CASCADE,
+            FOREIGN KEY (profile_id) REFERENCES users(id) ON DELETE CASCADE
         );
 
         CREATE TABLE IF NOT EXISTS llm_routes (
