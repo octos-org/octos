@@ -121,6 +121,9 @@ pub(super) struct State {
     pub(super) pending_stall_nudge: Option<String>,
     /// Count of consecutive stalled multi-call batches before forcing Final wrap-up.
     pub(super) batch_stall_count: u8,
+    /// True once a mutating/write tool approval was denied in this instruction,
+    /// stopping Deep Research / exploration from looping further searches.
+    pub(super) write_denied: bool,
     pub(super) stop: bool,
 }
 
@@ -145,6 +148,7 @@ impl State {
         self.warned_budget_dims.clear();
         self.pending_stall_nudge = None;
         self.batch_stall_count = 0;
+        self.write_denied = false;
         self.restore_model();
     }
 
@@ -363,33 +367,36 @@ impl octos_kernel::Hook for Policy<'_> {
             }
         };
         if let Some(bg) = ready_bg
-            && let Ok((Some(slice), usage)) = bg.handle.await
-            && slice.end <= history.len()
+            && let Ok((slice_opt, usage)) = bg.handle.await
         {
-            let tokens_before = context::estimate(history);
-            let state = &mut *self.state.lock().unwrap_or_else(|e| e.into_inner());
-            if state.task == bg.task_at_spawn {
-                let first = || summary::first_text(&history[state.task]);
-                let text = (slice.start <= state.task && state.task < slice.end)
-                    .then(|| state.task_text.get_or_insert_with(first).clone());
-                if summary::apply_range_if_shrunk(
-                    history,
-                    slice.start,
-                    slice.end,
-                    text.as_deref(),
-                    &slice.body,
-                ) {
-                    let removed = slice.end - slice.start - 1;
-                    if state.task >= slice.end {
-                        state.task = state.task.saturating_sub(removed);
-                    } else if state.task >= slice.start {
-                        state.task = slice.start;
+            self.budget.add(usage);
+            if let Some(slice) = slice_opt
+                && slice.end <= history.len()
+            {
+                let tokens_before = context::estimate(history);
+                let state = &mut *self.state.lock().unwrap_or_else(|e| e.into_inner());
+                if state.task == bg.task_at_spawn {
+                    let first = || summary::first_text(&history[state.task]);
+                    let text = (slice.start <= state.task && state.task < slice.end)
+                        .then(|| state.task_text.get_or_insert_with(first).clone());
+                    if let Some(removed) = summary::apply_range_if_shrunk(
+                        history,
+                        slice.start,
+                        slice.end,
+                        text.as_deref(),
+                        &slice.body,
+                    ) {
+                        if state.task >= slice.end {
+                            state.task = state.task.saturating_sub(removed);
+                        } else if state.task >= slice.start {
+                            state.task = slice.start;
+                        }
+                        state.summary_failures = 0;
+                        compacted_now = true;
+                        self.file_cache.clear();
+                        self.host
+                            .event(compacted("summary", tokens_before, history, usage));
                     }
-                    state.summary_failures = 0;
-                    compacted_now = true;
-                    self.file_cache.clear();
-                    self.host
-                        .event(compacted("summary", tokens_before, history, usage));
                 }
             }
         }
@@ -527,14 +534,13 @@ impl octos_kernel::Hook for Policy<'_> {
                     let first = || summary::first_text(&history[task]);
                     let text = (slice.start <= task && task < slice.end)
                         .then(|| state.task_text.get_or_insert_with(first).clone());
-                    if summary::apply_range_if_shrunk(
+                    if let Some(removed) = summary::apply_range_if_shrunk(
                         history,
                         slice.start,
                         slice.end,
                         text.as_deref(),
                         &slice.body,
                     ) {
-                        let removed = slice.end - slice.start - 1;
                         if state.task >= slice.end {
                             state.task = state.task.saturating_sub(removed);
                         } else if state.task >= slice.start {
@@ -558,12 +564,19 @@ impl octos_kernel::Hook for Policy<'_> {
             }
         }
         // Whatever still does not fit is trimmed: a single long tool result,
-        // or the whole session when no summary could be written.
+        // or the whole session when no summary could be written. When a partial
+        // summary already shrank history, never aggressively halve preserved
+        // unsummarized messages below `est_budget`.
         let state = &mut *self.state.lock().unwrap_or_else(|e| e.into_inner());
         let tokens_before = context::estimate(history);
-        // Down to half, so that the next trim is some way off.
-        let trimmed = if over || failed.is_some() {
-            context::compact(history, &mut state.task, est_budget, est_budget / 2)
+        let still_over = over && (!compacted_now || tokens_before > est_budget);
+        let trim_target = if compacted_now {
+            est_budget
+        } else {
+            est_budget / 2
+        };
+        let trimmed = if still_over || failed.is_some() {
+            context::compact(history, &mut state.task, est_budget, trim_target)
         } else {
             false
         };
@@ -1069,6 +1082,25 @@ impl octos_kernel::Hook for Policy<'_> {
 
     fn after_tool_result(&self, call: &ToolCall, output: &Output, executed: bool) {
         if !executed {
+            let denied = output.is_error
+                && output.content.iter().any(|b| {
+                    matches!(
+                        b,
+                        octos_llm::Block::Text { text } if text.contains("tool approval denied")
+                    )
+                });
+            if denied && !tools::read_only(call) {
+                let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                state.write_denied = true;
+                state.recovery_mode = RecoveryMode::Final;
+                state.restore_model();
+                self.host.event(TurnEvent::Warning {
+                    message: format!(
+                        "Write/execution approval denied for `{}`. Stopping further searches and returning a final answer from gathered findings.",
+                        call.name
+                    ),
+                });
+            }
             return;
         }
         self.file_tracker

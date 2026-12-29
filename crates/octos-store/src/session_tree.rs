@@ -26,7 +26,13 @@ struct RawTreeRow {
 
 impl Store {
     fn load_raw_tree_rows(&self, session_id: &str) -> Result<(Option<String>, Vec<RawTreeRow>)> {
-        let conn = self.read_conn();
+        Self::tree_rows(&self.read_conn(), session_id)
+    }
+
+    fn tree_rows(
+        conn: &rusqlite::Connection,
+        session_id: &str,
+    ) -> Result<(Option<String>, Vec<RawTreeRow>)> {
         let active_leaf_id: Option<String> = conn
             .query_row(
                 "SELECT active_leaf_id FROM sessions WHERE id = ?1",
@@ -53,6 +59,88 @@ impl Store {
             })?
             .collect::<std::result::Result<Vec<_>, _>>()?;
         Ok((active_leaf_id, rows))
+    }
+
+    pub fn rollback_session(&self, session_id: &str, to_seq: i64) -> Result<usize> {
+        self.rollback_session_with(session_id, to_seq, |_, _| Ok(()))
+    }
+
+    /// Only prune a suffix owned exclusively by this branch. The caller may
+    /// undo the files of fully removed turns before the database commits.
+    pub fn rollback_session_with(
+        &self,
+        session_id: &str,
+        to_seq: i64,
+        restore: impl FnOnce(&HashSet<String>, &HashSet<&str>) -> Result<()>,
+    ) -> Result<usize> {
+        let mut conn = self.lock_conn();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let (leaf, rows) = Self::tree_rows(&tx, session_id)?;
+        let Some(leaf) = leaf
+            .as_deref()
+            .or_else(|| rows.last().map(|r| r.record.id.as_str()))
+        else {
+            return Ok(0);
+        };
+        let active = trace_active_path(&rows, leaf);
+        let mut new_leaf = None;
+        let mut keep = HashSet::new();
+        let mut kept_turns = HashSet::new();
+        let mut removed_turns = HashSet::new();
+        let mut deleted = 0;
+        // Children always follow parents, including legacy implicit edges.
+        // Traverse backwards so each surviving child protects its ancestry.
+        for (i, row) in rows.iter().enumerate().rev() {
+            let m = &row.record;
+            let on_branch = active.contains(&m.id);
+            if on_branch && m.seq <= to_seq && new_leaf.is_none() {
+                new_leaf = Some(m.id.as_str());
+            }
+            if on_branch && m.seq > to_seq && !keep.contains(m.id.as_str()) {
+                deleted += tx.execute(
+                    "DELETE FROM messages WHERE session_id = ?1 AND id = ?2",
+                    params![session_id, m.id],
+                )?;
+                if let Some(tid) = &m.turn_id {
+                    removed_turns.insert(tid.clone());
+                }
+            } else {
+                keep.insert(m.id.as_str());
+                if let Some(parent) = row
+                    .parent_id
+                    .as_deref()
+                    .or_else(|| i.checked_sub(1).map(|j| rows[j].record.id.as_str()))
+                {
+                    keep.insert(parent);
+                }
+                if let Some(tid) = &m.turn_id {
+                    kept_turns.insert(tid.as_str());
+                }
+            }
+        }
+        let new_leaf = new_leaf.unwrap_or(EXPLICIT_ROOT_PARENT);
+        if leaf == new_leaf {
+            return Ok(0);
+        }
+        tx.execute(
+            "UPDATE sessions SET updated_at_ms = ?2, active_leaf_id = ?3,
+             pending_branch_summary = NULL WHERE id = ?1",
+            params![session_id, now_ms(), new_leaf],
+        )?;
+        removed_turns.retain(|tid| !kept_turns.contains(tid.as_str()));
+        if !removed_turns.is_empty() {
+            restore(&removed_turns, &kept_turns)?;
+        }
+        tx.commit()?;
+        if deleted != 0 {
+            let remaining = rows
+                .iter()
+                .filter(|r| keep.contains(r.record.id.as_str()))
+                .map(|r| r.record.clone())
+                .collect::<Vec<_>>();
+            self.rewrite_jsonl(session_id, &remaining);
+        }
+        Ok(deleted)
     }
 
     /// Return messages along the session's active branch from root to `active_leaf_id`,
@@ -145,6 +233,16 @@ impl Store {
         target_message_id: Option<&str>,
         branch_summary: Option<&str>,
     ) -> Result<SessionTreeSwitchResult> {
+        self.switch_branch(session_id, target_message_id, branch_summary, false)
+    }
+
+    pub fn switch_branch(
+        &self,
+        session_id: &str,
+        target_message_id: Option<&str>,
+        branch_summary: Option<&str>,
+        inject: bool,
+    ) -> Result<SessionTreeSwitchResult> {
         let trimmed_target = target_message_id.map(str::trim).filter(|s| !s.is_empty());
         let trimmed_summary = branch_summary.map(str::trim).filter(|s| !s.is_empty());
 
@@ -197,8 +295,14 @@ impl Store {
 
         let stored_leaf = trimmed_target.unwrap_or(EXPLICIT_ROOT_PARENT);
         tx.execute(
-            "UPDATE sessions SET active_leaf_id = ?2, updated_at_ms = ?3 WHERE id = ?1",
-            params![session_id, stored_leaf, now_ms()],
+            "UPDATE sessions SET active_leaf_id = ?2, updated_at_ms = ?3,
+             pending_branch_summary = ?4 WHERE id = ?1",
+            params![
+                session_id,
+                stored_leaf,
+                now_ms(),
+                trimmed_summary.filter(|_| inject)
+            ],
         )?;
         tx.commit()?;
         drop(conn);

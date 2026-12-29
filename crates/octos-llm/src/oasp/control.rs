@@ -67,43 +67,94 @@ impl SessionControl for OaspProvider {
                 system,
                 tools,
                 sent,
+                prev,
                 ..
             }) = parent
             {
-                let client = self.client().await.map_err(|(e, _)| e)?;
-                let sem = self.supports_semantic_v1()
-                    || client
-                        .hello()
-                        .accepted_profiles
+                let ends_with_tool_call = sent.last().is_some_and(|m| {
+                    m.blocks
                         .iter()
-                        .any(|p| p == PROFILE_SEMANTIC_V1);
-                let est =
-                    estimate_system_tools_tokens(&system, &tools) + estimate_messages_tokens(&sent);
-                let forked = client
-                    .ctx_fork(CtxForkParams {
-                        parent_ctx_id: Some(server),
-                        semantic_boundaries: sem.then(|| {
-                            vec![SemanticBoundary::branch_point(
-                                format!("octos_branch_{id}"),
-                                est,
-                            )]
-                        }),
-                        semantic_auto: sem.then(SemanticAutoConfig::default_agentic),
-                        ..Default::default()
-                    })
-                    .await
-                    .map_err(|e| self.redact_error(map_sdk_error(e).0))?;
-                held = Held {
-                    server: Some(forked.ctx_id.clone()),
-                    line: vec![forked.ctx_id],
-                    system,
-                    tools,
-                    sent,
-                    seeded_epoch: None,
-                    group_id: None,
-                    anchors: forked.anchors,
-                    last_used: 0,
-                };
+                        .any(|b| matches!(b, crate::Block::ToolCall(_)))
+                });
+                if ends_with_tool_call {
+                    if let Some((prev_server, prev_sent)) = prev {
+                        let client = self.client().await.map_err(|(e, _)| e)?;
+                        let sem = self.supports_semantic_v1()
+                            || client
+                                .hello()
+                                .accepted_profiles
+                                .iter()
+                                .any(|p| p == PROFILE_SEMANTIC_V1);
+                        let est = estimate_system_tools_tokens(&system, &tools)
+                            + estimate_messages_tokens(&prev_sent);
+                        let forked = client
+                            .ctx_fork(CtxForkParams {
+                                parent_ctx_id: Some(prev_server),
+                                semantic_boundaries: sem.then(|| {
+                                    vec![SemanticBoundary::branch_point(
+                                        format!("octos_branch_{id}"),
+                                        est,
+                                    )]
+                                }),
+                                semantic_auto: sem.then(SemanticAutoConfig::default_agentic),
+                                ..Default::default()
+                            })
+                            .await
+                            .map_err(|e| self.redact_error(map_sdk_error(e).0))?;
+                        held = Held {
+                            server: Some(forked.ctx_id.clone()),
+                            line: vec![forked.ctx_id],
+                            system,
+                            tools,
+                            sent: prev_sent,
+                            prev: None,
+                            seeded_epoch: None,
+                            group_id: None,
+                            anchors: forked.anchors,
+                            last_used: 0,
+                        };
+                    } else if let Ok(Some(root_id)) =
+                        self.create_context_with_system_root(&system, &tools).await
+                    {
+                        return Ok(root_id);
+                    }
+                } else {
+                    let client = self.client().await.map_err(|(e, _)| e)?;
+                    let sem = self.supports_semantic_v1()
+                        || client
+                            .hello()
+                            .accepted_profiles
+                            .iter()
+                            .any(|p| p == PROFILE_SEMANTIC_V1);
+                    let est = estimate_system_tools_tokens(&system, &tools)
+                        + estimate_messages_tokens(&sent);
+                    let forked = client
+                        .ctx_fork(CtxForkParams {
+                            parent_ctx_id: Some(server),
+                            semantic_boundaries: sem.then(|| {
+                                vec![SemanticBoundary::branch_point(
+                                    format!("octos_branch_{id}"),
+                                    est,
+                                )]
+                            }),
+                            semantic_auto: sem.then(SemanticAutoConfig::default_agentic),
+                            ..Default::default()
+                        })
+                        .await
+                        .map_err(|e| self.redact_error(map_sdk_error(e).0))?;
+                    held = Held {
+                        server: Some(forked.ctx_id.clone()),
+                        line: vec![forked.ctx_id],
+                        system,
+                        tools,
+                        sent,
+                        prev: None,
+                        seeded_epoch: None,
+                        group_id: None,
+                        anchors: forked.anchors,
+                        last_used: 0,
+                    };
+                }
             }
             self.insert_held(id.clone(), held).await;
             Ok(id)
@@ -244,6 +295,7 @@ impl SessionControl for OaspProvider {
                 system: system.to_string(),
                 tools: tools.to_vec(),
                 sent: Vec::new(),
+                prev: None,
                 seeded_epoch: None,
                 group_id: None,
                 anchors: root_anchors,
@@ -460,7 +512,21 @@ impl SessionControl for OaspProvider {
         id: Option<&'a str>,
     ) -> BoxFuture<'a, Result<Vec<AnchorInfo>, Error>> {
         Box::pin(async move {
-            let server_ctx = id.and_then(|logical| self.server(logical));
+            let server_ctx = match id {
+                Some(req_id) => {
+                    // Accept either a logical context id (`ctx-1`) or an already-known
+                    // server context id (`ctx_481`); never widen a scoped query to `None`.
+                    let resolved = self.server(req_id).or_else(|| {
+                        let (allowed, recorded) = self.session_anchors_for_server(req_id);
+                        (!recorded.is_empty() || allowed.len() > 1).then(|| req_id.to_string())
+                    });
+                    match resolved {
+                        Some(cid) => Some(cid),
+                        None => return Ok(Vec::new()),
+                    }
+                }
+                None => None,
+            };
             let res = OaspProvider::list_anchors(self, server_ctx.as_deref()).await?;
             Ok(res.anchors.iter().map(anchor_to_info).collect())
         })

@@ -141,7 +141,7 @@ impl Store {
         }
     }
 
-    fn rewrite_jsonl(&self, session_id: &str, messages: &[MessageRecord]) {
+    pub(crate) fn rewrite_jsonl(&self, session_id: &str, messages: &[MessageRecord]) {
         let path = self.jsonl_path(session_id);
         if let Ok(mut file) = OpenOptions::new()
             .create(true)
@@ -592,40 +592,6 @@ impl Store {
         }
         self.get_session(&forked.session_id)?
             .ok_or_else(|| eyre!("forked session missing"))
-    }
-
-    pub fn rollback_session(&self, session_id: &str, to_seq: i64) -> Result<usize> {
-        let active_branch = self.list_active_branch_messages(session_id)?;
-        let delete_ids: Vec<String> = active_branch
-            .iter()
-            .filter(|m| m.seq > to_seq)
-            .map(|m| m.id.clone())
-            .collect();
-        let new_leaf = active_branch
-            .iter()
-            .rev()
-            .find(|m| m.seq <= to_seq)
-            .map(|m| m.id.clone())
-            .unwrap_or_else(|| crate::session_tree::EXPLICIT_ROOT_PARENT.to_string());
-
-        let mut conn = self.lock_conn();
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let mut deleted = 0usize;
-        for id in &delete_ids {
-            deleted += tx.execute(
-                "DELETE FROM messages WHERE session_id = ?1 AND id = ?2",
-                params![session_id, id],
-            )?;
-        }
-        tx.execute(
-            "UPDATE sessions SET updated_at_ms = ?2, active_leaf_id = ?3 WHERE id = ?1",
-            params![session_id, now_ms(), new_leaf],
-        )?;
-        tx.commit()?;
-        drop(conn);
-        let remaining = self.list_messages_after(session_id, 0)?;
-        self.rewrite_jsonl(session_id, &remaining);
-        Ok(deleted)
     }
 
     // -----------------------------------------------------------------------

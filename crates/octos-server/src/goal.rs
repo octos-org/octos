@@ -373,7 +373,7 @@ async fn run_registered_goal_turn(
     );
     let history = state
         .store
-        .list_messages_after(&sess.session_id, 0)
+        .list_active_branch_messages(&sess.session_id)
         .map_err(store_err)?;
     state
         .store

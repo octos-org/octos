@@ -797,6 +797,21 @@ impl Tools for Subagent<'_> {
         false
     }
 
+    fn mutates_state(&self, call: &ToolCall) -> bool {
+        if call.name == "subagent" {
+            return !SubagentRole::parse(call.arguments["role"].as_str()).is_read_only();
+        }
+        if call.name == "subagent_batch"
+            && let Some(tasks) = call.arguments.get("tasks").and_then(Value::as_array)
+            && !tasks.is_empty()
+        {
+            return tasks
+                .iter()
+                .any(|item| !SubagentRole::parse(item["role"].as_str()).is_read_only());
+        }
+        true
+    }
+
     async fn run(&self, call: &ToolCall, cancel: &CancellationToken) -> Output {
         if call.name == "subagent_batch" {
             return self.run_batch(call, cancel).await;

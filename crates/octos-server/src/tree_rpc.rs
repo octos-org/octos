@@ -36,11 +36,7 @@ pub(crate) async fn handle_session_tree_switch(
 ) -> Result<Value, RpcError> {
     let p: SessionTreeSwitchParams = parse_params(params)?;
     let sess = load_session_for_write(state, identity, &p.session_id)?;
-    if state.hub.turn_state(&p.session_id).await.running {
-        return Err(RpcError::conflict(
-            "cannot switch session branch while a turn is running",
-        ));
-    }
+    let _lock = state.hub.lock_idle_session(&p.session_id).await?;
     let manual_summary = p
         .branch_summary
         .as_deref()
@@ -80,20 +76,13 @@ pub(crate) async fn handle_session_tree_switch(
 
     let result = state
         .store
-        .switch_session_branch(
+        .switch_branch(
             &p.session_id,
             p.target_message_id.as_deref(),
             effective_summary.as_deref(),
+            p.inject_summary,
         )
         .map_err(|e| RpcError::invalid_params(e.to_string()))?;
-    if p.inject_summary
-        && let Some(sum) = effective_summary.as_deref()
-    {
-        state
-            .store
-            .set_pending_branch_summary(&p.session_id, Some(sum))
-            .map_err(map_store_err)?;
-    }
     // Retire cached harness/OASP provider context so the next turn resumes cleanly on the new branch.
     state.backend.close_session(&p.session_id).await;
     Ok(serde_json::to_value(result).unwrap_or(json!({})))
@@ -121,15 +110,18 @@ pub(crate) async fn handle_session_checkpoint_restore(
 ) -> Result<Value, RpcError> {
     let p: SessionCheckpointRestoreParams = parse_params(params)?;
     let _ = load_session_for_write(state, identity, &p.session_id)?;
-    if state.hub.turn_state(&p.session_id).await.running {
-        return Err(RpcError::conflict(
-            "cannot restore workspace checkpoint while a turn is running",
-        ));
-    }
-    let restored = state
-        .checkpoints
-        .restore_checkpoint(&p.session_id, &p.checkpoint_id)
-        .map_err(|e| RpcError::not_found(e.to_string()))?;
+    let lock = state.hub.lock_idle_session(&p.session_id).await?;
+    state.backend.close_session(&p.session_id).await;
+    let state = state.clone();
+    let restored = tokio::task::spawn_blocking(move || {
+        let _lock = lock;
+        state
+            .checkpoints
+            .restore_checkpoint(&p.session_id, &p.checkpoint_id)
+    })
+    .await
+    .map_err(|e| RpcError::internal(e.to_string()))?
+    .map_err(|e| RpcError::not_found(e.to_string()))?;
     Ok(serde_json::to_value(restored).unwrap_or(json!({})))
 }
 
@@ -381,5 +373,242 @@ mod tests {
             std::fs::read_to_string(ws.join("app.txt")).unwrap(),
             "initial-v1"
         );
+    }
+}
+
+#[cfg(test)]
+mod rollback_tests {
+    use crate::auth::AuthIdentity;
+    use crate::backend::TurnHandle;
+    use crate::rpc::dispatch;
+    use crate::{AppState, HarnessTurnBackend, ServerConfig};
+    use octos_store::Store;
+    use octos_ui_protocol::{UserRole, methods};
+    use serde_json::json;
+    use std::{fs, path::PathBuf, sync::Arc};
+
+    struct Conversation {
+        _dir: tempfile::TempDir,
+        state: Arc<AppState>,
+        auth: AuthIdentity,
+        sid: String,
+        ws: PathBuf,
+    }
+
+    impl Conversation {
+        fn new() -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let ws = dir.path().join("ws");
+            fs::create_dir(&ws).unwrap();
+            let store = Arc::new(Store::open(dir.path().join("db")).unwrap());
+            let user = store
+                .create_user("writer@example.com", "Writer", UserRole::User)
+                .unwrap();
+            let (session, _) = store
+                .open_or_create_session(
+                    None,
+                    &user.id,
+                    &user.id,
+                    &ws.to_string_lossy(),
+                    None,
+                    Some("Rollback"),
+                )
+                .unwrap();
+            let cfg = ServerConfig::new("127.0.0.1:0".parse().unwrap(), false, ws.clone());
+            Self {
+                _dir: dir,
+                ws,
+                auth: AuthIdentity {
+                    user,
+                    is_admin_token: false,
+                    raw_token: None,
+                },
+                sid: session.session_id,
+                state: AppState::new(cfg, store, Arc::new(HarnessTurnBackend::new())),
+            }
+        }
+        fn add(&self, turn: &str, content: &str) -> (String, i64) {
+            let m = self
+                .state
+                .store
+                .append_message(&self.sid, Some(turn), "user", content, None, &[], &[], None)
+                .unwrap();
+            (m.id, m.seq)
+        }
+        fn write(&self, turn: &str, path: &str) -> (String, i64) {
+            self.state
+                .checkpoints
+                .capture_before_turn(&self.sid, &self.ws, turn, path)
+                .unwrap();
+            let row = self.add(turn, path);
+            fs::write(self.ws.join(path), turn).unwrap();
+            self.state.checkpoints.finalize_turn(&self.sid, turn);
+            row
+        }
+        async fn switch(&self, target: &str) {
+            dispatch(
+                &self.state,
+                &self.auth,
+                methods::SESSION_TREE_SWITCH,
+                json!({"session_id":self.sid,"target_message_id":target}),
+            )
+            .await
+            .unwrap();
+        }
+        fn active(&self) -> Vec<String> {
+            self.state
+                .store
+                .list_active_branch_messages(&self.sid)
+                .unwrap()
+                .into_iter()
+                .map(|m| m.content)
+                .collect()
+        }
+        async fn rollback(&self, seq: i64) -> serde_json::Value {
+            dispatch(
+                &self.state,
+                &self.auth,
+                methods::SESSION_ROLLBACK,
+                json!({"session_id":self.sid,"to_seq":seq,"restore_files":true}),
+            )
+            .await
+            .unwrap()
+        }
+    }
+
+    #[tokio::test]
+    async fn rollback_skips_read_only_first_turn_and_restores_the_later_write() {
+        let c = Conversation::new();
+        let (_, root) = c.add("base", "root");
+        c.add("inspect", "read");
+        c.write("generate", "slides.txt");
+        let resp = c.rollback(root).await;
+        let remains = c.ws.join("slides.txt").exists();
+        assert_eq!(resp["deleted_messages"], 2);
+        assert!(!remains);
+    }
+
+    #[tokio::test]
+    async fn rollback_must_keep_sibling_deliverables() {
+        let c = Conversation::new();
+        let (root, seq) = c.add("base", "root");
+        let (a, _) = c.write("turn_a", "A.md");
+        c.switch(&root).await;
+        let (b, _) = c.write("turn_b", "B.md");
+        c.switch(&a).await;
+        assert_eq!(c.active(), ["root", "A.md"]);
+        let resp = c.rollback(seq).await;
+        assert_eq!(resp["deleted_messages"], 1);
+        c.switch(&b).await;
+        let b_exists = c.ws.join("B.md").is_file();
+        assert_eq!(c.active(), ["root", "B.md"]);
+        assert!(!c.ws.join("A.md").exists());
+        assert!(b_exists);
+    }
+
+    #[tokio::test]
+    async fn rollback_retains_the_history_of_a_surviving_branch() {
+        let c = Conversation::new();
+        let (_, seq) = c.add("base", "root");
+        let (shared, _) = c.add("parent", "shared");
+        let (a, _) = c.add("answer_a", "A");
+        c.switch(&shared).await;
+        let (b, _) = c.add("answer_b", "B");
+        c.switch(&a).await;
+        let resp = c.rollback(seq).await;
+        assert_eq!(resp["deleted_messages"], 1);
+        c.switch(&b).await;
+        assert_eq!(c.active(), ["root", "shared", "B"]);
+    }
+
+    #[tokio::test]
+    async fn a_second_switch_does_not_forward_an_unconsumed_summary() {
+        let c = Conversation::new();
+        let (root, _) = c.add("base", "root");
+        let (a, _) = c.add("first", "first");
+        c.switch(&root).await;
+        let (b, _) = c.add("second", "second");
+        dispatch(
+            &c.state,
+            &c.auth,
+            methods::SESSION_TREE_SWITCH,
+            json!({"session_id":c.sid,"target_message_id":a,"branch_summary":"for A only","inject_summary":true}),
+        ).await.unwrap();
+        c.switch(&b).await;
+        let pending = c.state.store.take_pending_branch_summary(&c.sid).unwrap();
+        assert!(pending.is_none());
+    }
+
+    #[tokio::test]
+    async fn rollback_on_a_path_conflict_preserves_other_files_and_messages() {
+        let c = Conversation::new();
+        let (_, root) = c.add("base", "root");
+        fs::write(c.ws.join("report.md"), "old").unwrap();
+        c.state
+            .checkpoints
+            .capture_before_turn(&c.sid, &c.ws, "edit", "edit")
+            .unwrap();
+        c.add("edit", "new output");
+        fs::remove_file(c.ws.join("report.md")).unwrap();
+        fs::create_dir(c.ws.join("report.md")).unwrap();
+        fs::write(c.ws.join("new.md"), "new").unwrap();
+        c.state.checkpoints.finalize_turn(&c.sid, "edit");
+        let result = dispatch(
+            &c.state,
+            &c.auth,
+            methods::SESSION_ROLLBACK,
+            json!({"session_id":c.sid,"to_seq":root,"restore_files":true}),
+        )
+        .await;
+        assert!(result.is_err());
+        assert_eq!(c.active(), ["root", "new output"]);
+        assert_eq!(fs::read_to_string(c.ws.join("new.md")).unwrap(), "new");
+    }
+
+    #[tokio::test]
+    async fn later_sibling_edit_wins_and_successive_rollbacks_use_surviving_history() {
+        let c = Conversation::new();
+        let (root, seq) = c.add("base", "root");
+        let (a, _) = c.write("a", "report.md");
+        c.switch(&root).await;
+        let (b, bseq) = c.write("b", "report.md");
+        c.switch(&a).await;
+        c.rollback(seq).await;
+        assert_eq!(fs::read_to_string(c.ws.join("report.md")).unwrap(), "b");
+        c.switch(&b).await;
+        c.write("c", "other.md");
+        c.write("d", "other.md");
+        c.rollback(bseq + 1).await;
+        assert_eq!(fs::read_to_string(c.ws.join("other.md")).unwrap(), "c");
+        c.rollback(bseq).await;
+        assert!(!c.ws.join("other.md").exists());
+    }
+
+    #[tokio::test]
+    async fn rollback_cannot_delete_files_while_the_writer_is_still_registered() {
+        let c = Conversation::new();
+        let (_, seq) = c.add("root", "root");
+        c.state
+            .hub
+            .register_turn(&c.sid, &c.auth.user.id, None, TurnHandle::new("writing"))
+            .await
+            .unwrap();
+        c.state
+            .checkpoints
+            .capture_before_turn(&c.sid, &c.ws, "writing", "notes")
+            .unwrap();
+        c.add("writing", "notes");
+        fs::write(c.ws.join("notes.md"), "draft").unwrap();
+        let resp = dispatch(
+            &c.state,
+            &c.auth,
+            methods::SESSION_ROLLBACK,
+            json!({"session_id":c.sid,"to_seq":seq,"restore_files":true}),
+        )
+        .await;
+        assert!(c.state.hub.turn_state(&c.sid).await.running);
+        c.state.hub.finish_turn(&c.sid, "writing").await;
+        let kept = c.ws.join("notes.md").is_file();
+        assert!(resp.is_err() && kept && c.active().len() == 2);
     }
 }

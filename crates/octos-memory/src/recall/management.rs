@@ -110,4 +110,34 @@ impl RecallStore {
         }
         Ok(RecordDeleteOutcome::Deleted)
     }
+
+    /// Delete stale `RecordKind::Knowledge` records (e.g. bank entity pages removed
+    /// or scrubbed empty during `memory/delete` or consolidation).
+    pub fn delete_knowledge_records(&self, ids: &[String]) -> Result<usize> {
+        if ids.is_empty() {
+            return Ok(0);
+        }
+        let txn = self.db.begin_write()?;
+        let mut to_delete = Vec::new();
+        {
+            let table = txn.open_table(RECORDS_TABLE)?;
+            for id in ids {
+                if let Some(value) = table.get(id.as_str())?
+                    && let Ok(record) = serde_json::from_str::<Record>(value.value())
+                    && record.kind == RecordKind::Knowledge
+                {
+                    to_delete.push(id.clone());
+                }
+            }
+        }
+        if to_delete.is_empty() {
+            return Ok(0);
+        }
+        let count = to_delete.len();
+        self.delete_in_transaction(txn, to_delete.iter().map(String::as_str))?;
+        if let Err(error) = self.compact_if_needed() {
+            tracing::warn!(%error, "Recall index compaction failed after knowledge pruning");
+        }
+        Ok(count)
+    }
 }

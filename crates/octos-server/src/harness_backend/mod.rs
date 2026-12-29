@@ -32,6 +32,7 @@ const MAX_INLINE_IMAGES_PER_TURN: usize = 4;
 
 struct CachedSession {
     session: Arc<AsyncMutex<SessionState>>,
+    profile_id: Option<String>,
     last_used: u64,
 }
 
@@ -304,6 +305,7 @@ impl HarnessTurnBackend {
                 session_id.to_string(),
                 CachedSession {
                     session: arc.clone(),
+                    profile_id: profile_id.map(str::to_owned),
                     last_used: self.next_session_tick(),
                 },
             );
@@ -552,6 +554,10 @@ impl TurnBackend for HarnessTurnBackend {
                 PermissionProfile::ReadOnly => {
                     config.sandbox = true;
                     config.require_approval = false;
+                    config.max_read_only_calls = Some(12);
+                    config.system_prompt.push_str(
+                        "\n\nPermission mode: READ-ONLY. Writing files, running shell commands, and executing write workflows (such as saving reports or generating PPTX decks) are disabled in this session. Do not keep running iterative web or file searches to work around the write restriction: if the user asked for a saved report, PPTX, or file edit, state clearly that write permission is disabled and answer concisely in chat from minimal inspection.",
+                    );
                     config.tools = Some(vec![
                         "read_file".into(),
                         "search".into(),
@@ -813,11 +819,21 @@ impl TurnBackend for HarnessTurnBackend {
                     session.harness = rebound.with_read_roots(roots).with_history(prev_hist);
                 }
             }
+            // Always refresh workspace + User MEMORY.md instructions from disk so
+            // deleting or editing long-term memory takes effect immediately in
+            // already-open sessions and invalidates any stale OASP KV prefix.
+            let scoped_data_dir = match (data_dir.as_deref(), req.actor_user_id.as_deref()) {
+                (Some(base), Some(pid)) => crate::memory::profile_memory_data_dir(base, pid).ok(),
+                (Some(base), None) => Some(base.to_path_buf()),
+                (None, _) => None,
+            };
+            let fresh_inst = instructions(&ws_path, scoped_data_dir.as_deref()).unwrap_or_default();
+            let instructions_changed = session.harness.set_instructions(fresh_inst);
             let sources = req
                 .notebook
                 .filter(|_| strict)
                 .map(|nb| nb.source_ids.into_iter().collect());
-            if session.select_history(sources, &req.history)
+            if (instructions_changed || session.select_history(sources, &req.history))
                 && let Some(state) = hook
                     .oasp_states
                     .lock()
@@ -1178,6 +1194,51 @@ impl TurnBackend for HarnessTurnBackend {
             .unwrap_or_else(|e| e.into_inner())
             .remove(session_id);
         self.reset_session(session_id).await;
+    }
+
+    async fn invalidate_profile_sessions(&self, profile_id: &str) {
+        let active: HashSet<String> = self
+            .active_cancels
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .keys()
+            .cloned()
+            .collect();
+        let target_ids: Vec<String> = {
+            let pool = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+            pool.iter()
+                .filter(|(_, entry)| entry.profile_id.as_deref() == Some(profile_id))
+                .map(|(sid, _)| sid.clone())
+                .collect()
+        };
+        if target_ids.is_empty() {
+            return;
+        }
+        {
+            let mut providers = self.providers.lock().unwrap_or_else(|e| e.into_inner());
+            let mut oasp = self.oasp_states.lock().unwrap_or_else(|e| e.into_inner());
+            for sid in &target_ids {
+                if !active.contains(sid) {
+                    providers.remove(sid);
+                    oasp.remove(sid);
+                }
+            }
+        }
+        let evicted: Vec<Arc<AsyncMutex<SessionState>>> = {
+            let mut pool = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+            target_ids
+                .iter()
+                .filter(|sid| !active.contains(*sid))
+                .filter_map(|sid| pool.remove(sid).map(|e| e.session))
+                .collect()
+        };
+        for arc in evicted {
+            if let Ok(session) =
+                tokio::time::timeout(std::time::Duration::from_secs(3), arc.lock()).await
+            {
+                session.harness.stop_all_commands_and_wait().await;
+            }
+        }
     }
 
     async fn shutdown(&self) {

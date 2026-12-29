@@ -405,7 +405,9 @@ impl PeerManager {
                 let _ =
                     octos_llm::SessionControl::prefetch_anchor(oasp.provider.as_ref(), aid).await;
             } else if let Some(parent_ctx) = oasp.server_ctx_id.as_deref() {
-                let _ = oasp.provider.create_context(Some(parent_ctx)).await;
+                let _ =
+                    octos_llm::SessionControl::prefetch_context(oasp.provider.as_ref(), parent_ctx)
+                        .await;
             }
         }
 
@@ -571,20 +573,56 @@ impl PeerManager {
 
         self.turn_origins
             .record(&peer.peer_session_id, &turn_id, origin);
-        let running = self
+        let Some(running) = self
             .store
-            .update_peer_status(&peer.slug, PeerStatus::Running, None, Some(None))
+            .update_peer_status_if(
+                &peer.slug,
+                PeerStatus::Idle,
+                PeerStatus::Running,
+                None,
+                Some(None),
+            )
             .map_err(|e| e.to_string())?
-            .unwrap_or_else(|| peer.clone());
+        else {
+            return Err(format!(
+                "peer `{}` is no longer idle (closed, purged, or already running)",
+                peer.slug
+            ));
+        };
         self.emit_peer_updated(&running);
+
+        // Register the cancel handle BEFORE awaiting backend startup so a concurrent
+        // `close_peer` always finds and cancels the in-flight turn immediately.
+        self.active_handles
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(peer.slug.clone(), handle.clone());
 
         let started_handle = match self.backend.start_turn_with_handle(req, tx, handle).await {
             Ok(h) => h,
             Err(err) => {
+                {
+                    let mut handles = self
+                        .active_handles
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    if handles
+                        .get(&peer.slug)
+                        .is_some_and(|h| h.turn_id == turn_id)
+                    {
+                        handles.remove(&peer.slug);
+                    }
+                }
                 let msg = err.to_string();
                 let failed = self
                     .store
-                    .update_peer_status(&peer.slug, PeerStatus::Idle, None, Some(Some(&msg)))
+                    .update_peer_status_if(
+                        &peer.slug,
+                        PeerStatus::Running,
+                        PeerStatus::Idle,
+                        None,
+                        Some(Some(&msg)),
+                    )
                     .ok()
                     .flatten();
                 self.bump_terminal_generation(&peer.slug);
@@ -596,10 +634,21 @@ impl PeerManager {
             }
         };
 
-        self.active_handles
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(peer.slug.clone(), started_handle.clone());
+        {
+            let mut handles = self
+                .active_handles
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if handles
+                .get(&peer.slug)
+                .is_some_and(|h| h.turn_id == turn_id)
+            {
+                handles.insert(peer.slug.clone(), started_handle.clone());
+            } else {
+                // `close_peer` already cancelled/removed this turn while startup awaited.
+                started_handle.cancel();
+            }
+        }
 
         let mgr = Arc::clone(self);
         let peer_slug = peer.slug.clone();
@@ -735,30 +784,36 @@ impl PeerManager {
                     _ => {}
                 }
             }
-            mgr.active_handles
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .remove(&peer_slug);
+            {
+                let mut handles = mgr.active_handles.lock().unwrap_or_else(|e| e.into_inner());
+                if handles.get(&peer_slug).is_some_and(|h| h.turn_id == tid) {
+                    handles.remove(&peer_slug);
+                }
+            }
             mgr.pending_approvals
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .remove(&peer_slug);
-            // Pin OASP context when peer goes idle so subsequent turns resume warm.
-            if let Some(oasp) = mgr.backend.session_oasp_state(&peer_session)
-                && let Some(ctx_id) = oasp.server_ctx_id.as_deref()
-            {
-                let _ = oasp.provider.pin_context(ctx_id, IDLE_PIN_TTL).await;
-            }
+            // Only return a peer to `Idle` (and pin its OASP context) when it is still
+            // `Running`. A peer closed or purged while running MUST stay `Closed`/`Purged`
+            // and never resurrect to `Idle`.
             let updated = mgr
                 .store
-                .update_peer_status(
+                .update_peer_status_if(
                     &peer_slug,
+                    PeerStatus::Running,
                     PeerStatus::Idle,
                     final_summary.as_deref().map(Some),
                     Some(final_error.as_deref()),
                 )
                 .ok()
                 .flatten();
+            if updated.is_some()
+                && let Some(oasp) = mgr.backend.session_oasp_state(&peer_session)
+                && let Some(ctx_id) = oasp.server_ctx_id.as_deref()
+            {
+                let _ = oasp.provider.pin_context(ctx_id, IDLE_PIN_TTL).await;
+            }
             mgr.bump_terminal_generation(&peer_slug);
             mgr.state_notify.notify_waiters();
             if let Some(p) = updated {

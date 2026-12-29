@@ -9,7 +9,7 @@
 //! to `oasp-sdk`.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -75,6 +75,10 @@ pub(super) struct Held {
     system: String,
     tools: Vec<ToolSpec>,
     sent: Vec<Message>,
+    /// Previous server context & sent-message prefix before the latest reply on
+    /// this line, allowing mid-turn `ctx.fork` subagents to branch from the last
+    /// tool-call-paired prefix instead of including the dangling `subagent` call.
+    prev: Option<(String, Vec<Message>)>,
     /// Engine epoch recorded for a cross-process seeded context, verified when
     /// the connection negotiates `oasp/hello`.
     seeded_epoch: Option<String>,
@@ -360,6 +364,31 @@ impl OaspProvider {
             .unwrap_or_default()
     }
 
+    /// Return the set of server `ctx_id`s belonging to the session line that owns
+    /// `server_ctx_id`, along with the semantic anchors recorded on that session.
+    pub fn session_anchors_for_server(
+        &self,
+        server_ctx_id: &str,
+    ) -> (HashSet<String>, Vec<SemanticAnchor>) {
+        let mut allowed = HashSet::new();
+        allowed.insert(server_ctx_id.to_string());
+        let held = self.held.lock().unwrap_or_else(|e| e.into_inner());
+        for entry in held.values() {
+            if entry.server.as_deref() == Some(server_ctx_id)
+                || entry.line.iter().any(|c| c == server_ctx_id)
+            {
+                for cid in &entry.line {
+                    allowed.insert(cid.clone());
+                }
+                if let Some(ref cur) = entry.server {
+                    allowed.insert(cur.clone());
+                }
+                return (allowed, entry.anchors.clone());
+            }
+        }
+        (allowed, Vec::new())
+    }
+
     /// The SDK client, reconnecting when the previous link has closed.
     /// When the engine restarts (`engine_epoch_id` changes), all cached server
     /// continuation handles and warmed system roots are invalidated immediately.
@@ -403,6 +432,7 @@ impl OaspProvider {
                 for entry in held.values_mut() {
                     entry.server = None;
                     entry.line.clear();
+                    entry.prev = None;
                     entry.seeded_epoch = None;
                     entry.anchors.clear();
                 }
@@ -418,13 +448,28 @@ impl OaspProvider {
     }
 
     /// List semantic anchors registered on the OASP engine (`ctx.anchors`),
-    /// optionally scoped to one server `ctx_id`.
+    /// optionally scoped to one server `ctx_id`. When `ctx_id` is `Some`,
+    /// filters the response strictly to that context's session line so an
+    /// engine returning unfiltered anchors never leaks cluster-wide entries.
     pub async fn list_anchors(&self, ctx_id: Option<&str>) -> Result<CtxAnchorListResult, Error> {
         let client = self.client().await.map_err(|(e, _)| e)?;
-        client
+        let mut res = client
             .ctx_anchors(ctx_id)
             .await
-            .map_err(|e| self.redact_error(map_sdk_error(e).0))
+            .map_err(|e| self.redact_error(map_sdk_error(e).0))?;
+        if let Some(cid) = ctx_id {
+            let (allowed_ctxs, recorded) = self.session_anchors_for_server(cid);
+            let recorded_ids: HashSet<&str> =
+                recorded.iter().map(|a| a.boundary_id.as_str()).collect();
+            res.anchors.retain(|anchor| match anchor.ctx_id.as_deref() {
+                Some(anchor_ctx) => allowed_ctxs.contains(anchor_ctx),
+                None => recorded_ids.contains(anchor.boundary_id.as_str()),
+            });
+            if res.anchors.is_empty() && !recorded.is_empty() {
+                res.anchors = recorded;
+            }
+        }
+        Ok(res)
     }
 
     /// Proactively promote a semantic anchor from L2/L3 into L1 HBM (`ctx.anchor.prefetch`).
@@ -481,6 +526,7 @@ impl OaspProvider {
             system,
             tools,
             sent,
+            prev: None,
             seeded_epoch: None,
             group_id: None,
             anchors: forked.anchors,
@@ -618,10 +664,17 @@ impl OaspProvider {
             .await
             .map_err(|(error, retry)| (self.redact_error(error), retry))?;
         let Some(reuse) = self.reuse(request) else {
-            return self
-                .run(client, request, None, tx)
-                .await
-                .map_err(|(error, retry, _)| (self.redact_error(error), retry));
+            return self.run(client, request, None, tx).await.map_err(
+                |(error, retry, forwarded)| {
+                    let redacted = self.redact_error(error);
+                    let final_err = if forwarded && redacted.is_retryable() {
+                        Error::StreamAborted(redacted.to_string())
+                    } else {
+                        redacted
+                    };
+                    (final_err, retry)
+                },
+            );
         };
         let reused_system_root = match &reuse {
             Reuse::Held(server, 0) => Some(server.clone()),
@@ -632,7 +685,13 @@ impl OaspProvider {
             Err(failed) => failed,
         };
         if forwarded {
-            return Err((self.redact_error(error), retry));
+            let redacted = self.redact_error(error);
+            let final_err = if redacted.is_retryable() {
+                Error::StreamAborted(redacted.to_string())
+            } else {
+                redacted
+            };
+            return Err((final_err, retry));
         }
         // Transient overload/network errors and auth/group refusals do not mean the
         // held server context is gone: preserve warm KV cache for the retry.
@@ -679,7 +738,15 @@ impl OaspProvider {
             .map_err(|(error, retry)| (self.redact_error(error), retry))?;
         self.run(client, request, None, tx)
             .await
-            .map_err(|(error, retry, _)| (self.redact_error(error), retry))
+            .map_err(|(error, retry, forwarded)| {
+                let redacted = self.redact_error(error);
+                let final_err = if forwarded && redacted.is_retryable() {
+                    Error::StreamAborted(redacted.to_string())
+                } else {
+                    redacted
+                };
+                (final_err, retry)
+            })
     }
 
     /// The error comes with an optional server-specified retry delay and whether
@@ -907,6 +974,9 @@ impl OaspProvider {
                     // it replaces, as after a rewritten history, is freed.
                     if reuse.is_none() {
                         self.free(client.clone(), std::mem::take(&mut held.line));
+                        held.prev = None;
+                    } else if let Some(prev_server) = held.server.clone() {
+                        held.prev = Some((prev_server, held.sent.clone()));
                     }
                     held.line.push(server.clone());
                     held.server = Some(server);
@@ -923,7 +993,15 @@ impl OaspProvider {
                     }
                     held.last_used = self.next_held_tick();
                 }
-                forwarded = true;
+                if matches!(
+                    item,
+                    Event::TextDelta(_)
+                        | Event::ReasoningDelta(_)
+                        | Event::ToolCall(_)
+                        | Event::Done { .. }
+                ) {
+                    forwarded = true;
+                }
                 if tx.send(Ok(item)).await.is_err() {
                     // This return and the outer send.closed() branch both drop
                     // Running. It cancels a live task exactly once.

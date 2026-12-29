@@ -399,6 +399,34 @@ struct PendingHostCall {
     reply_tx: oneshot::Sender<HostToolCallOutcome>,
 }
 
+/// The receiver owns the outstanding call. Dropping the caller's future
+/// (including the kernel's outer cancellation select) ends it synchronously.
+struct HostReply<'a> {
+    router: &'a HostToolRouter,
+    host: mpsc::UnboundedSender<RpcNotification<Value>>,
+    id: String,
+    peer: &'a str,
+    receiver: oneshot::Receiver<HostToolCallOutcome>,
+    reason: &'static str,
+}
+
+impl Drop for HostReply<'_> {
+    fn drop(&mut self) {
+        let pending = self
+            .router
+            .pending_calls
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.id);
+        if pending.is_some() {
+            let _ = self.host.send(RpcNotification::new(
+                "peer/tool/cancel",
+                json!({"call_id": self.id, "peer": self.peer, "reason": self.reason}),
+            ));
+        }
+    }
+}
+
 /// Connection-bound router for `peer/tool/call`, `peer/tool/result`, `peer/tool/cancel`,
 /// and `peer/input` notifications.
 pub struct HostToolRouter {
@@ -723,20 +751,23 @@ impl HostToolRouter {
             return out;
         }
 
+        let mut reply = HostReply {
+            router: self,
+            host: tx,
+            id: call_id,
+            peer: peer_slug,
+            receiver: reply_rx,
+            reason: "cancelled",
+        };
         let outcome = tokio::select! {
             _ = cancel.cancelled() => {
-                self.pending_calls.lock().unwrap_or_else(|e| e.into_inner()).remove(&call_id);
-                let _ = tx.send(RpcNotification::new(
-                    "peer/tool/cancel",
-                    json!({ "call_id": call_id, "peer": peer_slug, "reason": "cancelled" }),
-                ));
                 HostToolCallOutcome {
                     ok: false,
                     content: Value::Null,
                     error: Some("host tool call cancelled".into()),
                 }
             }
-            res = tokio::time::timeout(timeout, reply_rx) => match res {
+            res = tokio::time::timeout(timeout, &mut reply.receiver) => match res {
                 Ok(Ok(mut out)) => {
                     let serialized = serde_json::to_string(&out.content).unwrap_or_default();
                     if serialized.len() > max_result_bytes {
@@ -755,11 +786,7 @@ impl HostToolRouter {
                     error: Some("host dropped tool call channel".into()),
                 },
                 Err(_) => {
-                    self.pending_calls.lock().unwrap_or_else(|e| e.into_inner()).remove(&call_id);
-                    let _ = tx.send(RpcNotification::new(
-                        "peer/tool/cancel",
-                        json!({ "call_id": call_id, "peer": peer_slug, "reason": "timeout" }),
-                    ));
+                    reply.reason = "timeout";
                     HostToolCallOutcome {
                         ok: false,
                         content: Value::Null,
@@ -768,6 +795,7 @@ impl HostToolRouter {
                 }
             }
         };
+        drop(reply);
         self.append_audit(
             peer_slug,
             session_id,
@@ -895,4 +923,55 @@ impl Tools for HostRoutedTools {
 /// Ensure a tool set file audit directory path does not escape `data_dir`.
 pub fn peer_dir_path(data_dir: &Path, slug: &str) -> PathBuf {
     data_dir.join("peers").join(slug)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[tokio::test]
+    async fn host_dispatch_must_not_outlive_cancelled_caller() {
+        let dir = tempfile::tempdir().unwrap();
+        let router = HostToolRouter::new(dir.path().into());
+        let (out, mut recv) = mpsc::unbounded_channel();
+        router.attach_connection("ui", out);
+        router.bind_scope_owner("peer:calendar", "ui");
+        let decl = HostToolDecl {
+            name: "calendar.read".into(),
+            model_name: "calendar_read".into(),
+            app: "calendar".into(),
+            description: "calendar".into(),
+            input_schema: json!({"type":"object"}),
+            output_schema: None,
+            risk: HostToolRisk::ReadOnly,
+            background: false,
+            outward: false,
+            confirm: HostToolConfirm::Never,
+        };
+        let cancel = CancellationToken::new();
+        let args = json!({});
+        {
+            let mut in_flight = Box::pin(router.invoke_host_tool(
+                "peer:calendar",
+                "calendar",
+                "s",
+                &decl,
+                &args,
+                Duration::from_secs(2),
+                2048,
+                &cancel,
+            ));
+            tokio::select! {
+                _=&mut in_flight=>panic!("a result was not submitted yet"),
+                request=recv.recv()=>assert_eq!(request.unwrap().method,"peer/tool/call"),
+            }
+            cancel.cancel();
+            // The outer kernel select may observe cancellation first.
+            drop(in_flight);
+        }
+        tokio::task::yield_now().await;
+        let remaining = router.pending_calls.lock().unwrap().len();
+        let notified = recv.try_recv().ok().map(|n| n.method);
+        assert_eq!(remaining, 0);
+        assert_eq!(notified.as_deref(), Some("peer/tool/cancel"));
+    }
 }

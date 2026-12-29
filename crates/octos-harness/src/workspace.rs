@@ -496,7 +496,10 @@ fn build_instructions_with_bundled(
                 }
                 if !same_as_ws_octos {
                     // Canonical core memory lives at `<data_dir>/memory/MEMORY.md`;
-                    // fall back to legacy 3.0 `<data_dir>/MEMORY.md` when absent.
+                    // only fall back to legacy 3.0 `<data_dir>/MEMORY.md` when the
+                    // canonical file does not exist (never resurrect legacy memory
+                    // after canonical entries are deleted).
+                    let canonical_exists = data.root().join("memory/MEMORY.md").is_file();
                     let loaded_canonical = load_memory(
                         &data,
                         Path::new("memory/MEMORY.md"),
@@ -505,7 +508,7 @@ fn build_instructions_with_bundled(
                     );
                     if loaded_canonical {
                         has_memory = true;
-                    } else {
+                    } else if !canonical_exists {
                         has_memory |=
                             load_memory(&data, Path::new("MEMORY.md"), "User MEMORY.md", &mut text);
                     }

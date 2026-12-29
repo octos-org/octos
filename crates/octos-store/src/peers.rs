@@ -366,6 +366,63 @@ impl Store {
         self.get_peer(slug)
     }
 
+    /// Atomically transition a peer's status ONLY when its current stored status
+    /// matches `expected`. Returns `Ok(None)` if the peer is missing or its status
+    /// changed concurrently (for example, `close_peer` marked a running peer `Closed`
+    /// before its cancelled turn finished).
+    pub fn update_peer_status_if(
+        &self,
+        slug: &str,
+        expected: PeerStatus,
+        status: PeerStatus,
+        last_summary: Option<Option<&str>>,
+        last_error: Option<Option<&str>>,
+    ) -> Result<Option<PeerRecord>> {
+        let now = now_ms();
+        {
+            let conn = self.lock_conn();
+            let existing: Option<PeerRecord> = conn
+                .query_row(
+                    "SELECT slug, originator_session_id, owner_user_id, profile_id, peer_session_id,
+                            kind, status, cwd, worktree_branch, parent_repo_root, memory_namespace,
+                            host_token_sha256, board_id, group_id, model, effort,
+                            last_summary, last_error, created_at_ms, updated_at_ms
+                     FROM peers WHERE slug = ?1",
+                    params![slug],
+                    parse_peer_row,
+                )
+                .optional()?;
+            let Some(cur) = existing else {
+                return Ok(None);
+            };
+            if cur.status != expected {
+                return Ok(None);
+            }
+            let summary = match last_summary {
+                Some(v) => v.map(str::to_owned),
+                None => cur.last_summary,
+            };
+            let error = match last_error {
+                Some(v) => v.map(str::to_owned),
+                None => cur.last_error,
+            };
+            conn.execute(
+                "UPDATE peers
+                 SET status = ?1, last_summary = ?2, last_error = ?3, updated_at_ms = ?4
+                 WHERE slug = ?5 AND status = ?6",
+                params![
+                    status.as_str(),
+                    summary,
+                    error,
+                    now,
+                    slug,
+                    expected.as_str()
+                ],
+            )?;
+        }
+        self.get_peer(slug)
+    }
+
     pub fn update_peer_model(
         &self,
         slug: &str,

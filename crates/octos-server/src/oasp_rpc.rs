@@ -69,18 +69,31 @@ pub async fn dispatch(
                 })
                 .unwrap_or_else(|_| json!({})));
             };
-            let list = octos_llm::SessionControl::list_anchors(
-                oasp.provider.as_ref(),
-                oasp.server_ctx_id.as_deref(),
-            )
-            .await
-            .map_err(|e| RpcError::internal(e.to_string()))?;
-            let anchors = list
+            let Some(ctx_id) = oasp.server_ctx_id.as_deref() else {
+                return Ok(serde_json::to_value(OaspAnchorsListResult {
+                    session_id: p.session_id,
+                    anchors: Vec::new(),
+                })
+                .unwrap_or_else(|_| json!({})));
+            };
+            let res = oasp
+                .provider
+                .list_anchors(Some(ctx_id))
+                .await
+                .map_err(|e| RpcError::internal(e.to_string()))?;
+            let anchors = res
+                .anchors
                 .into_iter()
                 .map(|a| OaspAnchorSummaryDto {
                     boundary_id: a.boundary_id,
-                    kind: a.kind,
-                    tier: a.tier,
+                    kind: a
+                        .kind
+                        .and_then(|k| serde_json::to_value(k).ok())
+                        .and_then(|v| v.as_str().map(ToOwned::to_owned)),
+                    tier: a
+                        .tier
+                        .and_then(|t| serde_json::to_value(t).ok())
+                        .and_then(|v| v.as_str().map(ToOwned::to_owned)),
                     token_count: Some(a.token_pos),
                     pinned: a.has_state,
                 })

@@ -872,3 +872,139 @@ async fn rpc_capabilities_board_peer_and_negative_authz() {
     .unwrap();
     assert_eq!(oasp_status["active"], false);
 }
+
+#[tokio::test]
+async fn closing_running_peer_stays_closed_after_turn_exits_and_rejects_new_input() {
+    use async_trait::async_trait;
+    use tokio::sync::{Notify, mpsc};
+
+    struct SlowTurnBackend {
+        started: Arc<Notify>,
+        release: Arc<Notify>,
+    }
+
+    #[async_trait]
+    impl crate::backend::TurnBackend for SlowTurnBackend {
+        async fn start_turn(
+            &self,
+            req: crate::backend::TurnRequest,
+            events: mpsc::Sender<crate::backend::TurnEvent>,
+        ) -> eyre::Result<crate::backend::TurnHandle> {
+            let handle = crate::backend::TurnHandle::new(req.turn_id.clone());
+            self.start_turn_with_handle(req, events, handle).await
+        }
+
+        async fn start_turn_with_handle(
+            &self,
+            _req: crate::backend::TurnRequest,
+            events: mpsc::Sender<crate::backend::TurnEvent>,
+            handle: crate::backend::TurnHandle,
+        ) -> eyre::Result<crate::backend::TurnHandle> {
+            let started = self.started.clone();
+            let release = self.release.clone();
+            let task_handle = handle.clone();
+            tokio::spawn(async move {
+                let _ = events.send(crate::backend::TurnEvent::Started).await;
+                started.notify_waiters();
+                // Wait until test explicitly releases turn completion AFTER close_peer ran.
+                release.notified().await;
+                let _ = events
+                    .send(crate::backend::TurnEvent::Error {
+                        message: if task_handle.is_cancelled() {
+                            "cancelled".into()
+                        } else {
+                            "ended".into()
+                        },
+                        tool_calls: Vec::new(),
+                        usage: None,
+                    })
+                    .await;
+            });
+            Ok(handle)
+        }
+
+        async fn respond_approval(
+            &self,
+            _session_id: &str,
+            _request_id: &str,
+            _decision: ApprovalDecision,
+        ) -> eyre::Result<()> {
+            Ok(())
+        }
+
+        async fn respond_user_question(
+            &self,
+            _session_id: &str,
+            _request_id: &str,
+            _answers: Value,
+        ) -> eyre::Result<()> {
+            Ok(())
+        }
+
+        async fn list_builtin_tools(&self) -> Vec<octos_ui_protocol::ToolStatusItem> {
+            Vec::new()
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let ws = dir.path().join("ws");
+    std::fs::create_dir_all(&ws).unwrap();
+    let store = Arc::new(Store::open(dir.path()).unwrap());
+    let hub = Arc::new(crate::hub::SessionHub::new());
+    let started = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let backend: Arc<dyn crate::backend::TurnBackend> = Arc::new(SlowTurnBackend {
+        started: started.clone(),
+        release: release.clone(),
+    });
+    let mgr = PeerManager::new(store.clone(), backend, hub);
+
+    mgr.prepare_peer(PreparePeerRequest {
+        slug: "slow-helper".into(),
+        originator_session_id: "ses_lead".into(),
+        owner_user_id: "u1".into(),
+        profile_id: "u1".into(),
+        cwd: ws,
+        kind: PeerKind::Task,
+        worktree: false,
+        memory_namespace: None,
+        host_token: None,
+        board_id: None,
+        group_id: None,
+        model: None,
+        effort: None,
+        connection_id: None,
+    })
+    .unwrap();
+
+    let origin = TurnOrigin {
+        kind: TurnOriginKind::SystemAgent,
+        label: Some("lead".into()),
+    };
+    let sent = mgr
+        .send_input("slow-helper", "u1", false, "long task", origin.clone())
+        .await
+        .unwrap();
+    assert_eq!(sent.delivered, "started");
+    started.notified().await;
+
+    // Close peer while its turn is actively running.
+    let closed = mgr.close_peer("slow-helper", "u1").await.unwrap();
+    assert_eq!(closed.status, PeerStatus::Closed);
+
+    // Let the cancelled turn finish and unwind its background collector task.
+    release.notify_waiters();
+    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+
+    let after = store.get_peer("slow-helper").unwrap().unwrap();
+    assert_eq!(
+        after.status,
+        PeerStatus::Closed,
+        "closed peer must never resurrect to Idle when its cancelled turn exits"
+    );
+    let err = mgr
+        .send_input("slow-helper", "u1", false, "should fail", origin)
+        .await
+        .unwrap_err();
+    assert!(err.contains("closed"), "expected closed error, got: {err}");
+}

@@ -213,7 +213,7 @@ impl CheckpointManager {
                 if !files_dir.is_dir() {
                     return None;
                 }
-                let changed_files = scoped_diff(&entries, idx, &files_dir, &rec.workspace_root)
+                let changed_files = scoped_diff(rec, &files_dir)
                     .map(|(a, m, r)| a.len() + m.len() + r.len())
                     .unwrap_or(0);
                 Some(WorkspaceCheckpointInfo {
@@ -233,69 +233,83 @@ impl CheckpointManager {
         session_id: &str,
         checkpoint_id: &str,
     ) -> Result<SessionCheckpointRestoreResult> {
-        let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        let _lock = self.lock.lock().unwrap_or_else(|e| e.into_inner());
         let index = self.load_index(session_id);
-        let idx = index
+        let rec = index
             .entries
             .iter()
-            .position(|e| e.checkpoint_id == checkpoint_id)
+            .find(|e| e.checkpoint_id == checkpoint_id)
             .ok_or_else(|| {
                 eyre!("checkpoint `{checkpoint_id}` not found for session `{session_id}`")
             })?;
-        let rec = &index.entries[idx];
-        let snap_files = self.files_dir(session_id, checkpoint_id);
-        if !snap_files.is_dir() {
+        let dir = self.files_dir(session_id, checkpoint_id);
+        if !dir.is_dir() {
             bail!("checkpoint snapshot files missing on disk for `{checkpoint_id}`");
         }
-        let ws_root = fs::canonicalize(&rec.workspace_root)?;
-        if !ws_root.is_dir() {
-            bail!("workspace root `{}` is unavailable", ws_root.display());
-        }
-        let (added, modified, removed) = scoped_diff(&index.entries, idx, &snap_files, &ws_root)?;
+        let (added, modified, removed) = scoped_diff(rec, &dir)?;
+        let paths = added
+            .into_iter()
+            .chain(modified)
+            .chain(removed)
+            .map(|rel| (rel, dir.as_path()))
+            .collect();
+        let mut edits = FileEdits::default();
+        let result = edits.restore(rec, paths);
+        edits.finish(result)
+    }
 
-        for rel in &added {
-            let target = ws_root.join(rel);
-            if fs::symlink_metadata(&target)
-                .map(|m| m.file_type().is_file())
-                .unwrap_or(false)
-            {
-                fs::remove_file(&target)?;
-                prune_empty_parents(&target, &ws_root);
+    /// Restore just the turns pruned by the store. A later edit on a surviving
+    /// branch owns its path, even if an older checkpoint changed the same file.
+    pub(crate) fn rollback(
+        &self,
+        store: &octos_store::Store,
+        session_id: &str,
+        to_seq: i64,
+    ) -> Result<(usize, Option<SessionCheckpointRestoreResult>)> {
+        let _lock = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut edits = FileEdits::default();
+        let mut restored = None;
+        let result = store.rollback_session_with(session_id, to_seq, |removed, kept| {
+            let index = self.load_index(session_id);
+            let Some(first) = index
+                .entries
+                .iter()
+                .position(|r| removed.contains(&r.turn_id))
+            else {
+                return Ok(());
+            };
+            let target = &index.entries[first];
+            let mut protected = HashSet::new();
+            let mut paths = BTreeMap::new();
+            for rec in index.entries[first..].iter().rev() {
+                let undo = removed.contains(&rec.turn_id);
+                if !undo && !kept.contains(rec.turn_id.as_str()) {
+                    continue;
+                }
+                if !rec.finalized || rec.workspace_root != target.workspace_root {
+                    bail!(
+                        "cannot determine file changes for checkpoint {}",
+                        rec.checkpoint_id
+                    );
+                }
+                if !undo {
+                    protected.extend(rec.affected_paths.iter());
+                    continue;
+                }
+                let dir = self.files_dir(session_id, &rec.checkpoint_id);
+                if !dir.is_dir() {
+                    bail!("missing files for checkpoint {}", rec.checkpoint_id);
+                }
+                for rel in &rec.affected_paths {
+                    if !protected.contains(rel) {
+                        paths.insert(rel.clone(), dir.clone());
+                    }
+                }
             }
-        }
-        for rel in modified.iter().chain(removed.iter()) {
-            let src = snap_files.join(rel);
-            let dst = ws_root.join(rel);
-            if let Some(parent) = dst.parent() {
-                fs::create_dir_all(parent)?;
-            }
-            // Never follow a symlink at destination.
-            if let Ok(meta) = fs::symlink_metadata(&dst)
-                && meta.file_type().is_symlink()
-            {
-                continue;
-            }
-            fs::copy(&src, &dst)?;
-            if let Ok(meta) = fs::metadata(&src) {
-                let _ = fs::set_permissions(&dst, meta.permissions());
-            }
-        }
-        Ok(SessionCheckpointRestoreResult {
-            session_id: session_id.to_string(),
-            checkpoint_id: checkpoint_id.to_string(),
-            removed_added_files: added
-                .into_iter()
-                .map(|p| p.to_string_lossy().to_string())
-                .collect(),
-            restored_modified_files: modified
-                .into_iter()
-                .map(|p| p.to_string_lossy().to_string())
-                .collect(),
-            recreated_deleted_files: removed
-                .into_iter()
-                .map(|p| p.to_string_lossy().to_string())
-                .collect(),
-        })
+            restored = Some(edits.restore(target, paths)?);
+            Ok(())
+        });
+        edits.finish(result).map(|count| (count, restored))
     }
 
     /// Restore ONLY the exact pre-turn checkpoint for `turn_id`. Never falls back
@@ -432,26 +446,151 @@ fn copy_workspace_tree(
     Ok(())
 }
 
-/// Compute `(added, modified, removed)` bounded to paths actually affected by
-/// `[idx..]` when all checkpoints from `idx` onward have been finalized, and always
-/// excluding any pre-existing `skipped_paths` so unrelated or external deliverables
-/// are never deleted.
-fn scoped_diff(
-    entries: &[CheckpointRecord],
-    idx: usize,
-    snap_dir: &Path,
-    workspace_root: &Path,
-) -> Result<(Vec<PathBuf>, Vec<PathBuf>, Vec<PathBuf>)> {
-    let (mut added, mut modified, mut removed) = diff_trees(snap_dir, workspace_root)?;
-    let skipped: HashSet<&PathBuf> = entries[idx].skipped_paths.iter().collect();
-    if !skipped.is_empty() {
-        added.retain(|p| !skipped.contains(p));
+/// The undo files remain on the same volume until both the filesystem
+/// changes and (for a rollback) the SQLite transaction have succeeded.
+#[derive(Default)]
+struct FileEdits {
+    staging: Option<tempfile::TempDir>,
+    applied: Vec<(PathBuf, Option<PathBuf>)>,
+    created_dirs: Vec<PathBuf>,
+}
+
+impl FileEdits {
+    fn restore(
+        &mut self,
+        rec: &CheckpointRecord,
+        paths: BTreeMap<PathBuf, impl AsRef<Path>>,
+    ) -> Result<SessionCheckpointRestoreResult> {
+        let root = &rec.workspace_root;
+        if fs::canonicalize(root)? != *root || !root.is_dir() {
+            bail!("workspace moved since checkpoint");
+        }
+        let mut result = SessionCheckpointRestoreResult {
+            session_id: rec.session_id.clone(),
+            checkpoint_id: rec.checkpoint_id.clone(),
+            removed_added_files: Vec::new(),
+            restored_modified_files: Vec::new(),
+            recreated_deleted_files: Vec::new(),
+        };
+        if paths.is_empty() {
+            return Ok(result);
+        }
+        let temp = tempfile::Builder::new()
+            .prefix(".octos-restore-")
+            .tempdir_in(root)?;
+        let staging = self.staging.insert(temp).path();
+        let mut pending = Vec::new();
+        for (i, (rel, snapshot)) in paths.into_iter().enumerate() {
+            let dst = root.join(&rel);
+            let src = snapshot.as_ref().join(&rel);
+            // Refuse a file/directory conflict or a symlink anywhere in
+            // the destination before touching the first workspace file.
+            let mut parent = root.clone();
+            for component in rel.components() {
+                let std::path::Component::Normal(name) = component else {
+                    bail!("invalid checkpoint path");
+                };
+                parent.push(name);
+                if parent != dst {
+                    match fs::symlink_metadata(&parent) {
+                        Ok(m) if m.file_type().is_dir() => {}
+                        Ok(_) => bail!("not a directory: {}", parent.display()),
+                        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                        Err(e) => return Err(e.into()),
+                    }
+                }
+            }
+            let exists = regular_file(&dst)?;
+            let restore = regular_file(&src)?;
+            let name = rel.to_string_lossy().into_owned();
+            match (exists, restore) {
+                (true, true) if files_equal(&src, &dst)? => continue,
+                (true, true) => result.restored_modified_files.push(name),
+                (true, false) => result.removed_added_files.push(name),
+                (false, true) => result.recreated_deleted_files.push(name),
+                (false, false) => continue,
+            }
+            let staged = staging.join(format!("new-{i}"));
+            if restore {
+                fs::copy(src, &staged)?;
+            }
+            pending.push((
+                dst,
+                exists.then(|| staging.join(format!("old-{i}"))),
+                restore.then_some(staged),
+            ));
+        }
+        for (dst, backup, staged) in pending {
+            if let Some(backup) = &backup {
+                fs::rename(&dst, backup)?;
+            } else if let Some(parent) = dst.parent() {
+                let mut missing: Vec<_> = parent.ancestors().take_while(|d| !d.exists()).collect();
+                while let Some(dir) = missing.pop() {
+                    fs::create_dir(dir)?;
+                    self.created_dirs.push(dir.to_owned());
+                }
+            }
+            self.applied.push((dst.clone(), backup));
+            if let Some(staged) = staged {
+                fs::rename(staged, dst)?;
+            }
+        }
+        Ok(result)
     }
-    if entries[idx..].iter().all(|e| e.finalized) {
-        let allowed: HashSet<&PathBuf> = entries[idx..]
-            .iter()
-            .flat_map(|e| e.affected_paths.iter())
-            .collect();
+
+    fn finish<T>(self, result: Result<T>) -> Result<T> {
+        if let Err(err) = result {
+            let mut failed = None;
+            for (target, backup) in self.applied.iter().rev() {
+                if let Err(e) = fs::remove_file(target)
+                    && e.kind() != io::ErrorKind::NotFound
+                {
+                    failed = Some(e);
+                    continue;
+                }
+                if let Some(old) = backup
+                    && let Err(e) = fs::rename(old, target)
+                {
+                    failed = Some(e);
+                }
+            }
+            for dir in self.created_dirs.iter().rev() {
+                let _ = fs::remove_dir(dir);
+            }
+            if let Some(e) = failed
+                && let Some(temp) = self.staging
+            {
+                bail!(
+                    "{err}; undo failed ({e}), retained files at {}",
+                    temp.keep().display()
+                );
+            }
+            return Err(err);
+        }
+        result
+    }
+}
+
+fn regular_file(path: &Path) -> Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(m) if m.file_type().is_file() => Ok(true),
+        Ok(_) => bail!("cannot restore a file at {}", path.display()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// An explicit checkpoint represents only that turn's recorded changes.
+/// Older unfinished snapshots have no change list and require a full diff.
+fn scoped_diff(
+    rec: &CheckpointRecord,
+    snap_dir: &Path,
+) -> Result<(Vec<PathBuf>, Vec<PathBuf>, Vec<PathBuf>)> {
+    let (mut added, mut modified, mut removed) = diff_trees(snap_dir, &rec.workspace_root)?;
+    let skipped: HashSet<_> = rec.skipped_paths.iter().collect();
+    added.retain(|p| !skipped.contains(p));
+    if rec.finalized {
+        let allowed: HashSet<_> = rec.affected_paths.iter().collect();
         added.retain(|p| allowed.contains(p));
         modified.retain(|p| allowed.contains(p));
         removed.retain(|p| allowed.contains(p));
@@ -491,6 +630,9 @@ fn diff_trees(
 fn files_equal(a: &Path, b: &Path) -> Result<bool> {
     let mut fa = fs::File::open(a)?;
     let mut fb = fs::File::open(b)?;
+    if fa.metadata()?.len() != fb.metadata()?.len() {
+        return Ok(false);
+    }
     let mut buf_a = [0u8; 8192];
     let mut buf_b = [0u8; 8192];
     loop {
@@ -502,19 +644,6 @@ fn files_equal(a: &Path, b: &Path) -> Result<bool> {
         if buf_a[..n] != buf_b[..n] {
             return Ok(false);
         }
-    }
-}
-
-fn prune_empty_parents(path: &Path, root: &Path) {
-    let mut cur = path.parent();
-    while let Some(dir) = cur {
-        if dir == root || !dir.starts_with(root) {
-            break;
-        }
-        if fs::remove_dir(dir).is_err() {
-            break;
-        }
-        cur = dir.parent();
     }
 }
 

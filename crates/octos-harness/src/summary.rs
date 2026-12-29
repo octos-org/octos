@@ -287,28 +287,49 @@ async fn write_with_system(
 
 /// Put `summary` in place of `history[start..end]` ONLY when the spliced slice
 /// strictly shrinks in estimated tokens and covers at least 2 messages.
+/// Preserves strict role alternation when `history[end]` is already a plain User
+/// message (e.g. a partial earlier-history summary ending right at `task_index`)
+/// by prepending the summary onto `history[end]` instead of emitting two
+/// consecutive User messages.
 pub(crate) fn apply_range_if_shrunk(
     history: &mut Vec<Message>,
     start: usize,
     end: usize,
     task: Option<&str>,
     summary: &str,
-) -> bool {
+) -> Option<usize> {
     if start >= end || end > history.len() || end - start < 2 {
-        return false;
+        return None;
     }
     let before = context::estimate(&history[start..end]);
     let text = match task {
         Some(task) => format!("{task}\n\n{PREFIX}{summary}"),
         None => format!("{PREFIX}{summary}"),
     };
-    let replacement = Message::text(Role::User, text);
+    let replacement = Message::text(Role::User, text.clone());
     let after = context::estimate(std::slice::from_ref(&replacement));
     if after >= before {
-        return false;
+        return None;
     }
-    history.splice(start..end, [replacement]);
-    true
+    let next_is_plain_user = history.get(end).is_some_and(|m| {
+        m.role == Role::User
+            && !m
+                .blocks
+                .iter()
+                .any(|b| matches!(b, Block::ToolResult { .. }))
+    });
+    if next_is_plain_user {
+        let mut combined = vec![Block::Text {
+            text: format!("{text}\n\n"),
+        }];
+        combined.append(&mut history[end].blocks);
+        history[end].blocks = combined;
+        history.drain(start..end);
+        Some(end - start)
+    } else {
+        history.splice(start..end, [replacement]);
+        Some(end - start - 1)
+    }
 }
 
 /// Put `summary` in place of the first `cut` messages. When the task of the

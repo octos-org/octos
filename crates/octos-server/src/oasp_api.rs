@@ -189,6 +189,31 @@ fn build_checkpoint_summary(st: &SessionOaspState) -> Option<CheckpointSummary> 
     })
 }
 
+/// Filter engine-returned anchors strictly to `session_ctx` (and its own context
+/// line tracked by `provider`), so an engine that ignores `ctx_id` filtering or
+/// holds anchors from other sessions never leaks cluster-wide anchors into one session.
+fn filter_session_anchors(
+    provider: &OaspProvider,
+    session_ctx: &str,
+    raw: Vec<SemanticAnchor>,
+) -> Vec<SemanticAnchor> {
+    let (allowed_ctxs, recorded) = provider.session_anchors_for_server(session_ctx);
+    let recorded_ids: std::collections::HashSet<&str> =
+        recorded.iter().map(|a| a.boundary_id.as_str()).collect();
+    let filtered: Vec<SemanticAnchor> = raw
+        .into_iter()
+        .filter(|anchor| match anchor.ctx_id.as_deref() {
+            Some(cid) => allowed_ctxs.contains(cid),
+            None => recorded_ids.contains(anchor.boundary_id.as_str()),
+        })
+        .collect();
+    if filtered.is_empty() && !recorded.is_empty() {
+        recorded
+    } else {
+        filtered
+    }
+}
+
 /// Verify in multi-user mode that `boundary_id` (and optional `ctx_id`) belongs
 /// to this session's `server_ctx_id`, preventing cross-user anchor inspection or
 /// mutation on a shared inference engine.
@@ -204,20 +229,22 @@ async fn verify_anchor_ownership(
     let session_ctx = oasp_state.server_ctx_id.as_deref().ok_or_else(|| {
         ApiError::forbidden("session has no active OASP context for anchor mutation")
     })?;
+    let (allowed_ctxs, _) = oasp_state.provider.session_anchors_for_server(session_ctx);
     if let Some(req_ctx) = requested_ctx_id
-        && req_ctx != session_ctx
+        && !allowed_ctxs.contains(req_ctx)
     {
         return Err(ApiError::forbidden(
             "OASP context does not belong to this session",
         ));
     }
     if let Some(bid) = boundary_id {
-        let owned = oasp_state
+        let raw = oasp_state
             .provider
             .list_anchors(Some(session_ctx))
             .await
             .map_err(|e| ApiError::bad_gateway(format!("failed to verify OASP anchor: {e}")))?
-            .anchors
+            .anchors;
+        let owned = filter_session_anchors(&oasp_state.provider, session_ctx, raw)
             .iter()
             .any(|anchor| anchor.boundary_id == bid);
         if !owned {
@@ -255,29 +282,22 @@ pub(crate) async fn list_session_anchors(
         ));
     };
 
-    // Scope strictly to this session's server context; only fall back to
-    // engine-wide anchors in solo mode so multi-user sessions never see other
-    // tenants' KV checkpoints.
-    let scoped = match oasp_state.server_ctx_id.as_deref() {
-        Some(ctx_id) => oasp_state
-            .provider
-            .list_anchors(Some(ctx_id))
-            .await
-            .map(|r| r.anchors)
-            .unwrap_or_default(),
+    // Scope strictly to this session's server context (and its context line).
+    // Never fall back to engine-wide `list_anchors(None)` on a session endpoint,
+    // which would mix hundreds of unrelated cluster anchors into this Notebook.
+    let anchors = match oasp_state.server_ctx_id.as_deref() {
+        Some(ctx_id) => {
+            let raw = oasp_state
+                .provider
+                .list_anchors(Some(ctx_id))
+                .await
+                .map(|r| r.anchors)
+                .unwrap_or_default();
+            filter_session_anchors(&oasp_state.provider, ctx_id, raw)
+        }
         None => Vec::new(),
     };
-    let (anchors, scope) = if !scoped.is_empty() || !state.config.solo_mode {
-        (scoped, "session")
-    } else {
-        let anchors = oasp_state
-            .provider
-            .list_anchors(None)
-            .await
-            .map(|r| r.anchors)
-            .map_err(|e| ApiError::bad_gateway(format!("failed to list OASP anchors: {e}")))?;
-        (anchors, "server")
-    };
+    let scope = "session";
 
     let latest_checkpoint = build_checkpoint_summary(&oasp_state).or_else(|| {
         state
@@ -658,5 +678,41 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[test]
+    fn filter_session_anchors_drops_foreign_cluster_anchors() {
+        let http = super::HttpProvider::new(
+            super::Protocol::Oasp,
+            "ws://127.0.0.1:8000/v1/oasp/ws",
+            None,
+            "DeepSeek-V4.1-Flash",
+        )
+        .unwrap();
+        let provider = http.oasp().unwrap();
+        let mut raw = Vec::new();
+        for i in 0..4 {
+            raw.push(super::SemanticAnchor {
+                boundary_id: format!("session_anchor_{i}"),
+                ctx_id: Some("ctx_session_42".into()),
+                token_pos: (i as u64 + 1) * 1024,
+                ..Default::default()
+            });
+        }
+        for i in 0..253 {
+            raw.push(super::SemanticAnchor {
+                boundary_id: format!("foreign_anchor_{i}"),
+                ctx_id: Some(format!("ctx_other_{i}")),
+                token_pos: 2048,
+                ..Default::default()
+            });
+        }
+        let filtered = super::filter_session_anchors(provider, "ctx_session_42", raw);
+        assert_eq!(filtered.len(), 4);
+        assert!(
+            filtered
+                .iter()
+                .all(|a| a.ctx_id.as_deref() == Some("ctx_session_42"))
+        );
     }
 }

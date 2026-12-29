@@ -477,6 +477,20 @@ impl Session {
         self
     }
 
+    /// Replace session instructions (e.g. after `MEMORY.md` edit/delete) and retire
+    /// any server-side KV context built from the old instructions. Returns `true`
+    /// when instructions actually changed.
+    pub fn set_instructions(&mut self, instructions: impl Into<String>) -> bool {
+        let next = instructions.into();
+        if self.instructions == next {
+            return false;
+        }
+        self.instructions = next;
+        self.context = None;
+        self.pending_snapshot = None;
+        true
+    }
+
     pub fn history(&self) -> &[Message] {
         &self.history
     }

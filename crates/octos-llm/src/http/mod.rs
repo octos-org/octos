@@ -620,7 +620,14 @@ impl HttpProvider {
             };
             let eof = match chunk {
                 Some(chunk) => {
-                    sse.push(&chunk, &mut frames)?;
+                    if let Err(err) = sse.push(&chunk, &mut frames) {
+                        let err = if forwarded && err.is_retryable() {
+                            Error::StreamAborted(err.to_string())
+                        } else {
+                            err
+                        };
+                        return Err(err.into());
+                    }
                     false
                 }
                 None => {
@@ -630,6 +637,11 @@ impl HttpProvider {
                             // preserve the already-completed Chat reply.
                             break;
                         }
+                        let err = if forwarded && err.is_retryable() {
+                            Error::StreamAborted(err.to_string())
+                        } else {
+                            err
+                        };
                         return Err(err.into());
                     }
                     true
@@ -649,11 +661,13 @@ impl HttpProvider {
                         break;
                     }
                     Err(e) => {
+                        let raw = if forwarded {
+                            Error::StreamAborted(format!("incomplete SSE data: {e}"))
+                        } else {
+                            Error::Interrupted(format!("incomplete SSE data: {e}"))
+                        };
                         return Err(self
-                            .redact_error_with_token(
-                                Error::Interrupted(format!("incomplete SSE data: {e}")),
-                                vertex_token.as_deref(),
-                            )
+                            .redact_error_with_token(raw, vertex_token.as_deref())
                             .into());
                     }
                 };
@@ -720,10 +734,14 @@ impl HttpProvider {
                 break;
             }
         }
-        for event in decoder
-            .finish()
-            .map_err(|error| self.redact_error_with_token(error, vertex_token.as_deref()))?
-        {
+        for event in decoder.finish().map_err(|error| {
+            let redacted = self.redact_error_with_token(error, vertex_token.as_deref());
+            if forwarded && redacted.is_retryable() {
+                Error::StreamAborted(redacted.to_string())
+            } else {
+                redacted
+            }
+        })? {
             if tx.send(Ok(event)).await.is_err() {
                 return Ok(());
             }

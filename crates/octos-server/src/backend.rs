@@ -280,6 +280,10 @@ pub trait TurnBackend: Send + Sync + 'static {
     /// Tear down a deleted session and reap any background commands it owns.
     async fn close_session(&self, _session_id: &str) {}
 
+    /// Invalidate cached session instructions and provider KV contexts for a profile
+    /// after long-term memory changes (`memory/delete`, `memory/edit`, `memory/consolidate`).
+    async fn invalidate_profile_sessions(&self, _profile_id: &str) {}
+
     /// Gracefully tear down all sessions and reap every background command process group.
     async fn shutdown(&self) {}
 }

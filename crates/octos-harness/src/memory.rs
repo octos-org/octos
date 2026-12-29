@@ -130,46 +130,62 @@ impl MemoryHandle {
     }
 
     /// Mirror entity pages under `memory/bank/*.md` into the recall index so
-    /// `memory_search` finds them immediately.
+    /// `memory_search` reflects live additions, edits, and hard-deletes immediately.
     pub fn sync_bank_to_recall_blocking(&self) -> Result<usize> {
         let bank_dir = self.store.bank_entities_dir();
-        if !bank_dir.is_dir() {
-            return Ok(0);
-        }
         let mut records = Vec::new();
-        for entry in std::fs::read_dir(&bank_dir)?.flatten() {
-            let path = entry.path();
-            if path.extension().and_then(|e| e.to_str()) != Some("md") {
-                continue;
+        let mut live_ids = std::collections::HashSet::new();
+        if bank_dir.is_dir() {
+            for entry in std::fs::read_dir(&bank_dir)?.flatten() {
+                let path = entry.path();
+                if path.extension().and_then(|e| e.to_str()) != Some("md") {
+                    continue;
+                }
+                let Some(slug) = path.file_stem().and_then(|s| s.to_str()) else {
+                    continue;
+                };
+                if is_reserved_memory_name(slug) {
+                    continue;
+                }
+                let Ok(content) = std::fs::read_to_string(&path) else {
+                    continue;
+                };
+                if content.trim().is_empty() || first_threat(&content).is_some() {
+                    continue;
+                }
+                let heading = first_markdown_heading(&content);
+                let abstract_ = extract_abstract(&content);
+                let modified = entry
+                    .metadata()
+                    .ok()
+                    .and_then(|m| m.modified().ok())
+                    .map(DateTime::<Utc>::from)
+                    .unwrap_or_else(Utc::now);
+                let fp = format!("{}:{}", content.len(), abstract_.len());
+                let mut rec = record_from_bank_page(slug, &abstract_, modified, &fp);
+                if let Some(h) = heading {
+                    rec.title = format!("{h} ({slug})");
+                }
+                rec.body = Some(content);
+                rec.clamp();
+                live_ids.insert(rec.id.clone());
+                records.push(rec);
             }
-            let Some(slug) = path.file_stem().and_then(|s| s.to_str()) else {
-                continue;
-            };
-            if is_reserved_memory_name(slug) {
-                continue;
+        }
+        // Prune any `bank:*` records whose entity page was deleted or scrubbed empty.
+        if let Ok(all) = self.recall.all_records() {
+            let stale_ids: Vec<String> = all
+                .into_iter()
+                .filter(|rec| {
+                    rec.kind == RecordKind::Knowledge
+                        && rec.id.starts_with("bank:")
+                        && !live_ids.contains(&rec.id)
+                })
+                .map(|rec| rec.id)
+                .collect();
+            if !stale_ids.is_empty() {
+                let _ = self.recall.delete_knowledge_records(&stale_ids);
             }
-            let Ok(content) = std::fs::read_to_string(&path) else {
-                continue;
-            };
-            if first_threat(&content).is_some() {
-                continue;
-            }
-            let heading = first_markdown_heading(&content);
-            let abstract_ = extract_abstract(&content);
-            let modified = entry
-                .metadata()
-                .ok()
-                .and_then(|m| m.modified().ok())
-                .map(DateTime::<Utc>::from)
-                .unwrap_or_else(Utc::now);
-            let fp = format!("{}:{}", content.len(), abstract_.len());
-            let mut rec = record_from_bank_page(slug, &abstract_, modified, &fp);
-            if let Some(h) = heading {
-                rec.title = format!("{h} ({slug})");
-            }
-            rec.body = Some(content);
-            rec.clamp();
-            records.push(rec);
         }
         if records.is_empty() {
             return Ok(0);

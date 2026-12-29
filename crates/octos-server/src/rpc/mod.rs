@@ -463,35 +463,25 @@ pub async fn dispatch_with_connection(
         methods::SESSION_ROLLBACK => {
             let p: SessionRollbackParams = parse_params(params)?;
             let _ = load_session_for_write(state, identity, &p.session_id)?;
-            let first_rolled_turn = if p.restore_files {
-                state
-                    .store
-                    .list_active_branch_messages(&p.session_id)
-                    .ok()
-                    .and_then(|msgs| {
-                        msgs.into_iter()
-                            .filter(|m| m.seq > p.to_seq)
-                            .find_map(|m| m.turn_id)
-                    })
-            } else {
-                None
-            };
-            let deleted = state
-                .store
-                .rollback_session(&p.session_id, p.to_seq)
-                .map_err(map_store_err)?;
-            let restored = if p.restore_files && deleted > 0 {
-                match first_rolled_turn.as_deref() {
-                    Some(tid) => state
-                        .checkpoints
-                        .restore_for_turn(&p.session_id, tid)
-                        .map_err(map_store_err)?,
-                    None => None,
-                }
-            } else {
-                None
-            };
+            let lock = state.hub.lock_idle_session(&p.session_id).await?;
             state.backend.close_session(&p.session_id).await;
+            let state = state.clone();
+            let (deleted, restored) = tokio::task::spawn_blocking(move || {
+                let _lock = lock;
+                if p.restore_files {
+                    state
+                        .checkpoints
+                        .rollback(&state.store, &p.session_id, p.to_seq)
+                } else {
+                    state
+                        .store
+                        .rollback_session(&p.session_id, p.to_seq)
+                        .map(|n| (n, None))
+                }
+            })
+            .await
+            .map_err(|e| RpcError::internal(e.to_string()))?
+            .map_err(map_store_err)?;
             Ok(json!({
                 "ok": true,
                 "deleted_messages": deleted,
