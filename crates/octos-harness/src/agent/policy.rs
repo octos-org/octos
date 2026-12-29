@@ -136,6 +136,16 @@ pub(super) enum RecoveryMode {
 }
 
 impl State {
+    // A rewritten history can still have the original task index while the
+    // summary range and fork points refer to different messages.
+    fn history_rewritten(&mut self, history: &[Message]) {
+        self.fork_points.clear();
+        self.last_aged_round = context_aging::count_tool_rounds(history);
+        if let Some(bg) = self.bg_summary.take() {
+            bg.handle.abort();
+        }
+    }
+
     pub(super) fn new_instruction(&mut self) {
         self.repeats = RepeatTracker::default();
         self.loop_nudge_temp = false;
@@ -598,11 +608,7 @@ impl octos_kernel::Hook for Policy<'_> {
         if compacted_now {
             self.budget.record_compaction();
             state.last_actual_prompt = None;
-            state.fork_points.clear();
-            state.last_aged_round = context_aging::count_tool_rounds(history);
-            if let Some(bg) = state.bg_summary.take() {
-                bg.handle.abort();
-            }
+            state.history_rewritten(history);
         } else if self.config.compaction == Compaction::Summary
             && self.config.context_window >= 65_536
             && state.summary_failures < MAX_SUMMARY_FAILURES
@@ -778,10 +784,14 @@ impl octos_kernel::Hook for Policy<'_> {
             } else {
                 false
             };
-            let shrunk = dropped
-                || trimmed
-                || context::drop_reasoning(&mut history[state.task..])
-                || context::shorten_outputs(history);
+            let reduced = dropped || trimmed || context::drop_reasoning(&mut history[state.task..]);
+            let shortened = !reduced && context::shorten_outputs(history);
+            if trimmed || shortened {
+                // An unchanged-file stub is only useful while the full result is in context.
+                self.file_cache.clear();
+                state.history_rewritten(history);
+            }
+            let shrunk = reduced || shortened;
             let tokens_after = context::estimate(history);
             if shrunk && (dropped || trimmed || tokens_after < tokens_before) {
                 let cap = if trimmed {

@@ -1497,3 +1497,96 @@ async fn read_only_shell_commands_advance_and_exhaust_exploration_budget() {
     // 2 read-only shell calls + 1 wrap-up call (must NOT have reset exploration counter!).
     assert_eq!(provider.0.load(Ordering::SeqCst), 3);
 }
+
+#[tokio::test]
+async fn overflow_invalidates_summary_ranges_and_cached_file_results() {
+    use super::policy::{BgSummaryTask, Policy, State};
+    use octos_kernel::{Hook as _, Recover};
+    use octos_llm::Role;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("file");
+    let stamp = tools::file_cache::FileStamp {
+        mtime_secs: 1,
+        mtime_nanos: 0,
+        file_len: 4000,
+    };
+    let config = AgentConfig::default();
+    let policy = Policy {
+        config: &config,
+        host: &(),
+        workspace: dir.path(),
+        system: "",
+        vision: &Mutex::new(None),
+        fixed: 0,
+        provider: Arc::new(Scripted(Mutex::default())),
+        context: None,
+        budget: &Budget::new(4),
+        cancel: &CancellationToken::new(),
+        file_cache: Default::default(),
+        file_tracker: Default::default(),
+        plan: Default::default(),
+        extensions: &[],
+        exec_policy: Default::default(),
+        parent_snapshot: None,
+        state: Mutex::new(State {
+            budget: 16_384,
+            fork_points: vec![3],
+            last_aged_round: 2,
+            bg_summary: Some(BgSummaryTask {
+                task_at_spawn: 0,
+                handle: tokio::spawn(std::future::pending()),
+            }),
+            ..State::default()
+        }),
+    };
+    policy
+        .file_cache
+        .record_read(path.clone(), 1, 100, stamp, 100, 1, 100, 4000);
+    let cached = || {
+        policy
+            .file_cache
+            .check_unchanged(&path, "file", 1, 100, stamp)
+            .is_some()
+    };
+    assert!(cached());
+    let mut history = vec![Message::text(Role::User, "read")];
+    for id in ["first", "last"] {
+        history.push(Message {
+            role: Role::Assistant,
+            blocks: vec![Block::ToolCall(ToolCall {
+                id: id.into(),
+                name: "read_file".into(),
+                arguments: serde_json::json!({"path":"file"}),
+                signature: None,
+                invalid_arguments: false,
+            })],
+        });
+        history.push(Message {
+            role: Role::User,
+            blocks: vec![Block::ToolResult {
+                id: id.into(),
+                name: "read_file".into(),
+                is_error: false,
+                content: vec![Block::Text {
+                    text: "x".repeat(4000),
+                }],
+            }],
+        });
+    }
+    let error = octos_llm::Error::Http {
+        status: 400,
+        message: "context_length_exceeded".into(),
+    };
+    assert!(matches!(
+        policy.on_error(&error, &mut history),
+        Recover::Retry
+    ));
+    let state = policy.state.lock().unwrap();
+    assert_eq!(state.task, 0);
+    assert_eq!(history.len(), 3);
+    assert!(state.bg_summary.is_none());
+    assert!(!cached());
+    assert!(state.fork_points.is_empty());
+    assert_eq!(state.last_aged_round, 1);
+}
