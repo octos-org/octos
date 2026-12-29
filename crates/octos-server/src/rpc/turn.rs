@@ -268,13 +268,23 @@ pub(super) async fn handle_turn_start(
     };
 
     // Best-effort pre-turn workspace filesystem checkpoint for rollback/branch recovery.
-    if perm != PermissionProfile::ReadOnly {
-        let _ = state.checkpoints.capture_before_turn(
-            &sess.session_id,
-            Path::new(&sess.workspace_root),
-            &turn_id,
-            &p.input,
-        );
+    // StrictSources turns only mount read-only `notebook_retrieve`, so they cannot write files.
+    let is_strict_sources = notebook
+        .as_ref()
+        .is_some_and(|nb| nb.grounding_mode == octos_ui_protocol::GroundingMode::StrictSources);
+    let capture_checkpoint = perm != PermissionProfile::ReadOnly && !is_strict_sources;
+    if capture_checkpoint {
+        let state_chk = state.clone();
+        let sid_chk = sess.session_id.clone();
+        let ws_chk = std::path::PathBuf::from(&sess.workspace_root);
+        let tid_chk = turn_id.clone();
+        let label_chk = p.input.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            state_chk
+                .checkpoints
+                .capture_before_turn(&sid_chk, &ws_chk, &tid_chk, &label_chk)
+        })
+        .await;
     }
 
     // Persist user message after holding the exclusive turn slot.
@@ -774,7 +784,15 @@ pub(super) async fn handle_turn_start(
                 } => {
                     completed = true;
                     close_input();
-                    st.checkpoints.finalize_turn(&sid, &tid);
+                    if capture_checkpoint {
+                        let st_f = st.clone();
+                        let sid_f = sid.clone();
+                        let tid_f = tid.clone();
+                        let _ = tokio::task::spawn_blocking(move || {
+                            st_f.checkpoints.finalize_turn(&sid_f, &tid_f);
+                        })
+                        .await;
+                    }
                     let final_text = if content.is_empty() {
                         streamed_text.clone()
                     } else {
@@ -926,7 +944,15 @@ pub(super) async fn handle_turn_start(
                 } => {
                     completed = true;
                     close_input();
-                    st.checkpoints.finalize_turn(&sid, &tid);
+                    if capture_checkpoint {
+                        let st_f = st.clone();
+                        let sid_f = sid.clone();
+                        let tid_f = tid.clone();
+                        let _ = tokio::task::spawn_blocking(move || {
+                            st_f.checkpoints.finalize_turn(&sid_f, &tid_f);
+                        })
+                        .await;
+                    }
                     let has_partial = !tool_calls.is_empty()
                         || !streamed_text.trim().is_empty()
                         || !streamed_reasoning.trim().is_empty();
@@ -962,7 +988,15 @@ pub(super) async fn handle_turn_start(
 
         if !completed {
             close_input();
-            st.checkpoints.finalize_turn(&sid, &tid);
+            if capture_checkpoint {
+                let st_f = st.clone();
+                let sid_f = sid.clone();
+                let tid_f = tid.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    st_f.checkpoints.finalize_turn(&sid_f, &tid_f);
+                })
+                .await;
+            }
             st.hub.emit_session_event(
                 &sid,
                 Some(&tid),

@@ -1374,3 +1374,86 @@ fn collect_turn_deliverables_finds_script_html_and_md_and_ignores_stale_or_code(
     let future = std::time::SystemTime::now() + std::time::Duration::from_secs(60);
     assert!(collect_turn_deliverables(ws, &reply, &[], future).is_empty());
 }
+
+#[tokio::test]
+async fn strict_sources_turn_skips_pre_turn_workspace_checkpoint() {
+    let dir = tempfile::tempdir().unwrap();
+    let ws = dir.path().join("ws");
+    std::fs::create_dir_all(&ws).unwrap();
+    std::fs::write(ws.join("doc.txt"), "workspace payload").unwrap();
+
+    let store = Arc::new(octos_store::Store::open(dir.path()).unwrap());
+    let user = store
+        .ensure_user_with_id("local", "local@octos.local", "Local", UserRole::Admin)
+        .unwrap();
+    let ws_str = ws.to_string_lossy().to_string();
+    let (profile, _) = store
+        .upsert_profile(&user.id, "Local", Some(&ws_str))
+        .unwrap();
+    let (sess, _) = store
+        .open_or_create_session(None, &profile.id, &user.id, &ws_str, None, None)
+        .unwrap();
+    store
+        .update_session_permission(&sess.session_id, PermissionProfile::Full)
+        .unwrap();
+    let src = store
+        .create_notebook_source(
+            octos_store::NewNotebookSource {
+                session_id: sess.session_id.clone(),
+                title: "Briefing Source".into(),
+                kind: octos_ui_protocol::NotebookSourceKind::Note,
+                status: octos_ui_protocol::NotebookSourceStatus::Ready,
+                selected: true,
+                mime_type: Some("text/plain".into()),
+                file_handle: None,
+                workspace_path: None,
+                source_url: None,
+                sensitivity_label: None,
+                page_count: None,
+                word_count: 4,
+                error_message: None,
+            },
+            &[octos_store::NewNotebookChunk {
+                chunk_index: 0,
+                page: None,
+                line_start: Some(1),
+                line_end: Some(1),
+                section_heading: None,
+                text: "Strict source evidence.".into(),
+            }],
+        )
+        .unwrap();
+
+    let cfg = crate::ServerConfig::new(
+        "127.0.0.1:0".parse().unwrap(),
+        true,
+        dir.path().to_path_buf(),
+    );
+    let state = crate::AppState::new(cfg, store, Arc::new(crate::backend::StubTurnBackend::new()));
+    let id = AuthIdentity {
+        user,
+        is_admin_token: true,
+        raw_token: None,
+    };
+
+    dispatch(
+        &state,
+        &id,
+        methods::TURN_START,
+        json!({
+            "session_id": sess.session_id,
+            "input": "Generate briefing",
+            "grounding_mode": "strict_sources",
+            "source_ids": [src.id]
+        }),
+    )
+    .await
+    .unwrap();
+    assert!(
+        state
+            .checkpoints
+            .list_checkpoints(&sess.session_id)
+            .is_empty(),
+        "strict_sources turns cannot write files and must not copy the workspace"
+    );
+}

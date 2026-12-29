@@ -109,7 +109,6 @@ impl CheckpointManager {
         turn_id: &str,
         label: &str,
     ) -> Option<WorkspaceCheckpointInfo> {
-        let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
         let canon = fs::canonicalize(workspace_root).ok()?;
         if !canon.is_dir() {
             return None;
@@ -132,28 +131,37 @@ impl CheckpointManager {
             return None;
         }
 
-        let mut index = self.load_index(session_id);
-        while index.entries.len() >= MAX_CHECKPOINTS_PER_SESSION {
-            let oldest = index.entries.remove(0);
-            let _ = fs::remove_dir_all(self.session_dir(session_id).join(&oldest.checkpoint_id));
-        }
         let created_at = Utc::now();
         let trimmed_label: String = label.trim().chars().take(120).collect();
-        index.entries.push(CheckpointRecord {
-            checkpoint_id: checkpoint_id.clone(),
-            session_id: session_id.to_string(),
-            workspace_root: canon,
-            turn_id: turn_id.to_string(),
-            label: trimmed_label.clone(),
-            created_at,
-            finalized: false,
-            affected_paths: Vec::new(),
-            skipped_paths,
-        });
-        if let Err(err) = self.save_index(session_id, &index) {
-            let _ = fs::remove_dir_all(&snap_root);
-            tracing::debug!(session_id, error = %err, "failed saving checkpoint index");
-            return None;
+        let evicted_dirs = {
+            let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+            let mut index = self.load_index(session_id);
+            let mut evicted = Vec::new();
+            while index.entries.len() >= MAX_CHECKPOINTS_PER_SESSION {
+                let oldest = index.entries.remove(0);
+                evicted.push(self.session_dir(session_id).join(&oldest.checkpoint_id));
+            }
+            index.entries.push(CheckpointRecord {
+                checkpoint_id: checkpoint_id.clone(),
+                session_id: session_id.to_string(),
+                workspace_root: canon,
+                turn_id: turn_id.to_string(),
+                label: trimmed_label.clone(),
+                created_at,
+                finalized: false,
+                affected_paths: Vec::new(),
+                skipped_paths,
+            });
+            if let Err(err) = self.save_index(session_id, &index) {
+                drop(_guard);
+                let _ = fs::remove_dir_all(&snap_root);
+                tracing::debug!(session_id, error = %err, "failed saving checkpoint index");
+                return None;
+            }
+            evicted
+        };
+        for dir in evicted_dirs {
+            let _ = fs::remove_dir_all(dir);
         }
         Some(WorkspaceCheckpointInfo {
             checkpoint_id,
@@ -170,22 +178,31 @@ impl CheckpointManager {
     /// affected by rolled-back turns and never delete external deliverables or outputs
     /// from unrelated sessions/turns.
     pub fn finalize_turn(&self, session_id: &str, turn_id: &str) {
-        let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
-        let mut index = self.load_index(session_id);
-        let Some(rec) = index
-            .entries
-            .iter_mut()
-            .rev()
-            .find(|e| e.turn_id == turn_id && !e.finalized)
-        else {
+        let pending = {
+            let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+            let index = self.load_index(session_id);
+            index
+                .entries
+                .iter()
+                .rev()
+                .find(|e| e.turn_id == turn_id && !e.finalized)
+                .map(|e| {
+                    (
+                        e.checkpoint_id.clone(),
+                        e.workspace_root.clone(),
+                        e.skipped_paths.clone(),
+                    )
+                })
+        };
+        let Some((checkpoint_id, workspace_root, skipped_paths)) = pending else {
             return;
         };
-        let snap_files = self.files_dir(session_id, &rec.checkpoint_id);
-        if !snap_files.is_dir() || !rec.workspace_root.is_dir() {
+        let snap_files = self.files_dir(session_id, &checkpoint_id);
+        if !snap_files.is_dir() || !workspace_root.is_dir() {
             return;
         }
-        let skipped: HashSet<PathBuf> = rec.skipped_paths.iter().cloned().collect();
-        if let Ok((added, modified, removed)) = diff_trees(&snap_files, &rec.workspace_root) {
+        let skipped: HashSet<PathBuf> = skipped_paths.into_iter().collect();
+        if let Ok((added, modified, removed)) = diff_trees(&snap_files, &workspace_root) {
             let mut affected: Vec<PathBuf> = added
                 .into_iter()
                 .filter(|p| !skipped.contains(p))
@@ -194,16 +211,26 @@ impl CheckpointManager {
                 .collect();
             affected.sort();
             affected.dedup();
-            rec.affected_paths = affected;
-            rec.finalized = true;
-            let _ = self.save_index(session_id, &index);
+            let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+            let mut index = self.load_index(session_id);
+            if let Some(rec) = index
+                .entries
+                .iter_mut()
+                .rev()
+                .find(|e| e.checkpoint_id == checkpoint_id && !e.finalized)
+            {
+                rec.affected_paths = affected;
+                rec.finalized = true;
+                let _ = self.save_index(session_id, &index);
+            }
         }
     }
 
     pub fn list_checkpoints(&self, session_id: &str) -> Vec<WorkspaceCheckpointInfo> {
-        let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
-        let index = self.load_index(session_id);
-        let entries = index.entries;
+        let entries = {
+            let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+            self.load_index(session_id).entries
+        };
         let len = entries.len();
         (0..len)
             .rev()
@@ -427,20 +454,20 @@ fn copy_workspace_tree(
     skipped_paths: &mut Vec<PathBuf>,
 ) -> Result<()> {
     let mut remaining = max_bytes;
+    let mut created_dirs = HashSet::new();
+    created_dirs.insert(dest.to_path_buf());
     for (rel, len) in collect_regular_files(source)? {
         remaining = remaining
             .checked_sub(len)
             .ok_or_else(|| eyre!("workspace exceeds checkpoint size limit"))?;
         let target = dest.join(&rel);
-        if let Some(parent) = target.parent() {
+        if let Some(parent) = target.parent()
+            && created_dirs.insert(parent.to_path_buf())
+        {
             fs::create_dir_all(parent)?;
         }
         if fs::copy(source.join(&rel), &target).is_err() {
             skipped_paths.push(rel);
-            continue;
-        }
-        if let Ok(meta) = fs::metadata(source.join(&rel)) {
-            let _ = fs::set_permissions(&target, meta.permissions());
         }
     }
     Ok(())
@@ -580,21 +607,41 @@ fn regular_file(path: &Path) -> Result<bool> {
     }
 }
 
+fn is_regular_file(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_file())
+}
+
 /// An explicit checkpoint represents only that turn's recorded changes.
 /// Older unfinished snapshots have no change list and require a full diff.
 fn scoped_diff(
     rec: &CheckpointRecord,
     snap_dir: &Path,
 ) -> Result<(Vec<PathBuf>, Vec<PathBuf>, Vec<PathBuf>)> {
-    let (mut added, mut modified, mut removed) = diff_trees(snap_dir, &rec.workspace_root)?;
+    if rec.finalized {
+        let mut added = Vec::new();
+        let mut modified = Vec::new();
+        let mut removed = Vec::new();
+        for rel in &rec.affected_paths {
+            let snap_path = snap_dir.join(rel);
+            let ws_path = rec.workspace_root.join(rel);
+            let in_snap = is_regular_file(&snap_path);
+            let in_ws = is_regular_file(&ws_path);
+            match (in_ws, in_snap) {
+                (true, false) => added.push(rel.clone()),
+                (false, true) => removed.push(rel.clone()),
+                (true, true) => {
+                    if !files_equal(&ws_path, &snap_path)? {
+                        modified.push(rel.clone());
+                    }
+                }
+                (false, false) => {}
+            }
+        }
+        return Ok((added, modified, removed));
+    }
+    let (mut added, modified, removed) = diff_trees(snap_dir, &rec.workspace_root)?;
     let skipped: HashSet<_> = rec.skipped_paths.iter().collect();
     added.retain(|p| !skipped.contains(p));
-    if rec.finalized {
-        let allowed: HashSet<_> = rec.affected_paths.iter().collect();
-        added.retain(|p| allowed.contains(p));
-        modified.retain(|p| allowed.contains(p));
-        removed.retain(|p| allowed.contains(p));
-    }
     Ok((added, modified, removed))
 }
 
@@ -633,8 +680,8 @@ fn files_equal(a: &Path, b: &Path) -> Result<bool> {
     if fa.metadata()?.len() != fb.metadata()?.len() {
         return Ok(false);
     }
-    let mut buf_a = [0u8; 8192];
-    let mut buf_b = [0u8; 8192];
+    let mut buf_a = vec![0u8; 64 * 1024];
+    let mut buf_b = vec![0u8; 64 * 1024];
     loop {
         let n = fa.read(&mut buf_a)?;
         if n == 0 {
@@ -732,5 +779,36 @@ mod tests {
         assert!(ws.path().join("report.md").exists());
         assert!(ws.path().join("user_deliverable.pdf").exists());
         let _ = chk1;
+    }
+
+    #[test]
+    fn finalized_list_checkpoints_counts_only_recorded_affected_paths() {
+        let data = tempfile::tempdir().unwrap();
+        let ws = tempfile::tempdir().unwrap();
+        fs::write(ws.path().join("unchanged.txt"), "baseline").unwrap();
+        let mgr = CheckpointManager::new(data.path().to_path_buf());
+
+        // Turn 1 makes no file changes.
+        let chk1 = mgr
+            .capture_before_turn("ses_fast", ws.path(), "trn_1", "Read-only query")
+            .unwrap();
+        mgr.finalize_turn("ses_fast", "trn_1");
+
+        // Turn 2 modifies `edited.txt` and creates `later.txt`.
+        let chk2 = mgr
+            .capture_before_turn("ses_fast", ws.path(), "trn_2", "Write file")
+            .unwrap();
+        fs::write(ws.path().join("edited.txt"), "v1").unwrap();
+        mgr.finalize_turn("ses_fast", "trn_2");
+
+        // Unrelated later file must not inflate Turn 1 or Turn 2 changed_files.
+        fs::write(ws.path().join("external.txt"), "unrelated").unwrap();
+
+        let listed = mgr.list_checkpoints("ses_fast");
+        assert_eq!(listed.len(), 2);
+        assert_eq!(listed[0].checkpoint_id, chk2.checkpoint_id);
+        assert_eq!(listed[0].changed_files, 1);
+        assert_eq!(listed[1].checkpoint_id, chk1.checkpoint_id);
+        assert_eq!(listed[1].changed_files, 0);
     }
 }

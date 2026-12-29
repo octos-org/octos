@@ -95,7 +95,12 @@ pub(crate) async fn handle_session_checkpoints_list(
 ) -> Result<Value, RpcError> {
     let p: SessionCheckpointsListParams = parse_params(params)?;
     let _ = load_session_for_read(state, identity, &p.session_id)?;
-    let checkpoints = state.checkpoints.list_checkpoints(&p.session_id);
+    let state_chk = state.clone();
+    let sid = p.session_id.clone();
+    let checkpoints =
+        tokio::task::spawn_blocking(move || state_chk.checkpoints.list_checkpoints(&sid))
+            .await
+            .map_err(|e| RpcError::internal(e.to_string()))?;
     Ok(serde_json::to_value(SessionCheckpointsListResult {
         session_id: p.session_id,
         checkpoints,
